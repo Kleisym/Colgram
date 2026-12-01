@@ -45,7 +45,7 @@ public final class ColgramPrivacyBackupTest {
     private static void testPrivacyDefaultsAndConstants() {
         // Without Context prefs initialized, defaults must match safe expected behavior.
         assertTrue(ColgramHookHandler.shouldUnlockOneTimeMedia(), "unlock one-time media defaults enabled");
-        assertTrue(ColgramHookHandler.shouldUseStealthStories(), "stealth stories defaults enabled");
+        assertTrue(!ColgramHookHandler.shouldUseStealthStories(), "stealth stories defaults disabled until opted in");
         assertTrue(ColgramHookHandler.shouldBypassFlagSecure(), "FLAG_SECURE bypass defaults true");
         assertTrue(ColgramHookHandler.shouldHideScreenshotNotify(), "hide screenshot notify defaults true");
         assertTrue(!ColgramHookHandler.shouldForwardNoQuote(), "NoQuote forward defaults false until opted in");

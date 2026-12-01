@@ -172,31 +172,34 @@ public final class ColgramSecurityDefender {
         // 3. Hardware Identity & Mini App User-Agent Leak
         boolean cloakOn = ColgramConfig.isCloakEnabled();
         boolean webUaHardening = ColgramConfig.isDefenderWebViewHardeningEnabled();
-        if (!cloakOn || !webUaHardening) {
-            if (autoClose && !webUaHardening) {
+        if (!webUaHardening) {
+            if (autoClose) {
                 // Never forcibly flip MTProto cloak mid-session (changing initConnection device
                 // fingerprint mid-session can cause Telegram security logout); harden WebView UA only.
                 ColgramConfig.setDefenderWebViewHardeningEnabled(true);
                 autoFixed++;
                 findings.add(new ColgramSecurityPolicy.AuditFinding(
                         "webview_ua", "Идентификация / Mini App",
-                        "Защита User-Agent в Mini App",
-                        "Включена изоляция заголовка User-Agent для Mini App WebView"
-                                + (cloakOn ? " (подмена устройства «" + ColgramConfig.getSpoofDeviceModel() + "» активна)."
-                                : ". Подмену устройства MTProto можно включить вручную в настройках."),
+                        "Защита WebView в Mini App",
+                        "Включена изоляция WebView для Mini App"
+                                + (cloakOn ? " (подмена устройства «" + ColgramCloak.getEffectiveDeviceModel() + "» активна)."
+                                : " с честной идентичностью устройства."),
                         ColgramSecurityPolicy.STATUS_AUTO_FIXED));
             } else {
                 findings.add(new ColgramSecurityPolicy.AuditFinding(
                         "webview_ua", "Идентификация / Mini App",
-                        "Mini App и сервер видят реальную модель",
-                        "Отключена маскировка устройства (" + Build.MODEL + ").",
+                        "Ослаблена защита WebView в Mini App",
+                        "Изоляция Mini App WebView отключена.",
                         ColgramSecurityPolicy.STATUS_WARNING));
             }
         } else {
             findings.add(new ColgramSecurityPolicy.AuditFinding(
                     "webview_ua", "Идентификация / Mini App",
-                    "Отпечаток устройства замаскирован",
-                    "Модель и ОС подменены на «" + ColgramConfig.getSpoofDeviceModel() + "» в MTProto и Mini App WebView.",
+                    cloakOn ? "Отпечаток устройства замаскирован" : "Идентичность сессии согласована",
+                    cloakOn
+                            ? "Модель и ОС подменены на «" + ColgramCloak.getEffectiveDeviceModel() + "» ("
+                                    + ColgramCloak.getEffectiveSystemVersion() + ") в MTProto и Mini App."
+                            : "MTProto и WebView используют честную согласованную модель устройства без противоречий.",
                     ColgramSecurityPolicy.STATUS_SEALED));
         }
 
@@ -279,31 +282,31 @@ public final class ColgramSecurityDefender {
                     ColgramSecurityPolicy.STATUS_SEALED));
         }
 
-        // 7. Phone Privacy, Screenshot Notify & Ghost Mode
+        // 7. Phone Privacy, Screenshot Notify & Ghost Mode (NEVER auto-enable autoHidePhoneEnabled!)
         boolean autoHidePhone = ColgramConfig.isAutoHidePhoneEnabled();
         boolean hideShot = ColgramConfig.isHideScreenshotNotifyEnabled();
-        if (!autoHidePhone || !hideShot) {
+        if (!hideShot) {
             if (autoClose) {
-                ColgramConfig.setAutoHidePhoneEnabled(true);
                 ColgramConfig.setHideScreenshotNotifyEnabled(true);
                 autoFixed++;
                 findings.add(new ColgramSecurityPolicy.AuditFinding(
                         "privacy_phone", "Приватность аккаунта",
-                        "Риск видимости номера и уведомлений о скриншоте",
-                        "Автовключение скрытия номера телефона и блокировка отчётов о скриншотах применены.",
+                        "Подавление отчётов о скриншоте включено",
+                        "Защита от уведомлений о снимках экрана активирована (автоскрытие номера настраивается вручную).",
                         ColgramSecurityPolicy.STATUS_AUTO_FIXED));
             } else {
                 findings.add(new ColgramSecurityPolicy.AuditFinding(
                         "privacy_phone", "Приватность аккаунта",
-                        "Автоскрытие номера или защита скриншотов выкл.",
-                        "Номер может быть виден, а собеседник получит отчёт о снимке экрана.",
+                        "Отчёты о скриншоте не скрываются",
+                        "Собеседник может получить отчёт о снимке экрана.",
                         ColgramSecurityPolicy.STATUS_WARNING));
             }
         } else {
             findings.add(new ColgramSecurityPolicy.AuditFinding(
                     "privacy_phone", "Приватность аккаунта",
-                    "Номер телефона, скриншоты и одноразовые под защитой",
-                    "Автоскрытие номера, подавление отчётов о скриншоте и сохранность истории активны.",
+                    "Приватность аккаунта и скриншоты под защитой",
+                    (autoHidePhone ? "Автоскрытие номера активно; " : "Автоскрытие номера выкл. (без фоновых RPC при входе); ")
+                            + "подавление отчётов о скриншоте и сохранность истории активны.",
                     ColgramSecurityPolicy.STATUS_SEALED));
         }
 
@@ -488,6 +491,7 @@ public final class ColgramSecurityDefender {
             Object val = sc.getField("pushStringStatus").get(null);
             String s = val == null ? "" : String.valueOf(val);
             if (!s.isEmpty()
+                    && !"__FIREBASE_FAILED__".equals(s)
                     && !"__FIREBASE_DISABLED__".equals(s)
                     && !s.startsWith("__FIREBASE_GENERATING_SINCE_")) {
                 return false;

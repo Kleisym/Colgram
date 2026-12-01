@@ -90,10 +90,11 @@ public final class ColgramTurboBypassBenchmarkTest {
                     4, -4, "127.0.0.1", "gosuslugi.ru",
                     cStale, cStale.getInputStream(), cStale.getOutputStream());
             long now = System.currentTimeMillis();
-            boolean acceptedExpired = ColgramTelegramWsBridge.offerPrewarmedForTest(staleSess, now - 65_000L, false);
+            long staleOffsetMs = ColgramTelegramWsBridge.PREWARM_TTL_MS + 5_000L;
+            boolean acceptedExpired = ColgramTelegramWsBridge.offerPrewarmedForTest(staleSess, now - staleOffsetMs, false);
             check(!acceptedExpired || !ColgramTelegramWsBridge.hasPrewarmed(-4, true),
                     "expired entry must not be reported usable");
-            ColgramTelegramWsBridge.evictExpiredPrewarmedForTest(now + 65_000L);
+            ColgramTelegramWsBridge.evictExpiredPrewarmedForTest(now + staleOffsetMs);
             check(cStale.isClosed(), "expired prewarmed socket must be closed");
             check(ColgramTelegramWsBridge.prewarmedPoolSizeForTest() == 0,
                     "pool must be empty after TTL eviction");
@@ -404,10 +405,10 @@ public final class ColgramTurboBypassBenchmarkTest {
     }
 
     private static void testSendLatencyPoolsForegroundPrewarmAndChunkedSocks() throws Exception {
-        check(ColgramTelegramWsBridge.PREWARM_TTL_MS == 38_000L,
-                "PREWARM_TTL_MS expected 38000, got " + ColgramTelegramWsBridge.PREWARM_TTL_MS);
-        check(ColgramTelegramWsBridge.PREWARM_REFRESH_MS == 28_000L,
-                "PREWARM_REFRESH_MS expected 28000, got " + ColgramTelegramWsBridge.PREWARM_REFRESH_MS);
+        check(ColgramTelegramWsBridge.PREWARM_TTL_MS == 75_000L,
+                "PREWARM_TTL_MS expected 75000, got " + ColgramTelegramWsBridge.PREWARM_TTL_MS);
+        check(ColgramTelegramWsBridge.PREWARM_REFRESH_MS == 60_000L,
+                "PREWARM_REFRESH_MS expected 60000, got " + ColgramTelegramWsBridge.PREWARM_REFRESH_MS);
 
         // Verify PrewarmedWsPool foreground refresh detection thresholds without background timers
         ColgramTelegramWsBridge.setPrewarmEnabledForTest(true);
@@ -423,8 +424,8 @@ public final class ColgramTurboBypassBenchmarkTest {
                     "fresh prewarm offer failed");
             check(!ColgramTelegramWsBridge.needsForegroundRefreshForTest(2, false, false, now),
                     "5s-old prewarm entry should not need refresh");
-            check(ColgramTelegramWsBridge.needsForegroundRefreshForTest(2, false, false, now + 24_000L),
-                    "29s-old prewarm entry (>= PREWARM_REFRESH_MS) must request foreground refresh");
+            check(ColgramTelegramWsBridge.needsForegroundRefreshForTest(2, false, false, now + 56_000L),
+                    "61s-old prewarm entry (>= PREWARM_REFRESH_MS) must request foreground refresh");
         } finally {
             ColgramTelegramWsBridge.drainPrewarmedPool();
             ColgramTelegramWsBridge.setPrewarmEnabledForTest(false);

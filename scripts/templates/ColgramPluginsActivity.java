@@ -22,7 +22,6 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.ArrayAdapter;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -52,6 +51,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * ColgramPluginsActivity — plugin manager and marketplace.
@@ -81,7 +81,7 @@ public class ColgramPluginsActivity extends BaseFragment {
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private boolean destroyed = false;
+    private volatile boolean destroyed = false;
 
     private final List<ColgramPluginManager.CatalogEntry> catalog = new ArrayList<>();
     private boolean catalogLoading = true;
@@ -202,8 +202,21 @@ public class ColgramPluginsActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         super.onFragmentDestroy();
+    }
+
+    private boolean safeExecute(Runnable task) {
+        if (destroyed || executor.isShutdown()) {
+            return false;
+        }
+        try {
+            executor.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
     }
 
     // ------------------------------------------------------------ row model
@@ -400,10 +413,11 @@ public class ColgramPluginsActivity extends BaseFragment {
     // ------------------------------------------------------------ catalog
 
     private void loadCatalog(boolean showToast) {
+        if (destroyed) return;
         catalogLoading = true;
         rebuildRows();
         final boolean toast = showToast;
-        executor.execute(() -> {
+        if (!safeExecute(() -> {
             List<ColgramPluginManager.CatalogEntry> fetched = null;
             boolean remote = false;
             try {
@@ -433,7 +447,9 @@ public class ColgramPluginsActivity extends BaseFragment {
                             false);
                 }
             });
-        });
+        })) {
+            catalogLoading = false;
+        }
     }
 
     private void installCatalogEntry(ColgramPluginManager.CatalogEntry e) {
@@ -457,7 +473,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                 msg.toString().trim(),
                 already ? "Переустановить" : "Установить",
                 false,
-                () -> executor.execute(() -> {
+                () -> safeExecute(() -> {
                     boolean ok = false;
                     String err = null;
                     try {
@@ -517,7 +533,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                                 "Ссылка должна начинаться с http:// или https://", true);
                         return;
                     }
-                    executor.execute(() -> {
+                    safeExecute(() -> {
                         boolean ok = false;
                         String err = null;
                         try {
@@ -577,7 +593,7 @@ public class ColgramPluginsActivity extends BaseFragment {
         if (data == null || data.getData() == null || getParentActivity() == null) return;
         final Uri uri = data.getData();
         final Context ctx = getParentActivity();
-        executor.execute(() -> {
+        safeExecute(() -> {
             boolean ok = false;
             String err = null;
             try {
@@ -670,7 +686,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                     if (w == 0) {
                         openExteraPluginSettings(p);
                     } else if (w == 1) {
-                        executor.execute(() -> {
+                        safeExecute(() -> {
                             final String code = ColgramPluginManager.getPluginCode(p.fileName);
                             mainHandler.post(() -> {
                                 if (!destroyed && getParentActivity() != null && !getParentActivity().isFinishing()) {
@@ -679,7 +695,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                             });
                         });
                     } else if (w == 2) {
-                        executor.execute(() -> {
+                        safeExecute(() -> {
                             ColgramPluginManager.deletePlugin(p.fileName);
                             mainHandler.post(() -> {
                                 if (destroyed) return;
@@ -696,7 +712,7 @@ public class ColgramPluginsActivity extends BaseFragment {
         Activity ctx = getParentActivity();
         if (ctx == null) return;
         ColgramUiKit.showNotice(this, R.drawable.msg_settings, "Загрузка настроек...", false);
-        executor.execute(() -> {
+        safeExecute(() -> {
             String rawJson = ColgramPluginManager.getPluginSettingsSchemaJson(p.fileName);
             mainHandler.post(() -> {
                 Activity curActivity = getParentActivity();
@@ -813,7 +829,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                                     }
                                 }
                                 if (pending.isEmpty()) return true;
-                                executor.execute(() -> {
+                                safeExecute(() -> {
                                     for (String[] kv : pending) {
                                         ColgramPluginManager.updatePluginSetting(p.fileName, kv[0], kv[1]);
                                     }
@@ -879,7 +895,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                     }
                     final String fileName = (!rawName.endsWith(".py") && !rawName.endsWith(".plugin")) ? (rawName + ".py") : rawName;
                     final String code = codeInput.getText().toString();
-                    executor.execute(() -> {
+                    safeExecute(() -> {
                         final boolean ok = ColgramPluginManager.installPlugin(fileName, code);
                         mainHandler.post(() -> {
                             if (destroyed || getParentActivity() == null) return;

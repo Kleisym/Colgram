@@ -78,7 +78,7 @@ def scan_file(filepath):
                     findings.append((line_no, "unguarded-FirebaseUserActions", stripped))
 
             if "IntegrityManagerFactory.create(" in raw_line:
-                if not _window_has(lines, idx, ("ColgramConfig.isCloakEnabled", "ColgramConfig.isStrict"), before=18, after=1):
+                if not _window_has(lines, idx, ("ColgramConfig.isCloakEnabled", "ColgramConfig.isMaxAnonymityEnabled", "ColgramConfig.isStrict"), before=18, after=1):
                     findings.append((line_no, "unguarded-PlayIntegrity", stripped))
 
             if basename != "TLRPC.java" and re.search(r"\bnew\s+TLRPC\.TL_help_saveAppLog\b", raw_line):

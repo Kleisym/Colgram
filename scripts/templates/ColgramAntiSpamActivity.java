@@ -107,10 +107,22 @@ public class ColgramAntiSpamActivity extends BaseFragment {
     private final List<RowItem> rows = new ArrayList<>();
     private final java.util.concurrent.ExecutorService workerExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
-    private boolean destroyed;
+    private volatile boolean destroyed;
     private boolean resumedOnce;
     private RecyclerListView listView;
     private ListAdapter listAdapter;
+
+    private boolean safeExecute(Runnable task) {
+        if (destroyed || workerExecutor.isShutdown()) {
+            return false;
+        }
+        try {
+            workerExecutor.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            return false;
+        }
+    }
 
     @Override
     public void onFragmentDestroy() {
@@ -1071,7 +1083,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                             phone.getText().toString().trim(),
                             pass);
                     if (!enteredCode.isEmpty()) {
-                        workerExecutor.execute(() -> {
+                        safeExecute(() -> {
                             boolean ok = ColgramAntiSpam.submitCredentials(enteredCode, pass);
                             AndroidUtilities.runOnUIThread(() -> {
                                 if (destroyed) return;
@@ -1092,7 +1104,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                             password.getText().toString());
                     ColgramUiKit.showNotice(this, R.drawable.msg_bots,
                             running ? "Останавливаю userbot..." : "Запускаю userbot...", false);
-                    workerExecutor.execute(() -> {
+                    safeExecute(() -> {
                         String err = running ? ColgramAntiSpam.stop(appCtx, acct) : ColgramAntiSpam.start(appCtx, acct);
                         AndroidUtilities.runOnUIThread(() -> {
                             ColgramUiKit.showNotice(this, err != null ? R.drawable.msg_info : R.drawable.msg_bots,

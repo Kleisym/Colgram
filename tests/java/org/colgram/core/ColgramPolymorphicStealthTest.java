@@ -46,9 +46,12 @@ public final class ColgramPolymorphicStealthTest {
             check(req.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"), "Sec-WebSocket-Key missing");
             check(req.contains("Upgrade: websocket\r\n"), "Upgrade header missing");
             check(req.endsWith("\r\n\r\n"), "HTTP headers must end with CRLFCRLF");
+            check(!req.contains("Windows NT") && !req.contains("Edg/") && !req.contains("YaBrowser"),
+                    "WS upgrade must never impersonate Windows/Edge/YaBrowser");
+            check(req.contains("Linux; Android "), "WS upgrade must use stable Android Mobile Chrome UA");
             reqs.add(req);
         }
-        check(reqs.size() >= 5, "WS upgrade headers lacked polymorphism: unique=" + reqs.size());
+        check(reqs.size() == 1, "WS upgrade headers must be deterministic standard Chromium order, got=" + reqs.size());
     }
 
     private static void testPolymorphicTlsClientHelloAndContinuation() {

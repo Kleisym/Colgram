@@ -162,8 +162,11 @@ public class ColgramSecurityPolicyTest {
         checkEq(false, legacyIosJs.contains("iPhone"), "JS shim never mixes iPhone tokens on Android build");
         checkEq(true, legacyIosJs.contains("37446") && legacyIosJs.contains("ANGLE (ARM, Immortalis-G715, OpenGL ES 3.2)"),
                 "normalized JS masks WebGL unmasked renderer");
-        checkEq(true, androidJs.contains("getTimezoneOffset") && androidJs.contains("UTC"),
-                "WebView spoof JS normalizes timezone to UTC");
+        checkEq(false, androidJs.contains("getTimezoneOffset"),
+                "WebView spoof JS avoids UTC timezone contradiction unless max-anonymity requested");
+        String utcMaskedJs = ColgramSecurityPolicy.buildWebViewSpoofJs("Samsung Galaxy S24 Ultra", "SDK 34", true, true);
+        checkEq(true, utcMaskedJs.contains("getTimezoneOffset") && utcMaskedJs.contains("UTC"),
+                "WebView spoof JS masks timezone to UTC when explicitly enabled");
         checkEq(true, androidJs.contains("RTCPeerConnection") && androidJs.contains("webkitRTCPeerConnection"),
                 "WebView spoof JS neutralizes WebRTC IP leak");
     }
@@ -191,29 +194,88 @@ public class ColgramSecurityPolicyTest {
         checkEq(true, ColgramCloak.findPresetForModel("iPhone 15 Pro Max") == null,
                 "iPhone preset removed for coherent Android APP_ID");
         ColgramCloak.DeviceProfile s25 = ColgramCloak.findPresetForModel("Samsung Galaxy S25 Ultra");
-        checkEq(true, s25 != null && "samsung".equals(s25.manufacturer),
-                "coherent Android flagship preset Samsung Galaxy S25 Ultra present");
-        checkEq(true, ColgramCloak.getSystemVersionForModel("Google Pixel 8 Pro", "iOS 17.6.1").contains("Android"),
-                "Android preset ignores stray iOS version");
+        checkEq(true, s25 != null && "samsung".equals(s25.manufacturer) && "samsung SM-S938B".equals(s25.model),
+                "coherent Android flagship legacy alias resolves to hardware samsung SM-S938B");
+        String pixel8Sys = ColgramCloak.getSystemVersionForModel("Google Pixel 8 Pro", "iOS 17.6.1");
+        checkEq(true, "SDK 34".equals(pixel8Sys),
+                "Android preset ignores stray iOS version and formats SDK <N>, got=" + pixel8Sys);
         String pixelSys = ColgramCloak.getSystemVersionForModel("Google Pixel 9 Pro", "SDK 34 (Android 14)");
-        checkEq(true, pixelSys.contains("Android 15"), "Pixel 9 Pro pairs coherent Android 15 version");
+        checkEq(true, "SDK 35".equals(pixelSys), "Pixel 9 Pro pairs coherent SDK 35 version, got=" + pixelSys);
 
         ColgramCloak.DeviceProfile preset = ColgramCloak.findPresetForModel("Google Pixel 9 Pro");
         checkEq(true, preset != null && "Google".equals(preset.manufacturer), "Pixel 9 Pro preset manufacturer");
 
-        java.util.Map<String, String> params = ColgramCloak.getCloakedConnectionParams(
-                "RealHardwareModel", "Android 13", "12.10.6", "ru");
-        checkEq(true, !"RealHardwareModel".equals(params.get("device_model")),
-                "default cloak masks real device model");
-        checkEq(true, params.get("manufacturer") != null && !params.get("manufacturer").isEmpty(),
-                "cloaked connection params include manufacturer");
-        checkEq(true, params.get("system_lang_code") != null && !params.get("system_lang_code").isEmpty(),
-                "cloaked connection params include system_lang_code");
+        ColgramConfig.resetForTest();
+        try {
+            java.util.Map<String, String> honestParams = ColgramCloak.getCloakedConnectionParams(
+                    "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114 (71129)", "ru");
+            checkEq("RealHardwareModel", honestParams.get("device_model"),
+                    "default honest identity preserves real device model when cloak is OFF");
+            checkEq("SDK 33", honestParams.get("system_version"),
+                    "default honest identity normalizes Android release to SDK 33");
+            checkEq("12.10.6 (71129)", honestParams.get("app_version"),
+                    "default honest identity strips -colgram tag while preserving build code");
 
-        java.util.Map<String, String> strippedParams = ColgramCloak.getCloakedConnectionParams(
-                "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114", "ru");
-        checkEq("12.10.6", strippedParams.get("app_version"),
-                "cloaked connection params strip -colgram suffix from app_version");
+            java.util.Map<String, Object> spBacking = new java.util.HashMap<>();
+            java.lang.reflect.InvocationHandler edHandler = (proxy, method, args) -> {
+                String n = method.getName();
+                if ("putBoolean".equals(n) || "putString".equals(n) || "putInt".equals(n) || "putLong".equals(n)) {
+                    spBacking.put((String) args[0], args[1]);
+                    return proxy;
+                }
+                if ("remove".equals(n)) {
+                    spBacking.remove((String) args[0]);
+                    return proxy;
+                }
+                if ("commit".equals(n)) return Boolean.TRUE;
+                return null;
+            };
+            android.content.SharedPreferences.Editor ed = (android.content.SharedPreferences.Editor)
+                    java.lang.reflect.Proxy.newProxyInstance(
+                            ColgramSecurityPolicyTest.class.getClassLoader(),
+                            new Class<?>[]{android.content.SharedPreferences.Editor.class},
+                            edHandler);
+            android.content.SharedPreferences sp = (android.content.SharedPreferences)
+                    java.lang.reflect.Proxy.newProxyInstance(
+                            ColgramSecurityPolicyTest.class.getClassLoader(),
+                            new Class<?>[]{android.content.SharedPreferences.class},
+                            (proxy, method, args) -> {
+                                String n = method.getName();
+                                if ("edit".equals(n)) return ed;
+                                if ("contains".equals(n)) return spBacking.containsKey(args[0]);
+                                if ("getBoolean".equals(n)) {
+                                    Object v = spBacking.get(args[0]);
+                                    return v instanceof Boolean ? v : args[1];
+                                }
+                                if ("getString".equals(n)) {
+                                    Object v = spBacking.get(args[0]);
+                                    return v instanceof String ? v : args[1];
+                                }
+                                if ("getInt".equals(n)) {
+                                    Object v = spBacking.get(args[0]);
+                                    return v instanceof Integer ? v : args[1];
+                                }
+                                if ("getLong".equals(n)) {
+                                    Object v = spBacking.get(args[0]);
+                                    return v instanceof Long ? v : args[1];
+                                }
+                                return null;
+                            });
+            ColgramConfig.migrateAndLoadForTest(sp);
+            ColgramConfig.setCloakEnabled(true);
+            java.util.Map<String, String> params = ColgramCloak.getCloakedConnectionParams(
+                    "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114 (71129)", "ru");
+            checkEq(true, !"RealHardwareModel".equals(params.get("device_model")),
+                    "enabled cloak masks real device model");
+            checkEq(true, params.get("manufacturer") != null && !params.get("manufacturer").isEmpty(),
+                    "cloaked connection params include manufacturer");
+            checkEq(true, params.get("system_lang_code") != null && !params.get("system_lang_code").isEmpty(),
+                    "cloaked connection params include system_lang_code");
+            checkEq("12.10.6 (71129)", params.get("app_version"),
+                    "cloaked connection params strip -colgram suffix preserving build code");
+        } finally {
+            ColgramConfig.resetForTest();
+        }
     }
 
     public static void main(String[] args) {

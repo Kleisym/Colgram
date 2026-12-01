@@ -15,7 +15,6 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import org.colgram.core.ColgramAiConfig;
 import org.colgram.core.ColgramBuildFlags;
@@ -326,10 +325,10 @@ public class ColgramQuickBarView extends FrameLayout {
                     triggerGhostOfflineAllAccounts();
                 }
                 rebuild();
-                Toast.makeText(appCtx,
+                ColgramUiKit.showNotice(hostFragment, R.drawable.msg_secret,
                         next ? "Невидимка ВКЛ: оффлайн, чтение и набор скрыты"
                                 : "Невидимка ВЫКЛ: обычный онлайн статус",
-                        Toast.LENGTH_SHORT).show();
+                        false);
                 break;
             }
             case "proxy": {
@@ -376,18 +375,18 @@ public class ColgramQuickBarView extends FrameLayout {
                     } catch (Throwable ignored) {}
                 }
                 rebuild();
-                Toast.makeText(appCtx,
+                ColgramUiKit.showNotice(hostFragment, R.drawable.input_mic,
                         next ? "Озвучка ответов Koliti включена" : "Озвучка ответов Koliti отключена",
-                        Toast.LENGTH_SHORT).show();
+                        false);
                 break;
             }
             case "antidelete": {
                 boolean next = !ColgramConfig.isAntiDeleteEnabled();
                 ColgramConfig.setAntiDeleteEnabled(next);
                 rebuild();
-                Toast.makeText(appCtx,
+                ColgramUiKit.showNotice(hostFragment, R.drawable.msg_delete,
                         next ? "Анти-удаление включено" : "Анти-удаление отключено",
-                        Toast.LENGTH_SHORT).show();
+                        false);
                 break;
             }
             case "antispam": {
@@ -438,9 +437,9 @@ public class ColgramQuickBarView extends FrameLayout {
                 Theme.applyTheme(target, !currentlyDark);
                 LaunchActivity.colgramSyncAllPanesAfterTheme(target, !currentlyDark);
             }
-            Toast.makeText(ctx.getApplicationContext(),
+            ColgramUiKit.showNotice(ctx, R.drawable.msg_theme,
                     currentlyDark ? "Светлая тема включена" : "Тёмная тема включена",
-                    Toast.LENGTH_SHORT).show();
+                    false);
         } catch (Throwable ignored) {}
     }
 
@@ -596,7 +595,7 @@ public class ColgramQuickBarView extends FrameLayout {
             ColgramConfig.setQuickBarEnabled(false);
             if (onVisibilityChangeRequested != null) onVisibilityChangeRequested.run();
             sheet.dismiss();
-            Toast.makeText(appCtx, "Панель скрыта (вернуть: Настройки Colgram)", Toast.LENGTH_SHORT).show();
+            ColgramUiKit.showNotice(act, R.drawable.msg_info, "Панель скрыта (вернуть: Настройки Colgram)", false);
         });
         footerBtns.addView(hideBtn, LayoutHelper.createLinear(0, 44, 0.9f, 0, 0, 8, 0));
 
@@ -619,7 +618,7 @@ public class ColgramQuickBarView extends FrameLayout {
             ColgramConfig.setQuickBarItems(selected);
             rebuild();
             sheet.dismiss();
-            Toast.makeText(appCtx, "Панель обновлена (" + selected.size() + " кнопок)", Toast.LENGTH_SHORT).show();
+            ColgramUiKit.showNotice(act, R.drawable.msg_check_s, "Панель обновлена (" + selected.size() + " кнопок)", false);
         });
         footerBtns.addView(saveBtn, LayoutHelper.createLinear(0, 44, 1.5f));
         root.addView(footerBtns, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));

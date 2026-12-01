@@ -7,7 +7,6 @@ import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
-import android.widget.Toast;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -28,7 +27,6 @@ import org.telegram.ui.Cells.ShadowSectionCell;
 import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Cells.TextInfoPrivacyCell;
 import org.telegram.ui.Cells.TextSettingsCell;
-import org.telegram.ui.Components.EditTextBoldCursor;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RecyclerListView;
 
@@ -39,6 +37,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * ColgramDefenderActivity — Interactive console & autonomous guard for Colgram's built-in
@@ -216,8 +215,21 @@ public class ColgramDefenderActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         super.onFragmentDestroy();
+    }
+
+    private boolean safeExecute(Runnable task) {
+        if (destroyed || executor.isShutdown()) {
+            return false;
+        }
+        try {
+            executor.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
     }
 
     private void runScanAsync(String trigger) {
@@ -225,7 +237,7 @@ public class ColgramDefenderActivity extends BaseFragment {
     }
 
     private void runScanAsync(String trigger, boolean silentStart) {
-        if (scanning) return;
+        if (destroyed || scanning) return;
         scanning = true;
         if (!silentStart) {
             rebuildRows();
@@ -233,25 +245,33 @@ public class ColgramDefenderActivity extends BaseFragment {
             listAdapter.notifyItemChanged(0);
         }
         final Context ctx = getParentActivity() != null ? getParentActivity().getApplicationContext() : getContext();
-        executor.execute(() -> {
-            ColgramSecurityDefender.AuditReport report = ColgramSecurityDefender.runFullAuditAndHeal(ctx, trigger);
-            mainHandler.post(() -> {
-                scanning = false;
-                if (destroyed) return;
-                rebuildRows();
-                if (getParentActivity() != null && trigger != null && trigger.startsWith("manual")) {
-                    ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
-                            "Защита: " + report.scorePercent + "% · закрыто " + report.closedCount + "/" + report.findings.size()
-                                    + (report.autoFixedNow > 0 ? " (исправлено: " + report.autoFixedNow + ")" : ""),
-                            false);
-                }
-            });
-        });
+        if (!safeExecute(() -> {
+            ColgramSecurityDefender.AuditReport report = null;
+            try {
+                report = ColgramSecurityDefender.runFullAuditAndHeal(ctx, trigger);
+            } catch (Throwable ignored) {
+            } finally {
+                final ColgramSecurityDefender.AuditReport finalReport = report;
+                mainHandler.post(() -> {
+                    scanning = false;
+                    if (destroyed) return;
+                    rebuildRows();
+                    if (finalReport != null && getParentActivity() != null && trigger != null && trigger.startsWith("manual")) {
+                        ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
+                                "Защита: " + finalReport.scorePercent + "% · закрыто " + finalReport.closedCount + "/" + finalReport.findings.size()
+                                        + (finalReport.autoFixedNow > 0 ? " (исправлено: " + finalReport.autoFixedNow + ")" : ""),
+                                false);
+                    }
+                });
+            }
+        })) {
+            scanning = false;
+        }
     }
 
     private void runCleanTracesAsync() {
         final Context ctx = getParentActivity() != null ? getParentActivity().getApplicationContext() : getContext();
-        executor.execute(() -> {
+        safeExecute(() -> {
             int count = ColgramSecurityDefender.cleanTrackingRemnants(ctx);
             ColgramSecurityDefender.runFullAuditAndHeal(ctx, "manual-clean");
             mainHandler.post(() -> {
@@ -283,7 +303,7 @@ public class ColgramDefenderActivity extends BaseFragment {
                 "Выполнить",
                 rawCmd -> {
                     String cmd = rawCmd != null ? rawCmd : ".defender";
-                    executor.execute(() -> {
+                    safeExecute(() -> {
                         String reply = ColgramSecurityDefender.handleCommand(ctx.getApplicationContext(), cmd);
                         mainHandler.post(() -> {
                             if (destroyed) return;

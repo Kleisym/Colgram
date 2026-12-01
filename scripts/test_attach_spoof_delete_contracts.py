@@ -98,10 +98,12 @@ class AttachSpoofDeleteContractsTest(unittest.TestCase):
         for token in (
             "ColgramCloak",
             "SharedConfig.buildVersion() + Math.max(0, org.colgram.core.ColgramConfig.getCloakInitVersionBump())",
-            '"com.android.vending"',
             "PERFORMANCE_CLASS_HIGH",
         ):
             self.assertIn(token, conn_mgr)
+        hygiene = read_text(CORE / "ColgramSessionHygiene.java")
+        self.assertIn("resolveInstaller(", hygiene)
+        self.assertIn("stripColgramVersionPreservingBuild(", hygiene)
 
         routes = read_text(TEMPLATES / "ColgramBrowserRoutes.java")
         for token in (

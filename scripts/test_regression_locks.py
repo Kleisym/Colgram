@@ -306,5 +306,137 @@ class Cg12FixLocksTest(unittest.TestCase):
             self.assertIn("ColgramLocalReadStore", mc)
 
 
+class Cg13FixLocksTest(unittest.TestCase):
+    """Hard regression locks for CG13 Workstreams A (Anti-Detect), B (Back-Nav/QR/Polish), and C (Post Buttons)."""
+
+    def test_workstream_a_session_hygiene_and_anti_detect_locks(self):
+        sh = _read(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramSessionHygiene.java")
+        for sym in (
+            "resolveConnectionIdentity(",
+            "stripColgramVersionPreservingBuild(",
+            "normalizeAndroidSystemVersion(",
+            "isLoopbackOrPrivateProxyHost(",
+            "isBotApiTokenUrl(",
+            "allowUntrustedRelayForUrl(",
+            "isSafeBotApiProxy(",
+            "redactBotToken(",
+            "allowReadReceiptRpc(",
+            "buildStableAndroidWebUa(",
+            "getSettingsSummary(",
+        ):
+            self.assertIn(sym, sh, sym)
+
+        shp = _read(ROOT / "scripts/session_hygiene_patches.py")
+        for sym in (
+            "def apply(",
+            "isLoopbackProxy",
+            "SUPPORTS_PASSKEYS = false",
+            "__FIREBASE_FAILED__",
+            "scheduleGhostOfflineAfterActivity",
+            "ColgramSessionHygiene.sanitizeDeviceToken",
+        ):
+            self.assertIn(sym, shp, sym)
+
+        ap = _read(ROOT / "scripts/apply-patches.py")
+        self.assertNotIn("if (true) return true;", ap)
+        self.assertNotIn("__FIREBASE_DISABLED__", ap)
+        self.assertNotIn('installer = "com.android.vending"', ap)
+        self.assertIn("SUPPORTS_PASSKEYS = false", ap)
+        self.assertIn("COLGRAM_API_ID", ap)
+        self.assertIn("COLGRAM_API_HASH", ap)
+        self.assertIn("from session_hygiene_patches import apply as inject_session_hygiene_patches", ap)
+
+        csa = _read(ROOT / "scripts/templates/ColgramSettingsActivity.java")
+        self.assertIn("cloakEnabledRow", csa)
+        self.assertIn("cloakModelRow", csa)
+        self.assertIn("sessionHygieneRow", csa)
+        self.assertIn("ColgramSessionHygiene.getSettingsSummary(", csa)
+
+        gp = _read(ROOT / "scripts/templates/ColgramGuestProxyService.java")
+        self.assertNotIn("UserConfig", gp)
+
+        wf = _read(ROOT / ".github/workflows/build-colgram.yml")
+        self.assertIn("COLGRAM_API_ID: ${{ secrets.COLGRAM_API_ID }}", wf)
+        self.assertIn("COLGRAM_API_HASH: ${{ secrets.COLGRAM_API_HASH }}", wf)
+
+    def test_workstream_b_backnav_qr_and_polish_locks(self):
+        bnp = _read(ROOT / "scripts/backnav_patches.py")
+        for sym in (
+            "def apply(",
+            "colgramPruneStaleAuthBelowTop",
+            "colgramPurgeAuthFragmentsFromAllStacks",
+            "colgramResetToMainTabsAfterAuth",
+            "colgramIsLoginMode",
+            "isSwipeBackEnabled",
+            "canBeginSlide",
+        ):
+            self.assertIn(sym, bnp, sym)
+
+        ap = _read(ROOT / "scripts/apply-patches.py")
+        self.assertIn("presentFragment(new LoginActivity().setIntroView(frameContainerView, startMessagingButton), true);", ap)
+        self.assertNotIn("presentFragment(new LoginActivity().setIntroView(frameContainerView, startMessagingButton), false);\n            destroyed = true;", ap)
+        self.assertIn("from backnav_patches import apply as inject_backnav_patches", ap)
+
+        qr = _read(ROOT / "scripts/templates/ColgramQRLoginBottomSheet.java")
+        self.assertNotIn("startAutoConfirm", qr)
+        self.assertNotIn("Toast.makeText", qr)
+        self.assertIn("MANUAL_CHECK_DEBOUNCE_MS", qr)
+        self.assertIn("activity.showDialog(bottomSheet", qr)
+
+        csa = _read(ROOT / "scripts/templates/ColgramSettingsActivity.java")
+        self.assertIn("checkCell.setColgramWrapTitle(false);", csa)
+        self.assertIn("if (isFinishing() || listAdapter == null || getParentActivity() == null) return;", csa)
+        self.assertIn("LiveTelemetryCardView", csa)
+        self.assertIn(".bindTheme()", csa)
+
+    def test_workstream_c_multi_row_post_buttons_locks(self):
+        model = _read(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramPostButtonsModel.java")
+        payload = _read(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramBotApiPayload.java")
+        store = _read(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramPostButtonsStore.java")
+        client = _read(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramBotApiClient.java")
+        bridge = _read(ROOT / "scripts/templates/ColgramPostButtonsBridge.java")
+        sheet = _read(ROOT / "scripts/templates/ColgramPostButtonsSheet.java")
+        pbp = _read(ROOT / "scripts/post_buttons_patches.py")
+
+        for pure_src in (model, payload):
+            self.assertNotIn("import org.json.", pure_src)
+            self.assertNotIn("import android.", pure_src)
+            self.assertNotIn("java.util.Base64", pure_src)
+        self.assertIn("colgram_post_bot_vault_key", store)
+        self.assertIn("setChunkedStreamingMode(", client)
+        self.assertIn("setInstanceFollowRedirects(false)", client)
+        self.assertFalse(
+            any("ColgramHttp" in ln and not ln.lstrip().startswith(("*", "//")) for ln in client.splitlines()),
+            "ColgramBotApiClient must never call ColgramHttp",
+        )
+
+        self.assertIn("TLObject.FLAG_3", bridge)
+        self.assertIn("TLObject.FLAG_10", bridge)
+        self.assertIn("KeyboardButtonStyle", bridge)
+        self.assertIn("ColgramBotChatIdPolicy.resolveChatIds", bridge)
+
+        self.assertNotIn("ColgramAiOrbView", sheet)
+        self.assertNotIn("ColgramAiSheet", sheet)
+        self.assertIn("ColgramBuildFlags.KOLITI_ENABLED", sheet)
+        self.assertIn("ColgramGlobalOrbController", sheet)
+
+        self.assertIn("def apply(", pbp)
+        self.assertFalse(
+            any("ChatAttachAlert" in ln and not ln.lstrip().startswith("#")
+                for ln in pbp.split('"""', 2)[-1].splitlines()),
+            "post_buttons_patches.py must never touch ChatAttachAlert",
+        )
+        self.assertIn(r'params != null ? params.get(\"bot\") : null', pbp)
+
+        ap = _read(ROOT / "scripts/apply-patches.py")
+        self.assertIn("ColgramPostButtonsBridge.java", ap)
+        self.assertIn("ColgramPostButtonsSheet.java", ap)
+        self.assertIn("from post_buttons_patches import apply as inject_post_buttons_patches", ap)
+
+        csa = _read(ROOT / "scripts/templates/ColgramSettingsActivity.java")
+        self.assertIn("postButtonsRow", csa)
+        self.assertIn("ColgramPostButtonsSheet.showGlobalSetup(", csa)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.Toast;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -55,6 +54,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * ColgramFilesActivity — Unified "Бесконечное хранилище и файлы Colgram" browser.
@@ -83,7 +83,7 @@ public class ColgramFilesActivity extends BaseFragment {
     }
 
     private boolean pickMode;
-    private boolean destroyed;
+    private volatile boolean destroyed;
     private long lastTapMs;
 
     private RecyclerListView listView;
@@ -142,6 +142,30 @@ public class ColgramFilesActivity extends BaseFragment {
         super.onFragmentDestroy();
     }
 
+    private boolean safeBgExecute(Runnable task) {
+        if (destroyed || bgExecutor.isShutdown()) {
+            return false;
+        }
+        try {
+            bgExecutor.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
+    private boolean safeImportExecute(Runnable task) {
+        if (destroyed || IMPORT_EXECUTOR.isShutdown()) {
+            return false;
+        }
+        try {
+            IMPORT_EXECUTOR.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
     @Override
     public boolean onBackPressed(boolean invoked) {
         if (currentDir != null && sandboxRoot != null && !sameDir(currentDir, sandboxRoot)) {
@@ -174,7 +198,7 @@ public class ColgramFilesActivity extends BaseFragment {
             applyFilter();
             return;
         }
-        bgExecutor.execute(() -> {
+        safeBgExecute(() -> {
             final List<File> scannedAll = new ArrayList<>();
             final List<File> dirSnapshot = new ArrayList<>();
             File[] children = dir.listFiles();
@@ -472,7 +496,7 @@ public class ColgramFilesActivity extends BaseFragment {
                 "Запущен 3-фазный оптимизатор хранилища",
                 R.drawable.msg_clearcache,
                 ColgramMenuChrome.COLOR_CYAN);
-        bgExecutor.execute(() -> {
+        safeBgExecute(() -> {
             ColgramStorageCapEnforcer.EnforcementReport rep =
                     ColgramStorageCapEnforcer.runManualOptimizationNow(appCtx);
             final long savedTotal = rep.phaseAReclaimedBytes
@@ -511,8 +535,8 @@ public class ColgramFilesActivity extends BaseFragment {
         if (act == null) return;
         UserConfig uc = getUserConfig();
         if (uc == null || !uc.isClientActivated() || uc.getClientUserId() == 0L) {
-            Toast.makeText(act, "Войдите в аккаунт для облачного хранилища в Избранном",
-                    Toast.LENGTH_SHORT).show();
+            ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                    "Войдите в аккаунт для облачного хранилища в Избранном", true);
             return;
         }
         Bundle args = new Bundle();
@@ -541,7 +565,7 @@ public class ColgramFilesActivity extends BaseFragment {
                     final String name = raw.replaceAll("[\\\\/:*?\"<>|]", "_");
                     final File dir = currentDir;
                     if (name.isEmpty() || dir == null) return;
-                    IMPORT_EXECUTOR.execute(() -> {
+                    safeImportExecute(() -> {
                         File sub = new File(dir, name);
                         final boolean ok = sub.exists() || sub.mkdirs();
                         AndroidUtilities.runOnUIThread(() -> {
@@ -658,8 +682,8 @@ public class ColgramFilesActivity extends BaseFragment {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 act.startActivity(intent);
             } catch (Throwable t) {
-                Toast.makeText(act, "Нет приложения, чем открыть этот файл",
-                        Toast.LENGTH_SHORT).show();
+                ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                        "Нет приложения, чем открыть этот файл", true);
             }
         };
         if (safety.manualWarningRequired) {
@@ -682,7 +706,8 @@ public class ColgramFilesActivity extends BaseFragment {
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             getParentActivity().startActivity(Intent.createChooser(intent, "Отправить / сохранить файл"));
         } catch (Throwable t) {
-            Toast.makeText(getParentActivity(), "Не удалось поделиться файлом", Toast.LENGTH_SHORT).show();
+            ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                    "Не удалось поделиться файлом", true);
         }
     }
 
@@ -706,7 +731,7 @@ public class ColgramFilesActivity extends BaseFragment {
                     String raw = inputRaw == null ? "" : inputRaw.trim();
                     final String next = raw.replaceAll("[\\\\/:*?\"<>|]", "_");
                     if (next.isEmpty()) return;
-                    IMPORT_EXECUTOR.execute(() -> {
+                    safeImportExecute(() -> {
                         File dest = new File(file.getParentFile(), next);
                         final boolean ok = !dest.exists() && file.renameTo(dest);
                         AndroidUtilities.runOnUIThread(() -> {
@@ -729,7 +754,7 @@ public class ColgramFilesActivity extends BaseFragment {
         Activity act = getParentActivity();
         final Context appCtx = act != null ? act.getApplicationContext() : ApplicationLoader.applicationContext;
         final File dirForStats = currentDir;
-        bgExecutor.execute(() -> {
+        safeBgExecute(() -> {
             boolean deleted = false;
             try {
                 deleted = file.delete();
@@ -755,7 +780,8 @@ public class ColgramFilesActivity extends BaseFragment {
                         listAdapter.notifyDataSetChanged();
                     }
                 } else if (appCtx != null) {
-                    Toast.makeText(appCtx, "Не удалось удалить файл", Toast.LENGTH_SHORT).show();
+                    ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                            "Не удалось удалить файл", true);
                 }
             });
         });
@@ -782,8 +808,8 @@ public class ColgramFilesActivity extends BaseFragment {
             getParentActivity().startActivityForResult(
                     Intent.createChooser(intent, "Выбрать файлы"), REQ_IMPORT);
         } catch (Throwable t) {
-            Toast.makeText(getParentActivity(), "Не удалось открыть выбор файлов",
-                    Toast.LENGTH_SHORT).show();
+            ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                    "Не удалось открыть выбор файлов", true);
         }
     }
 
@@ -806,7 +832,7 @@ public class ColgramFilesActivity extends BaseFragment {
         final File targetDir = currentDir != null ? currentDir : sandboxRoot;
         final Context appContext = act.getApplicationContext();
         if (targetDir == null) return;
-        IMPORT_EXECUTOR.execute(() -> {
+        safeImportExecute(() -> {
             int copied = 0;
             for (Uri uri : uris) {
                 if (copyInto(appContext, uri, targetDir)) copied++;
@@ -815,8 +841,8 @@ public class ColgramFilesActivity extends BaseFragment {
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed) return;
                 reload();
-                Toast.makeText(appContext, "Скопировано в хранилище Colgram: " + total,
-                        Toast.LENGTH_SHORT).show();
+                ColgramUiKit.showNotice(this, R.drawable.msg_check_s,
+                        "Скопировано в хранилище Colgram: " + total, false);
             });
         });
     }

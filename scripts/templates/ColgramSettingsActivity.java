@@ -26,6 +26,8 @@ import org.colgram.core.ColgramPremiumConfig;
 import org.colgram.core.ColgramRouteEpoch;
 import org.colgram.core.ColgramProxyDoctor;
 import org.colgram.core.ColgramProxyManager;
+import org.colgram.core.ColgramPostButtonsStore;
+import org.colgram.core.ColgramSessionHygiene;
 import org.colgram.core.ColgramSettingsBackup;
 import org.colgram.core.ColgramShieldConfig;
 import org.colgram.core.ColgramStorageSandbox;
@@ -67,6 +69,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int cloakingHeaderRow;
     private int cloakEnabledRow;
     private int cloakModelRow;
+    private int sessionHygieneRow;
     private int cloakingSectionRow;
 
     private int vaultHeaderRow;
@@ -188,6 +191,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int defenderRow;
     private int botRealtimeRow;
     private int botTestRow;
+    private int postButtonsRow;
     private String lastBotTestReport;
     private int pluginsRow;
     private int antiSpamRow;
@@ -234,6 +238,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         cloakingHeaderRow = rowCount++;
         cloakEnabledRow = rowCount++;
         cloakModelRow = rowCount++;
+        sessionHygieneRow = rowCount++;
         cloakingSectionRow = rowCount++;
 
         vaultHeaderRow = rowCount++;
@@ -311,6 +316,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         defenderRow = rowCount++;
         botRealtimeRow = rowCount++;
         botTestRow = rowCount++;
+        postButtonsRow = rowCount++;
         pluginsRow = rowCount++;
         antiSpamRow = rowCount++;
         antiPingBigGroupsRow = rowCount++;
@@ -465,6 +471,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
                 if (listAdapter != null && cloakModelRow >= 0) {
                     listAdapter.notifyItemChanged(cloakModelRow);
+                }
+                if (listAdapter != null && sessionHygieneRow >= 0) {
+                    listAdapter.notifyItemChanged(sessionHygieneRow);
                 }
                 promptRestartForCloakChange(val
                         ? "Маскировка включена. Перезапустите Colgram, чтобы Telegram-сессия сразу переподключилась с новым отпечатком устройства."
@@ -773,6 +782,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                             true
                     );
                 });
+            } else if (position == postButtonsRow) {
+                ColgramPostButtonsSheet.showGlobalSetup(this);
             }
         });
 
@@ -814,7 +825,8 @@ public class ColgramSettingsActivity extends BaseFragment {
     }
 
     private void refreshSettings() {
-        if (listAdapter != null && getParentActivity() != null) listAdapter.notifyDataSetChanged();
+        if (isFinishing() || listAdapter == null || getParentActivity() == null) return;
+        listAdapter.notifyDataSetChanged();
     }
 
     private void showSettingsBackupDialog() {
@@ -1237,6 +1249,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                     if (listAdapter != null && cloakModelRow >= 0) {
                         listAdapter.notifyItemChanged(cloakModelRow);
                     }
+                    if (listAdapter != null && sessionHygieneRow >= 0) {
+                        listAdapter.notifyItemChanged(sessionHygieneRow);
+                    }
                     promptRestartForCloakChange("Профиль устройства установлен: " + selectedModel + " (" + selectedSys
                             + ").\n\nПерезапустите Colgram сейчас, чтобы Telegram-серверы немедленно обновили модель и ОС сессии.");
                 }
@@ -1269,6 +1284,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     if (listAdapter != null) {
                         if (cloakEnabledRow >= 0) listAdapter.notifyItemChanged(cloakEnabledRow);
                         if (cloakModelRow >= 0) listAdapter.notifyItemChanged(cloakModelRow);
+                        if (sessionHygieneRow >= 0) listAdapter.notifyItemChanged(sessionHygieneRow);
                     }
                     promptRestartForCloakChange("Модель «" + model + "» сохранена. Перезапустите Colgram для обновления MTProto-сессии.");
                 },
@@ -1653,7 +1669,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
                    position == sandboxStorageRow || position == unlimitedMemoryRow || position == sandboxFilesRow || position == accountVaultRow || position == liveWallpaperRow || position == easterEggsRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
-                   position == defenderRow || position == botRealtimeRow || position == botTestRow || position == pluginsRow ||
+                   position == defenderRow || position == botRealtimeRow || position == botTestRow || position == postButtonsRow || position == pluginsRow ||
                    position == antiSpamRow || position == autoReplyRow || position == tempMailRow || position == versionsRow ||
                    position == cloudflareWarpRow || position == subscriptionRow || position == directConnectionRow
                    || position == publicProxyRow || position == subscriptionNodeRow || position == callsRow || position == browserRow
@@ -1674,7 +1690,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 position == networkHeaderRow || position == resourceHeaderRow || position == sandboxHeaderRow ||
                 position == botsHeaderRow) {
                 return 0; // HeaderCell
-            } else if (position == cloakModelRow || position == currentProxyRow
+            } else if (position == cloakModelRow || position == sessionHygieneRow || position == currentProxyRow
                     || position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow
                     || position == sandboxFilesRow || position == defenderRow || position == cacheSettingsRow
                     || position == directConnectionRow || position == publicProxyRow || position == cloudflareWarpRow
@@ -1684,7 +1700,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 return 7; // TextDetailSettingsCell (two-line wrap-safe layout)
             } else if (position == accountVaultRow || position == liveWallpaperRow || position == easterEggsRow
                     || position == batteryAutostartRow || position == settingsBackupRow
-                    || position == pluginsRow || position == botTestRow
+                    || position == pluginsRow || position == botTestRow || position == postButtonsRow
                     || position == antiSpamRow || position == autoReplyRow || position == tempMailRow || position == versionsRow
                     || position == dataSettingsRow) {
                 return 2; // TextSettingsCell
@@ -1788,6 +1804,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
                 case 1: {
                     TextCheckCell checkCell = (TextCheckCell) holder.itemView;
+                    checkCell.setColgramWrapTitle(false);
                     if (position == infiniteStorageRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_folders);
                         checkCell.setColgramWrapTitle(true);
@@ -1987,6 +2004,16 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_bots, ColgramMenuChrome.COLOR_INDIGO);
                         settingsCell.setTextAndValue("Проверка Bot API (имя и описание)",
                                 botTestSummary(), true);
+                    } else if (position == postButtonsRow) {
+                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_bots, ColgramMenuChrome.COLOR_VIOLET);
+                        ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.getGlobalBot(getContext());
+                        boolean ru = ColgramPostButtonsBridge.isRuLocale();
+                        String botVal = bot != null && bot.hasValidToken()
+                                ? bot.displayHandle()
+                                : (ru ? "настроить бота и пресеты" : "configure bot & presets");
+                        settingsCell.setTextAndValue(
+                                ru ? "Кнопки постов (каналы и боты)" : "Post Buttons (Channels & Bots)",
+                                botVal, true);
                     } else if (position == dataSettingsRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.settings_data, ColgramMenuChrome.COLOR_BLUE);
                         settingsCell.setTextAndValue("Экономия трафика и автозагрузка", "настроить", true);
@@ -2013,7 +2040,17 @@ public class ColgramSettingsActivity extends BaseFragment {
                     } else if (position == cloakModelRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Профиль устройства",
                                 ColgramCloak.getEffectiveDeviceModel() + " · " + ColgramCloak.getEffectiveSystemVersion(),
-                                R.drawable.settings_devices, ColgramMenuChrome.COLOR_VIOLET, false);
+                                R.drawable.settings_devices, ColgramMenuChrome.COLOR_VIOLET, true);
+                    } else if (position == sessionHygieneRow) {
+                        boolean ru = ColgramPostButtonsBridge.isRuLocale();
+                        ColgramMenuChrome.applyDetailIcon(detailCell,
+                                ru ? "Гигиена сессии и выход" : "Session Hygiene & Egress",
+                                ColgramSessionHygiene.getSettingsSummary(
+                                        ru,
+                                        ColgramConfig.isCloakEnabled(),
+                                        ColgramConfig.isMaxAnonymityEnabled(),
+                                        ColgramSessionHygiene.getActiveEgressMode()),
+                                R.drawable.outline_shield_check, ColgramMenuChrome.COLOR_INDIGO, false);
                     } else if (position == currentProxyRow) {
                         ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
                         // Automatic failover deliberately keeps Telegram's persisted proxy
@@ -2162,6 +2199,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                     View ch = listView.getChildAt(i);
                     if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
                         ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
+                    } else if (ch instanceof ColgramUiKit.LiveTelemetryCardView) {
+                        ((ColgramUiKit.LiveTelemetryCardView) ch).bindTheme();
                     }
                 }
             }

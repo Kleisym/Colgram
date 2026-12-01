@@ -251,12 +251,14 @@ public final class ColgramMediaDcAndProxyTest {
         check(ColgramProxyPolicy.compare(failed, quarantined, 1_000) < 0, "failed (tier 4) < quarantined (tier 5)");
 
         // 7. Track 1 channel-loading & IPv6/escape-hatch contracts
-        check(ColgramTelegramWsBridge.PREWARM_MEDIA_MAX_PER_BUCKET == 4,
-                "PREWARM_MEDIA_MAX_PER_BUCKET must be 4 for media DCs");
-        check(ColgramTelegramWsBridge.prewarmMaxFor(2, true) == 4,
-                "prewarmMaxFor media session must be 4");
-        check(ColgramTelegramWsBridge.prewarmMaxFor(2, false) == 3,
-                "prewarmMaxFor control session must remain 3");
+        check(ColgramTelegramWsBridge.PREWARM_MEDIA_MAX_PER_BUCKET == 1,
+                "PREWARM_MEDIA_MAX_PER_BUCKET must be 1 for session hygiene");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(2, true) == 1,
+                "prewarmMaxFor DC2 media session must be 1");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(2, false) == 1,
+                "prewarmMaxFor DC2 control session must be 1");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(1, false) == 0,
+                "non-DC2 prewarm budget must be 0 to prevent background connection fanout");
         List<ColgramTelegramWsBridge.EdgeEndpoint> ipv4OnlyCandidates =
                 ColgramTelegramWsBridge.buildCandidateEndpoints(
                         2, null, Collections.emptyMap(), Collections.emptySet(), true, false);

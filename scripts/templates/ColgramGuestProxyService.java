@@ -16,6 +16,7 @@ import android.os.SystemClock;
 import org.colgram.core.ColgramGuestProxyProbe;
 import org.colgram.core.ColgramProcess;
 import org.colgram.core.ColgramProxyPolicy;
+import org.colgram.core.ColgramSessionHygiene;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.NativeLoader;
 import java.io.File;
@@ -168,8 +169,11 @@ public final class ColgramGuestProxyService extends Service {
                     File cache = new File(getCacheDir(), account == 0 ? "guest-route-probe" : "guest-route-probe-" + account);
                     if (!cache.isDirectory() && !cache.mkdirs()) { finish(-1L, "TG_PROBE_UNAVAILABLE"); return; }
                     PackageInfo pkg = getPackageManager().getPackageInfo(getPackageName(), 0);
+                    String wireModel = ColgramSessionHygiene.buildRealDeviceModel(Build.MANUFACTURER, Build.MODEL);
+                    String wireSysVer = ColgramSessionHygiene.normalizeAndroidSystemVersion("SDK " + Build.VERSION.SDK_INT);
+                    String wireAppVer = ColgramSessionHygiene.formatWireAppVersion(pkg.versionName, pkg.versionCode);
                     ConnectionsManager.native_init(account, pkg.versionCode, TLRPC.LAYER, BuildVars.APP_ID,
-                            "Android", "SDK " + Build.VERSION.SDK_INT, pkg.versionName, "en", "en",
+                            wireModel, wireSysVer, wireAppVer, "en", "en",
                             cache.getAbsolutePath(), "", "", "", "", getPackageName(), 0,
                             0L, false, false, false, 1, 0);
                     initialized[account] = true;

@@ -1,13 +1,14 @@
 package org.colgram.core;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 
 /**
  * ColgramCloak — Hardware and OS identity spoofing layer.
- * Intercepts Telegram's MTProto initConnection call and injects
- * synthetic device parameters, preventing hardware fingerprinting.
+ * Intercepts Telegram's MTProto initConnection call and enforces strict Android wire
+ * format invariants via ColgramSessionHygiene.
  */
 public class ColgramCloak {
 
@@ -25,33 +26,52 @@ public class ColgramCloak {
         public DeviceProfile(String manufacturer, String model, String systemVersion, String appVersion, String langCode) {
             this.manufacturer = manufacturer;
             this.model = model;
-            this.systemVersion = systemVersion;
+            this.systemVersion = ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
             this.appVersion = appVersion;
             this.langCode = langCode;
         }
     }
 
-    // Curated list of common realistic profiles for randomized and selector cloaking
+    // Hardware-authentic Android Build.MANUFACTURER + Build.MODEL profiles with upstream "SDK <N>" format.
     private static final DeviceProfile[] PRESET_PROFILES = new DeviceProfile[] {
-        new DeviceProfile("Google", "Google Pixel 8 Pro", "SDK 34 (Android 14)", "12.10.6", "en"),
-        new DeviceProfile("Google", "Google Pixel 9 Pro", "SDK 35 (Android 15)", "12.10.6", "en"),
-        new DeviceProfile("samsung", "Samsung Galaxy S24 Ultra", "SDK 34 (Android 14)", "12.10.6", "en"),
-        new DeviceProfile("Xiaomi", "Xiaomi 14 Ultra", "SDK 34 (Android 14)", "12.10.6", "en"),
-        new DeviceProfile("Nothing", "Nothing Phone (2)", "SDK 34 (Android 14)", "12.10.6", "en"),
-        new DeviceProfile("OnePlus", "OnePlus 12", "SDK 34 (Android 14)", "12.10.6", "en"),
-        new DeviceProfile("Google", "Google Pixel 7a", "SDK 33 (Android 13)", "12.10.6", "en"),
-        new DeviceProfile("Sony", "Sony Xperia 1 V", "SDK 34 (Android 14)", "12.10.6", "en"),
-        new DeviceProfile("samsung", "Samsung Galaxy S25 Ultra", "SDK 35 (Android 15)", "12.10.6", "en")
+        new DeviceProfile("Google", "Google Pixel 8 Pro", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Google", "Google Pixel 9 Pro", "SDK 35", "12.10.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S928B", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Xiaomi", "Xiaomi 24030PN60G", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Nothing", "Nothing A065", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("OnePlus", "OnePlus CPH2581", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Google", "Google Pixel 7a", "SDK 33", "12.10.6", "en"),
+        new DeviceProfile("Sony", "Sony XQ-DQ72", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S938B", "SDK 35", "12.10.6", "en")
     };
+
+    private static final Map<String, String> LEGACY_MODEL_ALIASES = buildLegacyAliases();
+
+    private static Map<String, String> buildLegacyAliases() {
+        Map<String, String> m = new HashMap<>();
+        m.put("samsung galaxy s24 ultra", "samsung SM-S928B");
+        m.put("sm-s928b", "samsung SM-S928B");
+        m.put("samsung galaxy s25 ultra", "samsung SM-S938B");
+        m.put("sm-s938b", "samsung SM-S938B");
+        m.put("xiaomi 14 ultra", "Xiaomi 24030PN60G");
+        m.put("24030pn60g", "Xiaomi 24030PN60G");
+        m.put("nothing phone (2)", "Nothing A065");
+        m.put("a065", "Nothing A065");
+        m.put("oneplus 12", "OnePlus CPH2581");
+        m.put("cph2581", "OnePlus CPH2581");
+        m.put("sony xperia 1 v", "Sony XQ-DQ72");
+        m.put("xq-dq72", "Sony XQ-DQ72");
+        return m;
+    }
 
     private static String inferManufacturer(String model) {
         if (model == null) return "Google";
-        String lower = model.toLowerCase(java.util.Locale.US);
+        String lower = model.toLowerCase(Locale.US);
         if (lower.contains("samsung") || lower.startsWith("sm-")) return "samsung";
-        if (lower.contains("xiaomi") || lower.contains("redmi") || lower.contains("poco")) return "Xiaomi";
-        if (lower.contains("nothing")) return "Nothing";
-        if (lower.contains("oneplus")) return "OnePlus";
-        if (lower.contains("sony") || lower.contains("xperia")) return "Sony";
+        if (lower.contains("xiaomi") || lower.contains("redmi") || lower.contains("poco") || lower.contains("24030")) return "Xiaomi";
+        if (lower.contains("nothing") || lower.contains("a065")) return "Nothing";
+        if (lower.contains("oneplus") || lower.contains("cph2581")) return "OnePlus";
+        if (lower.contains("sony") || lower.contains("xperia") || lower.contains("xq-")) return "Sony";
         if (lower.contains("motorola") || lower.contains("moto")) return "motorola";
         return "Google";
     }
@@ -59,8 +79,10 @@ public class ColgramCloak {
     public static DeviceProfile findPresetForModel(String model) {
         if (model == null) return null;
         String needle = model.trim();
+        String alias = LEGACY_MODEL_ALIASES.get(needle.toLowerCase(Locale.US));
+        String resolved = alias != null ? alias : needle;
         for (DeviceProfile p : PRESET_PROFILES) {
-            if (p.model.equalsIgnoreCase(needle)) {
+            if (p.model.equalsIgnoreCase(resolved)) {
                 return p;
             }
         }
@@ -73,20 +95,22 @@ public class ColgramCloak {
             if (configuredSysVersion == null || configuredSysVersion.trim().isEmpty()) {
                 return preset.systemVersion;
             }
-            String sysLower = configuredSysVersion.toLowerCase(java.util.Locale.US);
+            String sysLower = configuredSysVersion.toLowerCase(Locale.US);
             if (sysLower.contains("ios")) {
                 return preset.systemVersion;
             }
-            if (preset.model.equalsIgnoreCase("Google Pixel 9 Pro") && sysLower.contains("android 14")) {
+            if ((preset.model.equalsIgnoreCase("Google Pixel 9 Pro")
+                    || preset.model.equalsIgnoreCase("samsung SM-S938B"))
+                    && sysLower.contains("android 14")) {
                 return preset.systemVersion;
             }
-            return configuredSysVersion;
+            return ColgramSessionHygiene.normalizeAndroidSystemVersion(configuredSysVersion);
         }
         if (configuredSysVersion == null || configuredSysVersion.trim().isEmpty()
-                || configuredSysVersion.toLowerCase(java.util.Locale.US).contains("ios")) {
-            return ColgramConfig.DEFAULT_SYSTEM_VERSION;
+                || configuredSysVersion.toLowerCase(Locale.US).contains("ios")) {
+            return ColgramSessionHygiene.normalizeAndroidSystemVersion(ColgramConfig.DEFAULT_SYSTEM_VERSION);
         }
-        return configuredSysVersion;
+        return ColgramSessionHygiene.normalizeAndroidSystemVersion(configuredSysVersion);
     }
 
     public static String getEffectiveDeviceModel() {
@@ -94,12 +118,14 @@ public class ColgramCloak {
         if (m == null || m.trim().isEmpty()) {
             return ColgramConfig.DEFAULT_MODEL;
         }
-        String lower = m.toLowerCase(java.util.Locale.US);
+        String trimmed = m.trim();
+        String lower = trimmed.toLowerCase(Locale.US);
         // Never send iOS/iPhone identifiers under Android APP_ID — fall back cleanly to coherent Android profile.
         if (lower.contains("iphone") || lower.contains("ipad") || lower.contains("ios")) {
             return ColgramConfig.DEFAULT_MODEL;
         }
-        return m.trim();
+        DeviceProfile preset = findPresetForModel(trimmed);
+        return preset != null ? preset.model : trimmed;
     }
 
     public static String getEffectiveSystemVersion() {
@@ -114,12 +140,8 @@ public class ColgramCloak {
 
     /**
      * Intercepts and transforms connection parameters before MTProto initialization.
-     *
-     * @param originalModel Telegram's detected Build.MODEL
-     * @param originalSysVersion Telegram's detected Build.VERSION.RELEASE
-     * @param originalAppVersion Current Telegram app version
-     * @param originalLang System locale
-     * @return Map containing spoofed parameters
+     * Always strips "-colgram.*" build suffixes (preserving "(versionCode)") and enforces
+     * upstream "SDK <N>" formatting even when spoofing is disabled.
      */
     public static Map<String, String> getCloakedConnectionParams(
             String originalModel,
@@ -128,11 +150,12 @@ public class ColgramCloak {
             String originalLang) {
 
         Map<String, String> params = new HashMap<>();
+        String cleanAppVersion = stripColgramSuffix(originalAppVersion);
 
         if (!ColgramConfig.isCloakEnabled()) {
             params.put("device_model", originalModel);
-            params.put("system_version", originalSysVersion);
-            params.put("app_version", originalAppVersion);
+            params.put("system_version", ColgramSessionHygiene.normalizeAndroidSystemVersion(originalSysVersion));
+            params.put("app_version", cleanAppVersion);
             params.put("lang_code", originalLang);
             params.put("system_lang_code", originalLang);
             return params;
@@ -146,11 +169,10 @@ public class ColgramCloak {
             lang = ColgramConfig.DEFAULT_LANG;
         }
 
-        String cloakedAppVersion = stripColgramSuffix(originalAppVersion);
         params.put("device_model", model);
         params.put("system_version", sysVersion);
         params.put("manufacturer", getEffectiveManufacturer());
-        params.put("app_version", cloakedAppVersion);
+        params.put("app_version", cleanAppVersion);
         params.put("lang_code", lang);
         params.put("system_lang_code", lang);
 
@@ -158,21 +180,11 @@ public class ColgramCloak {
     }
 
     /**
-     * Strips Colgram build suffix (e.g. "-colgram.2026...") so MTProto sees a vanilla app version.
+     * Strips Colgram build suffix (e.g. "-colgram.2026...") while preserving "(versionCode)"
+     * so MTProto sees a vanilla app version.
      */
     public static String stripColgramSuffix(String version) {
-        if (version == null) {
-            return "";
-        }
-        int idx = version.indexOf("-colgram.");
-        if (idx > 0) {
-            return version.substring(0, idx);
-        }
-        idx = version.indexOf("-colgram");
-        if (idx > 0) {
-            return version.substring(0, idx);
-        }
-        return version;
+        return ColgramSessionHygiene.stripColgramVersionPreservingBuild(version);
     }
 
     /**

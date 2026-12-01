@@ -230,8 +230,7 @@ public final class ColgramSecurityPolicy {
 
         if (appendTelegramBotTag) {
             String ver = (appVersionName == null || appVersionName.trim().isEmpty()) ? "12.10.6" : appVersionName.trim();
-            int colgramIdx = ver.indexOf("-colgram.");
-            if (colgramIdx > 0) ver = ver.substring(0, colgramIdx);
+            ver = ColgramSessionHygiene.stripColgramVersionPreservingBuild(ver);
             String perf = (perfClass == null || perfClass.trim().isEmpty()) ? "HIGH" : perfClass.trim();
             base = base + " Telegram-Android/" + ver + " (" + modelToken + "; Android " + androidVer + "; SDK " + sdkNum + "; " + perf + ")";
         }
@@ -244,6 +243,15 @@ public final class ColgramSecurityPolicy {
      * WebGL GPU renderer strings inside Mini Apps and in-app WebViews.
      */
     public static String buildWebViewSpoofJs(String spoofModel, String spoofSystemVersion, boolean cloakEnabled) {
+        return buildWebViewSpoofJs(spoofModel, spoofSystemVersion, cloakEnabled, ColgramConfig.isMaxAnonymityEnabled());
+    }
+
+    /** Overload allowing callers to control UTC timezone spoofing independently of device cloak. */
+    public static String buildWebViewSpoofJs(
+            String spoofModel,
+            String spoofSystemVersion,
+            boolean cloakEnabled,
+            boolean maskTimezoneUtc) {
         if (!cloakEnabled) return "";
         String model = (spoofModel == null || spoofModel.trim().isEmpty()) ? "Google Pixel 8 Pro" : spoofModel.trim();
         if (model.toLowerCase(Locale.US).contains("iphone")
@@ -254,6 +262,13 @@ public final class ColgramSecurityPolicy {
         String osVer = jsEscape(extractAndroidRelease(spoofSystemVersion));
         String platform = "Android";
         String navPlatform = "Linux armv8l";
+        String tzBlock = maskTimezoneUtc
+                ? "try{Date.prototype.getTimezoneOffset=function(){return 0;};"
+                  + "if(window.Intl&&Intl.DateTimeFormat&&Intl.DateTimeFormat.prototype&&Intl.DateTimeFormat.prototype.resolvedOptions){"
+                  + "var _origResolved=Intl.DateTimeFormat.prototype.resolvedOptions;"
+                  + "Intl.DateTimeFormat.prototype.resolvedOptions=function(){"
+                  + "var r=_origResolved.apply(this,arguments);if(r&&typeof r==='object')r.timeZone='UTC';return r;};}}catch(e){}"
+                : "";
         return "(function(){try{"
                 + "if(window.__colgramCloakApplied)return;window.__colgramCloakApplied=true;"
                 + "var m='" + escModel + "',pv='" + osVer + "',pl='" + platform + "';"
@@ -270,11 +285,7 @@ public final class ColgramSecurityPolicy {
                 + "if(k===37446)return 'ANGLE (ARM, Immortalis-G715, OpenGL ES 3.2)';"
                 + "return orig.apply(this,arguments);};};"
                 + "maskGl(window.WebGLRenderingContext);maskGl(window.WebGL2RenderingContext);"
-                + "try{Date.prototype.getTimezoneOffset=function(){return 0;};"
-                + "if(window.Intl&&Intl.DateTimeFormat&&Intl.DateTimeFormat.prototype&&Intl.DateTimeFormat.prototype.resolvedOptions){"
-                + "var _origResolved=Intl.DateTimeFormat.prototype.resolvedOptions;"
-                + "Intl.DateTimeFormat.prototype.resolvedOptions=function(){"
-                + "var r=_origResolved.apply(this,arguments);if(r&&typeof r==='object')r.timeZone='UTC';return r;};}}catch(e){}"
+                + tzBlock
                 + "try{var blockRtc=function(name){if(!(name in window))return;"
                 + "var BlockedRtc=function(){throw new DOMException('WebRTC disabled by Colgram privacy policy','SecurityError');};"
                 + "Object.defineProperty(window,name,{value:BlockedRtc,configurable:true,writable:false});};"
@@ -296,7 +307,14 @@ public final class ColgramSecurityPolicy {
     private static String extractAndroidRelease(String spoofSys) {
         if (spoofSys == null) return "14";
         Matcher m = Pattern.compile("Android\\s*(\\d+(?:\\.\\d+)?)", Pattern.CASE_INSENSITIVE).matcher(spoofSys);
-        return m.find() ? m.group(1) : "14";
+        if (m.find()) return m.group(1);
+        Matcher sdk = Pattern.compile("SDK\\s*(\\d+)", Pattern.CASE_INSENSITIVE).matcher(spoofSys);
+        if (sdk.find()) {
+            try {
+                return String.valueOf(ColgramSessionHygiene.sdkToAndroidRelease(Integer.parseInt(sdk.group(1))));
+            } catch (NumberFormatException ignored) {}
+        }
+        return "14";
     }
 
     private static String extractSdkInt(String spoofSys) {

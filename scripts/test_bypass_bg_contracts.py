@@ -142,8 +142,8 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("if (len > MAX_PACKET_BYTES)", send_bin)
         self.assertIn("writeFrameLocked(0x82, buf, off, len, flush);", send_bin)
         self.assertNotIn("0x80 : 0x00", send_bin)
-        self.assertIn("PREWARM_MAX_PER_BUCKET = 3;", ws)
-        self.assertIn("PREWARM_MEDIA_MAX_PER_BUCKET = 4;", ws)
+        self.assertIn("PREWARM_MAX_PER_BUCKET = 1;", ws)
+        self.assertIn("PREWARM_MEDIA_MAX_PER_BUCKET = 1;", ws)
         self.assertIn("DEFAULT_EDGE_DEPRIORITIZE_TTL_MS = 8_000L;", ws)
         self.assertIn("DC135_DEAD_COOLDOWN_MS = 2_000L;", ws)
         self.assertIn("DC135_MAX_BACKOFF_MS = 4_000L;", ws)
@@ -154,8 +154,8 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("if (tried >= 1 || System.currentTimeMillis() + 600L >= deadlineMs) break;", dial_fresh)
         self.assertIn("public static Obfuscated2FrameSplitter create(byte[] initBuf, int initLen, int dcId,\n"
                       "                                                      boolean forcePatchDc)", ws)
-        self.assertIn("PREWARM_TTL_MS = 38_000L;", ws)
-        self.assertIn("PREWARM_REFRESH_MS = 28_000L;", ws)
+        self.assertIn("PREWARM_TTL_MS = 75_000L;", ws)
+        self.assertIn("PREWARM_REFRESH_MS = 60_000L;", ws)
         self.assertIn("maintainForegroundPrewarmIfNeeded(", ws)
         self.assertIn("replenishPrewarmedAsync(normDc, media, 1);", extract_method(ws, "public static void maintainForegroundPrewarmIfNeeded("))
         self.assertIn("wrapBufferedOutput(", ws)
@@ -403,12 +403,12 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
                 "                        && !org.colgram.core.ColgramDpiBypass.isBound()",
                 cm,
             )
+            self.assertNotIn('installer = "com.android.vending";', cm)
             self.assertIn(
-                '        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {\n'
-                '            installer = "com.android.vending";\n'
-                '        }\n'
-                '        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {\n'
-                '            installer = "com.android.vending";\n'
+                "        regId = org.colgram.core.ColgramSessionHygiene.sanitizeDeviceToken(regId);\n"
+                "        systemVersion = org.colgram.core.ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);\n"
+                "        appVersion = org.colgram.core.ColgramSessionHygiene.stripColgramVersionPreservingBuild(appVersion);\n"
+                "        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {\n"
                 '            packageId = "org.telegram.messenger";',
                 cm,
             )
@@ -769,9 +769,20 @@ public class ImageLoader {
             ae_end = ae_src.index("        private void putToStorage(")
             ae_path.write_text(ae_src[:ae_start] + ae_010_full + ae_src[ae_end:], encoding="utf-8", newline="\n")
 
-            # Reset ConnectionsManager.java native_init cloak block to apply-patches.py baseline
+            # Reset ConnectionsManager.java native_init cloak block to 010 baseline
             cm_path = tmp_path / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java"
             cm_src = read_text(cm_path).replace("\r\n", "\n")
+            cm_cloak_new = """        regId = org.colgram.core.ColgramSessionHygiene.sanitizeDeviceToken(regId);
+        systemVersion = org.colgram.core.ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
+        appVersion = org.colgram.core.ColgramSessionHygiene.stripColgramVersionPreservingBuild(appVersion);
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            packageId = "org.telegram.messenger";
+            if (!enablePushConnection) {
+                regId = "";
+            }
+            cFingerprint = "";
+            timezoneOffset = 0;
+        }"""
             cm_cloak_max = """        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
             installer = "com.android.vending";
         }
@@ -796,8 +807,8 @@ public class ImageLoader {
             cm_cloak_010 = """        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
             installer = "com.android.vending";
         }"""
-            matched_cm = cm_cloak_max if cm_cloak_max in cm_src else cm_cloak_cur
-            self.assertIn(matched_cm, cm_src)
+            matched_cm = next((cand for cand in (cm_cloak_new, cm_cloak_max, cm_cloak_cur) if cand in cm_src), None)
+            self.assertIsNotNone(matched_cm)
             cm_path.write_text(cm_src.replace(matched_cm, cm_cloak_010, 1), encoding="utf-8", newline="\n")
 
             ap.PATCH_MISSES.clear()

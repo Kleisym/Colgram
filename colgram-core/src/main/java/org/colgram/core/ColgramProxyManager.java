@@ -4328,7 +4328,7 @@ public static void reportProxyFailure() {
                     java.io.OutputStream out = ssl.getOutputStream();
                     String req = "GET " + file + " HTTP/1.1\r\n"
                             + "Host: " + host + "\r\n"
-                            + "User-Agent: " + ColgramPolymorphicStealth.pickBrowserUserAgent() + "\r\n"
+                            + "User-Agent: " + ColgramSessionHygiene.getStableAndroidWebUa() + "\r\n"
                             + "Accept-Encoding: identity\r\n"
                             + "Connection: close\r\n\r\n";
                     out.write(req.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
@@ -4472,7 +4472,7 @@ public static void reportProxyFailure() {
             connection.setConnectTimeout(timeoutMs);
             connection.setReadTimeout(timeoutMs);
             connection.setRequestProperty("Host", host);
-            connection.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+            connection.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
             connection.setRequestProperty("Accept-Encoding", "identity");
             if (useSniSplit) {
                 try {
@@ -4953,7 +4953,10 @@ public static void reportProxyFailure() {
     }
 
     private static boolean backgroundRelayOrProxyWorkNeeded(boolean manual) {
-        if (manual || scheduledCatalogCheck != null || manualCatalogScanRequested) return true;
+        if (manual || manualCatalogScanRequested) return true;
+        // Gate unprompted background :guest_proxy scraping/probing behind explicit opt-in.
+        if (!ColgramConfig.isAutoProxyEnabled()) return false;
+        if (scheduledCatalogCheck != null) return true;
         if (!ColgramUiBridge.isAppInForeground()) return false;
         // Hard thermal/battery cooldown after ANY automatic cycle (10m Wi-Fi / 20m cellular),
         // even if fewer than 5 proxies passed — never spin the LTE modem & CPU endlessly!
@@ -4970,6 +4973,9 @@ public static void reportProxyFailure() {
     }
 
     private static boolean catalogChecksAllowed() {
+        if (!manualCatalogScanRequested && !ColgramConfig.isAutoProxyEnabled()) {
+            return false;
+        }
         if (!ColgramUiBridge.isAppInForeground() && !manualCatalogScanRequested) {
             if (scheduledCatalogCheck == null) return false;
             if (ColgramDpiBypass.isBound() && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {

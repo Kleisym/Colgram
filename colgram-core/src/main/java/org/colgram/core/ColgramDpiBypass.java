@@ -516,6 +516,7 @@ public class ColgramDpiBypass {
         l3WhitelistCheckedAt = 0L;
         strictL3WhitelistDetected = false;
         strictL3ZeroRelaysSinceMs = 0L;
+        ColgramSessionHygiene.resetEgressForNetworkChange();
     }
 
     static void clearPinnedTelegramL3Relay() {
@@ -697,6 +698,8 @@ public class ColgramDpiBypass {
         pinnedTelegramL3Relay = null;
         l3RawMtprotoSilentStreak.set(0);
         l3RelayPenaltyUntil.clear();
+        ColgramSessionHygiene.recordEgressMode(
+                ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS, "direct-layer1");
     }
 
     static void setStrictL3WhitelistForTest(boolean detected) {
@@ -1797,7 +1800,11 @@ public class ColgramDpiBypass {
             boolean triedL3Race = false;
             android.net.VpnService activeProtVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
             ColgramDohResolver.SocketProtector l3Protector = activeProtVpn != null ? activeProtVpn::protect : null;
-            boolean l3Eligible = !overlayActive && isEligibleForL3RelayCascade(destHost, destPort);
+            boolean isTelegramTarget = (normSignedDc > 0) || isTelegramDcIp(destHost);
+            boolean allowTelegramL3 = ColgramSessionHygiene.shouldAllowL3RelayFallback(
+                    isTelegramTarget, strictL3WhitelistDetected, ColgramConfig.isAutoProxyEnabled());
+            boolean l3Eligible = !overlayActive && isEligibleForL3RelayCascade(destHost, destPort)
+                    && (!isTelegramTarget || allowTelegramL3);
             boolean hasUsableRelaysNow = false;
             if (l3Eligible) {
                 try {
@@ -1812,21 +1819,50 @@ public class ColgramDpiBypass {
             final long startEpoch = currentNetworkEpoch();
 
             // When strict L3-whitelist blocking is already detected AND reachable L3 relays exist,
-            // race Layer-2 L3-relay cascade alongside a 900ms direct SYN recovery probe.
+            // keep all Telegram DCs on the single pinned L3 exit IP (no per-socket direct-vs-L3 race
+            // inside the 60s hysteresis window or while sessions are active); otherwise race Layer 2
+            // alongside the 900ms direct recovery probe.
             if (strictL3ActiveWithRelays && l3Eligible
                     && (call == null || (call.systemWide && isTelegramDcIp(destHost)))) {
                 triedL3Race = true;
-                L3RaceResult raced = raceLayer2WithFastDirectProbe(destHost, destPort,
-                        call == null && wsCapableDest, isMedia, l3Protector);
-                if (raced.wsSession != null) {
-                    wsSession = raced.wsSession;
-                    wsViaL3Relay = raced.viaL3Relay;
-                } else if (raced.socket != null) {
-                    if (call == null || call.track(raced.socket)) {
-                        targetSocket = raced.socket;
-                        viaL3Relay = raced.viaL3Relay;
-                    } else {
-                        closeQuietly(raced.socket);
+                boolean allowRace = !isTelegramTarget || ColgramSessionHygiene.shouldRaceDirectAgainstL3Relay(
+                        ColgramSessionHygiene.getActiveEgressMode(),
+                        ColgramSessionHygiene.getEgressEnteredAtMs(),
+                        System.currentTimeMillis(),
+                        ACTIVE_SESSIONS.size());
+                if (!allowRace) {
+                    if (call == null && wsCapableDest && l3RawMtprotoSilentStreak.get() > 0) {
+                        wsSession = dialWssViaL3RelayCascade(destHost, destPort, isMedia, l3Protector);
+                        if (wsSession != null) wsViaL3Relay = true;
+                    }
+                    if (wsSession == null) {
+                        Socket l3Sock = connectViaL3RelayCascade(destHost, destPort, l3RelayTimeoutMs(), l3Protector);
+                        if (l3Sock != null) {
+                            if (call == null || call.track(l3Sock)) {
+                                targetSocket = l3Sock;
+                                viaL3Relay = true;
+                            } else {
+                                closeQuietly(l3Sock);
+                            }
+                        }
+                    }
+                    if (call == null && targetSocket == null && wsSession == null && wsCapableDest) {
+                        wsSession = dialWssViaL3RelayCascade(destHost, destPort, isMedia, l3Protector);
+                        if (wsSession != null) wsViaL3Relay = true;
+                    }
+                } else {
+                    L3RaceResult raced = raceLayer2WithFastDirectProbe(destHost, destPort,
+                            call == null && wsCapableDest, isMedia, l3Protector);
+                    if (raced.wsSession != null) {
+                        wsSession = raced.wsSession;
+                        wsViaL3Relay = raced.viaL3Relay;
+                    } else if (raced.socket != null) {
+                        if (call == null || call.track(raced.socket)) {
+                            targetSocket = raced.socket;
+                            viaL3Relay = raced.viaL3Relay;
+                        } else {
+                            closeQuietly(raced.socket);
+                        }
                     }
                 }
             }
@@ -1982,6 +2018,7 @@ public class ColgramDpiBypass {
                 }
             }
             if (call == null && targetSocket == null && wsSession == null && ColgramConfig.isAutoProxyEnabled()
+                    && (!isTelegramTarget || allowTelegramL3)
                     && ColgramProxyManager.hasReachableRelays()) {
                 // The listener is a local gateway, not a dead end. Direct dial and remap
                 // alternatives both refused: hand the connection to a reachable relay front.
@@ -2817,6 +2854,10 @@ public class ColgramDpiBypass {
     private static void recordL3RelaySuccess(ColgramProxyChain.Relay relay, String targetHost, int targetPort) {
         lastL3RelaySuccessAt = safeElapsedRealtime();
         activeL3RelayLabel = relay.host + ":" + relay.port;
+        if (isTelegramDcIp(targetHost)) {
+            ColgramSessionHygiene.recordEgressMode(
+                    ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, activeL3RelayLabel);
+        }
         safeLogI("L3_RELAY_CASCADE_OK relay=" + activeL3RelayLabel
                 + " mode=" + (relay.socks ? "socks5" : "http-connect")
                 + " target=" + targetHost + ":" + targetPort);

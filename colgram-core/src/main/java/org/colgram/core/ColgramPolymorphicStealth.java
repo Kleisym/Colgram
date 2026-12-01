@@ -62,27 +62,7 @@ public final class ColgramPolymorphicStealth {
             "dns-shop.ru"
     };
 
-    private static final String[] BROWSER_USER_AGENTS = {
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Linux; Android 14; 23127PN0CG) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Linux; Android 15; SM-S931B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 YaBrowser/25.2.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Linux; Android 15; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 YaBrowser/25.4.0.0 Mobile Safari/537.36",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Edg/135.0.0.0"
-    };
-
-    private static final String[] ACCEPT_LANGUAGES = {
-            "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-            "ru,en;q=0.9,en-US;q=0.8",
-            "ru-RU,ru;q=0.95,en;q=0.8",
-            "en-US,en;q=0.9,ru;q=0.8"
-    };
+    private static final String DEFAULT_ACCEPT_LANGUAGE = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7";
 
     private static final String[] FAKE_HTTP_PATHS = {
             "/",
@@ -241,8 +221,9 @@ public final class ColgramPolymorphicStealth {
         return cand;
     }
 
+    /** Returns ONE stable process-wide Android Mobile Chrome UA (no rotating desktop/Edge UAs). */
     public static String pickBrowserUserAgent() {
-        return BROWSER_USER_AGENTS[nextInt(0, BROWSER_USER_AGENTS.length)];
+        return ColgramSessionHygiene.getStableAndroidWebUa();
     }
 
     public static int getBenignSniCount() {
@@ -284,6 +265,10 @@ public final class ColgramPolymorphicStealth {
         return false;
     }
 
+    /**
+     * Builds a deterministic standard Chromium WebSocket upgrade handshake using the process-wide
+     * stable Android Mobile Chrome User-Agent and fixed Chromium header ordering.
+     */
     public static String buildPolymorphicWsUpgradeRequest(String wssHost, String secWebSocketKey) {
         WS_UPGRADES_BUILT.incrementAndGet();
         String host = (wssHost == null || wssHost.trim().isEmpty()) ? "kws2.web.telegram.org" : wssHost.trim();
@@ -291,33 +276,20 @@ public final class ColgramPolymorphicStealth {
                 ? "dGhlIHNhbXBsZSBub25jZQ=="
                 : secWebSocketKey.trim();
 
-        List<String> headers = new ArrayList<>(12);
-        headers.add("Connection: Upgrade");
-        headers.add("Upgrade: websocket");
-        headers.add("Sec-WebSocket-Key: " + key);
-        headers.add("Sec-WebSocket-Version: 13");
-        headers.add("Sec-WebSocket-Protocol: binary");
-        headers.add("Origin: https://web.telegram.org");
-        headers.add("User-Agent: " + pickBrowserUserAgent());
-
-        if (nextInt(0, 2) == 0) headers.add("Pragma: no-cache");
-        if (nextInt(0, 2) == 0) headers.add("Cache-Control: no-cache");
-        if (nextInt(0, 4) != 0) headers.add("Accept-Language: " + ACCEPT_LANGUAGES[nextInt(0, ACCEPT_LANGUAGES.length)]);
-        if (nextInt(0, 3) != 0) {
-            headers.add("Accept-Encoding: gzip, deflate, br" + (nextInt(0, 2) == 0 ? ", zstd" : ""));
-        }
-
-        for (int i = headers.size() - 1; i > 0; i--) {
-            int j = nextInt(0, i + 1);
-            Collections.swap(headers, i, j);
-        }
-
         StringBuilder sb = new StringBuilder(512);
         sb.append("GET /apiws HTTP/1.1\r\n");
         sb.append("Host: ").append(host).append("\r\n");
-        for (int i = 0; i < headers.size(); i++) {
-            sb.append(headers.get(i)).append("\r\n");
-        }
+        sb.append("Connection: Upgrade\r\n");
+        sb.append("Pragma: no-cache\r\n");
+        sb.append("Cache-Control: no-cache\r\n");
+        sb.append("User-Agent: ").append(pickBrowserUserAgent()).append("\r\n");
+        sb.append("Upgrade: websocket\r\n");
+        sb.append("Origin: https://web.telegram.org\r\n");
+        sb.append("Sec-WebSocket-Version: 13\r\n");
+        sb.append("Accept-Encoding: gzip, deflate, br\r\n");
+        sb.append("Accept-Language: ").append(DEFAULT_ACCEPT_LANGUAGE).append("\r\n");
+        sb.append("Sec-WebSocket-Key: ").append(key).append("\r\n");
+        sb.append("Sec-WebSocket-Protocol: binary\r\n");
         sb.append("\r\n");
         return sb.toString();
     }
@@ -687,7 +659,7 @@ public final class ColgramPolymorphicStealth {
         headers.add("Host: " + targetHost);
         headers.add("User-Agent: " + pickBrowserUserAgent());
         headers.add("Accept: */*");
-        headers.add("Accept-Language: " + ACCEPT_LANGUAGES[nextInt(0, ACCEPT_LANGUAGES.length)]);
+        headers.add("Accept-Language: " + DEFAULT_ACCEPT_LANGUAGE);
         headers.add("Connection: keep-alive");
 
         for (int i = headers.size() - 1; i > 1; i--) {

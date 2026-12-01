@@ -106,6 +106,8 @@ jobs:
         env:
           COLGRAM_KOLITI: "0"
           COLGRAM_BUILD_STAMP: "ci${{ github.run_number }}"
+          COLGRAM_API_ID: ${{ secrets.COLGRAM_API_ID }}
+          COLGRAM_API_HASH: ${{ secrets.COLGRAM_API_HASH }}
         run: |
           python3 scripts/apply-patches.py Telegram-Src --no-koliti
           python3 scripts/verify-privacy.py Telegram-Src
@@ -221,6 +223,8 @@ jobs:
         env:
           COLGRAM_KOLITI: "1"
           COLGRAM_BUILD_STAMP: "ci${{ github.run_number }}"
+          COLGRAM_API_ID: ${{ secrets.COLGRAM_API_ID }}
+          COLGRAM_API_HASH: ${{ secrets.COLGRAM_API_HASH }}
         run: |
           set -euo pipefail
           rm -rf Telegram-Src/TMessagesProj_AppStandalone/build Telegram-Src/colgram-core/build

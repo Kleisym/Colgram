@@ -1,12 +1,14 @@
 package org.telegram.ui;
 
 import android.content.Context;
+import android.content.DialogInterface;
 import android.graphics.Bitmap;
-import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -16,7 +18,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import com.google.zxing.EncodeHintType;
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
@@ -28,9 +29,10 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.TelegramQRCodeWriter;
 import org.telegram.messenger.Utilities;
-import android.os.Bundle;
 import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.SerializedData;
+import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.ui.ActionBar.BottomSheet;
@@ -45,10 +47,12 @@ import java.util.HashMap;
  * ColgramQRLoginBottomSheet — Native Telegram QR Code Login
  *
  * Implements MTProto auth.exportLoginToken / updateLoginToken / importLoginToken flow.
- * Allows instant, 100% free login by scanning QR with any active Telegram session
- * (Settings -> Devices -> Link Desktop Device), bypassing SMS fees.
+ * Relies on TL_updateLoginToken push, single expiry refresh, and debounced manual checks
+ * (no background polling loop).
  */
 public class ColgramQRLoginBottomSheet {
+
+    private static final long MANUAL_CHECK_DEBOUNCE_MS = 3000L;
 
     private static final Handler handler = new Handler(Looper.getMainLooper());
     private static ColgramQRLoginBottomSheet activeInstance = null;
@@ -60,14 +64,25 @@ public class ColgramQRLoginBottomSheet {
     private final RadialProgressView progressView;
     private final TextView statusText;
     private final boolean isRu;
+    private final ArrayList<Integer> activeRequestIds = new ArrayList<>();
 
     private Runnable refreshRunnable = null;
     private boolean isDismissed = false;
+    private boolean scanInFlight = false;
+    private long lastManualCheckMs = 0L;
+    private int qrRenderGen = 0;
     private byte[] currentToken = null;
 
     public static void show(final LoginActivity activity, final int currentAccount) {
-        if (activity == null || activity.getParentActivity() == null) return;
+        if (activity == null || activity.getParentActivity() == null || activity.isFinishing()) return;
         final Context context = activity.getParentActivity();
+
+        if (activeInstance != null) {
+            try {
+                activeInstance.bottomSheet.dismiss();
+            } catch (Throwable ignored) {}
+            activeInstance.cleanupOnDismiss();
+        }
 
         final boolean isRu = LocaleController.getInstance().getCurrentLocaleInfo() != null
                 && "ru".equalsIgnoreCase(LocaleController.getInstance().getCurrentLocaleInfo().shortName);
@@ -155,7 +170,7 @@ public class ColgramQRLoginBottomSheet {
         statusText.setGravity(Gravity.CENTER_HORIZONTAL);
         container.addView(statusText, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-        // Check button (manual fallback — automatic confirmation runs silently in background)
+        // Check button (debounced manual fallback — primary trigger is TL_updateLoginToken push)
         final LinearLayout checkBtn = new LinearLayout(context);
         checkBtn.setOrientation(LinearLayout.HORIZONTAL);
         checkBtn.setGravity(Gravity.CENTER);
@@ -201,57 +216,63 @@ public class ColgramQRLoginBottomSheet {
                 activity, currentAccount, bottomSheet, qrImageView, progressView, statusText, isRu);
         activeInstance = instance;
 
-        // Refresh button is a manual fallback — automatic confirmation runs silently without blanking QR.
-        checkBtn.setOnClickListener(v -> instance.onTokenScanned(false));
+        checkBtn.setOnClickListener(v -> {
+            long now = SystemClock.uptimeMillis();
+            if (now - instance.lastManualCheckMs < MANUAL_CHECK_DEBOUNCE_MS || instance.scanInFlight) {
+                return;
+            }
+            instance.lastManualCheckMs = now;
+            instance.onTokenScanned(false);
+        });
         cancelBtn.setOnClickListener(v -> bottomSheet.dismiss());
 
-        bottomSheet.setOnDismissListener(dialog -> {
-            instance.isDismissed = true;
-            instance.cancelRefresh();
-            instance.stopAutoConfirm();
-            if (activeInstance == instance) {
-                activeInstance = null;
-            }
-        });
-
-        bottomSheet.show();
-
-        // Start MTProto QR Export Flow (single call, no rapid polling)
-        instance.startQrExport();
-
-        // Automatic confirmation: poll the token status in the background so the user
-        // never has to tap anything after scanning. The server push (updateLoginToken)
-        // is the primary trigger; this poller is the safety net when push is delayed
-        // or filtered by the proxy.
-        instance.startAutoConfirm();
-    }
-
-    private Runnable autoConfirmRunnable = null;
-    private int autoConfirmAttempts = 0;
-
-    private void startAutoConfirm() {
-        stopAutoConfirm();
-        autoConfirmAttempts = 0;
-        autoConfirmRunnable = () -> {
-            if (isDismissed || activity == null || activity.getParentActivity() == null || activity.getParentActivity().isFinishing()) {
-                return;
-            }
-            autoConfirmAttempts++;
-            // Give up after ~2 minutes of polling to avoid battery drain.
-            if (autoConfirmAttempts > 24) {
-                return;
-            }
-            onTokenScanned(true);
-            handler.postDelayed(autoConfirmRunnable, 5000L);
-        };
-        handler.postDelayed(autoConfirmRunnable, 5000L);
-    }
-
-    private void stopAutoConfirm() {
-        if (autoConfirmRunnable != null) {
-            handler.removeCallbacks(autoConfirmRunnable);
-            autoConfirmRunnable = null;
+        final DialogInterface.OnDismissListener onDismiss = dialog -> instance.cleanupOnDismiss();
+        if (activity.showDialog(bottomSheet, true, onDismiss) == null) {
+            instance.cleanupOnDismiss();
+            return;
         }
+
+        // Start MTProto QR Export Flow (push + expiry refresh only; no polling storm)
+        instance.startQrExport();
+    }
+
+    private void cleanupOnDismiss() {
+        isDismissed = true;
+        scanInFlight = false;
+        cancelRefresh();
+        cancelActiveRequests();
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+    }
+
+    private void sendTrackedRequest(TLObject req, RequestDelegate callback, int flags) {
+        if (isDismissed || activity == null) return;
+        final int[] reqBox = new int[1];
+        final ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
+        int reqId = cm.sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (reqBox[0] != 0) {
+                activeRequestIds.remove(Integer.valueOf(reqBox[0]));
+            }
+            callback.run(response, error);
+        }), flags);
+        reqBox[0] = reqId;
+        if (reqId != 0) {
+            activeRequestIds.add(reqId);
+            cm.bindRequestToGuid(reqId, activity.getClassGuid());
+        }
+    }
+
+    private void cancelActiveRequests() {
+        if (activeRequestIds.isEmpty()) return;
+        ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
+        for (int i = 0; i < activeRequestIds.size(); i++) {
+            int reqId = activeRequestIds.get(i);
+            if (reqId != 0) {
+                cm.cancelRequest(reqId, true);
+            }
+        }
+        activeRequestIds.clear();
     }
 
     /**
@@ -259,7 +280,8 @@ public class ColgramQRLoginBottomSheet {
      */
     public static void onLoginTokenUpdate(final int account) {
         AndroidUtilities.runOnUIThread(() -> {
-            if (activeInstance != null && !activeInstance.isDismissed && activeInstance.currentAccount == account) {
+            if (activeInstance != null && !activeInstance.isDismissed
+                    && activeInstance.currentAccount == account && !activeInstance.scanInFlight) {
                 activeInstance.onTokenScanned(false);
             }
         });
@@ -277,6 +299,11 @@ public class ColgramQRLoginBottomSheet {
         this.isRu = isRu;
     }
 
+    private boolean isHostAlive() {
+        return !isDismissed && activity != null && !activity.isFinishing()
+                && activity.getParentActivity() != null && !activity.getParentActivity().isFinishing();
+    }
+
     private void showSpinner() {
         progressView.animate().cancel();
         progressView.setAlpha(1f);
@@ -284,7 +311,7 @@ public class ColgramQRLoginBottomSheet {
     }
 
     private void startQrExport() {
-        if (isDismissed || activity.getParentActivity() == null || activity.getParentActivity().isFinishing()) return;
+        if (!isHostAlive()) return;
 
         if (qrImageView.getDrawable() == null) {
             showSpinner();
@@ -299,8 +326,8 @@ public class ColgramQRLoginBottomSheet {
                 | ConnectionsManager.RequestFlagFailOnServerErrors
                 | ConnectionsManager.RequestFlagWithoutLogin;
 
-        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
-            if (isDismissed || activity.getParentActivity() == null || activity.getParentActivity().isFinishing()) return;
+        sendTrackedRequest(req, (response, error) -> {
+            if (!isHostAlive()) return;
 
             if (error == null && response != null) {
                 if (response instanceof TLRPC.TL_auth_loginToken) {
@@ -313,7 +340,6 @@ public class ColgramQRLoginBottomSheet {
                         generateAndDisplayQR(qrUri, qrImageView.getDrawable() == null);
                         statusText.setText(isRu ? "Наведите камеру Telegram на QR-код" : "Scan QR code with Telegram camera");
 
-                        // Calculate validity time (default ~30s), refresh ONLY when expired
                         int waitSec = tokenObj.expires - ConnectionsManager.getInstance(currentAccount).getCurrentTime();
                         if (waitSec <= 5 || waitSec > 60) waitSec = 30;
                         scheduleRefresh((long) waitSec * 1000L);
@@ -329,14 +355,15 @@ public class ColgramQRLoginBottomSheet {
                 statusText.setText(isRu ? "Ошибка запроса: " + err : "Request error: " + err);
                 progressView.setVisibility(View.GONE);
                 if (!isDismissed) {
-                    scheduleRefresh(5000L);
+                    scheduleRefresh(15000L);
                 }
             }
-        }), flags);
+        }, flags);
     }
 
     private void onTokenScanned(final boolean silent) {
-        if (isDismissed || activity == null || activity.getParentActivity() == null || activity.getParentActivity().isFinishing()) return;
+        if (!isHostAlive() || scanInFlight) return;
+        scanInFlight = true;
 
         if (!silent) {
             statusText.setText(isRu ? "Подтверждение авторизации..." : "Confirming authorization...");
@@ -352,8 +379,9 @@ public class ColgramQRLoginBottomSheet {
                 | ConnectionsManager.RequestFlagFailOnServerErrors
                 | ConnectionsManager.RequestFlagWithoutLogin;
 
-        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
-            if (isDismissed || activity == null || activity.getParentActivity() == null || activity.getParentActivity().isFinishing()) return;
+        sendTrackedRequest(req, (response, error) -> {
+            scanInFlight = false;
+            if (!isHostAlive()) return;
 
             if (error == null && response != null) {
                 if (response instanceof TLRPC.TL_auth_loginTokenSuccess) {
@@ -368,6 +396,9 @@ public class ColgramQRLoginBottomSheet {
                         currentToken = tokenObj.token;
                         String b64 = Base64.encodeToString(currentToken, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
                         generateAndDisplayQR("tg://login?token=" + b64, !silent && qrImageView.getDrawable() == null);
+                        int waitSec = tokenObj.expires - ConnectionsManager.getInstance(currentAccount).getCurrentTime();
+                        if (waitSec <= 5 || waitSec > 60) waitSec = 30;
+                        scheduleRefresh((long) waitSec * 1000L);
                     } else if (!silent) {
                         progressView.setVisibility(View.GONE);
                     }
@@ -385,11 +416,11 @@ public class ColgramQRLoginBottomSheet {
                     progressView.setVisibility(View.GONE);
                 }
             }
-        }), flags);
+        }, flags);
     }
 
     private void handleMigration(final TLRPC.TL_auth_loginTokenMigrateTo migrate) {
-        if (isDismissed || activity == null || activity.getParentActivity() == null || activity.getParentActivity().isFinishing()) return;
+        if (!isHostAlive()) return;
 
         statusText.setText(isRu ? "Переключение датацентра..." : "Migrating datacenter...");
         showSpinner();
@@ -403,8 +434,8 @@ public class ColgramQRLoginBottomSheet {
                 | ConnectionsManager.RequestFlagFailOnServerErrors
                 | ConnectionsManager.RequestFlagWithoutLogin;
 
-        ConnectionsManager.getInstance(currentAccount).sendRequest(importReq, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
-            if (isDismissed || activity == null || activity.getParentActivity() == null || activity.getParentActivity().isFinishing()) return;
+        sendTrackedRequest(importReq, (response, error) -> {
+            if (!isHostAlive()) return;
 
             if (error == null && response != null) {
                 if (response instanceof TLRPC.TL_auth_loginTokenSuccess) {
@@ -422,13 +453,13 @@ public class ColgramQRLoginBottomSheet {
                     progressView.setVisibility(View.GONE);
                 }
             }
-        }), flags);
+        }, flags);
     }
 
     private void scheduleRefresh(long delayMs) {
         cancelRefresh();
         refreshRunnable = () -> {
-            if (!isDismissed && activity != null && activity.getParentActivity() != null && !activity.getParentActivity().isFinishing()) {
+            if (isHostAlive()) {
                 startQrExport();
             }
         };
@@ -443,7 +474,8 @@ public class ColgramQRLoginBottomSheet {
     }
 
     private void generateAndDisplayQR(final String content, final boolean fadeIn) {
-        new Thread(() -> {
+        final int gen = ++qrRenderGen;
+        Utilities.globalQueue.postRunnable(() -> {
             try {
                 HashMap<EncodeHintType, Object> hints = new HashMap<>();
                 hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
@@ -453,7 +485,7 @@ public class ColgramQRLoginBottomSheet {
                 final Bitmap qrBitmap = writer.encode(content, 640, 640, hints, null, 1.0f, 0xFFFFFFFF, 0xFF000000);
 
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (qrBitmap != null && !isDismissed) {
+                    if (qrBitmap != null && !isDismissed && gen == qrRenderGen) {
                         qrImageView.animate().cancel();
                         if (fadeIn) {
                             qrImageView.setAlpha(0f);
@@ -473,43 +505,45 @@ public class ColgramQRLoginBottomSheet {
             } catch (Throwable t) {
                 FileLog.e(t);
             }
-        }).start();
+        });
     }
 
     private void onSuccess(final TLRPC.TL_auth_loginTokenSuccess success) {
-        isDismissed = true;
-        activeInstance = null;
-        cancelRefresh();
-        stopAutoConfirm();
+        cleanupOnDismiss();
 
         try {
             bottomSheet.dismiss();
         } catch (Throwable ignored) {}
 
-        Toast.makeText(activity.getParentActivity(), isRu ? "Авторизация успешна!" : "Login successful!", Toast.LENGTH_SHORT).show();
+        ColgramUiKit.showNotice(activity, R.drawable.msg_check_s,
+                isRu ? "Авторизация успешна!" : "Login successful!", false);
 
         try {
-            activity.onAuthSuccess((TLRPC.TL_auth_authorization) success.authorization);
+            if (success != null && success.authorization instanceof TLRPC.TL_auth_authorization) {
+                activity.onAuthSuccess((TLRPC.TL_auth_authorization) success.authorization);
+            } else {
+                ColgramUiKit.showNotice(activity, R.drawable.msg_info,
+                        isRu ? "Некорректный ответ авторизации" : "Invalid authorization response", true);
+            }
         } catch (Throwable t) {
             FileLog.e(t);
         }
     }
 
     private void on2FARequired() {
-        isDismissed = true;
-        activeInstance = null;
-        cancelRefresh();
-        stopAutoConfirm();
+        cleanupOnDismiss();
 
         try {
             bottomSheet.dismiss();
         } catch (Throwable ignored) {}
 
-        Toast.makeText(activity.getParentActivity(), isRu ? "Требуется пароль двухэтапной аутентификации" : "2FA password required", Toast.LENGTH_LONG).show();
+        ColgramUiKit.showNotice(activity, R.drawable.msg_secret,
+                isRu ? "Требуется пароль двухэтапной аутентификации" : "2FA password required", false);
 
         try {
             TL_account.getPassword req = new TL_account.getPassword();
-            ConnectionsManager.getInstance(currentAccount).sendRequest(req, (resp, err) -> AndroidUtilities.runOnUIThread(() -> {
+            int reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (resp, err) -> AndroidUtilities.runOnUIThread(() -> {
+                if (activity == null || activity.isFinishing() || activity.getParentActivity() == null) return;
                 if (err == null && resp instanceof TL_account.Password) {
                     TL_account.Password password = (TL_account.Password) resp;
                     Bundle bundle = new Bundle();
@@ -519,6 +553,9 @@ public class ColgramQRLoginBottomSheet {
                     activity.setPage(6, true, bundle, false);
                 }
             }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagWithoutLogin);
+            if (reqId != 0 && activity != null) {
+                ConnectionsManager.getInstance(currentAccount).bindRequestToGuid(reqId, activity.getClassGuid());
+            }
         } catch (Throwable t) {
             FileLog.e(t);
         }

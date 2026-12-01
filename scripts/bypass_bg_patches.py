@@ -531,22 +531,24 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     }""",
                 "ConnectionsManager.java fix synthetic firewall TL response types",
             )
-    _patch_eol_variants(
-        eol_patch_fn,
-        conn_mgr,
-        [
-            """    private void sendRequestInternal(TLObject object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
+    with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as f:
+        _cm_norm = f.read().replace("\r\n", "\n") if os.path.exists(conn_mgr) else ""
+    if "private static boolean colgramShouldDropFirewallRequest" not in _cm_norm:
+        _patch_eol_variants(
+            eol_patch_fn,
+            conn_mgr,
+            [
+                """    private void sendRequestInternal(TLObject object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
         if (object instanceof org.telegram.tgnet.tl.TL_account.updateStatus"""
-        ],
-        """    private static boolean colgramShouldDropFirewallRequest(TLObject object) {
+            ],
+            """    private static boolean colgramShouldDropFirewallRequest(TLObject object) {
         if (object == null) return false;
         if (object instanceof TLRPC.TL_help_saveAppLog
                 || object instanceof TLRPC.TL_messages_viewSponsoredMessage) {
             return true;
         }
         if (object instanceof org.telegram.tgnet.tl.TL_account.updateDeviceLocked
-                && (org.colgram.core.ColgramConfig.isCloakEnabled()
-                        || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {
+                && org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
             return true;
         }
         if ((object instanceof TLRPC.TL_messages_getSponsoredMessages
@@ -629,7 +631,23 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             return;
         }
         if (object instanceof org.telegram.tgnet.tl.TL_account.updateStatus""",
-        "ConnectionsManager.java centralized MTProto privacy and telemetry firewall",
+            "ConnectionsManager.java centralized MTProto privacy and telemetry firewall",
+        )
+    _patch_eol_variants(
+        eol_patch_fn,
+        conn_mgr,
+        [
+            """        if (object instanceof org.telegram.tgnet.tl.TL_account.updateDeviceLocked
+                && (org.colgram.core.ColgramConfig.isCloakEnabled()
+                        || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {
+            return true;
+        }"""
+        ],
+        """        if (object instanceof org.telegram.tgnet.tl.TL_account.updateDeviceLocked
+                && org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            return true;
+        }""",
+        "ConnectionsManager.java gate updateDeviceLocked drop strictly on max-anonymity",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -669,8 +687,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             timezoneOffset = 0;
         }
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
-        ],
-        """        if (packageId == null) {
+            """        if (packageId == null) {
             packageId = "";
         }
 
@@ -687,7 +704,37 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             timezoneOffset = 0;
         }
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
-        "ConnectionsManager.java restore safe installer-only default cloak and gate max-anonymity native_init overrides",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            packageId = "org.telegram.messenger";
+            if (!enablePushConnection) {
+                regId = "";
+            }
+            cFingerprint = "";
+            timezoneOffset = 0;
+        }
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+        ],
+        """        if (packageId == null) {
+            packageId = "";
+        }
+
+        regId = org.colgram.core.ColgramSessionHygiene.sanitizeDeviceToken(regId);
+        systemVersion = org.colgram.core.ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
+        appVersion = org.colgram.core.ColgramSessionHygiene.stripColgramVersionPreservingBuild(appVersion);
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            packageId = "org.telegram.messenger";
+            if (!enablePushConnection) {
+                regId = "";
+            }
+            cFingerprint = "";
+            timezoneOffset = 0;
+        }
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+        "ConnectionsManager.java strip fake installer, normalize identity, and gate max-anonymity native_init overrides",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2781,10 +2828,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         launch_act,
         [
-            """                                req.settings.allow_app_hash = req.settings.allow_firebase = PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();"""
+            """                                req.settings.allow_app_hash = req.settings.allow_firebase = PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
+            """                                req.settings.allow_app_hash = req.settings.allow_firebase = !(org.colgram.core.ColgramConfig.isCloakEnabled() || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
         ],
-        """                                req.settings.allow_app_hash = req.settings.allow_firebase = !(org.colgram.core.ColgramConfig.isCloakEnabled() || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
-        "LaunchActivity.java set allow_firebase = false when cloaked",
+        """                                req.settings.allow_app_hash = req.settings.allow_firebase = !org.colgram.core.ColgramConfig.isMaxAnonymityEnabled() && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
+        "LaunchActivity.java gate allow_firebase strictly on max-anonymity",
     )
 
     login_act = os.path.join(
@@ -2795,24 +2843,31 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         login_act,
         [
             """                if (r.play_integrity_nonce != null) {
-                    IntegrityManager integrityManager = IntegrityManagerFactory.create(getContext());"""
-        ],
-        """                if (r.play_integrity_nonce != null) {
+                    IntegrityManager integrityManager = IntegrityManagerFactory.create(getContext());""",
+            """                if (r.play_integrity_nonce != null) {
                     if (org.colgram.core.ColgramConfig.isCloakEnabled() || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
                         resendCodeFromSafetyNet(params, res, "PLAYINTEGRITY_UNAVAILABLE");
                         return;
                     }
                     IntegrityManager integrityManager = IntegrityManagerFactory.create(getContext());""",
-        "LoginActivity.java stub Play Integrity when cloaked",
+        ],
+        """                if (r.play_integrity_nonce != null) {
+                    if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+                        resendCodeFromSafetyNet(params, res, "PLAYINTEGRITY_UNAVAILABLE");
+                        return;
+                    }
+                    IntegrityManager integrityManager = IntegrityManagerFactory.create(getContext());""",
+        "LoginActivity.java stub Play Integrity strictly under max-anonymity",
     )
     _patch_eol_variants(
         eol_patch_fn,
         login_act,
         [
-            """            settings.allow_app_hash = settings.allow_firebase = PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();"""
+            """            settings.allow_app_hash = settings.allow_firebase = PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
+            """            settings.allow_app_hash = settings.allow_firebase = !(org.colgram.core.ColgramConfig.isCloakEnabled() || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
         ],
-        """            settings.allow_app_hash = settings.allow_firebase = !(org.colgram.core.ColgramConfig.isCloakEnabled() || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
-        "LoginActivity.java disable allow_firebase when cloaked",
+        """            settings.allow_app_hash = settings.allow_firebase = !org.colgram.core.ColgramConfig.isMaxAnonymityEnabled() && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();""",
+        "LoginActivity.java disable allow_firebase strictly under max-anonymity",
     )
 
     net_mon = os.path.join(

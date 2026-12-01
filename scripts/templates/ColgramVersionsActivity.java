@@ -11,7 +11,6 @@ import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
-import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -53,6 +52,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * ColgramVersionsActivity — real, working version switcher.
@@ -224,8 +224,21 @@ public class ColgramVersionsActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         super.onFragmentDestroy();
+    }
+
+    private boolean safeExecute(Runnable task) {
+        if (destroyed || executor.isShutdown()) {
+            return false;
+        }
+        try {
+            executor.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------- row assembly
@@ -435,7 +448,7 @@ public class ColgramVersionsActivity extends BaseFragment {
 
     private void fetchReleases() {
         final String repo = getColgramRepo();
-        executor.execute(() -> {
+        if (!safeExecute(() -> {
             List<ReleaseInfo> found = new ArrayList<>();
             final boolean ok = withRetry("fetchReleases", () -> {
                 found.clear();
@@ -502,11 +515,13 @@ public class ColgramVersionsActivity extends BaseFragment {
                 releasesFailed = !success;
                 rebuildRows();
             });
-        });
+        })) {
+            releasesLoading = false;
+        }
     }
 
     private void fetchUpstreamTags() {
-        executor.execute(() -> {
+        if (!safeExecute(() -> {
             List<String> found = new ArrayList<>();
             final boolean ok = withRetry("fetchUpstreamTags", () -> {
                 found.clear();
@@ -530,7 +545,9 @@ public class ColgramVersionsActivity extends BaseFragment {
                 tagsFailed = !success;
                 rebuildRows();
             });
-        });
+        })) {
+            tagsLoading = false;
+        }
     }
 
     /**
@@ -716,7 +733,7 @@ public class ColgramVersionsActivity extends BaseFragment {
                 ctx, resourceProvider, R.drawable.msg_download,
                 "Загрузка сборки", row.title, true, () -> cancelled.set(true));
 
-        executor.execute(() -> {
+        if (!safeExecute(() -> {
             File target = null;
             try {
                 if (cancelled.get()) return;
@@ -842,7 +859,11 @@ public class ColgramVersionsActivity extends BaseFragment {
                     ColgramUiKit.showNotice(this, R.drawable.msg_info, "Не удалось скачать: " + msg, true);
                 });
             }
-        });
+        })) {
+            try {
+                if (progress != null) progress.dismiss();
+            } catch (Throwable ignore) {}
+        }
     }
 
     private HttpURLConnection openWithRedirects(String initialUrl, int maxHops) throws Exception {

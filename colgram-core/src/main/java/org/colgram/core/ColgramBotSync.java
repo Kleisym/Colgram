@@ -290,12 +290,11 @@ public class ColgramBotSync {
         if (context == null || token == null) return;
         token = token.trim();
         SharedPreferences prefs = context.getSharedPreferences("colgram_bot_account_" + account, Context.MODE_PRIVATE);
-        prefs.edit().putString("bot_token", token).apply();
+        prefs.edit().putString("bot_token", token.isEmpty() ? "" : ColgramConfig.sealBotSecret(token)).apply();
 
+        // Remove any legacy duplicate plaintext copy in colgram_bot_tokens_global.
         SharedPreferences globalPrefs = context.getSharedPreferences("colgram_bot_tokens_global", Context.MODE_PRIVATE);
-        globalPrefs.edit()
-                .putString("token_account_" + account, token)
-                .apply();
+        globalPrefs.edit().remove("token_account_" + account).apply();
 
         // A new token invalidates the previous poller (it was polling with the old one), so
         // explicitly re-arm rather than relying on the rate-limited timer. Without this the
@@ -316,10 +315,19 @@ public class ColgramBotSync {
         if (context == null) return "";
 
         SharedPreferences prefs = context.getSharedPreferences("colgram_bot_account_" + account, Context.MODE_PRIVATE);
-        String token = prefs.getString("bot_token", "");
+        String stored = prefs.getString("bot_token", "");
+        String token = ColgramConfig.unsealBotSecret(stored);
+        if (!stored.isEmpty() && !stored.startsWith("enc_v1:") && !token.isEmpty()) {
+            prefs.edit().putString("bot_token", ColgramConfig.sealBotSecret(token)).apply();
+        }
         if (token.isEmpty()) {
             SharedPreferences globalPrefs = context.getSharedPreferences("colgram_bot_tokens_global", Context.MODE_PRIVATE);
-            token = globalPrefs.getString("token_account_" + account, "");
+            String legacyGlobal = globalPrefs.getString("token_account_" + account, "");
+            token = ColgramConfig.unsealBotSecret(legacyGlobal);
+            if (!token.isEmpty()) {
+                prefs.edit().putString("bot_token", ColgramConfig.sealBotSecret(token)).apply();
+                globalPrefs.edit().remove("token_account_" + account).apply();
+            }
         }
         // There used to be a third step here: fall back to "last_bot_token", the most recent
         // token saved for ANY account. That made every account report the same bot, so
@@ -915,8 +923,10 @@ public class ColgramBotSync {
         // Nothing worked: forget the chosen address so the next call re-probes rather than walking
         // into the same black hole, and report the last failure to the caller.
         ColgramEndpoints.invalidate(host);
-        if (last instanceof Exception) throw (Exception) last;
-        throw new java.io.IOException(last == null ? "no transport" : String.valueOf(last));
+        if (last instanceof Exception) {
+            throw new java.io.IOException(ColgramSessionHygiene.redactBotToken(String.valueOf(last.getMessage())), last);
+        }
+        throw new java.io.IOException(last == null ? "no transport" : ColgramSessionHygiene.redactBotToken(String.valueOf(last)));
     }
 
     /** Append a transport to the ladder when it is usable and not already there. */
@@ -959,7 +969,9 @@ public class ColgramBotSync {
         boolean strictOrMaxAnon = ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled();
         boolean preferProxyFirst = strictOrMaxAnon || ColgramDpiBypass.isBound()
                 || ColgramProxyManager.hasActiveRouteForUi();
-        boolean cachedFresh = cached != null && (System.currentTimeMillis() - lastWorkingBotRungAtMs) < BOT_RUNG_CACHE_TTL_MS;
+        boolean cachedFresh = cached != null
+                && (System.currentTimeMillis() - lastWorkingBotRungAtMs) < BOT_RUNG_CACHE_TTL_MS
+                && ColgramHttp.isSafeBotApiProxy(cached);
         if (cachedFresh && (!preferProxyFirst || !java.net.Proxy.NO_PROXY.equals(cached))) {
             addRung(rungs, cached);
         }
@@ -968,7 +980,7 @@ public class ColgramBotSync {
                 addRung(rungs, new java.net.Proxy(java.net.Proxy.Type.SOCKS,
                         new java.net.InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort())));
             }
-            addRung(rungs, ColgramHttp.pickRelayProxy());
+            addRung(rungs, ColgramHttp.pickSafeBotApiProxy());
             java.net.Proxy front = ColgramEndpoints.frontProxy();
             if (front != null && ColgramEndpoints.select(host, port) != null) {
                 addRung(rungs, front);
@@ -1001,7 +1013,7 @@ public class ColgramBotSync {
                 addRung(rungs, new java.net.Proxy(java.net.Proxy.Type.SOCKS,
                         new java.net.InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort())));
             }
-            addRung(rungs, ColgramHttp.pickRelayProxy());
+            addRung(rungs, ColgramHttp.pickSafeBotApiProxy());
             if (!tryDirect) {
                 addRung(rungs, java.net.Proxy.NO_PROXY);
             }
@@ -1584,7 +1596,7 @@ public class ColgramBotSync {
         hydrateExistingBotPhotosOnceAsync(context.getApplicationContext(), account);
         if (isMtprotoBotAccount(account) && !isPassiveBotMode(context, account)) {
             ensureMtprotoBotLoop(context.getApplicationContext(), account);
-            if (getBotToken(context, account).isEmpty()) {
+            if (getBotToken(context, account).isEmpty() || isMtprotoConnected(account)) {
                 return;
             }
         }
@@ -1702,6 +1714,11 @@ public class ColgramBotSync {
                         conn.setRequestMethod("GET");
 
                         int responseCode = conn.getResponseCode();
+                        if (responseCode == 401 || responseCode == 404) {
+                            Log.w(TAG, "getUpdates rejected (HTTP " + responseCode + ") for account " + account
+                                    + "; stopping poller cleanly.");
+                            break;
+                        }
                         if (responseCode == 409) {
                             // 409 means a webhook is active on this token. Something else is
                             // serving this bot. Do NOT delete the webhook — that would silently
@@ -1762,7 +1779,7 @@ public class ColgramBotSync {
                     } catch (InterruptedException e) {
                         break;
                     } catch (Throwable t) {
-                        Log.w(TAG, "Poller cycle error: " + t.getMessage());
+                        Log.w(TAG, "Poller cycle error: " + ColgramSessionHygiene.redactBotToken(t.getMessage()));
                         // A transport failure (unreachable or blocked api.telegram.org) is not a
                         // 3-seconds-and-retry-it condition. Observed on this network: the poller
                         // logged and re-attempted 20 times a minute, forever, on a host that was

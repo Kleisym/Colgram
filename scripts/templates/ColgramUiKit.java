@@ -68,6 +68,7 @@ import org.telegram.ui.Components.LayoutHelper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * ColgramUiKit — unified 120fps custom Design System for Colgram Next-Gen.
@@ -95,6 +96,11 @@ public final class ColgramUiKit {
     private static final Handler UI_HANDLER = new Handler(Looper.getMainLooper());
 
     private ColgramUiKit() {
+    }
+
+    private static boolean isRu() {
+        LocaleController.LocaleInfo info = LocaleController.getInstance().getCurrentLocaleInfo();
+        return info != null && "ru".equalsIgnoreCase(info.shortName);
     }
 
     public interface OnChoiceSelected {
@@ -496,7 +502,7 @@ public final class ColgramUiKit {
                 card.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                         Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
             } else if (item.selected) {
-                TextView checkPill = makePillChip(act, "Активно", withAlpha(accent, pal.dark ? 0x2C : 0x18),
+                TextView checkPill = makePillChip(act, isRu() ? "Активно" : "Active", withAlpha(accent, pal.dark ? 0x2C : 0x18),
                         accent, withAlpha(accent, 0x4A));
                 card.addView(checkPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                         Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
@@ -900,13 +906,19 @@ public final class ColgramUiKit {
 
         final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
         if (onCancel != null) {
+            final AtomicBoolean cancelledOnce = new AtomicBoolean(false);
+            final Runnable fireCancelOnce = () -> {
+                if (cancelledOnce.compareAndSet(false, true)) {
+                    onCancel.run();
+                }
+            };
             sheet.setCancelable(true);
-            sheet.setOnCancelListener(d -> onCancel.run());
+            sheet.setOnCancelListener(d -> fireCancelOnce.run());
             TextView cancelBtn = makeCtaButton(act, LocaleController.getString(R.string.Cancel),
                     pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
             cancelBtn.setOnClickListener(v -> {
                 sheet.dismiss();
-                onCancel.run();
+                fireCancelOnce.run();
             });
             root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP));
         } else {
@@ -1018,13 +1030,18 @@ public final class ColgramUiKit {
         final String rawName = fileName == null ? "file" : fileName;
         final boolean hasBidiSpoof = hasBidiOverrideChars(rawName);
         final String displayName = sanitizeDisplayFilename(rawName);
-        final String extLabel = TextUtils.isEmpty(ext) ? "ФАЙЛ" : ext.trim().toUpperCase(Locale.ROOT);
+        final boolean ru = isRu();
+        final String extLabel = TextUtils.isEmpty(ext) ? (ru ? "ФАЙЛ" : "FILE") : ext.trim().toUpperCase(Locale.ROOT);
 
         root.addView(makeSheetHeader(
                 act, pal,
                 R.drawable.outline_shield_check, pal.semanticCrimson,
-                isOpenAction ? "Опасный файл перед запуском" : "Щит загрузок заблокировал файл",
-                isOpenAction ? "Проверьте тип файла перед открытием" : "Потенциально опасный или сверхбольшой файл",
+                isOpenAction
+                        ? (ru ? "Опасный файл перед запуском" : "Dangerous file before launch")
+                        : (ru ? "Щит загрузок заблокировал файл" : "Download Shield blocked file"),
+                isOpenAction
+                        ? (ru ? "Проверьте тип файла перед открытием" : "Verify file type before opening")
+                        : (ru ? "Потенциально опасный или сверхбольшой файл" : "Potentially unsafe or oversized file"),
                 extLabel
         ), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
@@ -1044,11 +1061,11 @@ public final class ColgramUiKit {
                 withAlpha(pal.semanticCrimson, pal.dark ? 0x26 : 0x14),
                 pal.semanticCrimson, withAlpha(pal.semanticCrimson, 0x48)),
                 LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-        pillsRow.addView(makePillChip(act, "Тип: " + extLabel,
+        pillsRow.addView(makePillChip(act, (ru ? "Тип: " : "Type: ") + extLabel,
                 pal.chipSurface, pal.textSecondary, pal.borderSubtle),
                 LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
         if (hasBidiSpoof) {
-            pillsRow.addView(makePillChip(act, "RLO-подмена!",
+            pillsRow.addView(makePillChip(act, ru ? "RLO-подмена!" : "RLO spoof!",
                     withAlpha(pal.semanticAmber, 0x28), pal.semanticAmber, withAlpha(pal.semanticAmber, 0x55)),
                     LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         }
@@ -1056,10 +1073,14 @@ public final class ColgramUiKit {
 
         TextView reasonTv = new TextView(act);
         String reason = TextUtils.isEmpty(threatReason)
-                ? "Файл содержит исполняемое расширение или превышает безопасный лимит автозагрузки."
+                ? (ru
+                        ? "Файл содержит исполняемое расширение или превышает безопасный лимит автозагрузки."
+                        : "File uses an executable extension or exceeds the safe auto-download limit.")
                 : threatReason;
         if (hasBidiSpoof) {
-            reason = reason + "\nОбнаружены скрытые символы направления текста (Unicode RLO), маскирующие расширение.";
+            reason = reason + (ru
+                    ? "\nОбнаружены скрытые символы направления текста (Unicode RLO), маскирующие расширение."
+                    : "\nHidden Unicode directional override characters detected, masking the extension.");
         }
         reasonTv.setText(reason);
         reasonTv.setTextColor(pal.textSecondary);
@@ -1077,7 +1098,9 @@ public final class ColgramUiKit {
 
         TextView proceedBtn = makeCtaButton(
                 act,
-                isOpenAction ? "Всё равно открыть" : "Всё равно скачать",
+                isOpenAction
+                        ? (ru ? "Всё равно открыть" : "Open anyway")
+                        : (ru ? "Всё равно скачать" : "Download anyway"),
                 pal.cardSurface,
                 pal.semanticCrimson,
                 true,
@@ -1120,7 +1143,10 @@ public final class ColgramUiKit {
                 }
             } catch (Throwable ignored) {}
         }
-        sheet.show();
+        try {
+            sheet.show();
+        } catch (Throwable ignored) {
+        }
     }
 
     private static Activity resolveHudActivity(Context ctx) {
@@ -1162,36 +1188,38 @@ public final class ColgramUiKit {
     }
 
     private static String formatBytesRu(long bytes) {
-        if (bytes <= 0L) return "0 Б";
+        boolean ru = isRu();
+        if (bytes <= 0L) return ru ? "0 Б" : "0 B";
         if (bytes >= 1024L * 1024L * 1024L) {
-            return String.format(Locale.US, "%.2f ГБ", bytes / (1024.0 * 1024.0 * 1024.0));
+            return String.format(Locale.US, ru ? "%.2f ГБ" : "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
         }
         if (bytes >= 1024L * 1024L) {
-            return String.format(Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0));
+            return String.format(Locale.US, ru ? "%.1f МБ" : "%.1f MB", bytes / (1024.0 * 1024.0));
         }
         if (bytes >= 1024L) {
-            return Math.max(1L, bytes / 1024L) + " КБ";
+            return Math.max(1L, bytes / 1024L) + (ru ? " КБ" : " KB");
         }
-        return bytes + " Б";
+        return bytes + (ru ? " Б" : " B");
     }
 
     private static String formatProgressMetaRu(long copied, long total) {
+        boolean ru = isRu();
         if (total <= 0L) {
-            return copied <= 0L ? "Подготовка…" : formatBytesRu(copied);
+            return copied <= 0L ? (ru ? "Подготовка…" : "Preparing…") : formatBytesRu(copied);
         }
         if (total >= 1024L * 1024L * 1024L) {
-            return String.format(Locale.US, "%.2f / %.2f ГБ",
+            return String.format(Locale.US, ru ? "%.2f / %.2f ГБ" : "%.2f / %.2f GB",
                     Math.min(copied, total) / (1024.0 * 1024.0 * 1024.0),
                     total / (1024.0 * 1024.0 * 1024.0));
         }
         if (total >= 1024L * 1024L) {
             long cMb = Math.round(Math.min(copied, total) / (1024.0 * 1024.0));
             long tMb = Math.max(1L, Math.round(total / (1024.0 * 1024.0)));
-            return cMb + " / " + tMb + " МБ";
+            return cMb + " / " + tMb + (ru ? " МБ" : " MB");
         }
         long cKb = Math.round(Math.min(copied, total) / 1024.0);
         long tKb = Math.max(1L, Math.round(total / 1024.0));
-        return cKb + " / " + tKb + " КБ";
+        return cKb + " / " + tKb + (ru ? " КБ" : " KB");
     }
 
     public static final class ColgramProgressBarView extends View {
@@ -1907,14 +1935,16 @@ public final class ColgramUiKit {
             }
 
             void showCompleted(ColgramAeroStyler.Palette pal, CharSequence doneTitle, CharSequence doneSub) {
+                boolean ru = isRu();
+                String doneLabel = ru ? "Готово" : "Done";
                 applySurface(pal, pal.semanticEmerald, R.drawable.msg_check_s);
-                titleView.setText(TextUtils.isEmpty(doneTitle) ? "Готово" : doneTitle);
+                titleView.setText(TextUtils.isEmpty(doneTitle) ? doneLabel : doneTitle);
                 if (!TextUtils.isEmpty(doneSub)) {
                     subtitleView.setText(doneSub);
                     subtitleView.setVisibility(VISIBLE);
                 }
                 if (metaView != null) {
-                    metaView.setText("Готово");
+                    metaView.setText(doneLabel);
                     metaView.setTextColor(pal.semanticEmerald);
                 }
                 if (progressBar != null) {
@@ -1926,7 +1956,7 @@ public final class ColgramUiKit {
 
             void showFailed(ColgramAeroStyler.Palette pal, CharSequence errTitle, CharSequence errSub) {
                 applySurface(pal, pal.semanticCrimson, R.drawable.msg_info);
-                titleView.setText(TextUtils.isEmpty(errTitle) ? "Ошибка" : errTitle);
+                titleView.setText(TextUtils.isEmpty(errTitle) ? (isRu() ? "Ошибка" : "Error") : errTitle);
                 if (!TextUtils.isEmpty(errSub)) {
                     subtitleView.setText(errSub);
                     subtitleView.setVisibility(VISIBLE);
@@ -1986,7 +2016,7 @@ public final class ColgramUiKit {
                     float dx = ev.getRawX() - downX;
                     float dy = ev.getRawY() - downY;
                     boolean horizDismiss = Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) > dp(topOverlay ? 72 : 56);
-                    boolean vertDismiss = !topOverlay && Math.abs(dy) > Math.abs(dx) && dy > dp(32);
+                    boolean vertDismiss = Math.abs(dy) > Math.abs(dx) && ((topOverlay && dy < -dp(32)) || (!topOverlay && dy > dp(32)));
                     if (swiping && (horizDismiss || vertDismiss)) {
                         if (onClose != null) {
                             onClose.run();
@@ -2003,6 +2033,7 @@ public final class ColgramUiKit {
             @Override
             protected void onDetachedFromWindow() {
                 super.onDetachedFromWindow();
+                animate().setListener(null).cancel();
                 if (progressBar != null) {
                     progressBar.stopAnimations();
                 }
@@ -2068,7 +2099,7 @@ public final class ColgramUiKit {
                     Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
             titleView = new TextView(context);
-            titleView.setText("Телеметрия сети и транспорта");
+            titleView.setText(isRu() ? "Телеметрия сети и транспорта" : "Network & Transport Telemetry");
             titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
             titleView.setTypeface(AndroidUtilities.bold());
             header.addView(titleView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
@@ -2084,7 +2115,7 @@ public final class ColgramUiKit {
 
             chipRtt = makePillChip(context, "RTT —", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
             chipSni = makePillChip(context, "SNI —", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
-            chipSessions = makePillChip(context, "Сессии 0", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
+            chipSessions = makePillChip(context, isRu() ? "Сессии 0" : "Sessions 0", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
             chipsRow.addView(chipRtt, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
             chipsRow.addView(chipSni, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
             chipsRow.addView(chipSessions, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
@@ -2103,7 +2134,7 @@ public final class ColgramUiKit {
 
             card.setOnClickListener(v -> {
                 refreshTelemetry();
-                showNotice(getContext(), R.drawable.msg_speed_fast, "Телеметрия обновлена", false);
+                showNotice(getContext(), R.drawable.msg_speed_fast, isRu() ? "Телеметрия обновлена" : "Telemetry refreshed", false);
             });
 
             bindTheme();
@@ -2154,7 +2185,7 @@ public final class ColgramUiKit {
             } catch (Throwable ignored) {
             }
 
-            String wsSummary = "WS Bridge готов";
+            String wsSummary = isRu() ? "WS Bridge готов" : "WS Bridge ready";
             int rttMs = -1;
             int prewarmed = 0;
             try {
@@ -2170,9 +2201,9 @@ public final class ColgramUiKit {
             modePill.setBackground(makeRoundedBg(withAlpha(pillColor, pal.dark ? 0x26 : 0x16),
                     PILL_RADIUS_DP, withAlpha(pillColor, 0x48), 1f));
 
-            chipRtt.setText(rttMs >= 0 ? ("RTT " + rttMs + "мс") : "RTT —");
+            chipRtt.setText(rttMs >= 0 ? ("RTT " + rttMs + (isRu() ? "мс" : "ms")) : "RTT —");
             chipSni.setText("SNI " + sniCount);
-            chipSessions.setText("Конн " + activeSessions + (prewarmed > 0 ? ("+" + prewarmed) : ""));
+            chipSessions.setText((isRu() ? "Конн " : "Conn ") + activeSessions + (prewarmed > 0 ? ("+" + prewarmed) : ""));
 
             String flags = (ColgramConfig.isDohEnabled() ? "DoH" : "DNS")
                     + " · " + (ColgramConfig.isWarpEnabled() ? "WARP ON" : "DIRECT")

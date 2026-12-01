@@ -15,6 +15,7 @@ import org.colgram.core.ColgramFileSafetyPolicy;
 import org.colgram.core.ColgramGhostMode;
 import org.colgram.core.ColgramHookHandler;
 import org.colgram.core.ColgramHttp;
+import org.colgram.core.ColgramSessionHygiene;
 import org.colgram.core.ColgramShieldConfig;
 import org.colgram.core.ColgramSpamGuard;
 import org.telegram.tgnet.ConnectionsManager;
@@ -405,17 +406,24 @@ public final class ColgramNativeColemailerBridge {
                     AndroidUtilities.runOnUIThread(ColgramNativeColemailerBridge::rescheduleScheduler);
                     return;
                 }
+                if (resp != null && (resp.code == 401 || resp.code == 404)) {
+                    engine.recordCampaignDispatchOutcome(campaign.name, false, "BOT_TOKEN_INVALID_" + resp.code);
+                    engine.recordPingRpc(dialogId, "broadcast_bot_api_unauth", false, "HTTP " + resp.code);
+                    return;
+                }
                 if (resp != null && (resp.code == 400 || resp.code == 403)
                         && resp.body != null && resp.body.toUpperCase(Locale.ROOT).contains("FORBIDDEN")) {
                     engine.recordFloodWait(account, dialogId, 86400L, System.currentTimeMillis());
                     engine.recordCampaignDispatchOutcome(campaign.name, false, "CHAT_WRITE_FORBIDDEN");
-                    engine.recordPingRpc(dialogId, "broadcast_bot_api_forbidden", false, resp.body);
+                    engine.recordPingRpc(dialogId, "broadcast_bot_api_forbidden", false,
+                            ColgramSessionHygiene.redactBotToken(resp.body));
                     return;
                 }
                 engine.recordPingRpc(
                         dialogId, "broadcast_bot_api_fallback", false, "HTTP " + (resp == null ? -1 : resp.code));
             } catch (Throwable t) {
-                engine.recordPingRpc(dialogId, "broadcast_bot_api_err", false, t.getMessage());
+                engine.recordPingRpc(dialogId, "broadcast_bot_api_err", false,
+                        ColgramSessionHygiene.redactBotToken(t.getMessage()));
             }
         }
         AndroidUtilities.runOnUIThread(() -> sendClientPost(account, campaign, dialogId));

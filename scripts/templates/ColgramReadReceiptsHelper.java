@@ -270,6 +270,13 @@ public final class ColgramReadReceiptsHelper {
                 }
                 return 0;
             }
+            if (!org.colgram.core.ColgramSessionHygiene.allowReadReceiptRpc(currentAccount)) {
+                final GroupSeenResult fallback = cached != null ? cached : new GroupSeenResult(null, null, 0L);
+                if (callback != null) {
+                    AndroidUtilities.runOnUIThread(() -> callback.run(fallback));
+                }
+                return 0;
+            }
         }
 
         final MessagesController mc = MessagesController.getInstance(currentAccount);
@@ -484,6 +491,15 @@ public final class ColgramReadReceiptsHelper {
             if (cached != null && (SystemClock.elapsedRealtime() - cached.fetchedAtMs) < CACHE_TTL_MS) {
                 if (callback != null) {
                     AndroidUtilities.runOnUIThread(() -> callback.run(cached));
+                }
+                return 0;
+            }
+            if (!org.colgram.core.ColgramSessionHygiene.allowReadReceiptRpc(currentAccount)) {
+                final PrivateSeenResult fallback = cached != null
+                        ? cached
+                        : new PrivateSeenResult(PrivateSeenResult.STATUS_MESSAGE_NOT_READ, 0, null, 0L);
+                if (callback != null) {
+                    AndroidUtilities.runOnUIThread(() -> callback.run(fallback));
                 }
                 return 0;
             }

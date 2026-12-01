@@ -116,15 +116,25 @@ public final class ColgramPrivacyCloakTest {
         check(caught && !ColgramGhostMode.isAllowingSpamMentionClear(),
                 "runAllowingSpamMentionClear must clean up ThreadLocal on exception");
 
-        // 3. ColgramCloak: strip -colgram suffix cleanly from initConnection app_version
+        // 3. ColgramCloak & ColgramSessionHygiene: preserve build code when stripping -colgram suffix + safe defaults
         check("12.10.6".equals(ColgramCloak.stripColgramSuffix("12.10.6-colgram.ci42")),
                 "stripColgramSuffix must drop -colgram.* suffix");
+        check("12.10.6 (71129)".equals(ColgramCloak.stripColgramSuffix("12.10.6-colgram.ci195 (71129)")),
+                "stripColgramSuffix must preserve (versionCode) suffix");
         check("12.10.6".equals(ColgramCloak.stripColgramSuffix("12.10.6")),
                 "stripColgramSuffix must preserve vanilla version");
+        check(!ColgramConfig.isCloakEnabled(), "cloakEnabled must default to false (honest identity)");
+        check(!ColgramConfig.isAutoHidePhoneEnabled(), "autoHidePhoneEnabled must default to false");
+        check(!ColgramConfig.isStealthStoriesEnabled(), "stealthStoriesEnabled must default to false");
+        check("SDK 34".equals(ColgramConfig.DEFAULT_SYSTEM_VERSION), "DEFAULT_SYSTEM_VERSION must use clean SDK <N>");
         Map<String, String> cloaked = ColgramCloak.getCloakedConnectionParams(
-                "RealPixel", "Android 14", "12.10.6-colgram.20261114", "ru");
-        check("12.10.6".equals(cloaked.get("app_version")),
-                "getCloakedConnectionParams must mask -colgram build tag");
+                "RealPixel", "Android 14", "12.10.6-colgram.20261114 (71129)", "ru");
+        check("12.10.6 (71129)".equals(cloaked.get("app_version")),
+                "getCloakedConnectionParams must strip -colgram tag while preserving (versionCode)");
+        check("RealPixel".equals(cloaked.get("device_model")),
+                "getCloakedConnectionParams must keep honest device model when cloak is OFF");
+        check("SDK 34".equals(cloaked.get("system_version")) && cloaked.get("system_version").matches("^SDK \\d+$"),
+                "getCloakedConnectionParams must normalize system_version strictly to ^SDK \\d+$");
 
         // 4. ColgramDohResolver: strict encrypted DNS disables plaintext domestic UDP/53 & Wave-1 layout
         byte[] dummyQuery = new byte[16];

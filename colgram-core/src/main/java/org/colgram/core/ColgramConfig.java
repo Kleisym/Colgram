@@ -59,7 +59,7 @@ public class ColgramConfig {
 
     // Defaults
     public static final String DEFAULT_MODEL = "Google Pixel 8 Pro";
-    public static final String DEFAULT_SYSTEM_VERSION = "SDK 34 (Android 14)";
+    public static final String DEFAULT_SYSTEM_VERSION = "SDK 34";
     public static final String DEFAULT_LANG = "en";
     public static final String DEFAULT_STORAGE_FOLDER = "Colgram";
     public static final String DEFAULT_UPDATE_REPO = "Kleisym/Colgram";
@@ -76,7 +76,7 @@ public class ColgramConfig {
     // In-memory volatile caches populated in init() and kept synchronized via setters +
     // SharedPreferences.OnSharedPreferenceChangeListener so UI/network threads never block
     // on SharedPreferencesImpl locks during hot calls.
-    private static volatile boolean cloakEnabled = true;
+    private static volatile boolean cloakEnabled = false;
     private static volatile String spoofDeviceModel = DEFAULT_MODEL;
     private static volatile String spoofSystemVersion = DEFAULT_SYSTEM_VERSION;
     private static volatile String spoofLang = DEFAULT_LANG;
@@ -91,7 +91,7 @@ public class ColgramConfig {
     private static volatile boolean ghostTypingEnabled = false;
     private static volatile boolean ghostOnlineEnabled = false;
     private static volatile boolean bypassFlagSecureEnabled = true;
-    private static volatile boolean autoHidePhoneEnabled = true;
+    private static volatile boolean autoHidePhoneEnabled = false;
     private static volatile boolean sandboxStorageEnabled = true;
     private static volatile String customStorageDir = DEFAULT_STORAGE_FOLDER;
     private static volatile boolean builtinProxyEnabled = true;
@@ -128,7 +128,7 @@ public class ColgramConfig {
     private static volatile boolean maxAnonymityEnabled = false;
     private static volatile boolean saveOneTimeMediaEnabled = true;
     private static volatile boolean hideScreenshotNotifyEnabled = true;
-    private static volatile boolean stealthStoriesEnabled = true;
+    private static volatile boolean stealthStoriesEnabled = false;
     private static volatile boolean forwardNoQuoteEnabled = false;
     private static volatile boolean hidePhoneLocalEnabled = false;
     private static volatile boolean antiDeleteSelfEnabled = true;
@@ -212,6 +212,7 @@ public class ColgramConfig {
     /** Executes one-time preference migrations safely before cached reads or dependent configs run. */
     public static void applyStartupMigrations(SharedPreferences sp) {
         if (sp == null) return;
+        final boolean upgradingPreHygiene = sp.getBoolean("colgram_defaults_v3_migrated", false);
         // Upgrade defaults once so anti-delete self-preserve & auto-compress storage are ON by default.
         if (!sp.getBoolean("colgram_defaults_v3_migrated", false)) {
             SharedPreferences.Editor v3Ed = sp.edit()
@@ -256,12 +257,36 @@ public class ColgramConfig {
                     .apply();
         }
         if (!sp.getBoolean(KEY_CLOAK_REINIT_MIGRATED, false)) {
-            int nextBump = sp.getInt(KEY_CLOAK_INIT_BUMP, 0) + 1;
-            if (nextBump > 90000) nextBump = 1;
             sp.edit()
-                    .putInt(KEY_CLOAK_INIT_BUMP, nextBump)
                     .putBoolean(KEY_CLOAK_REINIT_MIGRATED, true)
                     .apply();
+        }
+        // One-time session hygiene migration: eliminate auto-fired phone privacy RPCs,
+        // normalize legacy "SDK N (Android M)" strings to "SDK N", strip raw bot_token_prefill
+        // duplicate, and seal helper_bot_token.
+        if (!sp.getBoolean("colgram_session_hygiene_v1", false)) {
+            SharedPreferences.Editor hygEd = sp.edit();
+            hygEd.remove("bot_token_prefill");
+            hygEd.putBoolean("colgram_session_hygiene_v1", true);
+            if (sp.contains(KEY_SPOOF_SYSTEM_VERSION)) {
+                String rawSys = sp.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION);
+                hygEd.putString(KEY_SPOOF_SYSTEM_VERSION,
+                        ColgramSessionHygiene.normalizeAndroidSystemVersion(rawSys));
+            }
+            String existingHelperTok = sp.getString(KEY_COLEMAILER_BOT_TOKEN, "");
+            if (existingHelperTok != null && !existingHelperTok.isEmpty()
+                    && !existingHelperTok.startsWith(BOT_SECRET_PREFIX)) {
+                hygEd.putString(KEY_COLEMAILER_BOT_TOKEN, sealBotSecret(existingHelperTok));
+            }
+            if (upgradingPreHygiene && !sp.getBoolean(KEY_MAX_ANONYMITY, false)) {
+                hygEd.putBoolean(KEY_AUTO_HIDE_PHONE, false);
+                hygEd.putBoolean(KEY_STEALTH_STORIES, false);
+                String savedModel = sp.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL);
+                if (!sp.contains(KEY_SPOOF_MODEL) || DEFAULT_MODEL.equals(savedModel)) {
+                    hygEd.putBoolean(KEY_CLOAK_ENABLED, false);
+                }
+            }
+            hygEd.apply();
         }
     }
 
@@ -276,6 +301,16 @@ public class ColgramConfig {
     /** Resets volatile test state for isolated JVM migration tests. */
     public static void resetForTest() {
         prefs = null;
+        cloakEnabled = false;
+        spoofDeviceModel = DEFAULT_MODEL;
+        spoofSystemVersion = DEFAULT_SYSTEM_VERSION;
+        spoofLang = DEFAULT_LANG;
+        cloakInitVersionBump = 0;
+        autoHidePhoneEnabled = false;
+        stealthStoriesEnabled = false;
+        maxAnonymityEnabled = false;
+        botTokenPrefill = DEFAULT_BOT_TOKEN;
+        helperBotToken = "";
         unlimitedMemoryConfigured = false;
         unlimitedMemoryEnabled = false;
         preV4UnlimitedOptIn = false;
@@ -284,9 +319,10 @@ public class ColgramConfig {
 
     private static void loadAllCachedPrefs(SharedPreferences p) {
         if (p == null) return;
-        cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, true);
+        cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, false);
         spoofDeviceModel = p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL);
-        spoofSystemVersion = p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION);
+        spoofSystemVersion = ColgramSessionHygiene.normalizeAndroidSystemVersion(
+                p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
         spoofLang = p.getString(KEY_SPOOF_LANG, DEFAULT_LANG);
         cloakInitVersionBump = p.getInt(KEY_CLOAK_INIT_BUMP, 0);
         antiDeleteEnabled = p.getBoolean(KEY_ANTI_DELETE_ENABLED, true);
@@ -299,7 +335,7 @@ public class ColgramConfig {
         ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false);
         ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false);
         bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true);
-        autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, true);
+        autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false);
         sandboxStorageEnabled = p.getBoolean(KEY_SANDBOX_STORAGE_ENABLED, true);
         customStorageDir = p.getString(KEY_CUSTOM_STORAGE_DIR, DEFAULT_STORAGE_FOLDER);
         builtinProxyEnabled = p.getBoolean(KEY_BUILTIN_PROXY_ENABLED, true);
@@ -328,7 +364,7 @@ public class ColgramConfig {
         keywordAlertsList = p.getString(KEY_KEYWORD_ALERTS_LIST, "");
         messageLoggerEnabled = p.getBoolean(KEY_MESSAGE_LOGGER, false);
         warpEnabled = p.getBoolean(KEY_WARP_ENABLED, false);
-        botTokenPrefill = p.getString("bot_token_prefill", DEFAULT_BOT_TOKEN);
+        botTokenPrefill = DEFAULT_BOT_TOKEN;
         autoProxyEnabled = p.getBoolean(KEY_AUTO_PROXY, false);
         strictProxySecurityEnabled = p.getBoolean(KEY_STRICT_PROXY_SECURITY, true);
         browserRouteMode = p.getString(KEY_BROWSER_ROUTE, "LOCAL_DPI");
@@ -336,7 +372,7 @@ public class ColgramConfig {
         maxAnonymityEnabled = p.getBoolean(KEY_MAX_ANONYMITY, false);
         saveOneTimeMediaEnabled = p.getBoolean(KEY_SAVE_ONETIME_MEDIA, true);
         hideScreenshotNotifyEnabled = p.getBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, true);
-        stealthStoriesEnabled = p.getBoolean(KEY_STEALTH_STORIES, true);
+        stealthStoriesEnabled = p.getBoolean(KEY_STEALTH_STORIES, false);
         forwardNoQuoteEnabled = p.getBoolean(KEY_FORWARD_NO_QUOTE, false);
         hidePhoneLocalEnabled = p.getBoolean(KEY_HIDE_PHONE_LOCAL, false);
         antiDeleteSelfEnabled = p.getBoolean(KEY_ANTI_DELETE_SELF, true);
@@ -354,7 +390,7 @@ public class ColgramConfig {
         broadcasterEnabled = p.getBoolean(KEY_COLEMAILER_BROADCASTER, false);
         autoSubEnabled = p.getBoolean(KEY_COLEMAILER_AUTOSUB, false);
         defaultMuteMode = p.getString(KEY_COLEMAILER_MUTE_MODE, "silent");
-        helperBotToken = p.getString(KEY_COLEMAILER_BOT_TOKEN, "");
+        helperBotToken = unsealBotSecret(p.getString(KEY_COLEMAILER_BOT_TOKEN, ""));
         colemailerState = p.getString(KEY_COLEMAILER_STATE, "");
         unlimitedMemoryConfigured = p.contains(KEY_UNLIMITED_MEMORY);
         unlimitedMemoryEnabled = p.getBoolean(KEY_UNLIMITED_MEMORY, false);
@@ -384,9 +420,12 @@ public class ColgramConfig {
 
     private static void updateCachedKey(SharedPreferences p, String key) {
         switch (key) {
-            case KEY_CLOAK_ENABLED: cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, true); break;
+            case KEY_CLOAK_ENABLED: cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, false); break;
             case KEY_SPOOF_MODEL: spoofDeviceModel = p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL); break;
-            case KEY_SPOOF_SYSTEM_VERSION: spoofSystemVersion = p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION); break;
+            case KEY_SPOOF_SYSTEM_VERSION:
+                spoofSystemVersion = ColgramSessionHygiene.normalizeAndroidSystemVersion(
+                        p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
+                break;
             case KEY_SPOOF_LANG: spoofLang = p.getString(KEY_SPOOF_LANG, DEFAULT_LANG); break;
             case KEY_CLOAK_INIT_BUMP: cloakInitVersionBump = p.getInt(KEY_CLOAK_INIT_BUMP, 0); break;
             case KEY_ANTI_DELETE_ENABLED: antiDeleteEnabled = p.getBoolean(KEY_ANTI_DELETE_ENABLED, true); break;
@@ -399,7 +438,7 @@ public class ColgramConfig {
             case KEY_GHOST_TYPING: ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false); break;
             case KEY_GHOST_ONLINE: ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false); break;
             case KEY_BYPASS_FLAG_SECURE: bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true); break;
-            case KEY_AUTO_HIDE_PHONE: autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, true); break;
+            case KEY_AUTO_HIDE_PHONE: autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false); break;
             case KEY_SANDBOX_STORAGE_ENABLED: sandboxStorageEnabled = p.getBoolean(KEY_SANDBOX_STORAGE_ENABLED, true); break;
             case KEY_CUSTOM_STORAGE_DIR: customStorageDir = p.getString(KEY_CUSTOM_STORAGE_DIR, DEFAULT_STORAGE_FOLDER); break;
             case KEY_BUILTIN_PROXY_ENABLED: builtinProxyEnabled = p.getBoolean(KEY_BUILTIN_PROXY_ENABLED, true); break;
@@ -428,7 +467,7 @@ public class ColgramConfig {
             case KEY_KEYWORD_ALERTS_LIST: keywordAlertsList = p.getString(KEY_KEYWORD_ALERTS_LIST, ""); break;
             case KEY_MESSAGE_LOGGER: messageLoggerEnabled = p.getBoolean(KEY_MESSAGE_LOGGER, false); break;
             case KEY_WARP_ENABLED: warpEnabled = p.getBoolean(KEY_WARP_ENABLED, false); break;
-            case "bot_token_prefill": botTokenPrefill = p.getString("bot_token_prefill", DEFAULT_BOT_TOKEN); break;
+            case "bot_token_prefill": break;
             case KEY_AUTO_PROXY: autoProxyEnabled = p.getBoolean(KEY_AUTO_PROXY, false); break;
             case KEY_STRICT_PROXY_SECURITY: strictProxySecurityEnabled = p.getBoolean(KEY_STRICT_PROXY_SECURITY, true); break;
             case KEY_BROWSER_ROUTE: browserRouteMode = p.getString(KEY_BROWSER_ROUTE, "LOCAL_DPI"); break;
@@ -436,7 +475,7 @@ public class ColgramConfig {
             case KEY_MAX_ANONYMITY: maxAnonymityEnabled = p.getBoolean(KEY_MAX_ANONYMITY, false); break;
             case KEY_SAVE_ONETIME_MEDIA: saveOneTimeMediaEnabled = p.getBoolean(KEY_SAVE_ONETIME_MEDIA, true); break;
             case KEY_HIDE_SCREENSHOT_NOTIFY: hideScreenshotNotifyEnabled = p.getBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, true); break;
-            case KEY_STEALTH_STORIES: stealthStoriesEnabled = p.getBoolean(KEY_STEALTH_STORIES, true); break;
+            case KEY_STEALTH_STORIES: stealthStoriesEnabled = p.getBoolean(KEY_STEALTH_STORIES, false); break;
             case KEY_FORWARD_NO_QUOTE: forwardNoQuoteEnabled = p.getBoolean(KEY_FORWARD_NO_QUOTE, false); break;
             case KEY_HIDE_PHONE_LOCAL: hidePhoneLocalEnabled = p.getBoolean(KEY_HIDE_PHONE_LOCAL, false); break;
             case KEY_ANTI_DELETE_SELF: antiDeleteSelfEnabled = p.getBoolean(KEY_ANTI_DELETE_SELF, true); break;
@@ -456,7 +495,7 @@ public class ColgramConfig {
             case KEY_COLEMAILER_BROADCASTER: broadcasterEnabled = p.getBoolean(KEY_COLEMAILER_BROADCASTER, false); break;
             case KEY_COLEMAILER_AUTOSUB: autoSubEnabled = p.getBoolean(KEY_COLEMAILER_AUTOSUB, false); break;
             case KEY_COLEMAILER_MUTE_MODE: defaultMuteMode = p.getString(KEY_COLEMAILER_MUTE_MODE, "silent"); break;
-            case KEY_COLEMAILER_BOT_TOKEN: helperBotToken = p.getString(KEY_COLEMAILER_BOT_TOKEN, ""); break;
+            case KEY_COLEMAILER_BOT_TOKEN: helperBotToken = unsealBotSecret(p.getString(KEY_COLEMAILER_BOT_TOKEN, "")); break;
             case KEY_COLEMAILER_STATE: colemailerState = p.getString(KEY_COLEMAILER_STATE, ""); break;
             case KEY_UNLIMITED_MEMORY:
                 unlimitedMemoryConfigured = p.contains(KEY_UNLIMITED_MEMORY);
@@ -570,11 +609,11 @@ public class ColgramConfig {
 
     public static void setSpoofSystemVersion(String version) {
         if (version == null || version.trim().isEmpty()) return;
-        String trimmed = version.trim();
-        boolean changed = !trimmed.equals(spoofSystemVersion);
-        spoofSystemVersion = trimmed;
+        String normalized = ColgramSessionHygiene.normalizeAndroidSystemVersion(version.trim());
+        boolean changed = !normalized.equals(spoofSystemVersion);
+        spoofSystemVersion = normalized;
         if (prefs != null) {
-            prefs.edit().putString(KEY_SPOOF_SYSTEM_VERSION, trimmed).apply();
+            prefs.edit().putString(KEY_SPOOF_SYSTEM_VERSION, normalized).apply();
         }
         if (changed) {
             bumpCloakInitVersion();
@@ -1200,10 +1239,11 @@ public class ColgramConfig {
     }
 
     public static void setBotTokenPrefill(String token) {
+        String clean = token == null ? "" : token.trim();
+        botTokenPrefill = clean;
         if (prefs != null) {
-            String clean = token == null ? "" : token;
-            botTokenPrefill = clean;
-            prefs.edit().putString("bot_token_prefill", clean).apply();
+            // Never persist raw bot token duplicate in colgram_secure_config.xml.
+            prefs.edit().remove("bot_token_prefill").apply();
         }
     }
 
@@ -1625,8 +1665,80 @@ public class ColgramConfig {
         if (prefs != null) {
             String clean = token == null ? "" : token.trim();
             helperBotToken = clean;
-            prefs.edit().putString(KEY_COLEMAILER_BOT_TOKEN, clean).apply();
+            prefs.edit().putString(KEY_COLEMAILER_BOT_TOKEN, clean.isEmpty() ? "" : sealBotSecret(clean)).apply();
         }
+    }
+
+    private static final String BOT_SECRET_PREFIX = "enc_v1:";
+    private static final String BOT_KEYSTORE_ALIAS = "colgram_config_bot_key";
+
+    static String sealBotSecret(String plain) {
+        if (plain == null || plain.isEmpty()) return "";
+        if (plain.startsWith(BOT_SECRET_PREFIX)) return plain;
+        try {
+            javax.crypto.SecretKey key = getOrCreateBotConfigKey();
+            if (key != null) {
+                javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                c.init(javax.crypto.Cipher.ENCRYPT_MODE, key);
+                byte[] iv = c.getIV();
+                byte[] ct = c.doFinal(plain.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                byte[] combined = new byte[1 + iv.length + ct.length];
+                combined[0] = (byte) iv.length;
+                System.arraycopy(iv, 0, combined, 1, iv.length);
+                System.arraycopy(ct, 0, combined, 1 + iv.length, ct.length);
+                return BOT_SECRET_PREFIX + java.util.Base64.getEncoder().encodeToString(combined);
+            }
+        } catch (Throwable ignored) {}
+        return plain;
+    }
+
+    static String unsealBotSecret(String stored) {
+        if (stored == null || stored.isEmpty()) return "";
+        if (!stored.startsWith(BOT_SECRET_PREFIX)) return stored;
+        try {
+            javax.crypto.SecretKey key = getOrCreateBotConfigKey();
+            if (key != null) {
+                byte[] raw = java.util.Base64.getDecoder().decode(stored.substring(BOT_SECRET_PREFIX.length()));
+                if (raw.length > 17) {
+                    int ivLen = raw[0] & 0xFF;
+                    if (ivLen > 0 && 1 + ivLen < raw.length) {
+                        javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                        c.init(javax.crypto.Cipher.DECRYPT_MODE, key,
+                                new javax.crypto.spec.GCMParameterSpec(128, raw, 1, ivLen));
+                        byte[] pt = c.doFinal(raw, 1 + ivLen, raw.length - 1 - ivLen);
+                        return new String(pt, java.nio.charset.StandardCharsets.UTF_8);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private static javax.crypto.SecretKey getOrCreateBotConfigKey() {
+        try {
+            java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(BOT_KEYSTORE_ALIAS)) {
+                java.security.Key existing = ks.getKey(BOT_KEYSTORE_ALIAS, null);
+                if (existing instanceof javax.crypto.SecretKey) {
+                    return (javax.crypto.SecretKey) existing;
+                }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance(
+                        android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                kg.init(new android.security.keystore.KeyGenParameterSpec.Builder(
+                        BOT_KEYSTORE_ALIAS,
+                        android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                                | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build());
+                return kg.generateKey();
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     public static String getColemailerState() {

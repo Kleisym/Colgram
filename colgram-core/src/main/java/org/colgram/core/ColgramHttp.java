@@ -78,19 +78,22 @@ public final class ColgramHttp {
 
     private static Response executeWithRelays(String urlStr, String jsonBody, String bearer) throws IOException {
         List<String> attempts = new ArrayList<>();
+        boolean botTokenUrl = ColgramSessionHygiene.isBotApiTokenUrl(urlStr);
         boolean proxyFirst = preferProxyFirst();
         if (!proxyFirst && !ColgramConfig.isMaxAnonymityEnabled()) {
             try {
                 return open(urlStr, null, jsonBody, bearer);
             } catch (Throwable t) {
-                attempts.add("напрямую: " + reason(t));
+                attempts.add("напрямую: " + ColgramSessionHygiene.redactBotToken(reason(t)));
             }
         }
 
-        Response configured = viaConfiguredRelay(urlStr, jsonBody, bearer, attempts);
-        if (configured != null) return configured;
+        if (!botTokenUrl) {
+            Response configured = viaConfiguredRelay(urlStr, jsonBody, bearer, attempts);
+            if (configured != null) return configured;
+        }
 
-        List<ColgramProxyManager.ProxyItem> relays = relayCandidates();
+        List<ColgramProxyManager.ProxyItem> relays = relayCandidatesForUrl(urlStr);
         int used = 0;
         for (ColgramProxyManager.ProxyItem relay : relays) {
             if (used++ >= MAX_RELAY_ATTEMPTS) break;
@@ -100,23 +103,26 @@ public final class ColgramHttp {
                         + ":" + relay.port);
                 return r;
             } catch (Throwable t) {
-                attempts.add(relay.address + ":" + relay.port + " -> " + reason(t));
+                attempts.add(relay.address + ":" + relay.port + " -> "
+                        + ColgramSessionHygiene.redactBotToken(reason(t)));
             }
         }
-        Response tunneled = viaConnectRelays(urlStr, jsonBody, bearer, attempts);
-        if (tunneled != null) return tunneled;
+        if (!botTokenUrl) {
+            Response tunneled = viaConnectRelays(urlStr, jsonBody, bearer, attempts);
+            if (tunneled != null) return tunneled;
+        }
 
         if (proxyFirst && !ColgramConfig.isMaxAnonymityEnabled()) {
             try {
                 return open(urlStr, null, jsonBody, bearer);
             } catch (Throwable t) {
-                attempts.add("напрямую: " + reason(t));
+                attempts.add("напрямую: " + ColgramSessionHygiene.redactBotToken(reason(t)));
             }
         }
         if (relays.isEmpty() && attempts.isEmpty()) {
             attempts.add("нет доступного прокси/релея");
         }
-        throw new IOException(join(attempts));
+        throw new IOException(ColgramSessionHygiene.redactBotToken(join(attempts)));
     }
 
     /**
@@ -181,6 +187,7 @@ public final class ColgramHttp {
     }
 
     private static Response viaConfiguredRelayFast(String urlStr, List<String> attempts) {
+        if (!ColgramSessionHygiene.allowUntrustedRelayForUrl(urlStr)) return null;
         String relay = ColgramConfig.getRelayUrl();
         if (relay == null || relay.trim().isEmpty()) return null;
         HttpURLConnection conn = null;
@@ -190,7 +197,7 @@ public final class ColgramHttp {
             conn = (HttpURLConnection) new URL(relay + sep + "url=" + target).openConnection(Proxy.NO_PROXY);
             conn.setConnectTimeout(FAST_CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(FAST_READ_TIMEOUT_MS);
-            conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+            conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
             conn.setRequestProperty("Accept", "application/json");
             int code = conn.getResponseCode();
             InputStream stream = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
@@ -232,7 +239,7 @@ public final class ColgramHttp {
         try {
             conn.setConnectTimeout(FAST_CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(FAST_READ_TIMEOUT_MS);
-            conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+            conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
             conn.setRequestProperty("Accept", "application/json");
             int code = conn.getResponseCode();
             InputStream stream = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
@@ -270,6 +277,7 @@ public final class ColgramHttp {
      */
     private static Response viaConfiguredRelay(String urlStr, String jsonBody, String bearer,
                                                List<String> attempts) {
+        if (!ColgramSessionHygiene.allowUntrustedRelayForUrl(urlStr)) return null;
         String relay = ColgramConfig.getRelayUrl();
         if (relay == null || relay.trim().isEmpty()) return null;
         try {
@@ -279,7 +287,7 @@ public final class ColgramHttp {
             HttpURLConnection conn = (HttpURLConnection) new URL(via).openConnection(Proxy.NO_PROXY);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+            conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
             conn.setRequestProperty("Accept", "application/json");
             if (bearer != null && !bearer.isEmpty()) {
                 conn.setRequestProperty("X-Colgram-Authorization", bearer);
@@ -367,9 +375,59 @@ public final class ColgramHttp {
     private static final long TRANSPORT_CACHE_MS = 60000L;
 
     /**
-     * Relays worth trying: local desync listener first; explicit or auto-proxy third-party
-     * SOCKS5 relays only when allowed by user settings.
+     * Returns ONLY a Bot-API-safe transport proxy: local DPI bypass listener or explicit
+     * user-configured SOCKS5 proxy. Scraped public proxies are NEVER returned for Bot API tokens.
      */
+    public static synchronized Proxy pickSafeBotApiProxy() {
+        if (ColgramDpiBypass.isBound()) {
+            int port = ColgramDpiBypass.activePort();
+            if (port > 0) {
+                return new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", port));
+            }
+        }
+        ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
+        if (isThirdPartySocks(active) && !active.autoSelected) {
+            return new Proxy(Proxy.Type.SOCKS, new InetSocketAddress(active.address, active.port));
+        }
+        return null;
+    }
+
+    /** True if {@code proxy} is safe for carrying Telegram Bot API tokens (never a scraped public relay). */
+    public static boolean isSafeBotApiProxy(Proxy proxy) {
+        if (proxy == null || Proxy.NO_PROXY.equals(proxy)) return true;
+        if (proxy.address() instanceof InetSocketAddress) {
+            InetSocketAddress isa = (InetSocketAddress) proxy.address();
+            String host = isa.getHostString();
+            if (ColgramDohResolver.isLoopbackHost(host)) return true;
+            ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
+            if (isThirdPartySocks(active) && !active.autoSelected
+                    && active.address != null && active.address.equalsIgnoreCase(host)
+                    && active.port == isa.getPort()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Relays worth trying: local desync listener first; explicit or auto-proxy third-party
+     * SOCKS5 relays only when allowed by user settings and NEVER for Bot API token URLs.
+     */
+    private static List<ColgramProxyManager.ProxyItem> relayCandidatesForUrl(String urlStr) {
+        if (ColgramSessionHygiene.isBotApiTokenUrl(urlStr)) {
+            List<ColgramProxyManager.ProxyItem> safe = new ArrayList<>();
+            if (ColgramDpiBypass.isBound()) {
+                safe.add(new ColgramProxyManager.ProxyItem("127.0.0.1", ColgramDpiBypass.activePort(), "", 0));
+            }
+            ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
+            if (isThirdPartySocks(active) && !active.autoSelected) {
+                safe.add(active);
+            }
+            return safe;
+        }
+        return relayCandidates();
+    }
+
     private static List<ColgramProxyManager.ProxyItem> relayCandidates() {
         List<ColgramProxyManager.ProxyItem> out = new ArrayList<>();
         ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
@@ -456,7 +514,7 @@ public final class ColgramHttp {
         HttpURLConnection conn = openConfiguredConnection(urlStr, socksHost, socksPort);
         conn.setConnectTimeout(connectTimeoutMs);
         conn.setReadTimeout(readTimeoutMs);
-        conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+        conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
         conn.setRequestProperty("Accept", "application/octet-stream, */*");
         return conn;
     }
@@ -524,7 +582,7 @@ public final class ColgramHttp {
         try {
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+            conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
             conn.setRequestProperty("Accept", "application/json");
             if (bearer != null && !bearer.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + bearer);
@@ -592,7 +650,7 @@ public final class ColgramHttp {
             java.io.OutputStream rawOut = tunnel.getOutputStream();
             rawOut.write(("CONNECT " + host + ":" + port + " HTTP/1.1\r\n"
                     + "Host: " + host + ":" + port + "\r\n"
-                    + "User-Agent: " + ColgramPolymorphicStealth.pickBrowserUserAgent() + "\r\n\r\n").getBytes("UTF-8"));
+                    + "User-Agent: " + ColgramSessionHygiene.getStableAndroidWebUa() + "\r\n\r\n").getBytes("UTF-8"));
             rawOut.flush();
             String status = readLine(tunnel.getInputStream());
             if (status == null || !status.contains(" 200")) {
@@ -622,7 +680,7 @@ public final class ColgramHttp {
             StringBuilder req = new StringBuilder();
             req.append(jsonBody != null ? "POST " : "GET ").append(path).append(" HTTP/1.1\r\n");
             req.append("Host: ").append(host).append("\r\n");
-            req.append("User-Agent: ").append(ColgramPolymorphicStealth.pickBrowserUserAgent()).append("\r\n");
+            req.append("User-Agent: ").append(ColgramSessionHygiene.getStableAndroidWebUa()).append("\r\n");
             req.append("Accept: application/json\r\n");
             if (bearer != null && !bearer.isEmpty()) {
                 req.append("Authorization: Bearer ").append(bearer).append("\r\n");

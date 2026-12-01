@@ -46,6 +46,7 @@ public class ColgramPremiumActivity extends BaseFragment {
 
     private RecyclerListView listView;
     private ListAdapter listAdapter;
+    private long lastNavTapMs;
 
     private int rowCount;
     private int heroRow;
@@ -170,12 +171,22 @@ public class ColgramPremiumActivity extends BaseFragment {
         return fragmentView;
     }
 
+    private boolean canNavigateNow() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastNavTapMs < 360L) {
+            return false;
+        }
+        lastNavTapMs = now;
+        return true;
+    }
+
     private void handleRowClick(View view, int position) {
         Activity act = getParentActivity();
         if (position == savedTagsToggleRow) {
             boolean next = !ColgramPremiumConfig.isSavedTagsEnabled();
             ColgramPremiumConfig.setSavedTagsEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.savedReactionTagsUpdate, 0L);
             if (next) {
                 MessagesController.getInstance(currentAccount).getSavedReactionTags(0L, true);
@@ -202,6 +213,7 @@ public class ColgramPremiumActivity extends BaseFragment {
                     "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE,
                     false, false, false, "Импортировать",
                     val -> {
+                        if (isFinishing() || getParentActivity() == null) return;
                         int imported = ColgramSavedTagsStore.importJson(act, currentAccount, val);
                         if (imported > 0) {
                             NotificationCenter.getInstance(currentAccount).postNotificationName(
@@ -217,6 +229,7 @@ public class ColgramPremiumActivity extends BaseFragment {
             boolean next = !ColgramPremiumConfig.isBlockSponsoredAdsEnabled();
             ColgramPremiumConfig.setBlockSponsoredAdsEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
         } else if (position == bypassNoForwardsRow) {
             boolean next = !ColgramPremiumConfig.isBypassNoForwardsEnabled();
             ColgramPremiumConfig.setBypassNoForwardsEnabled(next);
@@ -252,12 +265,16 @@ public class ColgramPremiumActivity extends BaseFragment {
         } else if (position == appIconsRow) {
             showLauncherIconPicker();
         } else if (position == infiniteStorageRow) {
+            if (!canNavigateNow()) return;
             presentFragment(new ColgramFilesActivity());
         } else if (position == ghostHubRow) {
+            if (!canNavigateNow()) return;
             presentFragment(new ColgramSettingsActivity());
         } else if (position == antiSpamHubRow) {
+            if (!canNavigateNow()) return;
             presentFragment(new ColgramAntiSpamActivity());
         } else if (position == defenderHubRow) {
+            if (!canNavigateNow()) return;
             presentFragment(new ColgramDefenderActivity());
         }
     }

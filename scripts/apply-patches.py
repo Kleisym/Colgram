@@ -981,12 +981,6 @@ def inject_hooks(repo_path):
         "public static int getMaxAccountCount() {\n        return UserConfig.MAX_ACCOUNT_COUNT;\n    }",
         "UserConfig Unlock Max Account Count"
     )
-    patch_file(
-        user_config,
-        "public static boolean hasPremiumOnAccounts() {",
-        "public static boolean hasPremiumOnAccounts() {\n        if (true) return true;",
-        "UserConfig Has Premium on Accounts"
-    )
 
     # 14. UserInfoActivity.java -> Bypass account limit check on Add Account
     user_info_activity = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "UserInfoActivity.java")
@@ -1168,7 +1162,7 @@ def inject_hooks(repo_path):
                 MessagesController.getGlobalMainSettings().edit().putString("language", cur.getKey()).apply();
             }
 
-            presentFragment(new LoginActivity().setIntroView(frameContainerView, startMessagingButton), false);
+            presentFragment(new LoginActivity().setIntroView(frameContainerView, startMessagingButton), true);
             destroyed = true;
         });"""
             if old_btn_pattern in content:
@@ -1247,7 +1241,7 @@ def inject_hooks(repo_path):
                 LocaleController.getInstance().applyLanguage(targetInfo, true, false, currentAccount);
                 MessagesController.getGlobalMainSettings().edit().putString("language", targetInfo.getKey()).apply();
             }
-            presentFragment(new LoginActivity().setIntroView(frameContainerView, startMessagingButton), false);
+            presentFragment(new LoginActivity().setIntroView(frameContainerView, startMessagingButton), true);
             destroyed = true;
         });
 
@@ -2968,7 +2962,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramConfettiView.java", "ColgramColaSlideView.java", "ColgramEasterEggs.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramConfettiView.java", "ColgramColaSlideView.java", "ColgramEasterEggs.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -3139,7 +3133,7 @@ def inject_hooks(repo_path):
             "                    // whereas an if-then that always completes abruptly still lets the\n"
             "                    // enclosing block complete normally (JLS 14.21).\n"
             "                    if (true) {\n"
-            "                        SharedConfig.pushStringStatus = \"__FIREBASE_DISABLED__\";\n"
+            "                        SharedConfig.pushStringStatus = \"__FIREBASE_FAILED__\";\n"
             "                        return;\n"
             "                    }\n"
         )
@@ -4038,24 +4032,23 @@ def inject_hooks(repo_path):
             'if (currentUser != null && currentUser.phone == null) currentUser.phone = "";\n            return currentUser != null && currentUser.phone != null ? currentUser.phone : "";',
             "UserConfig Safe ClientPhone"
         )
-        patch_file(
-            user_config,
-            "public boolean isPremium() {",
-            "public boolean isPremium() {\n        if (true) return true;",
-            "UserConfig Unlock Client-Side Premium"
-        )
-
 
     # 34. BuildVars.java -> Official Telegram Android credentials & disable SafetyNet check
     build_vars_file = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "BuildVars.java")
     if os.path.exists(build_vars_file):
         def build_vars_injector(content):
-            import re
-            content = re.sub(r'public static int APP_ID = \d+;[^\n]*', 'public static int APP_ID = 6; // Official Telegram for Android', content)
-            content = re.sub(r'public static String APP_HASH = "[^"]+";', 'public static String APP_HASH = "eb06d4abfb49dc3eeb1aeb98ae0f581e";', content)
-            content = re.sub(r'public static String SAFETYNET_KEY = "[^"]*";', 'public static String SAFETYNET_KEY = "";', content)
-            return content
-        patch_file(build_vars_file, build_vars_injector, "APP_ID = 6", "BuildVars Set APP_ID & APP_HASH to Official Android & Clear SafetyNet")
+            env_id = os.environ.get("COLGRAM_API_ID", "").strip()
+            env_hash = os.environ.get("COLGRAM_API_HASH", "").strip()
+            use_env = env_id.isdigit() and int(env_id) > 0 and bool(env_hash)
+            target_id = int(env_id) if use_env else 6
+            target_hash = env_hash if use_env else "eb06d4abfb49dc3eeb1aeb98ae0f581e"
+            id_decl = f"public static int APP_ID = {target_id};" + ("" if use_env else " // Official Telegram for Android")
+            updated = re.sub(r'public static int APP_ID = \d+;[^\n]*', id_decl, content)
+            updated = re.sub(r'public static String APP_HASH = "[^"]+";', f'public static String APP_HASH = "{target_hash}";', updated)
+            updated = re.sub(r'public static String SAFETYNET_KEY = "[^"]*";', 'public static String SAFETYNET_KEY = "";', updated)
+            updated = re.sub(r'public static boolean SUPPORTS_PASSKEYS = (?:true|false);', 'public static boolean SUPPORTS_PASSKEYS = false;', updated)
+            return CONVERGED if updated == content else updated
+        patch_file(build_vars_file, build_vars_injector, None, "BuildVars Set APP_ID & APP_HASH, Clear SafetyNet, and Disable Passkeys")
 
 
     # 35. ProxyListActivity.java -> Runtime state and bounded stock checks
@@ -8234,6 +8227,8 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramPremiumActivity.java",
         "ColgramNativeTagsBridge.java",
         "ColgramReadReceiptsHelper.java",
+        "ColgramPostButtonsBridge.java",
+        "ColgramPostButtonsSheet.java",
     ):
         src = os.path.join(template_dir, name)
         if os.path.isfile(src):
@@ -14415,7 +14410,7 @@ _SUPERSEDED_TURBO_MARKERS = {
 }
 
 _SUPERSEDED_ATTACH_SPOOF_MARKERS = {
-    "ConnectionsManager.java spoof installer & perfClass in native_init": "int perfClass = org.colgram.core.ColgramConfig.isCloakEnabled()",
+    "ConnectionsManager.java perfClass in native_init": "int perfClass = org.colgram.core.ColgramConfig.isCloakEnabled()",
     "ChatAttachAlert.java SAF audio pick null fmessages crash & dismiss fix": "colgram-nonblocking-audio",
     "ChatAttachAlert.java SAF files pick null fmessages crash & dismiss fix": "colgram-nonblocking-doc",
     "ChatActivity.java option 9990 complete purge": "SendMessagesHelper.colgramCancelMessageTransfers(currentAccount, selectedObject)",
@@ -17262,15 +17257,12 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
     ),
     (
         'TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java',
-        'ConnectionsManager.java spoof installer & perfClass in native_init',
+        'ConnectionsManager.java perfClass in native_init',
         (
             '        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();\n'
             '        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, effectivePush, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), SharedConfig.measureDevicePerformanceClass());\n'
         ),
         (
-            '        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {\n'
-            '            installer = "com.android.vending";\n'
-            '        }\n'
             '        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();\n'
             '        int perfClass = org.colgram.core.ColgramConfig.isCloakEnabled()\n'
             '                ? SharedConfig.PERFORMANCE_CLASS_HIGH\n'
@@ -18071,6 +18063,12 @@ def main():
     inject_ui_premium_patches(target_repo, patch_file, _patch_file_eol, koliti_enabled)
     from read_symbiosis_patches import apply as inject_read_symbiosis_patches
     inject_read_symbiosis_patches(target_repo, patch_file, _patch_file_eol)
+    from session_hygiene_patches import apply as inject_session_hygiene_patches
+    inject_session_hygiene_patches(target_repo, patch_file, _patch_file_eol)
+    from backnav_patches import apply as inject_backnav_patches
+    inject_backnav_patches(target_repo, patch_file, _patch_file_eol)
+    from post_buttons_patches import apply as inject_post_buttons_patches
+    inject_post_buttons_patches(target_repo, patch_file, _patch_file_eol)
     from koliti_split_patches import apply as inject_koliti_split_patches
     inject_koliti_split_patches(target_repo, patch_file, _patch_file_eol, koliti_enabled)
     normalize_variant_manifests(target_repo)

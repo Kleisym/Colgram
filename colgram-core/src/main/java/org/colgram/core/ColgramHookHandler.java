@@ -839,14 +839,25 @@ public class ColgramHookHandler {
 
     /**
      * HOOK: Called from ConnectionsManager before native initConnection.
-     * Spoofs hardware, OS, and client parameters.
+     * Enforces wire identity coherence via ColgramSessionHygiene / ColgramCloak.
      */
     public static Map<String, String> hookInitConnection(
             String model,
             String sysVersion,
             String appVersion,
             String lang) {
-        return ColgramCloak.getCloakedConnectionParams(model, sysVersion, appVersion, lang);
+        Map<String, String> params = ColgramCloak.getCloakedConnectionParams(model, sysVersion, appVersion, lang);
+        if (params != null) {
+            if (params.containsKey("app_version")) {
+                params.put("app_version",
+                        ColgramSessionHygiene.stripColgramVersionPreservingBuild(params.get("app_version")));
+            }
+            if (params.containsKey("system_version")) {
+                params.put("system_version",
+                        ColgramSessionHygiene.normalizeAndroidSystemVersion(params.get("system_version")));
+            }
+        }
+        return params;
     }
 
     /**
@@ -1612,11 +1623,9 @@ public class ColgramHookHandler {
         return result.url;
     }
 
-    /** Replaces real Build.MODEL / manufacturer inside WebView and Mini App User-Agents with the spoof profile. */
+    /** Replaces real Build.MODEL / manufacturer inside WebView and Mini App User-Agents only when cloaking is active. */
     public static String cloakWebViewUserAgent(String originalUa, boolean isBot, String appVersionName, String perfClass) {
-        boolean cloak = ColgramConfig.isCloakEnabled()
-                || ColgramConfig.isDefenderWebViewHardeningEnabled()
-                || ColgramConfig.isMaxAnonymityEnabled();
+        boolean cloak = ColgramConfig.isCloakEnabled() || ColgramConfig.isMaxAnonymityEnabled();
         return ColgramSecurityPolicy.buildCloakedWebViewUserAgent(
                 originalUa,
                 ColgramCloak.getEffectiveDeviceModel(),
@@ -1629,13 +1638,12 @@ public class ColgramHookHandler {
 
     /** Returns JS shim spoofing Client Hints / navigator / WebGL renderer for WebViews when cloaking is active. */
     public static String buildWebViewSpoofJs() {
-        boolean cloak = ColgramConfig.isCloakEnabled()
-                || ColgramConfig.isDefenderWebViewHardeningEnabled()
-                || ColgramConfig.isMaxAnonymityEnabled();
+        boolean cloak = ColgramConfig.isCloakEnabled() || ColgramConfig.isMaxAnonymityEnabled();
         return ColgramSecurityPolicy.buildWebViewSpoofJs(
                 ColgramCloak.getEffectiveDeviceModel(),
                 ColgramCloak.getEffectiveSystemVersion(),
-                cloak);
+                cloak,
+                ColgramConfig.isMaxAnonymityEnabled());
     }
 
     // --- Anti-Ping Collapsed Stubs, Interaction Cache, Shadow Vault & Hard Cap hooks ---
