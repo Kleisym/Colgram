@@ -717,6 +717,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             timezoneOffset = 0;
         }
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
         ],
         """        if (packageId == null) {
             packageId = "";
