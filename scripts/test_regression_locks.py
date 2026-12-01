@@ -438,5 +438,190 @@ class Cg13FixLocksTest(unittest.TestCase):
         self.assertIn("ColgramPostButtonsSheet.showGlobalSetup(", csa)
 
 
+class Cg14FixLocksTest(unittest.TestCase):
+    """Hard regression locks for CG14 Workstream A (Default-ON Live Cloak + Pre-Login UI) and Workstream B (Multi-Surface Post Buttons)."""
+
+    def test_workstream_a_cg14_cloak_and_prelogin_locks(self):
+        cfg = _read(CORE / "ColgramConfig.java")
+        for sym in (
+            "KEY_CLOAK_USER_EXPLICIT",
+            "colgram_cloak_v3_default_on",
+            "INIT_LOCK",
+            "volatile boolean initialized",
+            "public static void reloadFromDisk()",
+            "public static boolean isCloakUserExplicit()",
+            ".commit()",
+        ):
+            self.assertIn(sym, cfg, sym)
+
+        cloak = _read(CORE / "ColgramCloak.java")
+        for sym in (
+            '"samsung SM-S918B"',
+            "getPresetProfiles()",
+            "canonicalizeModel(",
+            "getDisplayNameForModel(",
+        ):
+            self.assertIn(sym, cloak, sym)
+        self.assertNotIn("ColgramConfig.getSpoofLang()", cloak)
+
+        sh = _read(CORE / "ColgramSessionHygiene.java")
+        self.assertIn("cleanRealLang", sh)
+        self.assertIn("cleanRealSysLang", sh)
+        self.assertNotIn("ColgramConfig.getSpoofLang()", sh)
+
+        shp = _read(SCRIPTS / "session_hygiene_patches.py")
+        for sym in (
+            "ConnectionsManager::setDeviceIdentity(",
+            "native_setDeviceIdentity",
+            "if (Instance[a] != null)",
+            "colgramReloadDeviceIdentity()",
+            "colgramIsDeviceIdentityRestartPending()",
+            "colgramGetConfiguredWireModel()",
+            "colgramGetConfiguredWireSystemVersion()",
+            "colgramGetLiveWireIdentity()",
+            "ColgramPreLoginCloakSheet.show(",
+            "colgramCloakButton",
+            "ColgramConfig.init(",
+            "helloWorld",
+        ):
+            self.assertIn(sym, shp, sym)
+
+        sheet = _read(TEMPLATES / "ColgramPreLoginCloakSheet.java")
+        for sym in (
+            "ColgramCloak.getPresetProfiles()",
+            "ConnectionsManager.colgramReloadDeviceIdentity()",
+            "ConnectionsManager.colgramIsDeviceIdentityRestartPending()",
+            "restartApplicationCleanly(",
+            "Перезапустить и применить",
+            "ColgramConfig.setCloakEnabled(",
+        ):
+            self.assertIn(sym, sheet, sym)
+        for forbidden in ("ColgramAiOrbView", "ColgramAiSheet", "ColgramGlobalOrbController"):
+            self.assertNotIn(forbidden, sheet, forbidden)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertGreaterEqual(ap.count("ColgramPreLoginCloakSheet.java"), 2)
+        self.assertIn("colgramLastWireDeviceModel", ap)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        for sym in (
+            "ConnectionsManager.colgramReloadDeviceIdentity()",
+            "ConnectionsManager.colgramIsDeviceIdentityRestartPending()",
+            "ConnectionsManager.colgramGetConfiguredWireModel()",
+            "ColgramCloak.getPresetProfiles()",
+            "ConnectionsManager.colgramGetLiveWireModel()",
+            "ColgramPreLoginCloakSheet.show(",
+            "promptRestartForCloakChange(",
+            "restartApplicationCleanly(",
+            "ColgramSessionHygiene.getSettingsSummary(",
+        ):
+            self.assertIn(sym, csa, sym)
+
+    def test_workstream_b_cg14_post_buttons_multisurface_locks(self):
+        model = _read(CORE / "ColgramPostButtonsModel.java")
+        for sym in (
+            "isForwardCompatibleButtonType(",
+            "hasForwardIncompatibleButtons()",
+            "onlyForwardCompatibleButtons()",
+            "withoutIconCustomEmojiIds()",
+            "stagedMediaPath",
+            "hasStagedMedia()",
+        ):
+            self.assertIn(sym, model, sym)
+
+        payload = _read(CORE / "ColgramBotApiPayload.java")
+        for sym in (
+            "canPostInChat(",
+            "canEditInChat(",
+            "messageThreadId > 1L",
+            "isCustomEmojiRejectedError(",
+            "isChatUnavailableForDirectBotError(",
+            "isBotDmNotStartedError(",
+            "formatErrorForBot(",
+        ):
+            self.assertIn(sym, payload, sym)
+
+        client = _read(CORE / "ColgramBotApiClient.java")
+        for sym in (
+            "performHttpsViaAuthSocksBridge",
+            "sendMessageWithGridFallback(",
+            "editReplyMarkupWithGridFallback(",
+            "sendMediaWithGridFallback(",
+            "withoutIconCustomEmojiIds()",
+        ):
+            self.assertIn(sym, client, sym)
+        r1 = client.index("// Rung 1: Local DPI bypass listener")
+        r2 = client.index("// Rung 2: Explicit user-selected SOCKS5 proxy")
+        r3 = client.index("// Rung 3:", r2)
+        self.assertIn("performHttpsViaAuthSocksBridge", client[r1:r2])
+        self.assertNotIn("Proxy.Type.SOCKS", client[r1:r2])
+        self.assertIn("performHttpsViaAuthSocksBridge", client[r2:r3])
+        self.assertNotIn("Proxy.Type.SOCKS", client[r2:r3])
+
+        bridge = _read(TEMPLATES / "ColgramPostButtonsBridge.java")
+        for sym in (
+            "enum DeliveryMode",
+            "BOT_DM_FORWARD",
+            "DIRECT_GROUP",
+            "TL_messages_getHistory",
+            "TL_messages_startBot",
+            "TL_messages_forwardMessages",
+            "drop_author",
+            "discoverAvailableColgramBots",
+            "openBotFather",
+            "bindDraftPreviewBar",
+            "sendStagedBotMediaFromDraft",
+            "interceptComposerAttachPhotos",
+            "interceptComposerPhotoEntry",
+            "interceptComposerMediaSend",
+            "colgramClearComposerAfterExternalSend",
+            "fetchLatestBotDmMsgIdSync",
+            "prevMaxMsgId > 0 && m.id <= prevMaxMsgId",
+        ):
+            self.assertIn(sym, bridge, sym)
+        self.assertNotIn("bestFallbackId", bridge)
+
+        sheet = _read(TEMPLATES / "ColgramPostButtonsSheet.java")
+        for sym in (
+            "hostFragment.showDialog(",
+            "inlineStatusBanner",
+            "forwardWarnBanner",
+            "discoverAvailableColgramBots",
+            "openBotFather",
+            "botQuickConnectRow",
+            "initialPostText",
+            "onlyForwardCompatibleButtons",
+        ):
+            self.assertIn(sym, sheet, sym)
+        self.assertNotIn(
+            "if (mode != MODE_GLOBAL_SETUP) {\n            body.addView(buildGridPreviewCard()",
+            sheet.replace("\r\n", "\n"),
+        )
+
+        pbp = _read(SCRIPTS / "post_buttons_patches.py")
+        for sym in (
+            "colgramPostButtonsButton",
+            "colgramDraftButtonsBar",
+            "colgramSendPopupButtonsItem",
+            "colgramDeferClearOnExternalSend",
+            "colgramHasPendingStagedMedia()",
+            "checkUi_TopViewVisibility()",
+            "calculateIslandTotalHeight(",
+            "updateFieldRight",
+            "onShowSubMenu()",
+            "updateBottomOverlay",
+            "chatMode == MODE_SAVED",
+            "interceptComposerAttachPhotos",
+            "interceptComposerPhotoEntry",
+            "interceptComposerMediaSend",
+        ):
+            self.assertIn(sym, pbp, sym)
+        self.assertFalse(
+            any("ChatAttachAlert" in ln and not ln.lstrip().startswith("#")
+                for ln in pbp.split('"""', 2)[-1].splitlines()),
+            "post_buttons_patches.py must never touch ChatAttachAlert",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

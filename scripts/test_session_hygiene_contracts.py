@@ -25,13 +25,20 @@ def read_text(path: Path) -> str:
 
 class SessionHygieneContractsTest(unittest.TestCase):
     TARGET_RELS = (
+        "TMessagesProj/jni/tgnet/ConnectionsManager.h",
         "TMessagesProj/jni/tgnet/ConnectionsManager.cpp",
+        "TMessagesProj/jni/TgNetWrapper.cpp",
         "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java",
         "TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java",
         "TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java",
         "TMessagesProj/src/main/java/org/telegram/messenger/PushListenerController.java",
         "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
         "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java",
+        "TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java",
+        "TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java",
+        "TMessagesProj/src/main/java/org/telegram/ui/PassportActivity.java",
+        "TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java",
+        "TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java",
     )
 
     def _copy_targets(self, dst_root: Path) -> None:
@@ -76,6 +83,21 @@ class SessionHygieneContractsTest(unittest.TestCase):
             cpp = snap1["TMessagesProj/jni/tgnet/ConnectionsManager.cpp"]
             self.assertIn("bool isLoopbackProxy = false;", cpp)
             self.assertIn("&& !isLoopbackProxy)", cpp)
+            self.assertIn("void ConnectionsManager::setDeviceIdentity(", cpp)
+            self.assertIn("datacenter.second->resetInitVersion();", cpp)
+            self.assertIn("updateDcSettings(0, false, false);", cpp)
+
+            ch = snap1["TMessagesProj/jni/tgnet/ConnectionsManager.h"]
+            self.assertIn(
+                "void setDeviceIdentity(std::string deviceModel, std::string systemVersion, int32_t performanceClass, uint32_t version);",
+                ch,
+            )
+
+            wrapper = snap1["TMessagesProj/jni/TgNetWrapper.cpp"]
+            self.assertIn("void setDeviceIdentity(JNIEnv *env", wrapper)
+            self.assertIn("deviceModel != nullptr ? env->GetStringUTFChars(deviceModel, 0) : nullptr", wrapper)
+            self.assertIn("systemVersion != nullptr ? env->GetStringUTFChars(systemVersion, 0) : nullptr", wrapper)
+            self.assertIn('{"native_setDeviceIdentity", "(ILjava/lang/String;Ljava/lang/String;II)V", (void *) setDeviceIdentity}', wrapper)
 
             bv = snap1["TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"]
             self.assertIn("public static boolean SUPPORTS_PASSKEYS = false;", bv)
@@ -91,6 +113,13 @@ class SessionHygieneContractsTest(unittest.TestCase):
             pl = snap1["TMessagesProj/src/main/java/org/telegram/messenger/PushListenerController.java"]
             self.assertNotIn("__FIREBASE_DISABLED__", al)
             self.assertIn("__FIREBASE_FAILED__", al)
+            self.assertIn("ColgramConfig.init(", al)
+            on_create_idx = al.index("public void onCreate()")
+            self.assertLess(
+                al.index("org.colgram.core.ColgramConfig.init(", on_create_idx),
+                al.index("if (BuildVars.LOGS_ENABLED)", on_create_idx),
+            )
+            self.assertEqual(1, al.count("org.colgram.core.ColgramConfig.init("))
             self.assertNotIn("__FIREBASE_DISABLED__", pl)
             self.assertIn("__FIREBASE_FAILED__", pl)
 
@@ -102,14 +131,38 @@ class SessionHygieneContractsTest(unittest.TestCase):
             cm = snap1["TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java"]
             self.assertNotIn('installer = "com.android.vending";', cm)
             self.assertNotIn("iPhone OS 10_0", cm)
+            self.assertNotIn("ColgramConfig.getSpoofLang()", cm)
             self.assertIn("ColgramSessionHygiene.sanitizeDeviceToken(", cm)
             self.assertIn("ColgramSessionHygiene.normalizeAndroidSystemVersion(", cm)
             self.assertIn("ColgramSessionHygiene.stripColgramVersionPreservingBuild(", cm)
+            self.assertIn("ColgramSessionHygiene.buildRealDeviceModel(Build.MANUFACTURER, Build.MODEL)", cm)
             self.assertIn("ColgramSessionHygiene.getStableAndroidWebUa()", cm)
+            self.assertIn("public static native void native_setDeviceIdentity(", cm)
+            self.assertIn("public static boolean colgramReloadDeviceIdentity()", cm)
+            self.assertIn("colgramDeviceIdentityRestartPending = !appliedLive;", cm)
+            self.assertIn("public static boolean colgramIsDeviceIdentityRestartPending()", cm)
+            self.assertIn("public static String colgramGetConfiguredWireModel()", cm)
+            self.assertIn("if (Instance[a] != null)", cm)
+            self.assertIn("public static String colgramGetLiveWireIdentity()", cm)
+            self.assertIn("public static String colgramGetLiveWireModel()", cm)
             self.assertNotIn(
                 "updateDeviceLocked\n                && (org.colgram.core.ColgramConfig.isCloakEnabled()",
                 cm.replace("\r\n", "\n"),
             )
+
+            intro = snap1["TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java"]
+            login = snap1["TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java"]
+            passport = snap1["TMessagesProj/src/main/java/org/telegram/ui/PassportActivity.java"]
+            profile = snap1["TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java"]
+            settings = snap1["TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java"]
+            self.assertIn("ColgramPreLoginCloakSheet.show(", intro)
+            self.assertIn("colgramUpdateCloakBadge()", intro)
+            self.assertIn("ColgramPreLoginCloakSheet.show(", login)
+            self.assertIn("colgramUpdateCloakBadge()", login)
+            for ui_src in (login, passport, profile, settings):
+                self.assertNotIn('getEffectiveManufacturer() + " " + org.colgram.core.ColgramCloak.getEffectiveDeviceModel()', ui_src)
+                self.assertNotIn('getEffectiveManufacturer()).append(" ").append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()', ui_src)
+                self.assertNotIn('getEffectiveManufacturer()).append(", ").append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()', ui_src)
 
         # Pass 1 & 2 from 010/legacy ConnectionsManager baseline + COLGRAM_API_ID override
         with tempfile.TemporaryDirectory() as tmpdir2:
@@ -197,11 +250,30 @@ class SessionHygieneContractsTest(unittest.TestCase):
 
         cfg = read_text(CORE / "ColgramConfig.java")
         self.assertIn('DEFAULT_SYSTEM_VERSION = "SDK 34"', cfg)
-        self.assertIn("cloakEnabled = false", cfg)
+        self.assertIn("cloakEnabled = true", cfg)
+        self.assertIn("KEY_CLOAK_USER_EXPLICIT", cfg)
+        self.assertIn("colgram_cloak_v3_default_on", cfg)
+        self.assertIn("initialized = false", cfg)
         self.assertIn("autoHidePhoneEnabled = false", cfg)
         self.assertIn("stealthStoriesEnabled = false", cfg)
         self.assertIn("sealBotSecret(", cfg)
         self.assertIn("unsealBotSecret(", cfg)
+
+        cloak = read_text(CORE / "ColgramCloak.java")
+        self.assertIn('"samsung SM-S918B"', cloak)
+        self.assertIn("getPresetProfiles()", cloak)
+        self.assertIn("canonicalizeModel(", cloak)
+        self.assertNotIn("ColgramConfig.getSpoofLang()", cloak)
+
+        prelogin = read_text(TEMPLATES / "ColgramPreLoginCloakSheet.java")
+        for forbidden in ("ColgramAi", "ColgramGlobalOrbController", "llama", "Toast.makeText"):
+            self.assertNotIn(forbidden, prelogin)
+        self.assertIn("fragment.showDialog(sheet)", prelogin)
+        self.assertIn("ConnectionsManager.colgramReloadDeviceIdentity()", prelogin)
+        self.assertIn("ConnectionsManager.colgramIsDeviceIdentityRestartPending()", prelogin)
+        self.assertIn("restartApplicationCleanly(", prelogin)
+        self.assertIn("ColgramCloak.getPresetProfiles()", prelogin)
+        self.assertIn("ConnectionsManager.colgramGetLiveWireModel()", prelogin)
 
         ws = read_text(CORE / "ColgramTelegramWsBridge.java")
         self.assertIn("PREWARM_MAX_PER_BUCKET = 1;", ws)

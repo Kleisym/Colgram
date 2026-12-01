@@ -25,6 +25,8 @@ public final class ColgramPostButtonsTest {
         testTokenExtractionRedactionAndErrorMapping();
         testPresetsDraftRoundtrip();
         testEncryptedVaultRecordAadIsolation();
+        testDraftStagedMediaAndForwardFilters();
+        testBotPayloadThreadAndErrorMapping();
         System.out.println("ColgramPostButtonsTest: PASS");
     }
 
@@ -288,5 +290,122 @@ public final class ColgramPostButtonsTest {
         }
         check(aadFailed, "cross-channel AAD tamper must fail GCM verification");
         check(!ColgramPostButtonsStore.maskTokenForDisplay(token).contains("AAH_9xYz"), "masked token hides secret");
+    }
+
+    private static void testDraftStagedMediaAndForwardFilters() {
+        ColgramPostButtonsModel.ButtonSpec urlBtn = ColgramPostButtonsModel.ButtonSpec.url(
+                "Site", "https://colgram.org", ColgramPostButtonsModel.ButtonStyle.PRIMARY)
+                .withIconCustomEmojiId(5432109876543210L);
+        ColgramPostButtonsModel.ButtonSpec copyBtn = ColgramPostButtonsModel.ButtonSpec.copyText(
+                "Promo", "COLGRAM", ColgramPostButtonsModel.ButtonStyle.SUCCESS);
+        ColgramPostButtonsModel.ButtonSpec cbBtn = ColgramPostButtonsModel.ButtonSpec.callback(
+                "Act", "ping", ColgramPostButtonsModel.ButtonStyle.DANGER);
+        ColgramPostButtonsModel.ButtonSpec inlBtn = ColgramPostButtonsModel.ButtonSpec.switchInline(
+                "Share", "q", false, ColgramPostButtonsModel.ButtonStyle.DEFAULT);
+
+        ColgramPostButtonsModel.Grid mixed = ColgramPostButtonsModel.Grid.of(
+                ColgramPostButtonsModel.RowSpec.of(urlBtn, copyBtn),
+                ColgramPostButtonsModel.RowSpec.of(cbBtn),
+                ColgramPostButtonsModel.RowSpec.of(inlBtn));
+
+        check(ColgramPostButtonsModel.isForwardCompatibleButtonType(ColgramPostButtonsModel.ButtonType.URL),
+                "URL forward compatible");
+        check(ColgramPostButtonsModel.isForwardCompatibleButtonType(ColgramPostButtonsModel.ButtonType.SWITCH_INLINE),
+                "SWITCH_INLINE forward compatible");
+        check(ColgramPostButtonsModel.isForwardCompatibleButtonType(ColgramPostButtonsModel.ButtonType.SWITCH_INLINE_CURRENT),
+                "SWITCH_INLINE_CURRENT forward compatible");
+        check(!ColgramPostButtonsModel.isForwardCompatibleButtonType(ColgramPostButtonsModel.ButtonType.COPY_TEXT),
+                "COPY_TEXT stripped on forward");
+        check(!ColgramPostButtonsModel.isForwardCompatibleButtonType(ColgramPostButtonsModel.ButtonType.WEB_APP),
+                "WEB_APP stripped on forward");
+        check(!ColgramPostButtonsModel.isForwardCompatibleButtonType(ColgramPostButtonsModel.ButtonType.CALLBACK),
+                "CALLBACK stripped on forward");
+
+        check(mixed.hasForwardIncompatibleButtons(), "mixed grid must detect incompatible buttons");
+        check(mixed.countForwardIncompatibleButtons() == 2, "mixed grid has 2 incompatible buttons");
+
+        ColgramPostButtonsModel.Grid fwdOnly = mixed.onlyForwardCompatibleButtons();
+        check(!fwdOnly.hasForwardIncompatibleButtons(), "filtered grid has no incompatible buttons");
+        check(fwdOnly.rowCount() == 2 && fwdOnly.totalButtonCount() == 2,
+                "filtered grid drops empty cb-only row cleanly");
+
+        check(mixed.hasIconCustomEmojiIds(), "grid detects custom emoji id");
+        ColgramPostButtonsModel.Grid noEmoji = mixed.withoutIconCustomEmojiIds();
+        check(!noEmoji.hasIconCustomEmojiIds(), "withoutIconCustomEmojiIds clears iconCustomEmojiId");
+        check(noEmoji.totalButtonCount() == 4
+                && noEmoji.getButton(0, 0).style == ColgramPostButtonsModel.ButtonStyle.PRIMARY
+                && "https://colgram.org".equals(noEmoji.getButton(0, 0).value),
+                "withoutIconCustomEmojiIds preserves button style and payload");
+
+        ColgramPostButtonsModel.DraftState legacy = new ColgramPostButtonsModel.DraftState(
+                mixed, ColgramPostButtonsModel.PostOptions.DEFAULT);
+        check(!legacy.hasStagedMedia() && "".equals(legacy.stagedMediaPath), "2-arg DraftState has no staged media");
+
+        ColgramPostButtonsModel.DraftState withMedia = legacy.withStagedMedia(
+                "/data/cache/colgram_post_media/photo_1.jpg", "photo_1.jpg", "image/jpeg");
+        check(withMedia.hasStagedMedia(), "withStagedMedia marks media present");
+        String mediaJson = ColgramPostButtonsModel.draftToJson(withMedia);
+        ColgramPostButtonsModel.DraftState decoded = ColgramPostButtonsModel.draftFromJson(mediaJson);
+        check(decoded.hasStagedMedia()
+                && "/data/cache/colgram_post_media/photo_1.jpg".equals(decoded.stagedMediaPath)
+                && "photo_1.jpg".equals(decoded.stagedMediaName)
+                && "image/jpeg".equals(decoded.stagedMediaMime),
+                "DraftState staged media JSON roundtrip");
+    }
+
+    private static void testBotPayloadThreadAndErrorMapping() {
+        ColgramPostButtonsModel.Grid g = ColgramPostButtonsModel.Grid.of(
+                ColgramPostButtonsModel.RowSpec.of(
+                        ColgramPostButtonsModel.ButtonSpec.url("Go", "https://t.me/test", ColgramPostButtonsModel.ButtonStyle.PRIMARY)));
+
+        // General topic (threadId == 1) and threadId == 0 must omit message_thread_id
+        String jsonGeneral = ColgramBotApiPayload.buildSendMessageJson(
+                -100123456L, "hi", null, g, ColgramPostButtonsModel.PostOptions.DEFAULT, 1L, 0);
+        check(!jsonGeneral.contains("\"message_thread_id\""), "General topic 1 must omit message_thread_id");
+
+        String jsonTopic = ColgramBotApiPayload.buildSendMessageJson(
+                -100123456L, "hi", null, g, ColgramPostButtonsModel.PostOptions.DEFAULT, 42L, 0);
+        check(jsonTopic.contains("\"message_thread_id\":42"), "Non-general topic > 1 preserves message_thread_id");
+
+        Map<String, String> fieldsGen = ColgramBotApiPayload.buildMediaMultipartFields(
+                -100123456L, ColgramBotApiPayload.MediaKind.PHOTO, "cap", null, g,
+                ColgramPostButtonsModel.PostOptions.DEFAULT, 1L, 0);
+        check(!fieldsGen.containsKey("message_thread_id"), "multipart General topic 1 omits message_thread_id");
+
+        Map<String, String> fieldsTopic = ColgramBotApiPayload.buildMediaMultipartFields(
+                -100123456L, ColgramBotApiPayload.MediaKind.PHOTO, "cap", null, g,
+                ColgramPostButtonsModel.PostOptions.DEFAULT, 99L, 0);
+        check("99".equals(fieldsTopic.get("message_thread_id")), "multipart topic 99 keeps message_thread_id");
+
+        // ApiResponse admin/member right checks + error predicates
+        ColgramBotApiPayload.ApiResponse chAdminRestricted = ColgramBotApiPayload.parseResponse(
+                200,
+                "{\"ok\":true,\"result\":{\"status\":\"administrator\",\"can_post_messages\":false,\"can_edit_messages\":true}}",
+                false);
+        check(!chAdminRestricted.canPostInChat(true), "channel admin without can_post_messages cannot post");
+        check(chAdminRestricted.canEditInChat(true), "channel admin with can_edit_messages can edit");
+
+        ColgramBotApiPayload.ApiResponse grpMember = ColgramBotApiPayload.parseResponse(
+                200, "{\"ok\":true,\"result\":{\"status\":\"member\"}}", false);
+        check(grpMember.canPostInChat(false), "group member can post");
+        check(!grpMember.canPostInChat(true), "channel member cannot post");
+
+        ColgramBotApiPayload.ApiResponse emojiErr = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: BUTTON_CUSTOM_EMOJI_INVALID\"}", false);
+        check(ColgramBotApiPayload.isCustomEmojiRejectedError(emojiErr), "detects custom emoji rejection");
+
+        ColgramBotApiPayload.ApiResponse chatErr = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: chat not found\"}", false);
+        check(ColgramBotApiPayload.isChatUnavailableForDirectBotError(chatErr), "detects unavailable direct chat");
+
+        ColgramBotApiPayload.ApiResponse dmBlocked = ColgramBotApiPayload.parseResponse(
+                403, "{\"ok\":false,\"error_code\":403,\"description\":\"Forbidden: bot was blocked by the user\"}", false);
+        check(ColgramBotApiPayload.isBotDmNotStartedError(dmBlocked), "detects blocked DM");
+
+        String mappedRights = ColgramBotApiPayload.mapUserError(
+                400, 400, "Bad Request: not enough rights to send messages to the chat", 0, false, "poster_bot", false);
+        check(mappedRights.contains("@poster_bot"), "error mapping includes @botHandle");
+        String formatted = ColgramBotApiPayload.formatErrorForBot(chatErr, "helper_bot", true);
+        check(formatted.contains("@helper_bot"), "formatErrorForBot propagates @botHandle");
     }
 }

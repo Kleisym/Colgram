@@ -392,6 +392,61 @@ public final class ColgramPostButtonsModel {
             return new Grid(next);
         }
 
+        public boolean hasForwardIncompatibleButtons() {
+            return countForwardIncompatibleButtons() > 0;
+        }
+
+        public int countForwardIncompatibleButtons() {
+            int count = 0;
+            for (RowSpec row : rows) {
+                for (ButtonSpec btn : row.buttons) {
+                    if (!isForwardCompatibleButtonType(btn.type)) {
+                        count++;
+                    }
+                }
+            }
+            return count;
+        }
+
+        public Grid onlyForwardCompatibleButtons() {
+            if (!hasForwardIncompatibleButtons()) return this;
+            List<RowSpec> nextRows = new ArrayList<>(rows.size());
+            for (RowSpec row : rows) {
+                List<ButtonSpec> kept = new ArrayList<>(row.size());
+                for (ButtonSpec btn : row.buttons) {
+                    if (isForwardCompatibleButtonType(btn.type)) {
+                        kept.add(btn);
+                    }
+                }
+                if (!kept.isEmpty()) {
+                    nextRows.add(new RowSpec(kept));
+                }
+            }
+            return nextRows.isEmpty() ? EMPTY : new Grid(nextRows);
+        }
+
+        public boolean hasIconCustomEmojiIds() {
+            for (RowSpec row : rows) {
+                for (ButtonSpec btn : row.buttons) {
+                    if (btn.iconCustomEmojiId != 0L) return true;
+                }
+            }
+            return false;
+        }
+
+        public Grid withoutIconCustomEmojiIds() {
+            if (!hasIconCustomEmojiIds()) return this;
+            List<RowSpec> nextRows = new ArrayList<>(rows.size());
+            for (RowSpec row : rows) {
+                List<ButtonSpec> nextBtns = new ArrayList<>(row.size());
+                for (ButtonSpec btn : row.buttons) {
+                    nextBtns.add(btn.iconCustomEmojiId != 0L ? btn.withIconCustomEmojiId(0L) : btn);
+                }
+                nextRows.add(new RowSpec(nextBtns));
+            }
+            return new Grid(nextRows);
+        }
+
         @Override
         public boolean equals(Object o) {
             if (this == o) return true;
@@ -449,11 +504,40 @@ public final class ColgramPostButtonsModel {
     public static final class DraftState {
         public final Grid grid;
         public final PostOptions options;
+        public final String stagedMediaPath;
+        public final String stagedMediaName;
+        public final String stagedMediaMime;
 
         public DraftState(Grid grid, PostOptions options) {
+            this(grid, options, "", "", "");
+        }
+
+        public DraftState(Grid grid, PostOptions options,
+                          String stagedMediaPath, String stagedMediaName, String stagedMediaMime) {
             this.grid = grid == null ? Grid.EMPTY : grid;
             this.options = options == null ? PostOptions.DEFAULT : options;
+            this.stagedMediaPath = stagedMediaPath == null ? "" : stagedMediaPath.trim();
+            this.stagedMediaName = stagedMediaName == null ? "" : stagedMediaName.trim();
+            this.stagedMediaMime = stagedMediaMime == null ? "" : stagedMediaMime.trim();
         }
+
+        public boolean hasStagedMedia() {
+            return !stagedMediaPath.isEmpty();
+        }
+
+        public DraftState withStagedMedia(String path, String name, String mime) {
+            return new DraftState(grid, options, path, name, mime);
+        }
+    }
+
+    /**
+     * Per SendMessagesHelper.java forward validation, Telegram preserves inline reply_markup
+     * during messages.forwardMessages only when every button is URL, URL Auth, Buy, or Switch Inline.
+     */
+    public static boolean isForwardCompatibleButtonType(ButtonType type) {
+        return type == ButtonType.URL
+                || type == ButtonType.SWITCH_INLINE
+                || type == ButtonType.SWITCH_INLINE_CURRENT;
     }
 
     public static final class Preset {
@@ -773,7 +857,20 @@ public final class ColgramPostButtonsModel {
         sb.append(",\"protect_content\":").append(d.options.protectContent);
         sb.append(",\"caption_above\":").append(d.options.showCaptionAboveMedia);
         sb.append(",\"has_spoiler\":").append(d.options.hasSpoiler);
-        sb.append("}}");
+        sb.append('}');
+        if (d.hasStagedMedia()) {
+            sb.append(",\"media_path\":");
+            appendJsonString(sb, d.stagedMediaPath);
+            if (!d.stagedMediaName.isEmpty()) {
+                sb.append(",\"media_name\":");
+                appendJsonString(sb, d.stagedMediaName);
+            }
+            if (!d.stagedMediaMime.isEmpty()) {
+                sb.append(",\"media_mime\":");
+                appendJsonString(sb, d.stagedMediaMime);
+            }
+        }
+        sb.append('}');
         return sb.toString();
     }
 
@@ -800,7 +897,10 @@ public final class ColgramPostButtonsModel {
                         asBool(m.get("has_spoiler"))
                 );
             }
-            return new DraftState(g, opts);
+            String mediaPath = asString(obj.get("media_path"));
+            String mediaName = asString(obj.get("media_name"));
+            String mediaMime = asString(obj.get("media_mime"));
+            return new DraftState(g, opts, mediaPath, mediaName, mediaMime);
         } catch (Throwable ignored) {
             return new DraftState(Grid.EMPTY, PostOptions.DEFAULT);
         }

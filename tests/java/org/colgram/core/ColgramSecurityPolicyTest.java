@@ -207,14 +207,30 @@ public class ColgramSecurityPolicyTest {
 
         ColgramConfig.resetForTest();
         try {
+            java.util.Map<String, String> defaultCloaked = ColgramCloak.getCloakedConnectionParams(
+                    "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114 (71129)", "ru");
+            checkEq(false, "RealHardwareModel".equals(defaultCloaked.get("device_model")),
+                    "default-ON cloak must mask real device model");
+            checkEq(true, defaultCloaked.get("system_version") != null
+                            && defaultCloaked.get("system_version").matches("^SDK \\d+$"),
+                    "default-ON cloak must emit pure SDK <N>");
+            checkEq("12.10.6 (71129)", defaultCloaked.get("app_version"),
+                    "default-ON cloak strips -colgram tag while preserving build code");
+            checkEq("ru", defaultCloaked.get("lang_code"),
+                    "default-ON cloak preserves real lang_code");
+            checkEq("ru", defaultCloaked.get("system_lang_code"),
+                    "default-ON cloak preserves real system_lang_code");
+
+            ColgramConfig.setCloakEnabled(false);
             java.util.Map<String, String> honestParams = ColgramCloak.getCloakedConnectionParams(
                     "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114 (71129)", "ru");
             checkEq("RealHardwareModel", honestParams.get("device_model"),
-                    "default honest identity preserves real device model when cloak is OFF");
+                    "explicitly disabled cloak preserves real device model");
             checkEq("SDK 33", honestParams.get("system_version"),
-                    "default honest identity normalizes Android release to SDK 33");
+                    "explicitly disabled cloak normalizes Android release to SDK 33");
             checkEq("12.10.6 (71129)", honestParams.get("app_version"),
-                    "default honest identity strips -colgram tag while preserving build code");
+                    "explicitly disabled cloak strips -colgram tag while preserving build code");
+            ColgramConfig.resetForTest();
 
             java.util.Map<String, Object> spBacking = new java.util.HashMap<>();
             java.lang.reflect.InvocationHandler edHandler = (proxy, method, args) -> {
@@ -262,6 +278,19 @@ public class ColgramSecurityPolicyTest {
                                 return null;
                             });
             ColgramConfig.migrateAndLoadForTest(sp);
+            checkEq(true, ColgramConfig.isCloakEnabled(),
+                    "fresh migration keeps cloak enabled by default");
+            java.util.Map<String, String> defaultMigrated = ColgramCloak.getCloakedConnectionParams(
+                    "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114 (71129)", "ru");
+            checkEq(true, !"RealHardwareModel".equals(defaultMigrated.get("device_model")),
+                    "default migrated cloak masks real device model");
+
+            ColgramConfig.setCloakEnabled(false);
+            java.util.Map<String, String> disabledParams = ColgramCloak.getCloakedConnectionParams(
+                    "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114 (71129)", "ru");
+            checkEq("RealHardwareModel", disabledParams.get("device_model"),
+                    "explicitly disabled cloak preserves real device model");
+
             ColgramConfig.setCloakEnabled(true);
             java.util.Map<String, String> params = ColgramCloak.getCloakedConnectionParams(
                     "RealHardwareModel", "Android 13", "12.10.6-colgram.20261114 (71129)", "ru");
@@ -269,8 +298,10 @@ public class ColgramSecurityPolicyTest {
                     "enabled cloak masks real device model");
             checkEq(true, params.get("manufacturer") != null && !params.get("manufacturer").isEmpty(),
                     "cloaked connection params include manufacturer");
-            checkEq(true, params.get("system_lang_code") != null && !params.get("system_lang_code").isEmpty(),
-                    "cloaked connection params include system_lang_code");
+            checkEq("ru", params.get("lang_code"),
+                    "cloaked connection params preserve real lang_code");
+            checkEq("ru", params.get("system_lang_code"),
+                    "cloaked connection params preserve real system_lang_code");
             checkEq("12.10.6 (71129)", params.get("app_version"),
                     "cloaked connection params strip -colgram suffix preserving build code");
         } finally {

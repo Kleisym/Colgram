@@ -2962,7 +2962,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramConfettiView.java", "ColgramColaSlideView.java", "ColgramEasterEggs.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramConfettiView.java", "ColgramColaSlideView.java", "ColgramEasterEggs.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -8205,6 +8205,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramAiSheet.java",
         "ColgramAiActivity.java",
         "ColgramSettingsActivity.java",
+        "ColgramPreLoginCloakSheet.java",
         "ColgramDefenderActivity.java",
         "ColgramCallRoutes.java",
         "ColgramBrowserRoutes.java",
@@ -14410,7 +14411,32 @@ _SUPERSEDED_TURBO_MARKERS = {
 }
 
 _SUPERSEDED_ATTACH_SPOOF_MARKERS = {
+    "ConnectionsManager.java full cloak params, system_lang_code & initVersion bump": "colgramLastWireDeviceModel",
     "ConnectionsManager.java perfClass in native_init": "int perfClass = org.colgram.core.ColgramConfig.isCloakEnabled()",
+    "ProfileActivity.java cloak diagnostic hardware string": 'info.append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()).append(" (")',
+    "SettingsActivity.java cloak diagnostic hardware string": 'info.append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()).append(" (")',
+    "LoginActivity.java cloak banned/invalid support mailer": (
+        "String deviceDesc = org.colgram.core.ColgramConfig.isCloakEnabled()\n"
+        "                        ? org.colgram.core.ColgramCloak.getEffectiveDeviceModel()"
+    ),
+    "LoginActivity.java cloak registration issue mailer": (
+        'body.append("Device: ").append(org.colgram.core.ColgramSessionHygiene.buildRealDeviceModel(Build.MANUFACTURER, Build.MODEL)).append("\\n");\n'
+        '                                            body.append("OS version: SDK ")'
+    ),
+    "LoginActivity.java cloak billing support mailer": (
+        'body.append("Device: ").append(org.colgram.core.ColgramSessionHygiene.buildRealDeviceModel(Build.MANUFACTURER, Build.MODEL)).append("\\n");\n'
+        '                                body.append("OS version: SDK ")'
+    ),
+    "PassportActivity.java cloak support mailer": (
+        "String deviceName = org.colgram.core.ColgramConfig.isCloakEnabled()\n"
+        "                                ? org.colgram.core.ColgramCloak.getEffectiveDeviceModel()"
+    ),
+    "ApplicationLoader.java eager ColgramConfig init & redact hardware log": (
+        "        try {\n"
+        "            org.colgram.core.ColgramConfig.init(applicationContext != null ? applicationContext : this);\n"
+        "        } catch (Throwable ignored) {}\n\n"
+        "        // AndroidUtilities must be initialized before FileLog"
+    ),
     "ChatAttachAlert.java SAF audio pick null fmessages crash & dismiss fix": "colgram-nonblocking-audio",
     "ChatAttachAlert.java SAF files pick null fmessages crash & dismiss fix": "colgram-nonblocking-doc",
     "ChatActivity.java option 9990 complete purge": "SendMessagesHelper.colgramCancelMessageTransfers(currentAccount, selectedObject)",
@@ -14419,6 +14445,7 @@ _SUPERSEDED_ATTACH_SPOOF_MARKERS = {
     "AlertsCreator.java permanent local delete checkbox UI": 'CheckBoxCell purgeCell = new CheckBoxCell(activity, 1, resourcesProvider);',
     "MessagesController.java alreadyDeletedPurge full DB purge": "if (colgramHasPositivePurge)",
     "AndroidUtilities.java safe colgram_inbox/sharing/sandbox exemption in isInternalUri": "// Allow user-selected external attachments staged safely in Colgram's inbox or sharing dir",
+    "ChatActivity.java didSelectFiles null-safe fmessages & files": "// colgram-post-buttons-did-select-files",
 }
 
 

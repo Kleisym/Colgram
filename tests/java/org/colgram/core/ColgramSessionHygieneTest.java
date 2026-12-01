@@ -74,6 +74,7 @@ public final class ColgramSessionHygieneTest {
     private static void testDeviceModelBuilder() {
         assertEq("samsung SM-S928B", ColgramSessionHygiene.buildRealDeviceModel("samsung", "SM-S928B"), "Real manufacturer+model");
         assertEq("Google Pixel 8 Pro", ColgramSessionHygiene.buildRealDeviceModel("Google", "Google Pixel 8 Pro"), "No duplicate manufacturer");
+        assertEq("TECNO POVA 6 Neo", ColgramSessionHygiene.buildRealDeviceModel("Tecno", "TECNO POVA 6 Neo"), "No duplicate manufacturer case-insensitive");
         assertEq("Android unknown", ColgramSessionHygiene.buildRealDeviceModel("", ""), "Empty fallback");
     }
 
@@ -119,8 +120,8 @@ public final class ColgramSessionHygieneTest {
                 "Xiaomi 24030PN60G", "SDK 35 (Android 15)", "en", 2);
         assertEq("Xiaomi 24030PN60G", cloaked.deviceModel, "Cloak ON uses preset hardware model");
         assertEq("SDK 35", cloaked.systemVersion, "Cloak ON normalizes spoofed SDK");
-        assertEq("en", cloaked.langCode, "Cloak ON sets langCode");
-        assertEq("en", cloaked.systemLangCode, "Cloak ON matches systemLangCode");
+        assertEq("ru", cloaked.langCode, "Cloak ON preserves real langCode");
+        assertEq("ru", cloaked.systemLangCode, "Cloak ON preserves real systemLangCode");
         assertEq(10800, cloaked.timezoneOffset, "Cloak ON preserves tz when maxAnonymity OFF");
         assertTrue(cloaked.isValidWireIdentity(), "Cloaked identity is wire-coherent");
 

@@ -282,16 +282,10 @@ public final class ColgramSessionHygiene {
         String cleanRealSysLang = (realSystemLangCode == null || realSystemLangCode.trim().isEmpty())
                 ? cleanRealLang : realSystemLangCode.trim();
 
-        String effectiveLang;
-        String effectiveSysLang;
-        if (cloakEnabled) {
-            String sl = (spoofLang == null || spoofLang.trim().isEmpty()) ? "en" : spoofLang.trim();
-            effectiveLang = sl;
-            effectiveSysLang = sl;
-        } else {
-            effectiveLang = cleanRealLang;
-            effectiveSysLang = cleanRealSysLang;
-        }
+        // Never override real user/system locale under normal Device Cloak: forcing "en"
+        // against Russian tz_offset, phone country, and UI language triggers anti-fraud drift.
+        String effectiveLang = cleanRealLang;
+        String effectiveSysLang = cleanRealSysLang;
 
         String effectivePkg = (realPackageId == null) ? "" : realPackageId.trim();
         if (maxAnonymity) {

@@ -70,9 +70,93 @@ public final class ColgramBotApiClient {
         return executeJsonPost(token, "sendMessage", jsonBody, ru);
     }
 
+    public static ColgramBotApiPayload.ApiResponse sendMessageWithGridFallback(
+            String token,
+            long chatId,
+            String text,
+            List<ColgramBotApiPayload.EntitySpec> entities,
+            ColgramPostButtonsModel.Grid grid,
+            ColgramPostButtonsModel.PostOptions options,
+            long messageThreadId,
+            int replyToMessageId,
+            boolean ru,
+            boolean[] strippedIconsOut) throws IOException {
+        String json = ColgramBotApiPayload.buildSendMessageJson(
+                chatId, text, entities, grid, options, messageThreadId, replyToMessageId);
+        ColgramBotApiPayload.ApiResponse resp = sendMessageJson(token, json, ru);
+        if (!resp.ok && grid != null && grid.hasIconCustomEmojiIds()
+                && ColgramBotApiPayload.isCustomEmojiRejectedError(resp)) {
+            ColgramPostButtonsModel.Grid fallbackGrid = grid.withoutIconCustomEmojiIds();
+            String retryJson = ColgramBotApiPayload.buildSendMessageJson(
+                    chatId, text, entities, fallbackGrid, options, messageThreadId, replyToMessageId);
+            ColgramBotApiPayload.ApiResponse retryResp = sendMessageJson(token, retryJson, ru);
+            if (retryResp.ok && strippedIconsOut != null && strippedIconsOut.length > 0) {
+                strippedIconsOut[0] = true;
+            }
+            return retryResp;
+        }
+        return resp;
+    }
+
     public static ColgramBotApiPayload.ApiResponse editMessageReplyMarkup(
             String token, String jsonBody, boolean ru) throws IOException {
         return executeJsonPost(token, "editMessageReplyMarkup", jsonBody, ru);
+    }
+
+    public static ColgramBotApiPayload.ApiResponse editReplyMarkupWithGridFallback(
+            String token,
+            long chatId,
+            int messageId,
+            ColgramPostButtonsModel.Grid grid,
+            boolean ru,
+            boolean[] strippedIconsOut) throws IOException {
+        String json = ColgramBotApiPayload.buildEditReplyMarkupJson(chatId, messageId, grid);
+        ColgramBotApiPayload.ApiResponse resp = editMessageReplyMarkup(token, json, ru);
+        if (!resp.ok && grid != null && grid.hasIconCustomEmojiIds()
+                && ColgramBotApiPayload.isCustomEmojiRejectedError(resp)) {
+            ColgramPostButtonsModel.Grid fallbackGrid = grid.withoutIconCustomEmojiIds();
+            String retryJson = ColgramBotApiPayload.buildEditReplyMarkupJson(chatId, messageId, fallbackGrid);
+            ColgramBotApiPayload.ApiResponse retryResp = editMessageReplyMarkup(token, retryJson, ru);
+            if ((retryResp.ok || retryResp.notModified) && strippedIconsOut != null && strippedIconsOut.length > 0) {
+                strippedIconsOut[0] = true;
+            }
+            return retryResp;
+        }
+        return resp;
+    }
+
+    public static ColgramBotApiPayload.ApiResponse sendMediaWithGridFallback(
+            String token,
+            long chatId,
+            ColgramBotApiPayload.MediaKind kind,
+            String caption,
+            List<ColgramBotApiPayload.EntitySpec> captionEntities,
+            ColgramPostButtonsModel.Grid grid,
+            ColgramPostButtonsModel.PostOptions options,
+            long messageThreadId,
+            int replyToMessageId,
+            File mediaFile,
+            String displayFileName,
+            String mimeType,
+            boolean ru,
+            boolean[] strippedIconsOut) throws IOException {
+        Map<String, String> fields = ColgramBotApiPayload.buildMediaMultipartFields(
+                chatId, kind, caption, captionEntities, grid, options, messageThreadId, replyToMessageId);
+        ColgramBotApiPayload.ApiResponse resp = sendMediaMultipart(
+                token, kind, fields, mediaFile, displayFileName, mimeType, ru);
+        if (!resp.ok && grid != null && grid.hasIconCustomEmojiIds()
+                && ColgramBotApiPayload.isCustomEmojiRejectedError(resp)) {
+            ColgramPostButtonsModel.Grid fallbackGrid = grid.withoutIconCustomEmojiIds();
+            Map<String, String> retryFields = ColgramBotApiPayload.buildMediaMultipartFields(
+                    chatId, kind, caption, captionEntities, fallbackGrid, options, messageThreadId, replyToMessageId);
+            ColgramBotApiPayload.ApiResponse retryResp = sendMediaMultipart(
+                    token, kind, retryFields, mediaFile, displayFileName, mimeType, ru);
+            if (retryResp.ok && strippedIconsOut != null && strippedIconsOut.length > 0) {
+                strippedIconsOut[0] = true;
+            }
+            return retryResp;
+        }
+        return resp;
     }
 
     public static ColgramBotApiPayload.ApiResponse sendMediaMultipart(
@@ -165,13 +249,14 @@ public final class ColgramBotApiClient {
 
         List<String> attempts = new ArrayList<>();
 
-        // Rung 1: Local DPI bypass listener
+        // Rung 1: Local DPI bypass listener (HTTP CONNECT -> SOCKS5 NO_AUTH ATYP=3 DOMAIN so OkHttp
+        // never stalls 8s resolving api.telegram.org via poisoned system DNS or black-holed IPv6)
         if (ColgramDpiBypass.isBound() && ColgramDpiBypass.activePort() > 0) {
             int dpiPort = ColgramDpiBypass.activePort();
-            Proxy dpiProxy = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", dpiPort));
             try {
-                return performHttpsRequest(url, dpiProxy, null, method, contentType,
-                        readTimeoutMs, chunkedUpload, writer, ru);
+                return performHttpsViaAuthSocksBridge(
+                        url, "127.0.0.1", dpiPort, null, null,
+                        method, contentType, readTimeoutMs, chunkedUpload, writer, ru);
             } catch (Throwable t) {
                 attempts.add("DPI(127.0.0.1:" + dpiPort + "): " + safeReason(t));
             }
@@ -183,23 +268,15 @@ public final class ColgramBotApiClient {
             String host = active.effectiveHost();
             int port = active.effectivePort();
             if (host != null && !host.isEmpty() && port > 0) {
-                if (active.user != null && !active.user.isEmpty() && active.chainPort <= 0) {
-                    try {
-                        return performHttpsViaAuthSocksBridge(
-                                url, host, port, active.user, active.password,
-                                method, contentType, readTimeoutMs, chunkedUpload, writer, ru);
-                    } catch (Throwable t) {
-                        attempts.add("SOCKS5-Auth: " + safeReason(t));
-                    }
-                } else {
-                    Proxy userProxy = new Proxy(Proxy.Type.SOCKS,
-                            InetSocketAddress.createUnresolved(host, port));
-                    try {
-                        return performHttpsRequest(url, userProxy, null, method, contentType,
-                                readTimeoutMs, chunkedUpload, writer, ru);
-                    } catch (Throwable t) {
-                        attempts.add("SOCKS5: " + safeReason(t));
-                    }
+                boolean useAuth = active.user != null && !active.user.isEmpty() && active.chainPort <= 0;
+                String socksUser = useAuth ? active.user : null;
+                String socksPass = useAuth ? active.password : null;
+                try {
+                    return performHttpsViaAuthSocksBridge(
+                            url, host, port, socksUser, socksPass,
+                            method, contentType, readTimeoutMs, chunkedUpload, writer, ru);
+                } catch (Throwable t) {
+                    attempts.add((useAuth ? "SOCKS5-Auth: " : "SOCKS5: ") + safeReason(t));
                 }
             }
         }
@@ -277,17 +354,18 @@ public final class ColgramBotApiClient {
             boolean chunkedUpload,
             BodyWriter writer,
             boolean ru) throws IOException {
-        try (ServerSocket bridge = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+        try (ServerSocket bridge = new ServerSocket(0, 4, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))) {
             bridge.setSoTimeout(CONNECT_TIMEOUT_MS + 1000);
             final int localPort = bridge.getLocalPort();
             Thread relayThread = new Thread(() -> runSingleConnectBridge(
                     bridge, socksHost, socksPort, socksUser, socksPass, readTimeoutMs),
-                    "colgram-bot-socks-auth");
+                    "colgram-bot-socks-bridge");
             relayThread.setDaemon(true);
             relayThread.start();
-            Proxy bridgeProxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", localPort));
+            Proxy bridgeProxy = new Proxy(Proxy.Type.HTTP,
+                    new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), localPort));
             return performHttpsRequest(url, bridgeProxy, null, method, contentType,
-                    readTimeoutMs, chunkedUpload, writer, ru);
+                    readTimeoutMs, chunkedUpload, writer, true, ru);
         }
     }
 
@@ -313,7 +391,8 @@ public final class ColgramBotApiClient {
                 if (hdr == null || hdr.isEmpty()) break;
             }
             upstream.setTcpNoDelay(true);
-            upstream.connect(new InetSocketAddress(socksHost, socksPort), CONNECT_TIMEOUT_MS);
+            InetSocketAddress socksAddr = resolveSocksEndpoint(socksHost, socksPort);
+            upstream.connect(socksAddr, CONNECT_TIMEOUT_MS);
             upstream.setSoTimeout(readTimeoutMs);
             if (!ColgramSocks5Codec.requestConnectHost(
                     upstream.getOutputStream(), upstream.getInputStream(),
@@ -330,6 +409,24 @@ public final class ColgramBotApiClient {
             copyStreamQuietly(upstream.getInputStream(), client);
         } catch (Throwable ignored) {
         }
+    }
+
+    private static InetSocketAddress resolveSocksEndpoint(String socksHost, int socksPort) throws IOException {
+        String clean = socksHost == null ? "" : socksHost.trim();
+        if ("127.0.0.1".equals(clean) || "localhost".equalsIgnoreCase(clean)) {
+            return new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), socksPort);
+        }
+        if (ColgramDohResolver.isIpLiteral(clean)) {
+            return new InetSocketAddress(InetAddress.getByName(clean), socksPort);
+        }
+        InetAddress dohAddr = ColgramDohResolver.resolveOrNull(clean);
+        if (dohAddr != null) {
+            return new InetSocketAddress(dohAddr, socksPort);
+        }
+        if (ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled()) {
+            throw new IOException("DoH could not resolve SOCKS host under strict security");
+        }
+        return new InetSocketAddress(clean, socksPort);
     }
 
     private static void copyStreamQuietly(InputStream in, Socket dst) {
@@ -370,6 +467,21 @@ public final class ColgramBotApiClient {
             boolean chunkedUpload,
             BodyWriter writer,
             boolean ru) throws IOException {
+        return performHttpsRequest(url, proxy, pinnedAddress, method, contentType,
+                readTimeoutMs, chunkedUpload, writer, false, ru);
+    }
+
+    private static ColgramBotApiPayload.ApiResponse performHttpsRequest(
+            URL url,
+            Proxy proxy,
+            InetAddress pinnedAddress,
+            String method,
+            String contentType,
+            int readTimeoutMs,
+            boolean chunkedUpload,
+            BodyWriter writer,
+            boolean closeConnection,
+            boolean ru) throws IOException {
         Proxy effectiveProxy = proxy == null ? Proxy.NO_PROXY : proxy;
         HttpsURLConnection conn = (HttpsURLConnection) url.openConnection(effectiveProxy);
         conn.setInstanceFollowRedirects(false);
@@ -389,6 +501,9 @@ public final class ColgramBotApiClient {
             conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+            if (closeConnection) {
+                conn.setRequestProperty("Connection", "close");
+            }
             if (writer != null) {
                 conn.setDoOutput(true);
                 if (contentType != null) {

@@ -466,6 +466,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             } else if (position == cloakEnabledRow) {
                 boolean val = !ColgramConfig.isCloakEnabled();
                 ColgramConfig.setCloakEnabled(val);
+                boolean live = ConnectionsManager.colgramReloadDeviceIdentity();
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
@@ -475,11 +476,20 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (listAdapter != null && sessionHygieneRow >= 0) {
                     listAdapter.notifyItemChanged(sessionHygieneRow);
                 }
-                promptRestartForCloakChange(val
-                        ? "Маскировка включена. Перезапустите Colgram, чтобы Telegram-сессия сразу переподключилась с новым отпечатком устройства."
-                        : "Маскировка отключена. Перезапустите Colgram для применения изменений к MTProto-сессии.");
+                if (live) {
+                    ColgramUiKit.showNotice(this, R.drawable.msg_secret, val
+                            ? "Маскировка включена и применена: " + ConnectionsManager.colgramGetLiveWireIdentity()
+                            : "Маскировка отключена (реальное устройство): " + ConnectionsManager.colgramGetLiveWireIdentity(), false);
+                } else {
+                    promptRestartForCloakChange((val ? "Маскировка включена (" : "Маскировка отключена (")
+                            + ConnectionsManager.colgramGetConfiguredWireModel()
+                            + " · " + ConnectionsManager.colgramGetConfiguredWireSystemVersion()
+                            + "). Перезапустите Colgram, чтобы tgnet применил новый отпечаток устройства.");
+                }
             } else if (position == cloakModelRow) {
                 showModelSelector();
+            } else if (position == sessionHygieneRow) {
+                ColgramPreLoginCloakSheet.show(this, this::refreshSettings);
             } else if (position == antiDeleteRow) {
                 boolean val = !ColgramConfig.isAntiDeleteEnabled();
                 ColgramConfig.setAntiDeleteEnabled(val);
@@ -564,10 +574,14 @@ public class ColgramSettingsActivity extends BaseFragment {
             } else if (position == maxAnonymityRow) {
                 boolean val = !ColgramConfig.isMaxAnonymityEnabled();
                 ColgramConfig.setMaxAnonymityEnabled(val);
+                boolean live = ConnectionsManager.colgramReloadDeviceIdentity();
                 if (val) {
                     ColgramQuickBarView.triggerGhostOfflineAllAccounts();
                 }
                 refreshSettings();
+                if (!live) {
+                    promptRestartForCloakChange("Режим максимальной анонимности сохранён. Перезапустите Colgram, чтобы tgnet обновил параметры сессии.");
+                }
             } else if (position == ghostReadRow) {
                 boolean val = !ColgramConfig.isGhostReadEnabled();
                 ColgramConfig.setGhostReadEnabled(val);
@@ -1192,31 +1206,20 @@ public class ColgramSettingsActivity extends BaseFragment {
     private void showModelSelector() {
         Activity act = getParentActivity();
         if (act == null) return;
-        final String[] labels = {
-            "Google Pixel 8 Pro (Android 14)",
-            "Google Pixel 9 Pro (Android 15)",
-            "Samsung Galaxy S24 Ultra (Android 14)",
-            "Xiaomi 14 Ultra (Android 14)",
-            "Nothing Phone (2) (Android 14)",
-            "OnePlus 12 (Android 14)",
-            "Случайный профиль",
-            "Своя модель вручную..."
-        };
-        final String[] models = {
-            "Google Pixel 8 Pro",
-            "Google Pixel 9 Pro",
-            "Samsung Galaxy S24 Ultra",
-            "Xiaomi 14 Ultra",
-            "Nothing Phone (2)",
-            "OnePlus 12"
-        };
+        final ColgramCloak.DeviceProfile[] profiles = ColgramCloak.getPresetProfiles();
+        final int count = profiles.length;
         String currentModel = ColgramCloak.getEffectiveDeviceModel();
-        java.util.List<ColgramUiKit.ChoiceItem> items = new java.util.ArrayList<>(labels.length);
-        for (int i = 0; i < labels.length; i++) {
-            boolean active = i < models.length && models[i].equals(currentModel);
-            int ic = i == 6 ? R.drawable.msg_retry : (i == 7 ? R.drawable.msg_edit : R.drawable.msg_secret);
-            items.add(new ColgramUiKit.ChoiceItem(labels[i], null, ic, 0, active, false, null));
+        java.util.List<ColgramUiKit.ChoiceItem> items = new java.util.ArrayList<>(count + 2);
+        for (int i = 0; i < count; i++) {
+            ColgramCloak.DeviceProfile p = profiles[i];
+            boolean active = p.model.equalsIgnoreCase(currentModel);
+            String sub = p.model.equalsIgnoreCase(p.displayName)
+                    ? p.systemVersion
+                    : (p.model + " · " + p.systemVersion);
+            items.add(new ColgramUiKit.ChoiceItem(p.displayName, sub, R.drawable.msg_secret, 0, active, false, null));
         }
+        items.add(new ColgramUiKit.ChoiceItem("Случайный профиль", "Выбрать случайное устройство", R.drawable.msg_retry, 0, false, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("Своя модель вручную...", "Ввести произвольный model", R.drawable.msg_edit, 0, false, false, null));
         ColgramUiKit.showChoiceSheet(
                 act,
                 resourceProvider,
@@ -1227,16 +1230,18 @@ public class ColgramSettingsActivity extends BaseFragment {
                 which -> {
                     String selectedModel;
                     String selectedSys;
-                    if (which == 6) {
+                    if (which == count) {
                         ColgramCloak.DeviceProfile rnd = ColgramCloak.getRandomProfile();
                         selectedModel = rnd.model;
                         selectedSys = rnd.systemVersion;
-                    } else if (which == 7) {
+                    } else if (which == count + 1) {
                         showCustomModelInput();
                         return;
+                    } else if (which >= 0 && which < count) {
+                        selectedModel = profiles[which].model;
+                        selectedSys = profiles[which].systemVersion;
                     } else {
-                        selectedModel = models[which];
-                        selectedSys = ColgramCloak.getSystemVersionForModel(selectedModel, null);
+                        return;
                     }
                     ColgramConfig.setSpoofDeviceModel(selectedModel);
                     ColgramConfig.setSpoofSystemVersion(selectedSys);
@@ -1246,14 +1251,20 @@ public class ColgramSettingsActivity extends BaseFragment {
                             listAdapter.notifyItemChanged(cloakEnabledRow);
                         }
                     }
+                    boolean live = ConnectionsManager.colgramReloadDeviceIdentity();
                     if (listAdapter != null && cloakModelRow >= 0) {
                         listAdapter.notifyItemChanged(cloakModelRow);
                     }
                     if (listAdapter != null && sessionHygieneRow >= 0) {
                         listAdapter.notifyItemChanged(sessionHygieneRow);
                     }
-                    promptRestartForCloakChange("Профиль устройства установлен: " + selectedModel + " (" + selectedSys
-                            + ").\n\nПерезапустите Colgram сейчас, чтобы Telegram-серверы немедленно обновили модель и ОС сессии.");
+                    if (live) {
+                        ColgramUiKit.showNotice(this, R.drawable.msg_secret,
+                                "Профиль применён к MTProto: " + ConnectionsManager.colgramGetLiveWireIdentity(), false);
+                    } else {
+                        promptRestartForCloakChange("Профиль «" + selectedModel + " (" + selectedSys
+                                + ")» сохранён. Перезапустите Colgram, чтобы tgnet применил новый отпечаток устройства.");
+                    }
                 }
         );
     }
@@ -1275,18 +1286,28 @@ public class ColgramSettingsActivity extends BaseFragment {
                 true,
                 "Сохранить",
                 raw -> {
-                    String model = raw == null ? "" : raw.trim();
-                    if (model.isEmpty()) return;
+                    String trimmed = raw == null ? "" : raw.trim();
+                    if (trimmed.isEmpty()) return;
+                    String model = ColgramCloak.canonicalizeModel(trimmed);
+                    String sys = ColgramCloak.getSystemVersionForModel(model, ColgramConfig.getSpoofSystemVersion());
                     ColgramConfig.setSpoofDeviceModel(model);
+                    ColgramConfig.setSpoofSystemVersion(sys);
                     if (!ColgramConfig.isCloakEnabled()) {
                         ColgramConfig.setCloakEnabled(true);
                     }
+                    boolean live = ConnectionsManager.colgramReloadDeviceIdentity();
                     if (listAdapter != null) {
                         if (cloakEnabledRow >= 0) listAdapter.notifyItemChanged(cloakEnabledRow);
                         if (cloakModelRow >= 0) listAdapter.notifyItemChanged(cloakModelRow);
                         if (sessionHygieneRow >= 0) listAdapter.notifyItemChanged(sessionHygieneRow);
                     }
-                    promptRestartForCloakChange("Модель «" + model + "» сохранена. Перезапустите Colgram для обновления MTProto-сессии.");
+                    if (live) {
+                        ColgramUiKit.showNotice(this, R.drawable.msg_secret,
+                                "Модель применена к MTProto: " + ConnectionsManager.colgramGetLiveWireIdentity(), false);
+                    } else {
+                        promptRestartForCloakChange("Профиль «" + model + " (" + sys
+                                + ")» сохранён. Перезапустите Colgram, чтобы tgnet применил новый отпечаток устройства.");
+                    }
                 },
                 null,
                 null
@@ -1663,7 +1684,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         @Override
         public boolean isEnabled(RecyclerView.ViewHolder holder) {
             int position = holder.getAdapterPosition();
-            return position == cloakEnabledRow || position == cloakModelRow ||
+            return position == cloakEnabledRow || position == cloakModelRow || position == sessionHygieneRow ||
                    position == antiDeleteRow || position == antiDeleteSelfRow || position == antiDeleteHighlightRow || position == antiDeleteWipeRow || position == preserveMediaRow || position == editHistoryRow || position == autoHidePhoneRow || position == saveOneTimeMediaRow || position == hideScreenshotNotifyRow || position == forwardNoQuoteRow || position == showMessageSecondsRow || position == showMessageIdRow ||
                    position == quickBarRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow ||
@@ -2038,9 +2059,15 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Жёсткий лимит кэша на диске",
                                 capText, R.drawable.msg_clearcache, ColgramMenuChrome.COLOR_AMBER, true);
                     } else if (position == cloakModelRow) {
+                        String detail = ConnectionsManager.colgramIsDeviceIdentityRestartPending()
+                                ? (ConnectionsManager.colgramGetLiveWireModel()
+                                        + " → " + ConnectionsManager.colgramGetConfiguredWireModel()
+                                        + " (перезапуск)")
+                                : (ConnectionsManager.colgramGetLiveWireModel()
+                                        + " · " + ConnectionsManager.colgramGetLiveWireSystemVersion()
+                                        + " · " + ConnectionsManager.colgramGetLiveWireAppVersion());
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Профиль устройства",
-                                ColgramCloak.getEffectiveDeviceModel() + " · " + ColgramCloak.getEffectiveSystemVersion(),
-                                R.drawable.settings_devices, ColgramMenuChrome.COLOR_VIOLET, true);
+                                detail, R.drawable.settings_devices, ColgramMenuChrome.COLOR_VIOLET, true);
                     } else if (position == sessionHygieneRow) {
                         boolean ru = ColgramPostButtonsBridge.isRuLocale();
                         ColgramMenuChrome.applyDetailIcon(detailCell,

@@ -12,6 +12,8 @@ public class ColgramConfig {
 
     // Cloaking
     private static final String KEY_CLOAK_ENABLED = "cloak_enabled";
+    private static final String KEY_CLOAK_USER_EXPLICIT = "cloak_user_explicit";
+    private static final String KEY_CLOAK_V3_DEFAULT_ON_MIGRATED = "colgram_cloak_v3_default_on";
     private static final String KEY_SPOOF_MODEL = "spoof_device_model";
     private static final String KEY_SPOOF_SYSTEM_VERSION = "spoof_system_version";
     private static final String KEY_SPOOF_LANG = "spoof_system_lang";
@@ -71,12 +73,16 @@ public class ColgramConfig {
             ? "ghost,proxy,koliti,saved,theme"
             : "ghost,proxy,saved,theme";
 
+    private static final Object INIT_LOCK = new Object();
+    private static volatile boolean initialized = false;
+    private static volatile Context appContextRef;
     private static volatile SharedPreferences prefs;
 
     // In-memory volatile caches populated in init() and kept synchronized via setters +
     // SharedPreferences.OnSharedPreferenceChangeListener so UI/network threads never block
     // on SharedPreferencesImpl locks during hot calls.
-    private static volatile boolean cloakEnabled = false;
+    private static volatile boolean cloakEnabled = true;
+    private static volatile boolean cloakUserExplicit = false;
     private static volatile String spoofDeviceModel = DEFAULT_MODEL;
     private static volatile String spoofSystemVersion = DEFAULT_SYSTEM_VERSION;
     private static volatile String spoofLang = DEFAULT_LANG;
@@ -183,29 +189,56 @@ public class ColgramConfig {
     private static volatile Object prefChangeListener;
 
     public static void init(Context context) {
-        if (prefs == null && context != null) {
-            SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            applyStartupMigrations(sp);
-            prefs = sp;
-            loadAllCachedPrefs(sp);
-            if (prefChangeListener == null) {
-                prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
-                    if (sharedPreferences == null) return;
-                    if (key == null) {
-                        loadAllCachedPrefs(sharedPreferences);
-                    } else {
-                        updateCachedKey(sharedPreferences, key);
+        if (!initialized && context != null) {
+            synchronized (INIT_LOCK) {
+                if (!initialized) {
+                    Context appCtx = context.getApplicationContext();
+                    if (appCtx == null) appCtx = context;
+                    appContextRef = appCtx;
+                    SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                    applyStartupMigrations(sp);
+                    loadAllCachedPrefs(sp);
+                    prefs = sp;
+                    if (prefChangeListener == null) {
+                        prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
+                            if (sharedPreferences == null) return;
+                            if (key == null) {
+                                loadAllCachedPrefs(sharedPreferences);
+                            } else {
+                                updateCachedKey(sharedPreferences, key);
+                            }
+                        };
                     }
-                };
+                    sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+                    initialized = true;
+                }
             }
-            sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
         }
         // The WARP row's gate asks whether the MASQUE client exists without loading it, and needs a
         // Context to answer from the package. ColgramConfig.init is the one initialiser every entry
         // point already calls, so it is where that Context is available.
         if (context != null) {
-            ColgramMasqueNative.setProbeContext(context.getApplicationContext());
-            ColgramDesignConfig.init(context.getApplicationContext());
+            Context probeCtx = context.getApplicationContext();
+            if (probeCtx == null) probeCtx = context;
+            appContextRef = probeCtx;
+            ColgramMasqueNative.setProbeContext(probeCtx);
+            ColgramDesignConfig.init(probeCtx);
+        }
+    }
+
+    /** Re-runs migrations and refreshes in-memory caches after external disk restoration. */
+    public static void reloadFromDisk() {
+        synchronized (INIT_LOCK) {
+            SharedPreferences sp = prefs;
+            if (sp == null && appContextRef != null) {
+                sp = appContextRef.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            }
+            if (sp != null) {
+                applyStartupMigrations(sp);
+                loadAllCachedPrefs(sp);
+                prefs = sp;
+                initialized = true;
+            }
         }
     }
 
@@ -281,47 +314,78 @@ public class ColgramConfig {
             if (upgradingPreHygiene && !sp.getBoolean(KEY_MAX_ANONYMITY, false)) {
                 hygEd.putBoolean(KEY_AUTO_HIDE_PHONE, false);
                 hygEd.putBoolean(KEY_STEALTH_STORIES, false);
-                String savedModel = sp.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL);
-                if (!sp.contains(KEY_SPOOF_MODEL) || DEFAULT_MODEL.equals(savedModel)) {
-                    hygEd.putBoolean(KEY_CLOAK_ENABLED, false);
-                }
             }
-            hygEd.apply();
+            hygEd.commit();
+        }
+        // One-time v3 default-ON Device Cloak migration:
+        // - Fresh installs and users downgraded by v1 get Cloak ON by default (unless explicit toggle saved)
+        // - Fresh installs select one stable random hardware profile via SecureRandom (anti-monoculture)
+        // - Legacy marketing model aliases are canonicalized to hardware Build.MANUFACTURER + Build.MODEL
+        if (!sp.getBoolean(KEY_CLOAK_V3_DEFAULT_ON_MIGRATED, false)) {
+            SharedPreferences.Editor v3CloakEd = sp.edit();
+            v3CloakEd.putBoolean(KEY_CLOAK_V3_DEFAULT_ON_MIGRATED, true);
+            boolean userExplicit = sp.getBoolean(KEY_CLOAK_USER_EXPLICIT, false);
+            if (!userExplicit) {
+                v3CloakEd.putBoolean(KEY_CLOAK_ENABLED, true);
+            }
+            if (!sp.contains(KEY_SPOOF_MODEL)) {
+                ColgramCloak.DeviceProfile rnd = ColgramCloak.getRandomProfile();
+                v3CloakEd.putString(KEY_SPOOF_MODEL, rnd.model);
+                v3CloakEd.putString(KEY_SPOOF_SYSTEM_VERSION, rnd.systemVersion);
+            } else {
+                String rawModel = sp.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL);
+                String canonicalModel = ColgramCloak.canonicalizeModel(rawModel);
+                String canonicalSys = ColgramCloak.getSystemVersionForModel(
+                        canonicalModel, sp.getString(KEY_SPOOF_SYSTEM_VERSION, ""));
+                v3CloakEd.putString(KEY_SPOOF_MODEL, canonicalModel);
+                v3CloakEd.putString(KEY_SPOOF_SYSTEM_VERSION, canonicalSys);
+            }
+            v3CloakEd.commit();
         }
     }
 
     /** Pure-JVM test helper executing startup migrations and loading volatile caches from a SharedPreferences double. */
     public static void migrateAndLoadForTest(SharedPreferences sp) {
         if (sp == null) return;
-        applyStartupMigrations(sp);
-        prefs = sp;
-        loadAllCachedPrefs(sp);
+        synchronized (INIT_LOCK) {
+            applyStartupMigrations(sp);
+            loadAllCachedPrefs(sp);
+            prefs = sp;
+            initialized = true;
+        }
     }
 
     /** Resets volatile test state for isolated JVM migration tests. */
     public static void resetForTest() {
-        prefs = null;
-        cloakEnabled = false;
-        spoofDeviceModel = DEFAULT_MODEL;
-        spoofSystemVersion = DEFAULT_SYSTEM_VERSION;
-        spoofLang = DEFAULT_LANG;
-        cloakInitVersionBump = 0;
-        autoHidePhoneEnabled = false;
-        stealthStoriesEnabled = false;
-        maxAnonymityEnabled = false;
-        botTokenPrefill = DEFAULT_BOT_TOKEN;
-        helperBotToken = "";
-        unlimitedMemoryConfigured = false;
-        unlimitedMemoryEnabled = false;
-        preV4UnlimitedOptIn = false;
-        autoCompressStorageEnabled = true;
+        synchronized (INIT_LOCK) {
+            initialized = false;
+            prefs = null;
+            appContextRef = null;
+            cloakEnabled = true;
+            cloakUserExplicit = false;
+            spoofDeviceModel = DEFAULT_MODEL;
+            spoofSystemVersion = DEFAULT_SYSTEM_VERSION;
+            spoofLang = DEFAULT_LANG;
+            cloakInitVersionBump = 0;
+            autoHidePhoneEnabled = false;
+            stealthStoriesEnabled = false;
+            maxAnonymityEnabled = false;
+            botTokenPrefill = DEFAULT_BOT_TOKEN;
+            helperBotToken = "";
+            unlimitedMemoryConfigured = false;
+            unlimitedMemoryEnabled = false;
+            preV4UnlimitedOptIn = false;
+            autoCompressStorageEnabled = true;
+        }
     }
 
     private static void loadAllCachedPrefs(SharedPreferences p) {
         if (p == null) return;
-        cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, false);
-        spoofDeviceModel = p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL);
-        spoofSystemVersion = ColgramSessionHygiene.normalizeAndroidSystemVersion(
+        cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, true);
+        cloakUserExplicit = p.getBoolean(KEY_CLOAK_USER_EXPLICIT, false);
+        spoofDeviceModel = ColgramCloak.canonicalizeModel(p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL));
+        spoofSystemVersion = ColgramCloak.getSystemVersionForModel(
+                spoofDeviceModel,
                 p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
         spoofLang = p.getString(KEY_SPOOF_LANG, DEFAULT_LANG);
         cloakInitVersionBump = p.getInt(KEY_CLOAK_INIT_BUMP, 0);
@@ -420,8 +484,9 @@ public class ColgramConfig {
 
     private static void updateCachedKey(SharedPreferences p, String key) {
         switch (key) {
-            case KEY_CLOAK_ENABLED: cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, false); break;
-            case KEY_SPOOF_MODEL: spoofDeviceModel = p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL); break;
+            case KEY_CLOAK_ENABLED: cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, true); break;
+            case KEY_CLOAK_USER_EXPLICIT: cloakUserExplicit = p.getBoolean(KEY_CLOAK_USER_EXPLICIT, false); break;
+            case KEY_SPOOF_MODEL: spoofDeviceModel = ColgramCloak.canonicalizeModel(p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL)); break;
             case KEY_SPOOF_SYSTEM_VERSION:
                 spoofSystemVersion = ColgramSessionHygiene.normalizeAndroidSystemVersion(
                         p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
@@ -554,12 +619,16 @@ public class ColgramConfig {
         return cloakInitVersionBump;
     }
 
-    public static void bumpCloakInitVersion() {
+    private static int nextCloakInitVersionBump() {
         int next = (cloakInitVersionBump + 1) % 90000;
-        if (next <= 0) next = 1;
+        return next <= 0 ? 1 : next;
+    }
+
+    public static void bumpCloakInitVersion() {
+        int next = nextCloakInitVersionBump();
         cloakInitVersionBump = next;
         if (prefs != null) {
-            prefs.edit().putInt(KEY_CLOAK_INIT_BUMP, next).apply();
+            prefs.edit().putInt(KEY_CLOAK_INIT_BUMP, next).commit();
         }
     }
 
@@ -567,14 +636,26 @@ public class ColgramConfig {
         return cloakEnabled;
     }
 
+    public static boolean isCloakUserExplicit() {
+        return cloakUserExplicit;
+    }
+
     public static void setCloakEnabled(boolean enabled) {
+        boolean changed = cloakEnabled != enabled;
+        cloakEnabled = enabled;
+        cloakUserExplicit = true;
         if (prefs != null) {
-            boolean changed = cloakEnabled != enabled;
-            cloakEnabled = enabled;
-            prefs.edit().putBoolean(KEY_CLOAK_ENABLED, enabled).apply();
+            SharedPreferences.Editor ed = prefs.edit()
+                    .putBoolean(KEY_CLOAK_ENABLED, enabled)
+                    .putBoolean(KEY_CLOAK_USER_EXPLICIT, true);
             if (changed) {
-                bumpCloakInitVersion();
+                int next = nextCloakInitVersionBump();
+                cloakInitVersionBump = next;
+                ed.putInt(KEY_CLOAK_INIT_BUMP, next);
             }
+            ed.commit();
+        } else if (changed) {
+            bumpCloakInitVersion();
         }
     }
 
@@ -584,21 +665,28 @@ public class ColgramConfig {
 
     public static void setSpoofDeviceModel(String model) {
         if (model == null || model.trim().isEmpty()) return;
-        String trimmed = model.trim();
-        boolean changed = !trimmed.equals(spoofDeviceModel);
-        spoofDeviceModel = trimmed;
-        ColgramCloak.DeviceProfile preset = ColgramCloak.findPresetForModel(trimmed);
+        String canonical = ColgramCloak.canonicalizeModel(model.trim());
+        boolean changed = !canonical.equals(spoofDeviceModel);
+        spoofDeviceModel = canonical;
+        ColgramCloak.DeviceProfile preset = ColgramCloak.findPresetForModel(canonical);
         if (preset != null) {
+            if (!preset.systemVersion.equals(spoofSystemVersion)) {
+                changed = true;
+            }
             spoofSystemVersion = preset.systemVersion;
         }
         if (prefs != null) {
-            SharedPreferences.Editor ed = prefs.edit().putString(KEY_SPOOF_MODEL, trimmed);
+            SharedPreferences.Editor ed = prefs.edit().putString(KEY_SPOOF_MODEL, canonical);
             if (preset != null) {
                 ed.putString(KEY_SPOOF_SYSTEM_VERSION, preset.systemVersion);
             }
-            ed.apply();
-        }
-        if (changed) {
+            if (changed) {
+                int next = nextCloakInitVersionBump();
+                cloakInitVersionBump = next;
+                ed.putInt(KEY_CLOAK_INIT_BUMP, next);
+            }
+            ed.commit();
+        } else if (changed) {
             bumpCloakInitVersion();
         }
     }
@@ -613,9 +701,14 @@ public class ColgramConfig {
         boolean changed = !normalized.equals(spoofSystemVersion);
         spoofSystemVersion = normalized;
         if (prefs != null) {
-            prefs.edit().putString(KEY_SPOOF_SYSTEM_VERSION, normalized).apply();
-        }
-        if (changed) {
+            SharedPreferences.Editor ed = prefs.edit().putString(KEY_SPOOF_SYSTEM_VERSION, normalized);
+            if (changed) {
+                int next = nextCloakInitVersionBump();
+                cloakInitVersionBump = next;
+                ed.putInt(KEY_CLOAK_INIT_BUMP, next);
+            }
+            ed.commit();
+        } else if (changed) {
             bumpCloakInitVersion();
         }
     }
@@ -630,9 +723,14 @@ public class ColgramConfig {
         boolean changed = !trimmed.equals(spoofLang);
         spoofLang = trimmed;
         if (prefs != null) {
-            prefs.edit().putString(KEY_SPOOF_LANG, trimmed).apply();
-        }
-        if (changed) {
+            SharedPreferences.Editor ed = prefs.edit().putString(KEY_SPOOF_LANG, trimmed);
+            if (changed) {
+                int next = nextCloakInitVersionBump();
+                cloakInitVersionBump = next;
+                ed.putInt(KEY_CLOAK_INIT_BUMP, next);
+            }
+            ed.commit();
+        } else if (changed) {
             bumpCloakInitVersion();
         }
     }
@@ -1353,6 +1451,7 @@ public class ColgramConfig {
         maxAnonymityEnabled = enabled;
         SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_MAX_ANONYMITY, enabled);
         if (enabled) {
+            boolean cloakChanged = !cloakEnabled;
             ghostReadEnabled = true;
             ghostTypingEnabled = true;
             ghostOnlineEnabled = true;
@@ -1383,8 +1482,13 @@ public class ColgramConfig {
                     .putBoolean(KEY_FORWARD_NO_QUOTE, true)
                     .putBoolean(KEY_CONFIRM_CALLS, true)
                     .putBoolean(KEY_CONFIRM_LINKS, true);
+            if (cloakChanged) {
+                int next = nextCloakInitVersionBump();
+                cloakInitVersionBump = next;
+                ed.putInt(KEY_CLOAK_INIT_BUMP, next);
+            }
         }
-        ed.apply();
+        ed.commit();
     }
 
     public static boolean isSaveOneTimeMediaEnabled() {

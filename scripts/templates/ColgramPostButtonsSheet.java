@@ -1,6 +1,7 @@
 package org.telegram.ui;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
@@ -87,6 +88,8 @@ public final class ColgramPostButtonsSheet {
     private final int currentAccount;
     private final long dialogId;
     private final MessageObject editTargetMessage;
+    private final ColgramPostButtonsBridge.DeliveryMode deliveryMode;
+    private final String initialPostText;
 
     private BottomSheet sheet;
     private final AtomicBoolean dismissed = new AtomicBoolean(false);
@@ -109,6 +112,8 @@ public final class ColgramPostButtonsSheet {
     private TextView headerSubtitleView;
     private TextView botStatusPill;
     private LinearLayout botSetupCard;
+    private LinearLayout botQuickConnectRow;
+    private TextView botFatherBtn;
     private EditTextBoldCursor botTokenInput;
     private TextView botScopeGlobalChip;
     private TextView botScopeChannelChip;
@@ -118,6 +123,9 @@ public final class ColgramPostButtonsSheet {
 
     private LinearLayout presetsRow;
     private TextView gridBadgeChip;
+    private LinearLayout forwardWarnBanner;
+    private TextView forwardWarnText;
+    private TextView forwardFilterBtn;
     private LinearLayout gridPreviewContainer;
 
     private LinearLayout editorCard;
@@ -132,6 +140,9 @@ public final class ColgramPostButtonsSheet {
     private TextView mediaStatusLabel;
     private TextView mediaClearBtn;
     private LinearLayout optionsChipsRow;
+
+    private TextView inlineStatusBanner;
+    private final Runnable autoHideBannerTask = this::clearSheetFeedback;
 
     private TextView secondaryCta;
     private TextView primaryCta;
@@ -153,6 +164,20 @@ public final class ColgramPostButtonsSheet {
         this.currentAccount = chatActivity != null ? chatActivity.getCurrentAccount() : org.telegram.messenger.UserConfig.selectedAccount;
         this.dialogId = chatActivity != null ? chatActivity.getDialogId() : 0L;
         this.editTargetMessage = editTargetMessage;
+        this.deliveryMode = chatActivity != null
+                ? ColgramPostButtonsBridge.resolveDeliveryMode(
+                        currentAccount, dialogId, chatActivity.getCurrentChat(), chatActivity.getCurrentUser())
+                : (ColgramPostButtonsBridge.isBotAccount(currentAccount)
+                        ? ColgramPostButtonsBridge.DeliveryMode.BOT_ACCOUNT_NATIVE
+                        : ColgramPostButtonsBridge.DeliveryMode.DIRECT_CHANNEL);
+
+        String composerTxt = "";
+        if (chatActivity != null && chatActivity.chatActivityEnterView != null
+                && chatActivity.chatActivityEnterView.getEditField() != null
+                && chatActivity.chatActivityEnterView.getEditField().getText() != null) {
+            composerTxt = chatActivity.chatActivityEnterView.getEditField().getText().toString();
+        }
+        this.initialPostText = composerTxt;
 
         if (mode == MODE_EDIT_MESSAGE && editTargetMessage != null && editTargetMessage.messageOwner != null) {
             this.grid = ColgramPostButtonsBridge.fromReplyMarkup(editTargetMessage.messageOwner.reply_markup);
@@ -165,7 +190,7 @@ public final class ColgramPostButtonsSheet {
             this.grid = ColgramPostButtonsModel.Grid.EMPTY;
             this.options = ColgramPostButtonsModel.PostOptions.DEFAULT;
         }
-        if (this.grid.isEmpty() && mode != MODE_GLOBAL_SETUP) {
+        if (this.grid.isEmpty()) {
             this.grid = ColgramPostButtonsModel.Grid.of(
                     ColgramPostButtonsModel.RowSpec.of(ColgramPostButtonsModel.defaultNewButton(1, 1)));
         }
@@ -175,6 +200,18 @@ public final class ColgramPostButtonsSheet {
                 this.stagedMediaFile = f;
                 this.stagedMediaName = f.getName();
                 this.stagedMediaMime = ColgramPostButtonsBridge.guessMimeType(activity, null, f.getName());
+            }
+        } else if (mode == MODE_COMPOSER && chatActivity != null) {
+            ColgramPostButtonsModel.DraftState draftState = ColgramPostButtonsBridge.getDraft(currentAccount, dialogId);
+            if (draftState.hasStagedMedia()) {
+                File f = new File(draftState.stagedMediaPath);
+                if (f.isFile() && f.length() > 0L) {
+                    this.stagedMediaFile = f;
+                    this.stagedMediaName = !draftState.stagedMediaName.isEmpty() ? draftState.stagedMediaName : f.getName();
+                    this.stagedMediaMime = !draftState.stagedMediaMime.isEmpty()
+                            ? draftState.stagedMediaMime
+                            : ColgramPostButtonsBridge.guessMimeType(activity, null, f.getName());
+                }
             }
         }
         Context appCtx = ApplicationLoader.applicationContext;
@@ -425,12 +462,10 @@ public final class ColgramPostButtonsSheet {
         body.addView(buildPresetsSection(),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-        if (mode != MODE_GLOBAL_SETUP) {
-            body.addView(buildGridPreviewCard(),
-                    LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
-            body.addView(buildInlineEditorCard(),
-                    LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
-        }
+        body.addView(buildGridPreviewCard(),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        body.addView(buildInlineEditorCard(),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         if (mode == MODE_COMPOSER) {
             body.addView(buildComposerContentCard(),
@@ -439,12 +474,22 @@ public final class ColgramPostButtonsSheet {
 
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
+        inlineStatusBanner = new TextView(activity);
+        inlineStatusBanner.setVisibility(View.GONE);
+        inlineStatusBanner.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        inlineStatusBanner.setTypeface(AndroidUtilities.bold());
+        inlineStatusBanner.setPadding(dp(12), dp(9), dp(12), dp(9));
+        inlineStatusBanner.setLineSpacing(dp(2), 1.0f);
+        inlineStatusBanner.setOnClickListener(v -> clearSheetFeedback());
+        root.addView(inlineStatusBanner, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
         // Sticky CTA bar
         root.addView(buildBottomCtaBar(), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         final AtomicBoolean popped = new AtomicBoolean(false);
         final Runnable cleanupOnClose = () -> {
             dismissed.set(true);
+            MAIN_HANDLER.removeCallbacks(autoHideBannerTask);
             if (ColgramBuildFlags.KOLITI_ENABLED && popped.compareAndSet(false, true)) {
                 ColgramGlobalOrbController.popModalSuppression();
             }
@@ -452,7 +497,9 @@ public final class ColgramPostButtonsSheet {
             if (cur == ColgramPostButtonsSheet.this) {
                 activeSheetRef = null;
             }
-            deleteStagedFileQuietly(stagedMediaFile);
+            if (!ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
+                deleteStagedFileQuietly(stagedMediaFile);
+            }
             stagedMediaFile = null;
         };
 
@@ -463,12 +510,20 @@ public final class ColgramPostButtonsSheet {
             });
             ColgramGlobalOrbController.pushModalSuppression();
         }
-        sheet.setOnDismissListener(d -> cleanupOnClose.run());
         sheet.setCustomView(root);
 
         refreshAllViews();
         try {
-            sheet.show();
+            if (hostFragment != null && hostFragment.getParentActivity() != null) {
+                Dialog shown = hostFragment.showDialog(sheet, true, d -> cleanupOnClose.run());
+                if (shown == null) {
+                    sheet.setOnDismissListener(d -> cleanupOnClose.run());
+                    sheet.show();
+                }
+            } else {
+                sheet.setOnDismissListener(d -> cleanupOnClose.run());
+                sheet.show();
+            }
         } catch (Throwable err) {
             FileLog.e(err);
             cleanupOnClose.run();
@@ -556,8 +611,8 @@ public final class ColgramPostButtonsSheet {
 
         TextView hint = new TextView(activity);
         hint.setText(ru
-                ? "Добавьте своего бота администратором канала с правом публикации. Токен шифруется локально в AndroidKeyStore (AES-256-GCM) и идёт напрямую в api.telegram.org."
-                : "Add your bot as channel admin with post rights. Token is encrypted locally via AndroidKeyStore (AES-256-GCM) and sent directly to api.telegram.org.");
+                ? "Подключите своего бота от @BotFather: в каналах и группах он публикует напрямую (как админ/участник), а в ЛС, Избранном и без прав — через пересылку без подписи автора. Токен шифруется локально в AndroidKeyStore (AES-256-GCM) и идёт напрямую в api.telegram.org."
+                : "Connect your @BotFather bot: posts directly in channels/groups (as admin/member), or forwards without author in PMs, Saved Messages, and restricted groups. Token is encrypted locally via AndroidKeyStore (AES-256-GCM) and sent directly to api.telegram.org.");
         hint.setTextColor(pal.textSecondary);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
         hint.setLineSpacing(dp(2), 1.0f);
@@ -571,7 +626,7 @@ public final class ColgramPostButtonsSheet {
                 botScopePerChannel = false;
                 refreshBotSection();
             });
-            botScopeChannelChip = makeToggleChip(ru ? "Только этот канал" : "This Channel Only");
+            botScopeChannelChip = makeToggleChip(ru ? "Только этот чат" : "This Chat Only");
             botScopeChannelChip.setOnClickListener(v -> {
                 botScopePerChannel = true;
                 refreshBotSection();
@@ -580,6 +635,14 @@ public final class ColgramPostButtonsSheet {
             scopeRow.addView(botScopeChannelChip, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
             botSetupCard.addView(scopeRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
         }
+
+        HorizontalScrollView quickScroll = new HorizontalScrollView(activity);
+        quickScroll.setHorizontalScrollBarEnabled(false);
+        botQuickConnectRow = new LinearLayout(activity);
+        botQuickConnectRow.setOrientation(LinearLayout.HORIZONTAL);
+        botQuickConnectRow.setGravity(Gravity.CENTER_VERTICAL);
+        quickScroll.addView(botQuickConnectRow, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+        botSetupCard.addView(quickScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
         LinearLayout tokenInputRow = new LinearLayout(activity);
         tokenInputRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -640,16 +703,14 @@ public final class ColgramPostButtonsSheet {
         lbl.setTypeface(AndroidUtilities.bold());
         header.addView(lbl, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
-        if (mode != MODE_GLOBAL_SETUP) {
-            TextView saveChip = ColgramUiKit.makePillChip(
-                    activity,
-                    ru ? "+ Сохранить" : "+ Save",
-                    ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x26 : 0x16),
-                    pal.accentPrimary,
-                    ColgramUiKit.withAlpha(pal.accentPrimary, 0x44));
-            saveChip.setOnClickListener(v -> promptSavePreset());
-            header.addView(saveChip, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
-        }
+        TextView saveChip = ColgramUiKit.makePillChip(
+                activity,
+                ru ? "+ Сохранить" : "+ Save",
+                ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x26 : 0x16),
+                pal.accentPrimary,
+                ColgramUiKit.withAlpha(pal.accentPrimary, 0x44));
+        saveChip.setOnClickListener(v -> promptSavePreset());
+        header.addView(saveChip, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         card.addView(header, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
         HorizontalScrollView hsv = new HorizontalScrollView(activity);
@@ -695,6 +756,43 @@ public final class ColgramPostButtonsSheet {
         });
         top.addView(addRowBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         card.addView(top, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
+        forwardWarnBanner = new LinearLayout(activity);
+        forwardWarnBanner.setOrientation(LinearLayout.HORIZONTAL);
+        forwardWarnBanner.setGravity(Gravity.CENTER_VERTICAL);
+        forwardWarnBanner.setPadding(dp(10), dp(8), dp(10), dp(8));
+        forwardWarnBanner.setBackground(ColgramUiKit.makeRoundedBg(
+                ColgramUiKit.withAlpha(pal.semanticAmber, pal.dark ? 0x22 : 0x14),
+                12f,
+                ColgramUiKit.withAlpha(pal.semanticAmber, 0x55),
+                1f));
+        forwardWarnBanner.setVisibility(View.GONE);
+
+        forwardWarnText = new TextView(activity);
+        forwardWarnText.setTextColor(pal.semanticAmber);
+        forwardWarnText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+        forwardWarnText.setLineSpacing(dp(1.5f), 1.0f);
+        forwardWarnBanner.addView(forwardWarnText, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
+
+        forwardFilterBtn = ColgramUiKit.makePillChip(
+                activity,
+                ru ? "Оставить URL/Inline" : "Keep URL/Inline",
+                ColgramUiKit.withAlpha(pal.semanticAmber, pal.dark ? 0x33 : 0x22),
+                pal.semanticAmber,
+                ColgramUiKit.withAlpha(pal.semanticAmber, 0x66));
+        forwardFilterBtn.setOnClickListener(v -> {
+            grid = grid.onlyForwardCompatibleButtons();
+            if (grid.isEmpty()) {
+                grid = ColgramPostButtonsModel.Grid.of(
+                        ColgramPostButtonsModel.RowSpec.of(ColgramPostButtonsModel.defaultNewButton(1, 1)));
+            }
+            selectedRow = 0;
+            selectedCol = 0;
+            refreshGridAndEditor();
+            showSheetFeedback(ru ? "Оставлены кнопки URL и Inline" : "Kept URL and Inline buttons", false);
+        });
+        forwardWarnBanner.addView(forwardFilterBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+        card.addView(forwardWarnBanner, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         gridPreviewContainer = new LinearLayout(activity);
         gridPreviewContainer.setOrientation(LinearLayout.VERTICAL);
@@ -831,17 +929,11 @@ public final class ColgramPostButtonsSheet {
         lbl.setTypeface(AndroidUtilities.bold());
         card.addView(lbl, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
-        String initialComposerText = "";
-        if (chatActivity != null && chatActivity.chatActivityEnterView != null
-                && chatActivity.chatActivityEnterView.getEditField() != null
-                && chatActivity.chatActivityEnterView.getEditField().getText() != null) {
-            initialComposerText = chatActivity.chatActivityEnterView.getEditField().getText().toString();
-        }
         postTextInput = ColgramUiKit.makeStyledEditText(
                 activity, resourcesProvider, pal,
                 ru ? "Текст поста или подпись к медиа (поддерживает Markdown **жирный** / `код`)"
                         : "Post text or media caption (supports Markdown)",
-                initialComposerText,
+                initialPostText,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
                 false);
         card.addView(ColgramUiKit.makeInputContainer(activity, pal, postTextInput, false),
@@ -878,7 +970,9 @@ public final class ColgramPostButtonsSheet {
                 activity, "✕",
                 pal.chipSurface, pal.semanticCrimson, pal.borderSubtle);
         mediaClearBtn.setOnClickListener(v -> {
-            deleteStagedFileQuietly(stagedMediaFile);
+            if (!ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
+                deleteStagedFileQuietly(stagedMediaFile);
+            }
             stagedMediaFile = null;
             stagedMediaName = "";
             stagedMediaMime = "";
@@ -943,11 +1037,7 @@ public final class ColgramPostButtonsSheet {
     private void refreshAllViews() {
         refreshBotSection();
         refreshPresetsRow();
-        if (mode != MODE_GLOBAL_SETUP) {
-            refreshGridAndEditor();
-        } else {
-            refreshHeaderSummary();
-        }
+        refreshGridAndEditor();
         if (mode == MODE_COMPOSER) {
             refreshMediaSection();
             refreshOptionsChips();
@@ -957,15 +1047,11 @@ public final class ColgramPostButtonsSheet {
     private void refreshHeaderSummary() {
         if (headerSubtitleView == null) return;
         if (mode == MODE_GLOBAL_SETUP) {
-            headerSubtitleView.setText(ru
-                    ? "Настройка Poster Bot и шаблонов"
-                    : "Poster Bot & preset management");
+            headerSubtitleView.setText((ru ? "Poster Bot и пресеты · " : "Poster Bot & presets · ") + grid.summaryText(ru));
             return;
         }
-        String modeTag = ColgramPostButtonsBridge.isBotAccount(currentAccount)
-                ? (ru ? "Бот-аккаунт" : "Bot Account")
-                : "Poster Bot";
-        headerSubtitleView.setText(grid.summaryText(ru) + " · " + modeTag);
+        String modeTag = ColgramPostButtonsBridge.deliveryModeLabel(deliveryMode, currentAccount, dialogId, ru);
+        headerSubtitleView.setText(grid.summaryText(ru) + (modeTag.isEmpty() ? "" : (" · " + modeTag)));
     }
 
     private void refreshBotSection() {
@@ -1007,6 +1093,51 @@ public final class ColgramPostButtonsSheet {
             styleToggleChip(botScopeGlobalChip, !botScopePerChannel);
             styleToggleChip(botScopeChannelChip, botScopePerChannel);
         }
+        if (botQuickConnectRow != null) {
+            botQuickConnectRow.removeAllViews();
+            List<ColgramPostButtonsBridge.DiscoveredBot> found =
+                    ColgramPostButtonsBridge.discoverAvailableColgramBots(ctx, currentAccount);
+            for (int i = 0; i < found.size(); i++) {
+                final ColgramPostButtonsBridge.DiscoveredBot db = found.get(i);
+                boolean isActiveScoped = scoped != null && db.token.equals(scoped.token);
+                boolean isActiveEff = eff != null && db.token.equals(eff.token);
+                String srcSuffix = db.sourceLabel.isEmpty() ? "" : (" · " + db.sourceLabel);
+                String chipTitle = (isActiveScoped || isActiveEff ? "✓ " : "")
+                        + (ru ? "Подключить " : "Connect ")
+                        + db.displayHandle()
+                        + srcSuffix;
+                int fg = (isActiveScoped || isActiveEff) ? pal.semanticEmerald : pal.accentPrimary;
+                TextView quickChip = ColgramUiKit.makePillChip(
+                        activity,
+                        chipTitle,
+                        ColgramUiKit.withAlpha(fg, pal.dark ? 0x28 : 0x16),
+                        fg,
+                        ColgramUiKit.withAlpha(fg, 0x4D));
+                quickChip.setPadding(dp(10), dp(6), dp(10), dp(6));
+                quickChip.setOnClickListener(v -> {
+                    if (botTokenInput != null) {
+                        botTokenInput.setText(db.token);
+                        botTokenInput.setSelection(db.token.length());
+                    }
+                    verifyAndSaveBot(db.token);
+                });
+                botQuickConnectRow.addView(quickChip, LayoutHelper.createLinear(
+                        LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 8, 0));
+            }
+            botFatherBtn = ColgramUiKit.makePillChip(
+                    activity,
+                    ru ? "Открыть @BotFather" : "Open @BotFather",
+                    pal.chipSurface,
+                    pal.textPrimary,
+                    pal.borderSubtle);
+            botFatherBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            botFatherBtn.setOnClickListener(v -> {
+                ColgramPostButtonsBridge.openBotFather(hostFragment, currentAccount);
+                dismissQuietly();
+            });
+            botQuickConnectRow.addView(botFatherBtn, LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+        }
         if (botMetaLabel != null) {
             if (scoped != null && scoped.hasValidToken()) {
                 botMetaLabel.setText(scoped.displayHandle() + " · " + ColgramPostButtonsStore.maskTokenForDisplay(scoped.token));
@@ -1034,14 +1165,11 @@ public final class ColgramPostButtonsSheet {
                     pal.chipSurface, pal.textPrimary, pal.borderSubtle);
             chip.setPadding(dp(11), dp(6), dp(11), dp(6));
             chip.setOnClickListener(v -> {
-                if (mode == MODE_GLOBAL_SETUP) {
-                    ColgramUiKit.showNotice(hostFragment, p.name + " (" + p.grid.badgeText() + ")", false);
-                    return;
-                }
                 grid = p.grid;
                 selectedRow = 0;
                 selectedCol = 0;
                 refreshGridAndEditor();
+                showSheetFeedback((ru ? "Применён пресет: " : "Loaded preset: ") + p.name, false);
             });
             if (!p.builtIn) {
                 chip.setOnLongClickListener(v -> {
@@ -1083,6 +1211,20 @@ public final class ColgramPostButtonsSheet {
                     ? (ru ? "Снять кнопки" : "Clear Draft")
                     : (ru ? "В черновик" : "Attach Draft"));
         }
+        if (forwardWarnBanner != null && forwardWarnText != null) {
+            int badCount = (mode == MODE_COMPOSER
+                    && deliveryMode == ColgramPostButtonsBridge.DeliveryMode.BOT_DM_FORWARD)
+                    ? grid.countForwardIncompatibleButtons()
+                    : 0;
+            if (badCount > 0) {
+                forwardWarnText.setText(ru
+                        ? "При пересылке в ЛС/Избранном сохраняются только URL и Inline (⚠ " + badCount + ")."
+                        : "PM/Saved forwarding only keeps URL and Inline buttons (⚠ " + badCount + ").");
+                forwardWarnBanner.setVisibility(View.VISIBLE);
+            } else {
+                forwardWarnBanner.setVisibility(View.GONE);
+            }
+        }
         if (gridPreviewContainer == null) return;
         gridPreviewContainer.removeAllViews();
 
@@ -1115,12 +1257,16 @@ public final class ColgramPostButtonsSheet {
                 final int colIdx = c;
                 ColgramPostButtonsModel.ButtonSpec btn = rowSpec.buttons.get(c);
                 boolean isSelected = isRowSelected && (c == selectedCol);
+                boolean forwardIncompatible = (mode == MODE_COMPOSER
+                        && deliveryMode == ColgramPostButtonsBridge.DeliveryMode.BOT_DM_FORWARD
+                        && !ColgramPostButtonsModel.isForwardCompatibleButtonType(btn.type));
 
                 TextView cell = new TextView(activity);
                 String prefix = typeGlyph(btn.type);
+                String warnTag = forwardIncompatible ? "⚠ " : "";
                 String emojiTag = btn.iconCustomEmojiId != 0L ? "★ " : "";
                 String label = btn.text.trim().isEmpty() ? (ru ? "Без текста" : "Untitled") : btn.text.trim();
-                cell.setText(emojiTag + label + prefix);
+                cell.setText(warnTag + emojiTag + label + prefix);
                 cell.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
                 cell.setTypeface(AndroidUtilities.bold());
                 cell.setGravity(Gravity.CENTER);
@@ -1141,6 +1287,8 @@ public final class ColgramPostButtonsSheet {
                 bg.setCornerRadius(dp(9));
                 if (isSelected) {
                     bg.setStroke(Math.max(2, dp(2f)), pal.dark ? 0xFFFFFFFF : 0xFF0F172A);
+                } else if (forwardIncompatible) {
+                    bg.setStroke(Math.max(2, dp(1.5f)), pal.semanticAmber);
                 } else {
                     bg.setStroke(Math.max(1, dp(0.75f)), pal.borderSubtle);
                 }
@@ -1399,7 +1547,7 @@ public final class ColgramPostButtonsSheet {
         try {
             ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm == null || !cm.hasPrimaryClip()) {
-                ColgramUiKit.showNotice(hostFragment, ru ? "Буфер обмена пуст" : "Clipboard is empty", true);
+                showSheetFeedback(ru ? "Буфер обмена пуст" : "Clipboard is empty", true);
                 return;
             }
             ClipData clip = cm.getPrimaryClip();
@@ -1407,23 +1555,27 @@ public final class ColgramPostButtonsSheet {
             CharSequence raw = clip.getItemAt(0).coerceToText(activity);
             String extracted = ColgramBotApiPayload.extractToken(raw == null ? "" : raw.toString());
             if (extracted.isEmpty()) {
-                ColgramUiKit.showNotice(hostFragment,
+                showSheetFeedback(
                         ru ? "Токен @BotFather не найден в буфере" : "No @BotFather token found in clipboard", true);
                 return;
             }
             botTokenInput.setText(extracted);
             botTokenInput.setSelection(extracted.length());
-            ColgramUiKit.showNotice(hostFragment,
+            showSheetFeedback(
                     ru ? "Токен вставлен — нажмите «Проверить и сохранить»"
                             : "Token pasted — tap Verify & Save", false);
         } catch (Throwable t) {
-            ColgramUiKit.showNotice(hostFragment, ru ? "Ошибка буфера обмена" : "Clipboard error", true);
+            showSheetFeedback(ru ? "Ошибка буфера обмена" : "Clipboard error", true);
         }
     }
 
     private void verifyAndSaveBot() {
+        verifyAndSaveBot(textOf(botTokenInput));
+    }
+
+    private void verifyAndSaveBot(String tokenOverride) {
         if (!busy.compareAndSet(false, true)) return;
-        String rawToken = textOf(botTokenInput);
+        String rawToken = tokenOverride == null ? "" : tokenOverride.trim();
         setBusyUi(true, botVerifyBtn, ru ? "Проверка…" : "Checking…");
         Boolean isChannelHint = (chatActivity != null && chatActivity.getCurrentChat() != null)
                 ? org.telegram.messenger.ChatObject.isChannel(chatActivity.getCurrentChat())
@@ -1444,10 +1596,10 @@ public final class ColgramPostButtonsSheet {
                             botPanelExpanded = false;
                         }
                         refreshBotSection();
-                        ColgramUiKit.showNotice(hostFragment,
+                        showSheetFeedback(
                                 (ru ? "Бот подключён: " : "Bot verified: ") + summary, false);
                     } else {
-                        ColgramUiKit.showNotice(hostFragment, err, true);
+                        showSheetFeedback(err, true);
                     }
                 });
     }
@@ -1461,7 +1613,7 @@ public final class ColgramPostButtonsSheet {
             ColgramPostButtonsStore.clearGlobalBot(ctx);
         }
         refreshBotSection();
-        ColgramUiKit.showNotice(hostFragment,
+        showSheetFeedback(
                 ru ? "Токен удалён из хранилища" : "Bot token removed", false);
     }
 
@@ -1469,7 +1621,7 @@ public final class ColgramPostButtonsSheet {
         ColgramPostButtonsModel.ValidationResult vr = ColgramPostButtonsModel.validate(grid, false, ru);
         if (!vr.valid) {
             focusValidationError(vr);
-            ColgramUiKit.showNotice(hostFragment, vr.message, true);
+            showSheetFeedback(vr.message, true);
             return;
         }
         ColgramUiKit.showInputSheet(
@@ -1487,7 +1639,7 @@ public final class ColgramPostButtonsSheet {
                     if (TextUtils.isEmpty(name) || name.trim().isEmpty()) return;
                     ColgramPostButtonsStore.saveUserPreset(ApplicationLoader.applicationContext, name.trim(), grid);
                     refreshPresetsRow();
-                    ColgramUiKit.showNotice(hostFragment,
+                    showSheetFeedback(
                             ru ? "Пресет сохранён" : "Preset saved", false);
                 },
                 null, null);
@@ -1512,9 +1664,19 @@ public final class ColgramPostButtonsSheet {
                 });
     }
 
+    private void syncComposerTextOnDraftSave() {
+        if (chatActivity != null && chatActivity.chatActivityEnterView != null && postTextInput != null) {
+            String edited = textOf(postTextInput);
+            if (!TextUtils.equals(edited, initialPostText)) {
+                chatActivity.chatActivityEnterView.setFieldText(edited);
+            }
+        }
+    }
+
     private void saveDraftAndClose() {
         if (grid.isEmpty()) {
             ColgramPostButtonsBridge.clearDraft(currentAccount, dialogId);
+            syncComposerTextOnDraftSave();
             if (chatActivity != null && chatActivity.chatActivityEnterView != null) {
                 chatActivity.chatActivityEnterView.colgramUpdatePostButtonsBadge();
             }
@@ -1526,20 +1688,22 @@ public final class ColgramPostButtonsSheet {
         ColgramPostButtonsModel.ValidationResult vr = ColgramPostButtonsModel.validate(grid, false, ru);
         if (!vr.valid) {
             focusValidationError(vr);
-            ColgramUiKit.showNotice(hostFragment, vr.message, true);
+            showSheetFeedback(vr.message, true);
             return;
         }
+        if (deliveryMode == ColgramPostButtonsBridge.DeliveryMode.BOT_DM_FORWARD
+                && grid.hasForwardIncompatibleButtons()) {
+            showSheetFeedback(ru
+                    ? "В ЛС и Избранном при пересылке сохраняются только URL и Inline кнопки. Нажмите «Оставить URL/Inline» выше."
+                    : "PM/Saved forwarding only keeps URL and Inline buttons. Tap Keep URL/Inline above.", true);
+            return;
+        }
+        String mediaPath = (stagedMediaFile != null && stagedMediaFile.isFile() && stagedMediaFile.length() > 0L)
+                ? stagedMediaFile.getAbsolutePath() : "";
         ColgramPostButtonsBridge.setDraft(currentAccount, dialogId,
-                new ColgramPostButtonsModel.DraftState(grid, options));
+                new ColgramPostButtonsModel.DraftState(grid, options, mediaPath, stagedMediaName, stagedMediaMime));
+        syncComposerTextOnDraftSave();
         if (chatActivity != null && chatActivity.chatActivityEnterView != null) {
-            if (postTextInput != null && chatActivity.chatActivityEnterView.getEditField() != null) {
-                String edited = textOf(postTextInput);
-                String existing = chatActivity.chatActivityEnterView.getEditField().getText() != null
-                        ? chatActivity.chatActivityEnterView.getEditField().getText().toString() : "";
-                if (!edited.isEmpty() && existing.isEmpty()) {
-                    chatActivity.chatActivityEnterView.setFieldText(edited);
-                }
-            }
             chatActivity.chatActivityEnterView.colgramUpdatePostButtonsBadge();
         }
         dismissQuietly();
@@ -1553,7 +1717,15 @@ public final class ColgramPostButtonsSheet {
         if (!vr.valid) {
             busy.set(false);
             focusValidationError(vr);
-            ColgramUiKit.showNotice(hostFragment, vr.message, true);
+            showSheetFeedback(vr.message, true);
+            return;
+        }
+        if (deliveryMode == ColgramPostButtonsBridge.DeliveryMode.BOT_DM_FORWARD
+                && grid.hasForwardIncompatibleButtons()) {
+            busy.set(false);
+            showSheetFeedback(ru
+                    ? "В ЛС и Избранном при пересылке сохраняются только URL и Inline кнопки. Нажмите «Оставить URL/Inline» выше."
+                    : "PM/Saved forwarding only keeps URL and Inline buttons. Tap Keep URL/Inline above.", true);
             return;
         }
         String text = textOf(postTextInput);
@@ -1572,11 +1744,12 @@ public final class ColgramPostButtonsSheet {
                     if (dismissed.get()) return;
                     if (success) {
                         ColgramPostButtonsBridge.clearDraft(currentAccount, dialogId);
+                        stagedMediaFile = null;
                         if (chatActivity != null && chatActivity.chatActivityEnterView != null) {
                             String curComposer = chatActivity.chatActivityEnterView.getEditField() != null
                                     && chatActivity.chatActivityEnterView.getEditField().getText() != null
                                     ? chatActivity.chatActivityEnterView.getEditField().getText().toString() : "";
-                            if (curComposer.equals(text)) {
+                            if (curComposer.equals(text) || curComposer.equals(initialPostText)) {
                                 chatActivity.chatActivityEnterView.setFieldText("");
                             }
                             chatActivity.chatActivityEnterView.colgramUpdatePostButtonsBadge();
@@ -1588,7 +1761,7 @@ public final class ColgramPostButtonsSheet {
                             botPanelExpanded = true;
                             refreshBotSection();
                         }
-                        ColgramUiKit.showNotice(hostFragment, message, true);
+                        showSheetFeedback(message, true);
                     }
                 });
     }
@@ -1601,7 +1774,7 @@ public final class ColgramPostButtonsSheet {
             if (!vr.valid) {
                 busy.set(false);
                 focusValidationError(vr);
-                ColgramUiKit.showNotice(hostFragment, vr.message, true);
+                showSheetFeedback(vr.message, true);
                 return;
             }
         }
@@ -1627,12 +1800,39 @@ public final class ColgramPostButtonsSheet {
                             botPanelExpanded = true;
                             refreshBotSection();
                         }
-                        ColgramUiKit.showNotice(hostFragment, message, true);
+                        showSheetFeedback(message, true);
                     }
                 });
     }
 
     // --- Helpers ---
+
+    private void showSheetFeedback(String message, boolean isError) {
+        if (TextUtils.isEmpty(message)) return;
+        MAIN_HANDLER.removeCallbacks(autoHideBannerTask);
+        if (inlineStatusBanner != null) {
+            int accent = isError ? pal.semanticCrimson : pal.semanticEmerald;
+            inlineStatusBanner.setText(message);
+            inlineStatusBanner.setTextColor(accent);
+            inlineStatusBanner.setBackground(ColgramUiKit.makeRoundedBg(
+                    ColgramUiKit.withAlpha(accent, pal.dark ? 0x28 : 0x16),
+                    12f,
+                    ColgramUiKit.withAlpha(accent, 0x55),
+                    1f));
+            inlineStatusBanner.setVisibility(View.VISIBLE);
+            if (!isError) {
+                MAIN_HANDLER.postDelayed(autoHideBannerTask, 4000L);
+            }
+        }
+        ColgramUiKit.showNotice(hostFragment, message, isError);
+    }
+
+    private void clearSheetFeedback() {
+        MAIN_HANDLER.removeCallbacks(autoHideBannerTask);
+        if (inlineStatusBanner != null) {
+            inlineStatusBanner.setVisibility(View.GONE);
+        }
+    }
 
     private void focusValidationError(ColgramPostButtonsModel.ValidationResult vr) {
         if (vr.errorRow >= 0 && vr.errorRow < grid.rowCount()) {
@@ -1670,12 +1870,15 @@ public final class ColgramPostButtonsSheet {
 
     private void dismissQuietly() {
         if (dismissed.compareAndSet(false, true)) {
+            MAIN_HANDLER.removeCallbacks(autoHideBannerTask);
             try {
                 if (sheet != null && !sheet.isDismissed()) {
                     sheet.dismiss();
                 }
             } catch (Throwable ignored) {}
-            deleteStagedFileQuietly(stagedMediaFile);
+            if (!ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
+                deleteStagedFileQuietly(stagedMediaFile);
+            }
             stagedMediaFile = null;
         }
     }

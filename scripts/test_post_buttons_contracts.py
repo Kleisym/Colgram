@@ -167,5 +167,464 @@ class PostButtonsContractsTests(unittest.TestCase):
                     self.assertNotIn("\r\n", text2, f"CRLF introduced in LF file {rel}")
 
 
+class TestPostButtonsMultiSurfaceContracts(unittest.TestCase):
+    """Contracts for regular-user multi-surface Post Buttons (Workstream B)."""
+
+    @staticmethod
+    def _repo_root():
+        from pathlib import Path
+        return Path(__file__).resolve().parents[1]
+
+    @staticmethod
+    def _read_norm(rel_path: str) -> str:
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        return (root / rel_path).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def test_bot_api_client_rung1_rung2_atyp3_and_emoji_fallback(self):
+        src = self._read_norm("colgram-core/src/main/java/org/colgram/core/ColgramBotApiClient.java")
+        self.assertIn("performHttpsViaAuthSocksBridge", src)
+        self.assertIn("sendMessageWithGridFallback", src)
+        self.assertIn("editReplyMarkupWithGridFallback", src)
+        self.assertIn("sendMediaWithGridFallback", src)
+        self.assertIn("withoutIconCustomEmojiIds", src)
+        self.assertNotIn("ColgramHttp", "\n".join(
+            ln for ln in src.splitlines() if not ln.lstrip().startswith("//") and not ln.lstrip().startswith("*")
+        ))
+        # Ensure Rung 1 DPI bridge & Rung 2 SOCKS5 both use performHttpsViaAuthSocksBridge rather than Proxy.Type.SOCKS
+        rung1_idx = src.index("// Rung 1: Local DPI bypass listener")
+        rung2_idx = src.index("// Rung 2: Explicit user-selected SOCKS5 proxy")
+        rung3_idx = src.index("// Rung 3:", rung2_idx)
+        self.assertIn("performHttpsViaAuthSocksBridge", src[rung1_idx:rung2_idx])
+        self.assertNotIn("Proxy.Type.SOCKS", src[rung1_idx:rung2_idx])
+        self.assertIn("performHttpsViaAuthSocksBridge", src[rung2_idx:rung3_idx])
+        self.assertNotIn("Proxy.Type.SOCKS", src[rung2_idx:rung3_idx])
+
+    def test_bridge_multisurface_forward_and_media_interception(self):
+        src = self._read_norm("scripts/templates/ColgramPostButtonsBridge.java")
+        for sym in (
+            "enum DeliveryMode",
+            "BOT_DM_FORWARD",
+            "DIRECT_GROUP",
+            "DIRECT_CHANNEL",
+            "TL_messages_getHistory",
+            "TL_messages_startBot",
+            "TL_messages_forwardMessages",
+            "drop_author",
+            "discoverAvailableColgramBots",
+            "openBotFather",
+            "bindDraftPreviewBar",
+            "sendStagedBotMediaFromDraft",
+            "interceptComposerAttachPhotos",
+            "interceptComposerPhotoEntry",
+            "interceptComposerMediaSend",
+            "colgramClearComposerAfterExternalSend",
+            "withoutIconCustomEmojiIds",
+            "fetchLatestBotDmMsgIdSync",
+            "prevMaxMsgId > 0 && m.id <= prevMaxMsgId",
+        ):
+            self.assertIn(sym, src, f"Missing {sym} in ColgramPostButtonsBridge.java")
+        self.assertNotIn("bestFallbackId", src, "Stale Bot-DM bestFallbackId must be removed")
+
+    def test_sheet_showdialog_banner_and_global_editor(self):
+        src = self._read_norm("scripts/templates/ColgramPostButtonsSheet.java")
+        for sym in (
+            "hostFragment.showDialog(",
+            "inlineStatusBanner",
+            "showSheetFeedback",
+            "forwardWarnBanner",
+            "discoverAvailableColgramBots",
+            "openBotFather",
+            "botQuickConnectRow",
+            "initialPostText",
+            "isFileReferencedByAnyDraft",
+            "onlyForwardCompatibleButtons",
+        ):
+            self.assertIn(sym, src, f"Missing {sym} in ColgramPostButtonsSheet.java")
+        # Ensure Grid Preview and Editor are no longer hidden in MODE_GLOBAL_SETUP
+        self.assertNotIn(
+            "if (mode != MODE_GLOBAL_SETUP) {\n            body.addView(buildGridPreviewCard()",
+            src,
+        )
+
+    def test_patcher_clean_and_cg13_upgrade_two_pass_idempotency(self):
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        root = self._repo_root()
+        scripts_dir = str(root / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import post_buttons_patches
+
+        # Assert ZERO ChatAttachAlert code usage anywhere in post_buttons_patches.py
+        patcher_src = self._read_norm("scripts/post_buttons_patches.py")
+        non_comment = "\n".join(
+            ln for ln in patcher_src.splitlines()
+            if not ln.lstrip().startswith("#")
+        )
+        # Allow header docstring mention only if before first def
+        body_after_defs = patcher_src[patcher_src.index("def _eol_replace"):]
+        self.assertNotIn("ChatAttachAlert", body_after_defs)
+
+        def make_fake_patcher(call_log):
+            def _patch_eol(path, old, new, label):
+                raw = Path(path).read_bytes().decode("utf-8")
+                eol = "\r\n" if "\r\n" in raw else "\n"
+                norm = raw.replace("\r\n", "\n")
+                cnt = norm.count(old)
+                self.assertEqual(cnt, 1, f"{label}: expected 1 match in {path}, got {cnt}")
+                call_log.append(label)
+                updated = norm.replace(old, new, 1).replace("\n", eol)
+                Path(path).write_bytes(updated.encode("utf-8"))
+            return _patch_eol
+
+        clean_smh = """package org.telegram.messenger;
+public class SendMessagesHelper {
+    void a() {
+            if (replyMarkup != null && encryptedChat == null) {
+                newMsg.flags |= TLRPC.MESSAGE_FLAG_HAS_MARKUP;
+                newMsg.reply_markup = replyMarkup;
+                String bot = params.get("bot");
+                if (bot != null) {
+                    newMsg.via_bot_id = Long.parseLong(bot);
+                }
+            }
+                        reqSend.invert_media = newMsg.invert_media;
+                        applyMonoForumPeerId(request, sendMessageParams.monoForumPeer);
+    }
+    void b() {
+                        reqSend.invert_media = newMsg.invert_media;
+                        applyMonoForumPeerId(sendMessageParams.req, sendMessageParams.monoForumPeer);
+                        reqSend.invert_media = newMsg.invert_media;
+                        applyMonoForumPeerId(reqSend, sendMessageParams.monoForumPeer);
+                        if (sendMessageParams.suggestionParams != null) {}
+                        reqSend.invert_media = newMsg.invert_media;
+                        applyMonoForumPeerId(reqSend, sendMessageParams.monoForumPeer);
+                        if (retryMessageObject == null) {}
+                        if (delayedMessage != null) {
+                            delayedMessage.sendRequest = request;
+                        }
+                        applyMonoForumPeerId(request, sendMessageParams.monoForumPeer);
+                        reqSend = request;
+    }
+}
+"""
+        clean_enter = """package org.telegram.ui.Components;
+public class ChatActivityEnterView {
+    void init() {
+        textFieldContainer.setClipChildren(false);
+        textFieldContainer.setClipToPadding(false);
+        textFieldContainer.setPadding(0, dp(1), 0, 0);
+        addView(textFieldContainer, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.BOTTOM, 0, 1, 0, 0));
+                        notifyButton.setContentDescription(silent ? getString("AccDescrChanSilentOn", R.string.AccDescrChanSilentOn) : getString("AccDescrChanSilentOff", R.string.AccDescrChanSilentOff));
+                        updateFieldHint(true);
+                    }
+                });
+            }
+
+            attachButton = new ImageView(context) {
+            };
+        sendButton.setOnLongClickListener(this::onSendLongClick);
+        if (AndroidUtilities.isAccessibilityScreenReaderEnabled()) {
+            sendButtonContainer.setOnLongClickListener(this::onSendLongClick);
+        }
+                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));
+                }
+                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));
+                } else {
+                    sendWhenOnlineButton.setVisibility(GONE);
+                }
+            }
+            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));
+                } else {
+                    dismissSendPreviewSent = !shownDialog;
+                    AndroidUtilities.cancelRunOnUIThread(dismissSendPreview);
+                    AndroidUtilities.runOnUIThread(dismissSendPreview, 500);
+                }
+            });
+        }
+        options.setupSelectors();
+    }
+    public int getBackgroundTop() {
+        int t = getTop();
+        if (topView != null && topView.getVisibility() == View.VISIBLE) {
+            t += topView.getLayoutParams().height;
+        }
+        return t;
+    }
+
+    @Override
+    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+        boolean clip = child == topView || child == textFieldContainer;
+        if (clip) {
+            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();
+            canvas.save();
+            if (child == textFieldContainer) {
+                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());
+            }
+            if (child == topView) {
+                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);
+            }
+        }
+        return true;
+    }
+    private boolean resizeForTopViewLastShow;
+    private void resizeForTopView(boolean show) {
+        if (resizeForTopViewLastShow == show) {
+            return;
+        }
+
+        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();
+        layoutParams.topMargin = (show ? topView.getLayoutParams().height : 0);
+        layoutParams.topMargin += dp(9); // for prevent clipping
+        textFieldContainer.setLayoutParams(layoutParams);
+
+        resizeForTopViewLastShow = show;
+        setMinimumHeight(dp(44) + (show ? topView.getLayoutParams().height : 0));
+    }
+    public void checkChannelRights() {
+        if (parentFragment == null) {
+            return;
+        }
+        updateRecordButton(parentFragment.getCurrentChat(), parentFragment.getCurrentUserInfo());
+    }
+    public void setDialogId(long id, int account) {
+        dialog_id = id;
+    }
+    void sendMessageInternal() {
+            if (processSendingText(message, notify, scheduleDate, scheduleRepeatPeriod, payStars)) {
+                if (delegate.hasForwardingMessages() || (scheduleDate != 0 && !isInScheduleMode()) || isInScheduleMode()) {
+                    if (messageEditText != null) {
+                        messageEditText.setText("");
+                    }
+                    if (delegate != null) {
+                        delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);
+                    }
+                } else {
+                    messageTransitionIsRunning = false;
+                    AndroidUtilities.runOnUIThread(moveToSendStateRunnable = () -> {
+                        moveToSendStateRunnable = null;
+                        hideTopView(true);
+                        if (messageEditText != null) {
+                            messageEditText.setText("");
+                        }
+                        if (delegate != null) {
+                            delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);
+                        }
+                    }, 200);
+                }
+            }
+    }
+    boolean processSendingText() {
+        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();
+        if (text.length() != 0) {
+            do {
+                SendMessagesHelper.getInstance(currentAccount).sendMessage(params);
+                start = end + 1;
+            } while (end != text.length());
+        }
+        return false;
+    }
+    public void checkSendButton(boolean animated) {
+        if (editingMessageObject != null || recordingAudioVideo) {
+        } else if (message.length() > 0 || forceShowSendButton || richDraftActive || audioToSend != null || videoToSendMessageObject != null || slowModeTimer == Integer.MAX_VALUE && !isSlowModeIgnored() || isLiveComment && getStarsPrice() > 0 || animatorIsBlockedByStreaming.getValue()) {
+        }
+    }
+    void updateFieldRight(int attachVisible) {
+        if (attachVisible == 0) {
+        } else if (attachVisible == 1 || attachVisible == 2/* && layoutParams.rightMargin != dp(2)*/) {
+            if (botButton != null && botButton.getVisibility() == VISIBLE && scheduledButton != null && scheduledButton.getVisibility() == VISIBLE && attachButton != null && attachButton.getVisibility() == VISIBLE) {
+                layoutParams.rightMargin = dp(146);
+            } else if (botButton != null && botButton.getVisibility() == VISIBLE || notifyButton != null && notifyButton.getVisibility() == VISIBLE || scheduledButton != null && scheduledButton.getTag() != null) {
+                layoutParams.rightMargin = dp(98);
+            } else {
+                layoutParams.rightMargin = dp(50);
+            }
+        }
+    }
+    private void checkUi_TopViewVisibility() {
+        final float visibility = animatorTopViewVisibility.getFloatValue();
+
+        if (topView != null) {
+            final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();
+
+            topView.setTranslationY(y - topView.getMeasuredHeight() * visibility);
+            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);
+        }
+
+        resizeForTopView(visibility > 0);
+    }
+
+
+
+    private float calculateIslandTotalHeight(boolean target) {
+        final float fieldHeight = target ?
+            animatorInputFieldHeight.getToFactor():
+            animatorInputFieldHeight.getFactor();
+
+        final float topViewVisibility = target ?
+            (animatorTopViewVisibility.getValue() ? 1 : 0):
+            animatorTopViewVisibility.getFloatValue();
+
+        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility;
+    }
+}
+"""
+        clean_chat = """package org.telegram.ui;
+public class ChatActivity {
+    private static final int COLGRAM_REQ_PICK_VIDEO_WALLPAPER = 9743;
+    private final static int colgram_select_between = 194;
+    void destroy() {
+        colgramLoadedWallpaperImagePath = null;
+        colgramLoadedWallpaperDrawable = null;
+    }
+    void headerClick() {
+                } else if (id == colgram_dm_auto_delete_mute) {
+                    colgramToggleDmAutoDeleteMute();
+                }
+    }
+    void createHeader() {
+                @Override
+                public void onShowSubMenu() {
+                    updateScrimSourceBitmap();
+                    colgramUpdateDmMuteMenuItem();
+                }
+            if (themeDelegate.isThemeChangeAvailable(true)) {
+                headerItem.lazilyAddSubItem(change_colors, R.drawable.msg_background, LocaleController.getString(R.string.SetWallpapers));
+                if (colgramHasAnyRemovableWallpaper()) {
+                    headerItem.lazilyAddSubItem(colgram_clear_wallpaper, R.drawable.msg_delete, "Убрать обои");
+                }
+            }
+    }
+    void onActivityResult() {
+        if (resultCode == Activity.RESULT_OK) {
+            if (requestCode == COLGRAM_REQ_PICK_VIDEO_WALLPAPER) {}
+        }
+    }
+    void didPressedButton() {
+                        if (!selectedPhotos.isEmpty()) {
+                            final int albumsCount = (int) Math.ceil(selectedPhotos.size() / 10f);
+                        }
+    }
+    void didSelectFiles() {
+            if (hasFiles) {
+                SendMessagesHelper.prepareSendingDocuments(getAccountInstance(), files, files, null, caption, captionEntities, null, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, editingMessageObject, notify, scheduleDate, scheduleRepeatPeriod, null, getMessageChatSendParams(), effectId, invertMedia, payStars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
+            }
+    }
+    @Override
+    public void didSelectPhotos(ArrayList<SendMessagesHelper.SendingMediaInfo> photos, boolean notify, int scheduleDate, int scheduleRepeatPeriod, long payStars) {
+        fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);
+    }
+    public void didSelectSearchPhotos() {
+        if (photos.isEmpty()) {
+            return;
+        }
+        fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);
+        SendMessagesHelper.prepareSendingMedia(getAccountInstance(), photos, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, false, true, editingMessageObject, notify, scheduleDate, 0, chatMode, photos.get(0).updateStickersOrder, null, getMessageChatSendParams(), 0, false, 0, getSendMonoForumPeerId(), messageSuggestionParams);
+    }
+    void sendPhotosGroup() {
+            fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);
+            SendMessagesHelper.prepareSendingMedia(getAccountInstance(), photos, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, forceDocument, true, null, notify, scheduleDate, 0, chatMode, photos.get(0).updateStickersOrder, null, getMessageChatSendParams(), 0, false, 0, getSendMonoForumPeerId(), messageSuggestionParams);
+    }
+    void updateBottomOverlay() {
+        bottomChannelButtonsLayout.showButton(ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, animated);
+
+        checkRaiseSensors();
+    }
+    void option() {
+            selectedObject = null;
+            selectedObjectGroup = null;
+            selectedObjectToEditCaption = null;
+            closeMenu(true);
+            return;
+        }
+
+        boolean preserveDim = false;
+        switch (option) {
+        }
+    }
+    void sendMedia() {
+        fillEditingMediaWithCaption(photoEntry.caption, photoEntry.entities);
+        AlertsCreator.ensurePaidMessageConfirmation(currentAccount, getDialogId(), 1, payStars -> {
+        });
+    }
+    void menu() {
+        final MessageObject message = selectedObject;
+        final MessageObject.GroupedMessages groupedMessages = selectedObjectGroup;
+    }
+    private boolean colgramIsMessageSelected(MessageObject obj) {
+        return false;
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            smh_rel = Path("TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
+            enter_rel = Path("TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java")
+            chat_rel = Path("TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
+            for rel, txt in ((smh_rel, clean_smh), (enter_rel, clean_enter), (chat_rel, clean_chat)):
+                p = Path(tmp) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(txt.replace("\n", "\r\n").encode("utf-8"))
+
+            calls1 = []
+            post_buttons_patches.apply(tmp, None, make_fake_patcher(calls1))
+            self.assertGreater(len(calls1), 0)
+
+            enter_patched = (Path(tmp) / enter_rel).read_bytes().decode("utf-8")
+            chat_patched = (Path(tmp) / chat_rel).read_bytes().decode("utf-8")
+            for sym in (
+                "colgramPostButtonsButton",
+                "colgramDraftButtonsBar",
+                "colgramSendPopupButtonsItem",
+                "colgramDeferClearOnExternalSend",
+                "colgramHasPendingStagedMedia",
+                "animatorIsBlockedByStreaming.getValue() || (parentFragment != null && parentFragment.colgramHasPendingStagedMedia())",
+                "checkUi_TopViewVisibility",
+                "calculateIslandTotalHeight",
+                "colgramUpdatePostButtonsBadge",
+            ):
+                self.assertIn(sym, enter_patched)
+            for sym in (
+                "colgramPostButtonsItem",
+                "colgramUpdatePostButtonsHeaderItem",
+                "colgramClearComposerAfterExternalSend",
+                "colgramHasPendingStagedMedia",
+                "interceptComposerAttachPhotos",
+                "interceptComposerPhotoEntry",
+                "interceptComposerMediaSend",
+                "chatMode == MODE_SAVED",
+            ):
+                self.assertIn(sym, chat_patched)
+
+            # Pass 2 on clean-patched tree MUST be a complete no-op and preserve CRLF
+            calls2 = []
+            post_buttons_patches.apply(tmp, None, make_fake_patcher(calls2))
+            self.assertEqual(calls2, [])
+            self.assertIn("\r\n", enter_patched)
+
+        # Also verify upgrading + 2-pass idempotency on real Telegram-Src copies if present (temp copy only!)
+        tg_src = root / "Telegram-Src"
+        if tg_src.is_dir():
+            rel_files = (
+                "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java",
+                "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java",
+                "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+            )
+            if all((tg_src / r).is_file() for r in rel_files):
+                with tempfile.TemporaryDirectory() as tmp2:
+                    for r in rel_files:
+                        dst = Path(tmp2) / r
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(tg_src / r, dst)
+                    c1 = []
+                    post_buttons_patches.apply(tmp2, None, make_fake_patcher(c1))
+                    c2 = []
+                    post_buttons_patches.apply(tmp2, None, make_fake_patcher(c2))
+                    self.assertEqual(c2, [])
+
+
 if __name__ == "__main__":
     unittest.main()

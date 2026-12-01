@@ -171,6 +171,26 @@ public final class ColgramBotApiPayload {
             return "creator".equals(memberStatus)
                     || ("administrator".equals(memberStatus) && (canPostMessages || canEditMessages));
         }
+
+        public boolean canPostInChat(boolean isBroadcastChannel) {
+            if (isBroadcastChannel) {
+                return "creator".equals(memberStatus)
+                        || ("administrator".equals(memberStatus) && canPostMessages);
+            }
+            return "creator".equals(memberStatus)
+                    || "administrator".equals(memberStatus)
+                    || "member".equals(memberStatus);
+        }
+
+        public boolean canEditInChat(boolean isBroadcastChannel) {
+            if (isBroadcastChannel) {
+                return "creator".equals(memberStatus)
+                        || ("administrator".equals(memberStatus) && canEditMessages);
+            }
+            return "creator".equals(memberStatus)
+                    || "administrator".equals(memberStatus)
+                    || "member".equals(memberStatus);
+        }
     }
 
     // --- Token validation, extraction & redaction ---
@@ -343,7 +363,7 @@ public final class ColgramBotApiPayload {
         if (opts.protectContent) {
             sb.append(",\"protect_content\":true");
         }
-        if (messageThreadId > 0L) {
+        if (messageThreadId > 1L) {
             sb.append(",\"message_thread_id\":").append(messageThreadId);
         }
         if (replyToMessageId > 0) {
@@ -424,7 +444,7 @@ public final class ColgramBotApiPayload {
         if (opts.hasSpoiler && kind != null && kind.supportsSpoiler) {
             fields.put("has_spoiler", "true");
         }
-        if (messageThreadId > 0L) {
+        if (messageThreadId > 1L) {
             fields.put("message_thread_id", Long.toString(messageThreadId));
         }
         if (replyToMessageId > 0) {
@@ -566,10 +586,81 @@ public final class ColgramBotApiPayload {
                 messageId, botId, botUsername, botFirstName, memberStatus, canPost, canEdit);
     }
 
+    public static boolean isCustomEmojiRejectedError(ApiResponse resp) {
+        if (resp == null || resp.ok) return false;
+        int code = resp.errorCode > 0 ? resp.errorCode : resp.httpCode;
+        if (code != 400) return false;
+        String lower = (resp.description == null ? "" : resp.description).toLowerCase(Locale.US);
+        return lower.contains("custom emoji")
+                || lower.contains("icon_custom_emoji_id")
+                || lower.contains("button_icon_invalid")
+                || lower.contains("custom_emoji");
+    }
+
+    public static boolean isChatUnavailableForDirectBotError(ApiResponse resp) {
+        if (resp == null || resp.ok) return false;
+        int code = resp.errorCode > 0 ? resp.errorCode : resp.httpCode;
+        String lower = (resp.description == null ? "" : resp.description).toLowerCase(Locale.US);
+        if (code == 403) {
+            return lower.contains("not a member")
+                    || lower.contains("kicked")
+                    || lower.contains("forbidden")
+                    || lower.contains("rights");
+        }
+        if (code == 400) {
+            return lower.contains("chat not found")
+                    || lower.contains("not enough rights")
+                    || lower.contains("need administrator rights")
+                    || lower.contains("chat_write_forbidden")
+                    || lower.contains("chat_admin_required")
+                    || lower.contains("have no rights")
+                    || lower.contains("not a member");
+        }
+        return false;
+    }
+
+    public static boolean isBotDmNotStartedError(ApiResponse resp) {
+        if (resp == null || resp.ok) return false;
+        int code = resp.errorCode > 0 ? resp.errorCode : resp.httpCode;
+        String lower = (resp.description == null ? "" : resp.description).toLowerCase(Locale.US);
+        if (code == 403) {
+            return lower.contains("bot can't initiate")
+                    || lower.contains("blocked by the user")
+                    || lower.contains("forbidden");
+        }
+        if (code == 400) {
+            return lower.contains("chat not found")
+                    || lower.contains("peer_id_invalid")
+                    || lower.contains("user not found");
+        }
+        return false;
+    }
+
+    public static String formatErrorForBot(ApiResponse resp, String botHandle, boolean ru) {
+        if (resp == null) {
+            return ru ? "Ошибка Bot API" : "Bot API error";
+        }
+        return mapUserError(resp.httpCode, resp.errorCode, resp.description,
+                resp.retryAfterSec, resp.notModified, botHandle, ru);
+    }
+
     public static String mapUserError(int httpCode, int errorCode, String desc,
                                       int retryAfterSec, boolean notModified, boolean ru) {
+        return mapUserError(httpCode, errorCode, desc, retryAfterSec, notModified, null, ru);
+    }
+
+    public static String mapUserError(int httpCode, int errorCode, String desc,
+                                      int retryAfterSec, boolean notModified,
+                                      String botHandle, boolean ru) {
         String safeDesc = redactBotToken(desc == null ? "" : desc);
         String lower = safeDesc.toLowerCase(Locale.US);
+        String cleanHandle = botHandle == null ? "" : botHandle.trim();
+        if (!cleanHandle.isEmpty() && !cleanHandle.startsWith("@") && !cleanHandle.contains(" ")) {
+            cleanHandle = "@" + cleanHandle;
+        }
+        String botSuffixRu = cleanHandle.isEmpty() ? "бота" : ("бота " + cleanHandle);
+        String botSuffixEn = cleanHandle.isEmpty() ? "the bot" : cleanHandle;
+
         if (notModified) {
             return ru ? "Кнопки уже актуальны (изменений нет)" : "Buttons are already up to date";
         }
@@ -580,15 +671,20 @@ public final class ColgramBotApiPayload {
                     : "Invalid or revoked bot token. Check your @BotFather token.";
         }
         if (code == 403) {
+            if (lower.contains("initiate conversation") || lower.contains("blocked by the user")) {
+                return ru
+                        ? "Откройте ЛС с " + botSuffixRu + " и нажмите Start (или разблокируйте бота)."
+                        : "Open PM with " + botSuffixEn + " and tap Start (or unblock the bot).";
+            }
             if (lower.contains("not a member") || lower.contains("kicked") || lower.contains("rights")
                     || lower.contains("enough rights")) {
                 return ru
-                        ? "Бот не является администратором канала с правом публикации/редактирования."
-                        : "Bot is not a channel administrator with post/edit permissions.";
+                        ? "Добавьте " + botSuffixRu + " в администраторы канала/чата с правом публикации."
+                        : "Add " + botSuffixEn + " as an administrator with post permissions.";
             }
             return ru
-                    ? "Доступ запрещён (403): добавьте бота в администраторы канала."
-                    : "Forbidden (403): add the bot as a channel administrator.";
+                    ? "Доступ запрещён (403): добавьте " + botSuffixRu + " в администраторы или нажмите Start в ЛС."
+                    : "Forbidden (403): add " + botSuffixEn + " as administrator or tap Start in PM.";
         }
         if (code == 429 || retryAfterSec > 0) {
             int sec = Math.max(1, retryAfterSec);
@@ -602,12 +698,30 @@ public final class ColgramBotApiPayload {
                         ? "Нельзя изменить кнопки: сообщение должно быть опубликовано этим же ботом (или прошло более 48 часов)."
                         : "Cannot edit buttons: message must have been posted by this same bot (or is older than 48h).";
             }
-            if (lower.contains("chat not found")) {
+            if (lower.contains("need administrator rights")
+                    || lower.contains("not enough rights")
+                    || lower.contains("chat_write_forbidden")
+                    || lower.contains("chat_admin_required")
+                    || lower.contains("have no rights")
+                    || lower.contains("not a member")
+                    || lower.contains("kicked")
+                    || lower.contains("rights")) {
                 return ru
-                        ? "Канал или чат не найден ботом. Добавьте бота администратором в этот канал."
-                        : "Chat not found by bot. Add the bot as an administrator in this channel.";
+                        ? "Недостаточно прав у " + botSuffixRu + ": добавьте бота администратором с правом отправки сообщений."
+                        : "Missing permissions for " + botSuffixEn + ": grant administrator post rights.";
             }
-            if (lower.contains("custom emoji") || lower.contains("icon_custom_emoji_id")) {
+            if (lower.contains("chat not found") || lower.contains("peer_id_invalid")) {
+                return ru
+                        ? "Чат не найден для " + botSuffixRu + ": добавьте бота в канал/группу или нажмите Start в ЛС."
+                        : "Chat not found by " + botSuffixEn + ": add the bot to the channel/group or tap Start in PM.";
+            }
+            if (lower.contains("message thread not found")) {
+                return ru
+                        ? "Топик форума не найден ботом. Попробуйте отправить в основной чат или другой топик."
+                        : "Forum topic not found by bot. Try posting in General or another topic.";
+            }
+            if (lower.contains("custom emoji") || lower.contains("icon_custom_emoji_id")
+                    || lower.contains("button_icon_invalid") || lower.contains("custom_emoji")) {
                 return ru
                         ? "Custom Emoji на кнопках разрешён только для ботов с Fragment-аукционом или владельцев Premium."
                         : "Custom emoji icons require a Fragment-upgraded bot or Premium owner.";

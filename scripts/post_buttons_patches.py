@@ -25,6 +25,31 @@ def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker
     eol_patch_fn(path, old, new, label)
 
 
+def _upgrade_or_replace(
+    path: str,
+    clean_old: str,
+    cg13_old: str,
+    new: str,
+    label: str,
+    eol_patch_fn,
+    marker: str,
+) -> None:
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            norm = fh.read().replace("\r\n", "\n")
+        if new in norm:
+            return
+        if marker and marker in norm and cg13_old in norm:
+            eol_patch_fn(path, cg13_old, new, f"{label} (upgrade)")
+            return
+        if clean_old in norm:
+            eol_patch_fn(path, clean_old, new, label)
+            return
+        if marker and marker in norm:
+            raise RuntimeError(f"{label}: marker {marker!r} present but neither new nor cg13_old matched")
+    eol_patch_fn(path, clean_old, new, label)
+
+
 def _patch_send_messages_helper(repo_path: str, eol_patch_fn) -> None:
     smh = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java",
@@ -178,8 +203,70 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-post-buttons-badge-init",
     )
 
-    # 2. Legacy send long-press popup menu item (!isStories)
+    # 1b. Live colored draft buttons bar container directly above topView
     _eol_replace(
+        enter,
+        (
+            "        textFieldContainer.setClipChildren(false);\n"
+            "        textFieldContainer.setClipToPadding(false);\n"
+            "        textFieldContainer.setPadding(0, dp(1), 0, 0);\n"
+            "        addView(textFieldContainer, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.BOTTOM, 0, 1, 0, 0));"
+        ),
+        (
+            "        textFieldContainer.setClipChildren(false);\n"
+            "        textFieldContainer.setClipToPadding(false);\n"
+            "        textFieldContainer.setPadding(0, dp(1), 0, 0);\n"
+            "        addView(textFieldContainer, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.BOTTOM, 0, 1, 0, 0));\n"
+            "        // colgram-post-buttons-draft-bar-init\n"
+            "        colgramDraftButtonsBar = new android.widget.FrameLayout(context);\n"
+            "        colgramDraftButtonsBar.setVisibility(GONE);\n"
+            "        addView(colgramDraftButtonsBar, 0, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 40, Gravity.TOP | Gravity.LEFT));"
+        ),
+        "ChatActivityEnterView.java live draft buttons bar container init",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-draft-bar-init",
+    )
+
+    # 1c. Always-visible composer Post Buttons icon inside attachLayout
+    _eol_replace(
+        enter,
+        (
+            "                        notifyButton.setContentDescription(silent ? getString(\"AccDescrChanSilentOn\", R.string.AccDescrChanSilentOn) : getString(\"AccDescrChanSilentOff\", R.string.AccDescrChanSilentOff));\n"
+            "                        updateFieldHint(true);\n"
+            "                    }\n"
+            "                });\n"
+            "            }\n\n"
+            "            attachButton = new ImageView(context) {"
+        ),
+        (
+            "                        notifyButton.setContentDescription(silent ? getString(\"AccDescrChanSilentOn\", R.string.AccDescrChanSilentOn) : getString(\"AccDescrChanSilentOff\", R.string.AccDescrChanSilentOff));\n"
+            "                        updateFieldHint(true);\n"
+            "                    }\n"
+            "                });\n"
+            "            }\n\n"
+            "            // colgram-post-buttons-composer-button\n"
+            "            colgramPostButtonsButton = new ImageView(context);\n"
+            "            colgramPostButtonsButton.setScaleType(ImageView.ScaleType.CENTER);\n"
+            "            colgramPostButtonsButton.setImageResource(R.drawable.msg_mini_customize);\n"
+            "            colgramPostButtonsButton.setColorFilter(new PorterDuffColorFilter(getThemedColor(Theme.key_chat_messagePanelIcons), PorterDuff.Mode.MULTIPLY));\n"
+            "            colgramPostButtonsButton.setBackground(Theme.createSelectorDrawable(getThemedColor(Theme.key_listSelector), 1));\n"
+            "            colgramPostButtonsButton.setContentDescription(\"Post Buttons\");\n"
+            "            colgramPostButtonsButton.setVisibility(GONE);\n"
+            "            colgramPostButtonsButton.setOnClickListener(v -> {\n"
+            "                if (parentFragment != null) {\n"
+            "                    parentFragment.colgramOpenPostButtonsSheet(null);\n"
+            "                }\n"
+            "            });\n"
+            "            attachLayout.addView(colgramPostButtonsButton, 0, LayoutHelper.createLinear(DEFAULT_HEIGHT, DEFAULT_HEIGHT));\n\n"
+            "            attachButton = new ImageView(context) {"
+        ),
+        "ChatActivityEnterView.java composer post buttons icon in attachLayout",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-composer-button",
+    )
+
+    # 2. Legacy send long-press popup menu item (!isStories) + dynamic refresh before measure
+    _upgrade_or_replace(
         enter,
         (
             "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
@@ -205,9 +292,59 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
             "                }\n"
             "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
         ),
+        (
+            "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+            "                }\n"
+            "                // colgram-post-buttons-legacy-send-menu\n"
+            "                if (!isStories) {\n"
+            "                    colgramSendPopupButtonsItem = new ActionBarMenuSubItem(getContext(), false, true, resourcesProvider);\n"
+            "                    colgramSendPopupButtonsItem.setTextAndIcon(\"Кнопки поста\", R.drawable.msg_mini_customize);\n"
+            "                    colgramSendPopupButtonsItem.setMinimumWidth(dp(196));\n"
+            "                    colgramSendPopupButtonsItem.setOnClickListener(v -> {\n"
+            "                        if (sendPopupWindow != null && sendPopupWindow.isShowing()) {\n"
+            "                            sendPopupWindow.dismiss();\n"
+            "                        }\n"
+            "                        if (parentFragment != null) {\n"
+            "                            parentFragment.colgramOpenPostButtonsSheet(null);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    sendPopupLayout.addView(colgramSendPopupButtonsItem, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+            "                }\n"
+            "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
+        ),
         "ChatActivityEnterView.java legacy send popup post buttons entry",
         eol_patch_fn,
         marker="// colgram-post-buttons-legacy-send-menu",
+    )
+
+    _eol_replace(
+        enter,
+        (
+            "                } else {\n"
+            "                    sendWhenOnlineButton.setVisibility(GONE);\n"
+            "                }\n"
+            "            }\n"
+            "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
+        ),
+        (
+            "                } else {\n"
+            "                    sendWhenOnlineButton.setVisibility(GONE);\n"
+            "                }\n"
+            "            }\n"
+            "            // colgram-post-buttons-legacy-send-refresh\n"
+            "            if (colgramSendPopupButtonsItem != null) {\n"
+            "                boolean colgramCanShowMenu = !isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons();\n"
+            "                colgramSendPopupButtonsItem.setVisibility(colgramCanShowMenu ? VISIBLE : GONE);\n"
+            "                if (colgramCanShowMenu) {\n"
+            "                    String colgramMenuBadge = parentFragment.colgramGetPendingPostButtonsBadge();\n"
+            "                    colgramSendPopupButtonsItem.setText(TextUtils.isEmpty(colgramMenuBadge) ? \"Кнопки поста\" : (\"Кнопки поста (\" + colgramMenuBadge + \")\"));\n"
+            "                }\n"
+            "            }\n"
+            "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
+        ),
+        "ChatActivityEnterView.java dynamic refresh of legacy send popup post buttons item",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-legacy-send-refresh",
     )
 
     # 3. Primary MessageSendPreview ItemOptions entry
@@ -249,6 +386,126 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-post-buttons-preview-send-menu",
     )
 
+    # 3b. Draw/clipping + backgroundTop integration for colgramDraftButtonsBar
+    _eol_replace(
+        enter,
+        (
+            "    public int getBackgroundTop() {\n"
+            "        int t = getTop();\n"
+            "        if (topView != null && topView.getVisibility() == View.VISIBLE) {\n"
+            "            t += topView.getLayoutParams().height;\n"
+            "        }\n"
+            "        return t;\n"
+            "    }\n\n"
+            "    @Override\n"
+            "    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {\n"
+            "        boolean clip = child == topView || child == textFieldContainer;\n"
+            "        if (clip) {\n"
+            "            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+            "            canvas.save();\n"
+            "            if (child == textFieldContainer) {\n"
+            "                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());\n"
+            "            }\n"
+            "            if (child == topView) {\n"
+            "                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);\n"
+            "            }\n"
+            "        }"
+        ),
+        (
+            "    // colgram-post-buttons-draw-bar\n"
+            "    public int getBackgroundTop() {\n"
+            "        int t = getTop();\n"
+            "        if (topView != null && topView.getVisibility() == View.VISIBLE) {\n"
+            "            t += topView.getLayoutParams().height;\n"
+            "        }\n"
+            "        if (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == View.VISIBLE) {\n"
+            "            t += colgramDraftButtonsBar.getLayoutParams().height;\n"
+            "        }\n"
+            "        return t;\n"
+            "    }\n\n"
+            "    @Override\n"
+            "    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {\n"
+            "        boolean clip = child == topView || child == textFieldContainer || child == colgramDraftButtonsBar;\n"
+            "        if (clip) {\n"
+            "            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+            "            canvas.save();\n"
+            "            if (child == textFieldContainer) {\n"
+            "                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());\n"
+            "            }\n"
+            "            if (child == topView || child == colgramDraftButtonsBar) {\n"
+            "                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);\n"
+            "            }\n"
+            "        }"
+        ),
+        "ChatActivityEnterView.java getBackgroundTop and drawChild for draft buttons bar",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-draw-bar",
+    )
+
+    # 3c. resizeForTopView height accounting for colgramDraftButtonsBar
+    _eol_replace(
+        enter,
+        (
+            "    private boolean resizeForTopViewLastShow;\n"
+            "    private void resizeForTopView(boolean show) {\n"
+            "        if (resizeForTopViewLastShow == show) {\n"
+            "            return;\n"
+            "        }\n\n"
+            "        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();\n"
+            "        layoutParams.topMargin = (show ? topView.getLayoutParams().height : 0);\n"
+            "        layoutParams.topMargin += dp(9); // for prevent clipping\n"
+            "        textFieldContainer.setLayoutParams(layoutParams);\n\n"
+            "        resizeForTopViewLastShow = show;\n"
+            "        setMinimumHeight(dp(44) + (show ? topView.getLayoutParams().height : 0));"
+        ),
+        (
+            "    // colgram-post-buttons-resize-bar\n"
+            "    private boolean resizeForTopViewLastShow;\n"
+            "    private void resizeForTopView(boolean show) {\n"
+            "        boolean colgramShowDraft = colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE;\n"
+            "        if (resizeForTopViewLastShow == show && colgramLastDraftBarShow == colgramShowDraft) {\n"
+            "            return;\n"
+            "        }\n\n"
+            "        int colgramDraftH = colgramShowDraft ? colgramDraftButtonsBar.getLayoutParams().height : 0;\n"
+            "        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();\n"
+            "        layoutParams.topMargin = (show ? topView.getLayoutParams().height : 0) + colgramDraftH;\n"
+            "        layoutParams.topMargin += dp(9); // for prevent clipping\n"
+            "        textFieldContainer.setLayoutParams(layoutParams);\n\n"
+            "        resizeForTopViewLastShow = show;\n"
+            "        colgramLastDraftBarShow = colgramShowDraft;\n"
+            "        setMinimumHeight(dp(44) + (show ? topView.getLayoutParams().height : 0) + colgramDraftH);"
+        ),
+        "ChatActivityEnterView.java resizeForTopView height accounting for draft buttons bar",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-resize-bar",
+    )
+
+    # 3d. Sync post buttons visibility on checkChannelRights
+    _eol_replace(
+        enter,
+        (
+            "    public void checkChannelRights() {\n"
+            "        if (parentFragment == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        updateRecordButton(parentFragment.getCurrentChat(), parentFragment.getCurrentUserInfo());\n"
+            "    }"
+        ),
+        (
+            "    public void checkChannelRights() {\n"
+            "        if (parentFragment == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        updateRecordButton(parentFragment.getCurrentChat(), parentFragment.getCurrentUserInfo());\n"
+            "        // colgram-post-buttons-channel-rights\n"
+            "        colgramUpdatePostButtonsBadge();\n"
+            "    }"
+        ),
+        "ChatActivityEnterView.java refresh post buttons visibility on checkChannelRights",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-channel-rights",
+    )
+
     # 4. Sync badge on setDialogId
     _eol_replace(
         enter,
@@ -267,8 +524,70 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-post-buttons-set-dialog",
     )
 
-    # 5. Mode B dispatch handoff in processSendingText
+    # 4b. Defer clearing messageEditText on normal Send until async Mode B / staged-media dispatch succeeds
     _eol_replace(
+        enter,
+        (
+            "            if (processSendingText(message, notify, scheduleDate, scheduleRepeatPeriod, payStars)) {\n"
+            "                if (delegate.hasForwardingMessages() || (scheduleDate != 0 && !isInScheduleMode()) || isInScheduleMode()) {\n"
+            "                    if (messageEditText != null) {\n"
+            "                        messageEditText.setText(\"\");\n"
+            "                    }\n"
+            "                    if (delegate != null) {\n"
+            "                        delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);\n"
+            "                    }\n"
+            "                } else {\n"
+            "                    messageTransitionIsRunning = false;\n"
+            "                    AndroidUtilities.runOnUIThread(moveToSendStateRunnable = () -> {\n"
+            "                        moveToSendStateRunnable = null;\n"
+            "                        hideTopView(true);\n"
+            "                        if (messageEditText != null) {\n"
+            "                            messageEditText.setText(\"\");\n"
+            "                        }\n"
+            "                        if (delegate != null) {\n"
+            "                            delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);\n"
+            "                        }\n"
+            "                    }, 200);\n"
+            "                }"
+        ),
+        (
+            "            // colgram-post-buttons-defer-clear\n"
+            "            colgramDeferClearOnExternalSend = false;\n"
+            "            if (processSendingText(message, notify, scheduleDate, scheduleRepeatPeriod, payStars)) {\n"
+            "                boolean colgramDeferClear = colgramDeferClearOnExternalSend;\n"
+            "                colgramDeferClearOnExternalSend = false;\n"
+            "                if (colgramDeferClear) {\n"
+            "                    if (delegate != null) {\n"
+            "                        delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);\n"
+            "                    }\n"
+            "                } else if (delegate.hasForwardingMessages() || (scheduleDate != 0 && !isInScheduleMode()) || isInScheduleMode()) {\n"
+            "                    if (messageEditText != null) {\n"
+            "                        messageEditText.setText(\"\");\n"
+            "                    }\n"
+            "                    if (delegate != null) {\n"
+            "                        delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);\n"
+            "                    }\n"
+            "                } else {\n"
+            "                    messageTransitionIsRunning = false;\n"
+            "                    AndroidUtilities.runOnUIThread(moveToSendStateRunnable = () -> {\n"
+            "                        moveToSendStateRunnable = null;\n"
+            "                        hideTopView(true);\n"
+            "                        if (messageEditText != null) {\n"
+            "                            messageEditText.setText(\"\");\n"
+            "                        }\n"
+            "                        if (delegate != null) {\n"
+            "                            delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);\n"
+            "                        }\n"
+            "                    }, 200);\n"
+            "                }"
+        ),
+        "ChatActivityEnterView.java defer composer clear on async Mode B send",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-defer-clear",
+    )
+
+    # 5. Mode B dispatch handoff + empty-text staged-media send in processSendingText
+    _upgrade_or_replace(
         enter,
         (
             "        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();\n"
@@ -289,7 +608,34 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
             "                return false;\n"
             "            }"
         ),
-        "ChatActivityEnterView.java Mode B draft post buttons handoff",
+        (
+            "        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();\n"
+            "        // colgram-post-buttons-mode-b-handoff\n"
+            "        if (parentFragment != null && parentFragment.colgramHasPendingPostButtons()\n"
+            "                && (text.length() != 0 || parentFragment.colgramHasPendingStagedMedia())) {\n"
+            "            if (!org.telegram.ui.ColgramPostButtonsBridge.isBotAccount(currentAccount)) {\n"
+            "                if (parentFragment.colgramSendTextWithPendingButtons(text, notify, (scheduleDate != 0 || isInScheduleMode()) ? Math.max(1, scheduleDate) : 0, this::colgramUpdatePostButtonsBadge)) {\n"
+            "                    colgramDeferClearOnExternalSend = true;\n"
+            "                    if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
+            "                        delegate.prepareMessageSending();\n"
+            "                    }\n"
+            "                    return true;\n"
+            "                }\n"
+            "                return false;\n"
+            "            } else if (text.length() == 0 && parentFragment.colgramHasPendingStagedMedia()) {\n"
+            "                if (org.telegram.ui.ColgramPostButtonsBridge.sendStagedBotMediaFromDraft(parentFragment, text, notify)) {\n"
+            "                    colgramDeferClearOnExternalSend = true;\n"
+            "                    if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
+            "                        delegate.prepareMessageSending();\n"
+            "                    }\n"
+            "                    return true;\n"
+            "                }\n"
+            "                return false;\n"
+            "            }\n"
+            "        }\n"
+            "        if (text.length() != 0) {"
+        ),
+        "ChatActivityEnterView.java Mode B draft post buttons & staged media handoff",
         eol_patch_fn,
         marker="// colgram-post-buttons-mode-b-handoff",
     )
@@ -321,8 +667,8 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-post-buttons-mode-a-attach",
     )
 
-    # 7. Badge field, colgramUpdatePostButtonsBadge(), and checkSendButton sync
-    _eol_replace(
+    # 7. Composer button/bar/badge fields, colgramUpdatePostButtonsBadge(), and checkSendButton sync
+    _upgrade_or_replace(
         enter,
         (
             "    public void checkSendButton(boolean animated) {\n"
@@ -355,9 +701,192 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
             "        colgramUpdatePostButtonsBadge();\n"
             "        if (editingMessageObject != null || recordingAudioVideo) {"
         ),
-        "ChatActivityEnterView.java badge field + colgramUpdatePostButtonsBadge",
+        (
+            "    // colgram-post-buttons-badge-method\n"
+            "    private android.widget.TextView colgramPostButtonsBadge;\n"
+            "    private android.widget.ImageView colgramPostButtonsButton;\n"
+            "    private android.widget.FrameLayout colgramDraftButtonsBar;\n"
+            "    private ActionBarMenuSubItem colgramSendPopupButtonsItem;\n"
+            "    private boolean colgramDeferClearOnExternalSend;\n"
+            "    private boolean colgramLastDraftBarShow;\n"
+            "    private boolean colgramLastHasStagedMedia;\n"
+            "    private boolean colgramInsideUpdateBadge;\n\n"
+            "    public void colgramUpdatePostButtonsBadge() {\n"
+            "        if (colgramInsideUpdateBadge) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramInsideUpdateBadge = true;\n"
+            "        try {\n"
+            "            boolean colgramCanShow = !isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons();\n"
+            "            boolean colgramHasBtns = colgramCanShow && parentFragment.colgramHasPendingPostButtons();\n"
+            "            boolean colgramHasMedia = colgramCanShow && parentFragment.colgramHasPendingStagedMedia();\n"
+            "            boolean colgramMediaChanged = colgramHasMedia != colgramLastHasStagedMedia;\n"
+            "            colgramLastHasStagedMedia = colgramHasMedia;\n"
+            "            boolean colgramBarVisChanged = false;\n"
+            "            boolean colgramBtnVisChanged = false;\n"
+            "            if (colgramPostButtonsButton != null) {\n"
+            "                int targetBtnVis = colgramCanShow ? VISIBLE : GONE;\n"
+            "                colgramBtnVisChanged = colgramPostButtonsButton.getVisibility() != targetBtnVis;\n"
+            "                colgramPostButtonsButton.setVisibility(targetBtnVis);\n"
+            "                colgramPostButtonsButton.setColorFilter(new PorterDuffColorFilter(\n"
+            "                        getThemedColor((colgramHasBtns || colgramHasMedia) ? Theme.key_chat_messagePanelSend : Theme.key_chat_messagePanelIcons),\n"
+            "                        PorterDuff.Mode.MULTIPLY));\n"
+            "            }\n"
+            "            if (colgramDraftButtonsBar != null) {\n"
+            "                boolean colgramShowBar = colgramHasBtns || colgramHasMedia;\n"
+            "                int targetBarVis = colgramShowBar ? VISIBLE : GONE;\n"
+            "                colgramBarVisChanged = colgramDraftButtonsBar.getVisibility() != targetBarVis;\n"
+            "                colgramDraftButtonsBar.setVisibility(targetBarVis);\n"
+            "                if (colgramShowBar) {\n"
+            "                    org.telegram.ui.ColgramPostButtonsBridge.bindDraftPreviewBar(parentFragment, colgramDraftButtonsBar);\n"
+            "                } else {\n"
+            "                    colgramDraftButtonsBar.removeAllViews();\n"
+            "                }\n"
+            "            }\n"
+            "            if (colgramPostButtonsBadge != null) {\n"
+            "                String badge = colgramCanShow ? parentFragment.colgramGetPendingPostButtonsBadge() : \"\";\n"
+            "                if (TextUtils.isEmpty(badge)) {\n"
+            "                    colgramPostButtonsBadge.setVisibility(GONE);\n"
+            "                } else {\n"
+            "                    int bg = getThemedColor(Theme.key_chat_messagePanelSend);\n"
+            "                    int fg = org.colgram.core.ColgramThemePolicy.contrastInkOn(bg);\n"
+            "                    android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();\n"
+            "                    gd.setColor(bg);\n"
+            "                    gd.setCornerRadius(dp(9));\n"
+            "                    gd.setStroke(Math.max(1, dp(1f)), getThemedColor(Theme.key_chat_messagePanelBackground));\n"
+            "                    colgramPostButtonsBadge.setBackground(gd);\n"
+            "                    colgramPostButtonsBadge.setTextColor(fg);\n"
+            "                    colgramPostButtonsBadge.setText(badge);\n"
+            "                    colgramPostButtonsBadge.setVisibility(VISIBLE);\n"
+            "                }\n"
+            "            }\n"
+            "            if (colgramBtnVisChanged) {\n"
+            "                updateFieldRight(lastAttachVisible);\n"
+            "            }\n"
+            "            if (colgramBarVisChanged || colgramMediaChanged) {\n"
+            "                boolean topShown = animatorTopViewVisibility != null && animatorTopViewVisibility.getFloatValue() > 0;\n"
+            "                resizeForTopView(topShown);\n"
+            "                checkUi_TopViewVisibility();\n"
+            "                requestLayout();\n"
+            "                invalidate();\n"
+            "                checkSendButton(false);\n"
+            "            }\n"
+            "        } finally {\n"
+            "            colgramInsideUpdateBadge = false;\n"
+            "        }\n"
+            "    }\n\n"
+            "    public void checkSendButton(boolean animated) {\n"
+            "        if (!colgramInsideUpdateBadge) {\n"
+            "            colgramUpdatePostButtonsBadge();\n"
+            "        }\n"
+            "        if (editingMessageObject != null || recordingAudioVideo) {"
+        ),
+        "ChatActivityEnterView.java composer button, draft bar, badge & checkSendButton sync",
         eol_patch_fn,
         marker="// colgram-post-buttons-badge-method",
+    )
+
+    # 8. Show Send button even with empty text when staged draft media is pending
+    _eol_replace(
+        enter,
+        "        } else if (message.length() > 0 || forceShowSendButton || richDraftActive || audioToSend != null || videoToSendMessageObject != null || slowModeTimer == Integer.MAX_VALUE && !isSlowModeIgnored() || isLiveComment && getStarsPrice() > 0 || animatorIsBlockedByStreaming.getValue()) {",
+        "        } else if (message.length() > 0 || forceShowSendButton || richDraftActive || audioToSend != null || videoToSendMessageObject != null || slowModeTimer == Integer.MAX_VALUE && !isSlowModeIgnored() || isLiveComment && getStarsPrice() > 0 || animatorIsBlockedByStreaming.getValue() || (parentFragment != null && parentFragment.colgramHasPendingStagedMedia())) {",
+        "ChatActivityEnterView.java show send button when staged draft media is attached",
+        eol_patch_fn,
+        marker="animatorIsBlockedByStreaming.getValue() || (parentFragment != null && parentFragment.colgramHasPendingStagedMedia())",
+    )
+
+    # 9. Width reservation in updateFieldRight for colgramPostButtonsButton
+    _eol_replace(
+        enter,
+        (
+            "        } else if (attachVisible == 1 || attachVisible == 2/* && layoutParams.rightMargin != dp(2)*/) {\n"
+            "            if (botButton != null && botButton.getVisibility() == VISIBLE && scheduledButton != null && scheduledButton.getVisibility() == VISIBLE && attachButton != null && attachButton.getVisibility() == VISIBLE) {\n"
+            "                layoutParams.rightMargin = dp(146);\n"
+            "            } else if (botButton != null && botButton.getVisibility() == VISIBLE || notifyButton != null && notifyButton.getVisibility() == VISIBLE || scheduledButton != null && scheduledButton.getTag() != null) {\n"
+            "                layoutParams.rightMargin = dp(98);\n"
+            "            } else {\n"
+            "                layoutParams.rightMargin = dp(50);\n"
+            "            }\n"
+            "        }"
+        ),
+        (
+            "        } else if (attachVisible == 1 || attachVisible == 2/* && layoutParams.rightMargin != dp(2)*/) {\n"
+            "            if (botButton != null && botButton.getVisibility() == VISIBLE && scheduledButton != null && scheduledButton.getVisibility() == VISIBLE && attachButton != null && attachButton.getVisibility() == VISIBLE) {\n"
+            "                layoutParams.rightMargin = dp(146);\n"
+            "            } else if (botButton != null && botButton.getVisibility() == VISIBLE || notifyButton != null && notifyButton.getVisibility() == VISIBLE || scheduledButton != null && scheduledButton.getTag() != null) {\n"
+            "                layoutParams.rightMargin = dp(98);\n"
+            "            } else {\n"
+            "                layoutParams.rightMargin = dp(50);\n"
+            "            }\n"
+            "            // colgram-post-buttons-field-right\n"
+            "            if (colgramPostButtonsButton != null && colgramPostButtonsButton.getVisibility() == VISIBLE) {\n"
+            "                layoutParams.rightMargin += dp(44);\n"
+            "            }\n"
+            "        }"
+        ),
+        "ChatActivityEnterView.java updateFieldRight margin for colgramPostButtonsButton",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-field-right",
+    )
+
+    # 10. Island total height & Y positioning for colgramDraftButtonsBar right above topView
+    _eol_replace(
+        enter,
+        (
+            "    private void checkUi_TopViewVisibility() {\n"
+            "        final float visibility = animatorTopViewVisibility.getFloatValue();\n\n"
+            "        if (topView != null) {\n"
+            "            final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n\n"
+            "            topView.setTranslationY(y - topView.getMeasuredHeight() * visibility);\n"
+            "            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);\n"
+            "        }\n\n"
+            "        resizeForTopView(visibility > 0);\n"
+            "    }\n\n\n\n"
+            "    private float calculateIslandTotalHeight(boolean target) {\n"
+            "        final float fieldHeight = target ?\n"
+            "            animatorInputFieldHeight.getToFactor():\n"
+            "            animatorInputFieldHeight.getFactor();\n\n"
+            "        final float topViewVisibility = target ?\n"
+            "            (animatorTopViewVisibility.getValue() ? 1 : 0):\n"
+            "            animatorTopViewVisibility.getFloatValue();\n\n"
+            "        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility;\n"
+            "    }"
+        ),
+        (
+            "    // colgram-post-buttons-island-height\n"
+            "    private void checkUi_TopViewVisibility() {\n"
+            "        final float visibility = animatorTopViewVisibility.getFloatValue();\n"
+            "        final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+            "        final float colgramTopH = topView != null ? topView.getMeasuredHeight() * visibility : 0f;\n\n"
+            "        if (topView != null) {\n"
+            "            topView.setTranslationY(y - colgramTopH);\n"
+            "            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);\n"
+            "        }\n"
+            "        if (colgramDraftButtonsBar != null) {\n"
+            "            final int colgramDraftH = colgramDraftButtonsBar.getMeasuredHeight() > 0\n"
+            "                    ? colgramDraftButtonsBar.getMeasuredHeight()\n"
+            "                    : colgramDraftButtonsBar.getLayoutParams().height;\n"
+            "            colgramDraftButtonsBar.setTranslationY(y - colgramTopH - colgramDraftH);\n"
+            "        }\n\n"
+            "        resizeForTopView(visibility > 0);\n"
+            "    }\n\n\n\n"
+            "    private float calculateIslandTotalHeight(boolean target) {\n"
+            "        final float fieldHeight = target ?\n"
+            "            animatorInputFieldHeight.getToFactor():\n"
+            "            animatorInputFieldHeight.getFactor();\n\n"
+            "        final float topViewVisibility = target ?\n"
+            "            (animatorTopViewVisibility.getValue() ? 1 : 0):\n"
+            "            animatorTopViewVisibility.getFloatValue();\n\n"
+            "        final float colgramDraftH = (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE)\n"
+            "            ? (colgramDraftButtonsBar.getMeasuredHeight() > 0 ? colgramDraftButtonsBar.getMeasuredHeight() : colgramDraftButtonsBar.getLayoutParams().height)\n"
+            "            : 0f;\n\n"
+            "        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility + colgramDraftH;\n"
+            "    }"
+        ),
+        "ChatActivityEnterView.java island positioning & height for draft buttons bar",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-island-height",
     )
 
 
@@ -380,15 +909,20 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
         marker="COLGRAM_REQ_PICK_POST_MEDIA = 9744;",
     )
 
-    # 2. Header sub-item id 195
-    _eol_replace(
+    # 2. Header sub-item id 195 + ActionBarMenuItem.Item colgramPostButtonsItem field
+    _upgrade_or_replace(
         chat,
         "    private final static int colgram_select_between = 194;",
         (
             "    private final static int colgram_select_between = 194;\n"
             "    private final static int colgram_post_buttons = 195;"
         ),
-        "ChatActivity.java colgram_post_buttons = 195",
+        (
+            "    private final static int colgram_select_between = 194;\n"
+            "    private final static int colgram_post_buttons = 195;\n"
+            "    private ActionBarMenuItem.Item colgramPostButtonsItem;"
+        ),
+        "ChatActivity.java colgram_post_buttons = 195 + header item field",
         eol_patch_fn,
         marker="colgram_post_buttons = 195;",
     )
@@ -428,8 +962,8 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
         marker="id == colgram_post_buttons",
     )
 
-    # 5. Header 3-dot item creation
-    _eol_replace(
+    # 5. Header 3-dot item creation (always add and dynamically toggle in onShowSubMenu/updateBottomOverlay)
+    _upgrade_or_replace(
         chat,
         (
             "            if (themeDelegate.isThemeChangeAvailable(true)) {\n"
@@ -451,9 +985,67 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
             "                headerItem.lazilyAddSubItem(colgram_post_buttons, R.drawable.msg_mini_customize, \"Кнопки поста\");\n"
             "            }"
         ),
+        (
+            "            if (themeDelegate.isThemeChangeAvailable(true)) {\n"
+            "                headerItem.lazilyAddSubItem(change_colors, R.drawable.msg_background, LocaleController.getString(R.string.SetWallpapers));\n"
+            "                if (colgramHasAnyRemovableWallpaper()) {\n"
+            "                    headerItem.lazilyAddSubItem(colgram_clear_wallpaper, R.drawable.msg_delete, \"Убрать обои\");\n"
+            "                }\n"
+            "            }\n"
+            "            // colgram-post-buttons-header-item\n"
+            "            colgramPostButtonsItem = headerItem.lazilyAddSubItem(colgram_post_buttons, R.drawable.msg_mini_customize, \"Кнопки поста\");\n"
+            "            colgramUpdatePostButtonsHeaderItem();"
+        ),
         "ChatActivity.java header 3-dot item colgram_post_buttons",
         eol_patch_fn,
         marker="// colgram-post-buttons-header-item",
+    )
+
+    # 5b. Refresh colgram_post_buttons header item when 3-dot submenu opens
+    _eol_replace(
+        chat,
+        (
+            "                @Override\n"
+            "                public void onShowSubMenu() {\n"
+            "                    updateScrimSourceBitmap();\n"
+            "                    colgramUpdateDmMuteMenuItem();\n"
+            "                }"
+        ),
+        (
+            "                @Override\n"
+            "                public void onShowSubMenu() {\n"
+            "                    updateScrimSourceBitmap();\n"
+            "                    colgramUpdateDmMuteMenuItem();\n"
+            "                    // colgram-post-buttons-submenu-refresh\n"
+            "                    colgramUpdatePostButtonsHeaderItem();\n"
+            "                }"
+        ),
+        "ChatActivity.java refresh colgram_post_buttons onShowSubMenu",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-submenu-refresh",
+    )
+
+    # 5c. Sync composer button, draft bar, and header item when updateBottomOverlay finishes
+    _eol_replace(
+        chat,
+        (
+            "        bottomChannelButtonsLayout.showButton(ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, animated);\n\n"
+            "        checkRaiseSensors();\n"
+            "    }"
+        ),
+        (
+            "        bottomChannelButtonsLayout.showButton(ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, animated);\n\n"
+            "        // colgram-post-buttons-bottom-overlay\n"
+            "        if (chatActivityEnterView != null) {\n"
+            "            chatActivityEnterView.colgramUpdatePostButtonsBadge();\n"
+            "        }\n"
+            "        colgramUpdatePostButtonsHeaderItem();\n"
+            "        checkRaiseSensors();\n"
+            "    }"
+        ),
+        "ChatActivity.java sync post buttons UI in updateBottomOverlay",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-bottom-overlay",
     )
 
     # 6. onActivityResultFragment forwarding for 9744
@@ -557,59 +1149,284 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
         )
 
     # 9. Helper methods on ChatActivity
-    _eol_replace(
+    cg13_helpers = (
+        "    // colgram-post-buttons-chat-helpers\n"
+        "    public boolean colgramCanShowPostButtons() {\n"
+        "        return ColgramPostButtonsBridge.canOpenComposerBuilder(\n"
+        "                currentAccount, dialog_id, currentChat, currentUser, currentEncryptedChat, chatMode);\n"
+        "    }\n\n"
+        "    public boolean colgramHasPendingPostButtons() {\n"
+        "        return ColgramPostButtonsBridge.hasPendingButtons(currentAccount, dialog_id);\n"
+        "    }\n\n"
+        "    public String colgramGetPendingPostButtonsBadge() {\n"
+        "        return ColgramPostButtonsBridge.getDraftBadge(currentAccount, dialog_id);\n"
+        "    }\n\n"
+        "    public void colgramOpenPostButtonsSheet(String initialMediaPath) {\n"
+        "        if (!colgramCanShowPostButtons()) {\n"
+        "            return;\n"
+        "        }\n"
+        "        ColgramPostButtonsSheet.showForComposer(this, initialMediaPath);\n"
+        "    }\n\n"
+        "    public boolean colgramSendTextWithPendingButtons(CharSequence text, boolean notify, int scheduleDate, Runnable onBadgeRefresh) {\n"
+        "        return ColgramPostButtonsBridge.sendComposerTextWithPendingButtons(\n"
+        "                this, text, notify, scheduleDate, onBadgeRefresh);\n"
+        "    }\n\n"
+        "    public void colgramRestoreDraftTextIfEmpty(CharSequence text) {\n"
+        "        if (text == null || chatActivityEnterView == null || chatActivityEnterView.getEditField() == null) {\n"
+        "            return;\n"
+        "        }\n"
+        "        CharSequence cur = chatActivityEnterView.getEditField().getText();\n"
+        "        if (TextUtils.isEmpty(cur)) {\n"
+        "            chatActivityEnterView.setFieldText(text);\n"
+        "        }\n"
+        "        chatActivityEnterView.colgramUpdatePostButtonsBadge();\n"
+        "    }\n\n"
+        "    public void colgramLaunchPostMediaPicker(String mimeType) {\n"
+        "        try {\n"
+        "            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);\n"
+        "            intent.setType(TextUtils.isEmpty(mimeType) ? \"*/*\" : mimeType);\n"
+        "            intent.addCategory(Intent.CATEGORY_OPENABLE);\n"
+        "            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);\n"
+        "            startActivityForResult(\n"
+        "                    Intent.createChooser(intent, ColgramPostButtonsBridge.isRuLocale() ? \"Выбрать медиа\" : \"Pick Media\"),\n"
+        "                    COLGRAM_REQ_PICK_POST_MEDIA);\n"
+        "        } catch (Throwable e) {\n"
+        "            FileLog.e(e);\n"
+        "        }\n"
+        "    }\n\n"
+        "    private boolean colgramIsMessageSelected(MessageObject obj) {"
+    )
+    new_helpers = (
+        "    // colgram-post-buttons-chat-helpers\n"
+        "    public boolean colgramCanShowPostButtons() {\n"
+        "        if (chatMode == MODE_SAVED && getSavedDialogId() != getUserConfig().getClientUserId()) {\n"
+        "            return false;\n"
+        "        }\n"
+        "        return ColgramPostButtonsBridge.canOpenComposerBuilder(\n"
+        "                currentAccount, dialog_id, currentChat, currentUser, currentEncryptedChat, chatMode);\n"
+        "    }\n\n"
+        "    public boolean colgramHasPendingPostButtons() {\n"
+        "        return ColgramPostButtonsBridge.hasPendingButtons(currentAccount, dialog_id);\n"
+        "    }\n\n"
+        "    public boolean colgramHasPendingStagedMedia() {\n"
+        "        return ColgramPostButtonsBridge.hasPendingStagedMedia(currentAccount, dialog_id);\n"
+        "    }\n\n"
+        "    public String colgramGetPendingPostButtonsBadge() {\n"
+        "        return ColgramPostButtonsBridge.getDraftBadge(currentAccount, dialog_id);\n"
+        "    }\n\n"
+        "    public void colgramOpenPostButtonsSheet(String initialMediaPath) {\n"
+        "        if (!colgramCanShowPostButtons()) {\n"
+        "            return;\n"
+        "        }\n"
+        "        ColgramPostButtonsSheet.showForComposer(this, initialMediaPath);\n"
+        "    }\n\n"
+        "    public void colgramUpdatePostButtonsHeaderItem() {\n"
+        "        if (colgramPostButtonsItem == null) {\n"
+        "            return;\n"
+        "        }\n"
+        "        boolean visible = colgramCanShowPostButtons();\n"
+        "        colgramPostButtonsItem.setVisibility(visible ? View.VISIBLE : View.GONE);\n"
+        "        if (visible) {\n"
+        "            String badge = colgramGetPendingPostButtonsBadge();\n"
+        "            String base = ColgramPostButtonsBridge.isRuLocale() ? \"Кнопки поста\" : \"Post Buttons\";\n"
+        "            colgramPostButtonsItem.setText(TextUtils.isEmpty(badge) ? base : (base + \" (\" + badge + \")\"));\n"
+        "        }\n"
+        "    }\n\n"
+        "    public boolean colgramSendTextWithPendingButtons(CharSequence text, boolean notify, int scheduleDate, Runnable onBadgeRefresh) {\n"
+        "        return ColgramPostButtonsBridge.sendComposerTextWithPendingButtons(\n"
+        "                this, text, notify, scheduleDate, onBadgeRefresh);\n"
+        "    }\n\n"
+        "    public void colgramClearComposerAfterExternalSend(CharSequence expectedText) {\n"
+        "        if (chatActivityEnterView != null && chatActivityEnterView.getEditField() != null) {\n"
+        "            CharSequence cur = chatActivityEnterView.getEditField().getText();\n"
+        "            String curStr = cur == null ? \"\" : cur.toString();\n"
+        "            String expStr = expectedText == null ? \"\" : expectedText.toString();\n"
+        "            if (!curStr.isEmpty() && curStr.equals(expStr)) {\n"
+        "                chatActivityEnterView.setFieldText(\"\");\n"
+        "            }\n"
+        "            chatActivityEnterView.colgramUpdatePostButtonsBadge();\n"
+        "        }\n"
+        "        colgramUpdatePostButtonsHeaderItem();\n"
+        "    }\n\n"
+        "    public void colgramRestoreDraftTextIfEmpty(CharSequence text) {\n"
+        "        if (text == null || chatActivityEnterView == null || chatActivityEnterView.getEditField() == null) {\n"
+        "            return;\n"
+        "        }\n"
+        "        CharSequence cur = chatActivityEnterView.getEditField().getText();\n"
+        "        if (TextUtils.isEmpty(cur)) {\n"
+        "            chatActivityEnterView.setFieldText(text);\n"
+        "        }\n"
+        "        chatActivityEnterView.colgramUpdatePostButtonsBadge();\n"
+        "    }\n\n"
+        "    private void colgramArmBotMediaIfPending() {\n"
+        "        if (editingMessageObject == null && colgramHasPendingPostButtons()\n"
+        "                && ColgramPostButtonsBridge.isBotAccount(currentAccount)) {\n"
+        "            ColgramPostButtonsBridge.armBotPendingMediaMarkup(\n"
+        "                    currentAccount, dialog_id, ColgramPostButtonsBridge.getDraft(currentAccount, dialog_id).grid);\n"
+        "        }\n"
+        "    }\n\n"
+        "    public void colgramLaunchPostMediaPicker(String mimeType) {\n"
+        "        try {\n"
+        "            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);\n"
+        "            intent.setType(TextUtils.isEmpty(mimeType) ? \"*/*\" : mimeType);\n"
+        "            intent.addCategory(Intent.CATEGORY_OPENABLE);\n"
+        "            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);\n"
+        "            startActivityForResult(\n"
+        "                    Intent.createChooser(intent, ColgramPostButtonsBridge.isRuLocale() ? \"Выбрать медиа\" : \"Pick Media\"),\n"
+        "                    COLGRAM_REQ_PICK_POST_MEDIA);\n"
+        "        } catch (Throwable e) {\n"
+        "            FileLog.e(e);\n"
+        "        }\n"
+        "    }\n\n"
+        "    private boolean colgramIsMessageSelected(MessageObject obj) {"
+    )
+    _upgrade_or_replace(
         chat,
         "    private boolean colgramIsMessageSelected(MessageObject obj) {",
-        (
-            "    // colgram-post-buttons-chat-helpers\n"
-            "    public boolean colgramCanShowPostButtons() {\n"
-            "        return ColgramPostButtonsBridge.canOpenComposerBuilder(\n"
-            "                currentAccount, dialog_id, currentChat, currentUser, currentEncryptedChat, chatMode);\n"
-            "    }\n\n"
-            "    public boolean colgramHasPendingPostButtons() {\n"
-            "        return ColgramPostButtonsBridge.hasPendingButtons(currentAccount, dialog_id);\n"
-            "    }\n\n"
-            "    public String colgramGetPendingPostButtonsBadge() {\n"
-            "        return ColgramPostButtonsBridge.getDraftBadge(currentAccount, dialog_id);\n"
-            "    }\n\n"
-            "    public void colgramOpenPostButtonsSheet(String initialMediaPath) {\n"
-            "        if (!colgramCanShowPostButtons()) {\n"
-            "            return;\n"
-            "        }\n"
-            "        ColgramPostButtonsSheet.showForComposer(this, initialMediaPath);\n"
-            "    }\n\n"
-            "    public boolean colgramSendTextWithPendingButtons(CharSequence text, boolean notify, int scheduleDate, Runnable onBadgeRefresh) {\n"
-            "        return ColgramPostButtonsBridge.sendComposerTextWithPendingButtons(\n"
-            "                this, text, notify, scheduleDate, onBadgeRefresh);\n"
-            "    }\n\n"
-            "    public void colgramRestoreDraftTextIfEmpty(CharSequence text) {\n"
-            "        if (text == null || chatActivityEnterView == null || chatActivityEnterView.getEditField() == null) {\n"
-            "            return;\n"
-            "        }\n"
-            "        CharSequence cur = chatActivityEnterView.getEditField().getText();\n"
-            "        if (TextUtils.isEmpty(cur)) {\n"
-            "            chatActivityEnterView.setFieldText(text);\n"
-            "        }\n"
-            "        chatActivityEnterView.colgramUpdatePostButtonsBadge();\n"
-            "    }\n\n"
-            "    public void colgramLaunchPostMediaPicker(String mimeType) {\n"
-            "        try {\n"
-            "            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);\n"
-            "            intent.setType(TextUtils.isEmpty(mimeType) ? \"*/*\" : mimeType);\n"
-            "            intent.addCategory(Intent.CATEGORY_OPENABLE);\n"
-            "            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);\n"
-            "            startActivityForResult(\n"
-            "                    Intent.createChooser(intent, ColgramPostButtonsBridge.isRuLocale() ? \"Выбрать медиа\" : \"Pick Media\"),\n"
-            "                    COLGRAM_REQ_PICK_POST_MEDIA);\n"
-            "        } catch (Throwable e) {\n"
-            "            FileLog.e(e);\n"
-            "        }\n"
-            "    }\n\n"
-            "    private boolean colgramIsMessageSelected(MessageObject obj) {"
-        ),
+        cg13_helpers,
+        new_helpers,
         "ChatActivity.java post buttons bridge helpers",
         eol_patch_fn,
         marker="// colgram-post-buttons-chat-helpers",
+    )
+
+    # 10. Paperclip media intercept in ChatActivity.didPressedButton (NO edits to attach alert!)
+    _eol_replace(
+        chat,
+        (
+            "                        if (!selectedPhotos.isEmpty()) {\n"
+            "                            final int albumsCount = (int) Math.ceil(selectedPhotos.size() / 10f);"
+        ),
+        (
+            "                        if (!selectedPhotos.isEmpty()) {\n"
+            "                            // colgram-post-buttons-did-pressed-button\n"
+            "                            if (editingMessageObject == null && ColgramPostButtonsBridge.interceptComposerAttachPhotos(ChatActivity.this, selectedPhotos, selectedPhotosOrder, forceDocument, notify, scheduleDate, invertMedia)) {\n"
+            "                                return;\n"
+            "                            }\n"
+            "                            colgramArmBotMediaIfPending();\n"
+            "                            final int albumsCount = (int) Math.ceil(selectedPhotos.size() / 10f);"
+        ),
+        "ChatActivity.java didPressedButton paperclip media intercept",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-did-pressed-button",
+    )
+
+    # 11. Paperclip / Document picker intercept in ChatActivity.didSelectFiles
+    _eol_replace(
+        chat,
+        (
+            "            if (hasFiles) {\n"
+            "                SendMessagesHelper.prepareSendingDocuments(getAccountInstance(), files, files, null, caption, captionEntities, null, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, editingMessageObject, notify, scheduleDate, scheduleRepeatPeriod, null, getMessageChatSendParams(), effectId, invertMedia, payStars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());\n"
+            "            }"
+        ),
+        (
+            "            if (hasFiles) {\n"
+            "                // colgram-post-buttons-did-select-files\n"
+            "                if (editingMessageObject == null && ColgramPostButtonsBridge.interceptComposerMediaSend(ChatActivity.this, files, null, caption, captionEntities, true, notify, scheduleDate, invertMedia)) {\n"
+            "                    if (hasForwardMessages) {\n"
+            "                        afterMessageSend();\n"
+            "                    }\n"
+            "                    return;\n"
+            "                }\n"
+            "                colgramArmBotMediaIfPending();\n"
+            "                SendMessagesHelper.prepareSendingDocuments(getAccountInstance(), files, files, null, caption, captionEntities, null, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, editingMessageObject, notify, scheduleDate, scheduleRepeatPeriod, null, getMessageChatSendParams(), effectId, invertMedia, payStars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());\n"
+            "            }"
+        ),
+        "ChatActivity.java didSelectFiles media intercept",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-did-select-files",
+    )
+
+    # 12. Paperclip gallery intercept in ChatActivity.didSelectPhotos
+    _eol_replace(
+        chat,
+        (
+            "    @Override\n"
+            "    public void didSelectPhotos(ArrayList<SendMessagesHelper.SendingMediaInfo> photos, boolean notify, int scheduleDate, int scheduleRepeatPeriod, long payStars) {\n"
+            "        fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);"
+        ),
+        (
+            "    @Override\n"
+            "    public void didSelectPhotos(ArrayList<SendMessagesHelper.SendingMediaInfo> photos, boolean notify, int scheduleDate, int scheduleRepeatPeriod, long payStars) {\n"
+            "        fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);\n"
+            "        // colgram-post-buttons-did-select-photos\n"
+            "        if (editingMessageObject == null && ColgramPostButtonsBridge.interceptComposerMediaSend(ChatActivity.this, null, photos, null, null, false, notify, scheduleDate, false)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramArmBotMediaIfPending();"
+        ),
+        "ChatActivity.java didSelectPhotos media intercept",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-did-select-photos",
+    )
+
+    # 13. Web image / search intercept in ChatActivity.didSelectSearchPhotos
+    _eol_replace(
+        chat,
+        (
+            "        if (photos.isEmpty()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);\n"
+            "        SendMessagesHelper.prepareSendingMedia(getAccountInstance(), photos, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, false, true, editingMessageObject, notify, scheduleDate, 0, chatMode, photos.get(0).updateStickersOrder, null, getMessageChatSendParams(), 0, false, 0, getSendMonoForumPeerId(), messageSuggestionParams);"
+        ),
+        (
+            "        if (photos.isEmpty()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);\n"
+            "        // colgram-post-buttons-did-select-search-photos\n"
+            "        if (editingMessageObject == null && ColgramPostButtonsBridge.interceptComposerMediaSend(ChatActivity.this, null, photos, null, null, false, notify, scheduleDate, false)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramArmBotMediaIfPending();\n"
+            "        SendMessagesHelper.prepareSendingMedia(getAccountInstance(), photos, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, false, true, editingMessageObject, notify, scheduleDate, 0, chatMode, photos.get(0).updateStickersOrder, null, getMessageChatSendParams(), 0, false, 0, getSendMonoForumPeerId(), messageSuggestionParams);"
+        ),
+        "ChatActivity.java didSelectSearchPhotos media intercept",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-did-select-search-photos",
+    )
+
+    # 14. System share / paste group intercept in ChatActivity.sendPhotosGroup
+    _eol_replace(
+        chat,
+        (
+            "            fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);\n"
+            "            SendMessagesHelper.prepareSendingMedia(getAccountInstance(), photos, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, forceDocument, true, null, notify, scheduleDate, 0, chatMode, photos.get(0).updateStickersOrder, null, getMessageChatSendParams(), 0, false, 0, getSendMonoForumPeerId(), messageSuggestionParams);"
+        ),
+        (
+            "            fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);\n"
+            "            // colgram-post-buttons-send-photos-group\n"
+            "            if (ColgramPostButtonsBridge.interceptComposerMediaSend(ChatActivity.this, null, photos, null, null, forceDocument, notify, scheduleDate, false)) {\n"
+            "                return;\n"
+            "            }\n"
+            "            colgramArmBotMediaIfPending();\n"
+            "            SendMessagesHelper.prepareSendingMedia(getAccountInstance(), photos, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, forceDocument, true, null, notify, scheduleDate, 0, chatMode, photos.get(0).updateStickersOrder, null, getMessageChatSendParams(), 0, false, 0, getSendMonoForumPeerId(), messageSuggestionParams);"
+        ),
+        "ChatActivity.java sendPhotosGroup media intercept",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-send-photos-group",
+    )
+
+    # 15. PhotoViewer / camera single-media intercept in ChatActivity.sendMedia
+    _eol_replace(
+        chat,
+        (
+            "        fillEditingMediaWithCaption(photoEntry.caption, photoEntry.entities);\n"
+            "        AlertsCreator.ensurePaidMessageConfirmation(currentAccount, getDialogId(), 1, payStars -> {"
+        ),
+        (
+            "        fillEditingMediaWithCaption(photoEntry.caption, photoEntry.entities);\n"
+            "        // colgram-post-buttons-send-media\n"
+            "        if (editingMessageObject == null && ColgramPostButtonsBridge.interceptComposerPhotoEntry(ChatActivity.this, photoEntry, videoEditedInfo, forceDocument, notify, scheduleDate)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramArmBotMediaIfPending();\n"
+            "        AlertsCreator.ensurePaidMessageConfirmation(currentAccount, getDialogId(), 1, payStars -> {"
+        ),
+        "ChatActivity.java sendMedia single photo/video intercept",
+        eol_patch_fn,
+        marker="// colgram-post-buttons-send-media",
     )
 
 

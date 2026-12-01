@@ -1,9 +1,9 @@
 package org.colgram.core;
 
+import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Random;
 
 /**
  * ColgramCloak — Hardware and OS identity spoofing layer.
@@ -12,20 +12,28 @@ import java.util.Random;
  */
 public class ColgramCloak {
 
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+
     public static class DeviceProfile {
         public final String manufacturer;
         public final String model;
+        public final String displayName;
         public final String systemVersion;
         public final String appVersion;
         public final String langCode;
 
         public DeviceProfile(String model, String systemVersion, String appVersion, String langCode) {
-            this(inferManufacturer(model), model, systemVersion, appVersion, langCode);
+            this(inferManufacturer(model), model, model, systemVersion, appVersion, langCode);
         }
 
         public DeviceProfile(String manufacturer, String model, String systemVersion, String appVersion, String langCode) {
+            this(manufacturer, model, model, systemVersion, appVersion, langCode);
+        }
+
+        public DeviceProfile(String manufacturer, String model, String displayName, String systemVersion, String appVersion, String langCode) {
             this.manufacturer = manufacturer;
             this.model = model;
+            this.displayName = (displayName == null || displayName.trim().isEmpty()) ? model : displayName.trim();
             this.systemVersion = ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
             this.appVersion = appVersion;
             this.langCode = langCode;
@@ -34,21 +42,24 @@ public class ColgramCloak {
 
     // Hardware-authentic Android Build.MANUFACTURER + Build.MODEL profiles with upstream "SDK <N>" format.
     private static final DeviceProfile[] PRESET_PROFILES = new DeviceProfile[] {
-        new DeviceProfile("Google", "Google Pixel 8 Pro", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Google", "Google Pixel 9 Pro", "SDK 35", "12.10.6", "en"),
-        new DeviceProfile("samsung", "samsung SM-S928B", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Xiaomi", "Xiaomi 24030PN60G", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Nothing", "Nothing A065", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("OnePlus", "OnePlus CPH2581", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Google", "Google Pixel 7a", "SDK 33", "12.10.6", "en"),
-        new DeviceProfile("Sony", "Sony XQ-DQ72", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("samsung", "samsung SM-S938B", "SDK 35", "12.10.6", "en")
+        new DeviceProfile("Google", "Google Pixel 8 Pro", "Google Pixel 8 Pro", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Google", "Google Pixel 9 Pro", "Google Pixel 9 Pro", "SDK 35", "12.10.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S928B", "Samsung Galaxy S24 Ultra", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Xiaomi", "Xiaomi 24030PN60G", "Xiaomi 14 Ultra", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Nothing", "Nothing A065", "Nothing Phone (2)", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("OnePlus", "OnePlus CPH2581", "OnePlus 12", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("Google", "Google Pixel 7a", "Google Pixel 7a", "SDK 33", "12.10.6", "en"),
+        new DeviceProfile("Sony", "Sony XQ-DQ72", "Sony Xperia 1 V", "SDK 34", "12.10.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S938B", "Samsung Galaxy S25 Ultra", "SDK 35", "12.10.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S918B", "Samsung Galaxy S23 Ultra", "SDK 34", "12.10.6", "en")
     };
 
     private static final Map<String, String> LEGACY_MODEL_ALIASES = buildLegacyAliases();
 
     private static Map<String, String> buildLegacyAliases() {
         Map<String, String> m = new HashMap<>();
+        m.put("samsung galaxy s23 ultra", "samsung SM-S918B");
+        m.put("sm-s918b", "samsung SM-S918B");
         m.put("samsung galaxy s24 ultra", "samsung SM-S928B");
         m.put("sm-s928b", "samsung SM-S928B");
         m.put("samsung galaxy s25 ultra", "samsung SM-S938B");
@@ -113,12 +124,15 @@ public class ColgramCloak {
         return ColgramSessionHygiene.normalizeAndroidSystemVersion(configuredSysVersion);
     }
 
-    public static String getEffectiveDeviceModel() {
-        String m = ColgramConfig.getSpoofDeviceModel();
-        if (m == null || m.trim().isEmpty()) {
+    public static DeviceProfile[] getPresetProfiles() {
+        return PRESET_PROFILES.clone();
+    }
+
+    public static String canonicalizeModel(String model) {
+        if (model == null || model.trim().isEmpty()) {
             return ColgramConfig.DEFAULT_MODEL;
         }
-        String trimmed = m.trim();
+        String trimmed = model.trim();
         String lower = trimmed.toLowerCase(Locale.US);
         // Never send iOS/iPhone identifiers under Android APP_ID — fall back cleanly to coherent Android profile.
         if (lower.contains("iphone") || lower.contains("ipad") || lower.contains("ios")) {
@@ -126,6 +140,15 @@ public class ColgramCloak {
         }
         DeviceProfile preset = findPresetForModel(trimmed);
         return preset != null ? preset.model : trimmed;
+    }
+
+    public static String getDisplayNameForModel(String model) {
+        DeviceProfile preset = findPresetForModel(model);
+        return preset != null ? preset.displayName : canonicalizeModel(model);
+    }
+
+    public static String getEffectiveDeviceModel() {
+        return canonicalizeModel(ColgramConfig.getSpoofDeviceModel());
     }
 
     public static String getEffectiveSystemVersion() {
@@ -142,6 +165,7 @@ public class ColgramCloak {
      * Intercepts and transforms connection parameters before MTProto initialization.
      * Always strips "-colgram.*" build suffixes (preserving "(versionCode)") and enforces
      * upstream "SDK <N>" formatting even when spoofing is disabled.
+     * Preserves real user/system lang_code so normal Device Cloak never causes locale contradictions.
      */
     public static Map<String, String> getCloakedConnectionParams(
             String originalModel,
@@ -151,30 +175,29 @@ public class ColgramCloak {
 
         Map<String, String> params = new HashMap<>();
         String cleanAppVersion = stripColgramSuffix(originalAppVersion);
+        String safeLang = (originalLang == null || originalLang.trim().isEmpty())
+                ? ColgramConfig.DEFAULT_LANG
+                : originalLang.trim();
 
         if (!ColgramConfig.isCloakEnabled()) {
             params.put("device_model", originalModel);
             params.put("system_version", ColgramSessionHygiene.normalizeAndroidSystemVersion(originalSysVersion));
             params.put("app_version", cleanAppVersion);
-            params.put("lang_code", originalLang);
-            params.put("system_lang_code", originalLang);
+            params.put("lang_code", safeLang);
+            params.put("system_lang_code", safeLang);
             return params;
         }
 
-        // Apply coherent configured spoof profile
+        // Apply coherent configured spoof profile while keeping real locale intact.
         String model = getEffectiveDeviceModel();
         String sysVersion = getEffectiveSystemVersion();
-        String lang = ColgramConfig.getSpoofLang();
-        if (lang == null || lang.trim().isEmpty()) {
-            lang = ColgramConfig.DEFAULT_LANG;
-        }
 
         params.put("device_model", model);
         params.put("system_version", sysVersion);
         params.put("manufacturer", getEffectiveManufacturer());
         params.put("app_version", cleanAppVersion);
-        params.put("lang_code", lang);
-        params.put("system_lang_code", lang);
+        params.put("lang_code", safeLang);
+        params.put("system_lang_code", safeLang);
 
         return params;
     }
@@ -188,10 +211,10 @@ public class ColgramCloak {
     }
 
     /**
-     * Generates a random realistic fingerprint profile.
+     * Generates a random realistic fingerprint profile using SecureRandom.
      */
     public static DeviceProfile getRandomProfile() {
-        int index = new Random().nextInt(PRESET_PROFILES.length);
+        int index = SECURE_RANDOM.nextInt(PRESET_PROFILES.length);
         return PRESET_PROFILES[index];
     }
 }
