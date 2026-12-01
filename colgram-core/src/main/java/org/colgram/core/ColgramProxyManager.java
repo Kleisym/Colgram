@@ -467,6 +467,10 @@ public class ColgramProxyManager {
 
     /** Reachable public tunnels let us test and, if needed, chain a Telegram proxy. */
     private static final String[] RELAY_SOURCES_HTTP = {
+        "https://fastly.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
+        "https://gcore.jsdelivr.net/gh/monosans/proxy-list@main/proxies/http.txt",
+        "https://fastly.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/http.txt",
+        "https://gcore.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/http.txt",
         "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
         "https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies/http.txt",
         "https://cdn.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/http.txt",
@@ -1179,6 +1183,32 @@ public class ColgramProxyManager {
     private static long lastWatchdogMainDcTrafficBytes = 0L;
     private static volatile boolean localBaseSoftResumed = false;
 
+    /**
+     * Refreshes bypass state after a prolonged local-base stall without blindly wiping confirmed
+     * strict-L3 state or {@code EgressMode}; when L3 SYN blocking is active, runs a non-destructive
+     * direct WSS-edge probe and refreshes relays if still blocked.
+     */
+    private static void refreshBypassAfterLocalStall() {
+        localRouteUnavailableUntil = 0L;
+        ColgramDpiBypass.reapStaleSessions(4_000L, 120_000L);
+        ColgramTelegramWsBridge.drainPrewarmedPool();
+        if (ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+            ColgramDpiBypass.clearTransientCooldowns();
+            executor.execute(() -> {
+                if (!ColgramDpiBypass.probeDirectWssEdgeSync()
+                        && ColgramDpiBypass.isStrictL3WhitelistDetected()
+                        && ColgramDpiBypass.isInternalL3RelayRescueAllowed()) {
+                    triggerImmediateL3RelayRefresh();
+                }
+            });
+        } else {
+            ColgramDpiBypass.resetL3WhitelistCache();
+            ColgramDpiBypass.clearTransientCooldowns();
+            executor.execute(ColgramDpiBypass::probeStrictL3WhitelistStatus);
+        }
+        colgramResetProxySignatureCached();
+    }
+
     private static void connectionWatchdogTick() {
         Context ctx = appContext;
         if (ctx == null || ColgramConfig.isWarpEnabled() || !ColgramUiBridge.isAppInForeground()) return;
@@ -1251,15 +1281,7 @@ public class ColgramProxyManager {
                     localBaseSoftResumed = false;
                     mainDcStallSinceMs = nowElapsed;
                     Log.w(TAG, "local base stuck in TG_STATE_UPDATING (zero main-DC RX >=16s); reaping stale sessions and resetting tgnet");
-                    localRouteUnavailableUntil = 0L;
-                    ColgramDpiBypass.reapStaleSessions(4_000L, 120_000L);
-                    ColgramTelegramWsBridge.drainPrewarmedPool();
-                    ColgramDpiBypass.resetL3WhitelistCache();
-                    ColgramDpiBypass.clearTransientCooldowns();
-                    if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
-                        executor.execute(ColgramDpiBypass::probeStrictL3WhitelistStatus);
-                    }
-                    colgramResetProxySignatureCached();
+                    refreshBypassAfterLocalStall();
                     tgnetForceReconnect("local base updating stalled");
                     requestFreshDcAddresses("local base updating stalled");
                     if (ColgramConfig.isAutoProxyEnabled()) autoConnectIfBlocked();
@@ -1278,15 +1300,7 @@ public class ColgramProxyManager {
                 }
                 localBaseSoftResumed = false;
                 mainDcStallSinceMs = nowElapsed;
-                localRouteUnavailableUntil = 0L;
-                ColgramDpiBypass.reapStaleSessions(4_000L, 120_000L);
-                ColgramTelegramWsBridge.drainPrewarmedPool();
-                ColgramDpiBypass.resetL3WhitelistCache();
-                ColgramDpiBypass.clearTransientCooldowns();
-                if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
-                    executor.execute(ColgramDpiBypass::probeStrictL3WhitelistStatus);
-                }
-                colgramResetProxySignatureCached();
+                refreshBypassAfterLocalStall();
                 tgnetForceReconnect("local base stalled");
                 requestFreshDcAddresses("local base stalled");
                 if (ColgramConfig.isAutoProxyEnabled()) autoConnectIfBlocked();
@@ -3691,11 +3705,13 @@ public static void reportProxyFailure() {
                 }
                 if (!isProxySelectionPending()) sweepFast(null);
             });
-            if (!foreground && ColgramConfig.isAutoProxyEnabled()
+            if (!foreground && (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())
                     && harvestingRelays.compareAndSet(false, true)) {
                 executor.execute(() -> {
                     try {
-                        if (ColgramConfig.isAutoProxyEnabled()) harvestRelays();
+                        if (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded()) {
+                            harvestRelays();
+                        }
                     } finally {
                         harvestingRelays.set(false);
                     }
@@ -3893,16 +3909,22 @@ public static void reportProxyFailure() {
             }
             if (!foundAtOffset) break;
         }
+        final List<ColgramProxyChain.Relay> snapshot;
         synchronized (relayPool) {
+            for (int i = relayPool.size() - 1; i >= 0; i--) {
+                ColgramProxyChain.Relay existing = relayPool.get(i);
+                if (existing == null || existing.dead || isRelayDead(existing.host, existing.port)) {
+                    relayPool.remove(i);
+                }
+            }
             for (ColgramProxyChain.Relay relay : found) {
                 if (relayPool.size() >= MAX_RELAYS) break;
-                if (!relayPool.contains(relay)) relayPool.add(relay);
+                if (!isRelayDead(relay.host, relay.port) && !relayPool.contains(relay)) {
+                    relayPool.add(relay);
+                }
             }
-            for (int i = relayPool.size() - 1; i >= 0; i--) {
-                if (relayPool.get(i).dead) relayPool.remove(i);
-            }
+            snapshot = new ArrayList<>(relayPool);
         }
-        final List<ColgramProxyChain.Relay> snapshot = new ArrayList<>(relayPool);
         int pendingChecks = 0;
         for (ColgramProxyChain.Relay relay : snapshot) {
             if (relay.rttMs < 0) pendingChecks++;
@@ -3917,7 +3939,7 @@ public static void reportProxyFailure() {
             if (relay.rttMs >= 0) continue;
             sweeper.execute(() -> {
                 try {
-                    int rtt = testProxy(relay.host, relay.port, 1200);
+                    int rtt = probeRelayProtocol(relay, relay.socks ? 1500 : 2200);
                     relay.rttMs = rtt;
                     relay.dead = rtt < 0;
                 } finally {
@@ -4613,6 +4635,84 @@ public static void reportProxyFailure() {
         return testProxy(host, port, timeoutMs);
     }
 
+    /**
+     * Protocol-validates a candidate L3 relay so auth-walled, HTTP-blockpage, or silent TCP ports
+     * never poison {@link #relayPool}: SOCKS5 relays must accept a no-auth greeting
+     * ({@code 05 01 00 -> 05 00}), and HTTP CONNECT relays must grant a {@code 2xx} tunnel to
+     * {@code kws2.web.telegram.org:443} via segmented headers.
+     */
+    static int probeRelayProtocol(ColgramProxyChain.Relay relay, int timeoutMs) {
+        if (relay == null || relay.host == null || relay.host.isEmpty() || relay.port <= 0) return -1;
+        int effTimeout = Math.max(400, timeoutMs);
+        long start = System.currentTimeMillis();
+        try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
+            socket.setTcpNoDelay(true);
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !sysVpn.protect(socket)) return -1;
+            java.net.InetAddress targetAddr = ColgramDohResolver.isIpLiteral(relay.host)
+                    ? java.net.InetAddress.getByName(relay.host)
+                    : (ColgramConfig.isDohEnabled()
+                        ? ColgramDohResolver.resolveOrNull(relay.host)
+                        : java.net.InetAddress.getByName(relay.host));
+            if (targetAddr == null && !ColgramConfig.isStrictProxySecurityEnabled()) {
+                targetAddr = java.net.InetAddress.getByName(relay.host);
+            }
+            if (targetAddr == null) return -1;
+            socket.connect(new InetSocketAddress(targetAddr, relay.port), effTimeout);
+            int remaining = (int) Math.max(300L, effTimeout - Math.max(0L, System.currentTimeMillis() - start));
+            socket.setSoTimeout(remaining);
+            java.io.OutputStream out = socket.getOutputStream();
+            java.io.InputStream in = socket.getInputStream();
+            if (relay.socks) {
+                out.write(new byte[]{5, 1, 0});
+                out.flush();
+                int ver = ColgramSocks5Codec.readByte(in);
+                int method = ColgramSocks5Codec.readByte(in);
+                if (ver != 5 || method != 0) return -1;
+            } else {
+                ColgramSocks5Codec.writeHttpConnectSegmented(
+                        out, "kws2.web.telegram.org", 443, relay.username, relay.password);
+                if (!readHttpConnect2xxResponse(in)) return -1;
+            }
+            return Math.max(1, (int) (System.currentTimeMillis() - start));
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static boolean readHttpConnect2xxResponse(java.io.InputStream in) throws IOException {
+        String status = readAsciiLineBounded(in, 4096);
+        if (status == null || !status.regionMatches(true, 0, "HTTP/", 0, 5)) return false;
+        int space = status.indexOf(' ');
+        if (space < 0 || space + 4 > status.length()) return false;
+        char c0 = status.charAt(space + 1);
+        char c1 = status.charAt(space + 2);
+        char c2 = status.charAt(space + 3);
+        if (c0 != '2' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9') return false;
+        if (space + 4 < status.length() && status.charAt(space + 4) != ' ') return false;
+        for (int i = 0; i < 64; i++) {
+            String header = readAsciiLineBounded(in, 4096);
+            if (header == null) return false;
+            if (header.isEmpty()) return true;
+        }
+        return false;
+    }
+
+    private static String readAsciiLineBounded(java.io.InputStream in, int maxLen) throws IOException {
+        StringBuilder line = new StringBuilder(64);
+        int c;
+        while ((c = in.read()) != -1) {
+            if (c == '\n') {
+                int len = line.length();
+                if (len > 0 && line.charAt(len - 1) == '\r') line.setLength(len - 1);
+                return line.toString();
+            }
+            if (line.length() >= maxLen) throw new IOException("HTTP line too long");
+            line.append((char) c);
+        }
+        return line.length() == 0 ? null : line.toString();
+    }
+
     private static int testProxy(String host, int port, int timeoutMs) {        long start = System.currentTimeMillis();
         try (Socket socket = new Socket()) {
             socket.setTcpNoDelay(true);
@@ -4952,10 +5052,18 @@ public static void reportProxyFailure() {
                 && countFastSelectableProxies(selectable) >= AUTO_CATALOG_FAST_TARGET;
     }
 
+    private static boolean isL3RelayRescueWorkNeeded() {
+        return ColgramDpiBypass.isStrictL3WhitelistDetected()
+                && ColgramDpiBypass.isInternalL3RelayRescueAllowed()
+                && getReachableRelays().size() < 2;
+    }
+
     private static boolean backgroundRelayOrProxyWorkNeeded(boolean manual) {
         if (manual || manualCatalogScanRequested) return true;
-        // Gate unprompted background :guest_proxy scraping/probing behind explicit opt-in.
-        if (!ColgramConfig.isAutoProxyEnabled()) return false;
+        boolean l3RescueNeeded = isL3RelayRescueWorkNeeded();
+        // Gate unprompted background :guest_proxy scraping/probing behind explicit opt-in,
+        // except when strict L3 SYN blocking triggers bounded internal L3-relay discovery.
+        if (!ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) return false;
         if (scheduledCatalogCheck != null) return true;
         if (!ColgramUiBridge.isAppInForeground()) return false;
         // Hard thermal/battery cooldown after ANY automatic cycle (10m Wi-Fi / 20m cellular),
@@ -4973,7 +5081,8 @@ public static void reportProxyFailure() {
     }
 
     private static boolean catalogChecksAllowed() {
-        if (!manualCatalogScanRequested && !ColgramConfig.isAutoProxyEnabled()) {
+        boolean l3RescueNeeded = isL3RelayRescueWorkNeeded();
+        if (!manualCatalogScanRequested && !ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) {
             return false;
         }
         if (!ColgramUiBridge.isAppInForeground() && !manualCatalogScanRequested) {
@@ -4992,6 +5101,7 @@ public static void reportProxyFailure() {
         long now = SystemClock.elapsedRealtime();
         if (currentActiveProxy != null && ColgramDpiBypass.isBound()
                 && hasMetCatalogStopTarget(getSelectableProxies(), AUTO_CATALOG_STOP_TARGET)
+                && !l3RescueNeeded
                 && lastHealthyCatalogCheckAtMs > 0L && (now - lastHealthyCatalogCheckAtMs) < autoCatalogCooldownMs()) {
             return false;
         }
@@ -6360,7 +6470,12 @@ public static void reportProxyFailure() {
             if (context != null && active != null && active.isLocalDpi() && !hasSystemVpn(context)
                     && !ColgramConfig.isWarpEnabled() && tgnetConnectionState() != TG_STATE_CONNECTED) {
                 ColgramDpiBypass.clearTransientCooldowns();
-                ColgramDpiBypass.probeStrictL3WhitelistStatus();
+                if (ColgramDpiBypass.probeStrictL3WhitelistStatus()
+                        && ColgramDpiBypass.isInternalL3RelayRescueAllowed()
+                        && getReachableRelays().isEmpty()) {
+                    lastL3RelayRefreshAt = 0L;
+                    triggerImmediateL3RelayRefresh();
+                }
                 requestFreshDcAddresses("local base recheck");
                 tgnetCheckConnection();
             }
@@ -7161,6 +7276,7 @@ public static void reportProxyFailure() {
         Context ctx = appContext;
         if (ctx == null || mainHandler == null || isProxySelectionPending()) return;
         if (!ColgramUiBridge.isAppInForeground()) return;
+        if (!ColgramConfig.isAutoProxyEnabled() && !ColgramDpiBypass.isInternalL3RelayRescueAllowed()) return;
         if (!getReachableRelays().isEmpty()) return;
         long now;
         try {
@@ -7221,7 +7337,7 @@ public static void reportProxyFailure() {
         for (final ColgramProxyChain.Relay relay : relaySnap) {
             if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
             sweeper.execute(() -> {
-                int rtt = testProxy(relay.host, relay.port, 1500);
+                int rtt = probeRelayProtocol(relay, relay.socks ? 1500 : 2200);
                 relay.rttMs = rtt;
                 relay.dead = rtt < 0;
             });

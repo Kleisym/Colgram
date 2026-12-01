@@ -673,6 +673,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
+                if (val) {
+                    ColgramProxyManager.triggerImmediateL3RelayRefresh();
+                    ColgramProxyManager.checkPoolNow(false);
+                }
             } else if (position == dcRemapRow) {
                 boolean remap = !ColgramConfig.isDcRemapEnabled();
                 ColgramConfig.setDcRemapEnabled(remap);
@@ -732,8 +736,14 @@ public class ColgramSettingsActivity extends BaseFragment {
                         false);
             } else if (position == dpiBypassRow) {
                 ColgramProxyManager.recheckBypassListener();
-                ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
-                        "Перезапускаю локальный обходник DPI (127.0.0.1)…", false);
+                if (ColgramDpiBypass.isStrictL3WhitelistDetected()
+                        && !ColgramDpiBypass.isL3RelayCascadeActive()
+                        && ColgramDpiBypass.isL3SearchExhausted()) {
+                    showStrictL3RecoverySheet();
+                } else {
+                    ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
+                            "Перезапускаю локальный обходник DPI (127.0.0.1)…", false);
+                }
                 uiHandler.removeCallbacks(refreshVisibleNetworkState);
                 uiHandler.postDelayed(refreshVisibleNetworkState, 350L);
             } else if (position == sandboxFilesRow) {
@@ -1399,6 +1409,30 @@ public class ColgramSettingsActivity extends BaseFragment {
      * leave the phone) and runs the tunnel through the embedded WireGuard backend, rotating
      * the UDP port when the edge stays silent.
      */
+    private void showStrictL3RecoverySheet() {
+        Activity act = getParentActivity();
+        if (isFinishing() || act == null || act.isFinishing() || act.isDestroyed() || getVisibleDialog() != null) return;
+        String msg = !ColgramDpiBypass.isInternalL3RelayRescueAllowed()
+                ? "Мобильный оператор блокирует прямые соединения с Telegram (TCP SYN). "
+                        + "В режиме максимальной приватности автопоиск сторонних L3-мостов отключён.\n\n"
+                        + "Включите встроенный Cloudflare WARP или выберите прокси/VPN."
+                : "Мобильный оператор блокирует прямые соединения с Telegram (TCP SYN), "
+                        + "а доступные L3-мосты не отвечают.\n\n"
+                        + "Включите встроенный Cloudflare WARP или выберите рабочий публичный прокси.";
+        ColgramUiKit.showInfoSheet(
+                act,
+                resourceProvider,
+                R.drawable.outline_shield_plain_24,
+                "Оператор блокирует Telegram (TCP SYN)",
+                msg,
+                "Включить Cloudflare WARP",
+                this::openCloudflareWarp,
+                "Выбрать рабочий прокси",
+                this::showPublicProxyNodes,
+                false
+        );
+    }
+
     private void openCloudflareWarp() {
         final Context context = getContext();
         if (context == null || getParentActivity() == null) return;
@@ -1546,6 +1580,9 @@ public class ColgramSettingsActivity extends BaseFragment {
         if (!ColgramDpiBypass.isBound()) return "локальный транспорт ещё не запущен";
         ColgramProxyManager.ProxyItem route = ColgramProxyManager.getCurrentActiveProxy();
         if (route == null || !route.isLocalDpi()) return "поверх локального слоя выбран другой транспорт";
+        if (ColgramDpiBypass.isL3RelayCascadeActive() || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+            return ColgramDpiBypass.upstreamStatus();
+        }
         if (ColgramDpiBypass.bytesFromTarget() > 0 && ColgramProxyManager.isTelegramConnected()) return "подключён к Telegram";
         return ColgramDpiBypass.upstreamStatus();
     }

@@ -623,5 +623,189 @@ class Cg14FixLocksTest(unittest.TestCase):
         )
 
 
+class Cg15FixLocksTest(unittest.TestCase):
+    """Hard regression locks for CG15 cell-tower TCP SYN blackhole failover & 1-tap recovery UI."""
+
+    def test_workstream_a_transport_failover_wss_doh_and_hygiene_locks(self):
+        if TG_SRC.is_dir():
+            for fname in (
+                "ColgramSessionHygiene.java",
+                "ColgramDpiBypass.java",
+                "ColgramTelegramWsBridge.java",
+                "ColgramDohResolver.java",
+                "ColgramProxyManager.java",
+            ):
+                self.assertEqual(
+                    (CORE / fname).read_bytes(),
+                    (TG_SRC / "colgram-core/src/main/java/org/colgram/core" / fname).read_bytes(),
+                    f"colgram-core mirror drift on {fname}",
+                )
+
+        sh = _read(CORE / "ColgramSessionHygiene.java")
+        for sym in (
+            "boolean internalEncryptedL3Allowed",
+            "return autoProxyOptIn || internalEncryptedL3Allowed;",
+            "public static boolean shouldProbeDirectRecoveryAfterL3Failure(",
+            "public static boolean isBotApiHost(String host)",
+        ):
+            self.assertIn(sym, sh, sym)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "static final long L3_SEARCH_EXHAUSTED_MS = 10_000L;",
+            "public static boolean isInternalL3RelayRescueAllowed()",
+            "public static boolean isL3SearchExhausted()",
+            "static boolean isL3SearchExhaustedAt(long nowMs)",
+            "public static boolean probeDirectWssEdgeSync()",
+            "private static void recordWssL3RelaySuccess(",
+            "private static void handleStrictL3ZeroRelaysProgress()",
+            "ColgramSessionHygiene.shouldProbeDirectRecoveryAfterL3Failure(",
+            '"Вышка блокирует Telegram (TCP SYN) · мосты недоступны · включите WARP или VPN"',
+            '"Вышка блокирует Telegram (TCP SYN) · включите WARP или VPN"',
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        wss_rec = _extract_method(dpi, "private static void recordWssL3RelaySuccess(")
+        self.assertIn("EgressMode.PINNED_L3_RELAY", wss_rec)
+        self.assertIn('"wss-relay:"', wss_rec)
+
+        eligible = _extract_method(dpi, "static boolean isEligibleForL3RelayCascade(String targetHost, int targetPort)")
+        self.assertIn("if (ColgramSessionHygiene.isBotApiHost(trimmed)) return false;", eligible)
+
+        probe_direct = _extract_method(dpi, "static boolean probeDirectWssEdgeSync(java.util.List<String> edgeIps, int port, int timeoutMs)")
+        self.assertIn("if (ok) {", probe_direct)
+        self.assertIn("onDirectLayer1Success();", probe_direct)
+
+        ws = _read(CORE / "ColgramTelegramWsBridge.java")
+        for sym in (
+            "FRAG_SPOOF_SNI_TLSREC",
+            "FRAG_NO_SNI_TLSREC",
+            "selectConnectedSocketFragMode(",
+            "PREWARM_MAX_PER_BUCKET = 1;",
+            "PREWARM_TTL_MS = 75_000L;",
+            "PREWARM_REFRESH_MS = 60_000L;",
+        ):
+            self.assertIn(sym, ws, sym)
+        fb = _extract_method(ws, "static int[] fallbackFragModes(int primary, boolean canNative)")
+        self.assertLess(fb.index("FRAG_SPOOF_SNI_TLSREC"), fb.index("FRAG_NATIVE_MULTI_SPLIT_TLSREC"))
+        self.assertLess(fb.index("FRAG_NO_SNI_TLSREC"), fb.index("FRAG_NATIVE_MULTI_SPLIT_TLSREC"))
+        dial_fresh = _extract_method(ws, "private static WsSession dialFreshInternal(")
+        self.assertIn("raceHandshakeModes(", dial_fresh)
+        self.assertIn("FRAG_SPOOF_SNI_TLSREC", dial_fresh)
+
+        doh = _read(CORE / "ColgramDohResolver.java")
+        ru_wave = _extract_method(doh, "static List<Endpoint> extractStrictL3RuWave(List<Endpoint> remaining)")
+        for sym in ('"141.133.184.24:443"', "EMERGENCY_RU_DOT.key()", "EMERGENCY_RU_DOT_SECONDARY.key()"):
+            self.assertIn(sym, ru_wave, sym)
+        self.assertIn("extractStrictL3RuWave(", doh)
+        self.assertIn("ColgramDpiBypass.isStrictL3WhitelistDetected() && !ColgramConfig.isMaxAnonymityEnabled()", doh)
+
+    def test_workstream_b_proxy_manager_l3_rescue_watchdog_and_protocol_locks(self):
+        pm = _read(CORE / "ColgramProxyManager.java")
+        if TG_SRC.is_dir():
+            tg_pm = _read(TG_SRC / "colgram-core/src/main/java/org/colgram/core/ColgramProxyManager.java")
+            self.assertEqual(
+                (CORE / "ColgramProxyManager.java").read_bytes(),
+                (TG_SRC / "colgram-core/src/main/java/org/colgram/core/ColgramProxyManager.java").read_bytes(),
+                "ColgramProxyManager.java mirror drift",
+            )
+            self.assertIn("probeRelayProtocol(", tg_pm)
+
+        rescue_needed = _extract_method(pm, "private static boolean isL3RelayRescueWorkNeeded()")
+        for sym in (
+            "ColgramDpiBypass.isStrictL3WhitelistDetected()",
+            "ColgramDpiBypass.isInternalL3RelayRescueAllowed()",
+            "getReachableRelays().size() < 2",
+        ):
+            self.assertIn(sym, rescue_needed)
+
+        bg_needed = _extract_method(pm, "private static boolean backgroundRelayOrProxyWorkNeeded(boolean manual)")
+        self.assertIn("isL3RelayRescueWorkNeeded()", bg_needed)
+        cat_allowed = _extract_method(pm, "private static boolean catalogChecksAllowed()")
+        self.assertIn("isL3RelayRescueWorkNeeded()", cat_allowed)
+        fetch_all = _extract_method(pm, "private static void fetchAndVerifyAllSources(boolean foreground)")
+        self.assertIn("isL3RelayRescueWorkNeeded()", fetch_all)
+
+        auto_conn = _extract_method(pm, "private static void autoConnectIfBlocked()")
+        self.assertIn("if (!ColgramConfig.isAutoProxyEnabled()) return;", auto_conn)
+        guest_probe = _extract_method(pm, "private static boolean startBackgroundGuestProbe(")
+        self.assertIn("ColgramConfig.isAutoProxyEnabled()", guest_probe)
+
+        relay_http = pm.split("private static final String[] RELAY_SOURCES_HTTP = {", 1)[1].split("};", 1)[0]
+        self.assertIn("https://fastly.jsdelivr.net/", relay_http)
+        self.assertIn("https://gcore.jsdelivr.net/", relay_http)
+
+        proto_probe = _extract_method(pm, "static int probeRelayProtocol(ColgramProxyChain.Relay relay, int timeoutMs)")
+        for sym in (
+            "ColgramDpiBypass.activeSystemDpiVpn()",
+            "new byte[]{5, 1, 0}",
+            "ver != 5 || method != 0",
+            "ColgramSocks5Codec.writeHttpConnectSegmented(",
+            '"kws2.web.telegram.org"',
+            "readHttpConnect2xxResponse(",
+        ):
+            self.assertIn(sym, proto_probe, sym)
+
+        self.assertIn("probeRelayProtocol(", _extract_method(pm, "private static void harvestRelays()"))
+        self.assertIn("probeRelayProtocol(", _extract_method(pm, "private static void fastProbeCachedRelaysForL3()"))
+
+        stall_helper = _extract_method(pm, "private static void refreshBypassAfterLocalStall()")
+        self.assertIn("ColgramDpiBypass.probeDirectWssEdgeSync()", stall_helper)
+        self.assertIn("triggerImmediateL3RelayRefresh()", stall_helper)
+        l3_branch = stall_helper.split("if (ColgramDpiBypass.isStrictL3WhitelistDetected())", 1)[1].split("} else {", 1)[0]
+        self.assertNotIn("resetL3WhitelistCache()", l3_branch)
+
+        watchdog = _extract_method(pm, "private static void connectionWatchdogTick()")
+        self.assertIn("refreshBypassAfterLocalStall()", watchdog)
+        self.assertIn('requestFreshDcAddresses("local base stalled")', watchdog)
+
+        recheck = _extract_method(pm, "public static void recheckBypassListener()")
+        for sym in (
+            "ColgramDpiBypass.probeStrictL3WhitelistStatus()",
+            "ColgramDpiBypass.isInternalL3RelayRescueAllowed()",
+            "getReachableRelays().isEmpty()",
+            "lastL3RelayRefreshAt = 0L;",
+            "triggerImmediateL3RelayRefresh();",
+        ):
+            self.assertIn(sym, recheck, sym)
+
+    def test_workstream_b_settings_and_proxylist_recovery_ui_locks(self):
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        click = csa.split("listView.setOnItemClickListener((view, position) -> {", 1)[1].split("return fragmentView;", 1)[0]
+        auto_block = click.split("} else if (position == autoProxyRow) {", 1)[1].split("} else if (position == dcRemapRow)", 1)[0]
+        self.assertIn("ColgramProxyManager.triggerImmediateL3RelayRefresh();", auto_block)
+        self.assertIn("ColgramProxyManager.checkPoolNow(false);", auto_block)
+
+        dpi_block = click.split("} else if (position == dpiBypassRow) {", 1)[1].split("} else if (position == sandboxFilesRow)", 1)[0]
+        self.assertIn("ColgramProxyManager.recheckBypassListener();", dpi_block)
+        self.assertIn("ColgramDpiBypass.isL3SearchExhausted()", dpi_block)
+        self.assertIn("showStrictL3RecoverySheet();", dpi_block)
+
+        sheet = _extract_method(csa, "private void showStrictL3RecoverySheet()")
+        for sym in (
+            "ColgramUiKit.showInfoSheet(",
+            '"Включить Cloudflare WARP"',
+            "this::openCloudflareWarp",
+            '"Выбрать рабочий прокси"',
+            "this::showPublicProxyNodes",
+        ):
+            self.assertIn(sym, sheet, sym)
+
+        bgp = _read(SCRIPTS / "bypass_bg_patches.py")
+        for sym in (
+            "private void colgramShowStrictL3RecoverySheet()",
+            "ColgramDpiBypass.isL3SearchExhausted()",
+            "ColgramMenuChrome.COLOR_CRIMSON",
+            "ColgramMenuChrome.COLOR_AMBER",
+            '"L3 · WARP/VPN"',
+            '"L3 · ПОИСК"',
+            "ColgramProxyManager.recheckBypassListener();",
+            "this::startWarpFromProxyScreen",
+            "selectPublicProxy(getContext())",
+            "colgramShowStrictL3RecoverySheet();",
+        ):
+            self.assertIn(sym, bgp, sym)
+
+
 if __name__ == "__main__":
     unittest.main()

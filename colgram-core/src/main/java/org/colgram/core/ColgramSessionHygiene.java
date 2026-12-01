@@ -386,8 +386,9 @@ public final class ColgramSessionHygiene {
 
     /**
      * Prevents multi-DC split-egress (e.g. DC2 on ISP IP while DC1/3/4/5 spill into public relays).
-     * Telegram DCs may only cascade to an L3 public relay when ALL Layer-1 DCs failed AND the user
-     * opted into auto-proxy, or when the session is already pinned to PINNED_L3_RELAY.
+     * Telegram DCs may only cascade to an L3 public relay when ALL Layer-1 DCs failed AND either the
+     * user opted into auto-proxy or internal single-pinned encrypted L3 failover is allowed, or when
+     * the session is already pinned to PINNED_L3_RELAY.
      */
     public static boolean shouldAllowL3RelayFallback(
             boolean isTelegramDc,
@@ -401,13 +402,45 @@ public final class ColgramSessionHygiene {
             boolean allLayer1DcsFailed,
             boolean autoProxyOptIn,
             EgressMode currentMode) {
+        return shouldAllowL3RelayFallback(
+                isTelegramDc, allLayer1DcsFailed, autoProxyOptIn, false, currentMode);
+    }
+
+    public static boolean shouldAllowL3RelayFallback(
+            boolean isTelegramDc,
+            boolean allLayer1DcsFailed,
+            boolean autoProxyOptIn,
+            boolean internalEncryptedL3Allowed) {
+        return shouldAllowL3RelayFallback(
+                isTelegramDc, allLayer1DcsFailed, autoProxyOptIn, internalEncryptedL3Allowed, activeEgressMode);
+    }
+
+    public static boolean shouldAllowL3RelayFallback(
+            boolean isTelegramDc,
+            boolean allLayer1DcsFailed,
+            boolean autoProxyOptIn,
+            boolean internalEncryptedL3Allowed,
+            EgressMode currentMode) {
         if (!isTelegramDc) {
             return true;
         }
         if (currentMode == EgressMode.PINNED_L3_RELAY) {
             return true;
         }
-        return allLayer1DcsFailed && autoProxyOptIn;
+        if (!allLayer1DcsFailed) {
+            return false;
+        }
+        return autoProxyOptIn || internalEncryptedL3Allowed;
+    }
+
+    /**
+     * Breaks the 60s PINNED_L3_RELAY hysteresis deadlock when every candidate L3 relay fails,
+     * allowing a single bounded direct recovery probe without per-socket split-egress churn.
+     */
+    public static boolean shouldProbeDirectRecoveryAfterL3Failure(
+            EgressMode currentMode,
+            boolean allL3RelaysFailed) {
+        return currentMode == EgressMode.PINNED_L3_RELAY && allL3RelaysFailed;
     }
 
     /**
@@ -429,6 +462,16 @@ public final class ColgramSessionHygiene {
     }
 
     // --- Bot API Token Isolation & Redaction ---
+
+    /** Returns true when a host identifies Telegram's Bot API endpoint (api.telegram.org). */
+    public static boolean isBotApiHost(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase(Locale.US);
+        while (h.endsWith(".")) {
+            h = h.substring(0, h.length() - 1);
+        }
+        return "api.telegram.org".equals(h);
+    }
 
     /** Returns true when a URL carries a Telegram Bot API token (/bot&lt;id&gt;:&lt;secret&gt;/...). */
     public static boolean isBotApiTokenUrl(String urlStr) {

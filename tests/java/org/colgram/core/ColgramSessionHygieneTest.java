@@ -179,6 +179,18 @@ public final class ColgramSessionHygieneTest {
                 "Allowed when already pinned to PINNED_L3_RELAY");
         assertTrue(ColgramSessionHygiene.shouldAllowL3RelayFallback(false, false, false, ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS),
                 "Non-DC requests unrestricted here");
+        assertFalse(ColgramSessionHygiene.shouldAllowL3RelayFallback(true, false, false, true, ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS),
+                "Must not spill individual DC onto internal L3 relay while Layer-1 DCs work");
+        assertTrue(ColgramSessionHygiene.shouldAllowL3RelayFallback(true, true, false, true, ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS),
+                "Internal single-pinned encrypted L3 failover allowed when ALL Layer-1 DCs fail");
+        assertFalse(ColgramSessionHygiene.shouldAllowL3RelayFallback(true, true, false, false, ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS),
+                "Blocked when neither autoProxy opt-in nor internal L3 rescue is allowed");
+        assertTrue(ColgramSessionHygiene.shouldProbeDirectRecoveryAfterL3Failure(ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, true),
+                "Must allow direct recovery probe when pinned L3 relays fail");
+        assertFalse(ColgramSessionHygiene.shouldProbeDirectRecoveryAfterL3Failure(ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, false),
+                "Must not probe when relays did not all fail");
+        assertFalse(ColgramSessionHygiene.shouldProbeDirectRecoveryAfterL3Failure(ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS, true),
+                "Only breaks PINNED_L3_RELAY hysteresis deadlock");
 
         ColgramSessionHygiene.recordEgressMode(ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, "socks5:1.2.3.4:1080", 50_000L);
         assertEq(ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, ColgramSessionHygiene.getActiveEgressMode(), "Mode switches to PINNED_L3_RELAY");
@@ -198,6 +210,10 @@ public final class ColgramSessionHygieneTest {
         String botUrl = "https://api.telegram.org/bot123456789:AAH_abcdefghijklmnopqrstuvwxyz12/getMe";
         assertTrue(ColgramSessionHygiene.isBotApiTokenUrl(botUrl), "Detects Bot API token URL");
         assertFalse(ColgramSessionHygiene.allowUntrustedRelayForUrl(botUrl), "Bot API token URL blocked from third-party relays");
+        assertTrue(ColgramSessionHygiene.isBotApiHost("api.telegram.org"), "Bot API host detected");
+        assertTrue(ColgramSessionHygiene.isBotApiHost("  API.TELEGRAM.ORG. "), "Bot API host normalized");
+        assertFalse(ColgramSessionHygiene.isBotApiHost("kws2.web.telegram.org"), "WSS edge is not Bot API host");
+        assertFalse(ColgramSessionHygiene.isBotApiHost(null), "Null is not Bot API host");
 
         String normalUrl = "https://core.telegram.org/bots/api";
         assertFalse(ColgramSessionHygiene.isBotApiTokenUrl(normalUrl), "Non-token URL allowed");

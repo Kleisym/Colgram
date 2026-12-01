@@ -3507,12 +3507,60 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         proxy_act,
         [
-            """                    if (position == colgramDpiRow) {
-                        cell.setText(ColgramSubscriptionControls.label("Локальный слой всегда включён", "Local base is always on")
-                                + "\\n" + colgramDpiStatus());
-                    } else if (position == colgramBackgroundProxyRow) {"""
+            "    private void colgramShowSourceDiagnostics() {"
         ],
-        """                    if (position == colgramDpiRow) {
+        """    private void colgramShowStrictL3RecoverySheet() {
+        android.app.Activity act = getParentActivity();
+        if (isFinishing() || act == null || act.isFinishing() || act.isDestroyed()
+                || (visibleDialog != null && visibleDialog.isShowing())) return;
+        boolean rescueAllowed = org.colgram.core.ColgramDpiBypass.isInternalL3RelayRescueAllowed();
+        String msg = !rescueAllowed
+                ? ColgramSubscriptionControls.label(
+                        "Мобильный оператор блокирует прямые соединения с Telegram (TCP SYN). В режиме максимальной приватности автопоиск сторонних L3-мостов отключён.\\n\\nВключите встроенный Cloudflare WARP или выберите прокси / VPN.",
+                        "Mobile carrier blocks direct TCP SYN to Telegram. Auto-search for third-party L3 relays is disabled in Max Anonymity mode.\\n\\nEnable Cloudflare WARP or pick a proxy / VPN.")
+                : ColgramSubscriptionControls.label(
+                        "Мобильный оператор блокирует прямые соединения с Telegram (TCP SYN), а доступные L3-мосты не отвечают.\\n\\nВключите встроенный Cloudflare WARP или выберите рабочий прокси.",
+                        "Mobile carrier blocks direct TCP SYN to Telegram and reachable L3 relays are unavailable.\\n\\nEnable Cloudflare WARP or pick a working proxy.");
+        ColgramUiKit.showInfoSheet(
+                act,
+                getResourceProvider(),
+                R.drawable.outline_shield_plain_24,
+                ColgramSubscriptionControls.label("Оператор блокирует Telegram (TCP SYN)", "Carrier blocks Telegram (TCP SYN)"),
+                msg,
+                ColgramSubscriptionControls.label("Включить Cloudflare WARP", "Enable Cloudflare WARP"),
+                this::startWarpFromProxyScreen,
+                ColgramSubscriptionControls.label("Выбрать прокси", "Select proxy"),
+                () -> org.colgram.core.ColgramProxyManager.selectPublicProxy(getContext()),
+                false
+        );
+    }
+
+    private void colgramShowSourceDiagnostics() {""",
+        "ProxyListActivity.java add colgramShowStrictL3RecoverySheet()",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                    } else if (l3StrictDetected) {
+                        accent = ColgramMenuChrome.COLOR_AMBER;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        pill = "L3 · ПОИСК";
+                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();"""
+        ],
+        """                    } else if (l3StrictDetected) {
+                        boolean l3Exhausted = org.colgram.core.ColgramDpiBypass.isL3SearchExhausted();
+                        accent = l3Exhausted ? ColgramMenuChrome.COLOR_CRIMSON : ColgramMenuChrome.COLOR_AMBER;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        pill = l3Exhausted ? "L3 · WARP/VPN" : "L3 · ПОИСК";
+                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();""",
+        "ProxyListActivity.java distinguish exhausted L3 hero pill from searching",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                    if (position == colgramDpiRow) {
                         cell.setText(ColgramSubscriptionControls.label("Локальный слой всегда включён", "Local base is always on")
                                 + "\\n" + colgramDpiStatus());
                         cell.setOnClickListener(v -> {
@@ -3525,5 +3573,29 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         cell.getTextView().setMovementMethod(null);
                         cell.getTextView().setClickable(false);
                     } else if (position == colgramBackgroundProxyRow) {""",
-        "ProxyListActivity.java wire colgramDpiRow tap to recheckBypassListener()",
+            """                    if (position == colgramDpiRow) {
+                        cell.setText(ColgramSubscriptionControls.label("Локальный слой всегда включён", "Local base is always on")
+                                + "\\n" + colgramDpiStatus());
+                    } else if (position == colgramBackgroundProxyRow) {""",
+        ],
+        """                    if (position == colgramDpiRow) {
+                        cell.setText(ColgramSubscriptionControls.label("Локальный слой всегда включён", "Local base is always on")
+                                + "\\n" + colgramDpiStatus());
+                        cell.setOnClickListener(v -> {
+                            org.colgram.core.ColgramProxyManager.recheckBypassListener();
+                            if (org.colgram.core.ColgramDpiBypass.isStrictL3WhitelistDetected()
+                                    && !org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive()
+                                    && org.colgram.core.ColgramDpiBypass.isL3SearchExhausted()) {
+                                colgramShowStrictL3RecoverySheet();
+                            } else {
+                                ColgramUiKit.showNotice(ProxyListActivity.this, org.telegram.messenger.R.drawable.msg_info,
+                                        ColgramSubscriptionControls.label("Перепроверка локального транспорта…", "Re-checking local bypass listener…"),
+                                        false);
+                            }
+                        });
+                        cell.setClickable(true);
+                        cell.getTextView().setMovementMethod(null);
+                        cell.getTextView().setClickable(false);
+                    } else if (position == colgramBackgroundProxyRow) {""",
+        "ProxyListActivity.java wire colgramDpiRow tap to recheckBypassListener() and L3 recovery sheet",
     )

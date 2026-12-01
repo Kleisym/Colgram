@@ -1086,10 +1086,21 @@ public final class ColgramDohResolver {
             if (lastWorkingEndpoint == pinned) lastWorkingEndpoint = null;
         }
 
-        // 2. Concurrent waves across healthy providers (Google ECS wave first for YouTube/Discord media)
+        // 2. Concurrent waves across healthy providers (RU Comss/Yandex Wave-0 on strict L3, then Google ECS / 3-way diverse)
         List<Endpoint> remaining = buildHealthyCandidates(pinnedTried, now, false, preferGoogleEcs, allowIpv6);
         java.util.Set<String> triedKeys = new java.util.HashSet<>();
         if (pinnedTried != null) triedKeys.add(pinnedTried.key());
+
+        if (ColgramDpiBypass.isStrictL3WhitelistDetected() && !ColgramConfig.isMaxAnonymityEnabled()) {
+            List<Endpoint> ruWave = extractStrictL3RuWave(remaining);
+            if (!ruWave.isEmpty()) {
+                for (Endpoint ep : ruWave) triedKeys.add(ep.key());
+                byte[] ruReply = raceEndpointsWave(ruWave, wireQuery, sockProtector, fdProtector, 2200L, 0);
+                if (ruReply != null && ruReply.length >= 12) {
+                    return ruReply;
+                }
+            }
+        }
 
         if (preferGoogleEcs) {
             List<Endpoint> ecsWave = extractGoogleWave(remaining, 3);
@@ -1136,6 +1147,31 @@ public final class ColgramDohResolver {
             return null;
         }
         return queryEmergencyUdp(wireQuery, udpProtector);
+    }
+
+    /** Extracts RU-reachable Comss/Yandex wave for strict L3 whitelists while removing from remaining. */
+    static List<Endpoint> extractStrictL3RuWave(List<Endpoint> remaining) {
+        List<Endpoint> wave = new ArrayList<>(3);
+        if (remaining == null || remaining.isEmpty()) {
+            return wave;
+        }
+        String[] priorityKeys = {
+                "141.133.184.24:443",
+                EMERGENCY_RU_DOT.key(),
+                EMERGENCY_RU_DOT_SECONDARY.key()
+        };
+        for (String targetKey : priorityKeys) {
+            java.util.Iterator<Endpoint> it = remaining.iterator();
+            while (it.hasNext()) {
+                Endpoint ep = it.next();
+                if (targetKey.equals(ep.key())) {
+                    wave.add(ep);
+                    it.remove();
+                    break;
+                }
+            }
+        }
+        return wave;
     }
 
     private static List<Endpoint> extractGoogleWave(List<Endpoint> remaining, int maxCount) {
@@ -1452,11 +1488,38 @@ public final class ColgramDohResolver {
                 }
             }
 
-            // 2. Concurrent waves (Google ECS first for YouTube/media, then 3-way diverse waves under deadline)
+            // 2. Concurrent waves (RU Comss/Yandex Wave-0 on strict L3, Google ECS for media, then 3-way diverse)
             List<Endpoint> remaining = buildHealthyCandidates(pinnedTried, now, ignoreCut, preferGoogleEcs, allowIpv6);
+            java.util.Set<String> triedKeys = new java.util.HashSet<>();
+            if (pinnedTried != null) {
+                triedKeys.add(pinnedTried.key());
+            }
+            if (ColgramDpiBypass.isStrictL3WhitelistDetected() && !ColgramConfig.isMaxAnonymityEnabled()) {
+                List<Endpoint> ruWave = extractStrictL3RuWave(remaining);
+                if (!ruWave.isEmpty()) {
+                    for (Endpoint ep : ruWave) {
+                        triedKeys.add(ep.key());
+                    }
+                    byte[] ruWaveReply = raceEndpointsWave(ruWave, wireQuery, protector, fdProtector, 2200L, qtype);
+                    if (ruWaveReply != null && ruWaveReply.length >= 12) {
+                        String[] found = qtype == 28 ? parseRecords(ruWaveReply, true) : parseARecords(ruWaveReply);
+                        if (found.length > 0) {
+                            resolved = cacheAndConvertRecords(key, qtype, found);
+                            if (resolved != null) return resolved;
+                        }
+                        if (qtype == 28) {
+                            cacheAndConvertRecords(key, 28, null);
+                            return null;
+                        }
+                    }
+                }
+            }
             if (preferGoogleEcs) {
                 List<Endpoint> ecsWave = extractGoogleWave(remaining, 3);
                 if (!ecsWave.isEmpty()) {
+                    for (Endpoint ep : ecsWave) {
+                        triedKeys.add(ep.key());
+                    }
                     byte[] ecsReply = raceEndpointsWave(ecsWave, wireQuery, protector, fdProtector,
                             cellularNetwork ? 2200L : 1600L, qtype);
                     if (ecsReply != null && ecsReply.length >= 12) {
@@ -1471,10 +1534,6 @@ public final class ColgramDohResolver {
                         }
                     }
                 }
-            }
-            java.util.Set<String> triedKeys = new java.util.HashSet<>();
-            if (pinnedTried != null) {
-                triedKeys.add(pinnedTried.key());
             }
             for (int waveIdx = 0; waveIdx < 3 && !remaining.isEmpty(); waveIdx++) {
                 List<Endpoint> wave = pickDiverseWave(remaining, 3);

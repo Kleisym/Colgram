@@ -247,7 +247,7 @@ public final class ColgramTelegramWsBridge {
 
     private static final int FRAG_NONE = 0;
     private static final int FRAG_TCP_SNI = 1;
-    private static final int FRAG_TLS_RECORD_SNI = 2;
+    static final int FRAG_TLS_RECORD_SNI = 2;
     private static final int FRAG_NATIVE_DISORDER_TLSREC = 3;
     private static final int FRAG_NATIVE_FAKE_TTL5_TLSREC = 4;
     private static final int FRAG_NATIVE_OOB_DISORDER_TLSREC = 5;
@@ -256,11 +256,11 @@ public final class ColgramTelegramWsBridge {
     private static final int FRAG_NATIVE_FAKE_TTL8_TLSREC = 8;
     private static final int FRAG_NATIVE_MSS64_OOB1_TLSREC = 9;
     private static final int FRAG_NATIVE_OOB1_ONLY_TLSREC = 10;
-    private static final int FRAG_SPOOF_SNI_PLAIN = 11;
-    private static final int FRAG_SPOOF_SNI_TLSREC = 12;
-    private static final int FRAG_NO_SNI_TLSREC = 13;
-    private static final int FRAG_NATIVE_MULTI_SPLIT_TLSREC = 14;
-    private static final int FRAG_SPOOF_SNI_ALT = 15;
+    static final int FRAG_SPOOF_SNI_PLAIN = 11;
+    static final int FRAG_SPOOF_SNI_TLSREC = 12;
+    static final int FRAG_NO_SNI_TLSREC = 13;
+    static final int FRAG_NATIVE_MULTI_SPLIT_TLSREC = 14;
+    static final int FRAG_SPOOF_SNI_ALT = 15;
     private static final int FRAG_TCP_2BYTE_SNI = 16;
     private static final int FRAG_NATIVE_COMPACT_4_RECORD = 17;
     private static final int FRAG_NATIVE_HDR2_SNI2_BULK = 18;
@@ -1261,36 +1261,29 @@ public final class ColgramTelegramWsBridge {
             return null;
         }
 
-        // Cold-start Wave-1 parallel race: try real-SNI TLS-record-split / native multi-split FIRST
-        // so Telegram edge terminators see clean matching SNIs whenever possible; only fall back to
-        // no-SNI / RU-whitelist spoof-SNI modes if real-SNI fails (strict RU TSPU SNI-dropper).
+        // Unified staggered-parallel cold-start wave: launch real-SNI modes at t=0ms and stagger
+        // spoofed RU-whitelist SNI + no-SNI modes at +400/+500ms (cellular) or +550/+650ms (Wi-Fi)
+        // in ONE race so SNI-dropping cell towers recover cleanly without real-SNI budget starvation.
         if (!workedOnNetwork) {
             List<EdgeEndpoint> coldCandidates = candidateEndpointsFor(normDc, media);
             if (!coldCandidates.isEmpty()) {
-                int[] realSniModes = canNative
-                        ? new int[]{ FRAG_TLS_RECORD_SNI, FRAG_NATIVE_MULTI_SPLIT_TLSREC }
-                        : new int[]{ FRAG_TLS_RECORD_SNI, FRAG_TCP_SNI };
-                long realBudget = Math.min(
-                        cellularNetwork ? 1150L : 900L,
-                        Math.max(500L, (deadlineMs - System.currentTimeMillis()) / 2L));
+                int secondRealMode = canNative ? FRAG_NATIVE_MULTI_SPLIT_TLSREC : FRAG_TCP_SNI;
+                int[] coldModes = new int[]{
+                        FRAG_TLS_RECORD_SNI,
+                        secondRealMode,
+                        FRAG_SPOOF_SNI_TLSREC,
+                        FRAG_NO_SNI_TLSREC
+                };
+                long[] coldDelaysMs = cellularNetwork
+                        ? new long[]{ 0L, 0L, 400L, 500L }
+                        : new long[]{ 0L, 0L, 550L, 650L };
+                long remBudget = Math.max(800L, deadlineMs - System.currentTimeMillis());
+                long coldBudget = Math.min(cellularNetwork ? 2600L : 2000L, remBudget);
                 WsSession coldWinner = raceHandshakeModes(
-                        coldCandidates, normDc, media, realSniModes, protector, fdProtector, realBudget, forPrewarm);
+                        coldCandidates, normDc, media, coldModes, coldDelaysMs,
+                        protector, fdProtector, coldBudget, forPrewarm);
                 if (coldWinner != null) {
                     return coldWinner;
-                }
-                long remBudget = Math.max(0L, deadlineMs - System.currentTimeMillis());
-                if (remBudget >= 700L) {
-                    int[] spoofFallbackModes = new int[]{
-                            FRAG_NO_SNI_TLSREC,
-                            FRAG_SPOOF_SNI_TLSREC,
-                            FRAG_SPOOF_SNI_PLAIN
-                    };
-                    WsSession fallbackWinner = raceHandshakeModes(
-                            coldCandidates, normDc, media, spoofFallbackModes, protector, fdProtector,
-                            Math.min(cellularNetwork ? 1300L : 1000L, remBudget), forPrewarm);
-                    if (fallbackWinner != null) {
-                        return fallbackWinner;
-                    }
                 }
             }
         }
@@ -1381,6 +1374,7 @@ public final class ColgramTelegramWsBridge {
     private static WsSession raceHandshakeModes(final List<EdgeEndpoint> candidates, final int normDc,
                                                 final boolean media,
                                                 final int[] modes,
+                                                final long[] delaysMs,
                                                 final ColgramDohResolver.SocketProtector protector,
                                                 final ColgramNativeDesync.FdProtector fdProtector,
                                                 final long budgetMs,
@@ -1391,23 +1385,35 @@ public final class ColgramTelegramWsBridge {
         final AtomicBoolean done = new AtomicBoolean(false);
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicInteger left = new AtomicInteger(modes.length);
+        final List<Socket> activeSockets = new ArrayList<>(modes.length);
         for (int i = 0; i < modes.length; i++) {
             final int mode = modes[i];
-            final long delay = i <= 1 ? 0L : (i == 2 ? 15L : 30L);
+            final long delay = (delaysMs != null && i < delaysMs.length)
+                    ? Math.max(0L, delaysMs[i])
+                    : (i <= 1 ? 0L : (i == 2 ? 15L : 30L));
             try {
                 RACE_POOL.execute(() -> {
                     WsSession sess = null;
+                    Socket trackedSock = null;
                     try {
                         if (delay > 0L) Thread.sleep(delay);
                         if (done.get()) return;
                         DialedTcp tcp = connectEdgeRace(candidates, protector, fdProtector, mode);
-                        if (tcp == null || done.get()) {
-                            if (tcp != null) { try { tcp.socket.close(); } catch (Throwable ignored) {} }
+                        if (tcp == null) {
                             return;
+                        }
+                        synchronized (winnerLock) {
+                            if (timedOut[0] || done.get()) {
+                                closeQuietly(tcp.socket);
+                                return;
+                            }
+                            trackedSock = tcp.socket;
+                            activeSockets.add(trackedSock);
                         }
                         HandshakeResult res = tryHandshake(tcp, normDc, media, mode, forPrewarm);
                         if (res.session != null) {
                             synchronized (winnerLock) {
+                                activeSockets.remove(trackedSock);
                                 if (!timedOut[0] && winner.get() == null) {
                                     winner.set(res.session);
                                     done.set(true);
@@ -1420,6 +1426,11 @@ public final class ColgramTelegramWsBridge {
                         }
                     } catch (Throwable ignored) {
                     } finally {
+                        if (trackedSock != null) {
+                            synchronized (winnerLock) {
+                                activeSockets.remove(trackedSock);
+                            }
+                        }
                         if (sess != null) sess.close();
                         if (left.decrementAndGet() == 0) {
                             done.set(true);
@@ -1439,26 +1450,34 @@ public final class ColgramTelegramWsBridge {
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
+        List<Socket> losingSockets;
+        WsSession won;
         synchronized (winnerLock) {
             timedOut[0] = true;
             done.set(true);
-            return winner.get();
+            won = winner.get();
+            losingSockets = new ArrayList<>(activeSockets);
+            activeSockets.clear();
         }
+        for (Socket loser : losingSockets) {
+            closeQuietly(loser);
+        }
+        return won;
     }
 
-    private static int[] fallbackFragModes(int primary, boolean canNative) {
+    static int[] fallbackFragModes(int primary, boolean canNative) {
         int[] ordered = canNative
                 ? new int[]{
                         FRAG_TLS_RECORD_SNI,
+                        FRAG_SPOOF_SNI_TLSREC,
+                        FRAG_NO_SNI_TLSREC,
                         FRAG_NATIVE_MULTI_SPLIT_TLSREC,
+                        FRAG_SPOOF_SNI_PLAIN,
+                        FRAG_SPOOF_SNI_ALT,
                         FRAG_TCP_SNI,
                         FRAG_NATIVE_COMPACT_4_RECORD,
                         FRAG_NATIVE_HDR2_SNI2_BULK,
                         FRAG_NATIVE_DISORDER_TLSREC,
-                        FRAG_NO_SNI_TLSREC,
-                        FRAG_SPOOF_SNI_TLSREC,
-                        FRAG_SPOOF_SNI_ALT,
-                        FRAG_SPOOF_SNI_PLAIN,
                         FRAG_NATIVE_FAKE_TTL3_TLSREC,
                         FRAG_NATIVE_OOB1_ONLY_TLSREC,
                         FRAG_NATIVE_MSS_CLAMP_TLSREC,
@@ -1466,11 +1485,11 @@ public final class ColgramTelegramWsBridge {
                 }
                 : new int[]{
                         FRAG_TLS_RECORD_SNI,
-                        FRAG_TCP_SNI,
-                        FRAG_NO_SNI_TLSREC,
                         FRAG_SPOOF_SNI_TLSREC,
-                        FRAG_SPOOF_SNI_ALT,
+                        FRAG_NO_SNI_TLSREC,
                         FRAG_SPOOF_SNI_PLAIN,
+                        FRAG_SPOOF_SNI_ALT,
+                        FRAG_TCP_SNI,
                         FRAG_NONE
                 };
         List<Integer> out = new ArrayList<>(ordered.length);
@@ -1612,6 +1631,21 @@ public final class ColgramTelegramWsBridge {
                 || "telesco.pe".equals(s);
     }
 
+    static int selectConnectedSocketFragMode(int currentPreferred,
+                                             boolean isNativeSocket,
+                                             boolean cellular,
+                                             boolean worked,
+                                             int transportFailures) {
+        int mode = currentPreferred;
+        if (!isNativeSocket && isNativeFragMode(mode)) {
+            mode = FRAG_TLS_RECORD_SNI;
+        }
+        if (mode == FRAG_TLS_RECORD_SNI && cellular && !worked && transportFailures > 0) {
+            return FRAG_SPOOF_SNI_TLSREC;
+        }
+        return mode;
+    }
+
     /**
      * Completes TLS + `/apiws` upgrade directly on an already-connected TCP socket (e.g. a live L3
      * recovery probe), avoiding a redundant second SYN RTT. Closes {@code tcpSocket} on failure.
@@ -1634,10 +1668,12 @@ public final class ColgramTelegramWsBridge {
                 break;
             }
         }
-        int mode = preferredFragMode;
-        if (!(tcpSocket instanceof ColgramNativeDesync.NativeSocket) && isNativeFragMode(mode)) {
-            mode = FRAG_TLS_RECORD_SNI;
-        }
+        int mode = selectConnectedSocketFragMode(
+                preferredFragMode,
+                tcpSocket instanceof ColgramNativeDesync.NativeSocket,
+                cellularNetwork,
+                workedOnNetwork,
+                consecutiveTransportFailures.get());
         HandshakeResult res = tryHandshake(new DialedTcp(new EdgeEndpoint(ip, realHost), tcpSocket), normDc, media, mode, false);
         if (res.session != null) {
             return res.session;
