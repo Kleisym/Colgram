@@ -1,8 +1,8 @@
 {
   "telegram_version": "12.10.6",
   "telegram_commit": "f2908b14133bbffbf7ab04f641ecb5bfaf533242",
-  "apk_url": "https://github.com/Kleisym/Colgram/releases/download/v12.10.6-ci204/Colgram-12.10.6.apk",
-  "apk_sha256": "55a00cf69c05c27d663ad352c24d2b969601910e443340b29b97b05c418a50a0",
+  "apk_url": "https://github.com/Kleisym/Colgram/releases/download/v12.10.6-ci206/Colgram-12.10.6.apk",
+  "apk_sha256": "88f0d90a338fccbfb55e46e5e44005be346a79c2202abf861ab83ee86af35754",
   "entries": {
     "lib/arm64-v8a/libtmessages.49.so": {
       "sha256": "f61bde6cfbd7535559f9b3293a7a51be6dfc266339f17bed4491bd68bb5b2960",
