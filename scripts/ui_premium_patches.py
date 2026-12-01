@@ -502,55 +502,96 @@ def _patch_ui_cells_and_hud(repo_path: str, patch_file_fn, eol_patch_fn) -> None
 
     # 4. TextCheckCell.java — dynamic height, wrap reset on recycle & dp(padding) divider
     text_check_cell = os.path.join(ui, "Cells", "TextCheckCell.java")
-    _eol_replace(
+    _old_tcc_layout = (
+        "    @Override\n"
+        "    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+        "        // colgram-textcheck-dynamic-layout-v1\n"
+        "        int w = MeasureSpec.getSize(widthMeasureSpec);\n"
+        "        boolean hasVal = valueTextView != null && valueTextView.getVisibility() == VISIBLE;\n"
+        "        if (isMultiline || colgramWrapTitle || hasVal) {\n"
+        "            super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));\n"
+        "            int minH = AndroidUtilities.dp(hasVal ? 64 : height) + (needDivider ? 1 : 0);\n"
+        "            int contentH = AndroidUtilities.dp(10) + (textView != null ? textView.getMeasuredHeight() : 0)\n"
+        "                    + (hasVal ? AndroidUtilities.dp(3) + valueTextView.getMeasuredHeight() + AndroidUtilities.dp(isMultiline ? 0 : 10) : AndroidUtilities.dp(10))\n"
+        "                    + (needDivider ? 1 : 0);\n"
+        "            int finalH = Math.max(minH, contentH);\n"
+        "            if (finalH != getMeasuredHeight()) {\n"
+        "                setMeasuredDimension(w, finalH);\n"
+        "            }\n"
+        "        } else {\n"
+        "            super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(height) + (needDivider ? 1 : 0), MeasureSpec.EXACTLY));\n"
+        "        }\n"
+        "    }\n\n"
+        "    @Override\n"
+        "    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {\n"
+        "        super.onLayout(changed, left, top, right, bottom);\n"
+        "        if (valueTextView != null && valueTextView.getVisibility() == VISIBLE && textView != null) {\n"
+        "            int tTop = Math.max(textView.getTop(), AndroidUtilities.dp(10));\n"
+        "            int vTop = tTop + textView.getMeasuredHeight() + AndroidUtilities.dp(3);\n"
+        "            int vLeft = valueTextView.getLeft();\n"
+        "            valueTextView.layout(vLeft, vTop, vLeft + valueTextView.getMeasuredWidth(), vTop + valueTextView.getMeasuredHeight());\n"
+        "        }\n"
+        "    }"
+    )
+    _raw_tcc_layout = (
+        "    @Override\n"
+        "    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+        "        if (isMultiline) {\n"
+        "            super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));\n"
+        "            if (getMeasuredHeight() < AndroidUtilities.dp(height) + (needDivider ? 1 : 0)) {\n"
+        "                setMeasuredDimension(getMeasuredWidth(), AndroidUtilities.dp(height) + (needDivider ? 1 : 0));\n"
+        "            }\n"
+        "        } else {\n"
+        "            super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(valueTextView.getVisibility() == VISIBLE ? 64 : height) + (needDivider ? 1 : 0), MeasureSpec.EXACTLY));\n"
+        "        }\n"
+        "    }"
+    )
+    _new_tcc_layout = (
+        "    @Override\n"
+        "    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+        "        // colgram-textcheck-dynamic-layout-v2\n"
+        "        int w = MeasureSpec.getSize(widthMeasureSpec);\n"
+        "        boolean hasVal = valueTextView != null && valueTextView.getVisibility() == VISIBLE && !TextUtils.isEmpty(valueTextView.getText());\n"
+        "        if (isMultiline || colgramWrapTitle || hasVal) {\n"
+        "            super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));\n"
+        "            int minH = AndroidUtilities.dp(hasVal ? 64 : height) + (needDivider ? 1 : 0);\n"
+        "            int contentH = AndroidUtilities.dp(10) + (textView != null ? textView.getMeasuredHeight() : 0)\n"
+        "                    + (hasVal ? AndroidUtilities.dp(3) + valueTextView.getMeasuredHeight() + AndroidUtilities.dp(isMultiline ? 0 : 10) : AndroidUtilities.dp(10))\n"
+        "                    + (needDivider ? 1 : 0);\n"
+        "            int finalH = Math.max(minH, contentH);\n"
+        "            if (finalH != getMeasuredHeight()) {\n"
+        "                setMeasuredDimension(w, finalH);\n"
+        "            }\n"
+        "        } else {\n"
+        "            super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(height) + (needDivider ? 1 : 0), MeasureSpec.EXACTLY));\n"
+        "        }\n"
+        "    }\n\n"
+        "    @Override\n"
+        "    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {\n"
+        "        super.onLayout(changed, left, top, right, bottom);\n"
+        "        if (textView != null) {\n"
+        "            boolean hasVal = valueTextView != null && valueTextView.getVisibility() == VISIBLE && !TextUtils.isEmpty(valueTextView.getText());\n"
+        "            if (hasVal) {\n"
+        "                int tTop = Math.max(textView.getTop(), AndroidUtilities.dp(10));\n"
+        "                int vTop = tTop + textView.getMeasuredHeight() + AndroidUtilities.dp(3);\n"
+        "                int vLeft = valueTextView.getLeft();\n"
+        "                valueTextView.layout(vLeft, vTop, vLeft + valueTextView.getMeasuredWidth(), vTop + valueTextView.getMeasuredHeight());\n"
+        "            } else if (!colgramWrapTitle && !isMultiline) {\n"
+        "                int tH = textView.getMeasuredHeight();\n"
+        "                int tTop = Math.max(0, (getMeasuredHeight() - tH) / 2);\n"
+        "                int tLeft = textView.getLeft();\n"
+        "                textView.layout(tLeft, tTop, tLeft + textView.getMeasuredWidth(), tTop + tH);\n"
+        "            }\n"
+        "        }\n"
+        "    }"
+    )
+    _upgrade_or_patch(
         text_check_cell,
-        (
-            "    @Override\n"
-            "    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
-            "        if (isMultiline) {\n"
-            "            super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));\n"
-            "            if (getMeasuredHeight() < AndroidUtilities.dp(height) + (needDivider ? 1 : 0)) {\n"
-            "                setMeasuredDimension(getMeasuredWidth(), AndroidUtilities.dp(height) + (needDivider ? 1 : 0));\n"
-            "            }\n"
-            "        } else {\n"
-            "            super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(valueTextView.getVisibility() == VISIBLE ? 64 : height) + (needDivider ? 1 : 0), MeasureSpec.EXACTLY));\n"
-            "        }\n"
-            "    }"
-        ),
-        (
-            "    @Override\n"
-            "    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
-            "        // colgram-textcheck-dynamic-layout-v1\n"
-            "        int w = MeasureSpec.getSize(widthMeasureSpec);\n"
-            "        boolean hasVal = valueTextView != null && valueTextView.getVisibility() == VISIBLE;\n"
-            "        if (isMultiline || colgramWrapTitle || hasVal) {\n"
-            "            super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));\n"
-            "            int minH = AndroidUtilities.dp(hasVal ? 64 : height) + (needDivider ? 1 : 0);\n"
-            "            int contentH = AndroidUtilities.dp(10) + (textView != null ? textView.getMeasuredHeight() : 0)\n"
-            "                    + (hasVal ? AndroidUtilities.dp(3) + valueTextView.getMeasuredHeight() + AndroidUtilities.dp(isMultiline ? 0 : 10) : AndroidUtilities.dp(10))\n"
-            "                    + (needDivider ? 1 : 0);\n"
-            "            int finalH = Math.max(minH, contentH);\n"
-            "            if (finalH != getMeasuredHeight()) {\n"
-            "                setMeasuredDimension(w, finalH);\n"
-            "            }\n"
-            "        } else {\n"
-            "            super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(height) + (needDivider ? 1 : 0), MeasureSpec.EXACTLY));\n"
-            "        }\n"
-            "    }\n\n"
-            "    @Override\n"
-            "    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {\n"
-            "        super.onLayout(changed, left, top, right, bottom);\n"
-            "        if (valueTextView != null && valueTextView.getVisibility() == VISIBLE && textView != null) {\n"
-            "            int tTop = Math.max(textView.getTop(), AndroidUtilities.dp(10));\n"
-            "            int vTop = tTop + textView.getMeasuredHeight() + AndroidUtilities.dp(3);\n"
-            "            int vLeft = valueTextView.getLeft();\n"
-            "            valueTextView.layout(vLeft, vTop, vLeft + valueTextView.getMeasuredWidth(), vTop + valueTextView.getMeasuredHeight());\n"
-            "        }\n"
-            "    }"
-        ),
+        (_old_tcc_layout,),
+        _raw_tcc_layout,
+        _new_tcc_layout,
         "TextCheckCell.java dynamic vertical spacing",
         eol_patch_fn,
-        marker="// colgram-textcheck-dynamic-layout-v1",
     )
     _old_wrap_fn = (
         "    public void setColgramWrapTitle(boolean wrap) {\n"
@@ -740,6 +781,36 @@ def _patch_ui_cells_and_hud(repo_path: str, patch_file_fn, eol_patch_fn) -> None
         "        }\n"
         "        textView.setEllipsize(TextUtils.TruncateAt.END);"
     )
+    _tvc_core_v3 = (
+        "        boolean colgramHasValue = !TextUtils.isEmpty(valueTextView.getText());\n"
+        "        valueTextView.setVisibility(colgramHasValue ? VISIBLE : GONE);\n"
+        "        isMultiline = (multiline && colgramHasValue) || colgramWrapTitle;\n"
+        "        if (multiline) {\n"
+        "            valueTextView.setLines(0);\n"
+        "            valueTextView.setMaxLines(0);\n"
+        "            valueTextView.setSingleLine(false);\n"
+        "            valueTextView.setEllipsize(null);\n"
+        "            valueTextView.setPadding(0, 0, 0, AndroidUtilities.dp(11));\n"
+        "        } else {\n"
+        "            valueTextView.setLines(1);\n"
+        "            valueTextView.setMaxLines(1);\n"
+        "            valueTextView.setSingleLine(true);\n"
+        "            valueTextView.setEllipsize(TextUtils.TruncateAt.END);\n"
+        "            valueTextView.setPadding(0, 0, 0, colgramWrapTitle ? AndroidUtilities.dp(8) : 0);\n"
+        "        }\n"
+        "        if (colgramWrapTitle) {\n"
+        "            textView.setSingleLine(false);\n"
+        "            textView.setLines(0);\n"
+        "            textView.setMaxLines(2);\n"
+        "            textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);\n"
+        "        } else {\n"
+        "            textView.setSingleLine(true);\n"
+        "            textView.setLines(1);\n"
+        "            textView.setMaxLines(1);\n"
+        "            textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);\n"
+        "        }\n"
+        "        textView.setEllipsize(TextUtils.TruncateAt.END);"
+    )
     _tvc_prefix_check = (
         "        checkBox.setVisibility(View.VISIBLE);\n"
         "        checkBox.setChecked(checked, false);\n"
@@ -753,24 +824,41 @@ def _patch_ui_cells_and_hud(repo_path: str, patch_file_fn, eol_patch_fn) -> None
     )
     _upgrade_or_patch(
         text_check_cell,
-        (_tvc_prefix_check + _tvc_core_v1,),
+        (_tvc_prefix_check + _tvc_core_v1, _tvc_prefix_check + _tvc_core_v2),
         _tvc_prefix_check + _tvc_core_raw,
-        _tvc_prefix_check + _tvc_core_v2,
+        _tvc_prefix_check + _tvc_core_v3,
         "TextCheckCell.java setTextAndValueAndCheck wrap",
         eol_patch_fn,
     )
     _upgrade_or_patch(
         text_check_cell,
-        (_tvc_prefix_val + _tvc_core_v1,),
+        (_tvc_prefix_val + _tvc_core_v1, _tvc_prefix_val + _tvc_core_v2),
         _tvc_prefix_val + _tvc_core_raw,
-        _tvc_prefix_val + _tvc_core_v2,
+        _tvc_prefix_val + _tvc_core_v3,
         "TextCheckCell.java setTextAndValue wrap",
         eol_patch_fn,
     )
-    _eol_replace(
+    _old_tcc_divider = (
+        "                if (imageView != null) {\n"
+        "                    canvas.drawLine(LocaleController.isRTL ? 0 : AndroidUtilities.dp(padding), getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? AndroidUtilities.dp(padding) : 0), getMeasuredHeight() - 1, dividerPaint);\n"
+        "                }"
+    )
+    _raw_tcc_divider = (
+        "                if (imageView != null) {\n"
+        "                    canvas.drawLine(LocaleController.isRTL ? 0 : padding, getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? padding : 0), getMeasuredHeight() - 1, dividerPaint);\n"
+        "                }"
+    )
+    _new_tcc_divider = (
+        "                if (imageView != null) {\n"
+        "                    int divLeft = imageView.getVisibility() == VISIBLE ? AndroidUtilities.dp(62) : AndroidUtilities.dp(padding);\n"
+        "                    canvas.drawLine(LocaleController.isRTL ? 0 : divLeft, getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? divLeft : 0), getMeasuredHeight() - 1, dividerPaint);\n"
+        "                }"
+    )
+    _upgrade_or_patch(
         text_check_cell,
-        "                if (imageView != null) {\n                    canvas.drawLine(LocaleController.isRTL ? 0 : padding, getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? padding : 0), getMeasuredHeight() - 1, dividerPaint);\n                }",
-        "                if (imageView != null) {\n                    canvas.drawLine(LocaleController.isRTL ? 0 : AndroidUtilities.dp(padding), getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? AndroidUtilities.dp(padding) : 0), getMeasuredHeight() - 1, dividerPaint);\n                }",
+        (_old_tcc_divider,),
+        _raw_tcc_divider,
+        _new_tcc_divider,
         "TextCheckCell.java onDraw dp(padding) divider",
         eol_patch_fn,
     )

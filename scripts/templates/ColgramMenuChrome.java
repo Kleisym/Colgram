@@ -76,8 +76,12 @@ public final class ColgramMenuChrome {
     }
 
     public static void applyCheckIcon(TextCheckCell cell, int iconColor, int iconRes) {
+        applyCheckIcon(cell, iconColor, iconRes, false);
+    }
+
+    public static void applyCheckIcon(TextCheckCell cell, int iconColor, int iconRes, boolean wrapTitle) {
         if (cell == null) return;
-        cell.setColgramWrapTitle(true);
+        cell.setColgramWrapTitle(wrapTitle);
         cell.setColorfullIcon(iconColor, iconRes);
         attachSpringPress(cell);
     }
@@ -433,7 +437,7 @@ public final class ColgramMenuChrome {
                     RecyclerView.LayoutParams.MATCH_PARENT,
                     RecyclerView.LayoutParams.WRAP_CONTENT
             ));
-            setPadding(dp(14), dp(10), dp(14), dp(8));
+            setPadding(dp(12), dp(10), dp(12), dp(8));
 
             waveCrestPaint.setStyle(Paint.Style.STROKE);
             waveCrestPaint.setStrokeWidth(Math.max(1f, dp(1.0f)));

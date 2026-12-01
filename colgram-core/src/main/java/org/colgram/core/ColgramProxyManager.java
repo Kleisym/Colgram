@@ -238,6 +238,9 @@ public class ColgramProxyManager {
     private static final ExecutorService executor = newBgPool(6, "colgram-proxy");
     /** Bounded feed concurrency (6 threads) prevents LTE modem spikes while finishing live feeds in <2s. */
     private static final ExecutorService sourceFetchers = newBgPool(6, "colgram-feed");
+    /** Dedicated strict-L3 cold-start pools so harvest/probe NEVER queue behind catalog sweeps. */
+    private static final ExecutorService l3FeedFetchers = newBgPool(6, "colgram-l3-feed");
+    private static final ExecutorService l3RelayProbers = newBgPool(20, "colgram-l3-probe");
     // Separate from the background pool: allows up to 10 concurrent TCP slots for fast 4G/LTE discovery.
     private static final int SELECTION_TCP_PARALLEL = 10;
     private static final int CELLULAR_TCP_PARALLEL = 10;
@@ -446,14 +449,10 @@ public class ColgramProxyManager {
         "https://zakky8.github.io/mtproto-proxy-pro/proxies.json",
     };
     private static final String[] PROXY_SOURCES_SOCKS = {
-        "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text&timeout=5000",
-        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all",
+        "https://fastly.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
+        "https://gcore.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
         "https://fastly.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/socks5.txt",
         "https://gcore.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
-        "https://proxylist.geonode.com/api/proxy-list?protocols=socks5&limit=80&page=1&sort_by=lastChecked&sort_type=desc",
-        "https://gcore.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-        "https://api.openproxylist.xyz/socks5.txt",
-        "https://proxyspace.pro/socks5.txt",
         "https://fastly.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
         "https://fastly.jsdelivr.net/gh/ErcinDedeoglu/proxies@main/proxies/socks5.txt",
         "https://gcore.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/socks5.txt",
@@ -462,6 +461,11 @@ public class ColgramProxyManager {
         "https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
         "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
         "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/socks5/data.txt",
+        "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text&timeout=5000",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all",
+        "https://proxylist.geonode.com/api/proxy-list?protocols=socks5&limit=80&page=1&sort_by=lastChecked&sort_type=desc",
+        "https://api.openproxylist.xyz/socks5.txt",
+        "https://proxyspace.pro/socks5.txt",
         "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
     };
 
@@ -938,6 +942,10 @@ public class ColgramProxyManager {
         directRouteCheckedAt = 0L;
         localRouteUnavailableUntil = 0L;
         if (networkSwitched) {
+            l3RelayRound = 0;
+            l3ZeroRelayStreak = 0;
+            lastL3RelayRefreshAt = 0L;
+            l3FirstWinnerSignaled.set(false);
             ColgramDpiBypass.closeAllActiveSessions();
             ColgramDohResolver.prefetchCriticalHosts();
         }
@@ -1000,6 +1008,12 @@ public class ColgramProxyManager {
             initVerifiedPool();
             populateSharedConfigProxies();
             sweepFast(null);
+        }
+        if (ColgramDpiBypass.isCellularNetwork() && !ColgramConfig.isWarpEnabled()) {
+            if (!ColgramConfig.isBuiltinProxyEnabled()) {
+                initVerifiedPool();
+            }
+            executor.execute(ColgramProxyManager::fastProbeCachedRelaysForL3);
         }
 
         // Optional source discovery waits until the first screen and cached route are ready, and skips
@@ -2901,6 +2915,49 @@ public class ColgramProxyManager {
         });
     }
 
+    private static final java.util.Set<String> provenRelayKeys =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+
+    /** Immediately persists a relay that has actually carried live Telegram traffic. */
+    public static void rememberProvenL3Relay(ColgramProxyChain.Relay relay) {
+        if (relay == null || relay.host == null || relay.host.isEmpty() || relay.port <= 0) return;
+        String k = (relay.socks ? "S|" : "H|") + relay.host + "|" + relay.port;
+        provenRelayKeys.add(k);
+        deadRelayUntil.remove(relay.host + ":" + relay.port);
+        relay.dead = false;
+        if (relay.rttMs < 0) relay.rttMs = 300;
+        synchronized (relayPool) {
+            if (!relayPool.contains(relay) && relayPool.size() < MAX_RELAYS) {
+                relayPool.add(relay);
+            }
+        }
+        final Context ctx = appContext;
+        if (ctx != null) {
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(PROXY_PREFS, Context.MODE_PRIVATE);
+                java.util.LinkedHashMap<String, String> lines = new java.util.LinkedHashMap<>();
+                lines.put(k, k + "|" + Math.max(1, relay.rttMs) + "|1|1");
+                String prev = prefs.getString(KEY_REMEMBERED_RELAYS, "");
+                if (prev != null && !prev.isEmpty()) {
+                    for (String row : prev.split("\n")) {
+                        String[] p = row.split("\\|", 6);
+                        if (p.length >= 3) {
+                            String rk = p[0] + "|" + p[1] + "|" + p[2];
+                            lines.putIfAbsent(rk, row);
+                        }
+                        if (lines.size() >= MAX_REMEMBERED_RELAYS) break;
+                    }
+                }
+                StringBuilder sb = new StringBuilder();
+                for (String row : lines.values()) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(row);
+                }
+                prefs.edit().putString(KEY_REMEMBERED_RELAYS, sb.toString()).apply();
+            } catch (Throwable ignored) {}
+        }
+    }
+
     /** Persist up to 40 reachable SOCKS5/HTTP relays so Wi-Fi -> strict-L3 LTE transitions keep warm relays. */
     private static void rememberRelays() {
         final Context ctx = appContext;
@@ -2914,9 +2971,16 @@ public class ColgramProxyManager {
                 synchronized (relayPool) {
                     relaySnap = new ArrayList<>(relayPool);
                 }
-                relaySnap.sort((a, b) -> Integer.compare(
-                        a != null && a.rttMs >= 0 ? a.rttMs : Integer.MAX_VALUE,
-                        b != null && b.rttMs >= 0 ? b.rttMs : Integer.MAX_VALUE));
+                relaySnap.sort((a, b) -> {
+                    String ka = a != null ? ((a.socks ? "S|" : "H|") + a.host + "|" + a.port) : "";
+                    String kb = b != null ? ((b.socks ? "S|" : "H|") + b.host + "|" + b.port) : "";
+                    boolean pa = provenRelayKeys.contains(ka);
+                    boolean pb = provenRelayKeys.contains(kb);
+                    if (pa != pb) return pa ? -1 : 1;
+                    return Integer.compare(
+                            a != null && a.rttMs >= 0 ? a.rttMs : Integer.MAX_VALUE,
+                            b != null && b.rttMs >= 0 ? b.rttMs : Integer.MAX_VALUE);
+                });
                 for (ColgramProxyChain.Relay r : relaySnap) {
                     if (r == null || r.dead || r.rttMs < 0 || r.host == null || r.host.isEmpty() || r.port <= 0) {
                         continue;
@@ -2976,7 +3040,6 @@ public class ColgramProxyManager {
             SharedPreferences prefs = ctx.getSharedPreferences(PROXY_PREFS, Context.MODE_PRIVATE);
             String relayBlob = prefs.getString(KEY_REMEMBERED_RELAYS, "");
             if (relayBlob != null && !relayBlob.isEmpty()) {
-                long staleBefore = SystemClock.elapsedRealtime() - REMEMBERED_VALID_MS;
                 int loadedRelays = 0;
                 for (String line : relayBlob.split("\n")) {
                     if (loadedRelays >= MAX_REMEMBERED_RELAYS) break;
@@ -2986,42 +3049,26 @@ public class ColgramProxyManager {
                         boolean socks = "S".equals(parts[0]);
                         String host = parts[1];
                         int port = Integer.parseInt(parts[2]);
-                        int rtt = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
-                        boolean connectOk = parts.length >= 5
-                                ? "1".equals(parts[4])
-                                : (rtt >= 0);
-                        boolean greetedOk = parts.length >= 6
-                                ? "1".equals(parts[5])
-                                : (connectOk || rtt >= 0);
                         if (host == null || host.isEmpty() || port <= 0) continue;
                         loadedRelays++;
+                        // Always restore cached relays as unprobed at boot so stale relays never spoof
+                        // getReachableRelays() or waste cold-start timeouts before fastProbeCachedRelaysForL3().
                         if (socks) {
                             ProxyItem p = new ProxyItem(host, port, "", 0);
-                            p.tcpMs = rtt;
+                            p.tcpMs = -1;
                             p.catalogPinnedAddress = host;
-                            p.socksConnectOk = connectOk;
-                            p.socksGreetedOk = greetedOk;
+                            p.socksConnectOk = false;
+                            p.socksGreetedOk = false;
                             p.isAvailable = false;
-                            p.lastCheckAt = staleBefore;
+                            p.lastCheckAt = 0L;
                             addCandidate(p);
-                            if (rtt >= 0) {
-                                ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay(host, port, true, "", "");
-                                relay.rttMs = connectOk ? rtt : (rtt + TIER2_RELAY_RTT_OFFSET_MS);
-                                relay.dead = false;
-                                synchronized (relayPool) {
-                                    if (relayPool.size() < MAX_RELAYS && !relayPool.contains(relay)) {
-                                        relayPool.add(relay);
-                                    }
-                                }
-                            }
-                        } else {
-                            ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay(host, port, false, "", "");
-                            relay.rttMs = rtt;
-                            relay.dead = false;
-                            synchronized (relayPool) {
-                                if (relayPool.size() < MAX_RELAYS && !relayPool.contains(relay)) {
-                                    relayPool.add(relay);
-                                }
+                        }
+                        ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay(host, port, socks, "", "");
+                        relay.rttMs = -1;
+                        relay.dead = false;
+                        synchronized (relayPool) {
+                            if (relayPool.size() < MAX_RELAYS && !relayPool.contains(relay)) {
+                                relayPool.add(relay);
                             }
                         }
                     } catch (Throwable ignored) {}
@@ -3871,88 +3918,174 @@ public static void reportProxyFailure() {
     }
 
     /**
-     * Pull tunnel lists and keep the ones that answer from here. A relay is only useful if this
-     * machine can open a socket to it, so each candidate gets one 1.2 s TCP check before it is
-     * kept; whether it can then reach a blocked node is discovered per chain, in pickRelay.
+     * Pull tunnel lists and stream-probe them on dedicated L3 workers so the very first verified
+     * relay is published in <2-3s without waiting for slow/stalled feeds to finish.
      */
     private static void harvestRelays() {
-        final List<List<ColgramProxyChain.Relay>> foundBySource = new ArrayList<>();
-        final List<Runnable> tasks = new ArrayList<>();
-        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_HTTP.length, MAX_STARTUP_RELAY_FEEDS, sourceRound)) {
-            final String feed = RELAY_SOURCES_HTTP[index];
-            final List<ColgramProxyChain.Relay> source = new ArrayList<>();
-            foundBySource.add(source);
-            tasks.add(() -> collectRelayFeed(feed, false, source));
-        }
-        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_SOCKS.length, MAX_STARTUP_RELAY_FEEDS, sourceRound)) {
-            final String feed = RELAY_SOURCES_SOCKS[index];
-            final List<ColgramProxyChain.Relay> source = new ArrayList<>();
-            foundBySource.add(source);
-            tasks.add(() -> collectRelayFeed(feed, true, source));
-        }
-        runSourceFetchTasks(tasks, "relay feed");
-        for (int i = 0; i < foundBySource.size(); i++) {
-            List<ColgramProxyChain.Relay> source = foundBySource.get(i);
-            synchronized (source) {
-                foundBySource.set(i, new ArrayList<>(source));
-            }
-        }
-        final List<ColgramProxyChain.Relay> found = new ArrayList<>();
-        for (int offset = 0; found.size() < MAX_RELAYS; offset++) {
-            boolean foundAtOffset = false;
-            for (List<ColgramProxyChain.Relay> source : foundBySource) {
-                if (offset >= source.size()) continue;
-                foundAtOffset = true;
-                ColgramProxyChain.Relay candidate = source.get(offset);
-                if (!found.contains(candidate)) found.add(candidate);
-                if (found.size() >= MAX_RELAYS) break;
-            }
-            if (!foundAtOffset) break;
-        }
-        final List<ColgramProxyChain.Relay> snapshot;
+        final List<ColgramProxyChain.Relay> existingUnprobed = new ArrayList<>();
         synchronized (relayPool) {
             for (int i = relayPool.size() - 1; i >= 0; i--) {
                 ColgramProxyChain.Relay existing = relayPool.get(i);
                 if (existing == null || existing.dead || isRelayDead(existing.host, existing.port)) {
                     relayPool.remove(i);
+                } else if (existing.rttMs < 0) {
+                    existingUnprobed.add(existing);
                 }
             }
-            for (ColgramProxyChain.Relay relay : found) {
-                if (relayPool.size() >= MAX_RELAYS) break;
-                if (!isRelayDead(relay.host, relay.port) && !relayPool.contains(relay)) {
-                    relayPool.add(relay);
+            if (relayPool.size() >= MAX_RELAYS) {
+                for (int i = relayPool.size() - 1; i >= 0 && relayPool.size() >= MAX_RELAYS; i--) {
+                    ColgramProxyChain.Relay existing = relayPool.get(i);
+                    if (existing != null && existing.rttMs < 0) {
+                        relayPool.remove(i);
+                    }
                 }
             }
-            snapshot = new ArrayList<>(relayPool);
         }
-        int pendingChecks = 0;
-        for (ColgramProxyChain.Relay relay : snapshot) {
-            if (relay.rttMs < 0) pendingChecks++;
+
+        final int waveRound = sourceRound + l3RelayRound;
+        sourceRound++;
+        l3RelayRound++;
+
+        final List<String> feedUrls = new ArrayList<>();
+        final List<Boolean> feedIsSocks = new ArrayList<>();
+        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_SOCKS.length, MAX_STARTUP_RELAY_FEEDS, waveRound)) {
+            feedUrls.add(RELAY_SOURCES_SOCKS[index]);
+            feedIsSocks.add(Boolean.TRUE);
         }
-        if (pendingChecks == 0) {
+        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_HTTP.length, MAX_STARTUP_RELAY_FEEDS, waveRound)) {
+            feedUrls.add(RELAY_SOURCES_HTTP[index]);
+            feedIsSocks.add(Boolean.FALSE);
+        }
+
+        final java.util.Set<String> seenCandidates =
+                java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+        final java.util.concurrent.atomic.AtomicInteger probedCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger liveFound = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger activeTasks =
+                new java.util.concurrent.atomic.AtomicInteger(existingUnprobed.size() + feedUrls.size());
+        final java.util.concurrent.CountDownLatch waveGate = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicBoolean discoveryFinishedFired =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        if (activeTasks.get() == 0) {
             relayDiscoveryFinished();
             return;
         }
-        final java.util.concurrent.atomic.AtomicInteger relayChecksRemaining =
-                new java.util.concurrent.atomic.AtomicInteger(pendingChecks);
-        for (final ColgramProxyChain.Relay relay : snapshot) {
-            if (relay.rttMs >= 0) continue;
-            sweeper.execute(() -> {
+
+        for (final ColgramProxyChain.Relay relay : existingUnprobed) {
+            seenCandidates.add(relay.key());
+            l3RelayProbers.execute(() -> {
                 try {
-                    int rtt = probeRelayProtocol(relay, relay.socks ? 1500 : 2200);
-                    relay.rttMs = rtt;
-                    relay.dead = rtt < 0;
+                    if (liveFound.get() >= 4) return;
+                    int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                    recordL3HarvestProbeOutcome(relay, rtt, liveFound, waveGate);
                 } finally {
-                    if (relayChecksRemaining.decrementAndGet() == 0) relayDiscoveryFinished();
+                    finishL3HarvestTask(activeTasks, waveGate, discoveryFinishedFired);
                 }
             });
+        }
+
+        for (int i = 0; i < feedUrls.size(); i++) {
+            final String feedUrl = feedUrls.get(i);
+            final boolean isSocks = Boolean.TRUE.equals(feedIsSocks.get(i));
+            l3FeedFetchers.execute(() -> {
+                try {
+                    if (liveFound.get() >= 4) return;
+                    List<ColgramProxyChain.Relay> source = new ArrayList<>();
+                    collectRelayFeed(feedUrl, isSocks, source);
+                    for (final ColgramProxyChain.Relay relay : source) {
+                        if (liveFound.get() >= 4) break;
+                        if (relay == null || isRelayDead(relay.host, relay.port)) continue;
+                        if (!seenCandidates.add(relay.key())) continue;
+                        if (probedCount.incrementAndGet() > 80) break;
+                        activeTasks.incrementAndGet();
+                        l3RelayProbers.execute(() -> {
+                            try {
+                                if (liveFound.get() >= 4) return;
+                                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                                recordL3HarvestProbeOutcome(relay, rtt, liveFound, waveGate);
+                            } finally {
+                                finishL3HarvestTask(activeTasks, waveGate, discoveryFinishedFired);
+                            }
+                        });
+                    }
+                } finally {
+                    finishL3HarvestTask(activeTasks, waveGate, discoveryFinishedFired);
+                }
+            });
+        }
+
+        try {
+            waveGate.await(3_500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        if (liveFound.get() > 0 || getRelayCount() > 0) {
+            l3ZeroRelayStreak = 0;
+        } else {
+            l3ZeroRelayStreak++;
+        }
+        if (liveFound.get() > 0 && discoveryFinishedFired.compareAndSet(false, true)) {
+            relayDiscoveryFinished();
+        }
+    }
+
+    private static void recordL3HarvestProbeOutcome(
+            ColgramProxyChain.Relay relay,
+            int rtt,
+            java.util.concurrent.atomic.AtomicInteger liveFound,
+            java.util.concurrent.CountDownLatch waveGate) {
+        relay.rttMs = rtt;
+        relay.dead = rtt < 0;
+        if (rtt >= 0) {
+            synchronized (relayPool) {
+                if (!relayPool.contains(relay)) {
+                    if (relayPool.size() >= MAX_RELAYS) {
+                        for (int i = relayPool.size() - 1; i >= 0; i--) {
+                            ColgramProxyChain.Relay old = relayPool.get(i);
+                            if (old == null || old.dead || old.rttMs < 0) {
+                                relayPool.remove(i);
+                                break;
+                            }
+                        }
+                    }
+                    if (relayPool.size() < MAX_RELAYS) {
+                        relayPool.add(relay);
+                    }
+                }
+            }
+            if (liveFound.incrementAndGet() >= 4) {
+                waveGate.countDown();
+            }
+            onL3RelayVerifiedLive(relay, true);
+        } else {
+            markRelayDead(relay.host, relay.port);
+        }
+    }
+
+    private static void finishL3HarvestTask(
+            java.util.concurrent.atomic.AtomicInteger activeTasks,
+            java.util.concurrent.CountDownLatch waveGate,
+            java.util.concurrent.atomic.AtomicBoolean discoveryFinishedFired) {
+        if (activeTasks.decrementAndGet() == 0) {
+            waveGate.countDown();
+            if (discoveryFinishedFired.compareAndSet(false, true)) {
+                relayDiscoveryFinished();
+            }
         }
     }
 
     private static void collectRelayFeed(String url, boolean socks, List<ColgramProxyChain.Relay> found) {
         try {
+            String body;
+            try {
+                body = httpGetL3Fast(url, 2_200);
+            } catch (IOException fastErr) {
+                if (ColgramDpiBypass.isStrictL3WhitelistDetected()) throw fastErr;
+                body = httpGet(url);
+            }
             List<ColgramProxyChain.Relay> source = new ArrayList<>();
-            collectRelays(httpGet(url), socks, source, url.contains("/zloi-user/hideip.me/"));
+            collectRelays(body, socks, source, url.contains("/zloi-user/hideip.me/"));
             synchronized (found) {
                 found.addAll(source);
             }
@@ -3967,11 +4100,13 @@ public static void reportProxyFailure() {
         // the relays for a real Telegram route; the earlier feed sweep may have raced these checks
         // and marked every blocked candidate dead before a single relay had a verdict.
         rememberRelays();
-        mainHandler.post(() -> {
-            startProber();
-            publishPoolToStock();
-            sweepFast(null);
-        });
+        if (mainHandler != null) {
+            mainHandler.post(() -> {
+                startProber();
+                publishPoolToStock();
+                sweepFast(null);
+            });
+        }
         scheduler.schedule(ColgramProxyManager::probeRelayFallbacks, 5, TimeUnit.SECONDS);
     }
 
@@ -4130,7 +4265,7 @@ public static void reportProxyFailure() {
                 }
             }
             if (!duplicate) out.add(new ColgramProxyChain.Relay(endpoint.host, endpoint.port, socks));
-            if (out.size() >= MAX_RELAYS * 2) return;
+            if (out.size() >= MAX_RELAYS * 3) return;
         }
     }
 
@@ -4284,6 +4419,20 @@ public static void reportProxyFailure() {
         }
     }
 
+    /** Fast cold-start L3 feed fetcher with bounded per-feed connect/read budget (never stalls 6-8s). */
+    private static String httpGetL3Fast(String sourceUrl, int budgetMs) throws IOException {
+        java.net.URL url = new java.net.URL(sourceUrl);
+        if (!"https".equals(url.getProtocol()) || url.getUserInfo() != null) {
+            throw new IOException("expected an HTTPS source");
+        }
+        int bounded = Math.max(1_200, budgetMs);
+        try {
+            String desyncBody = httpGetViaNativeMultiSplit(url, bounded);
+            if (desyncBody != null) return desyncBody;
+        } catch (IOException ignored) {}
+        return httpGetOnce(url, java.net.Proxy.NO_PROXY, true, bounded);
+    }
+
     /**
      * Native {@code MODE_MULTI_SPLIT_SNI} + DoH IP fetch so packet-level SNI split bypasses
      * OkHttp's plain-socket limitation ({@code createSocket(Socket, ...)} never opens {@code NativeSocket}).
@@ -4306,25 +4455,27 @@ public static void reportProxyFailure() {
         android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
         ColgramNativeDesync.FdProtector fdProt = sysVpn != null ? sysVpn::protect : null;
         ColgramDohResolver.SocketProtector sockProt = sysVpn != null ? sysVpn::protect : null;
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(4_000, budgetMs));
+        boolean fastMode = budgetMs <= 2_800;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1_200, budgetMs));
         IOException lastErr = null;
         int triedIps = 0;
+        int maxIps = fastMode ? 2 : 3;
         for (java.net.InetAddress addr : addrs) {
             if (addr == null) continue;
             if (addr instanceof java.net.Inet6Address && !allowV6) continue;
-            if (triedIps++ >= 3) break;
+            if (triedIps++ >= maxIps) break;
             String ip = addr.getHostAddress();
-            int remainingMs = (int) Math.max(1_500L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
-            if (remainingMs <= 1_500 && triedIps > 1) break;
-            String[] sniTrials = (triedIps == 1) ? new String[]{host, "vk.com"} : new String[]{host};
+            int remainingMs = (int) Math.max(800L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+            if (remainingMs <= 900 && triedIps > 1) break;
+            String[] sniTrials = (!fastMode && triedIps == 1) ? new String[]{host, "vk.com"} : new String[]{host};
             for (String sni : sniTrials) {
-                int stepRemMs = (int) Math.max(1_400L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+                int stepRemMs = (int) Math.max(800L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
                 javax.net.ssl.SSLSocket ssl = null;
                 Socket base = null;
                 try {
                     if (nativeAvailable) {
                         ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
-                                ip, port, Math.min(stepRemMs, 3_000), 0, 0, fdProt);
+                                ip, port, Math.min(stepRemMs, fastMode ? 1_600 : 3_000), 0, 0, fdProt);
                         base = ColgramNativeDesync.wrapForFirstTlsHello(
                                 ns, ColgramNativeDesync.MODE_MULTI_SPLIT_SNI, 0,
                                 true, true, ColgramDpiBypass.isCellularNetwork(), 0);
@@ -4342,7 +4493,7 @@ public static void reportProxyFailure() {
                         ssl.setSSLParameters(params);
                     } catch (Throwable ignored) {}
                     ssl.setTcpNoDelay(true);
-                    ssl.setSoTimeout(Math.max(2_000, Math.min(stepRemMs, 3_500)));
+                    ssl.setSoTimeout(Math.max(900, Math.min(stepRemMs, fastMode ? 1_800 : 3_500)));
                     ssl.startHandshake();
                     if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.getSession())) {
                         throw new IOException("TLS hostname mismatch for " + host);
@@ -4457,7 +4608,7 @@ public static void reportProxyFailure() {
 
     private static String httpGetOnce(java.net.URL url, java.net.Proxy proxy,
                                       boolean useSniSplit, int budgetMs) throws IOException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(4_000, budgetMs));
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1_200, budgetMs));
         final String host = url.getHost();
         java.net.URL targetUrl = url;
         String pinnedIp = null;
@@ -4489,7 +4640,8 @@ public static void reportProxyFailure() {
                 (javax.net.ssl.HttpsURLConnection) targetUrl.openConnection(proxy);
         try {
             connection.setInstanceFollowRedirects(false);
-            int timeoutMs = Math.max(4_500, Math.min(budgetMs,
+            int timeoutFloorMs = budgetMs <= 2_800 ? 1_200 : 4_500;
+            int timeoutMs = Math.max(timeoutFloorMs, Math.min(budgetMs,
                     ColgramDpiBypass.isCellularNetwork() ? SOURCE_IO_TIMEOUT_MS + 4_500 : SOURCE_IO_TIMEOUT_MS + 2_000));
             connection.setConnectTimeout(timeoutMs);
             connection.setReadTimeout(timeoutMs);
@@ -4669,6 +4821,10 @@ public static void reportProxyFailure() {
                 int ver = ColgramSocks5Codec.readByte(in);
                 int method = ColgramSocks5Codec.readByte(in);
                 if (ver != 5 || method != 0) return -1;
+                if (!ColgramSocks5Codec.requestDomainConnectAfterAuth(
+                        out, in, "kws2.web.telegram.org", 443)) {
+                    return -1;
+                }
             } else {
                 ColgramSocks5Codec.writeHttpConnectSegmented(
                         out, "kws2.web.telegram.org", 443, relay.username, relay.password);
@@ -7071,6 +7227,10 @@ public static void reportProxyFailure() {
     private static final int TIER2_RELAY_RTT_OFFSET_MS = 600;
     private static volatile long lastL3RelayRefreshAt = 0L;
     private static volatile long lastEmergencyWarpProbeAt = 0L;
+    private static volatile int l3RelayRound = 0;
+    private static volatile int l3ZeroRelayStreak = 0;
+    private static final java.util.concurrent.atomic.AtomicBoolean l3FirstWinnerSignaled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final java.util.Map<String, Long> deadRelayUntil =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -7268,6 +7428,33 @@ public static void reportProxyFailure() {
         });
     }
 
+    private static void onL3RelayVerifiedLive(ColgramProxyChain.Relay relay, boolean fromFastWave) {
+        if (relay == null || relay.dead || relay.rttMs < 0) return;
+        l3ZeroRelayStreak = 0;
+        deadRelayUntil.remove(relayDeathKey(relay.host, relay.port));
+        ColgramDpiBypass.notifyL3RelayReady();
+        ColgramDpiBypass.clearTransientCooldowns();
+        if (l3FirstWinnerSignaled.compareAndSet(false, true)) {
+            Log.i(TAG, "L3 first live relay ready (" + (fromFastWave ? "harvest" : "cache")
+                    + "): " + relay.host + ":" + relay.port + " rtt=" + relay.rttMs + "ms");
+            rememberRelays();
+            if (appContext != null && mainHandler != null) {
+                if (ColgramDpiBypass.isStrictL3WhitelistDetected() && !isTelegramConnected()) {
+                    executor.execute(() -> tgnetSoftResume("l3-first-relay-ready"));
+                }
+                mainHandler.post(ColgramProxyManager::publishPoolToStock);
+            }
+        }
+    }
+
+    static long l3RelayRefreshCooldownMs() {
+        int streak = l3ZeroRelayStreak;
+        if (streak <= 0) return 3_000L;
+        if (streak == 1) return 8_000L;
+        if (streak == 2) return 20_000L;
+        return L3_RELAY_REFRESH_COOLDOWN_MS;
+    }
+
     /**
      * Immediately warms the SOCKS5/relay pool (non-overlapping, rate-limited) when a mobile
      * tower is confirmed to L3-drop Telegram SYNs and no reachable Layer-2 relays exist yet.
@@ -7284,8 +7471,9 @@ public static void reportProxyFailure() {
         } catch (Throwable ignored) {
             now = System.currentTimeMillis();
         }
-        if (lastL3RelayRefreshAt > 0L && now - lastL3RelayRefreshAt < L3_RELAY_REFRESH_COOLDOWN_MS) return;
+        if (lastL3RelayRefreshAt > 0L && now - lastL3RelayRefreshAt < l3RelayRefreshCooldownMs()) return;
         lastL3RelayRefreshAt = now;
+        l3FirstWinnerSignaled.set(false);
         fastProbeCachedRelaysForL3();
         if (backgroundProxySelection == null && !isInAutoCatalogCooldown()) {
             lastHealthyCatalogCheckAtMs = 0L;
@@ -7312,21 +7500,31 @@ public static void reportProxyFailure() {
                 if (isRelayDead(p.address, p.port)) continue;
                 if (p.socksGreetedOk && p.socksConnectOk) continue;
                 socksTargets.add(p);
-                if (socksTargets.size() >= 12) break;
+                if (socksTargets.size() >= 24) break;
             }
         }
         for (final ProxyItem item : socksTargets) {
-            sweeper.execute(() -> {
+            l3RelayProbers.execute(() -> {
                 SelectionTcpResult res = probePublicCandidateTcp(item);
                 if (res == null) return;
                 item.catalogPinnedAddress = res.address;
                 item.tcpMs = res.rtt;
-                item.tcpCheckedAt = SystemClock.elapsedRealtime();
+                try {
+                    item.tcpCheckedAt = SystemClock.elapsedRealtime();
+                } catch (Throwable ignored) {
+                    item.tcpCheckedAt = System.currentTimeMillis();
+                }
                 item.socksGreetedOk = res.greeted;
                 item.socksConnectOk = res.ready;
                 if (res.greeted) {
                     Log.i(TAG, "L3 fast-probe relay ready: " + res.address + ":" + item.port
                             + " connect=" + res.ready + " rtt=" + res.rtt + "ms");
+                }
+                if (res.ready) {
+                    ColgramProxyChain.Relay live = buildRelayFromCatalogItem(item, 0);
+                    if (live != null) {
+                        onL3RelayVerifiedLive(live, false);
+                    }
                 }
             });
         }
@@ -7336,16 +7534,26 @@ public static void reportProxyFailure() {
         }
         for (final ColgramProxyChain.Relay relay : relaySnap) {
             if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
-            sweeper.execute(() -> {
-                int rtt = probeRelayProtocol(relay, relay.socks ? 1500 : 2200);
+            l3RelayProbers.execute(() -> {
+                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
                 relay.rttMs = rtt;
                 relay.dead = rtt < 0;
+                if (rtt >= 0) {
+                    onL3RelayVerifiedLive(relay, false);
+                } else {
+                    markRelayDead(relay.host, relay.port);
+                }
             });
         }
     }
 
     static void clearPoolsForTest() {
         deadRelayUntil.clear();
+        provenRelayKeys.clear();
+        l3RelayRound = 0;
+        l3ZeroRelayStreak = 0;
+        lastL3RelayRefreshAt = 0L;
+        l3FirstWinnerSignaled.set(false);
         synchronized (relayPool) {
             relayPool.clear();
         }

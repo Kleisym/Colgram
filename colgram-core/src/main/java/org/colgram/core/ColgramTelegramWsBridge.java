@@ -1787,7 +1787,7 @@ public final class ColgramTelegramWsBridge {
         if (rawOut == null || rawOut instanceof BufferedOutputStream) {
             return rawOut;
         }
-        return new BufferedOutputStream(rawOut, 16384);
+        return new BufferedOutputStream(rawOut, 32768);
     }
 
     /**

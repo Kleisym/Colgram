@@ -190,6 +190,13 @@ final class ColgramSocks5Codec {
         if (ipv6 != null) {
             return requestConnect(output, input::read, ipv6, port);
         }
+        return requestDomainConnectAfterAuth(output, input, cleanHost, port);
+    }
+
+    /** Sends segmented SOCKS5 CONNECT (ATYP=0x03 domain) after method greeting/auth has succeeded. */
+    static boolean requestDomainConnectAfterAuth(OutputStream output, InputStream input,
+                                                 String cleanHost, int port) throws IOException {
+        if (cleanHost == null || cleanHost.isEmpty() || port < 1 || port > 65535) return false;
         byte[] hostBytes = cleanHost.getBytes("UTF-8");
         if (hostBytes.length == 0 || hostBytes.length > 255) return false;
         byte[] req = new byte[5 + hostBytes.length + 2];

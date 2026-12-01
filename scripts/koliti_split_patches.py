@@ -941,11 +941,6 @@ def _configure_proxy_list_telemetry(repo_path: str, eol_patch_fn) -> None:
             ),
         ),
         (
-            "ProxyListActivity VIEW_TYPE_COLGRAM_TELEMETRY create",
-            "                case VIEW_TYPE_COLGRAM_HERO:\n                    view = new ColgramMenuChrome.HeroBannerCell(mContext);\n                    break;",
-            "                case VIEW_TYPE_COLGRAM_HERO:\n                    view = new ColgramMenuChrome.HeroBannerCell(mContext);\n                    break;\n                case VIEW_TYPE_COLGRAM_TELEMETRY:\n                    view = new ColgramUiKit.LiveTelemetryCardView(mContext);\n                    break;",
-        ),
-        (
             "ProxyListActivity colgramTelemetryRow itemId",
             "            if (position == colgramHeroRow) {\n                return -24;",
             "            if (position == colgramHeroRow) {\n                return -24;\n            } else if (position == colgramTelemetryRow) {\n                return -26;",
@@ -955,6 +950,17 @@ def _configure_proxy_list_telemetry(repo_path: str, eol_patch_fn) -> None:
             "            if (position == colgramHeroRow) {\n                return VIEW_TYPE_COLGRAM_HERO;",
             "            if (position == colgramHeroRow) {\n                return VIEW_TYPE_COLGRAM_HERO;\n            } else if (position == colgramTelemetryRow) {\n                return VIEW_TYPE_COLGRAM_TELEMETRY;",
         ),
+    )
+    _apply_first_matching_eol(
+        proxy_path,
+        (
+            "                case VIEW_TYPE_COLGRAM_HERO:\n                    view = new ColgramMenuChrome.HeroBannerCell(mContext);\n                    view.setTag(RecyclerListView.TAG_NOT_SECTION);\n                    break;",
+            "                case VIEW_TYPE_COLGRAM_HERO:\n                    view = new ColgramMenuChrome.HeroBannerCell(mContext);\n                    break;",
+        ),
+        "                case VIEW_TYPE_COLGRAM_HERO:\n                    view = new ColgramMenuChrome.HeroBannerCell(mContext);\n                    view.setTag(RecyclerListView.TAG_NOT_SECTION);\n                    break;\n                case VIEW_TYPE_COLGRAM_TELEMETRY:\n                    view = new ColgramUiKit.LiveTelemetryCardView(mContext);\n                    view.setTag(RecyclerListView.TAG_NOT_SECTION);\n                    break;",
+        "ProxyListActivity VIEW_TYPE_COLGRAM_TELEMETRY create",
+        "case VIEW_TYPE_COLGRAM_HERO:",
+        eol_patch_fn,
     )
     for label, target, replacement in specs:
         _patch_text_replace_eol(proxy_path, target, replacement, label, eol_patch_fn)

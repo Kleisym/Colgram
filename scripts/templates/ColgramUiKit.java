@@ -2079,7 +2079,7 @@ public final class ColgramUiKit {
                     RecyclerView.LayoutParams.MATCH_PARENT,
                     RecyclerView.LayoutParams.WRAP_CONTENT
             ));
-            setPadding(dp(14), dp(6), dp(14), dp(8));
+            setPadding(dp(12), dp(6), dp(12), dp(8));
 
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
 

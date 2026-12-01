@@ -3599,3 +3599,642 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     } else if (position == colgramBackgroundProxyRow) {""",
         "ProxyListActivity.java wire colgramDpiRow tap to recheckBypassListener() and L3 recovery sheet",
     )
+
+    # CG16-A2: Smooth useProxyRow state/animation sync, zero double gaps/stray dividers,
+    # proper section cards + LiveTelemetryCardView theme updates, and zero raw Toast/AlertDialog.
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            "    private int colgramSubscriptionRemoveRow = -1;"
+        ],
+        """    private int colgramSubscriptionRemoveRow = -1;
+    private int colgramSubscriptionShadowRow = -1;""",
+        "ProxyListActivity.java add colgramSubscriptionShadowRow field",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """            boolean enabled = colgramRemoteProxyEnabled();
+            boolean proxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+            boolean warpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+            String proxyStatus = org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+            String warpStatus = warpStatusForProxyScreen();
+            String background = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
+            String dpi = colgramDpiStatus();
+            String subscription = colgramSubscription.statusLine();
+            boolean subscriptionActive = colgramSubscription.canDisconnect();
+            String node = colgramSubscription.nodeLabel();
+            if (useProxySettings != enabled) {
+                useProxySettings = enabled;
+                updateRows(true);
+            } else {
+                boolean heroChanged = false;
+                if (proxyPending != colgramLastProxyPending || !android.text.TextUtils.equals(proxyStatus, colgramLastProxyStatus)) {
+                    colgramRefreshBoundRow(useProxyRow);
+                    heroChanged = true;
+                }"""
+        ],
+        """            boolean enabled = colgramRemoteProxyEnabled();
+            boolean proxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+            boolean effectiveProxyOn = enabled || proxyPending;
+            boolean warpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+            String proxyStatus = colgramUseProxySubtitle();
+            String warpStatus = warpStatusForProxyScreen();
+            String background = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
+            String dpi = colgramDpiStatus();
+            String subscription = colgramSubscription.statusLine();
+            boolean subscriptionActive = colgramSubscription.canDisconnect();
+            String node = colgramSubscription.nodeLabel();
+            if (useProxySettings != effectiveProxyOn) {
+                useProxySettings = effectiveProxyOn;
+                colgramSeedLastRouteState();
+                updateRows(true);
+            } else {
+                boolean heroChanged = false;
+                if (proxyPending != colgramLastProxyPending || !android.text.TextUtils.equals(proxyStatus, colgramLastProxyStatus)) {
+                    colgramRefreshBoundRow(useProxyRow);
+                    heroChanged = true;
+                }""",
+        "ProxyListActivity.java stabilize colgramRouteRefresh proxyPending and subtitle",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """    private boolean colgramRemoteProxyEnabled() {
+        if (org.colgram.core.ColgramProxyManager.isDcRemapActive()) return false;
+        org.colgram.core.ColgramProxyManager.ProxyItem active = org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
+        return active == null ? org.colgram.core.ColgramProxyManager.isProxyEnabled(getContext()) : !active.isLocalDpi();
+    }
+
+    private void colgramRefreshBoundRow(int position) {
+        if (position < 0 || listAdapter == null) return;
+        if (listView != null) {
+            RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);
+            if (holder != null) {
+                listAdapter.onBindViewHolder(holder, position);
+                holder.itemView.requestLayout();
+                return;
+            }
+        }
+        listAdapter.notifyItemChanged(position);
+    }"""
+        ],
+        """    private boolean colgramRemoteProxyEnabled() {
+        if (org.colgram.core.ColgramProxyManager.isDcRemapActive()) return false;
+        org.colgram.core.ColgramProxyManager.ProxyItem active = org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
+        return active == null ? org.colgram.core.ColgramProxyManager.isProxyEnabled(getContext()) : !active.isLocalDpi();
+    }
+
+    private String colgramUseProxySubtitle() {
+        boolean remoteOn = colgramRemoteProxyEnabled();
+        boolean pending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        if (!remoteOn && !pending) {
+            if (org.colgram.core.ColgramConfig.isWarpEnabled()) {
+                return ColgramSubscriptionControls.label(
+                        "Выключен · трафик через Cloudflare WARP",
+                        "Off · routed via Cloudflare WARP");
+            }
+            if (colgramSystemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())) {
+                return ColgramSubscriptionControls.label(
+                        "Выключен · активен системный DPI-обход",
+                        "Off · System DPI bypass active");
+            }
+        }
+        return org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+    }
+
+    private void colgramSeedLastRouteState() {
+        colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+        colgramLastProxyStatus = colgramUseProxySubtitle();
+        colgramLastWarpStatus = warpStatusForProxyScreen();
+        colgramLastBackgroundProxyStatus = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
+        colgramLastDpiStatus = colgramDpiStatus();
+        colgramLastSystemDpiStatus = colgramSystemDpiStatus();
+        colgramLastSubscriptionStatus = colgramSubscription.statusLine();
+        colgramLastSubscriptionActive = colgramSubscription.canDisconnect();
+        colgramLastSubscriptionNode = colgramSubscription.nodeLabel();
+    }
+
+    private void colgramRefreshBoundRow(int position) {
+        if (position < 0 || listAdapter == null) return;
+        if (listView != null) {
+            RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);
+            if (holder != null) {
+                if (holder.itemView instanceof TextCheckCell) {
+                    TextCheckCell checkCell = (TextCheckCell) holder.itemView;
+                    if (useProxyRow == position) {
+                        boolean wantChecked = useProxySettings || org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+                        checkCell.setTextAndValueAndCheck(getString(R.string.UseProxySettings),
+                                colgramUseProxySubtitle(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                    if (warpRow == position) {
+                        boolean wantChecked = org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending;
+                        checkCell.setTextAndValueAndCheck("Использовать Cloudflare WARP",
+                                warpStatusForProxyScreen(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                    if (colgramSystemDpiRow == position) {
+                        boolean sysActive = colgramSystemDpiPending
+                                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())
+                                || "starting".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(getContext()));
+                        checkCell.setTextAndValueAndCheck("Обход для всех приложений",
+                                colgramSystemDpiStatus(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != sysActive) {
+                            checkCell.setChecked(sysActive);
+                        }
+                        return;
+                    }
+                }
+                listAdapter.onBindViewHolder(holder, position);
+                holder.itemView.requestLayout();
+                return;
+            }
+        }
+        listAdapter.notifyItemChanged(position);
+    }""",
+        "ProxyListActivity.java update bound TextCheckCell without icon/animation flicker",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """    private void colgramShowSourceDiagnostics() {
+        android.app.Activity act = getParentActivity();
+        if (isFinishing() || act == null || act.isFinishing() || act.isDestroyed()
+                || (visibleDialog != null && visibleDialog.isShowing())) return;
+        final android.content.Context appCtx = act.getApplicationContext();
+        AlertDialog.Builder details = new AlertDialog.Builder(act, getResourceProvider());
+        details.setTitle(ColgramSubscriptionControls.label("Источники прокси", "Proxy Sources"));
+        details.setMessage(org.colgram.core.ColgramProxyManager.getSourceDiagnostics());
+        details.setNeutralButton(ColgramSubscriptionControls.label("Найти ещё прокси", "Find more proxies"), (d, w) -> {
+            org.colgram.core.ColgramProxyManager.checkPoolNow();
+            android.widget.Toast.makeText(appCtx,
+                    ColgramSubscriptionControls.label("Ищем и проверяем рабочие прокси...", "Scanning for working proxies..."),
+                    android.widget.Toast.LENGTH_SHORT).show();
+        });
+        details.setPositiveButton(ColgramSubscriptionControls.label("Закрыть", "Close"), null);
+        showDialog(details.create());
+    }"""
+        ],
+        """    private void colgramShowSourceDiagnostics() {
+        if (getParentActivity() == null) return;
+        ColgramUiKit.showInfoSheet(
+                getParentActivity(),
+                getResourceProvider(),
+                org.telegram.messenger.R.drawable.msg_online,
+                ColgramSubscriptionControls.label("Источники прокси", "Proxy Sources"),
+                org.colgram.core.ColgramProxyManager.getSourceDiagnostics(),
+                ColgramSubscriptionControls.label("Найти ещё прокси", "Find more proxies"),
+                () -> {
+                    org.colgram.core.ColgramProxyManager.checkPoolNow();
+                    ColgramUiKit.showNotice(
+                            this,
+                            org.telegram.messenger.R.drawable.msg_search,
+                            ColgramSubscriptionControls.label("Ищем и проверяем рабочие прокси...", "Scanning for working proxies..."),
+                            false
+                    );
+                },
+                ColgramSubscriptionControls.label("Закрыть", "Close"),
+                null,
+                true
+        );
+    }""",
+        "ProxyListActivity.java migrate colgramShowSourceDiagnostics to ColgramUiKit.showInfoSheet",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        if (!org.colgram.core.ColgramWarpTunnel.isBackendAvailable()) {
+            android.widget.Toast.makeText(source, "WARP-бэкенд отсутствует в этой сборке", android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }"""
+        ],
+        """        if (!org.colgram.core.ColgramWarpTunnel.isBackendAvailable()) {
+            ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, "WARP-бэкенд отсутствует в этой сборке", true);
+            return;
+        }""",
+        "ProxyListActivity.java migrate WARP unavailable toast to ColgramUiKit.showNotice",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                if (getParentActivity() != null && context != null)
+                    android.widget.Toast.makeText(context, "WARP: " + warpUiFailure, android.widget.Toast.LENGTH_LONG).show();"""
+        ],
+        """                if (getParentActivity() != null && context != null) {
+                    ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, "WARP: " + warpUiFailure, true);
+                }""",
+        "ProxyListActivity.java migrate WARP error toast to ColgramUiKit.showNotice",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        } catch (Throwable failure) {
+            colgramSystemDpiPending = false;
+            android.widget.Toast.makeText(ctx, "Нет разрешения Android VPN", android.widget.Toast.LENGTH_SHORT).show();
+            refreshWarpState();
+        }"""
+        ],
+        """        } catch (Throwable failure) {
+            colgramSystemDpiPending = false;
+            ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, "Нет разрешения Android VPN", false);
+            refreshWarpState();
+        }""",
+        "ProxyListActivity.java migrate VPN permission toast to ColgramUiKit.showNotice",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """            if (position == useProxyRow) {
+                if (colgramRemoteProxyEnabled() || org.colgram.core.ColgramProxyManager.isProxySelectionPending()) {
+                    org.colgram.core.ColgramProxyManager.onStockProxyToggle(false);
+                    useProxySettings = false;
+                } else {
+                    colgramSubscription.stopForAlternativeRoute(getContext());
+                    cancelWarpFromProxyScreen();
+                    org.colgram.core.ColgramProxyManager.selectPublicProxy(getContext());
+                }
+                updateRows(true);
+            } else if (position == rotationRow) {
+                SharedConfig.proxyRotationEnabled = !SharedConfig.proxyRotationEnabled;
+                TextCheckCell textCheckCell = (TextCheckCell) view;
+                textCheckCell.setChecked(SharedConfig.proxyRotationEnabled);
+                SharedConfig.saveConfig();
+
+                updateRows(true);
+            } else if (position >= proxyStartRow && position < proxyEndRow) {
+                if (!selectedItems.isEmpty()) {
+                    listAdapter.toggleSelected(position);
+                    return;
+                }
+                SharedConfig.ProxyInfo info = proxyList.get(position - proxyStartRow);
+                colgramSubscription.stopForAlternativeRoute(getContext());
+                cancelWarpFromProxyScreen();"""
+        ],
+        """            if (position == useProxyRow) {
+                boolean turnOff = colgramRemoteProxyEnabled() || org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+                useProxySettings = !turnOff;
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(!turnOff);
+                }
+                if (turnOff) {
+                    org.colgram.core.ColgramProxyManager.onStockProxyToggle(false);
+                } else {
+                    colgramSubscription.stopForAlternativeRoute(getContext());
+                    if (org.colgram.core.ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {
+                        cancelWarpFromProxyScreen();
+                    }
+                    org.colgram.core.ColgramProxyManager.selectPublicProxy(getContext());
+                }
+                colgramSeedLastRouteState();
+                updateRows(true);
+            } else if (position == rotationRow) {
+                SharedConfig.proxyRotationEnabled = !SharedConfig.proxyRotationEnabled;
+                TextCheckCell textCheckCell = (TextCheckCell) view;
+                textCheckCell.setChecked(SharedConfig.proxyRotationEnabled);
+                SharedConfig.saveConfig();
+
+                updateRows(true);
+            } else if (position >= proxyStartRow && position < proxyEndRow) {
+                if (!selectedItems.isEmpty()) {
+                    listAdapter.toggleSelected(position);
+                    return;
+                }
+                SharedConfig.ProxyInfo info = proxyList.get(position - proxyStartRow);
+                colgramSubscription.stopForAlternativeRoute(getContext());
+                if (org.colgram.core.ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {
+                    cancelWarpFromProxyScreen();
+                }""",
+        "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        if (rotationTimeoutInfoRow == -1) {
+            useProxyShadowRow = rowCount++;
+        } else {
+            useProxyShadowRow = -1;
+        }
+        // Colgram: the WARP toggle belongs RIGHT under the proxy switch, above the server
+        // list - below it it drowned under the published pool. The calls row that used to sit
+        // here no longer exists upstream, so only the two WARP rows are allocated.
+        callsRow = rowCount++;
+        callsDetailRow = rowCount++;
+        browserRow = rowCount++;
+        browserDetailRow = rowCount++;
+        warpRow = rowCount++;
+        warpDetailRow = rowCount++;
+        colgramSystemDpiRow = rowCount++;
+        colgramDpiRow = rowCount++;
+        colgramSubscriptionImportRow = rowCount++;
+        colgramSubscriptionNodeRow = rowCount++;
+        colgramSubscriptionToggleRow = rowCount++;
+        colgramSubscriptionRemoveRow = rowCount++;
+        connectionsHeaderRow = rowCount++;"""
+        ],
+        """        useProxyShadowRow = -1;
+        // Colgram: the WARP toggle belongs RIGHT under the proxy switch, above the server
+        // list - below it it drowned under the published pool. The calls row that used to sit
+        // here no longer exists upstream, so only the two WARP rows are allocated.
+        callsRow = rowCount++;
+        callsDetailRow = rowCount++;
+        browserRow = rowCount++;
+        browserDetailRow = rowCount++;
+        warpRow = rowCount++;
+        warpDetailRow = rowCount++;
+        colgramSystemDpiRow = rowCount++;
+        colgramDpiRow = rowCount++;
+        colgramSubscriptionImportRow = rowCount++;
+        colgramSubscriptionNodeRow = rowCount++;
+        colgramSubscriptionToggleRow = rowCount++;
+        colgramSubscriptionRemoveRow = rowCount++;
+        colgramSubscriptionShadowRow = rowCount++;
+        connectionsHeaderRow = rowCount++;""",
+        "ProxyListActivity.java remove double useProxyShadowRow gap and add colgramSubscriptionShadowRow",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        colgramRouteHandler.removeCallbacks(colgramRouteRefresh);
+        colgramRouteHandler.post(colgramRouteRefresh);"""
+        ],
+        """        colgramSeedLastRouteState();
+        colgramRouteHandler.removeCallbacks(colgramRouteRefresh);
+        colgramRouteHandler.postDelayed(colgramRouteRefresh, 1000L);""",
+        "ProxyListActivity.java seed route state onResume before 1s refresh timer",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        } else if (id == NotificationCenter.proxySettingsChanged) {
+            updateRows(true);"""
+        ],
+        """        } else if (id == NotificationCenter.proxySettingsChanged) {
+            useProxySettings = colgramRemoteProxyEnabled() || org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+            updateRows(true);""",
+        "ProxyListActivity.java sync useProxySettings on proxySettingsChanged notification",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                    } else if (position == colgramSubscriptionRemoveRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_delete, ColgramMenuChrome.COLOR_ROSE);
+                        textCell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+                        textCell.setText(ColgramSubscriptionControls.label("Удалить подписку", "Remove subscription"), true);
+                    } else if (position == callsRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.settings_calls, ColgramMenuChrome.COLOR_EMERALD);
+                        textCell.setTextAndValue("Звонки", ColgramCallRoutes.summary(), true);
+                    } else if (position == browserRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_link, ColgramMenuChrome.COLOR_CYAN);
+                        textCell.setTextAndValue("Браузер и ссылки", ColgramBrowserRoutes.summary(), true);
+                    } else if (position == proxyAddRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_add, ColgramMenuChrome.COLOR_BLUE);
+                        textCell.setText(getString(R.string.AddProxy), deleteAllRow != -1);"""
+        ],
+        """                    } else if (position == colgramSubscriptionRemoveRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_delete, ColgramMenuChrome.COLOR_ROSE);
+                        textCell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+                        textCell.setText(ColgramSubscriptionControls.label("Удалить подписку", "Remove subscription"), false);
+                    } else if (position == callsRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.settings_calls, ColgramMenuChrome.COLOR_EMERALD);
+                        textCell.setTextAndValue("Звонки", ColgramCallRoutes.summary(), false);
+                    } else if (position == browserRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_link, ColgramMenuChrome.COLOR_CYAN);
+                        textCell.setTextAndValue("Браузер и ссылки", ColgramBrowserRoutes.summary(), false);
+                    } else if (position == proxyAddRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_add, ColgramMenuChrome.COLOR_BLUE);
+                        textCell.setText(getString(R.string.AddProxy), false);""",
+        "ProxyListActivity.java remove stray bottom dividers on settings rows",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                    if (position == useProxyRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_BLUE, R.drawable.outline_shield_check);
+                        checkCell.setTextAndValueAndCheck(getString(R.string.UseProxySettings),
+                                org.colgram.core.ColgramProxyManager.getProxySelectionStatus(),
+                                useProxySettings || org.colgram.core.ColgramProxyManager.isProxySelectionPending(), true, false);
+                    } else if (position == warpRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.msg_speed);
+                        checkCell.setTextAndValueAndCheck("Использовать Cloudflare WARP", warpStatusForProxyScreen(),
+                                org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending, true, false);
+                    } else if (position == colgramSystemDpiRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.outline_shield_check);
+                        boolean sysActive = colgramSystemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())
+                                || "starting".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(getContext()));
+                        checkCell.setTextAndValueAndCheck("Обход для всех приложений", colgramSystemDpiStatus(),
+                                sysActive, true, true);"""
+        ],
+        """                    if (position == useProxyRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_BLUE, R.drawable.outline_shield_check, false);
+                        checkCell.setTextAndValueAndCheck(getString(R.string.UseProxySettings),
+                                colgramUseProxySubtitle(),
+                                useProxySettings || org.colgram.core.ColgramProxyManager.isProxySelectionPending(), true, false);
+                    } else if (position == warpRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.msg_speed);
+                        checkCell.setTextAndValueAndCheck("Использовать Cloudflare WARP", warpStatusForProxyScreen(),
+                                org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending, true, false);
+                    } else if (position == colgramSystemDpiRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.outline_shield_check);
+                        boolean sysActive = colgramSystemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())
+                                || "starting".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(getContext()));
+                        checkCell.setTextAndValueAndCheck("Обход для всех приложений", colgramSystemDpiStatus(),
+                                sysActive, true, false);""",
+        "ProxyListActivity.java align useProxyRow subtitle/icon and remove colgramSystemDpiRow bottom divider",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                    cell.setItemSelected(selectedItems.contains(proxyList.get(position - proxyStartRow)), false);
+                    cell.setSelectionEnabled(!selectedItems.isEmpty(), false);
+                    break;"""
+        ],
+        """                    cell.setItemSelected(selectedItems.contains(proxyList.get(position - proxyStartRow)), false);
+                    cell.setSelectionEnabled(!selectedItems.isEmpty(), false);
+                    cell.updateStatus();
+                    break;""",
+        "ProxyListActivity.java refresh TextDetailProxyCell status on bind",
+    )
+    _has_telemetry = False
+    if os.path.exists(proxy_act):
+        with open(proxy_act, "r", encoding="utf-8", errors="ignore") as _pf:
+            _has_telemetry = "VIEW_TYPE_COLGRAM_TELEMETRY" in _pf.read()
+    if _has_telemetry:
+        _patch_eol_variants(
+            eol_patch_fn,
+            proxy_act,
+            [
+                """                case VIEW_TYPE_COLGRAM_HERO:
+                    view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    break;
+                case VIEW_TYPE_COLGRAM_TELEMETRY:
+                    view = new ColgramUiKit.LiveTelemetryCardView(mContext);
+                    break;"""
+            ],
+            """                case VIEW_TYPE_COLGRAM_HERO:
+                    view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
+                    break;
+                case VIEW_TYPE_COLGRAM_TELEMETRY:
+                    view = new ColgramUiKit.LiveTelemetryCardView(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
+                    break;""",
+            "ProxyListActivity.java mark Hero and Telemetry cards TAG_NOT_SECTION",
+        )
+    else:
+        _patch_eol_variants(
+            eol_patch_fn,
+            proxy_act,
+            [
+                """                case VIEW_TYPE_COLGRAM_HERO:
+                    view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    break;
+                case VIEW_TYPE_SHADOW:"""
+            ],
+            """                case VIEW_TYPE_COLGRAM_HERO:
+                    view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
+                    break;
+                case VIEW_TYPE_SHADOW:""",
+            "ProxyListActivity.java mark Hero card TAG_NOT_SECTION (pre-telemetry)",
+        )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                case VIEW_TYPE_TEXT_SETTING:
+                    view = new TextSettingsCell(mContext);
+                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                    break;
+                case VIEW_TYPE_HEADER:
+                    view = new HeaderCell(mContext);
+                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                    break;
+                case VIEW_TYPE_TEXT_CHECK:
+                    view = new TextCheckCell(mContext);
+                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                    break;
+                case VIEW_TYPE_INFO:
+                    view = new TextInfoPrivacyCell(mContext);
+                    break;
+                case VIEW_TYPE_SLIDE_CHOOSER:
+                    view = new SlideChooseView(mContext);
+                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                    break;
+                case VIEW_TYPE_PROXY_DETAIL:
+                default:
+                    view = new TextDetailProxyCell(mContext);
+                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                    break;"""
+        ],
+        """                case VIEW_TYPE_TEXT_SETTING:
+                    view = new TextSettingsCell(mContext);
+                    break;
+                case VIEW_TYPE_HEADER:
+                    view = new HeaderCell(mContext);
+                    break;
+                case VIEW_TYPE_TEXT_CHECK:
+                    view = new TextCheckCell(mContext);
+                    break;
+                case VIEW_TYPE_INFO:
+                    view = new TextInfoPrivacyCell(mContext);
+                    break;
+                case VIEW_TYPE_SLIDE_CHOOSER:
+                    view = new SlideChooseView(mContext);
+                    break;
+                case VIEW_TYPE_PROXY_DETAIL:
+                default:
+                    view = new TextDetailProxyCell(mContext);
+                    break;""",
+        "ProxyListActivity.java let section theme paint card backgrounds cleanly",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """            } else if (position == colgramSubscriptionRemoveRow) {
+                return -21;"""
+        ],
+        """            } else if (position == colgramSubscriptionRemoveRow) {
+                return -21;
+            } else if (position == colgramSubscriptionShadowRow) {
+                return -27;""",
+        "ProxyListActivity.java assign unique id -27 to colgramSubscriptionShadowRow",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """            } else if (position == useProxyShadowRow || position == proxyShadowRow) {
+                return VIEW_TYPE_SHADOW;"""
+        ],
+        """            } else if (position == useProxyShadowRow || position == proxyShadowRow || position == colgramSubscriptionShadowRow) {
+                return VIEW_TYPE_SHADOW;""",
+        "ProxyListActivity.java route colgramSubscriptionShadowRow to VIEW_TYPE_SHADOW",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        ArrayList<ThemeDescription> themeDescriptions = new ArrayList<>();
+
+        themeDescriptions.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR, new Class[]{TextSettingsCell.class, TextCheckCell.class, HeaderCell.class, TextDetailProxyCell.class}, null, null, null, Theme.key_windowBackgroundWhite));
+        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));"""
+        ],
+        """        ArrayList<ThemeDescription> themeDescriptions = new ArrayList<>();
+
+        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));""",
+        "ProxyListActivity.java remove legacy FLAG_CELLBACKGROUNDCOLOR override",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        themeDescriptions.add(new ThemeDescription(listView, 0,
+                new Class[]{ColgramMenuChrome.HeroBannerCell.class}, null, null, () -> {
+            if (listView != null) {
+                for (int i = 0; i < listView.getChildCount(); i++) {
+                    View ch = listView.getChildAt(i);
+                    if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
+                        ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
+                    }
+                }
+            }
+        }, Theme.key_windowBackgroundWhite));"""
+        ],
+        """        themeDescriptions.add(new ThemeDescription(listView, 0,
+                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ColgramUiKit.LiveTelemetryCardView.class}, null, null, () -> {
+            if (listView != null) {
+                for (int i = 0; i < listView.getChildCount(); i++) {
+                    View ch = listView.getChildAt(i);
+                    if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
+                        ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
+                    } else if (ch instanceof ColgramUiKit.LiveTelemetryCardView) {
+                        ((ColgramUiKit.LiveTelemetryCardView) ch).bindTheme();
+                    }
+                }
+            }
+        }, Theme.key_windowBackgroundWhite));""",
+        "ProxyListActivity.java bindTheme() on LiveTelemetryCardView during theme changes",
+    )

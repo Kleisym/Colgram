@@ -807,5 +807,77 @@ class Cg15FixLocksTest(unittest.TestCase):
             self.assertIn(sym, bgp, sym)
 
 
+class Cg16FixLocksTest(unittest.TestCase):
+    """CG16 permanent locks: fast L3 bypass (<3-6s cold), real CONNECT probing, and ProxyList/TextCheckCell polish."""
+
+    def test_fast_l3_bypass_and_buffer_locks(self):
+        tg_core = TG_SRC / "colgram-core/src/main/java/org/colgram/core"
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        tg_dpi = _read(tg_core / "ColgramDpiBypass.java")
+        self.assertEqual(dpi, tg_dpi)
+        for sym in (
+            "L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1200",
+            "notifyL3RelayReady()",
+            "awaitL3RelayReady(1_800L)",
+            "strictL3ShortCircuited",
+            "rememberProvenL3Relay(relay);",
+            "else if (!telegramTarget)",
+            "setReceiveBufferSize(131_072)",
+            "setSendBufferSize(131_072)",
+            "L3_SEARCH_EXHAUSTED_MS = 10_000L",
+            "STREAM_COPY_BUFFER_BYTES = 32768",
+        ):
+            self.assertIn(sym, dpi, sym)
+        self.assertNotIn("SOCKET_BUFFER_BYTES", dpi)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        tg_pm = _read(tg_core / "ColgramProxyManager.java")
+        self.assertEqual(pm, tg_pm)
+        for sym in (
+            "l3FeedFetchers",
+            "l3RelayProbers",
+            "rememberProvenL3Relay(",
+            "onL3RelayVerifiedLive(",
+            "httpGetL3Fast(",
+            "l3RelayRefreshCooldownMs()",
+            "tgnetSoftResume(\"l3-first-relay-ready\")",
+            "ColgramSocks5Codec.requestDomainConnectAfterAuth(",
+        ):
+            self.assertIn(sym, pm, sym)
+
+        wss = _read(CORE / "ColgramTelegramWsBridge.java")
+        self.assertIn("wrapBufferedOutput(", wss)
+        self.assertIn("32768", wss)
+
+    def test_proxylist_and_ui_chrome_locks(self):
+        tg_ui = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui"
+        chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
+        self.assertIn("applyCheckIcon(cell, iconColor, iconRes, false);", chrome)
+        self.assertIn("setPadding(dp(12), dp(10), dp(12), dp(8));", chrome)
+
+        uikit = _read(TEMPLATES / "ColgramUiKit.java")
+        self.assertIn("setPadding(dp(12), dp(6), dp(12), dp(8));", uikit)
+
+        pl = _read(tg_ui / "ProxyListActivity.java")
+        for sym in (
+            "colgramSubscriptionShadowRow",
+            "colgramUseProxySubtitle()",
+            "colgramSeedLastRouteState()",
+            "useProxyShadowRow = -1;",
+            "return -27;",
+            "cell.updateStatus();",
+            "view.setTag(RecyclerListView.TAG_NOT_SECTION);",
+            "LiveTelemetryCardView) ch).bindTheme()",
+        ):
+            self.assertIn(sym, pl, sym)
+        self.assertNotIn("FLAG_CELLBACKGROUNDCOLOR", pl)
+
+        tcc = _read(tg_ui / "Cells" / "TextCheckCell.java")
+        self.assertIn("// colgram-textcheck-dynamic-layout-v2", tcc)
+        self.assertIn("boolean colgramHasValue = !TextUtils.isEmpty(valueTextView.getText());", tcc)
+        self.assertIn("AndroidUtilities.dp(62)", tcc)
+        self.assertIn("AndroidUtilities.dp(padding)", tcc)
+
+
 if __name__ == "__main__":
     unittest.main()

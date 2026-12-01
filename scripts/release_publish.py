@@ -192,8 +192,8 @@ def build_release_body(version: str, tag: str, assets_info: dict[str, dict], rep
         "",
         "---",
         "",
-        "## NetBypass v6.0 — компаньон для Windows ПК",
-        "В релиз включён новейший **NetBypass v6.0** для Windows (`x64`) — локальный обход блокировок для компьютера без системных драйверов:",
+        "## NetBypass v6.1 — компаньон для Windows ПК",
+        "В релиз включён новейший **NetBypass v6.1** для Windows (`x64`) — локальный обход блокировок для компьютера без системных драйверов:",
         f"- [`NetBypass.exe`]({base_dl}/NetBypass.exe) ({_format_size_mb(exe_info.get('size'))}) — SHA-256: `{exe_info.get('sha256', 'см. SHA256SUMS.txt')}`",
         f"- [`NetBypass-Portable.zip`]({base_dl}/NetBypass-Portable.zip) ({_format_size_mb(zip_info.get('size'))}) — SHA-256: `{zip_info.get('sha256', 'см. SHA256SUMS.txt')}`",
         "",
@@ -422,7 +422,7 @@ def finalize_release_cmd(
         sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
         body = build_release_body(version, tag, assets_info, repo=repo)
-        release_title = f"Colgram {version} Next-Gen (+ Koliti AI & NetBypass v6.0)"
+        release_title = f"Colgram {version} Next-Gen (+ Koliti AI & NetBypass v6.1)"
         main_url = by_name[main_apk_name]["browser_download_url"]
 
         if dry_run:

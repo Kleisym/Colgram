@@ -19,6 +19,7 @@
     private int colgramSubscriptionNodeRow = -1;
     private int colgramSubscriptionToggleRow = -1;
     private int colgramSubscriptionRemoveRow = -1;
+    private int colgramSubscriptionShadowRow = -1;
     private final ColgramSubscriptionControls colgramSubscription =
             new ColgramSubscriptionControls(this, REQ_COLGRAM_SUBSCRIPTION_CONSENT, this::refreshWarpState);
     private String colgramLastProxyStatus;
@@ -38,16 +39,18 @@
                     && org.colgram.core.ColgramConfig.isWarpEnabled();
             boolean enabled = colgramRemoteProxyEnabled();
             boolean proxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+            boolean effectiveProxyOn = enabled || proxyPending;
             boolean warpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
-            String proxyStatus = org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+            String proxyStatus = colgramUseProxySubtitle();
             String warpStatus = warpStatusForProxyScreen();
             String background = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
             String dpi = colgramDpiStatus();
             String subscription = colgramSubscription.statusLine();
             boolean subscriptionActive = colgramSubscription.canDisconnect();
             String node = colgramSubscription.nodeLabel();
-            if (useProxySettings != enabled) {
-                useProxySettings = enabled;
+            if (useProxySettings != effectiveProxyOn) {
+                useProxySettings = effectiveProxyOn;
+                colgramSeedLastRouteState();
                 updateRows(true);
             } else {
                 if (proxyPending != colgramLastProxyPending || !android.text.TextUtils.equals(proxyStatus, colgramLastProxyStatus))
@@ -83,11 +86,55 @@
         return active == null ? org.colgram.core.ColgramProxyManager.isProxyEnabled(getContext()) : !active.isLocalDpi();
     }
 
+    private String colgramUseProxySubtitle() {
+        boolean remoteOn = colgramRemoteProxyEnabled();
+        boolean pending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        if (!remoteOn && !pending && org.colgram.core.ColgramConfig.isWarpEnabled()) {
+            return ColgramSubscriptionControls.label(
+                    "Выключен · трафик через Cloudflare WARP",
+                    "Off · routed via Cloudflare WARP");
+        }
+        return org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+    }
+
+    private void colgramSeedLastRouteState() {
+        colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+        colgramLastProxyStatus = colgramUseProxySubtitle();
+        colgramLastWarpStatus = warpStatusForProxyScreen();
+        colgramLastBackgroundProxyStatus = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
+        colgramLastDpiStatus = colgramDpiStatus();
+        colgramLastSubscriptionStatus = colgramSubscription.statusLine();
+        colgramLastSubscriptionActive = colgramSubscription.canDisconnect();
+        colgramLastSubscriptionNode = colgramSubscription.nodeLabel();
+    }
+
     private void colgramRefreshBoundRow(int position) {
         if (position < 0 || listAdapter == null) return;
         if (listView != null) {
             RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);
             if (holder != null) {
+                if (holder.itemView instanceof TextCheckCell) {
+                    TextCheckCell checkCell = (TextCheckCell) holder.itemView;
+                    if (useProxyRow == position) {
+                        boolean wantChecked = useProxySettings || org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+                        checkCell.setTextAndValueAndCheck(getString(R.string.UseProxySettings),
+                                colgramUseProxySubtitle(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                    if (warpRow == position) {
+                        boolean wantChecked = org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending;
+                        checkCell.setTextAndValueAndCheck("Использовать Cloudflare WARP",
+                                warpStatusForProxyScreen(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                }
                 listAdapter.onBindViewHolder(holder, position);
                 holder.itemView.requestLayout();
                 return;
