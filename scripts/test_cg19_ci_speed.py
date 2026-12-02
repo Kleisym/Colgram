@@ -447,6 +447,36 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_application_loader_turbo1_marker_requires_api24_gate(self):
+        patcher = _load_apply_patches()
+        marker = patcher._SUPERSEDED_TURBO_MARKERS["ApplicationLoader.java turbo #1"]
+        self.assertNotEqual(marker.strip(), "cm.resumeNetworkMaybe();")
+        self.assertIn("Build.VERSION.SDK_INT < Build.VERSION_CODES.N", marker)
+        self.assertIn("networkStateReceiver", marker)
+        with tempfile.TemporaryDirectory() as td:
+            app_loader = Path(td) / "ApplicationLoader.java"
+            # refreshNetworkAndNotify already has cm.resumeNetworkMaybe(), but networkStateReceiver is still pristine
+            app_loader.write_text(
+                "BroadcastReceiver networkStateReceiver = new BroadcastReceiver() {};\n"
+                "private static void refreshNetworkAndNotify() { cm.resumeNetworkMaybe(); }\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(
+                patcher._has_superseded_marker(
+                    str(app_loader), "ApplicationLoader.java turbo #1", patcher._SUPERSEDED_TURBO_MARKERS
+                )
+            )
+            app_loader.write_text(
+                "if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {\n"
+                "                BroadcastReceiver networkStateReceiver = new BroadcastReceiver() {\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                patcher._has_superseded_marker(
+                    str(app_loader), "ApplicationLoader.java turbo #1", patcher._SUPERSEDED_TURBO_MARKERS
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

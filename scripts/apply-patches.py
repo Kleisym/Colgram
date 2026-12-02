@@ -14409,7 +14409,10 @@ _SUPERSEDED_NETWORK_MARKERS = {
 }
 
 _SUPERSEDED_TURBO_MARKERS = {
-    "ApplicationLoader.java turbo #1": "cm.resumeNetworkMaybe();",
+    "ApplicationLoader.java turbo #1": (
+        "if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {\n"
+        "                BroadcastReceiver networkStateReceiver = new BroadcastReceiver() {"
+    ),
     "ApplicationLoader.java turbo #2": "&& (!mainInterfacePaused || org.colgram.core.ColgramUiBridge.isAppInForeground())) {",
     "ApplicationLoader.java turbo #4": "ColgramBootJobService.scheduleProxyRefresh(applicationContext);",
     "ImageLoader.java turbo #3": "colgramLottieOutQueue.postRunnable(task, task.cacheImage.priority);",
