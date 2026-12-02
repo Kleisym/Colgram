@@ -101,12 +101,21 @@ class PostButtonsContractsTests(unittest.TestCase):
         for koliti_sym in ("ColgramAiActivity", "ColgramAiSheet", "ColgramAiOrbView", "ColgramAiEngine", "ColgramKoliti"):
             self.assertNotIn(koliti_sym, sheet)
 
-    def test_patcher_scopes_only_three_files_never_chat_attach_alert(self):
+    def test_patcher_scopes_five_files_and_preserves_attach_alert_safety(self):
         patcher_src = _strip_python_comments_and_docstrings((SCRIPTS / "post_buttons_patches.py").read_text(encoding="utf-8"))
-        self.assertNotIn("ChatAttachAlert", patcher_src)
-        self.assertIn("SendMessagesHelper.java", patcher_src)
-        self.assertIn("ChatActivityEnterView.java", patcher_src)
-        self.assertIn("ChatActivity.java", patcher_src)
+        for fname in (
+            "SendMessagesHelper.java",
+            "ChatActivityEnterView.java",
+            "ChatActivity.java",
+            "GlassTabView.java",
+            "ChatAttachAlert.java",
+        ):
+            self.assertIn(fname, patcher_src)
+        self.assertIn("num == 17", patcher_src)
+        self.assertIn("COLGRAM_BUTTONS", patcher_src)
+        self.assertIn("openComposerBuilder(colgramChat)", patcher_src)
+        for forbidden in ("colgramImportHud", "dismissInternal", "ChatAttachAlertPhotoLayout", "onDestroy()"):
+            self.assertNotIn(forbidden, patcher_src)
 
     def test_two_pass_idempotency_on_temp_copy_of_real_telegram_src(self):
         if not TG_SRC.is_dir():
@@ -117,6 +126,8 @@ class PostButtonsContractsTests(unittest.TestCase):
             "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java",
             "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java",
             "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/Components/glass/GlassTabView.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java",
         )
         with tempfile.TemporaryDirectory(prefix="colgram-pb-test-") as tmp:
             tmp_repo = Path(tmp) / "Telegram-Src"
@@ -141,6 +152,10 @@ class PostButtonsContractsTests(unittest.TestCase):
             self.assertIn("consumeBotPendingMediaMarkup(currentAccount, peer)", smh)
 
             enter = pass1[rel_targets[1]].decode("utf-8")
+            self.assertNotIn("colgramPostButtonsButton", enter)
+            self.assertNotIn("// colgram-post-buttons-field-right", enter)
+            self.assertIn("// colgram-post-buttons-premium-emoji-bypass", enter)
+            self.assertIn("colgramDraftButtonsBar", enter)
             self.assertIn("colgramPostButtonsBadge", enter)
             self.assertIn("colgramUpdatePostButtonsBadge()", enter)
             self.assertIn("colgramSendTextWithPendingButtons(", enter)
@@ -154,6 +169,18 @@ class PostButtonsContractsTests(unittest.TestCase):
             self.assertIn("options.add(9992);", chat)
             self.assertIn("if (option == 9992)", chat)
             self.assertIn("ColgramPostButtonsSheet.handleActivityResult(", chat)
+            self.assertIn("QuoteSpan.stripNewlineHacks", chat)
+            self.assertIn("AndroidUtilities.getTrimmedString", chat)
+
+            gtv = pass1[rel_targets[3]].decode("utf-8")
+            self.assertIn("COLGRAM_BUTTONS(TabAnimationType.STATIC, R.drawable.msg_customize),", gtv)
+
+            caa = pass1[rel_targets[4]].decode("utf-8")
+            self.assertIn("colgramPostButtonsButton", caa)
+            self.assertIn("num == 17", caa)
+            self.assertIn("openComposerBuilder(colgramChat)", caa)
+            self.assertIn("getAttachTabLabel()", caa)
+            self.assertIn("colgramImportHud.dismiss();", caa)
 
             # Pass 2 must be byte-for-byte identical (strict 2-pass idempotency)
             pbp.apply(str(tmp_repo), _noop_patch_fn, _eol_patch_fn)
@@ -247,7 +274,49 @@ class TestPostButtonsMultiSurfaceContracts(unittest.TestCase):
             src,
         )
 
-    def test_patcher_clean_and_cg13_upgrade_two_pass_idempotency(self):
+    def test_cg17_rich_formatting_and_progressive_fallback_contracts(self):
+        payload = self._read_norm("colgram-core/src/main/java/org/colgram/core/ColgramBotApiPayload.java")
+        for sym in (
+            "hasCustomEmojiEntities(",
+            "withoutCustomEmojiEntities(",
+            "isButtonIconSpecificEmojiError(",
+            "isCustomEmojiRejectedError(",
+        ):
+            self.assertIn(sym, payload, sym)
+
+        client = self._read_norm("colgram-core/src/main/java/org/colgram/core/ColgramBotApiClient.java")
+        for sym in (
+            "executeWithProgressiveCustomEmojiFallback(",
+            "withoutCustomEmojiEntities(",
+            "isButtonIconSpecificEmojiError(",
+        ):
+            self.assertIn(sym, client, sym)
+
+        bridge = self._read_norm("scripts/templates/ColgramPostButtonsBridge.java")
+        for sym in (
+            "extractRichTextAndEntities(",
+            "QuoteSpan.stripNewlineHacks(",
+            "new SpannableStringBuilder(",
+            "getAttachTabLabel()",
+            "openComposerBuilder(",
+            "getEditField().getTextToUse()",
+            "formatCustomEmojiStrippedSuffix(",
+            "missingBotTokenNotice(",
+        ):
+            self.assertIn(sym, bridge, sym)
+
+        sheet = self._read_norm("scripts/templates/ColgramPostButtonsSheet.java")
+        for sym in (
+            "new EditTextCaption(",
+            "new EmojiView(",
+            "allowEmojisForNonPremium(true)",
+            "AnimatedEmojiSpan.cloneSpans(",
+            "MediaDataController.stringsEqual(",
+            "detachEmojiViewObservers(",
+        ):
+            self.assertIn(sym, sheet, sym)
+
+    def test_patcher_clean_and_cg14_upgrade_two_pass_idempotency(self):
         import shutil
         import sys
         import tempfile
@@ -259,15 +328,16 @@ class TestPostButtonsMultiSurfaceContracts(unittest.TestCase):
             sys.path.insert(0, scripts_dir)
         import post_buttons_patches
 
-        # Assert ZERO ChatAttachAlert code usage anywhere in post_buttons_patches.py
+        # Assert scoped ChatAttachAlert (num==17 only) and GlassTabView usage with zero Lock #16 edits
         patcher_src = self._read_norm("scripts/post_buttons_patches.py")
-        non_comment = "\n".join(
-            ln for ln in patcher_src.splitlines()
-            if not ln.lstrip().startswith("#")
-        )
-        # Allow header docstring mention only if before first def
         body_after_defs = patcher_src[patcher_src.index("def _eol_replace"):]
-        self.assertNotIn("ChatAttachAlert", body_after_defs)
+        self.assertIn("ChatAttachAlert.java", body_after_defs)
+        self.assertIn("GlassTabView.java", body_after_defs)
+        self.assertIn("num == 17", body_after_defs)
+        self.assertIn("COLGRAM_BUTTONS", body_after_defs)
+        self.assertIn("openComposerBuilder(colgramChat)", body_after_defs)
+        for forbidden in ("colgramImportHud", "dismissInternal", "ChatAttachAlertPhotoLayout"):
+            self.assertNotIn(forbidden, body_after_defs)
 
         def make_fake_patcher(call_log):
             def _patch_eol(path, old, new, label):
@@ -395,6 +465,9 @@ public class ChatActivityEnterView {
         dialog_id = id;
     }
     void sendMessageInternal() {
+            if (checkPremiumAnimatedEmoji(currentAccount, dialog_id, parentFragment, null, message)) {
+                return;
+            }
             if (processSendingText(message, notify, scheduleDate, scheduleRepeatPeriod, payStars)) {
                 if (delegate.hasForwardingMessages() || (scheduleDate != 0 && !isInScheduleMode()) || isInScheduleMode()) {
                     if (messageEditText != null) {
@@ -560,11 +633,56 @@ public class ChatActivity {
     }
 }
 """
+        clean_gtv = """package org.telegram.ui.Components.glass;
+public class GlassTabView {
+    public enum TabAnimation {
+        LINK(TabAnimationType.STATIC, R.drawable.tabs_link_24),
+        ARTICLE(R.raw.tab_article, R.raw.tab_article_reverse);
+    }
+}
+"""
+        clean_caa = """package org.telegram.ui.Components;
+public class ChatAttachAlert {
+    void click(int num) {
+                } else if (num == 5) {
+                }
+    }
+    class ButtonsAdapter {
+        private int locationButton;
+        void onBind() {
+                    boolean err = false;
+                    boolean needPremium = false;
+                    } else if (position == locationButton) {
+                        attachButton.setTextAndIcon(6, getString(R.string.ChatLocation), GlassTabView.TabAnimation.LOCATION);
+                        attachButton.setTag(6);
+                    }
+                    attachButton.glassTabView.setCounter(err ? "!" : null, err, false);
+        }
+        public void notifyDataSetChanged() {
+            locationButton = -1;
+            if (isPollAttach) {
+            } else {
+                if (plainTextEnabled) {
+                    locationButton = buttonsCount++;
+                }
+            }
+        }
+    }
+}
+"""
         with tempfile.TemporaryDirectory() as tmp:
             smh_rel = Path("TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
             enter_rel = Path("TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java")
             chat_rel = Path("TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
-            for rel, txt in ((smh_rel, clean_smh), (enter_rel, clean_enter), (chat_rel, clean_chat)):
+            gtv_rel = Path("TMessagesProj/src/main/java/org/telegram/ui/Components/glass/GlassTabView.java")
+            caa_rel = Path("TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java")
+            for rel, txt in (
+                (smh_rel, clean_smh),
+                (enter_rel, clean_enter),
+                (chat_rel, clean_chat),
+                (gtv_rel, clean_gtv),
+                (caa_rel, clean_caa),
+            ):
                 p = Path(tmp) / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(txt.replace("\n", "\r\n").encode("utf-8"))
@@ -575,8 +693,11 @@ public class ChatActivity {
 
             enter_patched = (Path(tmp) / enter_rel).read_bytes().decode("utf-8")
             chat_patched = (Path(tmp) / chat_rel).read_bytes().decode("utf-8")
+            gtv_patched = (Path(tmp) / gtv_rel).read_bytes().decode("utf-8")
+            caa_patched = (Path(tmp) / caa_rel).read_bytes().decode("utf-8")
+            self.assertNotIn("colgramPostButtonsButton", enter_patched)
+            self.assertNotIn("// colgram-post-buttons-field-right", enter_patched)
             for sym in (
-                "colgramPostButtonsButton",
                 "colgramDraftButtonsBar",
                 "colgramSendPopupButtonsItem",
                 "colgramDeferClearOnExternalSend",
@@ -585,12 +706,15 @@ public class ChatActivity {
                 "checkUi_TopViewVisibility",
                 "calculateIslandTotalHeight",
                 "colgramUpdatePostButtonsBadge",
+                "// colgram-post-buttons-premium-emoji-bypass",
             ):
                 self.assertIn(sym, enter_patched)
             for sym in (
                 "colgramPostButtonsItem",
                 "colgramUpdatePostButtonsHeaderItem",
                 "colgramClearComposerAfterExternalSend",
+                "QuoteSpan.stripNewlineHacks",
+                "AndroidUtilities.getTrimmedString",
                 "colgramHasPendingStagedMedia",
                 "interceptComposerAttachPhotos",
                 "interceptComposerPhotoEntry",
@@ -598,20 +722,31 @@ public class ChatActivity {
                 "chatMode == MODE_SAVED",
             ):
                 self.assertIn(sym, chat_patched)
+            self.assertIn("COLGRAM_BUTTONS(TabAnimationType.STATIC, R.drawable.msg_customize),", gtv_patched)
+            for sym in (
+                "colgramPostButtonsButton",
+                "getAttachTabLabel()",
+                "openComposerBuilder(colgramChat)",
+                "num == 17",
+            ):
+                self.assertIn(sym, caa_patched)
 
             # Pass 2 on clean-patched tree MUST be a complete no-op and preserve CRLF
             calls2 = []
             post_buttons_patches.apply(tmp, None, make_fake_patcher(calls2))
             self.assertEqual(calls2, [])
             self.assertIn("\r\n", enter_patched)
+            self.assertIn("\r\n", caa_patched)
 
-        # Also verify upgrading + 2-pass idempotency on real Telegram-Src copies if present (temp copy only!)
+        # Also verify upgrading + 2-pass idempotency on real Telegram-Src copies across all 5 files (temp copy only!)
         tg_src = root / "Telegram-Src"
         if tg_src.is_dir():
             rel_files = (
                 "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java",
                 "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java",
                 "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+                "TMessagesProj/src/main/java/org/telegram/ui/Components/glass/GlassTabView.java",
+                "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java",
             )
             if all((tg_src / r).is_file() for r in rel_files):
                 with tempfile.TemporaryDirectory() as tmp2:

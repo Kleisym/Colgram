@@ -4,9 +4,12 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class ColgramPostButtonsTest {
 
@@ -27,6 +30,8 @@ public final class ColgramPostButtonsTest {
         testEncryptedVaultRecordAadIsolation();
         testDraftStagedMediaAndForwardFilters();
         testBotPayloadThreadAndErrorMapping();
+        testCustomEmojiEntitiesAndErrorPrecedence();
+        testProgressiveCustomEmojiFallbackFlags();
         System.out.println("ColgramPostButtonsTest: PASS");
     }
 
@@ -407,5 +412,195 @@ public final class ColgramPostButtonsTest {
         check(mappedRights.contains("@poster_bot"), "error mapping includes @botHandle");
         String formatted = ColgramBotApiPayload.formatErrorForBot(chatErr, "helper_bot", true);
         check(formatted.contains("@helper_bot"), "formatErrorForBot propagates @botHandle");
+    }
+
+    private static void testCustomEmojiEntitiesAndErrorPrecedence() {
+        // 1. hasCustomEmojiEntities & offset-invariant withoutCustomEmojiEntities
+        check(!ColgramBotApiPayload.hasCustomEmojiEntities(null), "null entities has no custom emoji");
+        check(!ColgramBotApiPayload.hasCustomEmojiEntities(Collections.emptyList()), "empty entities has no custom emoji");
+        check(!ColgramBotApiPayload.hasCustomEmojiEntities(
+                Collections.singletonList(new ColgramBotApiPayload.EntitySpec("custom_emoji", 0, 0, null, null, "123", 0L, null))),
+                "zero-length custom_emoji ignored");
+        check(!ColgramBotApiPayload.hasCustomEmojiEntities(
+                Collections.singletonList(ColgramBotApiPayload.EntitySpec.customEmoji(0, 2, 0L))),
+                "zero-id custom_emoji ignored");
+
+        List<ColgramBotApiPayload.EntitySpec> mixed = Arrays.asList(
+                ColgramBotApiPayload.EntitySpec.bold(0, 5),
+                ColgramBotApiPayload.EntitySpec.customEmoji(6, 2, 5368324170671202286L),
+                ColgramBotApiPayload.EntitySpec.blockquote(9, 10, true),
+                ColgramBotApiPayload.EntitySpec.textLink(20, 4, "https://colgram.org"),
+                ColgramBotApiPayload.EntitySpec.customEmoji(25, 2, 5368324170671202287L),
+                ColgramBotApiPayload.EntitySpec.pre(28, 6, "java"),
+                ColgramBotApiPayload.EntitySpec.spoiler(35, 3));
+        check(ColgramBotApiPayload.hasCustomEmojiEntities(mixed), "mixed list has custom emoji");
+
+        List<ColgramBotApiPayload.EntitySpec> stripped = ColgramBotApiPayload.withoutCustomEmojiEntities(mixed);
+        check(!ColgramBotApiPayload.hasCustomEmojiEntities(stripped), "stripped list has zero custom emojis");
+        check(stripped.size() == 5, "only 2 custom_emoji entries removed, got " + stripped.size());
+        check("bold".equals(stripped.get(0).type) && stripped.get(0).offset == 0 && stripped.get(0).length == 5,
+                "bold offset/length preserved");
+        check("expandable_blockquote".equals(stripped.get(1).type) && stripped.get(1).offset == 9 && stripped.get(1).length == 10,
+                "expandable_blockquote offset/length preserved");
+        check("text_link".equals(stripped.get(2).type) && stripped.get(2).offset == 20 && stripped.get(2).length == 4
+                && "https://colgram.org".equals(stripped.get(2).url),
+                "text_link offset/length/url preserved");
+        check("pre".equals(stripped.get(3).type) && stripped.get(3).offset == 28 && stripped.get(3).length == 6
+                && "java".equals(stripped.get(3).language),
+                "pre offset/length/language preserved");
+        check("spoiler".equals(stripped.get(4).type) && stripped.get(4).offset == 35 && stripped.get(4).length == 3,
+                "spoiler offset/length preserved");
+
+        // Invalid entities must be skipped cleanly by buildEntitiesJson
+        List<ColgramBotApiPayload.EntitySpec> withInvalid = Arrays.asList(
+                ColgramBotApiPayload.EntitySpec.bold(0, 0),
+                ColgramBotApiPayload.EntitySpec.textLink(0, 4, ""),
+                ColgramBotApiPayload.EntitySpec.customEmoji(0, 2, 0L),
+                ColgramBotApiPayload.EntitySpec.textMention(0, 3, 0L, "Nobody"),
+                ColgramBotApiPayload.EntitySpec.blockquote(1, 5, true));
+        String cleanedJson = ColgramBotApiPayload.buildEntitiesJson(withInvalid);
+        check("[{\"type\":\"expandable_blockquote\",\"offset\":1,\"length\":5}]".equals(cleanedJson),
+                "invalid entities omitted cleanly, got: " + cleanedJson);
+
+        // 2. Broadened isCustomEmojiRejectedError & negative guards + isButtonIconSpecificEmojiError
+        String[] customEmojiErrors = {
+                "Bad Request: BUTTON_CUSTOM_EMOJI_INVALID",
+                "Bad Request: CUSTOM_EMOJI_INVALID",
+                "Bad Request: not enough rights to use custom emoji",
+                "Bad Request: not enough rights to use emoji in the message",
+                "Bad Request: emoji requires Telegram Premium",
+                "Bad Request: emoji forbidden for this bot",
+                "Bad Request: icon_custom_emoji_id is invalid",
+                "Bad Request: BUTTON_ICON_INVALID"
+        };
+        for (String desc : customEmojiErrors) {
+            ColgramBotApiPayload.ApiResponse r = ColgramBotApiPayload.parseResponse(
+                    400, "{\"ok\":false,\"error_code\":400,\"description\":\"" + desc + "\"}", false);
+            check(ColgramBotApiPayload.isCustomEmojiRejectedError(r), "should match custom emoji error: " + desc);
+        }
+
+        ColgramBotApiPayload.ApiResponse genericRights = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: not enough rights to send text messages\"}", false);
+        check(!ColgramBotApiPayload.isCustomEmojiRejectedError(genericRights),
+                "generic send rights must NOT match isCustomEmojiRejectedError");
+
+        ColgramBotApiPayload.ApiResponse photoRights = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: not enough rights to send photos to the chat\"}", false);
+        check(!ColgramBotApiPayload.isCustomEmojiRejectedError(photoRights),
+                "photo send rights must NOT match isCustomEmojiRejectedError");
+
+        ColgramBotApiPayload.ApiResponse iconOnly = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: BUTTON_ICON_INVALID\"}", false);
+        ColgramBotApiPayload.ApiResponse textEmojiOnly = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: CUSTOM_EMOJI_INVALID\"}", false);
+        check(ColgramBotApiPayload.isButtonIconSpecificEmojiError(iconOnly), "BUTTON_ICON_INVALID is button-icon specific");
+        check(!ColgramBotApiPayload.isButtonIconSpecificEmojiError(textEmojiOnly), "CUSTOM_EMOJI_INVALID is not button-icon specific");
+
+        // 3. mapUserError precedence: custom emoji BEFORE generic not enough rights
+        String mappedEmojiRightsEn = ColgramBotApiPayload.mapUserError(
+                400, 400, "Bad Request: not enough rights to use custom emoji", 0, false, "poster_bot", false);
+        check(mappedEmojiRightsEn.contains("Custom emoji") && !mappedEmojiRightsEn.contains("grant administrator"),
+                "custom emoji rights error must map to custom emoji notice (EN), got: " + mappedEmojiRightsEn);
+
+        String mappedEmojiRightsRu = ColgramBotApiPayload.mapUserError(
+                400, 400, "Bad Request: not enough rights to use custom emoji", 0, false, "poster_bot", true);
+        check(mappedEmojiRightsRu.contains("Custom Emoji") && !mappedEmojiRightsRu.contains("администратором"),
+                "custom emoji rights error must map to custom emoji notice (RU), got: " + mappedEmojiRightsRu);
+
+        String mappedTextRightsEn = ColgramBotApiPayload.mapUserError(
+                400, 400, "Bad Request: not enough rights to send text messages", 0, false, "poster_bot", false);
+        check(mappedTextRightsEn.contains("@poster_bot") && mappedTextRightsEn.contains("administrator"),
+                "generic text rights must still map to admin permissions, got: " + mappedTextRightsEn);
+    }
+
+    private static void testProgressiveCustomEmojiFallbackFlags() throws Exception {
+        ColgramPostButtonsModel.Grid iconGrid = ColgramPostButtonsModel.Grid.of(
+                ColgramPostButtonsModel.RowSpec.of(
+                        ColgramPostButtonsModel.ButtonSpec.url("Go", "https://t.me/test", ColgramPostButtonsModel.ButtonStyle.PRIMARY)
+                                .withIconCustomEmojiId(5368324170671202286L)));
+        ColgramPostButtonsModel.Grid plainGrid = iconGrid.withoutIconCustomEmojiIds();
+        List<ColgramBotApiPayload.EntitySpec> entities = Arrays.asList(
+                ColgramBotApiPayload.EntitySpec.bold(0, 4),
+                ColgramBotApiPayload.EntitySpec.blockquote(5, 8, true),
+                ColgramBotApiPayload.EntitySpec.customEmoji(14, 2, 5368324170671202287L));
+
+        ColgramBotApiPayload.ApiResponse okResp = ColgramBotApiPayload.parseResponse(
+                200, "{\"ok\":true,\"result\":{\"message_id\":101}}", false);
+        ColgramBotApiPayload.ApiResponse iconErr = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: BUTTON_ICON_INVALID\"}", false);
+        ColgramBotApiPayload.ApiResponse genericEmojiErr = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: not enough rights to use custom emoji\"}", false);
+        ColgramBotApiPayload.ApiResponse chatErr = ColgramBotApiPayload.parseResponse(
+                400, "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: chat not found\"}", false);
+
+        // Case A: Only button icons rejected -> strips icons ONLY, preserves text custom_emoji + formatting
+        boolean[] flagsA = new boolean[]{true, true}; // verify pre-populated array is reset cleanly
+        AtomicInteger callsA = new AtomicInteger(0);
+        ColgramBotApiPayload.ApiResponse resA = ColgramBotApiClient.executeWithProgressiveCustomEmojiFallback(
+                iconGrid, entities, flagsA, (g, e) -> {
+                    int n = callsA.incrementAndGet();
+                    if (n == 1) return iconErr;
+                    check(!g.hasIconCustomEmojiIds(), "Case A retry must strip button icons");
+                    check(ColgramBotApiPayload.hasCustomEmojiEntities(e), "Case A retry must keep text custom_emoji");
+                    check(e.size() == 3, "Case A retry keeps all 3 text entities");
+                    return okResp;
+                });
+        check(resA.ok && callsA.get() == 2 && flagsA[0] && !flagsA[1],
+                "Case A expected flags=[true, false], calls=2");
+
+        // Case B: Only text custom_emoji present, rejected -> strips text custom_emoji, preserves bold & expandable_blockquote
+        boolean[] flagsB = new boolean[]{false, false};
+        AtomicInteger callsB = new AtomicInteger(0);
+        ColgramBotApiPayload.ApiResponse resB = ColgramBotApiClient.executeWithProgressiveCustomEmojiFallback(
+                plainGrid, entities, flagsB, (g, e) -> {
+                    int n = callsB.incrementAndGet();
+                    if (n == 1) return genericEmojiErr;
+                    check(!ColgramBotApiPayload.hasCustomEmojiEntities(e), "Case B retry must strip text custom_emoji");
+                    check(e.size() == 2 && "bold".equals(e.get(0).type) && "expandable_blockquote".equals(e.get(1).type),
+                            "Case B retry preserves bold and expandable_blockquote");
+                    return okResp;
+                });
+        check(resB.ok && callsB.get() == 2 && !flagsB[0] && flagsB[1],
+                "Case B expected flags=[false, true], calls=2");
+
+        // Case C: Both rejected progressively (generic emoji err -> strip text first -> icon err -> strip icons too)
+        boolean[] flagsC = new boolean[]{false, false};
+        List<String> stagesC = new ArrayList<>();
+        ColgramBotApiPayload.ApiResponse resC = ColgramBotApiClient.executeWithProgressiveCustomEmojiFallback(
+                iconGrid, entities, flagsC, (g, e) -> {
+                    boolean hasIcon = g != null && g.hasIconCustomEmojiIds();
+                    boolean hasTxt = ColgramBotApiPayload.hasCustomEmojiEntities(e);
+                    stagesC.add(hasIcon + ":" + hasTxt);
+                    if (hasTxt) return genericEmojiErr;
+                    if (hasIcon) return iconErr;
+                    check(e.size() == 2 && g.getButton(0, 0).style == ColgramPostButtonsModel.ButtonStyle.PRIMARY,
+                            "Case C final payload keeps button style and non-emoji entities");
+                    return okResp;
+                });
+        check(resC.ok && flagsC[0] && flagsC[1], "Case C expected flags=[true, true]");
+        check(Arrays.asList("true:true", "true:false", "false:false").equals(stagesC),
+                "Case C expected 3-stage progression, got " + stagesC);
+
+        // Case D: Legacy length-1 boolean[] buffer does not throw ArrayIndexOutOfBoundsException
+        boolean[] legacyLen1 = new boolean[]{false};
+        ColgramBotApiPayload.ApiResponse resD = ColgramBotApiClient.executeWithProgressiveCustomEmojiFallback(
+                iconGrid, entities, legacyLen1, (g, e) -> {
+                    if (g.hasIconCustomEmojiIds() || ColgramBotApiPayload.hasCustomEmojiEntities(e)) {
+                        return genericEmojiErr;
+                    }
+                    return okResp;
+                });
+        check(resD.ok && legacyLen1[0], "Case D legacy length-1 array safe and sets [0]=true");
+
+        // Case E: Non-emoji 400 error never triggers retry
+        boolean[] flagsE = new boolean[]{false, false};
+        AtomicInteger callsE = new AtomicInteger(0);
+        ColgramBotApiPayload.ApiResponse resE = ColgramBotApiClient.executeWithProgressiveCustomEmojiFallback(
+                iconGrid, entities, flagsE, (g, e) -> {
+                    callsE.incrementAndGet();
+                    return chatErr;
+                });
+        check(!resE.ok && callsE.get() == 1 && !flagsE[0] && !flagsE[1],
+                "Case E non-emoji error must not retry");
     }
 }

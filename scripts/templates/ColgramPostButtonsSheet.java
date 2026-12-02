@@ -9,20 +9,31 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
+import android.view.ActionMode;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.Menu;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -40,16 +51,27 @@ import org.colgram.core.ColgramPostButtonsStore;
 import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
 import org.telegram.messenger.Utilities;
+import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Components.AnimatedEmojiDrawable;
+import org.telegram.ui.Components.AnimatedEmojiSpan;
 import org.telegram.ui.Components.EditTextBoldCursor;
+import org.telegram.ui.Components.EditTextCaption;
+import org.telegram.ui.Components.EmojiView;
 import org.telegram.ui.Components.LayoutHelper;
+import org.telegram.ui.Components.QuoteSpan;
+import org.telegram.ui.Components.TextStyleSpan;
+import org.telegram.ui.Components.URLSpanReplacement;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -72,6 +94,9 @@ public final class ColgramPostButtonsSheet {
     private static final int MODE_COMPOSER = 0;
     private static final int MODE_EDIT_MESSAGE = 1;
     private static final int MODE_GLOBAL_SETUP = 2;
+    private static final int EMOJI_TARGET_NONE = 0;
+    private static final int EMOJI_TARGET_POST_TEXT = 1;
+    private static final int EMOJI_TARGET_BUTTON_ICON = 2;
     private static final long MAX_STAGED_MEDIA_BYTES = 50L * 1024L * 1024L;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
@@ -89,7 +114,7 @@ public final class ColgramPostButtonsSheet {
     private final long dialogId;
     private final MessageObject editTargetMessage;
     private final ColgramPostButtonsBridge.DeliveryMode deliveryMode;
-    private final String initialPostText;
+    private final CharSequence initialPostText;
 
     private BottomSheet sheet;
     private final AtomicBoolean dismissed = new AtomicBoolean(false);
@@ -135,8 +160,40 @@ public final class ColgramPostButtonsSheet {
     private EditTextBoldCursor btnValueInput;
     private TextView btnValueHintView;
     private EditTextBoldCursor btnIconInput;
+    private LinearLayout btnIconRow;
+    private View btnIconPreviewView;
+    private AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable btnIconPreviewDrawable;
+    private TextView btnIconClearBtn;
 
-    private EditTextBoldCursor postTextInput;
+    private LinearLayout composerCardView;
+    private EditTextCaption postTextInput;
+    private int lastPostSelStart = 0;
+    private int lastPostSelEnd = 0;
+    private int pendingTypingStyleFlags = 0;
+    private boolean suppressPostWatchers = false;
+    private boolean applyingPendingTypingStyle = false;
+    private int pendingInsertStart = 0;
+    private int pendingInsertCount = 0;
+
+    private TextView fmtEmojiBtn;
+    private TextView fmtBoldBtn;
+    private TextView fmtItalicBtn;
+    private TextView fmtUnderlineBtn;
+    private TextView fmtStrikeBtn;
+    private TextView fmtMonoBtn;
+    private TextView fmtSpoilerBtn;
+    private TextView fmtQuoteBtn;
+    private TextView fmtLinkBtn;
+    private TextView fmtClearBtn;
+
+    private ScrollView bodyScrollView;
+    private int normalMaxScrollH;
+    private int emojiOpenMaxScrollH;
+    private FrameLayout emojiDrawerContainer;
+    private EmojiView emojiView;
+    private int emojiTarget = EMOJI_TARGET_NONE;
+    private final boolean[] allowHandleDismiss = new boolean[]{false};
+
     private TextView mediaStatusLabel;
     private TextView mediaClearBtn;
     private LinearLayout optionsChipsRow;
@@ -171,11 +228,15 @@ public final class ColgramPostButtonsSheet {
                         ? ColgramPostButtonsBridge.DeliveryMode.BOT_ACCOUNT_NATIVE
                         : ColgramPostButtonsBridge.DeliveryMode.DIRECT_CHANNEL);
 
-        String composerTxt = "";
+        CharSequence composerTxt = "";
         if (chatActivity != null && chatActivity.chatActivityEnterView != null
-                && chatActivity.chatActivityEnterView.getEditField() != null
-                && chatActivity.chatActivityEnterView.getEditField().getText() != null) {
-            composerTxt = chatActivity.chatActivityEnterView.getEditField().getText().toString();
+                && chatActivity.chatActivityEnterView.getEditField() != null) {
+            EditTextCaption editField = chatActivity.chatActivityEnterView.getEditField();
+            CharSequence rawComposer = editField.getTextToUse();
+            if (rawComposer != null && rawComposer.length() > 0) {
+                Paint.FontMetricsInt fm = editField.getPaint() != null ? editField.getPaint().getFontMetricsInt() : null;
+                composerTxt = cloneRichTextForTarget(rawComposer, fm, false);
+            }
         }
         this.initialPostText = composerTxt;
 
@@ -393,11 +454,19 @@ public final class ColgramPostButtonsSheet {
 
     private void show() {
         activeSheetRef = new WeakReference<>(this);
-        final boolean[] allowHandleDismiss = new boolean[]{false};
+        allowHandleDismiss[0] = false;
         sheet = new BottomSheet(activity, true, resourcesProvider) {
             @Override
             protected boolean canDismissWithSwipe() {
                 return allowHandleDismiss[0];
+            }
+
+            @Override
+            public void onBackPressed() {
+                if (closeEmojiDrawer()) {
+                    return;
+                }
+                super.onBackPressed();
             }
         };
 
@@ -423,12 +492,17 @@ public final class ColgramPostButtonsSheet {
         root.addView(buildHeader(), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         // Scrollable body
-        final int maxScrollH = Math.max(dp(240), Math.min(dp(560), (int) (AndroidUtilities.displaySize.y * 0.64f)));
-        ScrollView scroll = new ScrollView(activity) {
+        int screenH = AndroidUtilities.displaySize != null && AndroidUtilities.displaySize.y > 0
+                ? AndroidUtilities.displaySize.y : dp(720);
+        normalMaxScrollH = Math.max(dp(240), Math.min(dp(560), (int) (screenH * 0.64f)));
+        emojiOpenMaxScrollH = Math.max(dp(150), Math.min(dp(340), (int) (screenH * 0.34f)));
+        bodyScrollView = new ScrollView(activity) {
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                boolean drawerOpen = emojiDrawerContainer != null && emojiDrawerContainer.getVisibility() == View.VISIBLE;
+                int activeMax = drawerOpen ? emojiOpenMaxScrollH : normalMaxScrollH;
                 int hSize = MeasureSpec.getSize(heightMeasureSpec);
-                int capped = hSize > 0 ? Math.min(hSize, maxScrollH) : maxScrollH;
+                int capped = hSize > 0 ? Math.min(hSize, activeMax) : activeMax;
                 super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(capped, MeasureSpec.AT_MOST));
             }
 
@@ -446,13 +520,13 @@ public final class ColgramPostButtonsSheet {
                 return super.onTouchEvent(ev);
             }
         };
-        scroll.setVerticalScrollBarEnabled(true);
-        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        bodyScrollView.setVerticalScrollBarEnabled(true);
+        bodyScrollView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
 
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(0, dp(2), 0, dp(8));
-        scroll.addView(body, LayoutHelper.createScroll(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+        bodyScrollView.addView(body, LayoutHelper.createScroll(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
 
         if (!ColgramPostButtonsBridge.isBotAccount(currentAccount)) {
             body.addView(buildBotSetupCard(),
@@ -472,7 +546,18 @@ public final class ColgramPostButtonsSheet {
                     LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
         }
 
-        root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        root.addView(bodyScrollView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
+        // Embedded native EmojiView drawer outside ScrollView so RecyclerListView never fights ScrollView
+        emojiDrawerContainer = new FrameLayout(activity);
+        emojiDrawerContainer.setVisibility(View.GONE);
+        emojiDrawerContainer.setPadding(dp(1), dp(1), dp(1), dp(1));
+        emojiDrawerContainer.setBackground(ColgramUiKit.makeRoundedBg(
+                pal.cardSurface, ColgramUiKit.CARD_RADIUS_DP, pal.borderSubtle, 1f));
+        if (Build.VERSION.SDK_INT >= 21) {
+            emojiDrawerContainer.setClipToOutline(true);
+        }
+        root.addView(emojiDrawerContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 260, 0, 0, 0, 8));
 
         inlineStatusBanner = new TextView(activity);
         inlineStatusBanner.setVisibility(View.GONE);
@@ -487,11 +572,41 @@ public final class ColgramPostButtonsSheet {
         root.addView(buildBottomCtaBar(), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         final AtomicBoolean popped = new AtomicBoolean(false);
+        final AtomicBoolean resourcesCleaned = new AtomicBoolean(false);
         final Runnable cleanupOnClose = () -> {
             dismissed.set(true);
             MAIN_HANDLER.removeCallbacks(autoHideBannerTask);
             if (ColgramBuildFlags.KOLITI_ENABLED && popped.compareAndSet(false, true)) {
                 ColgramGlobalOrbController.popModalSuppression();
+            }
+            if (resourcesCleaned.compareAndSet(false, true)) {
+                if (postTextInput != null) {
+                    try {
+                        postTextInput.hideActionMode();
+                    } catch (Throwable ignored) {}
+                    try {
+                        postTextInput.closeCreationLinkDialog(true);
+                    } catch (Throwable ignored) {}
+                    try {
+                        postTextInput.recycleEmojis();
+                    } catch (Throwable ignored) {}
+                }
+                if (btnIconPreviewDrawable != null) {
+                    try {
+                        btnIconPreviewDrawable.detach();
+                    } catch (Throwable ignored) {}
+                }
+                if (emojiView != null) {
+                    detachEmojiViewObservers(emojiView);
+                    try {
+                        emojiView.onDestroy();
+                    } catch (Throwable ignored) {}
+                    emojiView = null;
+                }
+                if (emojiDrawerContainer != null) {
+                    emojiDrawerContainer.removeAllViews();
+                }
+                emojiTarget = EMOJI_TARGET_NONE;
             }
             ColgramPostButtonsSheet cur = activeSheetRef != null ? activeSheetRef.get() : null;
             if (cur == ColgramPostButtonsSheet.this) {
@@ -503,11 +618,11 @@ public final class ColgramPostButtonsSheet {
             stagedMediaFile = null;
         };
 
+        root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {}
+            @Override public void onViewDetachedFromWindow(View v) { cleanupOnClose.run(); }
+        });
         if (ColgramBuildFlags.KOLITI_ENABLED) {
-            root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override public void onViewAttachedToWindow(View v) {}
-                @Override public void onViewDetachedFromWindow(View v) { cleanupOnClose.run(); }
-            });
             ColgramGlobalOrbController.pushModalSuppression();
         }
         sheet.setCustomView(root);
@@ -611,8 +726,8 @@ public final class ColgramPostButtonsSheet {
 
         TextView hint = new TextView(activity);
         hint.setText(ru
-                ? "Подключите своего бота от @BotFather: в каналах и группах он публикует напрямую (как админ/участник), а в ЛС, Избранном и без прав — через пересылку без подписи автора. Токен шифруется локально в AndroidKeyStore (AES-256-GCM) и идёт напрямую в api.telegram.org."
-                : "Connect your @BotFather bot: posts directly in channels/groups (as admin/member), or forwards without author in PMs, Saved Messages, and restricted groups. Token is encrypted locally via AndroidKeyStore (AES-256-GCM) and sent directly to api.telegram.org.");
+                ? "Telegram API позволяет прикреплять инлайн-кнопки только через бота — привяжите своего @BotFather бота один раз, и посты будут уходить прямо из вашего обычного аккаунта (в каналы/группы напрямую, в ЛС и Избранное — пересылкой без автора). Токен шифруется в AndroidKeyStore (AES-256-GCM). Сетку, пресеты и черновик можно собирать и без токена."
+                : "Telegram API only allows inline buttons via a bot — link your @BotFather bot once and posts will publish directly from your regular account (direct in channels/groups, authorless forward in PMs/Saved). Token is encrypted in AndroidKeyStore (AES-256-GCM). Authoring, presets, and draft attach work offline too.");
         hint.setTextColor(pal.textSecondary);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
         hint.setLineSpacing(dp(2), 1.0f);
@@ -653,6 +768,7 @@ public final class ColgramPostButtonsSheet {
                 "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 true);
+        attachCloseEmojiOnFocus(botTokenInput);
         LinearLayout tokenBox = ColgramUiKit.makeInputContainer(activity, pal, botTokenInput, true);
         tokenInputRow.addView(tokenBox, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
 
@@ -815,6 +931,7 @@ public final class ColgramPostButtonsSheet {
                 activity, resourcesProvider, pal,
                 ru ? "Текст кнопки" : "Button label", "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, true);
+        attachCloseEmojiOnFocus(btnTextInput);
         btnTextInput.addTextChangedListener(new SimpleWatcher(() -> {
             if (suppressEditorWatchers) return;
             ColgramPostButtonsModel.ButtonSpec cur = currentSelectedButton();
@@ -844,6 +961,7 @@ public final class ColgramPostButtonsSheet {
                 activity, resourcesProvider, pal,
                 "https://t.me/...", "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, true);
+        attachCloseEmojiOnFocus(btnValueInput);
         btnValueInput.addTextChangedListener(new SimpleWatcher(() -> {
             if (suppressEditorWatchers) return;
             ColgramPostButtonsModel.ButtonSpec cur = currentSelectedButton();
@@ -859,23 +977,96 @@ public final class ColgramPostButtonsSheet {
         btnValueHintView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
         editorCard.addView(btnValueHintView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
-        // Optional Custom Emoji ID
+        // Optional Custom Emoji ID + live AnimatedEmojiDrawable preview badge + ✨ picker + ✕ clear
         btnIconInput = ColgramUiKit.makeStyledEditText(
                 activity, resourcesProvider, pal,
-                ru ? "Custom Emoji ID (необяз., напр. 5368324170671202286)"
-                        : "Custom Emoji ID (optional, numeric)",
+                ru ? "Custom Emoji ID (или ✨)"
+                        : "Custom Emoji ID (or ✨)",
                 "",
                 InputType.TYPE_CLASS_NUMBER, true);
+        attachCloseEmojiOnFocus(btnIconInput);
         btnIconInput.addTextChangedListener(new SimpleWatcher(() -> {
             if (suppressEditorWatchers) return;
             ColgramPostButtonsModel.ButtonSpec cur = currentSelectedButton();
             if (cur == null) return;
             long iconId = parseIconId(textOf(btnIconInput));
             grid = grid.updateButton(selectedRow, selectedCol, cur.withIconCustomEmojiId(iconId));
+            refreshButtonIconPreview(iconId, null);
             refreshGridPreviewOnly();
         }));
-        editorCard.addView(ColgramUiKit.makeInputContainer(activity, pal, btnIconInput, false),
-                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        btnIconRow = new LinearLayout(activity);
+        btnIconRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnIconRow.setGravity(Gravity.CENTER_VERTICAL);
+        btnIconRow.addView(ColgramUiKit.makeInputContainer(activity, pal, btnIconInput, false),
+                LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
+
+        btnIconPreviewView = new View(activity) {
+            @Override
+            protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                if (btnIconPreviewDrawable != null) {
+                    btnIconPreviewDrawable.attach();
+                }
+            }
+
+            @Override
+            protected void onDetachedFromWindow() {
+                super.onDetachedFromWindow();
+                if (btnIconPreviewDrawable != null) {
+                    btnIconPreviewDrawable.detach();
+                }
+            }
+
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                if (btnIconPreviewDrawable != null && !btnIconPreviewDrawable.isEmpty()) {
+                    int pad = dp(5);
+                    btnIconPreviewDrawable.setBounds(pad, pad, getWidth() - pad, getHeight() - pad);
+                    btnIconPreviewDrawable.draw(canvas);
+                }
+            }
+        };
+        btnIconPreviewDrawable = new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(
+                btnIconPreviewView, false, dp(22), AnimatedEmojiDrawable.CACHE_TYPE_ALERT_PREVIEW);
+        btnIconPreviewDrawable.setCurrentAccount(currentAccount);
+        btnIconPreviewView.setBackground(ColgramUiKit.makeRoundedBg(
+                pal.chipSurface, ColgramUiKit.PILL_RADIUS_DP, pal.borderSubtle, 1f));
+        btnIconPreviewView.setVisibility(View.GONE);
+        btnIconRow.addView(btnIconPreviewView, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+
+        TextView btnIconPickerBtn = ColgramUiKit.makePillChip(
+                activity, "✨",
+                ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x2A : 0x18),
+                pal.accentPrimary,
+                ColgramUiKit.withAlpha(pal.accentPrimary, 0x4A));
+        btnIconPickerBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+        btnIconPickerBtn.setMinHeight(dp(34));
+        btnIconPickerBtn.setPadding(dp(11), dp(7), dp(11), dp(7));
+        btnIconPickerBtn.setOnClickListener(v -> {
+            if (emojiTarget == EMOJI_TARGET_BUTTON_ICON
+                    && emojiDrawerContainer != null
+                    && emojiDrawerContainer.getVisibility() == View.VISIBLE) {
+                closeEmojiDrawer();
+            } else {
+                openEmojiDrawer(EMOJI_TARGET_BUTTON_ICON);
+            }
+        });
+        btnIconRow.addView(btnIconPickerBtn, LayoutHelper.createLinear(
+                LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 0, 0, 0, 0));
+
+        btnIconClearBtn = ColgramUiKit.makePillChip(
+                activity, "✕",
+                pal.chipSurface, pal.semanticCrimson, pal.borderSubtle);
+        btnIconClearBtn.setMinHeight(dp(34));
+        btnIconClearBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        btnIconClearBtn.setVisibility(View.GONE);
+        btnIconClearBtn.setOnClickListener(v -> clearSelectedButtonIcon());
+        btnIconRow.addView(btnIconClearBtn, LayoutHelper.createLinear(
+                LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
+
+        editorCard.addView(btnIconRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
         // Button quick-move / duplicate / delete row
         LinearLayout actions = new LinearLayout(activity);
@@ -921,23 +1112,208 @@ public final class ColgramPostButtonsSheet {
     }
 
     private View buildComposerContentCard() {
-        LinearLayout card = ColgramUiKit.makeCard(activity, pal, false);
+        composerCardView = ColgramUiKit.makeCard(activity, pal, false);
         TextView lbl = new TextView(activity);
         lbl.setText(ru ? "Текст, медиа и параметры поста" : "Post Text, Media & Options");
         lbl.setTextColor(pal.textPrimary);
         lbl.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
         lbl.setTypeface(AndroidUtilities.bold());
-        card.addView(lbl, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+        composerCardView.addView(lbl, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
-        postTextInput = ColgramUiKit.makeStyledEditText(
-                activity, resourcesProvider, pal,
-                ru ? "Текст поста или подпись к медиа (поддерживает Markdown **жирный** / `код`)"
-                        : "Post text or media caption (supports Markdown)",
-                initialPostText,
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
-                false);
-        card.addView(ColgramUiKit.makeInputContainer(activity, pal, postTextInput, false),
+        // 1-Tap Rich Formatting + Emoji Toolbar
+        HorizontalScrollView fmtScroll = new HorizontalScrollView(activity);
+        fmtScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout fmtBar = new LinearLayout(activity);
+        fmtBar.setOrientation(LinearLayout.HORIZONTAL);
+        fmtBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        fmtEmojiBtn = makeFormatPill("😀", null, 0);
+        fmtEmojiBtn.setOnClickListener(v -> {
+            if (emojiTarget == EMOJI_TARGET_POST_TEXT
+                    && emojiDrawerContainer != null
+                    && emojiDrawerContainer.getVisibility() == View.VISIBLE) {
+                closeEmojiDrawer();
+                if (postTextInput != null) {
+                    postTextInput.requestFocus();
+                    AndroidUtilities.showKeyboard(postTextInput);
+                }
+            } else {
+                if (postTextInput != null) {
+                    AndroidUtilities.hideKeyboard(postTextInput);
+                }
+                openEmojiDrawer(EMOJI_TARGET_POST_TEXT);
+            }
+        });
+        fmtBoldBtn = makeFormatPill("B", AndroidUtilities.bold(), 0);
+        fmtBoldBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_BOLD));
+        fmtItalicBtn = makeFormatPill("I", AndroidUtilities.getTypeface("fonts/ritalic.ttf"), 0);
+        fmtItalicBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_ITALIC));
+        fmtUnderlineBtn = makeFormatPill("U", null, Paint.UNDERLINE_TEXT_FLAG);
+        fmtUnderlineBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_UNDERLINE));
+        fmtStrikeBtn = makeFormatPill("S", null, Paint.STRIKE_THRU_TEXT_FLAG);
+        fmtStrikeBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_STRIKE));
+        fmtMonoBtn = makeFormatPill("</>", Typeface.MONOSPACE, 0);
+        fmtMonoBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_MONO));
+        fmtSpoilerBtn = makeFormatPill("||", AndroidUtilities.bold(), 0);
+        fmtSpoilerBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_SPOILER));
+        fmtQuoteBtn = makeFormatPill("❝", AndroidUtilities.bold(), 0);
+        fmtQuoteBtn.setOnClickListener(v -> handleQuoteToolbarTap());
+        fmtQuoteBtn.setOnLongClickListener(v -> {
+            handleQuoteToolbarLongPress();
+            return true;
+        });
+        fmtLinkBtn = makeFormatPill("🔗", null, 0);
+        fmtLinkBtn.setOnClickListener(v -> handleLinkToolbarTap());
+        fmtClearBtn = makeFormatPill("✕", AndroidUtilities.bold(), 0);
+        fmtClearBtn.setOnClickListener(v -> handleClearFormattingTap());
+
+        TextView[] fmtButtons = new TextView[]{
+                fmtEmojiBtn, fmtBoldBtn, fmtItalicBtn, fmtUnderlineBtn, fmtStrikeBtn,
+                fmtMonoBtn, fmtSpoilerBtn, fmtQuoteBtn, fmtLinkBtn, fmtClearBtn
+        };
+        for (int i = 0; i < fmtButtons.length; i++) {
+            fmtBar.addView(fmtButtons[i], LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                    0, 0, i == fmtButtons.length - 1 ? 0 : 6, 0));
+        }
+        fmtScroll.addView(fmtBar, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+        composerCardView.addView(fmtScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        postTextInput = new EditTextCaption(activity, resourcesProvider) {
+            @Override
+            protected void extendActionMode(ActionMode mode, Menu menu) {
+                ChatActivity.fillActionModeMenu(menu, null, true, true);
+                super.extendActionMode(mode, menu);
+            }
+
+            @Override
+            protected void onSelectionChanged(int selStart, int selEnd) {
+                super.onSelectionChanged(selStart, selEnd);
+                if (suppressOnTextChanged || suppressPostWatchers) {
+                    return;
+                }
+                int len = getText() != null ? getText().length() : 0;
+                int a = Math.max(0, Math.min(selStart, len));
+                int b = Math.max(0, Math.min(selEnd, len));
+                if (a > b) {
+                    int tmp = a;
+                    a = b;
+                    b = tmp;
+                }
+                lastPostSelStart = a;
+                lastPostSelEnd = b;
+                updateFormattingToolbarState();
+            }
+        };
+        postTextInput.setAllowTextEntitiesIntersection(true);
+        postTextInput.quoteColor = pal.accentPrimary;
+        if (Build.VERSION.SDK_INT >= 28) {
+            postTextInput.setFallbackLineSpacing(false);
+        }
+        postTextInput.setHint(ru
+                ? "Текст поста или подпись к медиа (жирный, цитаты, ссылки, спойлеры, эмодзи)"
+                : "Post text or media caption (rich formatting, quotes, links, spoilers, emoji)");
+        postTextInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
+        postTextInput.setTextColor(pal.textPrimary);
+        postTextInput.setHintTextColor(pal.textSecondary);
+        postTextInput.setCursorColor(pal.accentPrimary);
+        postTextInput.setCursorSize(dp(18));
+        postTextInput.setCursorWidth(1.6f);
+        postTextInput.setHandlesColor(pal.accentPrimary);
+        postTextInput.setHighlightColor(ColgramUiKit.withAlpha(pal.accentPrimary, 0x38));
+        postTextInput.setLinkTextColor(pal.accentPrimary);
+        postTextInput.setBackground(null);
+        postTextInput.setPadding(0, 0, 0, 0);
+        postTextInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        postTextInput.setSingleLine(false);
+        postTextInput.setMinLines(2);
+        postTextInput.setMaxLines(6);
+        postTextInput.setGravity(Gravity.TOP | Gravity.START);
+        postTextInput.setVerticalScrollBarEnabled(true);
+        postTextInput.setDelegate(this::updateFormattingToolbarState);
+
+        if (initialPostText != null && initialPostText.length() > 0) {
+            SpannableStringBuilder initSsb = cloneRichTextForTarget(
+                    initialPostText,
+                    postTextInput.getPaint() != null ? postTextInput.getPaint().getFontMetricsInt() : null,
+                    true);
+            suppressPostWatchers = true;
+            try {
+                postTextInput.setText(initSsb);
+                int len = postTextInput.getText() != null ? postTextInput.getText().length() : 0;
+                postTextInput.setSelection(len, len);
+                lastPostSelStart = len;
+                lastPostSelEnd = len;
+            } finally {
+                suppressPostWatchers = false;
+            }
+            postTextInput.updateAnimatedEmoji(true);
+        }
+
+        postTextInput.setOnTouchListener((v, ev) -> {
+            allowHandleDismiss[0] = false;
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                closeEmojiDrawer();
+            }
+            if (v.canScrollVertically(-1) || v.canScrollVertically(1)) {
+                if (v.getParent() != null) {
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                }
+            }
+            if ((act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) && v.getParent() != null) {
+                v.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            return false;
+        });
+
+        postTextInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (suppressPostWatchers || applyingPendingTypingStyle) return;
+                if (pendingTypingStyleFlags != 0 && count > 0) {
+                    pendingInsertStart = start;
+                    pendingInsertCount = count;
+                } else {
+                    pendingInsertCount = 0;
+                }
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (suppressPostWatchers || applyingPendingTypingStyle) return;
+                if (s != null && pendingTypingStyleFlags != 0 && pendingInsertCount > 0) {
+                    int applyStart = Math.max(0, pendingInsertStart);
+                    int applyEnd = Math.min(s.length(), pendingInsertStart + pendingInsertCount);
+                    pendingInsertCount = 0;
+                    if (applyStart < applyEnd) {
+                        applyingPendingTypingStyle = true;
+                        try {
+                            TextStyleSpan.TextStyleRun run = new TextStyleSpan.TextStyleRun();
+                            run.flags = pendingTypingStyleFlags;
+                            MediaDataController.addStyleToText(
+                                    new TextStyleSpan(run), applyStart, applyEnd, s, true);
+                            if ((pendingTypingStyleFlags & TextStyleSpan.FLAG_STYLE_SPOILER) != 0) {
+                                postTextInput.invalidateEffects();
+                            }
+                        } finally {
+                            applyingPendingTypingStyle = false;
+                        }
+                    }
+                }
+                updateFormattingToolbarState();
+            }
+        });
+
+        LinearLayout postInputBox = ColgramUiKit.makeInputContainer(activity, pal, postTextInput, false);
+        postInputBox.setClipChildren(false);
+        postInputBox.setClipToPadding(false);
+        composerCardView.addView(postInputBox,
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+        updateFormattingToolbarState();
 
         // Media row
         LinearLayout mediaRow = new LinearLayout(activity);
@@ -979,7 +1355,7 @@ public final class ColgramPostButtonsSheet {
             refreshMediaSection();
         });
         mediaRow.addView(mediaClearBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 6, 0, 0, 0));
-        card.addView(mediaRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+        composerCardView.addView(mediaRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
         // Post options toggles
         HorizontalScrollView optScroll = new HorizontalScrollView(activity);
@@ -987,9 +1363,9 @@ public final class ColgramPostButtonsSheet {
         optionsChipsRow = new LinearLayout(activity);
         optionsChipsRow.setOrientation(LinearLayout.HORIZONTAL);
         optScroll.addView(optionsChipsRow, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
-        card.addView(optScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        composerCardView.addView(optScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-        return card;
+        return composerCardView;
     }
 
     private View buildBottomCtaBar() {
@@ -1385,6 +1761,7 @@ public final class ColgramPostButtonsSheet {
             suppressEditorWatchers = false;
         }
 
+        refreshButtonIconPreview(btn.iconCustomEmojiId, null);
         btnValueInput.setHint(hintForType(btn.type));
         refreshColorChips(btn.style);
         refreshTypeChips(btn.type);
@@ -1666,9 +2043,14 @@ public final class ColgramPostButtonsSheet {
 
     private void syncComposerTextOnDraftSave() {
         if (chatActivity != null && chatActivity.chatActivityEnterView != null && postTextInput != null) {
-            String edited = textOf(postTextInput);
-            if (!TextUtils.equals(edited, initialPostText)) {
-                chatActivity.chatActivityEnterView.setFieldText(edited);
+            EditTextCaption targetField = chatActivity.chatActivityEnterView.getEditField();
+            if (targetField == null) return;
+            CharSequence edited = postTextInput.getTextToUse();
+            if (richTextDiffers(edited, initialPostText)) {
+                Paint.FontMetricsInt fm = targetField.getPaint() != null ? targetField.getPaint().getFontMetricsInt() : null;
+                SpannableStringBuilder synced = cloneRichTextForTarget(edited, fm, true);
+                chatActivity.chatActivityEnterView.setFieldText(synced);
+                targetField.updateAnimatedEmoji(true);
             }
         }
     }
@@ -1728,11 +2110,14 @@ public final class ColgramPostButtonsSheet {
                     : "PM/Saved forwarding only keeps URL and Inline buttons. Tap Keep URL/Inline above.", true);
             return;
         }
-        String text = textOf(postTextInput);
+        CharSequence rawRich = postTextInput != null ? postTextInput.getTextToUse() : "";
+        Paint.FontMetricsInt richFm = (postTextInput != null && postTextInput.getPaint() != null)
+                ? postTextInput.getPaint().getFontMetricsInt() : null;
+        final SpannableStringBuilder richText = cloneRichTextForTarget(rawRich, richFm, false);
         setBusyUi(true, primaryCta, ru ? "Публикация…" : "Publishing…");
         ColgramPostButtonsBridge.publishPost(
                 chatActivity,
-                text,
+                richText,
                 stagedMediaFile,
                 stagedMediaName,
                 stagedMediaMime,
@@ -1746,10 +2131,13 @@ public final class ColgramPostButtonsSheet {
                         ColgramPostButtonsBridge.clearDraft(currentAccount, dialogId);
                         stagedMediaFile = null;
                         if (chatActivity != null && chatActivity.chatActivityEnterView != null) {
-                            String curComposer = chatActivity.chatActivityEnterView.getEditField() != null
-                                    && chatActivity.chatActivityEnterView.getEditField().getText() != null
-                                    ? chatActivity.chatActivityEnterView.getEditField().getText().toString() : "";
-                            if (curComposer.equals(text) || curComposer.equals(initialPostText)) {
+                            EditTextCaption composerField = chatActivity.chatActivityEnterView.getEditField();
+                            CharSequence curComposer = composerField != null ? composerField.getTextToUse() : "";
+                            if (curComposer != null && curComposer.length() > 0
+                                    && (MediaDataController.stringsEqual(curComposer, richText)
+                                    || MediaDataController.stringsEqual(curComposer, initialPostText)
+                                    || TextUtils.equals(AndroidUtilities.getTrimmedString(curComposer), AndroidUtilities.getTrimmedString(richText))
+                                    || TextUtils.equals(AndroidUtilities.getTrimmedString(curComposer), AndroidUtilities.getTrimmedString(initialPostText)))) {
                                 chatActivity.chatActivityEnterView.setFieldText("");
                             }
                             chatActivity.chatActivityEnterView.colgramUpdatePostButtonsBadge();
@@ -1871,6 +2259,12 @@ public final class ColgramPostButtonsSheet {
     private void dismissQuietly() {
         if (dismissed.compareAndSet(false, true)) {
             MAIN_HANDLER.removeCallbacks(autoHideBannerTask);
+            if (postTextInput != null) {
+                try {
+                    postTextInput.hideActionMode();
+                    postTextInput.closeCreationLinkDialog(true);
+                } catch (Throwable ignored) {}
+            }
             try {
                 if (sheet != null && !sheet.isDismissed()) {
                     sheet.dismiss();
@@ -1971,6 +2365,687 @@ public final class ColgramPostButtonsSheet {
             case AUDIO: return ru ? "Аудио" : "Audio";
             default: return ru ? "Файл" : "File";
         }
+    }
+
+    private void attachCloseEmojiOnFocus(View v) {
+        if (v == null) return;
+        v.setOnFocusChangeListener((view, hasFocus) -> {
+            if (hasFocus) {
+                closeEmojiDrawer();
+            }
+        });
+    }
+
+    private TextView makeFormatPill(String label, Typeface typeface, int extraPaintFlags) {
+        TextView pill = ColgramUiKit.makePillChip(
+                activity, label, pal.chipSurface, pal.textPrimary, pal.borderSubtle);
+        pill.setMinWidth(dp(32));
+        pill.setMinHeight(dp(30));
+        pill.setPadding(dp(9), dp(5), dp(9), dp(5));
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        if (typeface != null) {
+            pill.setTypeface(typeface);
+        }
+        if (extraPaintFlags != 0) {
+            pill.setPaintFlags(pill.getPaintFlags() | extraPaintFlags);
+        }
+        return pill;
+    }
+
+    private void styleFormatPill(TextView pill, boolean active) {
+        if (pill == null) return;
+        pill.setTextColor(active ? pal.accentPrimary : pal.textPrimary);
+        pill.setBackground(ColgramUiKit.makeRoundedBg(
+                active ? ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x2F : 0x1A) : pal.chipSurface,
+                ColgramUiKit.PILL_RADIUS_DP,
+                active ? ColgramUiKit.withAlpha(pal.accentPrimary, 0x66) : pal.borderSubtle,
+                1f));
+    }
+
+    private int[] resolvePostTextRange(Editable ed) {
+        if (postTextInput == null || ed == null) {
+            return new int[]{0, 0};
+        }
+        int len = ed.length();
+        int start = postTextInput.getSelectionStart();
+        int end = postTextInput.getSelectionEnd();
+        if (start < 0 || end < 0) {
+            start = lastPostSelStart;
+            end = lastPostSelEnd;
+        }
+        start = Math.max(0, Math.min(start, len));
+        end = Math.max(0, Math.min(end, len));
+        if (start > end) {
+            int tmp = start;
+            start = end;
+            end = tmp;
+        }
+        return new int[]{start, end};
+    }
+
+    private void togglePostStyle(int flag) {
+        if (postTextInput == null) return;
+        Editable ed = postTextInput.getText();
+        int[] sel = resolvePostTextRange(ed);
+        int start = sel[0];
+        int end = sel[1];
+        if (ed != null && start < end) {
+            postTextInput.setSelection(start, end);
+            postTextInput.setSelectionOverride(-1, -1);
+            postTextInput.toggleStyleForSelection(flag);
+        } else {
+            if ((pendingTypingStyleFlags & flag) == 0) {
+                if (flag == TextStyleSpan.FLAG_STYLE_MONO) {
+                    pendingTypingStyleFlags = TextStyleSpan.FLAG_STYLE_MONO;
+                } else {
+                    pendingTypingStyleFlags &= ~TextStyleSpan.FLAG_STYLE_MONO;
+                    pendingTypingStyleFlags |= flag;
+                }
+            } else {
+                pendingTypingStyleFlags &= ~flag;
+            }
+        }
+        updateFormattingToolbarState();
+    }
+
+    private static int[] expandToCurrentLine(Editable ed, int pos) {
+        if (ed == null || ed.length() == 0) return new int[]{0, 0};
+        int len = ed.length();
+        int p = Math.max(0, Math.min(pos, len));
+        int lineStart = p;
+        while (lineStart > 0 && ed.charAt(lineStart - 1) != '\n') {
+            lineStart--;
+        }
+        int lineEnd = p;
+        while (lineEnd < len && ed.charAt(lineEnd) != '\n') {
+            lineEnd++;
+        }
+        return new int[]{lineStart, lineEnd};
+    }
+
+    private static QuoteSpan.QuoteStyleSpan[] findIntersectingQuotes(Editable ed, int start, int end) {
+        if (ed == null) return new QuoteSpan.QuoteStyleSpan[0];
+        int[] checkRange = (start == end) ? expandToCurrentLine(ed, start) : new int[]{start, end};
+        int rStart = checkRange[0];
+        int rEnd = checkRange[1];
+        if (rStart >= rEnd) {
+            return ed.getSpans(start, end, QuoteSpan.QuoteStyleSpan.class);
+        }
+        QuoteSpan.QuoteStyleSpan[] all = ed.getSpans(rStart, rEnd, QuoteSpan.QuoteStyleSpan.class);
+        if (all == null || all.length == 0) return new QuoteSpan.QuoteStyleSpan[0];
+        java.util.ArrayList<QuoteSpan.QuoteStyleSpan> matches = new java.util.ArrayList<>(all.length);
+        for (QuoteSpan.QuoteStyleSpan qs : all) {
+            int ss = ed.getSpanStart(qs);
+            int se = ed.getSpanEnd(qs);
+            if (se > rStart && ss < rEnd) {
+                matches.add(qs);
+            }
+        }
+        return matches.toArray(new QuoteSpan.QuoteStyleSpan[0]);
+    }
+
+    private static void removeQuoteSpans(Editable ed, QuoteSpan.QuoteStyleSpan[] spans) {
+        if (ed == null || spans == null) return;
+        for (QuoteSpan.QuoteStyleSpan qs : spans) {
+            if (qs == null) continue;
+            ed.removeSpan(qs);
+            if (qs.span != null) {
+                ed.removeSpan(qs.span);
+                if (qs.span.collapsedSpan != null) {
+                    ed.removeSpan(qs.span.collapsedSpan);
+                }
+            }
+        }
+        QuoteSpan.QuoteButtonNewLineSpan[] hacks = ed.getSpans(0, ed.length(), QuoteSpan.QuoteButtonNewLineSpan.class);
+        if (hacks != null) {
+            for (int i = hacks.length - 1; i >= 0; i--) {
+                int hs = ed.getSpanStart(hacks[i]);
+                int he = ed.getSpanEnd(hacks[i]);
+                ed.removeSpan(hacks[i]);
+                if (hs >= 0 && he > hs && he <= ed.length()) {
+                    ed.delete(hs, he);
+                }
+            }
+        }
+    }
+
+    private void handleQuoteToolbarTap() {
+        if (postTextInput == null) return;
+        Editable ed = postTextInput.getText();
+        if (ed == null) return;
+        int[] sel = resolvePostTextRange(ed);
+        int start = sel[0];
+        int end = sel[1];
+
+        QuoteSpan.QuoteStyleSpan[] existing = findIntersectingQuotes(ed, start, end);
+        if (existing.length > 0) {
+            int qStart = ed.length();
+            int qEnd = 0;
+            boolean anyCollapsing = false;
+            for (QuoteSpan.QuoteStyleSpan qs : existing) {
+                int ss = ed.getSpanStart(qs);
+                int se = ed.getSpanEnd(qs);
+                if (ss >= 0 && ss < qStart) qStart = ss;
+                if (se > qEnd) qEnd = se;
+                if (qs.span != null && qs.span.isCollapsing) {
+                    anyCollapsing = true;
+                }
+            }
+            if (!anyCollapsing) {
+                // Normal quote -> collapsible quote via makeSelectedQuote(true)
+                int preLen = ed.length();
+                removeQuoteSpans(ed, existing);
+                int delta = preLen - ed.length();
+                qEnd = Math.max(qStart, Math.min(ed.length(), qEnd - delta));
+                while (qEnd > qStart && ed.charAt(qEnd - 1) == '\n') {
+                    qEnd--;
+                }
+                if (qStart < qEnd) {
+                    postTextInput.setSelection(qStart, qEnd);
+                    postTextInput.setSelectionOverride(-1, -1);
+                    postTextInput.makeSelectedQuote(true);
+                } else {
+                    postTextInput.invalidateQuotes(true);
+                    postTextInput.invalidateEffects();
+                }
+            } else {
+                // Collapsible quote -> clear quote
+                removeQuoteSpans(ed, existing);
+                postTextInput.invalidateQuotes(true);
+                postTextInput.invalidateEffects();
+            }
+            updateFormattingToolbarState();
+            return;
+        }
+
+        int[] target = (start < end) ? new int[]{start, end} : expandToCurrentLine(ed, start);
+        if (target[0] >= target[1]) {
+            showSheetFeedback(ru ? "Введите текст или выделите строку для цитаты" : "Enter or select text to quote", false);
+            return;
+        }
+        postTextInput.setSelection(target[0], target[1]);
+        postTextInput.setSelectionOverride(-1, -1);
+        postTextInput.makeSelectedQuote(false);
+        updateFormattingToolbarState();
+    }
+
+    private void handleQuoteToolbarLongPress() {
+        if (postTextInput == null) return;
+        Editable ed = postTextInput.getText();
+        if (ed == null) return;
+        int[] sel = resolvePostTextRange(ed);
+        int start = sel[0];
+        int end = sel[1];
+
+        QuoteSpan.QuoteStyleSpan[] existing = findIntersectingQuotes(ed, start, end);
+        int targetStart;
+        int targetEnd;
+        if (existing.length > 0) {
+            targetStart = ed.length();
+            targetEnd = 0;
+            for (QuoteSpan.QuoteStyleSpan qs : existing) {
+                int ss = ed.getSpanStart(qs);
+                int se = ed.getSpanEnd(qs);
+                if (ss >= 0 && ss < targetStart) targetStart = ss;
+                if (se > targetEnd) targetEnd = se;
+            }
+            int preLen = ed.length();
+            removeQuoteSpans(ed, existing);
+            int delta = preLen - ed.length();
+            targetEnd = Math.max(targetStart, Math.min(ed.length(), targetEnd - delta));
+            while (targetEnd > targetStart && ed.charAt(targetEnd - 1) == '\n') {
+                targetEnd--;
+            }
+        } else {
+            int[] target = (start < end) ? new int[]{start, end} : expandToCurrentLine(ed, start);
+            targetStart = target[0];
+            targetEnd = target[1];
+        }
+        if (targetStart >= targetEnd) {
+            showSheetFeedback(ru ? "Введите текст или выделите строку для цитаты" : "Enter or select text to quote", false);
+            return;
+        }
+        postTextInput.setSelection(targetStart, targetEnd);
+        postTextInput.setSelectionOverride(-1, -1);
+        postTextInput.makeSelectedQuote(true);
+        updateFormattingToolbarState();
+    }
+
+    private void handleLinkToolbarTap() {
+        if (postTextInput == null) return;
+        Editable ed = postTextInput.getText();
+        if (ed == null) return;
+        int[] sel = resolvePostTextRange(ed);
+        int start = sel[0];
+        int end = sel[1];
+        if (start < end) {
+            postTextInput.setSelection(start, end);
+            postTextInput.setSelectionOverride(-1, -1);
+            postTextInput.makeSelectedUrl(this::updateFormattingToolbarState);
+            return;
+        }
+        final int insertPos = start;
+        postTextInput.showInputDialog(
+                LocaleController.getString(R.string.CreateLink),
+                LocaleController.getString(R.string.URL),
+                "https://",
+                true,
+                url -> {
+                    if (dismissed.get() || postTextInput == null) return;
+                    String clean = url == null ? "" : url.trim();
+                    if (clean.isEmpty() || "http://".equalsIgnoreCase(clean) || "https://".equalsIgnoreCase(clean)) {
+                        return;
+                    }
+                    String normalized = ColgramPostButtonsModel.normalizeButtonUrl(clean);
+                    String targetUrl = !TextUtils.isEmpty(normalized) ? normalized : clean;
+                    Editable curEd = postTextInput.getText();
+                    if (curEd == null) return;
+                    int pos = Math.max(0, Math.min(insertPos, curEd.length()));
+                    SpannableString linked = new SpannableString(clean);
+                    linked.setSpan(new URLSpanReplacement(targetUrl), 0, linked.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    curEd.insert(pos, linked);
+                    int nextPos = pos + linked.length();
+                    postTextInput.setSelection(nextPos, nextPos);
+                    lastPostSelStart = nextPos;
+                    lastPostSelEnd = nextPos;
+                    updateFormattingToolbarState();
+                });
+    }
+
+    private void handleClearFormattingTap() {
+        pendingTypingStyleFlags = 0;
+        if (postTextInput == null) return;
+        Editable ed = postTextInput.getText();
+        int[] sel = resolvePostTextRange(ed);
+        int start = sel[0];
+        int end = sel[1];
+        if (ed != null && start < end) {
+            postTextInput.setSelection(start, end);
+            postTextInput.setSelectionOverride(-1, -1);
+            postTextInput.makeSelectedRegular();
+            URLSpanReplacement[] urlSpans = ed.getSpans(start, end, URLSpanReplacement.class);
+            if (urlSpans != null) {
+                for (URLSpanReplacement us : urlSpans) {
+                    if (us == null) continue;
+                    int ss = ed.getSpanStart(us);
+                    int se = ed.getSpanEnd(us);
+                    ed.removeSpan(us);
+                    if (ss >= 0 && ss < start) {
+                        ed.setSpan(new URLSpanReplacement(us.getURL(), us.getTextStyleRun()), ss, start, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                    if (se > end && se <= ed.length()) {
+                        ed.setSpan(new URLSpanReplacement(us.getURL(), us.getTextStyleRun()), end, se, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                }
+            }
+        }
+        updateFormattingToolbarState();
+    }
+
+    private void updateFormattingToolbarState() {
+        boolean emojiOpenForPost = emojiTarget == EMOJI_TARGET_POST_TEXT
+                && emojiDrawerContainer != null
+                && emojiDrawerContainer.getVisibility() == View.VISIBLE;
+        if (fmtEmojiBtn != null) {
+            fmtEmojiBtn.setText(emojiOpenForPost ? "⌨" : "😀");
+            styleFormatPill(fmtEmojiBtn, emojiOpenForPost);
+        }
+        if (postTextInput == null) return;
+        Editable ed = postTextInput.getText();
+        int[] sel = resolvePostTextRange(ed);
+        int start = sel[0];
+        int end = sel[1];
+        int activeFlags = (start < end) ? postTextInput.getCurrentStyle(start, end) : pendingTypingStyleFlags;
+        styleFormatPill(fmtBoldBtn, (activeFlags & TextStyleSpan.FLAG_STYLE_BOLD) != 0);
+        styleFormatPill(fmtItalicBtn, (activeFlags & TextStyleSpan.FLAG_STYLE_ITALIC) != 0);
+        styleFormatPill(fmtUnderlineBtn, (activeFlags & TextStyleSpan.FLAG_STYLE_UNDERLINE) != 0);
+        styleFormatPill(fmtStrikeBtn, (activeFlags & TextStyleSpan.FLAG_STYLE_STRIKE) != 0);
+        styleFormatPill(fmtMonoBtn, (activeFlags & TextStyleSpan.FLAG_STYLE_MONO) != 0);
+        styleFormatPill(fmtSpoilerBtn, (activeFlags & TextStyleSpan.FLAG_STYLE_SPOILER) != 0);
+
+        boolean quoteActive = findIntersectingQuotes(ed, start, end).length > 0;
+        styleFormatPill(fmtQuoteBtn, quoteActive);
+
+        boolean linkActive = false;
+        if (ed != null) {
+            URLSpanReplacement[] urls = ed.getSpans(start, end, URLSpanReplacement.class);
+            if (urls != null) {
+                for (URLSpanReplacement u : urls) {
+                    int ss = ed.getSpanStart(u);
+                    int se = ed.getSpanEnd(u);
+                    if (start == end ? (ss <= start && start <= se) : (se > start && ss < end)) {
+                        linkActive = true;
+                        break;
+                    }
+                }
+            }
+        }
+        styleFormatPill(fmtLinkBtn, linkActive);
+        styleFormatPill(fmtClearBtn, false);
+    }
+
+    private void ensureEmojiViewCreated() {
+        if (emojiView != null && emojiView.currentAccount != currentAccount) {
+            detachEmojiViewObservers(emojiView);
+            if (emojiDrawerContainer != null) {
+                emojiDrawerContainer.removeView(emojiView);
+            }
+            try {
+                emojiView.onDestroy();
+            } catch (Throwable ignored) {}
+            emojiView = null;
+        }
+        if (emojiView != null || emojiDrawerContainer == null) {
+            return;
+        }
+        TLRPC.ChatFull chatFull = chatActivity != null ? chatActivity.getCurrentChatInfo() : null;
+        emojiView = new EmojiView(
+                hostFragment,
+                true,
+                false,
+                false,
+                activity,
+                false,
+                chatFull,
+                null,
+                true,
+                resourcesProvider,
+                false);
+        emojiView.allowEmojisForNonPremium(true);
+        emojiView.forceHideSettingsButton();
+        emojiView.setAllow(true, false, false, false);
+        emojiView.emojiCacheType = AnimatedEmojiDrawable.getCacheTypeForEnterView();
+        emojiView.setVisibility(View.GONE);
+        emojiView.didReceivedNotification(
+                NotificationCenter.stickersDidLoad,
+                currentAccount,
+                MediaDataController.TYPE_EMOJIPACKS,
+                Boolean.TRUE);
+        MediaDataController.getInstance(currentAccount).checkStickers(MediaDataController.TYPE_EMOJIPACKS);
+        emojiView.setDelegate(createEmojiViewDelegate());
+
+        emojiDrawerContainer.removeAllViews();
+        emojiDrawerContainer.addView(emojiView,
+                LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+    }
+
+    private EmojiView.EmojiViewDelegate createEmojiViewDelegate() {
+        return new EmojiView.EmojiViewDelegate() {
+            @Override
+            public boolean isUserSelf() {
+                return dialogId > 0L
+                        && dialogId == org.telegram.messenger.UserConfig.getInstance(currentAccount).getClientUserId();
+            }
+
+            @Override
+            public boolean onBackspace() {
+                if (emojiTarget == EMOJI_TARGET_BUTTON_ICON) {
+                    if (btnIconInput != null && btnIconInput.length() > 0) {
+                        clearSelectedButtonIcon();
+                        return true;
+                    }
+                    return false;
+                }
+                if (postTextInput == null || postTextInput.length() == 0) {
+                    return false;
+                }
+                postTextInput.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+                return true;
+            }
+
+            @Override
+            public void onEmojiSelected(String symbol) {
+                if (dismissed.get() || TextUtils.isEmpty(symbol)) return;
+                if (emojiTarget == EMOJI_TARGET_BUTTON_ICON) {
+                    showSheetFeedback(ru
+                            ? "Для иконки кнопки выберите анимированный эмодзи из списка ниже"
+                            : "Select a custom animated emoji for the button icon", false);
+                    if (emojiView != null) {
+                        emojiView.scrollEmojisToAnimated();
+                    }
+                    return;
+                }
+                if (postTextInput == null) return;
+                Editable ed = postTextInput.getText();
+                if (ed == null) return;
+                int[] sel = resolvePostTextRange(ed);
+                int start = sel[0];
+                int end = sel[1];
+                Paint.FontMetricsInt fm = postTextInput.getPaint() != null
+                        ? postTextInput.getPaint().getFontMetricsInt() : null;
+                CharSequence replaced = Emoji.replaceEmoji(symbol, fm, false, null);
+                if (replaced == null) {
+                    replaced = symbol;
+                }
+                ed.replace(start, end, replaced);
+                int nextPos = start + replaced.length();
+                postTextInput.setSelection(nextPos, nextPos);
+                lastPostSelStart = nextPos;
+                lastPostSelEnd = nextPos;
+                updateFormattingToolbarState();
+            }
+
+            @Override
+            public void onCustomEmojiSelected(long documentId, TLRPC.Document document, String emoticon, boolean isRecent) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (dismissed.get()) return;
+                    long docId = document != null ? document.id : documentId;
+                    if (emojiTarget == EMOJI_TARGET_BUTTON_ICON) {
+                        if (docId <= 0L) return;
+                        String idStr = Long.toString(docId);
+                        if (btnIconInput != null) {
+                            suppressEditorWatchers = true;
+                            try {
+                                btnIconInput.setText(idStr);
+                                btnIconInput.setSelection(idStr.length());
+                            } finally {
+                                suppressEditorWatchers = false;
+                            }
+                        }
+                        ColgramPostButtonsModel.ButtonSpec cur = currentSelectedButton();
+                        if (cur != null) {
+                            grid = grid.updateButton(selectedRow, selectedCol, cur.withIconCustomEmojiId(docId));
+                            refreshGridPreviewOnly();
+                        }
+                        refreshButtonIconPreview(docId, document);
+                        closeEmojiDrawer();
+                        return;
+                    }
+                    if (postTextInput == null || docId == 0L) return;
+                    Editable ed = postTextInput.getText();
+                    if (ed == null) return;
+                    int[] sel = resolvePostTextRange(ed);
+                    int start = sel[0];
+                    int end = sel[1];
+                    Paint.FontMetricsInt fm = postTextInput.getPaint() != null
+                            ? postTextInput.getPaint().getFontMetricsInt() : null;
+                    String fallback = !TextUtils.isEmpty(emoticon) ? emoticon : "\uD83D\uDE00";
+                    SpannableString emoji = new SpannableString(fallback);
+                    AnimatedEmojiSpan span = document != null
+                            ? new AnimatedEmojiSpan(document, fm)
+                            : new AnimatedEmojiSpan(docId, fm);
+                    if (!isRecent) {
+                        span.fromEmojiKeyboard = true;
+                    }
+                    span.cacheType = AnimatedEmojiDrawable.getCacheTypeForEnterView();
+                    emoji.setSpan(span, 0, emoji.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ed.replace(start, end, emoji);
+                    int nextPos = start + emoji.length();
+                    postTextInput.setSelection(nextPos, nextPos);
+                    lastPostSelStart = nextPos;
+                    lastPostSelEnd = nextPos;
+                    postTextInput.updateAnimatedEmoji(true);
+                    updateFormattingToolbarState();
+                });
+            }
+
+            @Override
+            public void onAnimatedEmojiUnlockClick() {
+                showSheetFeedback(ru
+                        ? "Эмодзи-паки доступны через Bot API и в предпросмотре"
+                        : "Custom emojis are available in preview and Bot API", false);
+            }
+        };
+    }
+
+    private void openEmojiDrawer(int target) {
+        if (dismissed.get() || emojiDrawerContainer == null) return;
+        emojiTarget = target;
+        ensureEmojiViewCreated();
+        View focused = sheet != null ? sheet.getCurrentFocus() : null;
+        if (focused != null) {
+            AndroidUtilities.hideKeyboard(focused);
+        } else if (postTextInput != null) {
+            AndroidUtilities.hideKeyboard(postTextInput);
+        }
+        emojiDrawerContainer.setVisibility(View.VISIBLE);
+        if (emojiView != null) {
+            emojiView.setVisibility(View.VISIBLE);
+            emojiView.setShowing(true);
+            emojiView.onOpen(true, false);
+            if (target == EMOJI_TARGET_BUTTON_ICON) {
+                emojiView.post(emojiView::scrollEmojisToAnimated);
+            }
+        }
+        if (bodyScrollView != null) {
+            bodyScrollView.requestLayout();
+            bodyScrollView.post(() -> {
+                if (dismissed.get() || bodyScrollView == null) return;
+                if (target == EMOJI_TARGET_BUTTON_ICON && editorCard != null) {
+                    int y = editorCard.getTop();
+                    if (btnIconRow != null) {
+                        y = Math.max(0, editorCard.getTop() + btnIconRow.getTop() - dp(12));
+                    }
+                    bodyScrollView.smoothScrollTo(0, y);
+                } else if (composerCardView != null) {
+                    bodyScrollView.smoothScrollTo(0, Math.max(0, composerCardView.getTop() - dp(6)));
+                }
+            });
+        }
+        updateFormattingToolbarState();
+    }
+
+    private boolean closeEmojiDrawer() {
+        boolean wasOpen = (emojiDrawerContainer != null && emojiDrawerContainer.getVisibility() == View.VISIBLE)
+                || emojiTarget != EMOJI_TARGET_NONE;
+        emojiTarget = EMOJI_TARGET_NONE;
+        if (emojiDrawerContainer != null) {
+            emojiDrawerContainer.setVisibility(View.GONE);
+        }
+        if (emojiView != null) {
+            emojiView.setVisibility(View.GONE);
+            emojiView.setShowing(false);
+        }
+        if (bodyScrollView != null) {
+            bodyScrollView.requestLayout();
+        }
+        updateFormattingToolbarState();
+        return wasOpen;
+    }
+
+    private void detachEmojiViewObservers(EmojiView ev) {
+        if (ev == null) return;
+        try {
+            NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
+            if (nc != null) {
+                nc.removeObserver(ev, NotificationCenter.stickersDidLoad);
+                nc.removeObserver(ev, NotificationCenter.recentDocumentsDidLoad);
+                nc.removeObserver(ev, NotificationCenter.groupStickersDidLoad);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void refreshButtonIconPreview(long docId, TLRPC.Document document) {
+        if (btnIconPreviewView == null || btnIconPreviewDrawable == null) return;
+        if (docId > 0L) {
+            if (document != null) {
+                btnIconPreviewDrawable.set(document, false);
+            } else {
+                btnIconPreviewDrawable.set(docId, false);
+            }
+            if (btnIconPreviewView.isAttachedToWindow()) {
+                btnIconPreviewDrawable.attach();
+            }
+            btnIconPreviewView.setVisibility(View.VISIBLE);
+            btnIconPreviewView.invalidate();
+            if (btnIconClearBtn != null) {
+                btnIconClearBtn.setVisibility(View.VISIBLE);
+            }
+        } else {
+            btnIconPreviewDrawable.set((Drawable) null, false);
+            btnIconPreviewDrawable.detach();
+            btnIconPreviewView.setVisibility(View.GONE);
+            if (btnIconClearBtn != null) {
+                btnIconClearBtn.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private void clearSelectedButtonIcon() {
+        if (btnIconInput != null) {
+            suppressEditorWatchers = true;
+            try {
+                btnIconInput.setText("");
+            } finally {
+                suppressEditorWatchers = false;
+            }
+        }
+        ColgramPostButtonsModel.ButtonSpec cur = currentSelectedButton();
+        if (cur != null) {
+            grid = grid.updateButton(selectedRow, selectedCol, cur.withIconCustomEmojiId(0L));
+            refreshGridPreviewOnly();
+        }
+        refreshButtonIconPreview(0L, null);
+    }
+
+    private static SpannableStringBuilder cloneRichTextForTarget(
+            CharSequence source, Paint.FontMetricsInt fm, boolean normalizeQuotes) {
+        CharSequence stripped = QuoteSpan.stripNewlineHacks(source);
+        if (stripped == null || stripped.length() == 0) {
+            return new SpannableStringBuilder();
+        }
+        CharSequence cloned = AnimatedEmojiSpan.cloneSpans(
+                stripped, AnimatedEmojiDrawable.getCacheTypeForEnterView(), fm);
+        SpannableStringBuilder ssb = new SpannableStringBuilder(cloned != null ? cloned : "");
+        Emoji.EmojiSpan[] oldEmoji = ssb.getSpans(0, ssb.length(), Emoji.EmojiSpan.class);
+        if (oldEmoji != null) {
+            for (int i = 0; i < oldEmoji.length; i++) {
+                ssb.removeSpan(oldEmoji[i]);
+            }
+        }
+        Emoji.replaceEmoji(ssb, fm, false, null);
+        if (normalizeQuotes) {
+            QuoteSpan.normalizeQuotes((Editable) ssb);
+        }
+        return ssb;
+    }
+
+    private static boolean richTextDiffers(CharSequence a, CharSequence b) {
+        if (!MediaDataController.stringsEqual(a, b)) {
+            return true;
+        }
+        return quoteCollapsedStateDiffers(a, b);
+    }
+
+    private static boolean quoteCollapsedStateDiffers(CharSequence a, CharSequence b) {
+        if (!(a instanceof Spanned) && !(b instanceof Spanned)) {
+            return false;
+        }
+        QuoteSpan.QuoteStyleSpan[] qa = (a instanceof Spanned)
+                ? ((Spanned) a).getSpans(0, a.length(), QuoteSpan.QuoteStyleSpan.class)
+                : new QuoteSpan.QuoteStyleSpan[0];
+        QuoteSpan.QuoteStyleSpan[] qb = (b instanceof Spanned)
+                ? ((Spanned) b).getSpans(0, b.length(), QuoteSpan.QuoteStyleSpan.class)
+                : new QuoteSpan.QuoteStyleSpan[0];
+        int la = qa != null ? qa.length : 0;
+        int lb = qb != null ? qb.length : 0;
+        if (la != lb) return true;
+        for (int i = 0; i < la; i++) {
+            boolean ca = qa[i].span != null && qa[i].span.isCollapsing;
+            boolean cb = qb[i].span != null && qb[i].span.isCollapsing;
+            if (ca != cb) return true;
+        }
+        return false;
     }
 
     private static String textOf(EditTextBoldCursor et) {

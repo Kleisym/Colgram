@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -299,29 +300,58 @@ public final class ColgramBotApiPayload {
         sb.append('}');
     }
 
+    public static boolean hasCustomEmojiEntities(List<EntitySpec> entities) {
+        if (entities == null || entities.isEmpty()) return false;
+        for (EntitySpec e : entities) {
+            if (e != null && e.length > 0 && "custom_emoji".equals(e.type)
+                    && e.customEmojiId != null && !e.customEmojiId.trim().isEmpty()
+                    && !"0".equals(e.customEmojiId.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static List<EntitySpec> withoutCustomEmojiEntities(List<EntitySpec> entities) {
+        if (entities == null || entities.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<EntitySpec> filtered = new ArrayList<>(entities.size());
+        for (EntitySpec e : entities) {
+            if (e == null || "custom_emoji".equals(e.type)) {
+                continue;
+            }
+            filtered.add(e);
+        }
+        return Collections.unmodifiableList(filtered);
+    }
+
     public static String buildEntitiesJson(List<EntitySpec> entities) {
         if (entities == null || entities.isEmpty()) return "[]";
         StringBuilder sb = new StringBuilder(entities.size() * 48);
         sb.append('[');
         boolean first = true;
         for (EntitySpec e : entities) {
-            if (e == null || e.type.isEmpty() || e.length <= 0) continue;
+            if (e == null || e.type.isEmpty() || e.offset < 0 || e.length <= 0) continue;
+            if ("text_link".equals(e.type) && (e.url == null || e.url.trim().isEmpty())) continue;
+            if ("custom_emoji".equals(e.type) && (e.customEmojiId == null || e.customEmojiId.trim().isEmpty() || "0".equals(e.customEmojiId.trim()))) continue;
+            if ("text_mention".equals(e.type) && e.userId == 0L) continue;
             if (!first) sb.append(',');
             first = false;
             sb.append("{\"type\":");
             ColgramPostButtonsModel.appendJsonString(sb, e.type);
             sb.append(",\"offset\":").append(e.offset);
             sb.append(",\"length\":").append(e.length);
-            if ("text_link".equals(e.type) && e.url != null && !e.url.isEmpty()) {
+            if ("text_link".equals(e.type)) {
                 sb.append(",\"url\":");
                 ColgramPostButtonsModel.appendJsonString(sb, e.url);
             } else if ("pre".equals(e.type) && e.language != null && !e.language.isEmpty()) {
                 sb.append(",\"language\":");
                 ColgramPostButtonsModel.appendJsonString(sb, e.language);
-            } else if ("custom_emoji".equals(e.type) && e.customEmojiId != null && !e.customEmojiId.isEmpty()) {
+            } else if ("custom_emoji".equals(e.type)) {
                 sb.append(",\"custom_emoji_id\":");
                 ColgramPostButtonsModel.appendJsonString(sb, e.customEmojiId);
-            } else if ("text_mention".equals(e.type) && e.userId != 0L) {
+            } else if ("text_mention".equals(e.type)) {
                 sb.append(",\"user\":{\"id\":").append(e.userId)
                         .append(",\"is_bot\":false,\"first_name\":");
                 ColgramPostButtonsModel.appendJsonString(sb, e.userFirstName);
@@ -586,15 +616,36 @@ public final class ColgramBotApiPayload {
                 messageId, botId, botUsername, botFirstName, memberStatus, canPost, canEdit);
     }
 
+    private static boolean isCustomEmojiDesc(String lower) {
+        if (lower == null || lower.isEmpty()) return false;
+        return lower.contains("custom emoji")
+                || lower.contains("custom_emoji_invalid")
+                || lower.contains("custom_emoji")
+                || lower.contains("icon_custom_emoji_id")
+                || lower.contains("button_icon_invalid")
+                || lower.contains("button_icon")
+                || (lower.contains("emoji") && (lower.contains("not enough rights")
+                        || lower.contains("premium")
+                        || lower.contains("forbidden")));
+    }
+
+    public static boolean isButtonIconSpecificEmojiError(ApiResponse resp) {
+        if (resp == null || resp.ok) return false;
+        int code = resp.errorCode > 0 ? resp.errorCode : resp.httpCode;
+        if (code != 400) return false;
+        String lower = (resp.description == null ? "" : resp.description).toLowerCase(Locale.US);
+        return lower.contains("icon_custom_emoji_id")
+                || lower.contains("button_icon")
+                || lower.contains("button_custom_emoji")
+                || ((lower.contains("button") || lower.contains("inline keyboard")) && lower.contains("emoji"));
+    }
+
     public static boolean isCustomEmojiRejectedError(ApiResponse resp) {
         if (resp == null || resp.ok) return false;
         int code = resp.errorCode > 0 ? resp.errorCode : resp.httpCode;
         if (code != 400) return false;
         String lower = (resp.description == null ? "" : resp.description).toLowerCase(Locale.US);
-        return lower.contains("custom emoji")
-                || lower.contains("icon_custom_emoji_id")
-                || lower.contains("button_icon_invalid")
-                || lower.contains("custom_emoji");
+        return isCustomEmojiDesc(lower);
     }
 
     public static boolean isChatUnavailableForDirectBotError(ApiResponse resp) {
@@ -698,6 +749,11 @@ public final class ColgramBotApiPayload {
                         ? "Нельзя изменить кнопки: сообщение должно быть опубликовано этим же ботом (или прошло более 48 часов)."
                         : "Cannot edit buttons: message must have been posted by this same bot (or is older than 48h).";
             }
+            if (isCustomEmojiDesc(lower)) {
+                return ru
+                        ? "Custom Emoji (в тексте или на кнопках) разрешён только для ботов с Fragment-аукционом или владельцев Premium."
+                        : "Custom emoji (in text or buttons) requires a Fragment-upgraded bot or Premium owner.";
+            }
             if (lower.contains("need administrator rights")
                     || lower.contains("not enough rights")
                     || lower.contains("chat_write_forbidden")
@@ -719,12 +775,6 @@ public final class ColgramBotApiPayload {
                 return ru
                         ? "Топик форума не найден ботом. Попробуйте отправить в основной чат или другой топик."
                         : "Forum topic not found by bot. Try posting in General or another topic.";
-            }
-            if (lower.contains("custom emoji") || lower.contains("icon_custom_emoji_id")
-                    || lower.contains("button_icon_invalid") || lower.contains("custom_emoji")) {
-                return ru
-                        ? "Custom Emoji на кнопках разрешён только для ботов с Fragment-аукционом или владельцев Premium."
-                        : "Custom emoji icons require a Fragment-upgraded bot or Premium owner.";
             }
             if (lower.contains("button_") || lower.contains("wrong http url") || lower.contains("inline keyboard")) {
                 return ru

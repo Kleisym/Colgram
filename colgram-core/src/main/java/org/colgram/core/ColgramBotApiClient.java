@@ -55,6 +55,78 @@ public final class ColgramBotApiClient {
         void write(OutputStream out) throws IOException;
     }
 
+    @FunctionalInterface
+    interface GridAndEntitiesSender {
+        ColgramBotApiPayload.ApiResponse send(
+                ColgramPostButtonsModel.Grid grid,
+                List<ColgramBotApiPayload.EntitySpec> entities) throws IOException;
+    }
+
+    /**
+     * Progressively strips only the rejected custom-emoji target (button icons vs text/caption
+     * custom_emoji entities, or both if still rejected), preserving all other formatting spans,
+     * colored buttons, and standard fallback Unicode emojis.
+     *
+     * strippedFlagsOut[0] = button icon custom emojis stripped
+     * strippedFlagsOut[1] = text/caption custom_emoji entities stripped
+     */
+    static ColgramBotApiPayload.ApiResponse executeWithProgressiveCustomEmojiFallback(
+            ColgramPostButtonsModel.Grid grid,
+            List<ColgramBotApiPayload.EntitySpec> entities,
+            boolean[] strippedFlagsOut,
+            GridAndEntitiesSender sender) throws IOException {
+        if (strippedFlagsOut != null) {
+            if (strippedFlagsOut.length > 0) strippedFlagsOut[0] = false;
+            if (strippedFlagsOut.length > 1) strippedFlagsOut[1] = false;
+        }
+        ColgramBotApiPayload.ApiResponse resp = sender.send(grid, entities);
+        boolean hasIcons = grid != null && grid.hasIconCustomEmojiIds();
+        boolean hasTextCustomEmoji = ColgramBotApiPayload.hasCustomEmojiEntities(entities);
+        if (resp == null || resp.ok || (!hasIcons && !hasTextCustomEmoji)
+                || !ColgramBotApiPayload.isCustomEmojiRejectedError(resp)) {
+            return resp;
+        }
+
+        boolean preferStripIconsFirst = !hasTextCustomEmoji
+                || (hasIcons && ColgramBotApiPayload.isButtonIconSpecificEmojiError(resp));
+
+        ColgramPostButtonsModel.Grid curGrid = grid;
+        List<ColgramBotApiPayload.EntitySpec> curEntities = entities;
+        boolean iconsStripped = false;
+        boolean textEmojisStripped = false;
+
+        if (preferStripIconsFirst) {
+            curGrid = grid.withoutIconCustomEmojiIds();
+            iconsStripped = true;
+        } else {
+            curEntities = ColgramBotApiPayload.withoutCustomEmojiEntities(entities);
+            textEmojisStripped = true;
+        }
+
+        ColgramBotApiPayload.ApiResponse retryResp = sender.send(curGrid, curEntities);
+        if (retryResp != null && !retryResp.ok && ColgramBotApiPayload.isCustomEmojiRejectedError(retryResp)) {
+            if (!iconsStripped && hasIcons) {
+                curGrid = grid.withoutIconCustomEmojiIds();
+                iconsStripped = true;
+                retryResp = sender.send(curGrid, curEntities);
+            } else if (!textEmojisStripped && hasTextCustomEmoji) {
+                curEntities = ColgramBotApiPayload.withoutCustomEmojiEntities(entities);
+                textEmojisStripped = true;
+                retryResp = sender.send(curGrid, curEntities);
+            }
+        }
+
+        if (retryResp != null && retryResp.ok && strippedFlagsOut != null) {
+            if (strippedFlagsOut.length > 0 && iconsStripped) {
+                strippedFlagsOut[0] = true;
+            }
+            if (strippedFlagsOut.length > 1 && textEmojisStripped) {
+                strippedFlagsOut[1] = true;
+            }
+        }
+        return retryResp;
+    }
+
     public static ColgramBotApiPayload.ApiResponse getMe(String token, boolean ru) throws IOException {
         return executeGet(token, "getMe", ru);
     }
@@ -81,21 +153,13 @@ public final class ColgramBotApiClient {
             int replyToMessageId,
             boolean ru,
             boolean[] strippedIconsOut) throws IOException {
-        String json = ColgramBotApiPayload.buildSendMessageJson(
-                chatId, text, entities, grid, options, messageThreadId, replyToMessageId);
-        ColgramBotApiPayload.ApiResponse resp = sendMessageJson(token, json, ru);
-        if (!resp.ok && grid != null && grid.hasIconCustomEmojiIds()
-                && ColgramBotApiPayload.isCustomEmojiRejectedError(resp)) {
-            ColgramPostButtonsModel.Grid fallbackGrid = grid.withoutIconCustomEmojiIds();
-            String retryJson = ColgramBotApiPayload.buildSendMessageJson(
-                    chatId, text, entities, fallbackGrid, options, messageThreadId, replyToMessageId);
-            ColgramBotApiPayload.ApiResponse retryResp = sendMessageJson(token, retryJson, ru);
-            if (retryResp.ok && strippedIconsOut != null && strippedIconsOut.length > 0) {
-                strippedIconsOut[0] = true;
-            }
-            return retryResp;
-        }
-        return resp;
+        return executeWithProgressiveCustomEmojiFallback(
+                grid, entities, strippedIconsOut,
+                (curGrid, curEntities) -> sendMessageJson(
+                        token,
+                        ColgramBotApiPayload.buildSendMessageJson(
+                                chatId, text, curEntities, curGrid, options, messageThreadId, replyToMessageId),
+                        ru));
     }
 
     public static ColgramBotApiPayload.ApiResponse editMessageReplyMarkup(
@@ -110,6 +174,10 @@ public final class ColgramBotApiClient {
             ColgramPostButtonsModel.Grid grid,
             boolean ru,
             boolean[] strippedIconsOut) throws IOException {
+        if (strippedIconsOut != null) {
+            if (strippedIconsOut.length > 0) strippedIconsOut[0] = false;
+            if (strippedIconsOut.length > 1) strippedIconsOut[1] = false;
+        }
         String json = ColgramBotApiPayload.buildEditReplyMarkupJson(chatId, messageId, grid);
         ColgramBotApiPayload.ApiResponse resp = editMessageReplyMarkup(token, json, ru);
         if (!resp.ok && grid != null && grid.hasIconCustomEmojiIds()
@@ -140,23 +208,17 @@ public final class ColgramBotApiClient {
             String mimeType,
             boolean ru,
             boolean[] strippedIconsOut) throws IOException {
-        Map<String, String> fields = ColgramBotApiPayload.buildMediaMultipartFields(
-                chatId, kind, caption, captionEntities, grid, options, messageThreadId, replyToMessageId);
-        ColgramBotApiPayload.ApiResponse resp = sendMediaMultipart(
-                token, kind, fields, mediaFile, displayFileName, mimeType, ru);
-        if (!resp.ok && grid != null && grid.hasIconCustomEmojiIds()
-                && ColgramBotApiPayload.isCustomEmojiRejectedError(resp)) {
-            ColgramPostButtonsModel.Grid fallbackGrid = grid.withoutIconCustomEmojiIds();
-            Map<String, String> retryFields = ColgramBotApiPayload.buildMediaMultipartFields(
-                    chatId, kind, caption, captionEntities, fallbackGrid, options, messageThreadId, replyToMessageId);
-            ColgramBotApiPayload.ApiResponse retryResp = sendMediaMultipart(
-                    token, kind, retryFields, mediaFile, displayFileName, mimeType, ru);
-            if (retryResp.ok && strippedIconsOut != null && strippedIconsOut.length > 0) {
-                strippedIconsOut[0] = true;
-            }
-            return retryResp;
-        }
-        return resp;
+        return executeWithProgressiveCustomEmojiFallback(
+                grid, captionEntities, strippedIconsOut,
+                (curGrid, curEntities) -> sendMediaMultipart(
+                        token,
+                        kind,
+                        ColgramBotApiPayload.buildMediaMultipartFields(
+                                chatId, kind, caption, curEntities, curGrid, options, messageThreadId, replyToMessageId),
+                        mediaFile,
+                        displayFileName,
+                        mimeType,
+                        ru));
     }
 
     public static ColgramBotApiPayload.ApiResponse sendMediaMultipart(

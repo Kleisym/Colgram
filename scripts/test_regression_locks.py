@@ -421,11 +421,11 @@ class Cg13FixLocksTest(unittest.TestCase):
         self.assertIn("ColgramGlobalOrbController", sheet)
 
         self.assertIn("def apply(", pbp)
-        self.assertFalse(
-            any("ChatAttachAlert" in ln and not ln.lstrip().startswith("#")
-                for ln in pbp.split('"""', 2)[-1].splitlines()),
-            "post_buttons_patches.py must never touch ChatAttachAlert",
-        )
+        pbp_body = pbp.split('"""', 2)[-1]
+        self.assertIn("ChatAttachAlert.java", pbp_body)
+        self.assertIn("GlassTabView.java", pbp_body)
+        for forbidden in ("colgramImportHud", "dismissInternal", "ChatAttachAlertPhotoLayout"):
+            self.assertNotIn(forbidden, pbp_body)
         self.assertIn(r'params != null ? params.get(\"bot\") : null', pbp)
 
         ap = _read(ROOT / "scripts/apply-patches.py")
@@ -600,27 +600,26 @@ class Cg14FixLocksTest(unittest.TestCase):
 
         pbp = _read(SCRIPTS / "post_buttons_patches.py")
         for sym in (
-            "colgramPostButtonsButton",
             "colgramDraftButtonsBar",
             "colgramSendPopupButtonsItem",
             "colgramDeferClearOnExternalSend",
             "colgramHasPendingStagedMedia()",
             "checkUi_TopViewVisibility()",
             "calculateIslandTotalHeight(",
-            "updateFieldRight",
             "onShowSubMenu()",
             "updateBottomOverlay",
             "chatMode == MODE_SAVED",
             "interceptComposerAttachPhotos",
             "interceptComposerPhotoEntry",
             "interceptComposerMediaSend",
+            "COLGRAM_BUTTONS",
+            "num == 17",
+            "openComposerBuilder(colgramChat)",
         ):
             self.assertIn(sym, pbp, sym)
-        self.assertFalse(
-            any("ChatAttachAlert" in ln and not ln.lstrip().startswith("#")
-                for ln in pbp.split('"""', 2)[-1].splitlines()),
-            "post_buttons_patches.py must never touch ChatAttachAlert",
-        )
+        pbp_body = pbp.split('"""', 2)[-1]
+        for forbidden in ("colgramImportHud", "dismissInternal", "ChatAttachAlertPhotoLayout"):
+            self.assertNotIn(forbidden, pbp_body)
 
 
 class Cg15FixLocksTest(unittest.TestCase):
@@ -877,6 +876,157 @@ class Cg16FixLocksTest(unittest.TestCase):
         self.assertIn("boolean colgramHasValue = !TextUtils.isEmpty(valueTextView.getText());", tcc)
         self.assertIn("AndroidUtilities.dp(62)", tcc)
         self.assertIn("AndroidUtilities.dp(padding)", tcc)
+
+
+class Cg17FixLocksTest(unittest.TestCase):
+    """CG17 permanent locks: Paperclip 'Кнопки' attach tab, lossless rich-text EditTextCaption, EmojiView drawer, and progressive custom_emoji fallback."""
+
+    def test_bot_api_payload_and_progressive_fallback_locks(self):
+        payload = _read(CORE / "ColgramBotApiPayload.java")
+        for pure_forbidden in ("import org.json.", "import android.", "java.util.Base64"):
+            self.assertNotIn(pure_forbidden, payload, pure_forbidden)
+        for sym in (
+            "hasCustomEmojiEntities(",
+            "withoutCustomEmojiEntities(",
+            "isButtonIconSpecificEmojiError(",
+            "isCustomEmojiRejectedError(",
+            '"expandable_blockquote"',
+        ):
+            self.assertIn(sym, payload, sym)
+        map_err = _extract_method(
+            payload,
+            "                                      int retryAfterSec, boolean notModified,\n"
+            "                                      String botHandle, boolean ru) {",
+        )
+        self.assertLess(
+            map_err.index("isCustomEmojiDesc(lower)"),
+            map_err.index('lower.contains("not enough rights")'),
+            "custom emoji error mapping must take precedence over generic not enough rights",
+        )
+
+        client = _read(CORE / "ColgramBotApiClient.java")
+        for sym in (
+            "executeWithProgressiveCustomEmojiFallback(",
+            "hasCustomEmojiEntities(",
+            "withoutCustomEmojiEntities(",
+            "isButtonIconSpecificEmojiError(",
+            "withoutIconCustomEmojiIds()",
+        ):
+            self.assertIn(sym, client, sym)
+        self.assertFalse(
+            any("ColgramHttp" in ln and not ln.lstrip().startswith(("*", "//")) for ln in client.splitlines()),
+            "ColgramBotApiClient must never call ColgramHttp",
+        )
+
+        if TG_SRC.is_dir():
+            tg_core = TG_SRC / "colgram-core/src/main/java/org/colgram/core"
+            for fname in ("ColgramBotApiPayload.java", "ColgramBotApiClient.java", "ColgramPostButtonsModel.java"):
+                self.assertEqual(
+                    (CORE / fname).read_bytes(),
+                    (tg_core / fname).read_bytes(),
+                    f"colgram-core mirror drift on {fname}",
+                )
+
+    def test_rich_bridge_and_sheet_locks(self):
+        bridge = _read(TEMPLATES / "ColgramPostButtonsBridge.java")
+        for sym in (
+            "getAttachTabLabel()",
+            "openComposerBuilder(ChatActivity chat)",
+            "class ExtractedRichText",
+            "extractRichTextAndEntities(int currentAccount, CharSequence rawText)",
+            "QuoteSpan.stripNewlineHacks(",
+            "new SpannableStringBuilder(",
+            "sanitizeTlEntities(",
+            "toEntitySpecs(currentAccount, sanitizedTl, finalText.length())",
+            "getEditField().getTextToUse()",
+            "missingBotTokenNotice(",
+            "formatCustomEmojiStrippedSuffix(",
+        ):
+            self.assertIn(sym, bridge, sym)
+        self.assertNotIn("getEditField().getText()", bridge)
+        for koliti_sym in ("ColgramAi", "ColgramKoliti", "ColgramNativeLlama"):
+            self.assertNotIn(koliti_sym, bridge, koliti_sym)
+
+        sheet = _read(TEMPLATES / "ColgramPostButtonsSheet.java")
+        for sym in (
+            "new EditTextCaption(activity, resourcesProvider)",
+            "setAllowTextEntitiesIntersection(true)",
+            "ChatActivity.fillActionModeMenu(",
+            "CharSequence initialPostText;",
+            "AnimatedEmojiSpan.cloneSpans(",
+            "QuoteSpan.normalizeQuotes(",
+            "MediaDataController.stringsEqual(",
+            "richTextDiffers(",
+            "new EmojiView(",
+            "allowEmojisForNonPremium(true)",
+            "forceHideSettingsButton()",
+            "EMOJI_TARGET_POST_TEXT",
+            "EMOJI_TARGET_BUTTON_ICON",
+            "SwapAnimatedEmojiDrawable",
+            "scrollEmojisToAnimated",
+            "public void onBackPressed()",
+            "closeEmojiDrawer()",
+            "detachEmojiViewObservers(",
+            "NotificationCenter.stickersDidLoad",
+            "NotificationCenter.recentDocumentsDidLoad",
+            "NotificationCenter.groupStickersDidLoad",
+            "emojiView.onDestroy()",
+            "hideActionMode()",
+            "closeCreationLinkDialog(true)",
+            "recycleEmojis()",
+            "ColgramBuildFlags.KOLITI_ENABLED",
+            "ColgramGlobalOrbController",
+        ):
+            self.assertIn(sym, sheet, sym)
+        for koliti_sym in ("ColgramAiActivity", "ColgramAiSheet", "ColgramAiOrbView", "ColgramAiEngine", "ColgramKoliti"):
+            self.assertNotIn(koliti_sym, sheet, koliti_sym)
+
+        if TG_SRC.is_dir():
+            tg_ui = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui"
+            for fname in ("ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"):
+                self.assertEqual(
+                    (TEMPLATES / fname).read_bytes(),
+                    (tg_ui / fname).read_bytes(),
+                    f"template mirror drift on {fname}",
+                )
+
+    def test_attach_tab_and_composer_cleanup_locks(self):
+        pbp = _read(SCRIPTS / "post_buttons_patches.py")
+        cg17_h7 = pbp.split("cg17_h7 = (", 1)[1].split("    _upgrade_any(", 1)[0]
+        self.assertNotIn("colgramPostButtonsButton", cg17_h7)
+        self.assertIn("colgramDraftButtonsBar", cg17_h7)
+        self.assertIn("colgramPostButtonsBadge", cg17_h7)
+        self.assertIn("// colgram-post-buttons-premium-emoji-bypass", pbp)
+        self.assertIn("COLGRAM_BUTTONS(TabAnimationType.STATIC, R.drawable.msg_customize),", pbp)
+        self.assertIn("num == 17", pbp)
+        self.assertIn("openComposerBuilder(colgramChat)", pbp)
+        self.assertIn("getAttachTabLabel()", pbp)
+
+        if TG_SRC.is_dir():
+            gtv = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Components/glass/GlassTabView.java")
+            self.assertIn("COLGRAM_BUTTONS(TabAnimationType.STATIC, R.drawable.msg_customize),", gtv)
+
+            caa = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlert.java")
+            for sym in (
+                "colgramPostButtonsButton",
+                "num == 17",
+                "ColgramPostButtonsBridge.getAttachTabLabel()",
+                "ColgramPostButtonsBridge.openComposerBuilder(colgramChat)",
+                "colgramImportHud.dismiss();",
+                "org.colgram.core.ColgramFileImport.cancelActiveImport();",
+            ):
+                self.assertIn(sym, caa, sym)
+
+            enter = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java")
+            self.assertNotIn("colgramPostButtonsButton", enter)
+            self.assertNotIn("// colgram-post-buttons-field-right", enter)
+            self.assertIn("// colgram-post-buttons-premium-emoji-bypass", enter)
+            self.assertIn("colgramDraftButtonsBar", enter)
+            self.assertIn("colgramPostButtonsBadge", enter)
+
+            ca = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
+            self.assertIn("QuoteSpan.stripNewlineHacks", ca)
+            self.assertIn("AndroidUtilities.getTrimmedString", ca)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -50,11 +51,13 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_keyboard;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.Components.LayoutHelper;
+import org.telegram.ui.Components.QuoteSpan;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -143,6 +146,45 @@ public final class ColgramPostButtonsBridge {
         } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    public static String getAttachTabLabel() {
+        return isRuLocale() ? "Кнопки" : "Buttons";
+    }
+
+    public static void openComposerBuilder(ChatActivity chat) {
+        if (chat == null || chat.isFinishing() || chat.getParentActivity() == null) {
+            return;
+        }
+        chat.colgramOpenPostButtonsSheet(null);
+    }
+
+    private static String missingBotTokenNotice(boolean ru) {
+        return ru
+                ? "Telegram API позволяет прикреплять инлайн-кнопки только через бота — привяжите своего @BotFather бота один раз, и посты будут уходить прямо из вашего обычного аккаунта."
+                : "Telegram API only allows inline buttons via a bot — link your @BotFather bot once and posts will publish directly from your regular account.";
+    }
+
+    private static String formatCustomEmojiStrippedSuffix(boolean[] strippedFlags, boolean ru) {
+        if (strippedFlags == null) return "";
+        boolean icons = strippedFlags.length > 0 && strippedFlags[0];
+        boolean textEmojis = strippedFlags.length > 1 && strippedFlags[1];
+        if (icons && textEmojis) {
+            return ru
+                    ? " (Premium custom emoji в тексте и на кнопках заменены: бот без Premium)"
+                    : " (Premium custom emoji in text and button icons skipped: non-Premium bot)";
+        }
+        if (icons) {
+            return ru
+                    ? " (иконки без Premium пропущены)"
+                    : " (non-Premium button icons skipped)";
+        }
+        if (textEmojis) {
+            return ru
+                    ? " (Premium custom emoji в тексте заменены обычными: бот без Premium)"
+                    : " (Premium custom emoji in text fell back to standard emoji: non-Premium bot)";
+        }
+        return "";
     }
 
     public static boolean isBotAccount(int currentAccount) {
@@ -793,49 +835,118 @@ public final class ColgramPostButtonsBridge {
         return new ColgramPostButtonsModel.Grid(rows);
     }
 
-    // --- TLRPC.MessageEntity -> ColgramBotApiPayload.EntitySpec ---
+    // --- Canonical Rich Text & Entity Extraction (TLRPC.MessageEntity -> ColgramBotApiPayload.EntitySpec) ---
+
+    public static final class ExtractedRichText {
+        public final String text;
+        public final ArrayList<TLRPC.MessageEntity> tlEntities;
+        public final List<ColgramBotApiPayload.EntitySpec> apiEntities;
+
+        public ExtractedRichText(
+                String text,
+                ArrayList<TLRPC.MessageEntity> tlEntities,
+                List<ColgramBotApiPayload.EntitySpec> apiEntities) {
+            this.text = text == null ? "" : text;
+            this.tlEntities = tlEntities == null ? new ArrayList<>() : tlEntities;
+            this.apiEntities = apiEntities == null ? Collections.emptyList() : apiEntities;
+        }
+    }
+
+    public static ExtractedRichText extractRichTextAndEntities(int currentAccount, CharSequence rawText) {
+        if (rawText == null || rawText.length() == 0) {
+            return new ExtractedRichText("", new ArrayList<>(), Collections.emptyList());
+        }
+        CharSequence stripped = QuoteSpan.stripNewlineHacks(rawText);
+        // Copy into a fresh SpannableStringBuilder so MediaDataController.getEntities never mutates live Editable.
+        SpannableStringBuilder copy = new SpannableStringBuilder(stripped == null ? "" : stripped);
+        CharSequence[] textBox = new CharSequence[]{copy};
+        ArrayList<TLRPC.MessageEntity> parsed = MediaDataController.getInstance(currentAccount)
+                .getEntities(textBox, true);
+        // Never .trim() finalText after getEntities: offsets are already aligned to box[0].
+        String finalText = textBox[0] == null ? "" : textBox[0].toString();
+        ArrayList<TLRPC.MessageEntity> sanitizedTl = sanitizeTlEntities(parsed, finalText.length());
+        List<ColgramBotApiPayload.EntitySpec> apiEnts = toEntitySpecs(currentAccount, sanitizedTl, finalText.length());
+        return new ExtractedRichText(finalText, sanitizedTl, apiEnts);
+    }
+
+    private static ArrayList<TLRPC.MessageEntity> sanitizeTlEntities(
+            List<TLRPC.MessageEntity> raw, int textLen) {
+        ArrayList<TLRPC.MessageEntity> out = new ArrayList<>();
+        if (raw == null || raw.isEmpty() || textLen <= 0) {
+            return out;
+        }
+        for (TLRPC.MessageEntity e : raw) {
+            if (e == null || e.length <= 0 || e.offset < 0 || e.offset >= textLen) {
+                continue;
+            }
+            int clampedLen = Math.min(e.length, textLen - e.offset);
+            if (clampedLen <= 0) {
+                continue;
+            }
+            e.length = clampedLen;
+            if (e instanceof TLRPC.TL_messageEntityTextUrl) {
+                String normUrl = ColgramPostButtonsModel.normalizeButtonUrl(e.url);
+                if (!ColgramPostButtonsModel.isValidButtonUrl(normUrl)) {
+                    continue;
+                }
+                e.url = normUrl;
+            }
+            out.add(e);
+        }
+        return out;
+    }
 
     public static List<ColgramBotApiPayload.EntitySpec> toEntitySpecs(
             int currentAccount, List<TLRPC.MessageEntity> entities) {
+        return toEntitySpecs(currentAccount, entities, Integer.MAX_VALUE);
+    }
+
+    public static List<ColgramBotApiPayload.EntitySpec> toEntitySpecs(
+            int currentAccount, List<TLRPC.MessageEntity> entities, int maxTextLength) {
         List<ColgramBotApiPayload.EntitySpec> out = new ArrayList<>();
-        if (entities == null || entities.isEmpty()) return out;
+        if (entities == null || entities.isEmpty() || maxTextLength <= 0) return out;
         for (TLRPC.MessageEntity e : entities) {
-            if (e == null || e.length <= 0) continue;
+            if (e == null || e.length <= 0 || e.offset < 0 || e.offset >= maxTextLength) continue;
+            int len = Math.min(e.length, maxTextLength - e.offset);
+            if (len <= 0) continue;
             if (e instanceof TLRPC.TL_messageEntityBold) {
-                out.add(ColgramBotApiPayload.EntitySpec.bold(e.offset, e.length));
+                out.add(ColgramBotApiPayload.EntitySpec.bold(e.offset, len));
             } else if (e instanceof TLRPC.TL_messageEntityItalic) {
-                out.add(ColgramBotApiPayload.EntitySpec.italic(e.offset, e.length));
+                out.add(ColgramBotApiPayload.EntitySpec.italic(e.offset, len));
             } else if (e instanceof TLRPC.TL_messageEntityUnderline) {
-                out.add(ColgramBotApiPayload.EntitySpec.underline(e.offset, e.length));
+                out.add(ColgramBotApiPayload.EntitySpec.underline(e.offset, len));
             } else if (e instanceof TLRPC.TL_messageEntityStrike) {
-                out.add(ColgramBotApiPayload.EntitySpec.strikethrough(e.offset, e.length));
+                out.add(ColgramBotApiPayload.EntitySpec.strikethrough(e.offset, len));
             } else if (e instanceof TLRPC.TL_messageEntityCode) {
-                out.add(ColgramBotApiPayload.EntitySpec.code(e.offset, e.length));
+                out.add(ColgramBotApiPayload.EntitySpec.code(e.offset, len));
             } else if (e instanceof TLRPC.TL_messageEntityPre) {
-                out.add(ColgramBotApiPayload.EntitySpec.pre(e.offset, e.length, e.language));
+                out.add(ColgramBotApiPayload.EntitySpec.pre(e.offset, len, e.language));
             } else if (e instanceof TLRPC.TL_messageEntitySpoiler) {
-                out.add(ColgramBotApiPayload.EntitySpec.spoiler(e.offset, e.length));
+                out.add(ColgramBotApiPayload.EntitySpec.spoiler(e.offset, len));
             } else if (e instanceof TLRPC.TL_messageEntityBlockquote) {
-                out.add(ColgramBotApiPayload.EntitySpec.blockquote(e.offset, e.length, e.collapsed));
+                out.add(ColgramBotApiPayload.EntitySpec.blockquote(e.offset, len, e.collapsed));
             } else if (e instanceof TLRPC.TL_messageEntityTextUrl) {
-                out.add(ColgramBotApiPayload.EntitySpec.textLink(e.offset, e.length, e.url));
+                String normUrl = ColgramPostButtonsModel.normalizeButtonUrl(e.url);
+                if (ColgramPostButtonsModel.isValidButtonUrl(normUrl)) {
+                    out.add(ColgramBotApiPayload.EntitySpec.textLink(e.offset, len, normUrl));
+                }
             } else if (e instanceof TLRPC.TL_messageEntityCustomEmoji) {
                 long docId = ((TLRPC.TL_messageEntityCustomEmoji) e).document_id;
                 if (docId != 0L) {
-                    out.add(ColgramBotApiPayload.EntitySpec.customEmoji(e.offset, e.length, docId));
+                    out.add(ColgramBotApiPayload.EntitySpec.customEmoji(e.offset, len, docId));
                 }
             } else if (e instanceof TLRPC.TL_inputMessageEntityMentionName) {
                 TLRPC.TL_inputMessageEntityMentionName mn = (TLRPC.TL_inputMessageEntityMentionName) e;
                 long uid = mn.user_id != null ? mn.user_id.user_id : 0L;
                 if (uid != 0L) {
                     out.add(ColgramBotApiPayload.EntitySpec.textMention(
-                            e.offset, e.length, uid, lookupFirstName(currentAccount, uid)));
+                            e.offset, len, uid, lookupFirstName(currentAccount, uid)));
                 }
             } else if (e instanceof TLRPC.TL_messageEntityMentionName) {
                 long uid = ((TLRPC.TL_messageEntityMentionName) e).user_id;
                 if (uid != 0L) {
                     out.add(ColgramBotApiPayload.EntitySpec.textMention(
-                            e.offset, e.length, uid, lookupFirstName(currentAccount, uid)));
+                            e.offset, len, uid, lookupFirstName(currentAccount, uid)));
                 }
             }
         }
@@ -977,13 +1088,16 @@ public final class ColgramPostButtonsBridge {
             return;
         }
 
-        CharSequence[] textBox = new CharSequence[]{safeText};
-        ArrayList<TLRPC.MessageEntity> tlEntities = MediaDataController.getInstance(currentAccount)
-                .getEntities(textBox, true);
-        String finalText = textBox[0] == null ? "" : textBox[0].toString();
+        ExtractedRichText extracted = extractRichTextAndEntities(currentAccount, safeText);
+        String finalText = extracted.text;
+        if (!hasMedia && finalText.trim().isEmpty()) {
+            postDispatchError(callback, false,
+                    ru ? "Введите текст поста или выберите медиа" : "Enter post text or attach media");
+            return;
+        }
 
         if (isBotAccount(currentAccount)) {
-            publishModeA(chat, currentAccount, dialogId, finalText, tlEntities,
+            publishModeA(chat, currentAccount, dialogId, finalText, extracted.tlEntities,
                     mediaFile, mediaMimeType, grid, opts, ru, callback);
             return;
         }
@@ -998,8 +1112,7 @@ public final class ColgramPostButtonsBridge {
         ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
         if (bot == null || !bot.hasValidToken()) {
             if (callback != null) {
-                MAIN_HANDLER.post(() -> callback.onComplete(false, false, true,
-                        ru ? "Настройте токен Poster Bot от @BotFather" : "Configure a @BotFather Poster Bot token"));
+                MAIN_HANDLER.post(() -> callback.onComplete(false, false, true, missingBotTokenNotice(ru)));
             }
             return;
         }
@@ -1018,7 +1131,7 @@ public final class ColgramPostButtonsBridge {
         long[] chatIds = ColgramBotChatIdPolicy.resolveChatIds(dialogId, isChannelHint);
         long threadId = chat.isTopic ? chat.getTopicId() : 0L;
         int replyToMsgId = chat.getReplyMessage() != null ? chat.getReplyMessage().getId() : 0;
-        List<ColgramBotApiPayload.EntitySpec> apiEntities = toEntitySpecs(currentAccount, tlEntities);
+        List<ColgramBotApiPayload.EntitySpec> apiEntities = extracted.apiEntities;
 
         if (deliveryMode == DeliveryMode.BOT_DM_FORWARD) {
             publishViaBotDmForward(currentAccount, dialogId, bot, finalText, apiEntities,
@@ -1150,7 +1263,7 @@ public final class ColgramPostButtonsBridge {
         NET_EXEC.execute(() -> {
             try {
                 boolean hasMedia = mediaFile != null && mediaFile.isFile() && mediaFile.length() > 0L;
-                boolean[] strippedIcons = new boolean[]{false};
+                boolean[] strippedFlags = new boolean[]{false, false};
                 ColgramBotApiPayload.ApiResponse resp = null;
                 for (int i = 0; i < chatIds.length; i++) {
                     long cid = chatIds[i];
@@ -1160,11 +1273,11 @@ public final class ColgramPostButtonsBridge {
                                 mediaMimeType);
                         resp = ColgramBotApiClient.sendMediaWithGridFallback(
                                 bot.token, cid, kind, text, entities, grid, opts, threadId, replyToMsgId,
-                                mediaFile, mediaDisplayName, mediaMimeType, ru, strippedIcons);
+                                mediaFile, mediaDisplayName, mediaMimeType, ru, strippedFlags);
                     } else {
                         resp = ColgramBotApiClient.sendMessageWithGridFallback(
                                 bot.token, cid, text, entities, grid, opts, threadId, replyToMsgId,
-                                ru, strippedIcons);
+                                ru, strippedFlags);
                     }
                     if (resp.ok) break;
                     boolean chatNotFound = resp.errorCode == 400
@@ -1172,10 +1285,8 @@ public final class ColgramPostButtonsBridge {
                     if (!chatNotFound) break;
                 }
                 if (resp != null && resp.ok) {
-                    String msg = ru ? "Пост опубликован через Poster Bot" : "Post published via Poster Bot";
-                    if (strippedIcons[0]) {
-                        msg += ru ? " (иконки без Premium пропущены)" : " (non-Premium button icons skipped)";
-                    }
+                    String msg = (ru ? "Пост опубликован через Poster Bot" : "Post published via Poster Bot")
+                            + formatCustomEmojiStrippedSuffix(strippedFlags, ru);
                     postDispatchSuccess(callback, false, msg);
                     return;
                 }
@@ -1190,13 +1301,16 @@ public final class ColgramPostButtonsBridge {
                                 : bot.displayHandle() + " is not in this group, and Telegram forward drops Callback / Web App / Copy buttons. Add the bot to the group or use URL / Inline buttons.");
                         return;
                     }
+                    boolean[] fwdStripped = new boolean[]{false, false};
                     String fwdResult = executeBotDmForwardSync(
                             currentAccount, dialogId, bot, text, entities,
-                            mediaFile, mediaDisplayName, mediaMimeType, grid, opts, threadId, ru);
+                            mediaFile, mediaDisplayName, mediaMimeType, grid, opts, threadId, ru, fwdStripped);
                     if (fwdResult == null) {
-                        postDispatchSuccess(callback, false, ru
+                        String okMsg = (ru
                                 ? "Отправлено в группу с кнопками (пересылка без автора)"
-                                : "Sent to group with buttons (authorless forward)");
+                                : "Sent to group with buttons (authorless forward)")
+                                + formatCustomEmojiStrippedSuffix(fwdStripped, ru);
+                        postDispatchSuccess(callback, false, okMsg);
                     } else {
                         postDispatchError(callback, false, fwdResult);
                     }
@@ -1228,14 +1342,16 @@ public final class ColgramPostButtonsBridge {
             final DispatchCallback callback) {
         NET_EXEC.execute(() -> {
             try {
+                boolean[] fwdStripped = new boolean[]{false, false};
                 String err = executeBotDmForwardSync(
                         currentAccount, targetDialogId, bot, text, entities,
-                        mediaFile, mediaDisplayName, mediaMimeType, grid, opts, threadId, ru);
+                        mediaFile, mediaDisplayName, mediaMimeType, grid, opts, threadId, ru, fwdStripped);
                 if (err == null) {
                     long myId = UserConfig.getInstance(currentAccount).getClientUserId();
-                    String okMsg = (targetDialogId == myId)
+                    String okMsg = ((targetDialogId == myId)
                             ? (ru ? "Сохранено в Избранное с кнопками" : "Saved with buttons")
-                            : (ru ? "Отправлено с кнопками (пересылка без автора)" : "Sent with buttons (authorless forward)");
+                            : (ru ? "Отправлено с кнопками (пересылка без автора)" : "Sent with buttons (authorless forward)"))
+                            + formatCustomEmojiStrippedSuffix(fwdStripped, ru);
                     postDispatchSuccess(callback, false, okMsg);
                 } else {
                     postDispatchError(callback, false, err);
@@ -1263,7 +1379,8 @@ public final class ColgramPostButtonsBridge {
             ColgramPostButtonsModel.Grid grid,
             ColgramPostButtonsModel.PostOptions opts,
             long threadId,
-            boolean ru) {
+            boolean ru,
+            boolean[] strippedFlagsOut) {
         long myUserId = UserConfig.getInstance(currentAccount).getClientUserId();
         if (myUserId <= 0L) {
             return ru ? "Не найден текущий аккаунт" : "Current user account unavailable";
@@ -1294,14 +1411,16 @@ public final class ColgramPostButtonsBridge {
                 opts.hasSpoiler);
 
         boolean hasMedia = mediaFile != null && mediaFile.isFile() && mediaFile.length() > 0L;
-        boolean[] strippedIcons = new boolean[]{false};
+        boolean[] strippedFlags = (strippedFlagsOut != null && strippedFlagsOut.length >= 2)
+                ? strippedFlagsOut
+                : new boolean[]{false, false};
         int prevMaxMsgId = fetchLatestBotDmMsgIdSync(currentAccount, botInputPeer);
         int sendEpochSec = ConnectionsManager.getInstance(currentAccount).getCurrentTime();
         ColgramBotApiPayload.ApiResponse resp;
         try {
             resp = sendToChatWithFallback(
                     bot.token, myUserId, text, entities, mediaFile, mediaDisplayName, mediaMimeType,
-                    grid, dmOpts, 0L, 0, hasMedia, ru, strippedIcons);
+                    grid, dmOpts, 0L, 0, hasMedia, ru, strippedFlags);
             if (!resp.ok && ColgramBotApiPayload.isBotDmNotStartedError(resp)) {
                 if (startBotDmSync(currentAccount, botUser, botInputPeer)) {
                     try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
@@ -1309,12 +1428,16 @@ public final class ColgramPostButtonsBridge {
                     sendEpochSec = ConnectionsManager.getInstance(currentAccount).getCurrentTime();
                     resp = sendToChatWithFallback(
                             bot.token, myUserId, text, entities, mediaFile, mediaDisplayName, mediaMimeType,
-                            grid, dmOpts, 0L, 0, hasMedia, ru, strippedIcons);
+                            grid, dmOpts, 0L, 0, hasMedia, ru, strippedFlags);
                 }
             }
         } catch (Throwable t) {
             return ColgramBotApiPayload.redactBotToken(
                     t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+        }
+        if (strippedFlagsOut != null && strippedFlagsOut != strippedFlags) {
+            if (strippedFlagsOut.length > 0) strippedFlagsOut[0] = strippedFlags[0];
+            if (strippedFlagsOut.length > 1) strippedFlagsOut[1] = strippedFlags[1];
         }
 
         if (resp == null || !resp.ok) {
@@ -1614,9 +1737,7 @@ public final class ColgramPostButtonsBridge {
         final Context ctx = ApplicationLoader.applicationContext;
         final ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
         if (bot == null || !bot.hasValidToken()) {
-            ColgramUiKit.showNotice(chat, ru
-                    ? "Настройте токен Poster Bot для отправки кнопок"
-                    : "Configure a Poster Bot token first", true);
+            ColgramUiKit.showNotice(chat, missingBotTokenNotice(ru), true);
             ColgramPostButtonsSheet.showForComposer(chat, null);
             return false;
         }
@@ -1630,10 +1751,8 @@ public final class ColgramPostButtonsBridge {
             return false;
         }
 
-        CharSequence[] textBox = new CharSequence[]{safeText};
-        ArrayList<TLRPC.MessageEntity> tlEntities = MediaDataController.getInstance(currentAccount)
-                .getEntities(textBox, true);
-        final String finalText = textBox[0] == null ? "" : textBox[0].toString();
+        ExtractedRichText extracted = extractRichTextAndEntities(currentAccount, safeText);
+        final String finalText = extracted.text;
         if (stagedMedia == null && finalText.trim().isEmpty()) return false;
 
         TLRPC.Chat currentChat = chat.getCurrentChat();
@@ -1641,7 +1760,7 @@ public final class ColgramPostButtonsBridge {
         final long[] chatIds = ColgramBotChatIdPolicy.resolveChatIds(dialogId, isChannelHint);
         final long threadId = chat.isTopic ? chat.getTopicId() : 0L;
         final int replyToMsgId = chat.getReplyMessage() != null ? chat.getReplyMessage().getId() : 0;
-        final List<ColgramBotApiPayload.EntitySpec> apiEntities = toEntitySpecs(currentAccount, tlEntities);
+        final List<ColgramBotApiPayload.EntitySpec> apiEntities = extracted.apiEntities;
 
         ColgramPostButtonsModel.PostOptions opts = new ColgramPostButtonsModel.PostOptions(
                 !notify || draft.options.silent,
@@ -1881,9 +2000,7 @@ public final class ColgramPostButtonsBridge {
         final Context ctx = ApplicationLoader.applicationContext;
         final ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
         if (bot == null || !bot.hasValidToken()) {
-            ColgramUiKit.showNotice(chat, ru
-                    ? "Настройте токен Poster Bot для отправки медиа с кнопками"
-                    : "Configure a Poster Bot token first", true);
+            ColgramUiKit.showNotice(chat, missingBotTokenNotice(ru), true);
             ColgramPostButtonsSheet.showForComposer(chat, path);
             return true;
         }
@@ -1943,7 +2060,7 @@ public final class ColgramPostButtonsBridge {
         boolean usedComposerText = false;
         if (TextUtils.isEmpty(effectiveCaption) && chat.chatActivityEnterView != null
                 && chat.chatActivityEnterView.getEditField() != null) {
-            CharSequence composerTxt = chat.chatActivityEnterView.getEditField().getText();
+            CharSequence composerTxt = chat.chatActivityEnterView.getEditField().getTextToUse();
             if (!TextUtils.isEmpty(composerTxt)) {
                 effectiveCaption = composerTxt;
                 usedComposerText = true;
@@ -1954,14 +2071,13 @@ public final class ColgramPostButtonsBridge {
         final List<ColgramBotApiPayload.EntitySpec> apiEntities;
         if (!TextUtils.isEmpty(effectiveCaption)) {
             if (explicitEntities != null && !explicitEntities.isEmpty() && !usedComposerText) {
-                finalCaption = effectiveCaption.toString();
-                apiEntities = toEntitySpecs(currentAccount, explicitEntities);
+                CharSequence cleanCap = QuoteSpan.stripNewlineHacks(effectiveCaption);
+                finalCaption = cleanCap == null ? "" : cleanCap.toString();
+                apiEntities = toEntitySpecs(currentAccount, explicitEntities, finalCaption.length());
             } else {
-                CharSequence[] box = new CharSequence[]{effectiveCaption};
-                ArrayList<TLRPC.MessageEntity> parsedEnts = MediaDataController.getInstance(currentAccount)
-                        .getEntities(box, true);
-                finalCaption = box[0] == null ? "" : box[0].toString();
-                apiEntities = toEntitySpecs(currentAccount, parsedEnts);
+                ExtractedRichText extracted = extractRichTextAndEntities(currentAccount, effectiveCaption);
+                finalCaption = extracted.text;
+                apiEntities = extracted.apiEntities;
             }
         } else {
             finalCaption = "";
@@ -2121,9 +2237,7 @@ public final class ColgramPostButtonsBridge {
         ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
         if (bot == null || !bot.hasValidToken()) {
             if (callback != null) {
-                MAIN_HANDLER.post(() -> callback.onComplete(false, false, true,
-                        ru ? "Настройте токен Poster Bot для редактирования кнопок"
-                                : "Configure a Poster Bot token to edit buttons"));
+                MAIN_HANDLER.post(() -> callback.onComplete(false, false, true, missingBotTokenNotice(ru)));
             }
             return;
         }
