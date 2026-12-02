@@ -50,6 +50,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private long generation = -1L;
     private volatile boolean tunEstablished;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Object resourceLock = new Object();
     private final java.util.concurrent.ExecutorService vpnExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
@@ -141,7 +142,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         ColgramVpnService target = runningService;
         if (target != null) {
             long requested = controlGeneration;
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> target.stopOwnedGeneration(requested));
+            try {
+                target.vpnExecutor.execute(() -> target.stopOwnedGeneration(requested));
+            } catch (java.util.concurrent.RejectedExecutionException executorStopped) {
+                if (!context.stopService(new Intent(context, ColgramVpnService.class))) {
+                    controlState = "stopped";
+                }
+            }
         } else if (!context.stopService(new Intent(context, ColgramVpnService.class))) controlState = "stopped";
     }
 
@@ -308,6 +315,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         if (platform == null) {
             platform = new ColgramPlatformInterface(this);
             platform.setConfigurator(this);
+            platform.setPhysicalNetworkListener((network, metered) -> updateUnderlyingNetwork(network));
         }
         boolean createServer = server == null;
         if (createServer) {
@@ -444,44 +452,46 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     private void releaseResources() {
-        tunEstablished = false;
-        if (localBaseUplink != null) {
-            try { localBaseUplink.close(); } catch (Exception ignored) {}
-            localBaseUplink = null;
-        }
-        tunEstablished = false;
-        if (server != null) {
-            try {
-                server.closeService();
-            } catch (Throwable ignored) {
-                // The engine is already gone; closing again would only throw again.
+        synchronized (resourceLock) {
+            tunEstablished = false;
+            if (localBaseUplink != null) {
+                try { localBaseUplink.close(); } catch (Exception ignored) {}
+                localBaseUplink = null;
             }
-            // closeService() stops the tunnel but does NOT release the Go object behind this
-            // CommandServer. The gomobile binding tracks it with a phantom reference, and the
-            // GoRefQueue finalizer thread calls Seq.destroyRef on it once Java collects it -
-            // by which point the native side has already been torn down, and destroyRef walks
-            // freed memory. That is a segfault with no tombstone and no Java stack: measured on
-            // the device, the next Libbox.checkConfig() call after a start/stop cycle died with
-            // signal 11 in ~24ms where a healthy call takes 1.4s. So the server is closed
-            // explicitly here and the field nulled, and the close is ordered after
-            // closeService() because the service owns the running tunnel first.
-            try {
-                server.close();
-            } catch (Throwable ignored) {
-                // Already closed, or the engine went away with the process. Either way there is
-                // nothing left to release.
+            if (server != null) {
+                try {
+                    server.closeService();
+                } catch (Throwable ignored) {
+                    // The engine is already gone; closing again would only throw again.
+                }
+                // closeService() stops the tunnel but does NOT release the Go object behind this
+                // CommandServer. The gomobile binding tracks it with a phantom reference, and the
+                // GoRefQueue finalizer thread calls Seq.destroyRef on it once Java collects it -
+                // by which point the native side has already been torn down, and destroyRef walks
+                // freed memory. That is a segfault with no tombstone and no Java stack: measured on
+                // the device, the next Libbox.checkConfig() call after a start/stop cycle died with
+                // signal 11 in ~24ms where a healthy call takes 1.4s. So the server is closed
+                // explicitly here and the field nulled, and the close is ordered after
+                // closeService() because the service owns the running tunnel first.
+                try {
+                    server.close();
+                } catch (Throwable ignored) {
+                    // Already closed, or the engine went away with the process. Either way there is
+                    // nothing left to release.
+                }
+                server = null;
             }
-            server = null;
+            if (platform != null) {
+                platform.setPhysicalNetworkListener(null);
+                platform.closeTun();
+                platform = null;
+            }
+            if (appProfile != null) {
+                appProfile.close();
+                appProfile = null;
+            }
+            stopForeground(true);
         }
-        if (platform != null) {
-            platform.closeTun();
-            platform = null;
-        }
-        if (appProfile != null) {
-            appProfile.close();
-            appProfile = null;
-        }
-        stopForeground(true);
     }
 
     @Override
@@ -503,8 +513,51 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         // The user revoked consent in system settings. Leaving a tunnel running after that would
         // be routing traffic the user has just said no to.
         Log.i(TAG, "consent revoked; taking the tunnel down");
-        main.post(this::stopSelf);
+        stop(this);
         super.onRevoke();
+    }
+
+    private void updateUnderlyingNetwork(android.net.Network physical) {
+        if (!tunEstablished || !ownsControl()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            try {
+                setUnderlyingNetworks(physical != null ? new android.net.Network[]{physical} : null);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static android.net.Network findBestPhysicalNetwork(android.net.ConnectivityManager cm) {
+        if (cm == null) return null;
+        android.net.Network active = cm.getActiveNetwork();
+        if (active != null) {
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+            if (caps != null
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return active;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isPhysicalNetworkMetered(android.net.ConnectivityManager cm,
+                                                    android.net.Network physical) {
+        if (cm == null) return false;
+        android.net.Network target = physical != null ? physical : findBestPhysicalNetwork(cm);
+        if (target != null) {
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(target);
+            if (caps != null) {
+                return !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+            }
+        }
+        android.net.Network active = cm.getActiveNetwork();
+        if (active != null) {
+            android.net.NetworkCapabilities activeCaps = cm.getNetworkCapabilities(active);
+            if (activeCaps != null && !activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                return cm.isActiveNetworkMetered();
+            }
+        }
+        return false;
     }
 
     // ---- what the engine asks for --------------------------------------------------------
@@ -514,13 +567,16 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         if (options == null || !ownsControl()) return null;
         final boolean systemDpi = "colgram-system-dpi".equals(profilePath);
         final boolean appOnly = appProfile != null && !systemDpi;
+        android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+        android.net.Network physical = platform != null ? platform.currentPhysicalNetwork() : null;
+        if (physical == null && cm != null) physical = findBestPhysicalNetwork(cm);
         Builder builder = new Builder();
         builder.setSession(systemDpi ? "Colgram · Локальный обход" : (appOnly ? "Colgram · звонки" : "Colgram"));
         int mtu = options.getMTU() > 0 ? options.getMTU() : (systemDpi ? 1280 : 9000);
         builder.setMtu(mtu);
         builder.setBlocking(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setMetered(false);
+            builder.setMetered(isPhysicalNetworkMetered(cm, physical));
         }
 
         for (RoutePrefix prefix : drain(options.getInet4Address())) {
@@ -607,6 +663,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     return null;
                 }
                 tunEstablished = true;
+                updateUnderlyingNetwork(physical);
                 // The descriptor existing and the interface existing are different facts, and only
                 // the second one is a tunnel. Measured on the device: the tunnel started with no
                 // error, and no tun interface existed afterwards - not colgram0, not tun0, nothing.
@@ -730,7 +787,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         @Override
         public void serviceStop() {
             main.post(() -> {
-                if (ownsControl()) stopSelf();
+                if (ownsControl()) stop(ColgramVpnService.this);
             });
         }
 

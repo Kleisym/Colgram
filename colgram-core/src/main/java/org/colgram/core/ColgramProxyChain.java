@@ -73,6 +73,11 @@ public final class ColgramProxyChain {
         public final String password;
         public volatile int rttMs = -1;
         public volatile boolean dead;
+        public volatile int successfulSessions;
+        public volatile int dropCount;
+        public volatile int consecutiveFailures;
+        public volatile int activeStreams;
+        public volatile long lastSuccessAtMs;
 
         public Relay(String host, int port, boolean socks) {
             this(host, port, socks, null, null);
@@ -210,6 +215,109 @@ public final class ColgramProxyChain {
                 closeQuietly(upstream);
             }
         }
+    }
+
+    private static final class RelayStats {
+        final java.util.concurrent.atomic.AtomicInteger successfulSessions = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger dropCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger consecutiveFailures = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger activeStreams = new java.util.concurrent.atomic.AtomicInteger(0);
+        volatile long lastSuccessAtMs = 0L;
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, RelayStats> RELAY_STATS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String statsKey(String host, int port) {
+        if (host == null || port <= 0) return "";
+        return host.trim().toLowerCase(java.util.Locale.ROOT) + ":" + port;
+    }
+
+    static void recordRelaySuccess(String host, int port) {
+        String key = statsKey(host, port);
+        if (key.isEmpty()) return;
+        RelayStats stats = RELAY_STATS.computeIfAbsent(key, k -> new RelayStats());
+        stats.successfulSessions.incrementAndGet();
+        stats.consecutiveFailures.set(0);
+        stats.lastSuccessAtMs = System.currentTimeMillis();
+    }
+
+    static int recordRelayFailure(String host, int port) {
+        String key = statsKey(host, port);
+        if (key.isEmpty()) return 1;
+        RelayStats stats = RELAY_STATS.computeIfAbsent(key, k -> new RelayStats());
+        stats.dropCount.incrementAndGet();
+        return stats.consecutiveFailures.incrementAndGet();
+    }
+
+    static void recordRelayStreamDelta(String host, int port, int delta) {
+        String key = statsKey(host, port);
+        if (key.isEmpty() || delta == 0) return;
+        RelayStats stats = RELAY_STATS.computeIfAbsent(key, k -> new RelayStats());
+        if (delta > 0) {
+            stats.activeStreams.addAndGet(delta);
+        } else {
+            stats.activeStreams.updateAndGet(cur -> Math.max(0, cur + delta));
+        }
+    }
+
+    static int relaySuccessfulSessions(String host, int port) {
+        RelayStats stats = RELAY_STATS.get(statsKey(host, port));
+        return stats != null ? stats.successfulSessions.get() : 0;
+    }
+
+    static int relayActiveStreams(String host, int port) {
+        RelayStats stats = RELAY_STATS.get(statsKey(host, port));
+        return stats != null ? stats.activeStreams.get() : 0;
+    }
+
+    static int relayConsecutiveFailures(String host, int port) {
+        RelayStats stats = RELAY_STATS.get(statsKey(host, port));
+        return stats != null ? stats.consecutiveFailures.get() : 0;
+    }
+
+    static void applyStabilityStats(Relay relay) {
+        if (relay == null) return;
+        RelayStats stats = RELAY_STATS.get(statsKey(relay.host, relay.port));
+        if (stats == null) return;
+        relay.successfulSessions = Math.max(relay.successfulSessions, stats.successfulSessions.get());
+        relay.dropCount = Math.max(relay.dropCount, stats.dropCount.get());
+        relay.consecutiveFailures = Math.max(relay.consecutiveFailures, stats.consecutiveFailures.get());
+        relay.activeStreams = Math.max(relay.activeStreams, stats.activeStreams.get());
+        relay.lastSuccessAtMs = Math.max(relay.lastSuccessAtMs, stats.lastSuccessAtMs);
+    }
+
+    static void clearRelayStatsForTest() {
+        RELAY_STATS.clear();
+    }
+
+    private static int stabilityTier(Relay r) {
+        if (r == null) return 5;
+        if (r.consecutiveFailures > 0) return 4;
+        if (r.successfulSessions > 0 && r.dropCount == 0) return 0;
+        if (r.successfulSessions > r.dropCount) return 1;
+        if (r.successfulSessions == 0 && r.dropCount == 0) return 2;
+        return 3;
+    }
+
+    public static int compareRelaysByStability(Relay a, Relay b) {
+        if (a == b) return 0;
+        if (a == null) return 1;
+        if (b == null) return -1;
+        int tierCmp = Integer.compare(stabilityTier(a), stabilityTier(b));
+        if (tierCmp != 0) return tierCmp;
+        int aRtt = a.rttMs >= 0 ? a.rttMs : Integer.MAX_VALUE;
+        int bRtt = b.rttMs >= 0 ? b.rttMs : Integer.MAX_VALUE;
+        if (a.successfulSessions == 0 && a.dropCount == 0 && a.consecutiveFailures == 0
+                && b.successfulSessions == 0 && b.dropCount == 0 && b.consecutiveFailures == 0) {
+            return Integer.compare(aRtt, bRtt);
+        }
+        long aScore = (long) aRtt + (long) a.dropCount * 250L + (long) a.consecutiveFailures * 500L
+                - Math.min(a.successfulSessions, 10) * 20L;
+        long bScore = (long) bRtt + (long) b.dropCount * 250L + (long) b.consecutiveFailures * 500L
+                - Math.min(b.successfulSessions, 10) * 20L;
+        int scoreCmp = Long.compare(aScore, bScore);
+        return scoreCmp != 0 ? scoreCmp : Integer.compare(aRtt, bRtt);
     }
 
     private static final Map<String, Forwarder> forwarders = new HashMap<>();
@@ -735,6 +843,11 @@ public final class ColgramProxyChain {
                 Socket socket = new Socket(Proxy.NO_PROXY);
                 try {
                     socket.setTcpNoDelay(true);
+                    android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                    if (sysVpn != null && !sysVpn.protect(socket)) {
+                        closeQuietly(socket);
+                        return null;
+                    }
                     socket.connect(relayAddr, timeoutMs);
                     socket.setSoTimeout(timeoutMs);
                     if (!ColgramSocks5Codec.requestConnectHost(
@@ -753,6 +866,11 @@ public final class ColgramProxyChain {
             Socket socket = new Socket(Proxy.NO_PROXY);
             try {
                 socket.setTcpNoDelay(true);
+                android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (sysVpn != null && !sysVpn.protect(socket)) {
+                    closeQuietly(socket);
+                    return null;
+                }
                 socket.connect(relayAddr, timeoutMs);
                 socket.setSoTimeout(timeoutMs);
                 OutputStream out = socket.getOutputStream();
@@ -910,6 +1028,11 @@ public final class ColgramProxyChain {
                 client.setTcpNoDelay(true);
                 upstream = new Socket();
                 upstream.setTcpNoDelay(true);
+                android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (sysVpn != null && !sysVpn.protect(upstream)) {
+                    closeQuietly(upstream);
+                    return;
+                }
                 upstream.connect(new InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS);
 
                 byte[] first = ColgramInitialPacketReader.readPrefix(client, 517, 120);

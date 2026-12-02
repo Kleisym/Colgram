@@ -173,9 +173,74 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 }""",
         "ApplicationLoader.java decouple always-background start from pushService pref",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         app_loader,
-        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+        [
+            """        try {
+            connectivityManager = (ConnectivityManager) ApplicationLoader.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            BroadcastReceiver networkStateReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    try {
+                        currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+                    } catch (Throwable ignore) {
+
+                    }
+
+                    boolean isSlow = isConnectionSlow();
+                    for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                        if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                            ConnectionsManager cm = ConnectionsManager.getInstance(a);
+                            cm.checkConnection();
+                            cm.resumeNetworkMaybe();
+                            FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                        }
+                    }
+                }
+            };
+            IntentFilter filter = new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
+            ApplicationLoader.applicationContext.registerReceiver(networkStateReceiver, filter);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }""",
+        ],
+        """        try {
+            connectivityManager = (ConnectivityManager) ApplicationLoader.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+                BroadcastReceiver networkStateReceiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        try {
+                            currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+                        } catch (Throwable ignore) {
+
+                        }
+
+                        boolean isSlow = isConnectionSlow();
+                        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                            if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                                ConnectionsManager cm = ConnectionsManager.getInstance(a);
+                                cm.checkConnection();
+                                cm.resumeNetworkMaybe();
+                                FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                            }
+                        }
+                    }
+                };
+                IntentFilter filter = new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
+                ApplicationLoader.applicationContext.registerReceiver(networkStateReceiver, filter);
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }""",
+        "ApplicationLoader.java gate legacy CONNECTIVITY_ACTION receiver below API 24",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """                        networkCallback = new ConnectivityManager.NetworkCallback() {
                             @Override
                             public void onAvailable(@NonNull Network network) {
                                 refreshNetworkAndNotify();
@@ -191,7 +256,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 refreshNetworkAndNotify();
                             }
                         };""",
-        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+            """                        networkCallback = new ConnectivityManager.NetworkCallback() {
                             private int colgramCapsMask(NetworkCapabilities caps) {
                                 if (caps == null) return 0;
                                 int mask = 0;
@@ -235,6 +300,74 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 if (handle == colgramLastNetHandle
                                         && mask == colgramLastNetMask
                                         && validated == colgramLastNetValidated) {
+                                    return;
+                                }
+                                long nowMs = android.os.SystemClock.elapsedRealtime();
+                                if (handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && colgramLastCapRefreshMs > 0L
+                                        && (nowMs - colgramLastCapRefreshMs) < 1500L) {
+                                    return;
+                                }
+                                colgramLastNetHandle = handle;
+                                colgramLastNetMask = mask;
+                                colgramLastNetValidated = validated;
+                                colgramLastCapRefreshMs = nowMs;
+                                refreshNetworkAndNotify();
+                            }
+                        };""",
+        ],
+        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+                            private int colgramCapsMask(NetworkCapabilities caps) {
+                                if (caps == null) return 0;
+                                int mask = 0;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask |= 1;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask |= 2;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask |= 4;
+                                return mask;
+                            }
+
+                            @Override
+                            public void onAvailable(@NonNull Network network) {
+                                colgramLastNetHandle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                NetworkCapabilities caps = null;
+                                try {
+                                    if (connectivityManager != null) {
+                                        caps = connectivityManager.getNetworkCapabilities(network);
+                                    }
+                                } catch (Throwable ignored) {}
+                                colgramLastNetMask = colgramCapsMask(caps);
+                                colgramLastNetValidated = caps != null
+                                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                refreshNetworkAndNotify();
+                            }
+
+                            @Override
+                            public void onLost(@NonNull Network network) {
+                                colgramLastNetHandle = -1L;
+                                colgramLastNetMask = -1;
+                                colgramLastNetValidated = false;
+                                colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                refreshNetworkAndNotify();
+                            }
+
+                            @Override
+                            public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
+                                long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                int mask = colgramCapsMask(networkCapabilities);
+                                boolean validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                if (handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && validated == colgramLastNetValidated) {
+                                    return;
+                                }
+                                boolean cellularOnly = (mask & 2) != 0 && (mask & 1) == 0 && (mask & 4) == 0;
+                                if (handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && cellularOnly
+                                        && !validated) {
+                                    colgramLastNetValidated = false;
                                     return;
                                 }
                                 long nowMs = android.os.SystemClock.elapsedRealtime();

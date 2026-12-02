@@ -288,6 +288,13 @@ public final class ColgramDcRemap {
             }
 
             upstream = new Socket();
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !sysVpn.protect(upstream)) {
+                refused.incrementAndGet();
+                refuse(out);
+                close(client);
+                return;
+            }
             tuneSocketBuffers(upstream);
             try {
                 upstream.connect(new InetSocketAddress(
@@ -529,6 +536,11 @@ public final class ColgramDcRemap {
                 DatagramSocket upstream = upstreams.get(target + ":" + port);
                 if (upstream == null || upstream.isClosed()) {
                     upstream = new DatagramSocket(new InetSocketAddress("0.0.0.0", 0));
+                    android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                    if (sysVpn != null && !sysVpn.protect(upstream)) {
+                        close(upstream);
+                        continue;
+                    }
                     upstream.setSoTimeout(UDP_IDLE_MS);
                     upstreams.put(target + ":" + port, upstream);
                     startUpstreamReader(upstream, relay, clientAddress, original,
@@ -828,6 +840,8 @@ public final class ColgramDcRemap {
     private static boolean probe(int timeoutMs, String address, int port) {
         Socket s = new Socket();
         try {
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !sysVpn.protect(s)) return false;
             s.connect(new InetSocketAddress(InetAddress.getByName(address), port), timeoutMs);
             return true;
         } catch (Throwable t) {

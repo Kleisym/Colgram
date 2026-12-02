@@ -66,7 +66,7 @@ final class ColgramLocalDnsProxy implements Closeable {
     }
 
     private final DatagramSocket socket;
-    private final boolean ipv4Only;
+    private volatile boolean ipv4Only;
     private final WireForwarder customForwarder;
     private final Map<String, CacheEntry> cache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CompletableFuture<byte[]>> inflightByKey =
@@ -97,6 +97,15 @@ final class ColgramLocalDnsProxy implements Closeable {
 
     int port() {
         return socket.getLocalPort();
+    }
+
+    void setIpv4Only(boolean ipv4Only) {
+        this.ipv4Only = ipv4Only;
+    }
+
+    boolean isEffectiveIpv4Only() {
+        if (customForwarder != null) return ipv4Only;
+        return ipv4Only || !ColgramDohResolver.hasGlobalRoutableIpv6();
     }
 
     void attach(VpnService service) {
@@ -164,11 +173,18 @@ final class ColgramLocalDnsProxy implements Closeable {
                 final byte[] query = Arrays.copyOf(buf, len);
                 final InetAddress clientAddr = pkt.getAddress();
                 final int clientPort = pkt.getPort();
-                if (!inflight.tryAcquire()) continue;
+                final Question q = parseQuestion(query);
+                if (tryReplyFast(query, q, clientAddr, clientPort)) {
+                    continue;
+                }
+                if (!inflight.tryAcquire()) {
+                    sendReply(buildServFailReply(query), clientAddr, clientPort);
+                    continue;
+                }
                 try {
                     workers.execute(() -> {
                         try {
-                            handleQuery(query, clientAddr, clientPort);
+                            handleUncachedQuery(q, query, clientAddr, clientPort);
                         } catch (Throwable ignored) {
                         } finally {
                             inflight.release();
@@ -184,23 +200,22 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
     }
 
-    private void handleQuery(byte[] query, InetAddress clientAddr, int clientPort) {
-        Question q = parseQuestion(query);
-        if (q != null && (q.qtype == 65 || q.qtype == 64 || (ipv4Only && q.qtype == 28))) {
+    private boolean tryReplyFast(byte[] query, Question q, InetAddress clientAddr, int clientPort) {
+        if (q != null && (q.qtype == 65 || q.qtype == 64 || (isEffectiveIpv4Only() && q.qtype == 28))) {
             sendReply(buildEmptyNoErrorReply(query), clientAddr, clientPort);
-            return;
+            return true;
         }
         String key = q != null ? (q.name + "|" + q.qtype) : null;
-        long now = System.currentTimeMillis();
         if (key != null) {
             CacheEntry hit = cache.get(key);
             if (hit != null && hit.reply.length >= 12) {
+                long now = System.currentTimeMillis();
                 if (now < hit.expiresAt) {
                     byte[] patched = hit.reply.clone();
                     patched[0] = query[0];
                     patched[1] = query[1];
                     sendReply(patched, clientAddr, clientPort);
-                    return;
+                    return true;
                 }
                 if (now < hit.staleUntil) {
                     byte[] patched = hit.reply.clone();
@@ -208,11 +223,18 @@ final class ColgramLocalDnsProxy implements Closeable {
                     patched[1] = query[1];
                     sendReply(patched, clientAddr, clientPort);
                     triggerBackgroundRefresh(key, q, query.clone());
-                    return;
+                    return true;
                 }
             }
         }
+        return false;
+    }
 
+    private void handleUncachedQuery(Question q, byte[] query, InetAddress clientAddr, int clientPort) {
+        if (tryReplyFast(query, q, clientAddr, clientPort)) {
+            return;
+        }
+        String key = q != null ? (q.name + "|" + q.qtype) : null;
         byte[] reply = resolveCoalesced(key, q, query);
         if (reply == null || reply.length < 12) {
             sendReply(buildServFailReply(query), clientAddr, clientPort);

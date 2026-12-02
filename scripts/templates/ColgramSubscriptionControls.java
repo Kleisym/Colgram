@@ -12,6 +12,7 @@ import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.Toast;
 
+import org.colgram.core.ColgramCallSocksTunnel;
 import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramDpiBypass;
 import org.colgram.core.ColgramProxyManager;
@@ -376,11 +377,16 @@ final class ColgramSubscriptionControls {
             ColgramConfig.setWarpEnabled(false);
             ColgramWarpTunnel.cancelPendingStart();
         }
+        boolean replaceSystemDpi = ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(context);
+        if (replaceSystemDpi) {
+            ColgramCallSocksTunnel.stopSystemDpi(context);
+        }
         refresh.run();
         ColgramRouteControl.OPERATIONS.execute(() -> {
             if (!ColgramRouteEpoch.isCurrent(token)) return;
             try {
                 if (replaceWarp) ColgramWarpTunnel.bringDown(context);
+                if (replaceSystemDpi || replaceWarp) ColgramCallSocksTunnel.awaitStopped(context, 3000L);
                 AndroidUtilities.runOnUIThread(() -> {
                     if (!ColgramRouteEpoch.isCurrent(token)) return;
                     try {

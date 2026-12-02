@@ -44,7 +44,12 @@ final class ColgramPinnedConnection {
 
     static HttpsURLConnection create(HttpsURLConnection original, URL url, InetAddress address,
                                      java.net.Proxy proxy) {
-        if (address == null && (proxy == null || proxy.type() != java.net.Proxy.Type.SOCKS)) {
+        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+        boolean needsVpnProtectBridge = sysVpn != null
+                && (proxy == null || proxy.type() == java.net.Proxy.Type.DIRECT
+                || !ColgramDohResolver.isLoopbackProxy(proxy));
+        if (address == null && (proxy == null || proxy.type() != java.net.Proxy.Type.SOCKS)
+                && !needsVpnProtectBridge) {
             return original;
         }
         try {
@@ -64,8 +69,14 @@ final class ColgramPinnedConnection {
                 }
                 targetUrl = new URL(url.getProtocol(), hostIp, url.getPort(), url.getFile());
             }
+            java.net.Proxy effectiveProxy = proxy;
+            if (needsVpnProtectBridge) {
+                effectiveProxy = ColgramDohResolver.createProtectedConnectProxy(
+                        sysVpn, proxy, address, connectTimeoutMs, readTimeoutMs);
+            }
             HttpsURLConnection copy = (HttpsURLConnection)
-                    (proxy == null ? targetUrl.openConnection(java.net.Proxy.NO_PROXY) : targetUrl.openConnection(proxy));
+                    (effectiveProxy == null ? targetUrl.openConnection(java.net.Proxy.NO_PROXY)
+                            : targetUrl.openConnection(effectiveProxy));
             if (useDirectIpPin && origHost != null && !origHost.isEmpty()) {
                 int port = url.getPort();
                 copy.setRequestProperty("Host", port > 0 ? (origHost + ":" + port) : origHost);
@@ -160,6 +171,11 @@ final class ColgramPinnedConnection {
         int target = port > 0 ? port : url.getDefaultPort();
         Socket raw = proxy != null && proxy.type() == java.net.Proxy.Type.SOCKS
                 ? new Socket(proxy) : new Socket();
+        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+        if (sysVpn != null && !ColgramDohResolver.isLoopbackProxy(proxy) && !sysVpn.protect(raw)) {
+            try { raw.close(); } catch (IOException ignored) {}
+            throw new IOException("VPN socket protection failed");
+        }
         InetSocketAddress remote = (proxy != null && proxy.type() == java.net.Proxy.Type.SOCKS)
                 ? InetSocketAddress.createUnresolved(url.getHost(), target)
                 : new InetSocketAddress(address, target);

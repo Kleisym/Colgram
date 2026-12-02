@@ -236,6 +236,19 @@ public final class ColgramBrowserRoutes {
         applyWebViewHardening(webView, selected == Mode.SOCKS5 || strictOrAnon);
     }
 
+    /** Enables 3rd-party cookies on checkout/3DS payment WebViews unless Max Anonymity is active. */
+    public static void allowPaymentThirdPartyCookies(WebView webView) {
+        if (webView == null || ColgramConfig.isMaxAnonymityEnabled()) {
+            return;
+        }
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void applyWebViewProxyOverride(WebView webView, Decision decision,
                                                   boolean strictOrAnon, boolean needsProxyRule) {
         if (webView == null) return;

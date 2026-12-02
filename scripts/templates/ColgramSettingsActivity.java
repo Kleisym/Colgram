@@ -433,7 +433,11 @@ public class ColgramSettingsActivity extends BaseFragment {
             }
             if (position == ipv6BypassRow || position == dcRemapRow) {
                 Context routeContext = getContext();
-                if (routeContext != null) { cancelWarp(routeContext); stopSubscriptionTunnel(routeContext); }
+                if (routeContext != null) {
+                    cancelWarp(routeContext);
+                    stopSubscriptionTunnel(routeContext);
+                    org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(routeContext);
+                }
                 ColgramRouteEpoch.next();
                 ColgramProxyManager.cancelProxySelection();
             }
@@ -449,7 +453,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                     ColgramProxyManager.cancelProxySelection();
                 } else {
                     Context routeContext = getContext();
-                    if (routeContext != null) { cancelWarp(routeContext); stopSubscriptionTunnel(routeContext); }
+                    if (routeContext != null) {
+                        cancelWarp(routeContext);
+                        stopSubscriptionTunnel(routeContext);
+                        org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(routeContext);
+                    }
                     ColgramProxyManager.selectPublicProxy(getContext());
                 }
                 refreshSettings();
@@ -1149,7 +1157,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                     false,
                     () -> {
                         Context context = getContext();
-                        if (context != null) { cancelWarp(context); stopSubscriptionTunnel(context); }
+                        if (context != null) {
+                            cancelWarp(context);
+                            stopSubscriptionTunnel(context);
+                            org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(context);
+                        }
                         ColgramProxyManager.selectPublicProxy(getContext());
                         refreshSettings();
                     },
@@ -1184,6 +1196,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     if (context == null) return;
                     cancelWarp(context);
                     stopSubscriptionTunnel(context);
+                    org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(context);
                     ColgramProxyManager.ProxyItem node = nodes.get(which);
                     ColgramProxyManager.selectUserProxy(context, node.address, node.port, node.secret,
                             node.type, node.user, node.password);
@@ -1202,6 +1215,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         ColgramConfig.setIpv6BypassEnabled(false);
         final long token = ColgramRouteEpoch.snapshot();
         stopSubscriptionTunnel(context);
+        org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(context);
         warpOperations.execute(() -> {
             if (!ColgramRouteEpoch.isCurrent(token)) return;
             ColgramProxyManager.ensureLocalBaseRoute(context);
@@ -1450,6 +1464,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         warpRouteEpoch = ColgramRouteEpoch.next();
         ColgramProxyManager.cancelProxySelection();
         stopSubscriptionTunnel(context);
+        org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(context);
         waitingWarpConsent = token;
         // This is the desired route, not proof of a connection. It also suppresses late proxy results.
         ColgramConfig.setWarpEnabled(true);
@@ -1538,6 +1553,8 @@ public class ColgramSettingsActivity extends BaseFragment {
             try {
                 ColgramConfig.setAutoProxyEnabled(false);
                 ColgramSubscriptionControls.stopStoredProfile(context);
+                org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(context);
+                org.colgram.core.ColgramCallSocksTunnel.awaitStopped(context, 3000L);
                 ColgramConfig.setDcRemapEnabled(false);
                 ColgramConfig.setIpv6BypassEnabled(false);
                 ColgramProxyManager.ensureLocalBaseRoute(context);

@@ -232,6 +232,10 @@ public final class ColgramUdpTunnel {
             } else {
                 upstream = new DatagramSocket(new InetSocketAddress(
                         local != null ? local : InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (sysVpn != null && !sysVpn.protect(upstream)) {
+                    throw new IOException("VPN UDP protection failed");
+                }
                 upstream.setSoTimeout(UPSTREAM_IDLE_MS);
             }
 
@@ -295,6 +299,10 @@ public final class ColgramUdpTunnel {
             // timeout would close a working connection mid-transfer. Zero means block.
             client.setSoTimeout(0);
             up = new Socket();
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(host) && !sysVpn.protect(up)) {
+                throw new IOException("VPN TCP protection failed");
+            }
             // Bound to this device's own IPv4 address, for the same reason the UDP path binds there:
             // a wildcard connect gets a source address chosen per destination, and the ones that do
             // not answer are chosen silently. The UDP path's fix -- logged as "upstream bound to
@@ -303,7 +311,14 @@ public final class ColgramUdpTunnel {
             if (local != null) {
                 up.bind(new InetSocketAddress(local, 0));
             }
-            up.connect(new InetSocketAddress(host, port), 15000);
+            InetAddress targetIp = ColgramDohResolver.isIpLiteral(host)
+                    ? InetAddress.getByName(host)
+                    : (sysVpn != null
+                            ? ColgramDohResolver.resolveProtected(host, sysVpn::protect, sysVpn::protect)
+                            : ColgramDohResolver.resolveOrNull(host));
+            up.connect(targetIp != null
+                    ? new InetSocketAddress(targetIp, port)
+                    : new InetSocketAddress(host, port), 15000);
             Log.i(TAG, "connected to " + host + ":" + port + " from "
                     + up.getLocalSocketAddress());
             up.setTcpNoDelay(true);

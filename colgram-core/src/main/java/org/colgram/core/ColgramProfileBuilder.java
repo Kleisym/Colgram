@@ -312,6 +312,20 @@ public final class ColgramProfileBuilder {
         return forSystemDpiSocks(host, port, username, password, localDnsPort, false);
     }
 
+    static String[] systemDpiRouteExcludeCidrs(boolean enableIpv6) {
+        if (enableIpv6) {
+            return new String[]{
+                    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                    "169.254.0.0/16", "224.0.0.0/4",
+                    "fe80::/10", "fc00::/7"
+            };
+        }
+        return new String[]{
+                "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                "169.254.0.0/16", "224.0.0.0/4"
+        };
+    }
+
     /**
      * Whole-device Local DPI Bypass TUN profile with optional local multi-provider DoH DNS proxy
      * and automatic Dual-Stack IPv6 support when the carrier provides globally routable IPv6
@@ -367,6 +381,10 @@ public final class ColgramProfileBuilder {
                 tunAddrs.put("fdfe:dcba:9876::1/126");
                 routeAddrs.put("::/0");
             }
+            JSONArray routeExcludeAddrs = new JSONArray();
+            for (String cidr : systemDpiRouteExcludeCidrs(enableIpv6)) {
+                routeExcludeAddrs.put(cidr);
+            }
             // MTU 1280 satisfies IPv6 minimum MTU AND avoids Russian 4G/LTE/464XLAT PMTU blackholes.
             JSONObject sysTun = new JSONObject()
                     .put("type", "tun")
@@ -376,6 +394,7 @@ public final class ColgramProfileBuilder {
                     .put("mtu", 1280)
                     .put("auto_route", true)
                     .put("route_address", routeAddrs)
+                    .put("route_exclude_address", routeExcludeAddrs)
                     .put("strict_route", true);
             return new JSONObject()
                     .put("log", new JSONObject().put("disabled", true))

@@ -644,9 +644,50 @@ public class ColgramProxyManager {
     }
 
     private static boolean isOwnSystemDpiVpn(android.net.NetworkCapabilities caps) {
-        return caps != null
-                && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
-                && ColgramCallSocksTunnel.isSystemDpiRunning(appContext);
+        if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        if (ColgramDpiBypass.activeSystemDpiVpn() != null) {
+            return true;
+        }
+        String st = ColgramCallSocksTunnel.systemDpiStatus(appContext);
+        return "starting".equals(st) || "running".equals(st);
+    }
+
+    private static volatile long lastLostAtMs = 0L;
+    private static final Object LOST_REAP_LOCK = new Object();
+    private static java.util.concurrent.ScheduledFuture<?> pendingLostReapTask = null;
+
+    private static String interfaceNameOf(String sig) {
+        if (sig == null || sig.isEmpty()) return "";
+        int sep = sig.indexOf('|');
+        return sep >= 0 ? sig.substring(0, sep) : sig;
+    }
+
+    private static void cancelPendingLostReap() {
+        synchronized (LOST_REAP_LOCK) {
+            if (pendingLostReapTask != null) {
+                pendingLostReapTask.cancel(false);
+                pendingLostReapTask = null;
+            }
+        }
+    }
+
+    private static void scheduleDebouncedCellularLostReap() {
+        synchronized (LOST_REAP_LOCK) {
+            if (pendingLostReapTask != null) {
+                pendingLostReapTask.cancel(false);
+            }
+            pendingLostReapTask = scheduler.schedule(() -> {
+                synchronized (LOST_REAP_LOCK) {
+                    pendingLostReapTask = null;
+                }
+                if (defaultNetworkLost && !ColgramDpiBypass.hasRecentRxWithin(5_000L)) {
+                    ColgramDpiBypass.reapStaleSessions(4_000L, 0L);
+                    ColgramDpiBypass.clearTransientCooldowns();
+                }
+            }, 2_500L, TimeUnit.MILLISECONDS);
+        }
     }
 
     private static String linkSignatureOf(ConnectivityManager manager, Network network) {
@@ -684,6 +725,7 @@ public class ColgramProxyManager {
             ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    cancelPendingLostReap();
                     android.net.NetworkCapabilities caps = null;
                     try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
                     if (isOwnSystemDpiVpn(caps)) {
@@ -707,7 +749,9 @@ public class ColgramProxyManager {
                     boolean wasLost = defaultNetworkLost;
                     defaultNetworkLost = false;
                     boolean handleChanged = (handle != lastActiveNetworkHandle);
-                    boolean linkChanged = !linkSig.isEmpty() && !lastLinkSignature.isEmpty() && !linkSig.equals(lastLinkSignature);
+                    String prevIface = interfaceNameOf(lastLinkSignature);
+                    String newIface = interfaceNameOf(linkSig);
+                    boolean linkChanged = !newIface.isEmpty() && !prevIface.isEmpty() && !newIface.equals(prevIface);
                     boolean validatedRecovered = !lastNetworkValidated && validated;
                     lastActiveNetworkHandle = handle;
                     lastNetworkValidated = validated;
@@ -716,6 +760,16 @@ public class ColgramProxyManager {
                         // Initial registration callback on startup: record handle without wiping learned state.
                         if (cellularChanged) {
                             invalidateNetworkProbeState("cellular transport changed");
+                        }
+                        return;
+                    }
+                    long nowMs = SystemClock.elapsedRealtime();
+                    boolean briefBlip = wasLost && lastLostAtMs > 0L && (nowMs - lastLostAtMs) < 3_000L;
+                    boolean sameCellular = !cellularChanged && ColgramDpiBypass.isCellularNetwork();
+                    boolean liveConnection = isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L);
+                    if (sameCellular && !linkChanged && (liveConnection || briefBlip || handleChanged)) {
+                        if (!isTelegramConnected() && (validatedRecovered || wasLost || handleChanged)) {
+                            tgnetSoftResume("cellular soft resume");
                         }
                         return;
                     }
@@ -757,12 +811,11 @@ public class ColgramProxyManager {
                     }
                     boolean hasWifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
                     boolean hasCell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
-                    boolean notMetered = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
                     boolean validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                    int transportMask = (hasWifi ? 1 : 0) | (hasCell ? 2 : 0) | (notMetered ? 4 : 0);
+                    int transportMask = (hasWifi ? 1 : 0) | (hasCell ? 2 : 0);
                     long handle = networkHandleOf(network);
 
-                    // Ignore LTE RSSI/link-bandwidth ticks when network handle, transport mask, and validation didn't change.
+                    // Ignore LTE RSSI / NOT_METERED / link-bandwidth ticks when handle, (wifi,cell), and validation didn't change.
                     if (handle == lastCapNetworkHandle
                             && transportMask == lastCapTransportMask
                             && validated == lastCapValidated) {
@@ -788,8 +841,15 @@ public class ColgramProxyManager {
                         Log.i(TAG, "network transport changed: cellular=" + cellular);
                         invalidateNetworkProbeState("cellular transport changed");
                     } else if (handleChanged) {
+                        if (cellular && (isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L))) {
+                            return;
+                        }
                         lastCapInvalidateAtMs = nowMs;
-                        invalidateNetworkProbeState("network available");
+                        if (cellular) {
+                            tgnetSoftResume("cellular handle changed");
+                        } else {
+                            invalidateNetworkProbeState("network available");
+                        }
                     } else if (validatedRecovered && initialNetworkSeen
                             && !isTelegramConnected()
                             && (lastCapInvalidateAtMs == 0L || nowMs - lastCapInvalidateAtMs >= 1_500L)) {
@@ -834,13 +894,19 @@ public class ColgramProxyManager {
                     if (lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) {
                         return;
                     }
+                    boolean wasCellular = ColgramDpiBypass.isCellularNetwork();
                     defaultNetworkLost = true;
+                    lastLostAtMs = SystemClock.elapsedRealtime();
                     lastNetworkValidated = false;
                     lastLinkSignature = "";
                     lastActiveNetworkHandle = -1L;
                     updateTransportCapabilities(manager, null);
-                    ColgramDpiBypass.reapStaleSessions(2_000L, 0L);
-                    ColgramDpiBypass.clearTransientCooldowns();
+                    if (wasCellular || ColgramDpiBypass.isCellularNetwork()) {
+                        scheduleDebouncedCellularLostReap();
+                    } else {
+                        ColgramDpiBypass.reapStaleSessions(2_000L, 0L);
+                        ColgramDpiBypass.clearTransientCooldowns();
+                    }
                 }
             };
             manager.registerDefaultNetworkCallback(callback);
@@ -1052,7 +1118,9 @@ public class ColgramProxyManager {
                     return;
                 }
                 try {
-                    ColgramDpiBypass.reapStaleSessions(15_000L, 0L);
+                    if (!isTelegramConnected()) {
+                        ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
+                    }
                 } catch (Throwable ignored) {}
                 if (!ColgramDpiBypass.wasExplicitlyStopped()
                         && (!ColgramDpiBypass.isBound()
@@ -1204,7 +1272,7 @@ public class ColgramProxyManager {
      */
     private static void refreshBypassAfterLocalStall() {
         localRouteUnavailableUntil = 0L;
-        ColgramDpiBypass.reapStaleSessions(4_000L, 120_000L);
+        ColgramDpiBypass.reapStaleSessions(25_000L, 120_000L);
         ColgramTelegramWsBridge.drainPrewarmedPool();
         if (ColgramDpiBypass.isStrictL3WhitelistDetected()) {
             ColgramDpiBypass.clearTransientCooldowns();
@@ -1231,9 +1299,6 @@ public class ColgramProxyManager {
         updateReconnectCircuitBreaker(state, nowElapsed);
         ProxyItem applied = currentActiveProxy;
         if (applied != null && applied.isLocalDpi()) {
-            // Proactively reap dead half-open carrier sockets (pending reply >=12s) before tgnet stalls,
-            // without killing live media uploads/streams that are actively pushing bytes.
-            int reaped = ColgramDpiBypass.reapStaleSessions(12_000L, 0L);
             long curTrafficBytes = ColgramDpiBypass.bytesFromTarget();
             boolean activeTrafficFlowing = curTrafficBytes > lastWatchdogTrafficBytes;
             lastWatchdogTrafficBytes = curTrafficBytes;
@@ -1272,6 +1337,7 @@ public class ColgramProxyManager {
                 localBaseUpdatingTicks = 0;
                 return;
             }
+            int reaped = ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
             if (mainDcStallSinceMs == 0L) {
                 mainDcStallSinceMs = nowElapsed;
             }
@@ -4100,14 +4166,19 @@ public static void reportProxyFailure() {
         // the relays for a real Telegram route; the earlier feed sweep may have raced these checks
         // and marked every blocked candidate dead before a single relay had a verdict.
         rememberRelays();
+        boolean l3Healthy = ColgramDpiBypass.isL3RelayCascadeActive() && isTelegramConnected();
         if (mainHandler != null) {
             mainHandler.post(() -> {
-                startProber();
+                if (!l3Healthy) {
+                    startProber();
+                    sweepFast(null);
+                }
                 publishPoolToStock();
-                sweepFast(null);
             });
         }
-        scheduler.schedule(ColgramProxyManager::probeRelayFallbacks, 5, TimeUnit.SECONDS);
+        if (!l3Healthy) {
+            scheduler.schedule(ColgramProxyManager::probeRelayFallbacks, 5, TimeUnit.SECONDS);
+        }
     }
 
     /**
@@ -4658,6 +4729,34 @@ public static void reportProxyFailure() {
                     connection.setSSLSocketFactory(ColgramDohResolver.createSniOverrideFactory(host));
                 } catch (Exception ignored) {
                 }
+            } else if (proxy == java.net.Proxy.NO_PROXY) {
+                final android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (sysVpn != null) {
+                    final javax.net.ssl.SSLSocketFactory baseFactory = connection.getSSLSocketFactory();
+                    connection.setSSLSocketFactory(new javax.net.ssl.SSLSocketFactory() {
+                        private Socket protectSock(Socket s) throws IOException {
+                            if (s != null && !sysVpn.protect(s)) {
+                                try { s.close(); } catch (Throwable ignored) {}
+                                throw new IOException("System VPN protect failed");
+                            }
+                            return s;
+                        }
+                        @Override public String[] getDefaultCipherSuites() { return baseFactory.getDefaultCipherSuites(); }
+                        @Override public String[] getSupportedCipherSuites() { return baseFactory.getSupportedCipherSuites(); }
+                        @Override public Socket createSocket() throws IOException { return protectSock(baseFactory.createSocket()); }
+                        @Override public Socket createSocket(Socket s, String h, int p, boolean autoClose) throws IOException {
+                            return baseFactory.createSocket(protectSock(s), h, p, autoClose);
+                        }
+                        @Override public Socket createSocket(String h, int p) throws IOException { return protectSock(baseFactory.createSocket(h, p)); }
+                        @Override public Socket createSocket(String h, int p, java.net.InetAddress la, int lp) throws IOException {
+                            return protectSock(baseFactory.createSocket(h, p, la, lp));
+                        }
+                        @Override public Socket createSocket(java.net.InetAddress h, int p) throws IOException { return protectSock(baseFactory.createSocket(h, p)); }
+                        @Override public Socket createSocket(java.net.InetAddress a, int p, java.net.InetAddress la, int lp) throws IOException {
+                            return protectSock(baseFactory.createSocket(a, p, la, lp));
+                        }
+                    });
+                }
             }
             if (pinnedIp != null) {
                 connection.setHostnameVerifier((ignoredHost, session) ->
@@ -4869,9 +4968,12 @@ public static void reportProxyFailure() {
         return line.length() == 0 ? null : line.toString();
     }
 
-    private static int testProxy(String host, int port, int timeoutMs) {        long start = System.currentTimeMillis();
-        try (Socket socket = new Socket()) {
+    private static int testProxy(String host, int port, int timeoutMs) {
+        long start = System.currentTimeMillis();
+        try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
             socket.setTcpNoDelay(true);
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !sysVpn.protect(socket)) return -1;
             socket.connect(new InetSocketAddress(host, port), timeoutMs);
             return (int) (System.currentTimeMillis() - start);
         } catch (Exception e) {
@@ -5300,7 +5402,7 @@ public static void reportProxyFailure() {
             int curState = tgnetConnectionState();
             if (curState == TG_STATE_CONNECTED || curState == TG_STATE_WAITING_FOR_NETWORK || curState < 0) return;
             if (curState == TG_STATE_UPDATING && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) return;
-            ColgramDpiBypass.reapStaleSessions(10_000L, 120_000L);
+            ColgramDpiBypass.reapStaleSessions(25_000L, 120_000L);
             ColgramDpiBypass.clearTransientCooldowns();
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
@@ -5338,14 +5440,16 @@ public static void reportProxyFailure() {
         executor.execute(() -> {
             ColgramDpiBypass.clearTransientCooldowns();
             ColgramTelegramWsBridge.clearCooldowns();
-            ColgramDpiBypass.reapStaleSessions(10_000L, 120_000L);
+            ColgramDpiBypass.reapStaleSessions(45_000L, 120_000L);
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
                 mainHandler.post(() -> ensureLocalBaseRoute(appContext));
             }
             int state = tgnetConnectionState();
             if (state != TG_STATE_CONNECTED && state != TG_STATE_UPDATING) {
-                ColgramDpiBypass.resetL3WhitelistCache();
+                if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                    ColgramDpiBypass.resetL3WhitelistCache();
+                }
                 tgnetSoftResume("screen turned on state=" + state);
             }
         });
@@ -5367,10 +5471,11 @@ public static void reportProxyFailure() {
                 ColgramTelegramWsBridge.onForegroundResume();
                 ColgramDpiBypass.clearTransientCooldowns();
                 ColgramTelegramWsBridge.clearCooldowns();
+                int preState = tgnetConnectionState();
                 if (awayMs >= 45_000L) {
-                    ColgramDpiBypass.reapStaleSessions(10_000L, 120_000L);
-                } else {
-                    ColgramDpiBypass.reapStaleSessions(12_000L, 0L);
+                    ColgramDpiBypass.reapStaleSessions(45_000L, 120_000L);
+                } else if (preState != TG_STATE_CONNECTED) {
+                    ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
                 }
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.startImmediately();
@@ -5381,7 +5486,9 @@ public static void reportProxyFailure() {
                         && awayMs < 30_000L
                         && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L));
                 if (state != TG_STATE_CONNECTED && !updatingHealthy) {
-                    ColgramDpiBypass.resetL3WhitelistCache();
+                    if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                        ColgramDpiBypass.resetL3WhitelistCache();
+                    }
                     tgnetSoftResume("app foregrounded awayMs=" + awayMs + " state=" + state);
                 }
             });
@@ -5889,6 +5996,7 @@ public static void reportProxyFailure() {
             ColgramDcRemap.stop();
             ColgramConfig.setWarpEnabled(false);
             ColgramWarpTunnel.cancelPendingStart();
+            ColgramCallSocksTunnel.stopSystemDpi(ctx);
             try {
                 Class.forName("org.colgram.singbox.ColgramVpnService")
                         .getMethod("stopProfile", Context.class, String.class)
@@ -7245,6 +7353,11 @@ public static void reportProxyFailure() {
                 || !ColgramWarpTunnel.isBackendAvailable()) {
             return;
         }
+        String sysSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
+        if (ColgramDpiBypass.activeSystemDpiVpn() != null
+                || "starting".equals(sysSt) || "running".equals(sysSt)) {
+            return;
+        }
         long now = safeClockMs();
         if (lastEmergencyWarpProbeAt > 0L && now - lastEmergencyWarpProbeAt < L3_EMERGENCY_WARP_COOLDOWN_MS) {
             return;
@@ -7260,7 +7373,10 @@ public static void reportProxyFailure() {
             final long epoch = ColgramRouteEpoch.snapshot();
             executor.execute(() -> {
                 try {
-                    if (ColgramDpiBypass.isStrictL3WhitelistDetected()
+                    String st = ColgramCallSocksTunnel.systemDpiStatus(ctx);
+                    if (ColgramDpiBypass.activeSystemDpiVpn() == null
+                            && !"starting".equals(st) && !"running".equals(st)
+                            && ColgramDpiBypass.isStrictL3WhitelistDetected()
                             && getReachableRelays().isEmpty()
                             && !isTelegramConnected()
                             && !ColgramWarpTunnel.isUp()) {
@@ -7391,7 +7507,10 @@ public static void reportProxyFailure() {
             }
         }
         List<ColgramProxyChain.Relay> out = new ArrayList<>(byKey.values());
-        out.sort((a, b) -> Integer.compare(a.rttMs, b.rttMs));
+        for (ColgramProxyChain.Relay r : out) {
+            ColgramProxyChain.applyStabilityStats(r);
+        }
+        out.sort(ColgramProxyChain::compareRelaysByStability);
         return out;
     }
 
@@ -7462,16 +7581,20 @@ public static void reportProxyFailure() {
     public static void triggerImmediateL3RelayRefresh() {
         Context ctx = appContext;
         if (ctx == null || mainHandler == null || isProxySelectionPending()) return;
-        if (!ColgramUiBridge.isAppInForeground()) return;
+        if (!ColgramUiBridge.isAppInForeground() && ColgramDpiBypass.activeSystemDpiVpn() == null) return;
         if (!ColgramConfig.isAutoProxyEnabled() && !ColgramDpiBypass.isInternalL3RelayRescueAllowed()) return;
-        if (!getReachableRelays().isEmpty()) return;
+        int reachableCount = getReachableRelays().size();
+        if (reachableCount >= 4) return;
         long now;
         try {
             now = SystemClock.elapsedRealtime();
         } catch (Throwable ignored) {
             now = System.currentTimeMillis();
         }
-        if (lastL3RelayRefreshAt > 0L && now - lastL3RelayRefreshAt < l3RelayRefreshCooldownMs()) return;
+        long cooldownMs = reachableCount == 0
+                ? l3RelayRefreshCooldownMs()
+                : Math.max(15_000L, l3RelayRefreshCooldownMs());
+        if (lastL3RelayRefreshAt > 0L && now - lastL3RelayRefreshAt < cooldownMs) return;
         lastL3RelayRefreshAt = now;
         l3FirstWinnerSignaled.set(false);
         fastProbeCachedRelaysForL3();

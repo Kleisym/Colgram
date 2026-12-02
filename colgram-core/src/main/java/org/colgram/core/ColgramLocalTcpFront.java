@@ -82,6 +82,10 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         sockets.add(target);
         try {
             if (closed) return;
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(host) && !sysVpn.protect(target)) {
+                return;
+            }
             tuneSocketBuffers(client);
             tuneSocketBuffers(target);
             target.connect(new InetSocketAddress(host, targetPort), 4500);

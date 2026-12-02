@@ -194,7 +194,9 @@ public final class ColgramHttp {
         try {
             String target = URLEncoder.encode(urlStr, "UTF-8");
             String sep = relay.contains("?") ? "&" : "?";
-            conn = (HttpURLConnection) new URL(relay + sep + "url=" + target).openConnection(Proxy.NO_PROXY);
+            conn = ColgramDohResolver.openProtectedHttpConnection(
+                    new URL(relay + sep + "url=" + target), Proxy.NO_PROXY, null,
+                    FAST_CONNECT_TIMEOUT_MS, FAST_READ_TIMEOUT_MS);
             conn.setConnectTimeout(FAST_CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(FAST_READ_TIMEOUT_MS);
             conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
@@ -226,15 +228,23 @@ public final class ColgramHttp {
                 && !"https".equalsIgnoreCase(url.getProtocol())) {
             throw new IOException("в строгом режиме через чужой прокси разрешён только HTTPS");
         }
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection(proxy != null ? proxy : Proxy.NO_PROXY);
+        Proxy effectiveProxy = proxy != null ? proxy : Proxy.NO_PROXY;
+        HttpURLConnection conn;
+        if (externalProxy && "https".equalsIgnoreCase(url.getProtocol())) {
+            conn = (HttpURLConnection) url.openConnection(effectiveProxy);
+        } else {
+            conn = ColgramDohResolver.openProtectedHttpConnection(
+                    url, effectiveProxy, null, FAST_CONNECT_TIMEOUT_MS, FAST_READ_TIMEOUT_MS);
+        }
         if (externalProxy && ColgramConfig.isStrictProxySecurityEnabled()) {
             conn.setInstanceFollowRedirects(false);
         }
-        if (conn instanceof javax.net.ssl.HttpsURLConnection && externalProxy) {
-            java.net.InetAddress viaProxy = (proxy.type() == Proxy.Type.SOCKS)
+        if (conn instanceof javax.net.ssl.HttpsURLConnection
+                && (externalProxy || ColgramDpiBypass.activeSystemDpiVpn() != null)) {
+            java.net.InetAddress viaProxy = (externalProxy && effectiveProxy.type() == Proxy.Type.SOCKS)
                     ? null : ColgramDohResolver.resolveOrNull(url.getHost());
             conn = ColgramPinnedConnection.create(
-                    (javax.net.ssl.HttpsURLConnection) conn, url, viaProxy, proxy);
+                    (javax.net.ssl.HttpsURLConnection) conn, url, viaProxy, effectiveProxy);
         }
         try {
             conn.setConnectTimeout(FAST_CONNECT_TIMEOUT_MS);
@@ -284,7 +294,8 @@ public final class ColgramHttp {
             String target = URLEncoder.encode(urlStr, "UTF-8");
             String sep = relay.contains("?") ? "&" : "?";
             String via = relay + sep + "url=" + target;
-            HttpURLConnection conn = (HttpURLConnection) new URL(via).openConnection(Proxy.NO_PROXY);
+            HttpURLConnection conn = ColgramDohResolver.openProtectedHttpConnection(
+                    new URL(via), Proxy.NO_PROXY, null, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
@@ -538,22 +549,23 @@ public final class ColgramHttp {
             //
             // So the branch named "direct" was not direct. It asks for DIRECT explicitly, and the pinned
             // address is aimed at a socket that leaves on its own.
-            conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
-            // Resolve the host ourselves first, then aim the socket at that answer. The name in
-            // the URL is untouched, so SNI, Host and certificate verification are unchanged and a
-            // resolver that has been cut by SNI cannot be swapped for an impostor.
-            //
-            // The address is sent to the socket factory rather than to a re-opened connection, so the
-            // proxy the platform has installed is left in place. Dropping it - which is what copying the
-            // connection without its proxy does - sends the request out on a path that is not the one the
-            // device has, and on this network that path is the one that times out:
-            //
-            //   direct_rc=0   nc -z -w 6 104.16.24.84 443
-            //   but the request timed out for eight seconds against the same address
             java.net.InetAddress resolved = ColgramDohResolver.resolveOrNull(url.getHost());
-            if (resolved != null && conn instanceof javax.net.ssl.HttpsURLConnection) {
-                conn = ColgramPinnedConnection.create(
-                        (javax.net.ssl.HttpsURLConnection) conn, url, resolved, Proxy.NO_PROXY);
+            if (resolved != null && "https".equalsIgnoreCase(url.getProtocol())) {
+                conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+                if (conn instanceof javax.net.ssl.HttpsURLConnection) {
+                    conn = ColgramPinnedConnection.create(
+                            (javax.net.ssl.HttpsURLConnection) conn, url, resolved, Proxy.NO_PROXY);
+                }
+            } else if ("https".equalsIgnoreCase(url.getProtocol())
+                    && ColgramDpiBypass.activeSystemDpiVpn() != null) {
+                conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+                if (conn instanceof javax.net.ssl.HttpsURLConnection) {
+                    conn = ColgramPinnedConnection.create(
+                            (javax.net.ssl.HttpsURLConnection) conn, url, null, Proxy.NO_PROXY);
+                }
+            } else {
+                conn = ColgramDohResolver.openProtectedHttpConnection(
+                        url, Proxy.NO_PROXY, resolved, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
             }
         } else {
             if (ColgramConfig.isStrictProxySecurityEnabled()
@@ -563,14 +575,23 @@ public final class ColgramHttp {
             }
             Proxy socksProxy = new Proxy(Proxy.Type.SOCKS,
                     new InetSocketAddress(socksHost, socksPort));
-            conn = (HttpURLConnection) url.openConnection(socksProxy);
-            if (ColgramConfig.isStrictProxySecurityEnabled()
-                    && !ColgramDohResolver.isLoopbackHost(socksHost)) {
-                conn.setInstanceFollowRedirects(false);
-            }
-            if (conn instanceof javax.net.ssl.HttpsURLConnection) {
-                conn = ColgramPinnedConnection.create(
-                        (javax.net.ssl.HttpsURLConnection) conn, url, null, socksProxy);
+            if ("https".equalsIgnoreCase(url.getProtocol())) {
+                conn = (HttpURLConnection) url.openConnection(socksProxy);
+                if (ColgramConfig.isStrictProxySecurityEnabled()
+                        && !ColgramDohResolver.isLoopbackHost(socksHost)) {
+                    conn.setInstanceFollowRedirects(false);
+                }
+                if (conn instanceof javax.net.ssl.HttpsURLConnection) {
+                    conn = ColgramPinnedConnection.create(
+                            (javax.net.ssl.HttpsURLConnection) conn, url, null, socksProxy);
+                }
+            } else {
+                conn = ColgramDohResolver.openProtectedHttpConnection(
+                        url, socksProxy, null, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+                if (ColgramConfig.isStrictProxySecurityEnabled()
+                        && !ColgramDohResolver.isLoopbackHost(socksHost)) {
+                    conn.setInstanceFollowRedirects(false);
+                }
             }
         }
         return conn;
@@ -644,6 +665,11 @@ public final class ColgramHttp {
         String path = url.getFile().isEmpty() ? "/" : url.getFile();
 
         java.net.Socket tunnel = new java.net.Socket();
+        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+        if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(proxyHost) && !sysVpn.protect(tunnel)) {
+            try { tunnel.close(); } catch (Throwable ignored) {}
+            throw new IOException("VPN socket protection failed");
+        }
         tunnel.connect(new InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs);
         tunnel.setSoTimeout(readTimeoutMs);
         try {

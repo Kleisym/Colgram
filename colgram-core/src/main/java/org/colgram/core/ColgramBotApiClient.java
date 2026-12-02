@@ -453,6 +453,11 @@ public final class ColgramBotApiClient {
                 if (hdr == null || hdr.isEmpty()) break;
             }
             upstream.setTcpNoDelay(true);
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(socksHost) && !sysVpn.protect(upstream)) {
+                cOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                return;
+            }
             InetSocketAddress socksAddr = resolveSocksEndpoint(socksHost, socksPort);
             upstream.connect(socksAddr, CONNECT_TIMEOUT_MS);
             upstream.setSoTimeout(readTimeoutMs);
@@ -545,17 +550,20 @@ public final class ColgramBotApiClient {
             boolean closeConnection,
             boolean ru) throws IOException {
         Proxy effectiveProxy = proxy == null ? Proxy.NO_PROXY : proxy;
-        HttpsURLConnection conn = (HttpsURLConnection) url.openConnection(effectiveProxy);
+        HttpsURLConnection conn;
+        if (pinnedAddress != null || effectiveProxy.type() == Proxy.Type.SOCKS) {
+            conn = (HttpsURLConnection) url.openConnection(effectiveProxy);
+            conn = ColgramPinnedConnection.create(conn, url, pinnedAddress, effectiveProxy);
+        } else {
+            conn = (HttpsURLConnection) ColgramDohResolver.openProtectedHttpConnection(
+                    url, effectiveProxy, null, CONNECT_TIMEOUT_MS, readTimeoutMs);
+            conn.setSSLSocketFactory(wrapTlsHardening(conn.getSSLSocketFactory()));
+        }
         conn.setInstanceFollowRedirects(false);
         conn.setUseCaches(false);
         conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
         conn.setReadTimeout(readTimeoutMs);
         conn.setRequestMethod(method);
-        if (pinnedAddress != null || effectiveProxy.type() == Proxy.Type.SOCKS) {
-            conn = ColgramPinnedConnection.create(conn, url, pinnedAddress, effectiveProxy);
-        } else {
-            conn.setSSLSocketFactory(wrapTlsHardening(conn.getSSLSocketFactory()));
-        }
 
         try {
             conn.setInstanceFollowRedirects(false);

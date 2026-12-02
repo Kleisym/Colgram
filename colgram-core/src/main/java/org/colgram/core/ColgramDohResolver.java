@@ -615,7 +615,7 @@ public final class ColgramDohResolver {
         if (isIpLiteral(cleaned)) return resolveSystem(cleaned);
         InetAddress[] viaDoh = resolve(cleaned);
         if (viaDoh != null && viaDoh.length > 0) return viaDoh;
-        if (ColgramConfig.isMaxAnonymityEnabled()) {
+        if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
             return new InetAddress[0];
         }
         InetAddress[] system = resolveSystem(cleaned);
@@ -633,7 +633,7 @@ public final class ColgramDohResolver {
         InetAddress[] viaDoh = resolve(cleaned);
         InetAddress usable = pickReachable(viaDoh);
         if (usable != null) return usable;
-        if (ColgramConfig.isMaxAnonymityEnabled()) {
+        if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
             return null;
         }
         InetAddress[] system = resolveSystem(cleaned);
@@ -848,11 +848,11 @@ public final class ColgramDohResolver {
                 result = queryEndpoints(key, cleaned, System.currentTimeMillis(), true);
                 if (result != null) return result;
             }
-            if (ColgramConfig.isMaxAnonymityEnabled()) {
+            if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
                 return null;
             }
         }
-        if (ColgramConfig.isMaxAnonymityEnabled()) {
+        if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
             return null;
         }
         return resolveSystem(cleaned);
@@ -908,7 +908,8 @@ public final class ColgramDohResolver {
                 }
             }
         }
-        if (merged.isEmpty() && !ColgramConfig.isMaxAnonymityEnabled()) {
+        if (merged.isEmpty() && !ColgramConfig.isMaxAnonymityEnabled()
+                && ColgramDpiBypass.activeSystemDpiVpn() == null) {
             InetAddress[] sys = resolveSystem(cleaned);
             if (sys != null) {
                 for (InetAddress a : sys) {
@@ -1336,8 +1337,15 @@ public final class ColgramDohResolver {
         return win != null ? win : emptyValidReply.get();
     }
 
+    private static DatagramProtector resolveUdpProtector(DatagramProtector udpProtector) {
+        if (udpProtector != null) return udpProtector;
+        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+        return sysVpn != null ? sysVpn::protect : null;
+    }
+
     static byte[] queryFastDomesticUdp(byte[] wireQuery, DatagramProtector udpProtector) {
         if (wireQuery == null || wireQuery.length < 12 || isStrictEncryptedDnsOnly()) return null;
+        udpProtector = resolveUdpProtector(udpProtector);
         String[] fastDomesticDns = {"77.88.8.8", "77.88.8.1"};
         for (String dnsIp : fastDomesticDns) {
             java.net.DatagramSocket sock = null;
@@ -1365,6 +1373,7 @@ public final class ColgramDohResolver {
 
     private static byte[] queryEmergencyUdp(byte[] wireQuery, DatagramProtector udpProtector) {
         if (wireQuery == null || wireQuery.length < 12 || isStrictEncryptedDnsOnly()) return null;
+        udpProtector = resolveUdpProtector(udpProtector);
         for (String dnsIp : EMERGENCY_UDP_DNS) {
             java.net.DatagramSocket sock = null;
             try {
@@ -1788,6 +1797,25 @@ public final class ColgramDohResolver {
             private String effectiveHost(String host) {
                 return (sniHost != null && !sniHost.isEmpty()) ? sniHost : host;
             }
+            private java.net.Socket openRawProtected(String host, int port) throws java.io.IOException {
+                int timeoutMs = cellularNetwork ? CELLULAR_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS;
+                android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                InetAddress addr = isIpLiteral(host) ? InetAddress.getByName(host) : resolveOrNull(host);
+                if (addr == null && sysVpn == null && !isStrictEncryptedDnsOnly()) {
+                    addr = InetAddress.getByName(host);
+                }
+                if (addr == null) {
+                    throw new java.io.IOException("DoH failed to resolve " + host);
+                }
+                java.net.Socket raw = new java.net.Socket(java.net.Proxy.NO_PROXY);
+                raw.setTcpNoDelay(true);
+                if (sysVpn != null && !sysVpn.protect(raw)) {
+                    try { raw.close(); } catch (Throwable ignored) {}
+                    throw new java.io.IOException("System DPI socket protection failed");
+                }
+                ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(addr, port), timeoutMs);
+                return raw;
+            }
             @Override public String[] getDefaultCipherSuites() { return delegate.getDefaultCipherSuites(); }
             @Override public String[] getSupportedCipherSuites() { return delegate.getSupportedCipherSuites(); }
             @Override public java.net.Socket createSocket(java.net.Socket s, String host, int port, boolean autoClose)
@@ -1798,20 +1826,254 @@ public final class ColgramDohResolver {
                 return tls;
             }
             @Override public java.net.Socket createSocket(String host, int port) throws java.io.IOException {
-                return delegate.createSocket(host, port);
+                return createSocket(openRawProtected(host, port), host, port, true);
             }
             @Override public java.net.Socket createSocket(String host, int port, InetAddress localHost, int localPort)
                     throws java.io.IOException {
-                return delegate.createSocket(host, port, localHost, localPort);
+                return createSocket(openRawProtected(host, port), host, port, true);
             }
             @Override public java.net.Socket createSocket(InetAddress host, int port) throws java.io.IOException {
-                return delegate.createSocket(host, port);
+                return createSocket(openRawProtected(host.getHostAddress(), port), host.getHostName(), port, true);
             }
             @Override public java.net.Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
                     throws java.io.IOException {
-                return delegate.createSocket(address, port, localAddress, localPort);
+                return createSocket(openRawProtected(address.getHostAddress(), port), address.getHostName(), port, true);
             }
         };
+    }
+
+    static boolean isLoopbackProxy(java.net.Proxy proxy) {
+        if (proxy == null || proxy.type() == java.net.Proxy.Type.DIRECT) return false;
+        if (proxy.address() instanceof java.net.InetSocketAddress) {
+            java.net.InetSocketAddress isa = (java.net.InetSocketAddress) proxy.address();
+            java.net.InetAddress addr = isa.getAddress();
+            return (addr != null && addr.isLoopbackAddress()) || isLoopbackHost(isa.getHostString());
+        }
+        return false;
+    }
+
+    static java.net.HttpURLConnection openProtectedHttpConnection(
+            java.net.URL url, java.net.Proxy proxy, InetAddress pinnedAddr,
+            int connectTimeoutMs, int readTimeoutMs) throws java.io.IOException {
+        java.net.Proxy effective = proxy == null ? java.net.Proxy.NO_PROXY : proxy;
+        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+        if (sysVpn == null || isLoopbackProxy(effective)) {
+            return (java.net.HttpURLConnection) url.openConnection(effective);
+        }
+        java.net.Proxy bridge = createProtectedConnectProxy(
+                sysVpn, effective, pinnedAddr, connectTimeoutMs, readTimeoutMs);
+        return (java.net.HttpURLConnection) url.openConnection(bridge);
+    }
+
+    static java.net.Proxy createProtectedConnectProxy(
+            final android.net.VpnService sysVpn,
+            final java.net.Proxy upstreamProxy,
+            final InetAddress pinnedAddr,
+            final int connectTimeoutMs,
+            final int readTimeoutMs) throws java.io.IOException {
+        final java.net.ServerSocket ss = new java.net.ServerSocket(
+                0, 4, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+        final int acceptTimeout = Math.max(5000, connectTimeoutMs + 2000);
+        ss.setSoTimeout(acceptTimeout);
+        Runnable worker = () -> runProtectedProxyBridge(
+                ss, sysVpn, upstreamProxy, pinnedAddr, connectTimeoutMs, readTimeoutMs);
+        try {
+            DOH_RACE_POOL.execute(worker);
+        } catch (Throwable rejected) {
+            Thread t = new Thread(worker, "colgram-vpn-http-bridge");
+            t.setDaemon(true);
+            t.start();
+        }
+        return new java.net.Proxy(java.net.Proxy.Type.HTTP,
+                new java.net.InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), ss.getLocalPort()));
+    }
+
+    private static void runProtectedProxyBridge(
+            java.net.ServerSocket ss,
+            android.net.VpnService sysVpn,
+            java.net.Proxy upstreamProxy,
+            InetAddress pinnedAddr,
+            int connectTimeoutMs,
+            int readTimeoutMs) {
+        try (java.net.ServerSocket server = ss;
+             java.net.Socket client = server.accept();
+             java.net.Socket upstream = new java.net.Socket()) {
+            int ioTimeout = Math.max(5000, readTimeoutMs);
+            client.setSoTimeout(ioTimeout);
+            InputStream cIn = client.getInputStream();
+            OutputStream cOut = client.getOutputStream();
+            String firstLine = readBridgeHeaderLine(cIn);
+            if (firstLine == null || firstLine.isEmpty()) return;
+
+            int cTimeout = Math.max(2500, connectTimeoutMs);
+            if (!sysVpn.protect(upstream)) {
+                cOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                return;
+            }
+            upstream.setTcpNoDelay(true);
+
+            String[] parts = firstLine.split("\\s+");
+            if (parts.length >= 2 && "CONNECT".equalsIgnoreCase(parts[0])) {
+                String hdr;
+                while ((hdr = readBridgeHeaderLine(cIn)) != null && !hdr.isEmpty()) { /* drain */ }
+                String[] hp = parseHostPort(parts[1], 443);
+                if (hp == null) {
+                    cOut.write("HTTP/1.1 400 Bad Request\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    return;
+                }
+                String host = hp[0];
+                int port = Integer.parseInt(hp[1]);
+                if (!connectProtectedTarget(upstream, upstreamProxy, pinnedAddr, host, port, cTimeout, sysVpn)) {
+                    cOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    return;
+                }
+                upstream.setSoTimeout(ioTimeout);
+                cOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                cOut.flush();
+                spliceBridge(client, upstream);
+            } else if (parts.length >= 3 && parts[1].startsWith("http://")) {
+                java.net.URL targetUrl = new java.net.URL(parts[1]);
+                String host = targetUrl.getHost();
+                int port = targetUrl.getPort() > 0 ? targetUrl.getPort() : 80;
+                if (!connectProtectedTarget(upstream, upstreamProxy, pinnedAddr, host, port, cTimeout, sysVpn)) {
+                    cOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    return;
+                }
+                upstream.setSoTimeout(ioTimeout);
+                OutputStream uOut = upstream.getOutputStream();
+                if (upstreamProxy != null && upstreamProxy.type() == java.net.Proxy.Type.HTTP) {
+                    uOut.write((firstLine + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                } else {
+                    String file = targetUrl.getFile();
+                    if (file == null || file.isEmpty()) file = "/";
+                    uOut.write((parts[0] + " " + file + " " + parts[2] + "\r\n")
+                            .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                }
+                uOut.flush();
+                spliceBridge(client, upstream);
+            } else {
+                cOut.write("HTTP/1.1 400 Bad Request\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean connectProtectedTarget(
+            java.net.Socket upstream,
+            java.net.Proxy upstreamProxy,
+            InetAddress pinnedAddr,
+            String host,
+            int port,
+            int timeoutMs,
+            android.net.VpnService sysVpn) throws java.io.IOException {
+        if (upstreamProxy != null && upstreamProxy.type() == java.net.Proxy.Type.SOCKS
+                && upstreamProxy.address() instanceof java.net.InetSocketAddress) {
+            java.net.InetSocketAddress pAddr = (java.net.InetSocketAddress) upstreamProxy.address();
+            InetAddress pIp = pAddr.getAddress();
+            if (pIp == null) {
+                String pHost = pAddr.getHostString();
+                pIp = isIpLiteral(pHost) ? InetAddress.getByName(pHost)
+                        : resolveProtected(pHost, sysVpn::protect, sysVpn::protect);
+            }
+            if (pIp == null) return false;
+            ColgramDpiBypass.connectTracked(upstream, new java.net.InetSocketAddress(pIp, pAddr.getPort()), timeoutMs);
+            upstream.setSoTimeout(timeoutMs);
+            return ColgramSocks5Codec.requestConnectHost(
+                    upstream.getOutputStream(), upstream.getInputStream(), host, port, null, null);
+        }
+        if (upstreamProxy != null && upstreamProxy.type() == java.net.Proxy.Type.HTTP
+                && upstreamProxy.address() instanceof java.net.InetSocketAddress) {
+            java.net.InetSocketAddress pAddr = (java.net.InetSocketAddress) upstreamProxy.address();
+            InetAddress pIp = pAddr.getAddress();
+            if (pIp == null) {
+                String pHost = pAddr.getHostString();
+                pIp = isIpLiteral(pHost) ? InetAddress.getByName(pHost)
+                        : resolveProtected(pHost, sysVpn::protect, sysVpn::protect);
+            }
+            if (pIp == null) return false;
+            ColgramDpiBypass.connectTracked(upstream, new java.net.InetSocketAddress(pIp, pAddr.getPort()), timeoutMs);
+            upstream.setSoTimeout(timeoutMs);
+            OutputStream uOut = upstream.getOutputStream();
+            uOut.write(("CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n\r\n")
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            uOut.flush();
+            String status = readBridgeHeaderLine(upstream.getInputStream());
+            if (status == null || !status.contains(" 200")) return false;
+            String line;
+            while ((line = readBridgeHeaderLine(upstream.getInputStream())) != null && !line.isEmpty()) {}
+            return true;
+        }
+        InetAddress target = pinnedAddr;
+        if (target == null) {
+            target = isIpLiteral(host) ? InetAddress.getByName(host)
+                    : resolveProtected(host, sysVpn::protect, sysVpn::protect);
+        }
+        if (target == null) return false;
+        ColgramDpiBypass.connectTracked(upstream, new java.net.InetSocketAddress(target, port), timeoutMs);
+        return true;
+    }
+
+    private static String[] parseHostPort(String target, int defaultPort) {
+        if (target == null || target.isEmpty()) return null;
+        if (target.startsWith("[")) {
+            int close = target.indexOf(']');
+            if (close <= 1) return null;
+            String host = target.substring(1, close);
+            int port = defaultPort;
+            if (close + 1 < target.length() && target.charAt(close + 1) == ':') {
+                try { port = Integer.parseInt(target.substring(close + 2)); } catch (NumberFormatException ignored) { return null; }
+            }
+            return new String[]{host, String.valueOf(port)};
+        }
+        int colon = target.lastIndexOf(':');
+        if (colon <= 0) return new String[]{target, String.valueOf(defaultPort)};
+        try {
+            int port = Integer.parseInt(target.substring(colon + 1));
+            return new String[]{target.substring(0, colon), String.valueOf(port)};
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static String readBridgeHeaderLine(InputStream in) throws java.io.IOException {
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(128);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') break;
+            if (b != '\r') baos.write(b);
+            if (baos.size() > 4096) throw new java.io.IOException("bridge header too long");
+        }
+        if (b == -1 && baos.size() == 0) return null;
+        return baos.toString(java.nio.charset.StandardCharsets.US_ASCII.name());
+    }
+
+    private static void spliceBridge(java.net.Socket a, java.net.Socket b) {
+        Runnable copyBtoA = () -> copyBridgeStream(b, a);
+        try {
+            DOH_RACE_POOL.execute(copyBtoA);
+        } catch (Throwable rejected) {
+            Thread t = new Thread(copyBtoA, "colgram-vpn-bridge-dn");
+            t.setDaemon(true);
+            t.start();
+        }
+        copyBridgeStream(a, b);
+    }
+
+    private static void copyBridgeStream(java.net.Socket src, java.net.Socket dst) {
+        try {
+            InputStream in = src.getInputStream();
+            OutputStream out = dst.getOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                    out.flush();
+                }
+            }
+            try { dst.shutdownOutput(); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        }
     }
 
     private static byte[] queryWire(Endpoint endpoint, byte[] request,

@@ -364,6 +364,8 @@ public final class ColgramEndpoints {
                     if (winner.get() != null) return;
                     Socket s = new Socket();
                     try {
+                        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                        if (sysVpn != null && !sysVpn.protect(s)) return;
                         s.connect(new InetSocketAddress(candidate, port), PROBE_TIMEOUT_MS);
                         if (winner.compareAndSet(null, candidate)) answered.countDown();
                     } catch (Throwable ignored) {
@@ -387,7 +389,10 @@ public final class ColgramEndpoints {
 
     private static void collect(String host, List<InetAddress> into) {
         try {
-            InetAddress[] all = InetAddress.getAllByName(host);
+            InetAddress[] all = ColgramDpiBypass.activeSystemDpiVpn() != null
+                    ? ColgramDohResolver.resolve(host)
+                    : InetAddress.getAllByName(host);
+            if (all == null) return;
             for (InetAddress a : all) {
                 if (a instanceof Inet4Address && !into.contains(a)) into.add(a);
             }
@@ -481,6 +486,10 @@ public final class ColgramEndpoints {
 
             Socket upstream = new Socket();
             try {
+                android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (sysVpn != null && !sysVpn.protect(upstream)) {
+                    throw new java.io.IOException("VPN socket protection failed");
+                }
                 upstream.connect(new InetSocketAddress(address, port), Math.min(3500, PROBE_TIMEOUT_MS * 2));
             } catch (Throwable t) {
                 parked.put(address.getHostAddress(), System.currentTimeMillis());

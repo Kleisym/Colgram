@@ -292,6 +292,8 @@ public final class ColgramTelegramWsBridge {
     static final int PREWARM_MEDIA_MAX_PER_BUCKET = 1;
     static final long PREWARM_TTL_MS = 75_000L;
     static final long PREWARM_REFRESH_MS = 60_000L;
+    private static final long CELLULAR_PREWARM_TTL_MS = 25_000L;
+    private static final long CELLULAR_PREWARM_REFRESH_MS = 20_000L;
     private static final long DC135_DEAD_COOLDOWN_MS = 2_000L;
     private static final long DC135_MAX_BACKOFF_MS = 4_000L;
     private static final int DC135_WIFI_CONNECT_TIMEOUT_MS = 700;
@@ -608,7 +610,8 @@ public final class ColgramTelegramWsBridge {
         boolean isPrewarmUsable(PrewarmedEntry entry, long nowMs) {
             if (entry == null || entry.session == null) return false;
             if (entry.generation != generation.get()) return false;
-            if (nowMs < entry.createdAtMs || (nowMs - entry.createdAtMs) > PREWARM_TTL_MS) {
+            long ttlMs = cellularNetwork ? Math.min(PREWARM_TTL_MS, CELLULAR_PREWARM_TTL_MS) : PREWARM_TTL_MS;
+            if (nowMs < entry.createdAtMs || (nowMs - entry.createdAtMs) > ttlMs) {
                 return false;
             }
             return ColgramTelegramWsBridge.isPrewarmUsable(entry.session);
@@ -628,7 +631,8 @@ public final class ColgramTelegramWsBridge {
                 }
             }
             if (newest == null) return true;
-            if ((nowMs - newest.createdAtMs) >= PREWARM_REFRESH_MS) {
+            long refreshMs = cellularNetwork ? Math.min(PREWARM_REFRESH_MS, CELLULAR_PREWARM_REFRESH_MS) : PREWARM_REFRESH_MS;
+            if ((nowMs - newest.createdAtMs) >= refreshMs) {
                 if (q.size() >= prewarmMaxForBucket(bucket)) {
                     PrewarmedEntry evicted = q.pollLast();
                     if (evicted != null) evicted.session.close();
@@ -1154,7 +1158,6 @@ public final class ColgramTelegramWsBridge {
                 lastSuccessAtByDc.set(bucket, now);
                 consecutiveFailuresByDc.set(bucket, 0);
                 cooldownUntilByDc.set(bucket, 0L);
-                ColgramDpiBypass.onDirectLayer1Success();
                 return prewarmed;
             }
         }
@@ -2187,6 +2190,9 @@ public final class ColgramTelegramWsBridge {
         if (s == null) return;
         try { s.setTcpNoDelay(true); } catch (Throwable ignored) {}
         try { s.setKeepAlive(true); } catch (Throwable ignored) {}
+        if (cellularNetwork && s instanceof ColgramNativeDesync.NativeSocket) {
+            ((ColgramNativeDesync.NativeSocket) s).setKeepalive(25, 10, 3, 20_000);
+        }
     }
 
     public static long pumpUpstreamFrames(WsSession session, OutputStream clientOut,

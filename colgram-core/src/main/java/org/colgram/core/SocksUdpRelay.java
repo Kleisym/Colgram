@@ -76,6 +76,12 @@ final class SocksUdpRelay {
         Socket ctrl = null;
         try {
             ctrl = new Socket();
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            boolean protectSocket = sysVpn != null && !ColgramDohResolver.isLoopbackHost(host);
+            if (protectSocket && !sysVpn.protect(ctrl)) {
+                ctrl.close();
+                return null;
+            }
             // resolveOrSystem answers an array because that is what InetAddress takes; a proxy name
             // that the system resolver cannot answer is the case the DoH resolver exists for.
             java.net.InetAddress[] addrs = ColgramDohResolver.resolveOrSystem(host);
@@ -98,6 +104,11 @@ final class SocksUdpRelay {
             }
 
             DatagramSocket dgram = new DatagramSocket();
+            if (protectSocket && !sysVpn.protect(dgram)) {
+                dgram.close();
+                ctrl.close();
+                return null;
+            }
             dgram.setSoTimeout(1);
 
             byte[] mine = dgram.getLocalAddress().getAddress();

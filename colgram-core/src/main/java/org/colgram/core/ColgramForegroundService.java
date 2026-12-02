@@ -715,7 +715,6 @@ public class ColgramForegroundService extends Service {
             scheduleDozeKeepalive(app);
         }
         if (!hasBots && ColgramProxyManager.isTelegramConnected() && ColgramDpiBypass.isBound()) {
-            ColgramDpiBypass.reapStaleSessions(10_000L, 0L);
             return;
         }
         if (!dozePulseInFlight.compareAndSet(false, true)) return;
@@ -734,7 +733,9 @@ public class ColgramForegroundService extends Service {
         Thread t = new Thread(() -> {
             boolean scheduledAsyncRelease = false;
             try {
-                ColgramDpiBypass.reapStaleSessions(10_000L, 0L);
+                if (!ColgramProxyManager.isTelegramConnected()) {
+                    ColgramDpiBypass.reapStaleSessions(10_000L, 0L);
+                }
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.restartIfDeadAndWait(2000L);
                 }

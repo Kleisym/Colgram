@@ -86,6 +86,11 @@ public final class ColgramCallSocksTunnel {
         return "running".equals(systemDpiStatus(context));
     }
 
+    public static boolean isSystemDpiStartingOrRunning(Context context) {
+        String st = systemDpiStatus(context);
+        return "starting".equals(st) || "running".equals(st);
+    }
+
     public static void stopSystemDpi(Context context) {
         if (context == null) return;
         try {

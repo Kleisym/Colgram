@@ -1029,5 +1029,177 @@ class Cg17FixLocksTest(unittest.TestCase):
             self.assertIn("AndroidUtilities.getTrimmedString", ca)
 
 
+class Cg18FixLocksTest(unittest.TestCase):
+    """Hard regression locks for CG18 Workstreams A (Local Stability), B (System VPN), and C (Signup/SMS/3DS)."""
+
+    def test_workstream_a_local_stability_and_system_dpi_locks(self):
+        pm = _read(CORE / "ColgramProxyManager.java")
+        tick = _extract_method(pm, "private static void connectionWatchdogTick()")
+        self.assertIn("if (hasSystemVpn(ctx) || state < 0", tick)
+        self.assertIn("if (liveForState)", tick)
+        self.assertLess(tick.index("if (liveForState)"), tick.index("reapStaleSessions(45_000L, 0L)"))
+        self.assertNotIn("reapStaleSessions(12_000L", tick)
+        sched = _extract_method(pm, "private static void ensureLocalWatchSchedulerRunning()")
+        self.assertIn("if (!isTelegramConnected())", sched)
+        self.assertIn("ColgramDpiBypass.reapStaleSessions(45_000L, 0L);", sched)
+        stall = _extract_method(pm, "private static void refreshBypassAfterLocalStall()")
+        self.assertIn("reapStaleSessions(25_000L, 120_000L);", stall)
+        ncb = pm.split("private static final class NetworkCallbackBridge", 1)[1].split("private static boolean isOwnSystemDpiVpn", 1)[0]
+        self.assertNotIn("NET_CAPABILITY_NOT_METERED", ncb)
+        self.assertIn("lastCapTransportMask", ncb)
+        own_vpn = _extract_method(pm, "private static boolean isOwnSystemDpiVpn(")
+        self.assertIn("systemDpiStatus(", own_vpn)
+        self.assertIn("triggerEmergencyWarpProbeIfAvailable(", pm)
+        self.assertIn("selectUserProxyForEpoch(", pm)
+        self.assertIn("stopSystemDpi(", pm)
+
+        fg = _read(CORE / "ColgramForegroundService.java")
+        doze = _extract_method(fg, "static void handleDozeKeepalivePulse(")
+        self.assertIn("!ColgramProxyManager.isTelegramConnected()", doze)
+        self.assertIn("ColgramDpiBypass.reapStaleSessions(10_000L, 0L);", doze)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "L3_PIN_MONITOR",
+            "compareRelaysByStability",
+            "setKeepalive(25, 10, 3, 20_000)",
+            "SYSTEM_WIDE_SESSIONS",
+            "MAX_SYSTEM_WIDE_SESSIONS = 384",
+            "systemWideWorkerPool",
+            "ipToSniHint",
+            "isDualStackActive(",
+        ):
+            self.assertIn(sym, dpi, sym)
+        clear_cd = _extract_method(dpi, "public static void clearTransientCooldowns()")
+        self.assertNotIn("l3RelayPenaltyUntil.clear()", clear_cd)
+
+        wss = _read(CORE / "ColgramTelegramWsBridge.java")
+        self.assertIn("setKeepalive(25, 10, 3, 20_000)", wss)
+        self.assertIn("PREWARM_TTL_MS = 75_000L;", wss)
+        self.assertIn("25_000L", wss)
+
+        pc = _read(CORE / "ColgramProxyChain.java")
+        for sym in ("compareRelaysByStability", "successfulSessions", "dropCount", "activeSystemDpiVpn()"):
+            self.assertIn(sym, pc, sym)
+
+        bbp = _read(SCRIPTS / "bypass_bg_patches.py")
+        al_repl = bbp.split('"""                        networkCallback = new ConnectivityManager.NetworkCallback() {', 3)[3]
+        self.assertNotIn("NET_CAPABILITY_NOT_METERED", al_repl.split("private int colgramCapsMask", 1)[1].split("return mask;", 1)[0])
+        self.assertIn("Build.VERSION.SDK_INT < Build.VERSION_CODES.N", bbp)
+        if TG_SRC.is_dir():
+            al = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java")
+            al_mask = _extract_method(al, "private int colgramCapsMask(")
+            self.assertNotIn("NET_CAPABILITY_NOT_METERED", al_mask)
+            self.assertIn("Build.VERSION.SDK_INT < Build.VERSION_CODES.N", al)
+
+    def test_workstream_b_sysvpn_and_socket_protection_locks(self):
+        sb_dir = ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox"
+        vpn = _read(sb_dir / "ColgramVpnService.java")
+        for sym in ("setMetered(", "setUnderlyingNetworks(", "vpnExecutor", "stopOwnedGeneration(", "releaseResources()"):
+            self.assertIn(sym, vpn, sym)
+        self.assertNotIn("setMetered(false)", vpn)
+
+        pif = _read(sb_dir / "ColgramPlatformInterface.java")
+        for sym in ("trackedNetworks", "500L", "PhysicalNetworkListener", "currentPhysicalNetwork(", "TRANSPORT_WIFI"):
+            self.assertIn(sym, pif, sym)
+        self.assertNotIn('type.startsWith("/0.0.0.0")', pif)
+
+        pb = _read(CORE / "ColgramProfileBuilder.java")
+        for sym in ("systemDpiRouteExcludeCidrs(", "route_exclude_address", "10.0.0.0/8", "192.168.0.0/16"):
+            self.assertIn(sym, pb, sym)
+
+        cst = _read(CORE / "ColgramCallSocksTunnel.java")
+        self.assertIn("public static boolean isSystemDpiStartingOrRunning(Context context)", cst)
+
+        udp = _read(CORE / "ColgramCallUdpRelay.java")
+        for sym in ("UDP_EXECUTOR", "HOST_DNS_CACHE", "vpn.protect(upstream)"):
+            self.assertIn(sym, udp, sym)
+
+        dns = _read(CORE / "ColgramLocalDnsProxy.java")
+        for sym in ("tryReplyFast(", "isEffectiveIpv4Only(", "setIpv4Only("):
+            self.assertIn(sym, dns, sym)
+
+        doh = _read(CORE / "ColgramDohResolver.java")
+        for sym in ("resolveUdpProtector(", "activeSystemDpiVpn() != null", "openProtectedHttpConnection(", "createProtectedConnectProxy("):
+            self.assertIn(sym, doh, sym)
+
+        for fname in (
+            "ColgramLocalTcpFront.java",
+            "ColgramHttp.java",
+            "ColgramPinnedConnection.java",
+            "ColgramBotApiClient.java",
+            "ColgramDcRemap.java",
+            "ColgramUdpTunnel.java",
+            "SocksUdpRelay.java",
+            "ColgramEndpoints.java",
+        ):
+            self.assertIn("activeSystemDpiVpn()", _read(CORE / fname), fname)
+
+        for tname in ("ColgramSettingsActivity.java", "ColgramSubscriptionControls.java"):
+            self.assertIn("stopSystemDpi(", _read(TEMPLATES / tname), tname)
+
+    def test_workstream_c_signup_hardening_and_3ds_locks(self):
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertIn("from signup_hardening_patches import apply as inject_signup_hardening_patches", ap)
+        self.assertGreaterEqual(ap.count("ColgramLoginPayHelper.java"), 2)
+
+        shp = _read(SCRIPTS / "signup_hardening_patches.py")
+        for sym in (
+            "def apply(",
+            "settings.allow_missed_call = AndroidUtilities.isSimAvailable();",
+            "settings.allow_app_hash = false;",
+            "TLRPC.auth_SentCode nextCodeAuth;",
+            "response instanceof TLRPC.auth_SentCode",
+            "public boolean needBackButton()",
+            "support_email_address",
+            "SMSFeeTitle",
+            "ColgramLoginPayHelper.createPayEscapeHatchCard(",
+            "ColgramLoginPayHelper.createPhoneEgressBanner(",
+            "ColgramLoginPayHelper.onGoogleSignInApiException(",
+            "ColgramBrowserRoutes.allowPaymentThirdPartyCookies(webView);",
+        ):
+            self.assertIn(sym, shp, sym)
+
+        lph = _read(TEMPLATES / "ColgramLoginPayHelper.java")
+        self.assertNotIn("Toast.makeText", lph)
+        self.assertNotIn("koliti", lph.lower())
+        self.assertNotIn("colgramai", lph.lower())
+        for sym in (
+            "Войти по QR-коду",
+            "Новый аккаунт без подписки",
+            "Сменить маршрут / выкл. прокси",
+            "Временно отключить Cloak",
+            "createPhoneEgressBanner(",
+            "onGoogleSignInApiException(",
+        ):
+            self.assertIn(sym, lph, sym)
+
+        cbr = _read(TEMPLATES / "ColgramBrowserRoutes.java")
+        self.assertIn("public static void allowPaymentThirdPartyCookies(WebView webView)", cbr)
+        self.assertIn("ColgramConfig.isMaxAnonymityEnabled()", _extract_method(cbr, "public static void allowPaymentThirdPartyCookies("))
+
+        if TG_SRC.is_dir():
+            la = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java")
+            for sym in (
+                "settings.allow_missed_call = AndroidUtilities.isSimAvailable();",
+                "settings.allow_app_hash = false;",
+                "ColgramLoginPayHelper.createPayEscapeHatchCard(",
+                "ColgramLoginPayHelper.createPhoneEgressBanner(",
+                "ColgramLoginPayHelper.onGoogleSignInApiException(",
+            ):
+                self.assertIn(sym, la, sym)
+            self.assertNotIn("private TLRPC.TL_auth_sentCode nextCodeAuth;", la)
+            self.assertNotIn("(TLRPC.TL_auth_sentCode) response", la)
+            self.assertNotIn("support_email_email", la)
+
+            pfa = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/PaymentFormActivity.java")
+            self.assertEqual(2, pfa.count("ColgramBrowserRoutes.applyToWebView(webView);"))
+            self.assertEqual(2, pfa.count("ColgramBrowserRoutes.allowPaymentThirdPartyCookies(webView);"))
+
+            ru = _read(TG_SRC / "TMessagesProj/src/main/res/values-ru/strings.xml")
+            self.assertIn('name="SMSFeeTitle"', ru)
+            self.assertIn('name="SMSFeeContact"', ru)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2962,7 +2962,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramConfettiView.java", "ColgramColaSlideView.java", "ColgramEasterEggs.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramConfettiView.java", "ColgramColaSlideView.java", "ColgramEasterEggs.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -8206,6 +8206,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramAiActivity.java",
         "ColgramSettingsActivity.java",
         "ColgramPreLoginCloakSheet.java",
+        "ColgramLoginPayHelper.java",
         "ColgramDefenderActivity.java",
         "ColgramCallRoutes.java",
         "ColgramBrowserRoutes.java",
@@ -14399,6 +14400,7 @@ _SUPERSEDED_NETWORK_MARKERS = {
 }
 
 _SUPERSEDED_TURBO_MARKERS = {
+    "ApplicationLoader.java turbo #1": "cm.resumeNetworkMaybe();",
     "ApplicationLoader.java turbo #2": "&& (!mainInterfacePaused || org.colgram.core.ColgramUiBridge.isAppInForeground())) {",
     "ApplicationLoader.java turbo #4": "ColgramBootJobService.scheduleProxyRefresh(applicationContext);",
     "ImageLoader.java turbo #3": "colgramLottieOutQueue.postRunnable(task, task.cacheImage.priority);",
@@ -18096,6 +18098,8 @@ def main():
     inject_backnav_patches(target_repo, patch_file, _patch_file_eol)
     from post_buttons_patches import apply as inject_post_buttons_patches
     inject_post_buttons_patches(target_repo, patch_file, _patch_file_eol)
+    from signup_hardening_patches import apply as inject_signup_hardening_patches
+    inject_signup_hardening_patches(target_repo, patch_file, _patch_file_eol)
     from koliti_split_patches import apply as inject_koliti_split_patches
     inject_koliti_split_patches(target_repo, patch_file, _patch_file_eol, koliti_enabled)
     normalize_variant_manifests(target_repo)
