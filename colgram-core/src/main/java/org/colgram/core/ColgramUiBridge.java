@@ -137,6 +137,7 @@ public final class ColgramUiBridge {
                         try { ColgramProxyManager.onAppBackgrounded(); } catch (Throwable ignored) {}
                         try { ColgramForegroundService.onAppBackgrounded(); } catch (Throwable ignored) {}
                         try { ColgramPersistentBackup.scheduleAutoBackup(activity); } catch (Throwable ignored) {}
+                        try { ColgramStorageCapEnforcer.onAppBackgrounded(activity); } catch (Throwable ignored) {}
                     }
                 }
 

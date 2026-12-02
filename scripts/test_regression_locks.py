@@ -1201,5 +1201,132 @@ class Cg18FixLocksTest(unittest.TestCase):
             self.assertIn('name="SMSFeeContact"', ru)
 
 
+class Cg19FixLocksTest(unittest.TestCase):
+    """Hard regression locks for CG19 Workstreams A (Handoff/Battery), B (Singular Storage), C (UI/Anti-Slop), and D (CI/Build Speed)."""
+
+    def test_workstream_a_cg19_handoff_and_battery_locks(self):
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "lastConfirmedTransport",
+            "lastConfirmedIface",
+            "onTransportSwitch(",
+            "closeAllSystemWideSessions(",
+            "onScreenTurnedOff(",
+            "onAppBackgrounded(",
+            "onVpnPhysicalNetworkChanged(",
+        ):
+            self.assertIn(sym, pm, sym)
+
+        on_lost = _extract_method(pm, "public void onLost(Network network) {")
+        self.assertNotIn("setCellularNetwork", on_lost)
+        self.assertNotIn('lastConfirmedIface = ""', on_lost)
+        self.assertIn("closeAllActiveSessions();", on_lost)
+        self.assertIn("closeAllSystemWideSessions();", on_lost)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "onTransportSwitch(",
+            "retuneLiveSocketsKeepalive(",
+            "onClientTx(long",
+            "txBytesSinceReply",
+            "flushSystemDpiDnsCache(",
+            "setKeepalive(25, 10, 3, 20_000)",
+            "setKeepalive(120, 30, 3, 45_000)",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        vpn = _read(ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java")
+        self.assertIn("onVpnPhysicalNetworkChanged", vpn)
+        self.assertIn("PhysicalNetworkListener", vpn)
+
+        for fname in ("ColgramLocalDnsProxy.java", "ColgramDohResolver.java", "ColgramCallUdpRelay.java"):
+            self.assertIn("onNetworkChanged(", _read(CORE / fname), fname)
+
+        bbp = _read(SCRIPTS / "bypass_bg_patches.py")
+        self.assertIn("ACTION_SCREEN_OFF", bbp)
+        self.assertIn("onScreenTurnedOff(", bbp)
+
+        if TG_SRC.is_dir():
+            tg_pm = TG_SRC / "colgram-core/src/main/java/org/colgram/core/ColgramProxyManager.java"
+            self.assertEqual((CORE / "ColgramProxyManager.java").read_bytes(), tg_pm.read_bytes())
+
+    def test_workstream_b_cg19_singular_storage_locks(self):
+        sc = _read(CORE / "ColgramShieldConfig.java")
+        self.assertIn("DEFAULT_STORAGE_HARD_CAP_MB = 512;", sc)
+
+        cfg = _read(CORE / "ColgramConfig.java")
+        self.assertIn("colgram_singular_storage_v5_migrated", cfg)
+
+        ce = _read(CORE / "ColgramStorageCapEnforcer.java")
+        for sym in (
+            "class DiskBreakdown",
+            "computeDiskBreakdown(",
+            "runSingularVacuumNow(",
+            "formatSingularSettingsSubtitle(",
+            "isSingularInfiniteModeEnabled(",
+            "setSingularInfiniteModeEnabled(",
+        ):
+            self.assertIn(sym, ce, sym)
+
+        files_act = _read(TEMPLATES / "ColgramFilesActivity.java")
+        self.assertIn("setupTelegramSectionsList(", files_act)
+        self.assertIn("runSingularVacuumNow(", files_act)
+
+        bridge = _read(CORE / "ColgramUiBridge.java")
+        bg_fn = _extract_method(bridge, "public void onActivityPaused(Activity activity)")
+        self.assertIn("ColgramStorageCapEnforcer.onAppBackgrounded(activity);", bg_fn)
+
+    def test_workstream_c_cg19_ui_polish_and_antislop_locks(self):
+        upp_path = SCRIPTS / "ui_polish_patches.py"
+        self.assertTrue(upp_path.is_file())
+        upp = _read(upp_path)
+        for sym in ("def apply(", "PhoneNumberConfirmView", "colgramCyberOverride"):
+            self.assertIn(sym, upp, sym)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertIn("from ui_polish_patches import apply as inject_ui_polish_patches", ap)
+        self.assertIn("inject_ui_polish_patches(", ap)
+
+        for removed in ("ColgramEasterEggs.java", "ColgramColaSlideView.java", "ColgramConfettiView.java"):
+            self.assertFalse((TEMPLATES / removed).exists(), f"{removed} must not exist in templates")
+            if TG_SRC.is_dir():
+                self.assertFalse(
+                    (TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui" / removed).exists(),
+                    f"{removed} must not exist in Telegram-Src",
+                )
+
+        chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
+        self.assertIn("setupTelegramSectionsList(", chrome)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        for sym in (
+            "ColgramStorageCapEnforcer.formatSingularSettingsSubtitle",
+            "ColgramStorageCapEnforcer.isSingularInfiniteModeEnabled",
+            "ColgramStorageCapEnforcer.setSingularInfiniteModeEnabled",
+        ):
+            self.assertIn(sym, csa, sym)
+
+    def test_workstream_d_cg19_parallel_ci_and_speed_locks(self):
+        wf = _read(ROOT / ".github/workflows/build-colgram.yml")
+        for job in ("host-verify:", "build-main:", "build-koliti:", "publish-release:"):
+            self.assertIn(job, wf, job)
+        self.assertGreaterEqual(wf.count("needs: host-verify"), 2)
+        self.assertIn("needs: [build-main, build-koliti]", wf)
+        self.assertIn("compression-level: 0", wf)
+        self.assertNotIn("github.event_name == 'push'", wf)
+
+        su_path = SCRIPTS / "sync_utils.py"
+        self.assertTrue(su_path.is_file())
+        su = _read(su_path)
+        for fn in ("def sync_file_if_changed(", "def write_text_if_changed(", "def sync_tree_if_changed(", "def file_sha256("):
+            self.assertIn(fn, su, fn)
+
+        for script_name in ("apply-patches.py", "koliti_split_patches.py", "guest_proxy_patches.py"):
+            self.assertIn("sync_utils", _read(SCRIPTS / script_name), script_name)
+
+        self.assertIn("ndk.debugSymbolLevel = 'NONE'", _read(SCRIPTS / "koliti_split_patches.py"))
+        self.assertIn("ndk.debugSymbolLevel = 'NONE'", _read(SCRIPTS / "apply-patches.py"))
+
+
 if __name__ == "__main__":
     unittest.main()

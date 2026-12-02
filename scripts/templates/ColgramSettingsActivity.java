@@ -113,9 +113,14 @@ public class ColgramSettingsActivity extends BaseFragment {
     private long warpRouteEpoch = -1L;
     private boolean screenVisible;
     private long lastNavTapMs;
-    private final Runnable proxyCheckRefreshRunnable = () -> {
-        if (!isFinishing() && listAdapter != null) {
-            listAdapter.notifyDataSetChanged();
+    private final Runnable proxyCheckRefreshRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isFinishing() && listAdapter != null) {
+                if (proxyStatusRow >= 0) listAdapter.notifyItemChanged(proxyStatusRow);
+                if (currentProxyRow >= 0) listAdapter.notifyItemChanged(currentProxyRow);
+                if (publicProxyRow >= 0) listAdapter.notifyItemChanged(publicProxyRow);
+            }
         }
     };
     private String lastVisibleNetworkState = "";
@@ -181,7 +186,6 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int sandboxFilesRow;
     private int accountVaultRow;
     private int liveWallpaperRow;
-    private int easterEggsRow;
     private int alwaysBackgroundRow;
     private int batteryAutostartRow;
     private int settingsBackupRow;
@@ -306,7 +310,6 @@ public class ColgramSettingsActivity extends BaseFragment {
         sandboxFilesRow = rowCount++;
         accountVaultRow = rowCount++;
         liveWallpaperRow = rowCount++;
-        easterEggsRow = rowCount++;
         alwaysBackgroundRow = rowCount++;
         batteryAutostartRow = rowCount++;
         settingsBackupRow = rowCount++;
@@ -354,7 +357,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         listView = new RecyclerListView(context);
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);
+        ColgramMenuChrome.setupTelegramSectionsList(listView);
         frameLayout.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         listAdapter = new ListAdapter(context);
@@ -382,12 +385,16 @@ public class ColgramSettingsActivity extends BaseFragment {
                 showStorageCapSelector();
                 return;
             } else if (position == infiniteStorageRow) {
-                boolean val = !ColgramShieldConfig.isInfiniteVirtualStorageEnabled();
-                ColgramShieldConfig.setInfiniteVirtualStorageEnabled(val);
+                boolean val = !org.colgram.core.ColgramStorageCapEnforcer.isSingularInfiniteModeEnabled();
+                org.colgram.core.ColgramStorageCapEnforcer.setSingularInfiniteModeEnabled(getParentActivity(), val);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
+                if (listAdapter != null) {
+                    if (storageCapRow >= 0) listAdapter.notifyItemChanged(storageCapRow);
+                    if (unlimitedMemoryRow >= 0) listAdapter.notifyItemChanged(unlimitedMemoryRow);
+                }
                 ColgramUiKit.showNotice(this, R.drawable.msg_folders,
-                        val ? "Бесконечное хранилище (≤ 1 ГБ на диске) включено"
-                                : "Виртуальное хранилище выключено",
+                        val ? "Облачное хранилище (≤ " + ColgramShieldConfig.getStorageHardCapMb() + " МБ на диске) включено"
+                                : "Локальный кэш без жёсткого лимита включён",
                         false);
                 return;
             } else if (position == lazyShadowVaultRow) {
@@ -729,18 +736,25 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
             } else if (position == unlimitedMemoryRow) {
                 boolean val = !ColgramConfig.isUnlimitedMemoryEnabled();
-                ColgramConfig.setUnlimitedMemoryEnabled(val);
-                ColgramConfig.setAutoCompressStorageEnabled(val);
-                org.colgram.core.ColgramUnlimitedMemory.apply(getParentActivity(), val);
                 if (val) {
+                    ColgramConfig.setAutoCompressStorageEnabled(true);
+                    org.colgram.core.ColgramUnlimitedMemory.applyStorageCap(getParentActivity(), 0);
                     org.colgram.core.ColgramUnlimitedMemory.autoCompressOversizedCacheImagesAsync(getParentActivity());
+                } else {
+                    int capMb = ColgramShieldConfig.getStorageHardCapMb();
+                    if (capMb <= 0) capMb = ColgramShieldConfig.DEFAULT_STORAGE_HARD_CAP_MB;
+                    org.colgram.core.ColgramUnlimitedMemory.applyStorageCap(getParentActivity(), capMb);
                 }
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
+                if (listAdapter != null) {
+                    if (infiniteStorageRow >= 0) listAdapter.notifyItemChanged(infiniteStorageRow);
+                    if (storageCapRow >= 0) listAdapter.notifyItemChanged(storageCapRow);
+                }
                 ColgramUiKit.showNotice(this, R.drawable.msg_clearcache,
-                        val ? "Безлимит хранилища и автосжатие включены"
-                                : "Восстановлен стандартный лимит кэша",
+                        val ? "Локальный кэш без жёсткого лимита включён"
+                                : "Включён локальный лимит кэша (" + ColgramShieldConfig.getStorageHardCapMb() + " МБ)",
                         false);
             } else if (position == dpiBypassRow) {
                 ColgramProxyManager.recheckBypassListener();
@@ -762,8 +776,6 @@ public class ColgramSettingsActivity extends BaseFragment {
                 ColgramAccountSwitcherHelper.showAccountVaultSheet(this, currentAccount);
             } else if (position == liveWallpaperRow) {
                 showLiveWallpaperPicker();
-            } else if (position == easterEggsRow) {
-                ColgramEasterEggs.showColaSlideSheet(getParentActivity(), this);
             } else if (position == alwaysBackgroundRow) {
                 boolean val = !ColgramConfig.isAlwaysBackgroundEnabled();
                 ColgramConfig.setAlwaysBackgroundEnabled(val);
@@ -858,7 +870,7 @@ public class ColgramSettingsActivity extends BaseFragment {
 
     private void refreshSettings() {
         if (isFinishing() || listAdapter == null || getParentActivity() == null) return;
-        listAdapter.notifyDataSetChanged();
+        listAdapter.notifyItemRangeChanged(0, rowCount);
     }
 
     private void showSettingsBackupDialog() {
@@ -1661,7 +1673,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     }
                     org.colgram.core.ColgramWarp.setRelay(address.getText().toString(), portNumber,
                             publicKey.getText().toString(), preshared.getText().toString());
-                    if (listAdapter != null) listAdapter.notifyDataSetChanged();
+                    if (listAdapter != null && cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);
                     ColgramUiKit.showNotice(this, R.drawable.msg_link2,
                             org.colgram.core.ColgramWarp.hasRelay() ? "Релей сохранён" : "Релей очищен", false);
                     return true;
@@ -1691,33 +1703,29 @@ public class ColgramSettingsActivity extends BaseFragment {
     private void showStorageCapSelector() {
         Activity act = getParentActivity();
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        final int[] caps = {256, 512, 1024, 2048, 0};
+        boolean finite = ColgramShieldConfig.isStorageCapEnabled() && !ColgramConfig.isUnlimitedMemoryEnabled();
+        int curCap = finite ? ColgramShieldConfig.getStorageHardCapMb() : 0;
         java.util.List<ColgramUiKit.ChoiceItem> items = new java.util.ArrayList<>(5);
-        items.add(ColgramUiKit.ChoiceItem.of("512 МБ (жёсткий эконом-лимит)", "Автоочистка при > 512 МБ", R.drawable.msg_clearcache));
-        items.add(ColgramUiKit.ChoiceItem.of("1024 МБ / 1 ГБ (Рекомендуется)", "Жёсткий лимит кэша ≤ 1 ГБ на диске", R.drawable.outline_shield_check));
-        items.add(ColgramUiKit.ChoiceItem.of("2048 МБ (2 ГБ)", "Повышенный физический предел", R.drawable.msg_folders));
-        items.add(ColgramUiKit.ChoiceItem.of("Выключить лимит (∞)", "Отключает жёсткую квоту хранилища", R.drawable.msg_speed));
+        items.add(new ColgramUiKit.ChoiceItem("256 МБ", "Жёсткий минимум на диске", R.drawable.msg_clearcache, 0, finite && curCap == 256, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("512 МБ (Рекомендуется)", "Сингулярный кэш · до 512 МБ локально", R.drawable.outline_shield_check, 0, finite && curCap == 512, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("1 ГБ (1024 МБ)", "Сбалансированный локальный кэш", R.drawable.msg_folders, 0, finite && curCap == 1024, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("2 ГБ (2048 МБ)", "Повышенный локальный предел", R.drawable.msg_folders, 0, finite && curCap == 2048, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("Без лимита", "Отключает жёсткую квоту хранилища", R.drawable.msg_speed, 0, !finite, false, null));
         ColgramUiKit.showChoiceSheet(
                 act,
                 resourceProvider,
                 R.drawable.msg_clearcache,
-                "Жёсткий лимит кэша на диске",
-                "Бесконечное хранилище (≤ 1 ГБ на диске) держит индексы и стриминг-кэш в заданной квоте.",
+                "Лимит локального кэша",
+                "Медиа всегда остаются в облаке Telegram; на устройстве хранится только кэш в пределах выбранного лимита.",
                 items,
                 idx -> {
-                    if (idx == 0) {
-                        ColgramShieldConfig.setStorageCapEnabled(true);
-                        ColgramShieldConfig.setStorageHardCapMb(512);
-                    } else if (idx == 1) {
-                        ColgramShieldConfig.setStorageCapEnabled(true);
-                        ColgramShieldConfig.setStorageHardCapMb(1024);
-                    } else if (idx == 2) {
-                        ColgramShieldConfig.setStorageCapEnabled(true);
-                        ColgramShieldConfig.setStorageHardCapMb(2048);
-                    } else if (idx == 3) {
-                        ColgramShieldConfig.setStorageCapEnabled(false);
-                    }
-                    if (listAdapter != null && storageCapRow >= 0) {
-                        listAdapter.notifyItemChanged(storageCapRow);
+                    if (idx < 0 || idx >= caps.length) return;
+                    org.colgram.core.ColgramUnlimitedMemory.applyStorageCap(act, caps[idx]);
+                    if (listAdapter != null) {
+                        if (storageCapRow >= 0) listAdapter.notifyItemChanged(storageCapRow);
+                        if (infiniteStorageRow >= 0) listAdapter.notifyItemChanged(infiniteStorageRow);
+                        if (unlimitedMemoryRow >= 0) listAdapter.notifyItemChanged(unlimitedMemoryRow);
                     }
                 }
         );
@@ -1728,6 +1736,12 @@ public class ColgramSettingsActivity extends BaseFragment {
 
         public ListAdapter(Context context) {
             mContext = context;
+            setHasStableIds(true);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
         }
 
         @Override
@@ -1743,7 +1757,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    position == quickBarRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
-                   position == sandboxStorageRow || position == unlimitedMemoryRow || position == sandboxFilesRow || position == accountVaultRow || position == liveWallpaperRow || position == easterEggsRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
+                   position == sandboxStorageRow || position == unlimitedMemoryRow || position == sandboxFilesRow || position == accountVaultRow || position == liveWallpaperRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
                    position == defenderRow || position == botRealtimeRow || position == botTestRow || position == postButtonsRow || position == pluginsRow ||
                    position == antiSpamRow || position == autoReplyRow || position == tempMailRow || position == versionsRow ||
                    position == cloudflareWarpRow || position == subscriptionRow || position == directConnectionRow
@@ -1773,7 +1787,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == callsRow || position == browserRow
                     || position == premiumRow || position == filesHubRow || position == storageCapRow) {
                 return 7; // TextDetailSettingsCell (two-line wrap-safe layout)
-            } else if (position == accountVaultRow || position == liveWallpaperRow || position == easterEggsRow
+            } else if (position == accountVaultRow || position == liveWallpaperRow
                     || position == batteryAutostartRow || position == settingsBackupRow
                     || position == pluginsRow || position == botTestRow || position == postButtonsRow
                     || position == antiSpamRow || position == autoReplyRow || position == tempMailRow || position == versionsRow
@@ -1793,19 +1807,15 @@ public class ColgramSettingsActivity extends BaseFragment {
             switch (viewType) {
                 case 0:
                     view = new HeaderCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 1:
                     view = new TextCheckCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 2:
                     view = new TextSettingsCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 7:
                     view = new TextDetailSettingsCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 3:
                 default:
@@ -1816,9 +1826,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                     break;
                 case 5:
                     view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 case 6:
                     view = new ColgramUiKit.LiveTelemetryCardView(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
             }
             return new RecyclerListView.Holder(view);
@@ -1848,31 +1860,32 @@ public class ColgramSettingsActivity extends BaseFragment {
                             "Настройки Colgram", sub, pill,
                             maxAnon ? "Макс. приватность" : "Приватность",
                             ColgramConfig.isDohEnabled() ? "DoH активен" : "Обычный DNS",
-                            ColgramConfig.isAlwaysBackgroundEnabled() ? "Фон 24/7" : "Экономный фон");
+                            ColgramConfig.isAlwaysBackgroundEnabled() ? "Фон 24/7" : "Экономный фон",
+                            ColgramBuildFlags.KOLITI_ENABLED ? "Koliti ИИ" : "Стандарт");
                     break;
                 }
                 case 0: {
                     HeaderCell headerCell = (HeaderCell) holder.itemView;
                     if (position == cloakingHeaderRow) {
-                        headerCell.setText("Маскировка устройства (MTProto Cloaking)");
+                        headerCell.setText("Маскировка устройства");
                         ColgramMenuChrome.styleHeader(headerCell, 0xFF6D28D9, 0xFFA78BFA);
                     } else if (position == vaultHeaderRow) {
-                        headerCell.setText("Сейф сообщений (Anti-Delete)");
+                        headerCell.setText("Анти-удаление");
                         ColgramMenuChrome.styleHeader(headerCell, 0xFFB91C3C, 0xFFFF4D6D);
                     } else if (position == ghostHeaderRow) {
-                        headerCell.setText("Режим призрака (Ghost Mode)");
+                        headerCell.setText("Режим призрака");
                         ColgramMenuChrome.styleHeader(headerCell, 0xFF4338CA, 0xFF818CF8);
                     } else if (position == networkHeaderRow) {
-                        headerCell.setText("Сеть и анонимность (Анти-ТСПУ)");
+                        headerCell.setText("Сеть и обход");
                         ColgramMenuChrome.styleHeader(headerCell, 0xFF047857, 0xFF34D399);
                     } else if (position == resourceHeaderRow) {
                         headerCell.setText("Трафик и память");
                         ColgramMenuChrome.styleHeader(headerCell, 0xFF1D4ED8, 0xFF60A5FA);
                     } else if (position == sandboxHeaderRow) {
-                        headerCell.setText("Песочница файлов (Sandbox)");
+                        headerCell.setText("Хранилище и файлы");
                         ColgramMenuChrome.styleHeader(headerCell, 0xFFB45309, 0xFFFBBF24);
                     } else if (position == botsHeaderRow) {
-                        headerCell.setText("Сервисы, боты и модули Colgram");
+                        headerCell.setText("Инструменты Colgram");
                         ColgramMenuChrome.styleHeader(headerCell, 0xFF0F766E, 0xFF2DD4BF);
                     }
                     break;
@@ -1883,9 +1896,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                     if (position == infiniteStorageRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_folders);
                         checkCell.setColgramWrapTitle(true);
-                        checkCell.setTextAndValueAndCheck("Бесконечное хранилище (≤ 1 ГБ на диске)",
-                                "Виртуальная память для фото, видео и голосовых без раздувания диска",
-                                ColgramShieldConfig.isInfiniteVirtualStorageEnabled(), true, true);
+                        checkCell.setTextAndValueAndCheck("Бесконечное облачное хранилище",
+                                "Медиа всегда в облаке без раздувания памяти устройства",
+                                org.colgram.core.ColgramStorageCapEnforcer.isSingularInfiniteModeEnabled(), true, true);
                     } else if (position == lazyShadowVaultRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_archive);
                         checkCell.setColgramWrapTitle(true);
@@ -2041,16 +2054,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_theme, ColgramMenuChrome.COLOR_ROSE);
                         settingsCell.setTextAndValue("Живые обои и волны чатов",
                                 org.colgram.core.ColgramLiveWallpaper.styleLabel(ColgramConfig.getLiveWallpaperStyle()), true);
-                    } else if (position == easterEggsRow) {
-                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_reactions, ColgramMenuChrome.COLOR_CRIMSON);
-                        settingsCell.setTextAndValue(
-                                ColgramBuildFlags.KOLITI_ENABLED ? "Кола-горка Koliti и пасхалки" : "Кола-горка и пасхалки",
-                                "открыть", true);
                     } else if (position == batteryAutostartRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.settings_power, ColgramMenuChrome.COLOR_EMERALD);
                         boolean exempt = org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(getContext());
                         settingsCell.setTextAndValue("Эко-фон 24/7 и автозапуск",
-                                exempt ? "без ограничений ✓" : "настроить без ограничений", true);
+                                exempt ? "без ограничений" : "настроить без ограничений", true);
                     } else if (position == settingsBackupRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_pin_code, ColgramMenuChrome.COLOR_TEAL);
                         settingsCell.setTextAndValue("Бэкап аккаунтов и настроек (AES-256)",
@@ -2103,15 +2111,13 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 "Теги в Избранном, 0 рекламы, локальный STT и переводчик",
                                 R.drawable.msg_reactions, ColgramMenuChrome.COLOR_VIOLET, false);
                     } else if (position == filesHubRow) {
-                        ColgramMenuChrome.applyDetailIcon(detailCell, "Бесконечное хранилище (≤ 1 ГБ на диске)",
-                                "Открыть диспетчер файлов, виртуальный стриминг и очистку",
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Диспетчер файлов и кэша",
+                                "Облачный кэш, структура диска и очистка",
                                 R.drawable.msg_folders, ColgramMenuChrome.COLOR_EMERALD, true);
                     } else if (position == storageCapRow) {
-                        String capText = ColgramShieldConfig.isStorageCapEnabled()
-                                ? (ColgramShieldConfig.getStorageHardCapMb() + " МБ · автоматическая обрезка тяжёлого кэша")
-                                : "Без жёсткой квоты · очистка только вручную";
-                        ColgramMenuChrome.applyDetailIcon(detailCell, "Жёсткий лимит кэша на диске",
-                                capText, R.drawable.msg_clearcache, ColgramMenuChrome.COLOR_AMBER, true);
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Лимит локального кэша",
+                                org.colgram.core.ColgramStorageCapEnforcer.formatSingularSettingsSubtitle(mContext),
+                                R.drawable.msg_clearcache, ColgramMenuChrome.COLOR_AMBER, true);
                     } else if (position == cloakModelRow) {
                         String detail = ConnectionsManager.colgramIsDeviceIdentityRestartPending()
                                 ? (ConnectionsManager.colgramGetLiveWireModel()
@@ -2233,8 +2239,6 @@ public class ColgramSettingsActivity extends BaseFragment {
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> list = new ArrayList<>();
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR,
-                new Class[]{HeaderCell.class, TextCheckCell.class, TextSettingsCell.class, TextDetailSettingsCell.class}, null, null, null, Theme.key_windowBackgroundWhite));
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
@@ -2269,12 +2273,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 new Class[]{TextInfoPrivacyCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextInfoPrivacyCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText4));
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER,
-                new Class[]{ShadowSectionCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{ColgramMenuChrome.HeroBannerCell.class}, null, null, () -> {
+                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ColgramUiKit.LiveTelemetryCardView.class}, null, null, () -> {
             if (listView != null) {
                 for (int i = 0; i < listView.getChildCount(); i++) {
                     View ch = listView.getChildAt(i);

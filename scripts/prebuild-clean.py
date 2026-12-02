@@ -6,11 +6,12 @@ stashes ~13.7k .class files - roughly 45 minutes, and it has actually FAILED wit
 ~17 seconds. Run this before every build after a source change.
 """
 import os
+from pathlib import Path
 import shutil
 import sys
 import time
 
-SRC = r"C:\Colgram\Telegram-Src"
+SRC = str(Path(__file__).resolve().parents[1] / "Telegram-Src")
 TARGETS = [
     r"colgram-core\build",
     r"TMessagesProj\build\intermediates\javac\release\compileReleaseJavaWithJavac",

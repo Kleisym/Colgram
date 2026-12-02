@@ -45,7 +45,9 @@ public final class ColgramMasqueVpnService extends VpnService {
                 return;
             }
             report(ColgramWarpState.UP, null);
-            handler.postDelayed(this, ColgramUiBridge.isAppInForeground() ? 30_000L : 60_000L);
+            long baseMs = ColgramUiBridge.isAppInForeground() ? 30_000L : 60_000L;
+            int factor = Math.max(1, ColgramPowerGuard.intervalFactor(ColgramMasqueVpnService.this));
+            handler.postDelayed(this, baseMs * factor);
         }
     };
 
@@ -171,7 +173,9 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (generation == attempt && running) {
                     foreground("WARP: защищённый канал подключён");
                     handler.removeCallbacks(heartbeat);
-                    handler.postDelayed(heartbeat, ColgramUiBridge.isAppInForeground() ? 30_000L : 60_000L);
+                    long baseMs = ColgramUiBridge.isAppInForeground() ? 30_000L : 60_000L;
+                    int factor = Math.max(1, ColgramPowerGuard.intervalFactor(ColgramMasqueVpnService.this));
+                    handler.postDelayed(heartbeat, baseMs * factor);
                 }
             });
             pump(attempt, descriptor);
@@ -231,7 +235,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (read < 0) break;
                 if (read == 0) {
                     idleReads = Math.min(8, idleReads + 1);
-                    Thread.sleep(Math.min(50L, 10L + (idleReads * 5L)));
+                    Thread.sleep(Math.min(250L, 10L + (idleReads * 30L)));
                     continue;
                 }
                 idleReads = 0;

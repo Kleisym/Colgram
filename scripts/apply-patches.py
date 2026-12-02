@@ -14,6 +14,21 @@ import zipfile
 import urllib.request
 import subprocess
 
+try:
+    from sync_utils import (
+        file_sha256,
+        sync_file_if_changed,
+        sync_tree_if_changed,
+        write_text_if_changed,
+    )
+except ImportError:
+    from scripts.sync_utils import (
+        file_sha256,
+        sync_file_if_changed,
+        sync_tree_if_changed,
+        write_text_if_changed,
+    )
+
 # Every patch that failed to apply during this run, in order.
 #
 # Why this exists: patch_file() returns False on an unmatched anchor, but 110 of its 114
@@ -762,14 +777,14 @@ def inject_hooks(repo_path):
     bot_sheet_template = os.path.join(os.path.dirname(__file__), "templates", "ColgramBotLoginBottomSheet.java")
     bot_sheet_dest = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ColgramBotLoginBottomSheet.java")
     if os.path.exists(bot_sheet_template):
-        shutil.copyfile(bot_sheet_template, bot_sheet_dest)
-        print(" [+] Deployed Telegram-Native ColgramBotLoginBottomSheet.java")
+        if sync_file_if_changed(bot_sheet_template, bot_sheet_dest):
+            print(" [+] Deployed Telegram-Native ColgramBotLoginBottomSheet.java")
 
     qr_sheet_template = os.path.join(os.path.dirname(__file__), "templates", "ColgramQRLoginBottomSheet.java")
     qr_sheet_dest = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ColgramQRLoginBottomSheet.java")
     if os.path.exists(qr_sheet_template):
-        shutil.copyfile(qr_sheet_template, qr_sheet_dest)
-        print(" [+] Deployed Telegram-Native ColgramQRLoginBottomSheet.java")
+        if sync_file_if_changed(qr_sheet_template, qr_sheet_dest):
+            print(" [+] Deployed Telegram-Native ColgramQRLoginBottomSheet.java")
 
     # 11. LoginActivity.java -> Make onAuthSuccess public
     patch_file(
@@ -1484,15 +1499,6 @@ def inject_hooks(repo_path):
                 if ai_anchor in content:
                     content = content.replace(ai_anchor, ai_block, 1)
                     changed = True
-            if "ColgramEasterEggs.handleDialogsTitleTap" not in content:
-                title_anchor = "        actionBar.setTitleActionRunnable(() -> {"
-                title_repl = """        actionBar.setTitleActionRunnable(() -> {
-            if (ColgramEasterEggs.handleDialogsTitleTap(DialogsActivity.this, fragmentView)) {
-                return;
-            }"""
-                if title_anchor in content:
-                    content = content.replace(title_anchor, title_repl, 1)
-                    changed = True
             if "ColgramMenuChrome.attachDynamicListAnimations(viewPage.listView);" not in content:
                 list_anchor = "            viewPage.listView.setPivotY(0);"
                 list_repl = """            viewPage.listView.setPivotY(0);
@@ -1505,8 +1511,8 @@ def inject_hooks(repo_path):
         patch_file(
             dialogs_activity,
             dialogs_ai_and_fx_injector,
-            "ColgramEasterEggs.handleDialogsTitleTap",
-            "DialogsActivity AI Menu, Dynamic Animations & Matrix Easter Egg"
+            "ColgramMenuChrome.attachDynamicListAnimations(viewPage.listView);",
+            "DialogsActivity AI Menu & Dynamic Animations"
         )
 
         # 65b. SettingsActivity -> drop the branded "Colgram" block so its rows sit inside the
@@ -2962,12 +2968,12 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramConfettiView.java", "ColgramColaSlideView.java", "ColgramEasterEggs.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
-                shutil.copyfile(src_t, dst_t)
-                print(f" [+] Deployed Telegram-Native {name}")
+                if sync_file_if_changed(src_t, dst_t):
+                    print(f" [+] Deployed Telegram-Native {name}")
             else:
                 print(f" [!] Warning: template {src_t} not found")
 
@@ -2985,10 +2991,13 @@ def inject_hooks(repo_path):
             shipped = 0
             for fname in sorted(os.listdir(plugin_src_dir)):
                 if fname.endswith(".py") or fname == "catalog.json":
-                    shutil.copyfile(os.path.join(plugin_src_dir, fname),
-                                    os.path.join(plugin_dst_dir, fname))
-                    shipped += 1
-            print(f" [+] Shipped {shipped} bundled plugin file(s) into assets/plugins")
+                    if sync_file_if_changed(
+                        os.path.join(plugin_src_dir, fname),
+                        os.path.join(plugin_dst_dir, fname),
+                    ):
+                        shipped += 1
+            if shipped:
+                print(f" [+] Shipped {shipped} bundled plugin file(s) into assets/plugins")
 
         # ---------------------------------------------------------------------------
         # 24.2 Colgram file sandbox: stop requesting the media library.
@@ -3716,9 +3725,7 @@ def inject_hooks(repo_path):
 </vector>
 '''
         deleted_icon_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "res", "drawable", "colgram_deleted_message_14.xml")
-        os.makedirs(os.path.dirname(deleted_icon_path), exist_ok=True)
-        with open(deleted_icon_path, "w", encoding="utf-8") as f:
-            f.write(deleted_icon_xml)
+        write_text_if_changed(deleted_icon_path, deleted_icon_xml, encoding="utf-8")
 
         cell_delete_fields_target = "    private float alphaInternal = 1f;"
         cell_delete_fields_replacement = """    private float alphaInternal = 1f;
@@ -4289,8 +4296,10 @@ def inject_hooks(repo_path):
     # 38. IntroActivity.java -> Colgram Dark Black Intro Screen with Red Airplane Logo
     intro_file = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "IntroActivity.java")
     if os.path.exists(intro_file):
-        shutil.copy2(os.path.join(os.path.dirname(__file__), "templates", "ColgramIntroArtView.java"),
-                     os.path.join(os.path.dirname(intro_file), "ColgramIntroArtView.java"))
+        sync_file_if_changed(
+            os.path.join(os.path.dirname(__file__), "templates", "ColgramIntroArtView.java"),
+            os.path.join(os.path.dirname(intro_file), "ColgramIntroArtView.java"),
+        )
         patch_file(
             intro_file,
             'ssb.setSpan(new ImageSpan(logoDrawable), 0, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);\n        titles[0] = ssb;',
@@ -6496,39 +6505,17 @@ def sync_wireguard_module(repo_path, source_dir):
         raise ValueError("WireGuard destination escaped the Telegram checkout")
     os.makedirs(target_dir, exist_ok=True)
 
-    def mirror_tree(source, destination):
-        os.makedirs(destination, exist_ok=True)
-        source_names = set(os.listdir(source))
-        for name in os.listdir(destination):
-            if name in source_names:
-                continue
-            stale = os.path.join(destination, name)
-            if os.path.isdir(stale) and not os.path.islink(stale):
-                shutil.rmtree(stale)
-            else:
-                os.remove(stale)
-        for name in source_names:
-            source_path = os.path.join(source, name)
-            destination_path = os.path.join(destination, name)
-            if os.path.isdir(source_path) and not os.path.islink(source_path):
-                if os.path.exists(destination_path) and not os.path.isdir(destination_path):
-                    os.remove(destination_path)
-                mirror_tree(source_path, destination_path)
-            else:
-                os.makedirs(os.path.dirname(destination_path), exist_ok=True)
-                shutil.copy2(source_path, destination_path)
-
     for source_file in ("build.gradle", "README.md", "COPYING"):
         source_path = os.path.join(source_dir, source_file)
         if os.path.isfile(source_path):
-            shutil.copy2(source_path, os.path.join(target_dir, source_file))
+            sync_file_if_changed(source_path, os.path.join(target_dir, source_file))
     for source_tree in ("src", "tools", "wireguard-go"):
         source_path = os.path.join(source_dir, source_tree)
         if not os.path.isdir(source_path):
             print(f" [!] FATAL: missing vendored WireGuard tree: {source_path}")
             PATCH_MISSES.append(f"Colgram WireGuard {source_tree} tree")
             return
-        mirror_tree(source_path, os.path.join(target_dir, source_tree))
+        sync_tree_if_changed(source_path, os.path.join(target_dir, source_tree), ignore_suffixes=())
 
     settings_path = os.path.join(repo_path, "settings.gradle")
     if not os.path.isfile(settings_path):
@@ -6541,8 +6528,7 @@ def sync_wireguard_module(repo_path, source_dir):
         settings += "\ninclude ':colgram-wireguard'\n"
     if "project(':colgram-wireguard').projectDir" not in settings:
         settings += "project(':colgram-wireguard').projectDir = file('colgram-wireguard')\n"
-    with open(settings_path, "w", encoding="utf-8") as settings_file:
-        settings_file.write(settings)
+    write_text_if_changed(settings_path, settings)
 
     print(f" [+] Colgram WireGuard module synced ({source_dir} -> {target_dir})")
 
@@ -6567,46 +6553,25 @@ def sync_singbox_module(repo_path, root_dir):
         raise ValueError("sing-box destination escaped the Telegram checkout")
     os.makedirs(target_dir, exist_ok=True)
 
-    def mirror(source, destination):
-        os.makedirs(destination, exist_ok=True)
-        names = set(os.listdir(source))
-        for name in os.listdir(destination):
-            if name in names:
-                continue
-            stale = os.path.join(destination, name)
-            # defpackage is the decompiler's name for another application's internals. It is not
-            # ours, nothing references it, and 8000 files of it in the module is noise; the
-            # build excludes it too, so a stray copy would only confuse the next reader.
-            if name == "defpackage":
-                continue
-            if os.path.isdir(stale) and not os.path.islink(stale):
-                shutil.rmtree(stale)
-            else:
-                os.remove(stale)
-        for name in names:
-            source_path = os.path.join(source, name)
-            destination_path = os.path.join(destination, name)
-            if name == "defpackage":
-                continue
-            if os.path.isdir(source_path) and not os.path.islink(source_path):
-                if os.path.exists(destination_path) and not os.path.isdir(destination_path):
-                    os.remove(destination_path)
-                mirror(source_path, destination_path)
-            else:
-                os.makedirs(os.path.dirname(destination_path), exist_ok=True)
-                shutil.copy2(source_path, destination_path)
-
+    # defpackage is the decompiler's name for another application's internals. It is not
+    # ours, nothing references it, and 8000 files of it in the module is noise; ignore_names
+    # skips it in both pruning and copying.
     for source_file in ("build.gradle", "README.md"):
         source_path = os.path.join(source_dir, source_file)
         if os.path.isfile(source_path):
-            shutil.copy2(source_path, os.path.join(target_dir, source_file))
+            sync_file_if_changed(source_path, os.path.join(target_dir, source_file))
     for source_tree in ("src",):
         source_path = os.path.join(source_dir, source_tree)
         if not os.path.isdir(source_path):
             print(f" [!] FATAL: missing vendored sing-box tree: {source_path}")
             PATCH_MISSES.append(f"Colgram sing-box {source_tree} tree")
             return
-        mirror(source_path, os.path.join(target_dir, source_tree))
+        sync_tree_if_changed(
+            source_path,
+            os.path.join(target_dir, source_tree),
+            ignore_names=("defpackage",),
+            ignore_suffixes=(),
+        )
 
     settings_path = os.path.join(repo_path, "settings.gradle")
     if not os.path.isfile(settings_path):
@@ -6619,8 +6584,7 @@ def sync_singbox_module(repo_path, root_dir):
         settings += "\ninclude ':colgram-singbox'\n"
     if "project(':colgram-singbox').projectDir" not in settings:
         settings += "project(':colgram-singbox').projectDir = file('colgram-singbox')\n"
-    with open(settings_path, "w", encoding="utf-8") as settings_file:
-        settings_file.write(settings)
+    write_text_if_changed(settings_path, settings)
 
     engine = os.path.join(target_dir, "src", "main", "jniLibs")
     present = []
@@ -6663,8 +6627,7 @@ def sync_singbox_module(repo_path, root_dir):
             + anchor_match.group(0).rstrip("\r")
             + "\n    implementation project(':colgram-singbox')"
             + gradle_text[anchor_match.end():])
-        with open(project_gradle, "w", encoding="utf-8") as gradle_file:
-            gradle_file.write(gradle_text)
+        write_text_if_changed(project_gradle, gradle_text)
 
 
 def sync_llama_module(repo_path, root_dir):
@@ -6683,21 +6646,17 @@ def sync_llama_module(repo_path, root_dir):
 
     bg_src = os.path.join(source_dir, "build.gradle")
     if os.path.isfile(bg_src):
-        shutil.copy2(bg_src, os.path.join(target_dir, "build.gradle"))
+        sync_file_if_changed(bg_src, os.path.join(target_dir, "build.gradle"))
 
     jni_src = os.path.join(source_dir, "src")
     jni_dst = os.path.join(target_dir, "src")
     if os.path.isdir(jni_src):
-        if os.path.exists(jni_dst):
-            shutil.rmtree(jni_dst)
-        shutil.copytree(jni_src, jni_dst)
+        sync_tree_if_changed(jni_src, jni_dst, ignore_suffixes=())
 
     libs_src = os.path.join(source_dir, "libs")
     libs_dst = os.path.join(target_dir, "libs")
     if os.path.isdir(libs_src):
-        if os.path.exists(libs_dst):
-            shutil.rmtree(libs_dst)
-        shutil.copytree(libs_src, libs_dst)
+        sync_tree_if_changed(libs_src, libs_dst, ignore_suffixes=())
 
     settings_path = os.path.join(repo_path, "settings.gradle")
     if os.path.isfile(settings_path):
@@ -6711,8 +6670,7 @@ def sync_llama_module(repo_path, root_dir):
             stext += "project(':colgram-llama').projectDir = file('colgram-llama')\n"
             changed = True
         if changed:
-            with open(settings_path, "w", encoding="utf-8") as sf:
-                sf.write(stext)
+            write_text_if_changed(settings_path, stext)
 
     project_gradle = os.path.join(repo_path, "TMessagesProj", "build.gradle")
     if os.path.isfile(project_gradle):
@@ -6731,8 +6689,7 @@ def sync_llama_module(repo_path, root_dir):
                     + "\n    implementation project(':colgram-llama')"
                     + gtext[anchor.end():]
                 )
-                with open(project_gradle, "w", encoding="utf-8") as gf:
-                    gf.write(gtext)
+                write_text_if_changed(project_gradle, gtext)
 
     present = []
     for abi in ("arm64-v8a", "x86_64"):
@@ -6766,8 +6723,7 @@ def inject_warp_device_test_support(repo_path, root_dir):
         module_dir, "src", "debug", "java", "org", "colgram", "core",
         "ColgramVpnConsentHostActivity.java")
     for source, destination in ((test_template, test_source), (host_template, host_source)):
-        os.makedirs(os.path.dirname(destination), exist_ok=True)
-        shutil.copy2(source, destination)
+        sync_file_if_changed(source, destination)
 
     build_file = os.path.join(module_dir, "build.gradle")
     if not os.path.isfile(build_file):
@@ -6800,8 +6756,7 @@ def inject_warp_device_test_support(repo_path, root_dir):
     if manifest_replacements != 1:
         PATCH_MISSES.append("WARP device-test debug manifest source set")
         print(" [!] Could not redirect the AppTests debug manifest to its generated overlay")
-    with open(build_file, "w", encoding="utf-8") as destination:
-        destination.write(build_content)
+    write_text_if_changed(build_file, build_content)
 
     base_manifest = os.path.join(repo_path, "TMessagesProj", "config", "release", "AndroidManifest.xml")
     debug_manifest = os.path.join(module_dir, "src", "debug", "AndroidManifest.xml")
@@ -6854,9 +6809,7 @@ def inject_warp_device_test_support(repo_path, root_dir):
             "        android:theme=\"@android:style/Theme.Translucent.NoTitleBar\" />\n"
         )
         manifest_content = manifest_content[:app_end] + activity + manifest_content[app_end:]
-    os.makedirs(os.path.dirname(debug_manifest), exist_ok=True)
-    with open(debug_manifest, "w", encoding="utf-8") as destination:
-        destination.write(manifest_content)
+    write_text_if_changed(debug_manifest, manifest_content)
 
     # Remove the earlier test-APK activity host; the consent activity now runs in the
     # target app's UID so Android presents the real foreground VpnService confirmation.
@@ -6907,8 +6860,7 @@ def inject_singbox_device_test_support(repo_path, root_dir):
             PATCH_MISSES.append("sing-box device-test template " + name)
             print(" [!] FATAL: sing-box device-test template is missing: " + name)
             continue
-        os.makedirs(destination_dir, exist_ok=True)
-        shutil.copy2(source, os.path.join(destination_dir, name))
+        sync_file_if_changed(source, os.path.join(destination_dir, name))
     print(" [+] sing-box device tests are mirrored from tracked templates")
 
 
@@ -6942,8 +6894,7 @@ def inject_core_device_test_support(repo_path, root_dir, koliti_enabled=True):
         content = source.read()
     fixed = ensure_device_test_dependencies(content)
     if fixed != content:
-        with open(gradle_path, "w", encoding="utf-8") as target:
-            target.write(fixed)
+        write_text_if_changed(gradle_path, fixed)
 
     template_dir = os.path.join(root_dir, "scripts", "templates")
     destination_dir = os.path.join(
@@ -6997,8 +6948,7 @@ def inject_core_device_test_support(repo_path, root_dir, koliti_enabled=True):
             PATCH_MISSES.append("core device-test template " + name)
             print(" [!] FATAL: core device-test template is missing: " + name)
             continue
-        os.makedirs(destination_dir, exist_ok=True)
-        shutil.copy2(source, os.path.join(destination_dir, name))
+        sync_file_if_changed(source, os.path.join(destination_dir, name))
     print(" [+] core device tests are mirrored from tracked templates")
 
 
@@ -7017,9 +6967,8 @@ def inject_subscription_share_activity(repo_path, root_dir):
         return
     destination_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java",
                                    "org", "colgram", "core")
-    os.makedirs(destination_dir, exist_ok=True)
-    shutil.copy2(template, os.path.join(destination_dir,
-                                       "ColgramSubscriptionShareActivity.java"))
+    sync_file_if_changed(template, os.path.join(destination_dir,
+                                                "ColgramSubscriptionShareActivity.java"))
     print(" [+] subscription share target is installed")
 
 
@@ -7076,9 +7025,8 @@ def download_official_binaries(repo_path):
             "sourceSets.main.jniLibs.srcDirs = ['./jni/']",
             "sourceSets.main.jniLibs.srcDirs = ['src/main/jniLibs']"
         )
-        with open(tmessages_gradle, "w", encoding="utf-8") as f:
-            f.write(gradle_content)
-        print(" [+] Cleanly configured Gradle jniLibs and removed externalNativeBuild")
+        if write_text_if_changed(tmessages_gradle, gradle_content):
+            print(" [+] Cleanly configured Gradle jniLibs and removed externalNativeBuild")
 
     # 2. Configure packagingOptions in all app and library modules to pickFirst on .so files
     for module in ["TMessagesProj", "TMessagesProj_AppStandalone"]:
@@ -7095,9 +7043,8 @@ def download_official_binaries(repo_path):
 """
             if "pickFirsts += ['**/*.so']" not in content:
                 content = content.replace("android {", "android {" + packaging_code, 1)
-                with open(gradle_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                print(f" [+] Added packagingOptions to {module}/build.gradle")
+                if write_text_if_changed(gradle_path, content):
+                    print(f" [+] Added packagingOptions to {module}/build.gradle")
 
     # The source is version-pinned; a moving telegram.org APK can keep the same
     # libtmessages.49.so name while changing RegisterNatives signatures and abort
@@ -7106,7 +7053,7 @@ def download_official_binaries(repo_path):
     ensure_native(repo_path)
 
 
-def inject_core(repo_path, core_source_dir):
+def inject_core(repo_path, core_source_dir, koliti_enabled=True):
     print("[*] Injecting colgram-core module into project...")
     target_core_dir = os.path.join(repo_path, "colgram-core")
 
@@ -7134,6 +7081,26 @@ def inject_core(repo_path, core_source_dir):
         print(f" [!] FATAL: core source dir not found: {core_source_dir}")
         return
 
+    koliti_core_excluded = set()
+    if not koliti_enabled:
+        try:
+            from koliti_split_patches import _KOLITI_CORE_CLASS_FILES
+            koliti_core_excluded = set(_KOLITI_CORE_CLASS_FILES)
+        except Exception:
+            koliti_core_excluded = {
+                "ColgramAiAgentTools.java",
+                "ColgramAiChatStore.java",
+                "ColgramAiContextEngine.java",
+                "ColgramAiEngine.java",
+                "ColgramAiModelManager.java",
+                "ColgramAiModels.java",
+                "ColgramAiVisionProcessor.java",
+                "ColgramAiWebSearch.java",
+                "ColgramKolitiVoice.java",
+                "ColgramNativeLlama.java",
+                "ColgramVoiceTimbreDsp.java",
+            }
+
     # ---- Pass 1: enumerate exactly what the source owns ----------------------------
     # Build the authoritative set of relative paths present in the source. Doing this
     # BEFORE touching the destination is what makes the prune correct: we can then ask
@@ -7151,16 +7118,23 @@ def inject_core(repo_path, core_source_dir):
         for f in files:
             if f.endswith(".pyc"):
                 continue
+            if not koliti_enabled and f in koliti_core_excluded:
+                continue
             src_files.add(os.path.join(rel_root, f) if rel_root else f)
 
-    # ---- Pass 2: copy the source in -------------------------------------------------
+    # ---- Pass 2: copy only changed files --------------------------------------------
     copied = 0
+    total_files = 0
     for rel in sorted(src_files):
+        total_files += 1
+        # When Koliti is disabled, koliti_split_patches owns ColgramBuildFlags.java (false);
+        # keeping it in src_files avoids Pass 3 pruning while skipping Pass 2 prevents ping-pong.
+        if not koliti_enabled and os.path.basename(rel) == "ColgramBuildFlags.java":
+            continue
         src_file = os.path.join(core_source_dir, rel)
         dst_file = os.path.join(target_core_dir, rel)
-        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-        shutil.copyfile(src_file, dst_file)
-        copied += 1
+        if sync_file_if_changed(src_file, dst_file):
+            copied += 1
 
     # ---- Pass 3: prune destination entries the source does not own ------------------
     # Depth-limited to paths that mirror a source directory. Gradle's own output lives
@@ -7211,7 +7185,7 @@ def inject_core(repo_path, core_source_dir):
         print(f" [-] pruned stale path: {rel}")
     if removed:
         print(f" [+] colgram-core: pruned {len(removed)} stale path(s) deleted from source")
-    print(f" [+] colgram-core synced to {target_core_dir} ({copied} files)")
+    print(f" [+] colgram-core synced to {target_core_dir} ({total_files} files, {copied} updated)")
 
     # Add module to settings.gradle
     settings_gradle = os.path.join(repo_path, "settings.gradle")
@@ -7219,8 +7193,7 @@ def inject_core(repo_path, core_source_dir):
         with open(settings_gradle, "r", encoding="utf-8") as f:
             content = f.read()
         if "':colgram-core'" not in content:
-            with open(settings_gradle, "a", encoding="utf-8") as f:
-                f.write("\ninclude ':colgram-core'\n")
+            write_text_if_changed(settings_gradle, content + "\ninclude ':colgram-core'\n")
             print(" [+] Injected ':colgram-core' into settings.gradle")
 
     # Add dependency to TMessagesProj/build.gradle
@@ -7233,8 +7206,7 @@ def inject_core(repo_path, core_source_dir):
                 "dependencies {",
                 "dependencies {\n    implementation project(':colgram-core')"
             )
-            with open(tmessages_gradle, "w", encoding="utf-8") as f:
-                f.write(content)
+            write_text_if_changed(tmessages_gradle, content)
             print(" [+] Added colgram-core dependency to TMessagesProj/build.gradle")
 
 def configure_chaquopy_build(repo_path):
@@ -7272,9 +7244,8 @@ def configure_chaquopy_build(repo_path):
 """
                 content = buildscript_block + content
 
-            with open(root_gradle, "w", encoding="utf-8") as f:
-                f.write(content)
-            print(" [+] Configured Chaquopy classpath in root build.gradle")
+            if write_text_if_changed(root_gradle, content):
+                print(" [+] Configured Chaquopy classpath in root build.gradle")
 
     # 2. Apply Chaquopy plugin to TMessagesProj_AppStandalone (the application module)
     standalone_gradle = os.path.join(repo_path, "TMessagesProj_AppStandalone", "build.gradle")
@@ -7307,20 +7278,19 @@ chaquopy {
             if "dependencies {" in content:
                 content = content.replace("dependencies {", chaquopy_block + "dependencies {", 1)
 
-            with open(standalone_gradle, "w", encoding="utf-8") as f:
-                f.write(content)
-            print(" [+] Applied Chaquopy plugin to TMessagesProj_AppStandalone/build.gradle")
+            if write_text_if_changed(standalone_gradle, content):
+                print(" [+] Applied Chaquopy plugin to TMessagesProj_AppStandalone/build.gradle")
 
-    # 3. Ensure minSdkVersion 24 in TMessagesProj and TMessagesProj_AppStandalone
+    # 3. Ensure minSdkVersion 24 and skip unnecessary FULL native debug symbol extraction
     for mod in ["TMessagesProj", "TMessagesProj_AppStandalone"]:
         mod_gradle = os.path.join(repo_path, mod, "build.gradle")
         if os.path.exists(mod_gradle):
             with open(mod_gradle, "r", encoding="utf-8") as f:
                 m_content = f.read()
             m_content = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 24', m_content)
-            with open(mod_gradle, "w", encoding="utf-8") as f:
-                f.write(m_content)
-            print(f" [+] Ensured minSdkVersion 24 in {mod}/build.gradle")
+            m_content = m_content.replace("ndk.debugSymbolLevel = 'FULL'", "ndk.debugSymbolLevel = 'NONE'")
+            if write_text_if_changed(mod_gradle, m_content):
+                print(f" [+] Ensured minSdkVersion 24 and ndk.debugSymbolLevel='NONE' in {mod}/build.gradle")
 
     configure_build_performance(repo_path)
 
@@ -7513,9 +7483,7 @@ def configure_build_performance(repo_path):
         cleaned.append(line)
     new_props = "\n".join(cleaned) + "\n"
 
-    if new_props != props:
-        with open(gradle_props, "w", encoding="utf-8") as f:
-            f.write(new_props)
+    if write_text_if_changed(gradle_props, new_props):
         print(" [+] Gradle: Jetifier off, build cache + incremental javac on")
     else:
         print(" [=] Gradle build-performance settings already present")
@@ -7556,21 +7524,24 @@ def stamp_build_version(repo_path):
         print(" [!] gradle.properties not found - build stamp NOT applied")
         return
     stamp = os.environ.get("COLGRAM_BUILD_STAMP", "").strip()
-    if not stamp:
-        import datetime
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
     with open(props, "r", encoding="utf-8", errors="ignore") as f:
         content = f.read()
     m = re.search(r"^APP_VERSION_NAME=(.+)$", content, re.M)
     if not m:
         print(" [!] APP_VERSION_NAME not found - build stamp NOT applied")
         return
-    base = m.group(1).split("-colgram.", 1)[0].strip()
+    raw_ver = m.group(1).strip()
+    base = raw_ver.split("-colgram.", 1)[0].strip()
+    if not stamp:
+        stamp = raw_ver.split("-colgram.", 1)[1].strip() if "-colgram." in raw_ver else "local"
+        if not stamp:
+            stamp = "local"
     updated = re.sub(r"^APP_VERSION_NAME=.+$", f"APP_VERSION_NAME={base}-colgram.{stamp}",
                      content, count=1, flags=re.M)
-    with open(props, "w", encoding="utf-8", newline="") as f:
-        f.write(updated)
-    print(f" [+] Build stamp applied: {base}-colgram.{stamp}")
+    if write_text_if_changed(props, updated, encoding="utf-8"):
+        print(f" [+] Build stamp applied: {base}-colgram.{stamp}")
+    else:
+        print(f" [=] Build stamp unchanged: {base}-colgram.{stamp}")
 
 
 def configure_package_and_branding(repo_path):
@@ -7582,9 +7553,8 @@ def configure_package_and_branding(repo_path):
         with open(gradle_props, "r", encoding="utf-8") as f:
             props = f.read()
         props = re.sub(r"APP_PACKAGE\s*=\s*.*", "APP_PACKAGE=org.colgram.messenger", props)
-        with open(gradle_props, "w", encoding="utf-8") as f:
-            f.write(props)
-        print(" [+] Set APP_PACKAGE=org.colgram.messenger in gradle.properties")
+        if write_text_if_changed(gradle_props, props):
+            print(" [+] Set APP_PACKAGE=org.colgram.messenger in gradle.properties")
 
     # 2. Update TMessagesProj_AppStandalone/build.gradle
     standalone_gradle = os.path.join(repo_path, "TMessagesProj_AppStandalone", "build.gradle")
@@ -7593,9 +7563,8 @@ def configure_package_and_branding(repo_path):
             content = f.read()
         content = content.replace("defaultConfig.applicationId = APP_PACKAGE", 'defaultConfig.applicationId = "org.colgram.messenger"')
         content = content.replace('noCompress += "pack"', 'noCompress += ["pack", "gguf"]')
-        with open(standalone_gradle, "w", encoding="utf-8") as f:
-            f.write(content)
-        print(" [+] Set applicationId = org.colgram.messenger in TMessagesProj_AppStandalone/build.gradle")
+        if write_text_if_changed(standalone_gradle, content):
+            print(" [+] Set applicationId = org.colgram.messenger in TMessagesProj_AppStandalone/build.gradle")
 
     # 3. Fix TMessagesProj_AppStandalone/src/main/AndroidManifest.xml (Icon, RoundIcon, Label)
     standalone_manifest = os.path.join(repo_path, "TMessagesProj_AppStandalone", "src", "main", "AndroidManifest.xml")
@@ -7606,9 +7575,8 @@ def configure_package_and_branding(repo_path):
         new_app_tag = '<application android:name="org.telegram.messenger.ApplicationLoaderImpl" android:icon="@mipmap/ic_launcher_sa" android:roundIcon="@mipmap/ic_launcher_sa" android:label="Colgram" tools:replace="name,icon,roundIcon,label">'
         if old_app_tag in m_content:
             m_content = m_content.replace(old_app_tag, new_app_tag)
-            with open(standalone_manifest, "w", encoding="utf-8") as f:
-                f.write(m_content)
-            print(" [+] Injected icon and label into TMessagesProj_AppStandalone AndroidManifest.xml")
+            if write_text_if_changed(standalone_manifest, m_content):
+                print(" [+] Injected icon and label into TMessagesProj_AppStandalone AndroidManifest.xml")
 
     # 4. Fix TMessagesProj/src/main/AndroidManifest.xml (DefaultIcon & Application)
     main_manifest = os.path.join(repo_path, "TMessagesProj", "src", "main", "AndroidManifest.xml")
@@ -7846,9 +7814,8 @@ def configure_package_and_branding(repo_path):
             else:
                 print(" [!] FATAL: </application> not found - Firebase beacon NOT removed")
 
-        with open(main_manifest, "w", encoding="utf-8") as f:
-            f.write(m_content)
-        print(" [+] Injected icon and label, stripped aggressive permissions in TMessagesProj AndroidManifest.xml")
+        if write_text_if_changed(main_manifest, m_content):
+            print(" [+] Injected icon and label, stripped aggressive permissions in TMessagesProj AndroidManifest.xml")
 
     # 5. Patch google-services.json so GoogleServices plugin finds org.colgram.messenger
     import json
@@ -7861,9 +7828,8 @@ def configure_package_and_branding(repo_path):
                     with open(path, "r", encoding="utf-8") as jf:
                         data = json.load(jf)
                     if ensure_build_package_clients(data):
-                        with open(path, "w", encoding="utf-8") as jf:
-                            json.dump(data, jf, indent=2)
-                        print(f" [+] Added release/debug build packages to {path}")
+                        if write_text_if_changed(path, json.dumps(data, indent=2)):
+                            print(f" [+] Added release/debug build packages to {path}")
                 except Exception as e:
                     print(f" [!] Error patching {path}: {e}")
 
@@ -7899,6 +7865,7 @@ def apply_custom_app_icon(repo_path, source_icon_path):
     # 1. Copy pre-generated custom Colgram avatar icons across all mipmap densities
     if os.path.exists(prebuilt_icons_dir):
         print("[*] Copying pre-generated custom Colgram avatar icons...")
+        updated_icons = 0
         for density_name in os.listdir(prebuilt_icons_dir):
             src_density = os.path.join(prebuilt_icons_dir, density_name)
             if not os.path.isdir(src_density):
@@ -7909,8 +7876,12 @@ def apply_custom_app_icon(repo_path, source_icon_path):
                 dest_density = os.path.join(res_dir, density_name)
                 os.makedirs(dest_density, exist_ok=True)
                 for file_name in os.listdir(src_density):
-                    shutil.copy2(os.path.join(src_density, file_name), os.path.join(dest_density, file_name))
-        print(" [+] Custom Colgram avatar successfully applied across all mipmap densities!")
+                    if sync_file_if_changed(os.path.join(src_density, file_name), os.path.join(dest_density, file_name)):
+                        updated_icons += 1
+        if updated_icons:
+            print(f" [+] Custom Colgram avatar applied ({updated_icons} mipmap icon(s) updated)!")
+        else:
+            print(" [=] Custom Colgram mipmap icons already up-to-date")
 
     # 1b. Overwrite Telegram's ALTERNATE launcher icons (icon_2..icon_6).
     #
@@ -7923,52 +7894,81 @@ def apply_custom_app_icon(repo_path, source_icon_path):
     # Generating all of them from the branded master means no stock art survives.
     master_icon = os.path.join(root_dir, "assets", "app_icon.png")
     if os.path.exists(master_icon):
-        try:
-            from PIL import Image
-            have_pil = True
-        except Exception:
-            have_pil = False
+        density_sizes = {
+            "mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96,
+            "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192,
+        }
+        master_hash = file_sha256(master_icon)
+        icon_stamp_path = os.path.join(repo_path, ".colgram-icon-hash")
+        stamped_hash = ""
+        if os.path.isfile(icon_stamp_path):
+            with open(icon_stamp_path, "r", encoding="utf-8", errors="ignore") as sf:
+                stamped_hash = sf.read().strip()
 
-        if have_pil:
-            print("[*] Regenerating alternate launcher icons (icon_2..icon_6)...")
-            # Standard mipmap sizes in px for a 48dp launcher icon.
-            density_sizes = {
-                "mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96,
-                "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192,
-            }
-            master = Image.open(master_icon).convert("RGBA")
+        def _all_alt_icons_present():
             for res_dir in target_dirs:
                 if not os.path.exists(res_dir):
                     continue
-                for density_name, px in density_sizes.items():
+                for density_name in density_sizes:
                     dest_density = os.path.join(res_dir, density_name)
                     if not os.path.isdir(dest_density):
                         continue
-                    square = master.resize((px, px), Image.LANCZOS)
-                    # Round variant: same art, circular alpha mask.
-                    mask = Image.new("L", (px, px), 0)
-                    from PIL import ImageDraw
-                    ImageDraw.Draw(mask).ellipse((0, 0, px - 1, px - 1), fill=255)
-                    round_icon = square.copy()
-                    round_icon.putalpha(mask)
-
                     for idx in range(2, 7):
-                        square.save(os.path.join(dest_density, f"icon_{idx}_launcher.png"))
-                        round_icon.save(os.path.join(dest_density, f"icon_{idx}_launcher_round.png"))
-            print(" [+] All alternate launcher icons now use Colgram branding.")
+                        if not os.path.isfile(os.path.join(dest_density, f"icon_{idx}_launcher.png")):
+                            return False
+                        if not os.path.isfile(os.path.join(dest_density, f"icon_{idx}_launcher_round.png")):
+                            return False
+            return True
+
+        if stamped_hash == master_hash and _all_alt_icons_present():
+            print(" [=] Alternate launcher icons (icon_2..icon_6) already match app_icon.png hash")
         else:
-            print(" [!] Pillow not available - alternate launcher icons left as-is.")
+            try:
+                from PIL import Image
+                have_pil = True
+            except Exception:
+                have_pil = False
+
+            if have_pil:
+                print("[*] Regenerating alternate launcher icons (icon_2..icon_6)...")
+                master = Image.open(master_icon).convert("RGBA")
+                for res_dir in target_dirs:
+                    if not os.path.exists(res_dir):
+                        continue
+                    for density_name, px in density_sizes.items():
+                        dest_density = os.path.join(res_dir, density_name)
+                        if not os.path.isdir(dest_density):
+                            continue
+                        square = master.resize((px, px), Image.LANCZOS)
+                        # Round variant: same art, circular alpha mask.
+                        mask = Image.new("L", (px, px), 0)
+                        from PIL import ImageDraw
+                        ImageDraw.Draw(mask).ellipse((0, 0, px - 1, px - 1), fill=255)
+                        round_icon = square.copy()
+                        round_icon.putalpha(mask)
+
+                        for idx in range(2, 7):
+                            sq_name = f"icon_{idx}_launcher.png"
+                            rd_name = f"icon_{idx}_launcher_round.png"
+                            # Avoid overwriting prebuilt mipmap icons copied in step 1 (e.g. icon_2)
+                            if not os.path.isfile(os.path.join(prebuilt_icons_dir, density_name, sq_name)):
+                                square.save(os.path.join(dest_density, sq_name))
+                            if not os.path.isfile(os.path.join(prebuilt_icons_dir, density_name, rd_name)):
+                                round_icon.save(os.path.join(dest_density, rd_name))
+                write_text_if_changed(icon_stamp_path, master_hash + "\n", encoding="utf-8", newline="\n")
+                print(" [+] All alternate launcher icons now use Colgram branding.")
+            else:
+                print(" [!] Pillow not available - alternate launcher icons left as-is.")
 
     # 2. Adaptive icon background -> solid pure black #000000
+    bg_shape_xml = '<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android">\n    <solid android:color="#000000" />\n</shape>\n'
     for res_dir in target_dirs:
         bg_sa_xml = os.path.join(res_dir, "drawable", "icon_background_sa.xml")
         if os.path.exists(bg_sa_xml):
-            with open(bg_sa_xml, "w", encoding="utf-8") as f:
-                f.write('<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android">\n    <solid android:color="#000000" />\n</shape>\n')
+            write_text_if_changed(bg_sa_xml, bg_shape_xml, encoding="utf-8")
         bg_xml = os.path.join(res_dir, "drawable", "icon_background.xml")
         if os.path.exists(bg_xml):
-            with open(bg_xml, "w", encoding="utf-8") as f:
-                f.write('<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android">\n    <solid android:color="#000000" />\n</shape>\n')
+            write_text_if_changed(bg_xml, bg_shape_xml, encoding="utf-8")
 
     # Launcher/first slide: original avatar. Last slide and proxy panel: distinct artwork.
     # Only the temporary Android splash surface is black; app content keeps its active theme.
@@ -7994,14 +7994,14 @@ def apply_custom_app_icon(repo_path, source_icon_path):
         nodpi = res / "drawable-nodpi"
         drawable.mkdir(exist_ok=True)
         nodpi.mkdir(exist_ok=True)
-        shutil.copy2(source_icon_path, nodpi / "colgram_app_avatar.png")
+        sync_file_if_changed(source_icon_path, nodpi / "colgram_app_avatar.png")
         for name in ("colgram_startup_avatar.xml", "colgram_intro_cloud.xml", "colgram_cloud_logo.xml"):
-            shutil.copy2(assets / name, drawable / name)
+            sync_file_if_changed(assets / name, drawable / name)
         for styles in sorted(res.glob("values*/styles.xml")):
             content = styles.read_text(encoding="utf-8")
             updated = startup_style.sub(patch_startup_style, content)
             if updated != content:
-                styles.write_text(updated, encoding="utf-8")
+                write_text_if_changed(styles, updated, encoding="utf-8")
 
     required_style = Path(target_dirs[0]) / "values-v31/styles.xml"
     if "@drawable/colgram_startup_avatar" not in required_style.read_text(encoding="utf-8"):
@@ -8189,15 +8189,20 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
     template_dir = os.path.join(root_dir, "scripts", "templates")
     ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
     os.makedirs(ui_dest_dir, exist_ok=True)
+
+    koliti_stubbed_ui = {
+        "ColgramGlobalOrbController.java",
+        "ColgramAiOrbView.java",
+        "ColgramAiChatBridge.java",
+        "ColgramAiSheet.java",
+        "ColgramAiActivity.java",
+    }
     for name in (
         "ColgramBotLoginBottomSheet.java",
         "ColgramQRLoginBottomSheet.java",
         "ColgramIntroArtView.java",
         "ColgramUiKit.java",
         "ColgramMenuChrome.java",
-        "ColgramConfettiView.java",
-        "ColgramColaSlideView.java",
-        "ColgramEasterEggs.java",
         "ColgramAeroStyler.java",
         "ColgramGlobalOrbController.java",
         "ColgramAiOrbView.java",
@@ -8232,9 +8237,11 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramPostButtonsBridge.java",
         "ColgramPostButtonsSheet.java",
     ):
+        if not koliti_enabled and name in koliti_stubbed_ui:
+            continue
         src = os.path.join(template_dir, name)
         if os.path.isfile(src):
-            shutil.copy2(src, os.path.join(ui_dest_dir, name))
+            sync_file_if_changed(src, os.path.join(ui_dest_dir, name))
 
     # Bundled default Python plugins + catalog.json
     plugin_src_dir = os.path.join(root_dir, "plugins")
@@ -8243,7 +8250,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         os.makedirs(plugin_dst_dir, exist_ok=True)
         for fname in sorted(os.listdir(plugin_src_dir)):
             if fname.endswith(".py") or fname == "catalog.json":
-                shutil.copy2(os.path.join(plugin_src_dir, fname), os.path.join(plugin_dst_dir, fname))
+                sync_file_if_changed(os.path.join(plugin_src_dir, fname), os.path.join(plugin_dst_dir, fname))
 
     messenger_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger")
     os.makedirs(messenger_dir, exist_ok=True)
@@ -8252,9 +8259,12 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramNotificationListenerService.java",
         "ColgramQuickWidgetProvider.java",
     ):
+        stray_ui = os.path.join(ui_dest_dir, name)
+        if os.path.isfile(stray_ui):
+            os.remove(stray_ui)
         src = os.path.join(template_dir, name)
         if os.path.isfile(src):
-            shutil.copy2(src, os.path.join(messenger_dir, name))
+            sync_file_if_changed(src, os.path.join(messenger_dir, name))
 
     assets_dir = os.path.join(root_dir, "assets")
     main_res = os.path.join(repo_path, "TMessagesProj", "src", "main", "res")
@@ -8268,7 +8278,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         for fn in os.listdir(audio_src_dir):
             src = os.path.join(audio_src_dir, fn)
             if os.path.isfile(src):
-                shutil.copy2(src, os.path.join(raw_dst_dir, fn))
+                sync_file_if_changed(src, os.path.join(raw_dst_dir, fn))
 
     # Drawable-nodpi Koliti & Colgram brand logos
     nodpi_dst = os.path.join(main_res, "drawable-nodpi")
@@ -8276,7 +8286,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
     for fn in ("koliti_avatar.png", "colgram_brand_logo.png"):
         src = os.path.join(assets_dir, fn)
         if os.path.isfile(src):
-            shutil.copy2(src, os.path.join(nodpi_dst, fn))
+            sync_file_if_changed(src, os.path.join(nodpi_dst, fn))
 
     # Extra XML/PNG resources (widget, splash, drawable)
     res_src_dir = os.path.join(assets_dir, "res")
@@ -8302,8 +8312,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
     ]
     for src, dst in copy_pairs:
         if os.path.isfile(src):
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)
+            sync_file_if_changed(src, dst)
     print(" [+] Synced extra Colgram messenger templates and resources")
 
 
@@ -14237,7 +14246,7 @@ _PRE_BYPASS_BG_SPECS = [
     (
         'TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java',
         'FileLoader.java perf #1',
-        'if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX)',
+        ('if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX)', 'priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_NORMAL_UP'),
         (
             '        final String finalFileName = fileName;\n'
             '        FileLoadOperation operation = loadOperationPaths.get(finalFileName);\n'
@@ -18040,7 +18049,7 @@ def main():
     configure_package_and_branding(target_repo)
     stamp_build_version(target_repo)
     apply_custom_app_icon(target_repo, custom_icon)
-    inject_core(target_repo, core_dir)
+    inject_core(target_repo, core_dir, koliti_enabled=koliti_enabled)
     sync_wireguard_module(
         target_repo,
         os.path.join(root_dir, "vendor", "colgram-wireguard"),
@@ -18100,6 +18109,8 @@ def main():
     inject_post_buttons_patches(target_repo, patch_file, _patch_file_eol)
     from signup_hardening_patches import apply as inject_signup_hardening_patches
     inject_signup_hardening_patches(target_repo, patch_file, _patch_file_eol)
+    from ui_polish_patches import apply as inject_ui_polish_patches
+    inject_ui_polish_patches(target_repo)
     from koliti_split_patches import apply as inject_koliti_split_patches
     inject_koliti_split_patches(target_repo, patch_file, _patch_file_eol, koliti_enabled)
     normalize_variant_manifests(target_repo)

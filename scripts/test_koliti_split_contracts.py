@@ -41,7 +41,7 @@ class KolitiSplitContractsTest(unittest.TestCase):
         self.assertNotIn("DownloadManager", updater)
         self.assertIn("if (release == null)", updater)
 
-        for name in ("ColgramEasterEggs.java", "ColgramQuickBarView.java"):
+        for name in ("ColgramQuickBarView.java",):
             txt = (SCRIPTS / "templates" / name).read_text(encoding="utf-8")
             for forbidden_import in (
                 "import org.colgram.core.ColgramAiEngine;",
@@ -57,8 +57,6 @@ class KolitiSplitContractsTest(unittest.TestCase):
             "ColgramBottomBarConfig.java",
             "ColgramDesignStudioActivity.java",
             "ColgramSettingsActivity.java",
-            "ColgramEasterEggs.java",
-            "ColgramColaSlideView.java",
             "ColgramEditHistorySheet.java",
             "ColgramMessageSeenSheet.java",
             "ColgramAeroStyler.java",

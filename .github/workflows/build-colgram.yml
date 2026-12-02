@@ -23,11 +23,179 @@ on:
 permissions:
   contents: write
 
-jobs:
-  build:
-    name: Build & Verify Dual Colgram APKs
-    runs-on: ubuntu-latest
+concurrency:
+  group: colgram-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch' }}
 
+jobs:
+  host-verify:
+    name: Host Verification & Gate Suite
+    runs-on: ubuntu-latest
+    outputs:
+      cache_ref: ${{ steps.resolve_ref.outputs.cache_ref }}
+      pinned_commit: ${{ steps.resolve_ref.outputs.pinned_commit }}
+      target_version: ${{ steps.resolve_ref.outputs.target_version }}
+    steps:
+      - name: Checkout Colgram Mod Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Resolve Upstream Ref for Cache Key
+        id: resolve_ref
+        run: |
+          TARGET_VERSION="${{ inputs.telegram_version || 'latest' }}"
+          PINNED_COMMIT=$(python3 -c "import json; print(json.load(open('config/telegram-native.json'))['telegram_commit'])")
+          if [ "$TARGET_VERSION" = "latest" ] || [ "$TARGET_VERSION" = "pinned" ] || [ -z "$TARGET_VERSION" ]; then
+            CACHE_REF="$PINNED_COMMIT"
+          else
+            CACHE_REF=$(echo "$TARGET_VERSION" | tr -c 'A-Za-z0-9._-' '_')
+          fi
+          echo "pinned_commit=$PINNED_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "target_version=$TARGET_VERSION" >> "$GITHUB_OUTPUT"
+          echo "cache_ref=$CACHE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Host Verify Maven Dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches/modules-2/files-2.1
+          key: host-verify-deps-${{ hashFiles('colgram-core/build.gradle') }}-v1
+          restore-keys: |
+            host-verify-deps-
+
+      - name: Seed colgram-core Maven Dependencies on Cold Cache
+        run: |
+          set -euo pipefail
+          CACHE_ROOT="$HOME/.gradle/caches/modules-2/files-2.1"
+          if [ ! -d "$CACHE_ROOT/androidx.core" ] || [ ! -d "$CACHE_ROOT/androidx.appcompat" ] || [ ! -d "$CACHE_ROOT/com.google.android.material" ]; then
+            python3 - <<'PY'
+          import pathlib, re, urllib.request, xml.etree.ElementTree as ET
+
+          cache_root = pathlib.Path.home() / ".gradle/caches/modules-2/files-2.1"
+          gradle_text = pathlib.Path("colgram-core/build.gradle").read_text(encoding="utf-8")
+          roots = re.findall(r"implementation\s+['\"]([^:'\"]+):([^:'\"]+):([^'\"]+)['\"]", gradle_text)
+          if not roots:
+              raise RuntimeError("No implementation dependencies found in colgram-core/build.gradle")
+
+          allowed_groups = {
+              "androidx.core", "androidx.appcompat", "com.google.android.material",
+              "androidx.annotation", "androidx.lifecycle", "androidx.collection",
+              "org.jetbrains", "org.jetbrains.kotlin", "androidx.savedstate",
+          }
+          repos = (
+              "https://dl.google.com/dl/android/maven2",
+              "https://maven-central.storage-download.googleapis.com/maven2",
+              "https://repo1.maven.org/maven2",
+          )
+
+          def fetch(rel_path):
+              for base in repos:
+                  url = f"{base}/{rel_path}"
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Colgram-HostVerify-Seed/1.0"})
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          return resp.read()
+                  except Exception:
+                      continue
+              return None
+
+          seen = set()
+          queue = list(roots)
+          fetched = 0
+          while queue:
+              group, artifact, version = queue.pop(0)
+              version = version.strip("[]()")
+              if "," in version:
+                  version = version.split(",", 1)[0].strip()
+              key = (group, artifact, version)
+              if key in seen or group not in allowed_groups:
+                  continue
+              seen.add(key)
+
+              g_path = group.replace(".", "/")
+              pom_bytes = fetch(f"{g_path}/{artifact}/{version}/{artifact}-{version}.pom")
+              if not pom_bytes:
+                  continue
+              root = ET.fromstring(pom_bytes)
+              ns = root.tag.split("}", 1)[0] + "}" if root.tag.startswith("{") else ""
+              pkg = (root.findtext(f"{ns}packaging") or "jar").strip()
+              ext = "aar" if pkg == "aar" else "jar"
+              dest_dir = cache_root / group / artifact / version / "seed"
+              dest_file = dest_dir / f"{artifact}-{version}.{ext}"
+              if not dest_file.is_file():
+                  art_bytes = fetch(f"{g_path}/{artifact}/{version}/{artifact}-{version}.{ext}")
+                  if art_bytes is None and ext == "aar":
+                      ext = "jar"
+                      dest_file = dest_dir / f"{artifact}-{version}.jar"
+                      art_bytes = fetch(f"{g_path}/{artifact}/{version}/{artifact}-{version}.jar")
+                  if art_bytes:
+                      dest_dir.mkdir(parents=True, exist_ok=True)
+                      dest_file.write_bytes(art_bytes)
+                      fetched += 1
+
+              proj_ver = (root.findtext(f"{ns}version") or version).strip()
+              props = {"project.version": proj_ver}
+              props_el = root.find(f"{ns}properties")
+              if props_el is not None:
+                  for child in props_el:
+                      tag = child.tag[len(ns):] if child.tag.startswith(ns) else child.tag
+                      if child.text:
+                          props[tag] = child.text.strip()
+
+              deps_el = root.find(f"{ns}dependencies")
+              if deps_el is not None:
+                  for dep in deps_el.findall(f"{ns}dependency"):
+                      scope = (dep.findtext(f"{ns}scope") or "compile").strip()
+                      opt = (dep.findtext(f"{ns}optional") or "false").strip().lower()
+                      if scope not in ("compile", "runtime") or opt == "true":
+                          continue
+                      dg = (dep.findtext(f"{ns}groupId") or "").strip()
+                      da = (dep.findtext(f"{ns}artifactId") or "").strip()
+                      dv = (dep.findtext(f"{ns}version") or "").strip()
+                      if dv.startswith("${") and dv.endswith("}"):
+                          dv = props.get(dv[2:-1], "")
+                      if dg and da and dv and dg in allowed_groups and not dv.startswith("$"):
+                          queue.append((dg, da, dv))
+          print(f"Seeded {fetched} Maven artifacts across {len(seen)} coordinates into {cache_root}")
+          PY
+          fi
+          if [ ! -d "$CACHE_ROOT/androidx.core" ] || [ ! -d "$CACHE_ROOT/androidx.appcompat" ] || [ ! -d "$CACHE_ROOT/com.google.android.material" ]; then
+            echo "::error::Failed to populate colgram-core Maven cache"
+            exit 1
+          fi
+
+      - name: Run EOL, Privacy & Python Contract Gate
+        run: |
+          python3 scripts/eol-check.py
+          python3 scripts/verify-privacy.py --strict colgram-core
+          python3 scripts/verify-privacy.py --strict scripts
+          python3 scripts/colgram-check.py --syntax --core --all-templates
+          PYTHONPATH=scripts python3 -m unittest scripts/test_cg19_ci_speed.py scripts/test_update_upstream.py scripts/test_startup_resources.py scripts/test_ai_and_fx_patches.py scripts/test_custom_ui_contracts.py
+
+      - name: Run Host JVM Verification
+        run: |
+          if [ ! -f "$ANDROID_HOME/platforms/android-34/android.jar" ]; then
+            SDKMGR="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+            (yes || true) | "$SDKMGR" --sdk_root="$ANDROID_HOME" "platforms;android-34" >/dev/null
+          fi
+          python3 scripts/host_verify.py --jvm-tests --android-sdk "$ANDROID_HOME"
+
+  build-main:
+    name: Build & Sign Main APK (4-ABI)
+    needs: host-verify
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.main_sign.outputs.upstream_tag }}
+      main_sha256: ${{ steps.main_sign.outputs.main_sha256 }}
     steps:
       - name: Free Runner Disk Space
         run: |
@@ -51,30 +219,49 @@ jobs:
 
       - name: Set up Gradle Cache
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
 
-      - name: Run Host JVM Verification
-        run: |
-          python3 scripts/host_verify.py --jvm-tests --android-sdk "$ANDROID_HOME"
+      - name: Cache Pristine Telegram Upstream
+        uses: actions/cache@v4
+        with:
+          path: /tmp/telegram-src-pristine
+          key: telegram-src-${{ needs.host-verify.outputs.cache_ref }}-v1
+
+      - name: Cache Pinned Telegram Native APK
+        uses: actions/cache@v4
+        with:
+          path: .native-cache
+          key: native-apk-${{ hashFiles('config/telegram-native.json') }}-v1
 
       - name: Clone Telegram Upstream (Official Base)
         run: |
-          TARGET_VERSION="${{ inputs.telegram_version || 'latest' }}"
-          PINNED_COMMIT=$(python3 -c "import json; print(json.load(open('config/telegram-native.json'))['telegram_commit'])")
+          set -euo pipefail
+          TARGET_VERSION="${{ needs.host-verify.outputs.target_version }}"
+          PINNED_COMMIT="${{ needs.host-verify.outputs.pinned_commit }}"
+          PRISTINE="/tmp/telegram-src-pristine"
           echo "Target Telegram version: $TARGET_VERSION (pinned commit: $PINNED_COMMIT)"
-          if [ "$TARGET_VERSION" = "latest" ] || [ "$TARGET_VERSION" = "pinned" ] || [ -z "$TARGET_VERSION" ]; then
-            echo "Cloning pinned Telegram release $PINNED_COMMIT from DrKLO/Telegram..."
-            git init Telegram-Src
-            cd Telegram-Src
-            git remote add origin https://github.com/DrKLO/Telegram.git
-            git fetch --depth 1 origin "$PINNED_COMMIT"
-            git checkout --detach FETCH_HEAD
-            cd ..
+          if [ ! -d "$PRISTINE/.git" ]; then
+            rm -rf "$PRISTINE"
+            if [ "$TARGET_VERSION" = "latest" ] || [ "$TARGET_VERSION" = "pinned" ] || [ -z "$TARGET_VERSION" ]; then
+              echo "Cloning pinned Telegram release $PINNED_COMMIT from DrKLO/Telegram..."
+              git init "$PRISTINE"
+              cd "$PRISTINE"
+              git remote add origin https://github.com/DrKLO/Telegram.git
+              git fetch --depth 1 origin "$PINNED_COMMIT"
+              git checkout --detach FETCH_HEAD
+              cd - >/dev/null
+            else
+              echo "Cloning specific Telegram version $TARGET_VERSION from DrKLO/Telegram..."
+              git clone --depth 1 --no-tags --single-branch --branch "$TARGET_VERSION" https://github.com/DrKLO/Telegram.git "$PRISTINE"
+            fi
+            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
           else
-            echo "Cloning specific Telegram version $TARGET_VERSION from DrKLO/Telegram..."
-            git clone --depth 1 --no-tags --single-branch --branch "$TARGET_VERSION" https://github.com/DrKLO/Telegram.git Telegram-Src
+            echo "Restored pristine Telegram-Src from cache ($PRISTINE)"
           fi
+          rm -rf Telegram-Src
+          cp -a "$PRISTINE" Telegram-Src
           cd Telegram-Src
-          git submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
           RAW_VER=$(grep '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2 | tr -d '\r' | sed 's/-colgram.*//')
           TAG_VER=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)
           UPSTREAM_TAG="${RAW_VER:-$TAG_VER}"
@@ -96,9 +283,6 @@ jobs:
             fi
             if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]; then
               "$SDK_MGR" "ndk;27.2.12479018"
-            fi
-            if [ ! -d "$ANDROID_HOME/cmake/3.22.1" ]; then
-              "$SDK_MGR" "cmake;3.22.1"
             fi
           fi
 
@@ -126,7 +310,7 @@ jobs:
             if ./gradlew :TMessagesProj_AppStandalone:assembleAfatRelease \
               --init-script "$INIT_SCRIPT" \
               --build-cache --parallel --max-workers=4 \
-              -Dorg.gradle.jvmargs="-Xmx4096m -XX:+ParallelRefProcEnabled" \
+              -Dorg.gradle.jvmargs="-Xmx6144m -XX:MaxMetaspaceSize=1024m -XX:+ParallelRefProcEnabled" \
               -Dorg.gradle.internal.http.connectionTimeout=120000 \
               -Dorg.gradle.internal.http.socketTimeout=120000; then
               exit 0
@@ -137,6 +321,7 @@ jobs:
           exit 1
 
       - name: Audit, Zipalign & Sign Main APK
+        id: main_sign
         env:
           KEYSTORE_B64: ${{ secrets.COLGRAM_KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.COLGRAM_KEYSTORE_PASS }}
@@ -217,7 +402,123 @@ jobs:
             exit 1
           fi
           sha256sum "$MAIN_OUT" > "${MAIN_OUT}.sha256"
+          MAIN_SHA=$(cut -d' ' -f1 "${MAIN_OUT}.sha256")
+          echo "main_sha256=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Main APK SHA-256::$MAIN_SHA"
           echo "Main APK verified & signed ($SIZE bytes): $MAIN_OUT"
+
+      - name: Upload Main APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Colgram-Main-APK
+          compression-level: 0
+          path: |
+            Colgram-${{ env.UPSTREAM_TAG }}.apk
+            Colgram-${{ env.UPSTREAM_TAG }}.apk.sha256
+
+  build-koliti:
+    name: Build & Sign Koliti APK (64-bit Offline AI)
+    needs: host-verify
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.koliti_sign.outputs.upstream_tag }}
+      koliti_sha256: ${{ steps.koliti_sign.outputs.koliti_sha256 }}
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /usr/local/lib/android/sdk/ndk/25* /usr/local/lib/android/sdk/ndk/26* || true
+          df -h
+
+      - name: Checkout Colgram Mod Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Cache Pristine Telegram Upstream
+        uses: actions/cache@v4
+        with:
+          path: /tmp/telegram-src-pristine
+          key: telegram-src-${{ needs.host-verify.outputs.cache_ref }}-v1
+
+      - name: Cache Pinned Telegram Native APK
+        uses: actions/cache@v4
+        with:
+          path: .native-cache
+          key: native-apk-${{ hashFiles('config/telegram-native.json') }}-v1
+
+      - name: Cache Koliti Offline AI Weights (v3)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/koliti-models-cache
+          key: koliti-models-v3-v1
+
+      - name: Clone Telegram Upstream (Official Base)
+        run: |
+          set -euo pipefail
+          TARGET_VERSION="${{ needs.host-verify.outputs.target_version }}"
+          PINNED_COMMIT="${{ needs.host-verify.outputs.pinned_commit }}"
+          PRISTINE="/tmp/telegram-src-pristine"
+          echo "Target Telegram version: $TARGET_VERSION (pinned commit: $PINNED_COMMIT)"
+          if [ ! -d "$PRISTINE/.git" ]; then
+            rm -rf "$PRISTINE"
+            if [ "$TARGET_VERSION" = "latest" ] || [ "$TARGET_VERSION" = "pinned" ] || [ -z "$TARGET_VERSION" ]; then
+              echo "Cloning pinned Telegram release $PINNED_COMMIT from DrKLO/Telegram..."
+              git init "$PRISTINE"
+              cd "$PRISTINE"
+              git remote add origin https://github.com/DrKLO/Telegram.git
+              git fetch --depth 1 origin "$PINNED_COMMIT"
+              git checkout --detach FETCH_HEAD
+              cd - >/dev/null
+            else
+              echo "Cloning specific Telegram version $TARGET_VERSION from DrKLO/Telegram..."
+              git clone --depth 1 --no-tags --single-branch --branch "$TARGET_VERSION" https://github.com/DrKLO/Telegram.git "$PRISTINE"
+            fi
+            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
+          else
+            echo "Restored pristine Telegram-Src from cache ($PRISTINE)"
+          fi
+          rm -rf Telegram-Src
+          cp -a "$PRISTINE" Telegram-Src
+          cd Telegram-Src
+          RAW_VER=$(grep '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2 | tr -d '\r' | sed 's/-colgram.*//')
+          TAG_VER=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)
+          UPSTREAM_TAG="${RAW_VER:-$TAG_VER}"
+          echo "UPSTREAM_TAG=$UPSTREAM_TAG" >> "$GITHUB_ENV"
+          echo "UPSTREAM_REF=$TAG_VER" >> "$GITHUB_ENV"
+          echo "REQUESTED_TAG=$TARGET_VERSION" >> "$GITHUB_ENV"
+          echo "Base Telegram Version: $UPSTREAM_TAG (ref: $TAG_VER)"
+
+      - name: Ensure Android SDK Platforms & Licenses
+        run: |
+          SDK_MGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MGR" ]; then
+            yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+            if [ ! -f "$ANDROID_HOME/platforms/android-34/android.jar" ]; then
+              "$SDK_MGR" "platforms;android-34"
+            fi
+            if [ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" ]; then
+              "$SDK_MGR" "platforms;android-36" "build-tools;36.0.0"
+            fi
+            if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]; then
+              "$SDK_MGR" "ndk;27.2.12479018"
+            fi
+          fi
 
       - name: Stage Offline Koliti Weights & Apply Koliti Patches
         env:
@@ -228,16 +529,34 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf Telegram-Src/TMessagesProj_AppStandalone/build Telegram-Src/colgram-core/build
+          CACHE_DIR="/tmp/koliti-models-cache"
+          mkdir -p "$CACHE_DIR"
+          if [ ! -s "$CACHE_DIR/koliti-core-v3.gguf" ] || [ ! -s "$CACHE_DIR/koliti-vision-v3.gguf" ] || [ ! -s "$CACHE_DIR/koliti-voice-pack-v3.tar.gz" ]; then
+            echo "Downloading Koliti v3 weights in parallel..."
+            rm -f "$CACHE_DIR"/*.part
+            curl -fSL --retry 3 -o "$CACHE_DIR/koliti-core-v3.gguf.part" \
+              https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v3.gguf &
+            p1=$!
+            curl -fSL --retry 3 -o "$CACHE_DIR/koliti-vision-v3.gguf.part" \
+              https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v3.gguf &
+            p2=$!
+            curl -fSL --retry 3 -o "$CACHE_DIR/koliti-voice-pack-v3.tar.gz.part" \
+              https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-voice-pack-v3.tar.gz &
+            p3=$!
+            wait "$p1"
+            wait "$p2"
+            wait "$p3"
+            mv "$CACHE_DIR/koliti-core-v3.gguf.part" "$CACHE_DIR/koliti-core-v3.gguf"
+            mv "$CACHE_DIR/koliti-vision-v3.gguf.part" "$CACHE_DIR/koliti-vision-v3.gguf"
+            mv "$CACHE_DIR/koliti-voice-pack-v3.tar.gz.part" "$CACHE_DIR/koliti-voice-pack-v3.tar.gz"
+          fi
           mkdir -p Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti
           mkdir -p Telegram-Src/TMessagesProj/src/main/assets
-          curl -fSL --retry 3 -o Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_core.gguf \
-            https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v3.gguf
-          curl -fSL --retry 3 -o Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_vision.gguf \
-            https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v3.gguf
-          curl -fSL --retry 3 -o /tmp/koliti-voice-pack-v3.tar.gz \
-            https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-voice-pack-v3.tar.gz
-          tar -xzf /tmp/koliti-voice-pack-v3.tar.gz -C Telegram-Src/TMessagesProj/src/main/assets/
-          rm -f /tmp/koliti-voice-pack-v3.tar.gz
+          ln -f "$CACHE_DIR/koliti-core-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_core.gguf 2>/dev/null \
+            || cp "$CACHE_DIR/koliti-core-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_core.gguf
+          ln -f "$CACHE_DIR/koliti-vision-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_vision.gguf 2>/dev/null \
+            || cp "$CACHE_DIR/koliti-vision-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_vision.gguf
+          tar -xzf "$CACHE_DIR/koliti-voice-pack-v3.tar.gz" -C Telegram-Src/TMessagesProj/src/main/assets/
           python3 scripts/apply-patches.py Telegram-Src --koliti
           python3 scripts/verify-privacy.py Telegram-Src
           python3 -m unittest discover -s scripts -p "test_*.py"
@@ -253,7 +572,7 @@ jobs:
               -PcolgramAbis=arm64-v8a,x86_64 \
               --init-script "$INIT_SCRIPT" \
               --build-cache --parallel --max-workers=4 \
-              -Dorg.gradle.jvmargs="-Xmx4096m -XX:+ParallelRefProcEnabled" \
+              -Dorg.gradle.jvmargs="-Xmx6144m -XX:MaxMetaspaceSize=1024m -XX:+ParallelRefProcEnabled" \
               -Dorg.gradle.internal.http.connectionTimeout=120000 \
               -Dorg.gradle.internal.http.socketTimeout=120000; then
               exit 0
@@ -264,6 +583,7 @@ jobs:
           exit 1
 
       - name: Audit, Zipalign & Sign Koliti APK
+        id: koliti_sign
         env:
           KEYSTORE_B64: ${{ secrets.COLGRAM_KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.COLGRAM_KEYSTORE_PASS }}
@@ -334,6 +654,10 @@ jobs:
           fi
           if [ "$status" -ne 0 ]; then exit 1; fi
 
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::COLGRAM_KEYSTORE_B64 is not set."
+            exit 1
+          fi
           printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > colgram.keystore
           trap 'rm -f colgram.keystore /tmp/colgram-koliti-aligned.apk' EXIT
           ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -n 1)
@@ -364,48 +688,70 @@ jobs:
           rm -rf Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti \
                  Telegram-Src/TMessagesProj/src/main/assets/koliti_tts \
                  Telegram-Src/TMessagesProj/src/main/assets/koliti_asr
-          echo "Koliti APK verified & signed ($SIZE bytes): $KOLITI_OUT"
-
-      - name: Generate Combined SHA-256 Manifest
-        id: apk_sha
-        run: |
-          MAIN_APK="Colgram-${UPSTREAM_TAG}.apk"
-          KOLITI_APK="Colgram-${UPSTREAM_TAG}-Koliti.apk"
-          MAIN_SHA=$(cut -d' ' -f1 "${MAIN_APK}.sha256")
-          KOLITI_SHA=$(cut -d' ' -f1 "${KOLITI_APK}.sha256")
-          cat "${MAIN_APK}.sha256" "${KOLITI_APK}.sha256" > SHA256SUMS.txt
-          echo "main_sha256=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+          KOLITI_SHA=$(cut -d' ' -f1 "${KOLITI_OUT}.sha256")
           echo "koliti_sha256=$KOLITI_SHA" >> "$GITHUB_OUTPUT"
-          echo "::notice title=Main APK SHA-256::$MAIN_SHA"
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
           echo "::notice title=Koliti APK SHA-256::$KOLITI_SHA"
-
-      - name: Upload Main APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Colgram-Main-APK
-          path: |
-            Colgram-${{ env.UPSTREAM_TAG }}.apk
-            Colgram-${{ env.UPSTREAM_TAG }}.apk.sha256
-            SHA256SUMS.txt
+          echo "Koliti APK verified & signed ($SIZE bytes): $KOLITI_OUT"
 
       - name: Upload Koliti APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Colgram-Koliti-APK
+          compression-level: 0
           path: |
             Colgram-${{ env.UPSTREAM_TAG }}-Koliti.apk
             Colgram-${{ env.UPSTREAM_TAG }}-Koliti.apk.sha256
 
+  publish-release:
+    name: Publish Dual-APK GitHub Release
+    needs: [build-main, build-koliti]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_TAG: ${{ needs.build-main.outputs.upstream_tag }}
+      MAIN_SHA256: ${{ needs.build-main.outputs.main_sha256 }}
+      KOLITI_SHA256: ${{ needs.build-koliti.outputs.koliti_sha256 }}
+    steps:
+      - name: Checkout Companion Media
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            docs/media/colgram-release.mp4
+          sparse-checkout-cone-mode: false
+
+      - name: Download Main APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Colgram-Main-APK
+
+      - name: Download Koliti APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Colgram-Koliti-APK
+
+      - name: Generate Combined SHA-256 Manifest
+        run: |
+          set -euo pipefail
+          MAIN_APK="Colgram-${UPSTREAM_TAG}.apk"
+          KOLITI_APK="Colgram-${UPSTREAM_TAG}-Koliti.apk"
+          cat "${MAIN_APK}.sha256" "${KOLITI_APK}.sha256" > SHA256SUMS.txt
+          echo "::notice title=Main APK SHA-256::$MAIN_SHA256"
+          echo "::notice title=Koliti APK SHA-256::$KOLITI_SHA256"
+
+      - name: Upload SHA256SUMS Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: Colgram-SHA256SUMS
+          path: SHA256SUMS.txt
+
       - name: Publish Dual-APK GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_LABEL: ${{ inputs.release_label }}
-          MAIN_SHA256: ${{ steps.apk_sha.outputs.main_sha256 }}
-          KOLITI_SHA256: ${{ steps.apk_sha.outputs.koliti_sha256 }}
         run: |
           set -euo pipefail
-          TAG="${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-ci{1}', env.UPSTREAM_TAG, github.run_number) }}"
+          TAG="${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-ci{1}', needs.build-main.outputs.upstream_tag, github.run_number) }}"
           TITLE="Colgram ${UPSTREAM_TAG} (Build ${{ github.run_number }})"
           if [ -n "$RELEASE_LABEL" ]; then
             TITLE="$TITLE — $RELEASE_LABEL"

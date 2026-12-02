@@ -2182,7 +2182,7 @@ public class ColgramTempMailActivity extends BaseFragment {
         listView = new RecyclerListView(context);
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);
+        ColgramMenuChrome.setupTelegramSectionsList(listView);
         frameLayout.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         listAdapter = new ListAdapter(context);
@@ -2297,22 +2297,19 @@ public class ColgramTempMailActivity extends BaseFragment {
             switch (viewType) {
                 case 10:
                     view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 case 0:
                     view = new HeaderCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 1:
                     view = new TextCheckCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 2:
                     view = new TextSettingsCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 4:
                     view = new TextDetailSettingsCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 3:
                 default:
@@ -2419,9 +2416,6 @@ public class ColgramTempMailActivity extends BaseFragment {
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> list = new ArrayList<>();
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR,
-                new Class[]{HeaderCell.class, TextCheckCell.class, TextSettingsCell.class, TextDetailSettingsCell.class},
-                null, null, null, Theme.key_windowBackgroundWhite));
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
@@ -2452,8 +2446,6 @@ public class ColgramTempMailActivity extends BaseFragment {
                 new Class[]{TextDetailSettingsCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlackText));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextDetailSettingsCell.class}, new String[]{"valueTextView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText2));
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER,
-                new Class[]{ShadowSectionCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,

@@ -1774,7 +1774,15 @@ public class ColgramBotSync {
                             }
                         }
 
-                        Thread.sleep(ColgramUiBridge.isAppInForeground() ? 300L : 1500L);
+                        if (ColgramUiBridge.isAppInForeground()) {
+                            Thread.sleep(300L);
+                        } else {
+                            long bgSleepMs = 1500L * Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
+                            if (!ColgramPowerGuard.isScreenInteractive(appContext)) {
+                                bgSleepMs = Math.max(bgSleepMs, 5_000L);
+                            }
+                            Thread.sleep(bgSleepMs);
+                        }
 
                     } catch (InterruptedException e) {
                         break;

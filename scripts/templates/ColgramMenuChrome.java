@@ -174,10 +174,40 @@ public final class ColgramMenuChrome {
         return sv;
     }
 
-    /** Adds crisp subtle vertical rise on RecyclerListView entrance without ever dimming item alpha. */
+    /**
+     * Configures a RecyclerListView to match Telegram 12.x's native inset rounded section cards,
+     * tuned 120Hz DefaultItemAnimator, and one-shot entrance choreography.
+     */
+    public static void setupTelegramSectionsList(RecyclerListView listView) {
+        if (listView == null) return;
+        listView.setSections();
+        RecyclerView.ItemAnimator animator = listView.getItemAnimator();
+        if (animator instanceof androidx.recyclerview.widget.DefaultItemAnimator) {
+            androidx.recyclerview.widget.DefaultItemAnimator def = (androidx.recyclerview.widget.DefaultItemAnimator) animator;
+            def.setDelayAnimations(false);
+            def.setSupportsChangeAnimations(false);
+            def.setMoveDuration(240L);
+            def.setAddDuration(220L);
+            def.setRemoveDuration(180L);
+            def.setTranslationInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+        }
+        attachDynamicListAnimations(listView);
+    }
+
+    /** Adds one-shot 120Hz staggered entrance choreography without ever dimming alpha or causing scroll jitter. */
     public static void attachDynamicListAnimations(RecyclerListView listView) {
         if (listView == null || Boolean.TRUE.equals(listView.getTag(0x636f6c02))) return;
         listView.setTag(0x636f6c02, Boolean.TRUE);
+        final boolean[] entranceDone = new boolean[]{false};
+        final boolean[] finishScheduled = new boolean[]{false};
+        listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(@NonNull RecyclerView recyclerView, int newState) {
+                if (newState != RecyclerView.SCROLL_STATE_IDLE) {
+                    entranceDone[0] = true;
+                }
+            }
+        });
         listView.addOnChildAttachStateChangeListener(new RecyclerView.OnChildAttachStateChangeListener() {
             private int lastAnimatedPos = -1;
 
@@ -186,28 +216,44 @@ public final class ColgramMenuChrome {
                 view.animate().cancel();
                 final float targetAlpha = (view.getAlpha() > 0f && view.getAlpha() < 1f) ? view.getAlpha() : 1f;
                 view.setAlpha(targetAlpha);
-                view.setScaleX(1f);
-                view.setScaleY(1f);
                 view.setTranslationX(0f);
-                if (view instanceof HeroBannerCell || !listView.isShown()) {
+                boolean animOk = !entranceDone[0]
+                        && ValueAnimator.areAnimatorsEnabled()
+                        && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(listView.getContext());
+                if (!animOk || view instanceof HeroBannerCell || !listView.isShown()) {
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
                     view.setTranslationY(0f);
                     return;
                 }
                 int pos = listView.getChildAdapterPosition(view);
-                if (pos > lastAnimatedPos && pos < 10) {
+                if (pos > lastAnimatedPos && pos >= 0 && pos < 10) {
                     lastAnimatedPos = pos;
-                    view.setTranslationY(dp(4));
+                    if (!finishScheduled[0]) {
+                        finishScheduled[0] = true;
+                        listView.postDelayed(() -> entranceDone[0] = true, 420L);
+                    }
+                    long delay = Math.min(pos * 18L, 120L);
+                    view.setTranslationY(dp(16));
+                    view.setScaleX(0.985f);
+                    view.setScaleY(0.985f);
                     view.animate()
                             .translationY(0f)
-                            .setDuration(140L)
-                            .setStartDelay(0L)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(260L)
+                            .setStartDelay(delay)
                             .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
                             .withEndAction(() -> {
                                 view.setAlpha(targetAlpha);
                                 view.setTranslationY(0f);
+                                view.setScaleX(1f);
+                                view.setScaleY(1f);
                             })
                             .start();
                 } else {
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
                     view.setTranslationY(0f);
                 }
             }
@@ -245,7 +291,7 @@ public final class ColgramMenuChrome {
     }
 
     private static final DecelerateInterpolator SPRING_PRESS_INTERP = new DecelerateInterpolator();
-    private static final OvershootInterpolator SPRING_RELEASE_INTERP = new OvershootInterpolator(1.35f);
+    private static final OvershootInterpolator SPRING_RELEASE_INTERP = new OvershootInterpolator(1.05f);
 
     public static void attachSpringPress(View target) {
         if (target == null || Boolean.TRUE.equals(target.getTag(0x636f6c01))) return;
@@ -264,10 +310,13 @@ public final class ColgramMenuChrome {
 
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
+                if (!ValueAnimator.areAnimatorsEnabled()) {
+                    return false;
+                }
                 int action = ev.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
                     springCancelledByMove = false;
-                    v.animate().scaleX(0.965f).scaleY(0.965f).setDuration(85L)
+                    v.animate().scaleX(0.972f).scaleY(0.972f).setDuration(90L)
                             .setInterpolator(SPRING_PRESS_INTERP).start();
                 } else if (action == MotionEvent.ACTION_MOVE) {
                     if (!springCancelledByMove) {
@@ -282,7 +331,7 @@ public final class ColgramMenuChrome {
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     if (!springCancelledByMove) {
                         springCancelledByMove = true;
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(220L)
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(240L)
                                 .setInterpolator(SPRING_RELEASE_INTERP).start();
                     }
                 }
@@ -314,7 +363,9 @@ public final class ColgramMenuChrome {
 
         private void syncAnim() {
             boolean run = isAttachedToWindow() && getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE
-                    && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused;
+                    && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext())
+                    && ValueAnimator.areAnimatorsEnabled();
             if (run && anim == null) {
                 anim = ValueAnimator.ofFloat(0f, (float) (Math.PI * 2.0));
                 anim.setDuration(980L);
@@ -394,7 +445,8 @@ public final class ColgramMenuChrome {
         private final TextView titleView;
         private final TextView subtitleView;
         private final TextView statusPill;
-        private final TextView metaLine;
+        private final HorizontalScrollView chipsScroll;
+        private final LinearLayout chipsRow;
         private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint waveCrestPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -433,6 +485,7 @@ public final class ColgramMenuChrome {
 
         public HeroBannerCell(Context context) {
             super(context);
+            setTag(RecyclerListView.TAG_NOT_SECTION);
             setLayoutParams(new RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT,
                     RecyclerView.LayoutParams.WRAP_CONTENT
@@ -461,15 +514,15 @@ public final class ColgramMenuChrome {
                         cachedGlowH = h;
                         cachedGlowAccent = effAccent;
                         cachedGlowDark = dark;
-                        int glowCenter = withAlpha(effAccent, dark ? 0x2C : 0x18);
+                        int glowCenter = withAlpha(effAccent, dark ? 0x22 : 0x12);
                         cachedGlow = new android.graphics.RadialGradient(
-                                dp(38), dp(34), Math.max(dp(130), w * 0.48f),
+                                dp(40), dp(36), Math.max(dp(135), w * 0.46f),
                                 new int[]{glowCenter, 0x00000000},
                                 new float[]{0f, 1f},
                                 Shader.TileMode.CLAMP
                         );
                         glowPaint.setShader(cachedGlow);
-                        int sheenMid = dark ? 0x16FFFFFF : 0x24FFFFFF;
+                        int sheenMid = dark ? 0x10FFFFFF : 0x1CFFFFFF;
                         cachedSheen = new LinearGradient(
                                 -w * 0.22f, 0, w * 0.22f, h * 0.6f,
                                 new int[]{0x00FFFFFF, sheenMid, 0x00FFFFFF},
@@ -496,7 +549,7 @@ public final class ColgramMenuChrome {
                         int steps = 28;
                         for (int layer = 0; layer < 2; layer++) {
                             float baseY = h - dp(layer == 0 ? 13f : 8f);
-                            float amp = dp(layer == 0 ? 3.8f : 2.6f);
+                            float amp = dp(layer == 0 ? 3.4f : 2.2f);
                             float phase = t + layer * 1.85f;
                             android.graphics.Path wp = cachedWavePaths[layer];
                             android.graphics.Path cp = cachedCrestPaths[layer];
@@ -534,11 +587,11 @@ public final class ColgramMenuChrome {
                     }
 
                     for (int layer = 0; layer < 2; layer++) {
-                        int wAlpha = dark ? (layer == 0 ? 0x18 : 0x22) : (layer == 0 ? 0x10 : 0x16);
+                        int wAlpha = dark ? (layer == 0 ? 0x10 : 0x16) : (layer == 0 ? 0x0A : 0x0E);
                         wavePaint.setColor(withAlpha(layer == 0 ? effAccent : lighten(effAccent, 0.20f), wAlpha));
                         canvas.drawPath(cachedWavePaths[layer], wavePaint);
 
-                        waveCrestPaint.setColor(withAlpha(lighten(effAccent, 0.30f), dark ? 0x3C : 0x28));
+                        waveCrestPaint.setColor(withAlpha(lighten(effAccent, 0.28f), dark ? 0x26 : 0x1A));
                         canvas.drawPath(cachedCrestPaths[layer], waveCrestPaint);
                     }
 
@@ -551,7 +604,7 @@ public final class ColgramMenuChrome {
                     if (rippleProgress < 1f && rippleX >= 0f) {
                         float maxR = Math.max(w, h) * 0.75f;
                         float curR = maxR * rippleProgress;
-                        int ra = Math.round((1f - rippleProgress) * (dark ? 110f : 75f));
+                        int ra = Math.round((1f - rippleProgress) * (dark ? 96f : 64f));
                         ripplePaint.setColor(withAlpha(lighten(effAccent, 0.3f), ra));
                         canvas.drawCircle(rippleX, rippleY, curR, ripplePaint);
                     }
@@ -566,7 +619,7 @@ public final class ColgramMenuChrome {
             card.setClipToOutline(true);
             card.setWillNotDraw(false);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(16), dp(14), dp(16), dp(15));
+            card.setPadding(dp(16), dp(15), dp(16), dp(14));
             card.setOnTouchListener((v, ev) -> {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     triggerRipple(ev.getX(), ev.getY());
@@ -584,41 +637,43 @@ public final class ColgramMenuChrome {
             badgeIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             badgeIcon.setPadding(dp(9), dp(9), dp(9), dp(9));
             badgeIcon.setColorFilter(Color.WHITE);
-            badgeIcon.setOnClickListener(ColgramEasterEggs::onHeroBadgeTap);
-            attachSpringPress(badgeIcon);
-            topRow.addView(badgeIcon, LayoutHelper.createLinear(40, 40, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
+            topRow.addView(badgeIcon, LayoutHelper.createLinear(42, 42, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
 
             LinearLayout textCol = new LinearLayout(context);
             textCol.setOrientation(LinearLayout.VERTICAL);
             topRow.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
             titleView = new TextView(context);
-            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f);
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16.5f);
             titleView.setTypeface(AndroidUtilities.bold());
             titleView.setMaxLines(2);
             titleView.setEllipsize(TextUtils.TruncateAt.END);
             textCol.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             subtitleView = new TextView(context);
-            subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
-            subtitleView.setMaxLines(3);
+            subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+            subtitleView.setMaxLines(2);
             subtitleView.setEllipsize(TextUtils.TruncateAt.END);
             textCol.addView(subtitleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
             statusPill = new TextView(context);
-            statusPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
+            statusPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
             statusPill.setTypeface(AndroidUtilities.bold());
-            statusPill.setPadding(dp(8), dp(4), dp(8), dp(4));
+            statusPill.setPadding(dp(10), dp(4), dp(10), dp(4));
             statusPill.setMaxLines(1);
-            statusPill.setMaxWidth(dp(128));
+            statusPill.setMaxWidth(dp(136));
             statusPill.setEllipsize(TextUtils.TruncateAt.END);
             topRow.addView(statusPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
 
-            metaLine = new TextView(context);
-            metaLine.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
-            metaLine.setMaxLines(2);
-            metaLine.setEllipsize(TextUtils.TruncateAt.END);
-            card.addView(metaLine, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 10, 0, 0));
+            chipsScroll = new HorizontalScrollView(context);
+            chipsScroll.setHorizontalScrollBarEnabled(false);
+            chipsScroll.setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
+            chipsScroll.setClipToPadding(false);
+            chipsRow = new LinearLayout(context);
+            chipsRow.setOrientation(LinearLayout.HORIZONTAL);
+            chipsRow.setGravity(Gravity.CENTER_VERTICAL);
+            chipsScroll.addView(chipsRow, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            card.addView(chipsScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 11, 0, 0));
         }
 
         @Override
@@ -709,52 +764,26 @@ public final class ColgramMenuChrome {
             boolean dark = Theme.isCurrentThemeDark();
             boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
             int effectiveAccent = cyber ? 0xFFFF3344 : accentColor;
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
+            setBackgroundColor(Color.TRANSPARENT);
 
-            int surfaceCol;
-            int strokeCol;
-            int titleCol;
-            int subCol;
-            int pillBgCol;
-            int pillStrokeCol;
-            int pillTextCol;
-            int metaCol;
-
-            if (cyber) {
-                surfaceCol = 0xFF14161D;
-                strokeCol = 0x1FFFFFFF;
-                titleCol = 0xFFF8FAFC;
-                subCol = 0xFF9EA6B8;
-                pillBgCol = withAlpha(effectiveAccent, 0x24);
-                pillStrokeCol = withAlpha(effectiveAccent, 0x55);
-                pillTextCol = 0xFFFFB4BE;
-                metaCol = 0xFF8C95A8;
-            } else if (dark) {
-                surfaceCol = ColgramAeroStyler.Palette.resolve().cardSurface;
-                strokeCol = 0x1CFFFFFF;
-                titleCol = 0xFFF3F6FC;
-                subCol = 0xFF9AA5BA;
-                pillBgCol = withAlpha(effectiveAccent, 0x24);
-                pillStrokeCol = withAlpha(effectiveAccent, 0x4E);
-                pillTextCol = lighten(effectiveAccent, 0.35f);
-                metaCol = 0xFF8B97AD;
-            } else {
-                surfaceCol = 0xFFFFFFFF;
-                strokeCol = 0x160F172A;
-                titleCol = 0xFF0F172A;
-                subCol = 0xFF526075;
-                pillBgCol = withAlpha(effectiveAccent, 0x14);
-                pillStrokeCol = withAlpha(effectiveAccent, 0x38);
-                pillTextCol = darken(effectiveAccent, 0.16f);
-                metaCol = 0xFF64748B;
-            }
+            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+            int surfaceCol = pal.cardSurface;
+            int strokeCol = withAlpha(effectiveAccent, dark ? 0x3A : 0x26);
+            int titleCol = pal.textPrimary;
+            int subCol = pal.textSecondary;
+            int pillBgCol = withAlpha(effectiveAccent, dark ? 0x24 : 0x14);
+            int pillStrokeCol = withAlpha(effectiveAccent, dark ? 0x52 : 0x38);
+            int pillTextCol = cyber ? 0xFFFFB4BE : (dark ? lighten(effectiveAccent, 0.35f) : darken(effectiveAccent, 0.16f));
+            int chipBgCol = pal.chipSurface;
+            int chipStrokeCol = pal.borderSubtle;
+            int chipTextCol = pal.textSecondary;
 
             titleCol = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurface(
                     titleCol, surfaceCol, 0xFFF8FAFC, 0xFF0F172A, 7.0);
             subCol = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurface(
                     subCol, surfaceCol, 0xFFDCE4F0, 0xFF2C3542, 4.5);
-            metaCol = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurface(
-                    metaCol, surfaceCol, 0xFFD0DAE8, 0xFF334155, 4.5);
+            chipTextCol = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurface(
+                    chipTextCol, chipBgCol, 0xFFD0DAE8, 0xFF334155, 4.5);
             int pillEffectiveBg = org.colgram.core.ColgramThemePolicy.compositeOver(pillBgCol, surfaceCol);
             pillTextCol = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
                     pillTextCol, pillEffectiveBg, 0xFFF8FAFC, 0xFF14181E, 4.5);
@@ -762,7 +791,7 @@ public final class ColgramMenuChrome {
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(surfaceCol);
             bg.setCornerRadius(dp(16));
-            bg.setStroke(Math.max(1, dp(0.75f)), strokeCol);
+            bg.setStroke(Math.max(1, dp(1.0f)), strokeCol);
             card.setBackground(bg);
 
             int effectiveIconRes = (!ColgramBuildFlags.KOLITI_ENABLED
@@ -776,7 +805,7 @@ public final class ColgramMenuChrome {
                     GradientDrawable.Orientation.TL_BR,
                     new int[]{lighten(effectiveAccent, 0.08f), darken(effectiveAccent, 0.18f)}
             );
-            badgeBg.setCornerRadius(dp(fullColorAsset ? 20 : 11));
+            badgeBg.setCornerRadius(dp(fullColorAsset ? 21 : 12));
             badgeIcon.setBackground(badgeBg);
             if (fullColorAsset) {
                 badgeIcon.clearColorFilter();
@@ -785,7 +814,7 @@ public final class ColgramMenuChrome {
             } else {
                 badgeIcon.setColorFilter(org.colgram.core.ColgramThemePolicy.contrastInkOn(effectiveAccent));
                 badgeIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                badgeIcon.setPadding(dp(9), dp(9), dp(9), dp(9));
+                badgeIcon.setPadding(dp(9.5f), dp(9.5f), dp(9.5f), dp(9.5f));
             }
             badgeIcon.setImageResource(effectiveIconRes);
 
@@ -808,22 +837,32 @@ public final class ColgramMenuChrome {
                 statusPill.setVisibility(VISIBLE);
             }
 
-            StringBuilder meta = new StringBuilder();
+            chipsRow.removeAllViews();
+            int chipCount = 0;
             if (chips != null) {
                 for (String c : chips) {
-                    if (!TextUtils.isEmpty(c)) {
-                        if (meta.length() > 0) meta.append(" · ");
-                        meta.append(c);
-                    }
+                    if (TextUtils.isEmpty(c)) continue;
+                    TextView chip = new TextView(getContext());
+                    chip.setText(c);
+                    chip.setTextColor(chipTextCol);
+                    chip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+                    chip.setTypeface(AndroidUtilities.bold());
+                    chip.setSingleLine(true);
+                    chip.setGravity(Gravity.CENTER);
+                    chip.setMinHeight(dp(28));
+                    chip.setPadding(dp(10), dp(4), dp(10), dp(4));
+                    GradientDrawable chipBg = new GradientDrawable();
+                    chipBg.setCornerRadius(dp(999));
+                    chipBg.setColor(chipBgCol);
+                    chipBg.setStroke(Math.max(1, dp(0.75f)), chipStrokeCol);
+                    chip.setBackground(chipBg);
+                    chipsRow.addView(chip, LayoutHelper.createLinear(
+                            LayoutHelper.WRAP_CONTENT, 28, Gravity.CENTER_VERTICAL,
+                            chipCount == 0 ? 0 : 6, 0, 0, 0));
+                    chipCount++;
                 }
             }
-            if (meta.length() == 0) {
-                metaLine.setVisibility(GONE);
-            } else {
-                metaLine.setTextColor(metaCol);
-                metaLine.setText(meta.toString());
-                metaLine.setVisibility(VISIBLE);
-            }
+            chipsScroll.setVisibility(chipCount == 0 ? GONE : VISIBLE);
             cachedGlowAccent = 0; // refresh subtle radial tint cleanly
             card.invalidate();
         }

@@ -1726,7 +1726,7 @@ public class ColgramHookHandler {
         });
     }
 
-    /** Creates an offline <=720px WebP micro-preview ONLY from an already-loaded local image file. */
+    /** Creates an offline <=480px WebP micro-preview ONLY from an already-loaded local image file. */
     public static void captureLazyShadowPhotoPreviewFromLoadedFile(long dialogId, int messageId,
                                                                    long senderId, int dateSec,
                                                                    long origSize, String metaJson,
@@ -1751,7 +1751,7 @@ public class ColgramHookHandler {
                     File tmp = new File(dir, did + "_" + mid + ".webp.cgtmp");
                     try {
                         ColgramStorageOptimizer.ImageTranscoder transcoder =
-                                ColgramUnlimitedMemory.createWebpTranscoder(72, 720);
+                                ColgramUnlimitedMemory.createWebpTranscoder(65, 480);
                         boolean ok = transcoder.transcode(src, tmp, ColgramStorageOptimizer.PRESET_BALANCED);
                         if (ok && tmp.isFile() && tmp.length() > 256L) {
                             ColgramStorageOptimizer.atomicReplaceFile(tmp, dest);
@@ -1802,6 +1802,10 @@ public class ColgramHookHandler {
     public static void notifyMediaFileLoaded(File file) {
         if (appContext == null || file == null) return;
         ColgramStorageCapEnforcer.onFileWritten(appContext, file, file.isFile() ? file.length() : 0L);
+    }
+
+    public static void notifyMediaFileDirty() {
+        ColgramStorageCapEnforcer.markDiskDirty();
     }
 
     public static void notifyMediaFileDeleted(File file, long sizeBytes) {

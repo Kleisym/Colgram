@@ -411,11 +411,47 @@ public final class ColgramUiKit {
         b.setApplyBottomPadding(false);
         b.setCustomView(root);
         BottomSheet sheet = b.create();
+        sheet.openInterpolator = CubicBezierInterpolator.EASE_OUT_QUINT;
+        sheet.openDuration = 300;
         ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
         if (secureWindow && sheet.getWindow() != null) {
             sheet.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
+        root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(@NonNull View v) {
+                if (Boolean.TRUE.equals(v.getTag(0x636f6c1a))) return;
+                v.setTag(0x636f6c1a, Boolean.TRUE);
+                if (!ValueAnimator.areAnimatorsEnabled()
+                        || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(v.getContext())) {
+                    return;
+                }
+                int count = Math.min(root.getChildCount(), 7);
+                for (int i = 1; i < count; i++) {
+                    View ch = root.getChildAt(i);
+                    if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
+                    ch.setTranslationY(dp(14));
+                    ch.animate()
+                            .translationY(0f)
+                            .setDuration(220L)
+                            .setStartDelay((i - 1) * 22L)
+                            .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
+                            .start();
+                }
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(@NonNull View v) {
+                for (int i = 0; i < root.getChildCount(); i++) {
+                    View ch = root.getChildAt(i);
+                    if (ch != null) {
+                        ch.animate().cancel();
+                        ch.setTranslationY(0f);
+                    }
+                }
+            }
+        });
         return sheet;
     }
 
@@ -1315,7 +1351,9 @@ public final class ColgramUiKit {
                     && isAttachedToWindow()
                     && getVisibility() == VISIBLE
                     && getWindowVisibility() == VISIBLE
-                    && !ApplicationLoader.mainInterfacePaused;
+                    && !ApplicationLoader.mainInterfacePaused
+                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext())
+                    && ValueAnimator.areAnimatorsEnabled();
             if (shouldRun && shimmerAnim == null) {
                 shimmerAnim = ValueAnimator.ofFloat(0f, 1f);
                 shimmerAnim.setDuration(1100L);
@@ -2022,7 +2060,10 @@ public final class ColgramUiKit {
                             onClose.run();
                         }
                     } else if (swiping) {
-                        animate().translationX(0f).translationY(0f).alpha(1f).setDuration(160L).start();
+                        animate().translationX(0f).translationY(0f).alpha(1f)
+                                .setDuration(220L)
+                                .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
+                                .start();
                     }
                     swiping = false;
                     return true;
@@ -2075,6 +2116,7 @@ public final class ColgramUiKit {
 
         public LiveTelemetryCardView(@NonNull Context context) {
             super(context);
+            setTag(org.telegram.ui.Components.RecyclerListView.TAG_NOT_SECTION);
             setLayoutParams(new RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT,
                     RecyclerView.LayoutParams.WRAP_CONTENT
@@ -2142,6 +2184,7 @@ public final class ColgramUiKit {
         }
 
         public void bindTheme() {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT);
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
             ColgramMenuChrome.attachTactileFeedback(card, CARD_RADIUS_DP, pal.cardSurface, pal.borderSubtle,
                     withAlpha(pal.accentPrimary, pal.dark ? 0x26 : 0x16));
@@ -2217,7 +2260,8 @@ public final class ColgramUiKit {
             return isAttachedToWindow()
                     && getWindowVisibility() == VISIBLE
                     && getVisibility() == VISIBLE
-                    && !ApplicationLoader.mainInterfacePaused;
+                    && !ApplicationLoader.mainInterfacePaused
+                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext());
         }
 
         private void syncPolling() {
@@ -2243,6 +2287,12 @@ public final class ColgramUiKit {
         @Override
         protected void onWindowVisibilityChanged(int visibility) {
             super.onWindowVisibilityChanged(visibility);
+            syncPolling();
+        }
+
+        @Override
+        protected void onVisibilityChanged(@NonNull View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
             syncPolling();
         }
     }

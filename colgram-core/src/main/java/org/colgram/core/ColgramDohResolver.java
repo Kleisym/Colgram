@@ -571,6 +571,8 @@ public final class ColgramDohResolver {
     private static final Map<String, Long> swrLastRefreshAt = new ConcurrentHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger swrTriggerCount =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicLong dohEpoch =
+            new java.util.concurrent.atomic.AtomicLong(0L);
     private static volatile long lastCriticalPrefetchAt = 0L;
     /** Endpoints temporarily skipped after timeout/reset until their cooldown expires. */
     private static final Map<String, Long> cutUntil = new ConcurrentHashMap<>();
@@ -746,6 +748,21 @@ public final class ColgramDohResolver {
         lastResolver = null;
         lastWorkingEndpoint = null;
         lastIpv6CheckAt = 0L;
+        lastVpnIpv6CheckAt = 0L;
+    }
+
+    /** Flushes DNS/AAAA caches, inflight lookups, IPv6 probe caches, and health state on network change. */
+    public static void onNetworkChanged() {
+        dohEpoch.incrementAndGet();
+        cache.clear();
+        aaaaCache.clear();
+        for (java.util.concurrent.CompletableFuture<InetAddress[]> f : inflightLookups.values()) {
+            f.complete(null);
+        }
+        inflightLookups.clear();
+        cachedGlobalIpv6 = false;
+        cachedGlobalVpnIpv6 = false;
+        resetHealth();
     }
 
     public static String activeResolver() {
@@ -1406,15 +1423,21 @@ public final class ColgramDohResolver {
     }
 
     private static InetAddress[] cacheAndConvertRecords(String key, int qtype, String[] found) {
+        return cacheAndConvertRecords(key, qtype, found, dohEpoch.get());
+    }
+
+    private static InetAddress[] cacheAndConvertRecords(String key, int qtype, String[] found, long expectedEpoch) {
         long nowMs = System.currentTimeMillis();
         if (found != null && found.length > 0) {
             InetAddress[] addrs = toAddresses(found);
             if (addrs != null && addrs.length > 0) {
-                putCacheEntry(qtype == 28 ? aaaaCache : cache, key, addrs, nowMs);
+                if (expectedEpoch == dohEpoch.get()) {
+                    putCacheEntry(qtype == 28 ? aaaaCache : cache, key, addrs, nowMs);
+                }
                 return addrs;
             }
         }
-        if (qtype == 28) {
+        if (qtype == 28 && expectedEpoch == dohEpoch.get()) {
             putCacheEntry(aaaaCache, key, new InetAddress[0], nowMs);
         }
         return null;
@@ -1424,6 +1447,7 @@ public final class ColgramDohResolver {
                                                         boolean ignoreCut, int qtype,
                                                         SocketProtector protector,
                                                         ColgramNativeDesync.FdProtector fdProtector) {
+        final long startEpoch = dohEpoch.get();
         if (qtype == 28 && !ignoreCut) {
             InetAddress[] cached6 = getCachedEntry(aaaaCache, key, now);
             if (cached6 != null) {
@@ -1481,12 +1505,12 @@ public final class ColgramDohResolver {
                         String[] found = qtype == 28 ? parseRecords(reply, true) : parseARecords(reply);
                         if (found.length > 0) {
                             lastResolver = pinned.key();
-                            resolved = cacheAndConvertRecords(key, qtype, found);
+                            resolved = cacheAndConvertRecords(key, qtype, found, startEpoch);
                             if (resolved != null) return resolved;
                         }
                         // Valid empty AAAA answer on a healthy resolver
                         if (qtype == 28) {
-                            cacheAndConvertRecords(key, 28, null);
+                            cacheAndConvertRecords(key, 28, null, startEpoch);
                             return null;
                         }
                     }
@@ -1513,11 +1537,11 @@ public final class ColgramDohResolver {
                     if (ruWaveReply != null && ruWaveReply.length >= 12) {
                         String[] found = qtype == 28 ? parseRecords(ruWaveReply, true) : parseARecords(ruWaveReply);
                         if (found.length > 0) {
-                            resolved = cacheAndConvertRecords(key, qtype, found);
+                            resolved = cacheAndConvertRecords(key, qtype, found, startEpoch);
                             if (resolved != null) return resolved;
                         }
                         if (qtype == 28) {
-                            cacheAndConvertRecords(key, 28, null);
+                            cacheAndConvertRecords(key, 28, null, startEpoch);
                             return null;
                         }
                     }
@@ -1534,11 +1558,11 @@ public final class ColgramDohResolver {
                     if (ecsReply != null && ecsReply.length >= 12) {
                         String[] found = qtype == 28 ? parseRecords(ecsReply, true) : parseARecords(ecsReply);
                         if (found.length > 0) {
-                            resolved = cacheAndConvertRecords(key, qtype, found);
+                            resolved = cacheAndConvertRecords(key, qtype, found, startEpoch);
                             if (resolved != null) return resolved;
                         }
                         if (qtype == 28) {
-                            cacheAndConvertRecords(key, 28, null);
+                            cacheAndConvertRecords(key, 28, null, startEpoch);
                             return null;
                         }
                     }
@@ -1554,11 +1578,11 @@ public final class ColgramDohResolver {
                 if (reply != null && reply.length >= 12) {
                     String[] found = qtype == 28 ? parseRecords(reply, true) : parseARecords(reply);
                     if (found.length > 0) {
-                        resolved = cacheAndConvertRecords(key, qtype, found);
+                        resolved = cacheAndConvertRecords(key, qtype, found, startEpoch);
                         if (resolved != null) return resolved;
                     }
                     if (qtype == 28) {
-                        cacheAndConvertRecords(key, 28, null);
+                        cacheAndConvertRecords(key, 28, null, startEpoch);
                         return null;
                     }
                 }
@@ -1576,11 +1600,11 @@ public final class ColgramDohResolver {
                             if (found.length > 0) {
                                 lastResolver = ruDot.key();
                                 lastWorkingEndpoint = ruDot;
-                                resolved = cacheAndConvertRecords(key, qtype, found);
+                                resolved = cacheAndConvertRecords(key, qtype, found, startEpoch);
                                 if (resolved != null) return resolved;
                             }
                             if (qtype == 28) {
-                                cacheAndConvertRecords(key, 28, null);
+                                cacheAndConvertRecords(key, 28, null, startEpoch);
                                 return null;
                             }
                         }

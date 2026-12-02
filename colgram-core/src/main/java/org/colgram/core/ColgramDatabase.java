@@ -1159,6 +1159,30 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         }
     }
 
+    /** Clears local_path on evicted media_history files while preserving revision metadata rows. */
+    public void clearMediaRevisionLocalPaths(java.util.Collection<String> paths) {
+        if (paths == null || paths.isEmpty()) return;
+        SQLiteDatabase db = null;
+        boolean inTx = false;
+        try {
+            db = getWritableDatabase();
+            db.beginTransaction();
+            inTx = true;
+            ContentValues cv = new ContentValues();
+            cv.putNull(COL_MEDIA_PATH);
+            for (String p : paths) {
+                if (p == null || p.isEmpty()) continue;
+                db.update(TABLE_MEDIA, cv, COL_MEDIA_PATH + "=?", new String[]{p});
+            }
+            db.setTransactionSuccessful();
+        } catch (Throwable ignored) {
+        } finally {
+            if (db != null && inTx) {
+                try { db.endTransaction(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     /**
      * Retrieves all recorded previous revisions of an edited message in chronological order.
      */

@@ -235,7 +235,6 @@ public final class ColgramAiContextEngine {
         if (containsAny(l, "плагин", "маркетплейс")) return "OPEN_PLUGINS";
         if (containsAny(l, "синхрониз", "чаты бота", "обнови чаты")) return "SYNC_BOT";
         if (containsAny(l, "избран", "чат со мной")) return "OPEN_SAVED";
-        if (containsAny(l, "пасхал", "matrix", "матриц")) return "EASTER_EGG";
         if (containsAny(l, "настройк")) return "OPEN_SETTINGS";
         return "";
     }
@@ -252,7 +251,6 @@ public final class ColgramAiContextEngine {
             case "SYNC_BOT": return "Синхронизация чатов бота";
             case "OPEN_SAVED": return "Открываю Избранное";
             case "TOGGLE_THEME": return "Переключаю тему";
-            case "EASTER_EGG": return "Секретный режим";
             case "OPEN_SETTINGS": return "Настройки Colgram";
             default: return "Команда Colgram";
         }

@@ -486,7 +486,6 @@ public final class ColgramAiSheet {
         dotBg.setStroke(dp(1.5f), cBgTop);
         liveDot.setBackground(dotBg);
         avatarWrap.addView(liveDot, LayoutHelper.createFrame(11, 11, Gravity.BOTTOM | Gravity.END));
-        avatarWrap.setOnClickListener(ColgramEasterEggs::onHeroBadgeTap);
         header.addView(avatarWrap, LayoutHelper.createLinear(40, 40, 0, 0, 10, 0));
 
         LinearLayout titleCol = new LinearLayout(act);
@@ -1191,16 +1190,6 @@ public final class ColgramAiSheet {
         Activity act = parentFragment != null ? parentFragment.getParentActivity() : LaunchActivity.instance;
         if (act == null || query == null || query.trim().isEmpty()) return;
 
-        // Interactive secret easter egg commands (.cola, .кола, .горка, .пузыри, .fizz, .matrix, .koliti)
-        if (ColgramEasterEggs.tryHandleSecretCommand(query, parentFragment, sheet != null ? sheet.getContainer() : null)) {
-            if (preCreatedRow != null) {
-                messagesContainer.removeView(preCreatedRow);
-                setBusyUi(false);
-                setOrbState(ColgramAiOrbView.State.IDLE);
-            }
-            return;
-        }
-
         if (emptyStateView != null) {
             messagesContainer.removeView(emptyStateView);
             emptyStateView = null;
@@ -1490,7 +1479,7 @@ public final class ColgramAiSheet {
                 ColgramAiAgentTools.InstalledPluginResult installedPlugin = installedPluginHolder[0];
                 if (installedPlugin != null && installedPlugin.installed) {
                     String cmdHint = installedPlugin.command.isEmpty() ? "" : (" (команда ." + installedPlugin.command + ")");
-                    displayBody = "✅ Плагин «" + installedPlugin.displayName + "» (" + installedPlugin.fileName + ") создан и включён" + cmdHint + "!\n\n" + finalText;
+                    displayBody = "Плагин «" + installedPlugin.displayName + "» (" + installedPlugin.fileName + ") создан и включён" + cmdHint + ".\n\n" + finalText;
                 }
 
                 boolean autoInsertDraft = !directActionFired[0] && plan != null && plan.shouldDraftIntoInput
@@ -1498,7 +1487,7 @@ public final class ColgramAiSheet {
                         && displayBody != null && !displayBody.isEmpty() && displayBody.length() < 900;
                 if (autoInsertDraft) {
                     ColgramAiChatBridge.insertDraftIntoChat(chatActivity, displayBody, false);
-                    statusLine.setText("✓ Вставлено в поле ввода");
+                    statusLine.setText("Вставлено в поле ввода");
                     Toast.makeText(act, "Текст вставлен в поле ввода", Toast.LENGTH_SHORT).show();
                 } else {
                     statusLine.setText(ColgramAiEngine.getInstance().buildStatusSummary(act));
@@ -1517,7 +1506,7 @@ public final class ColgramAiSheet {
                             (usedClone, file, note) -> AndroidUtilities.runOnUIThread(() -> {
                                 updateVoiceOverPillUi(act);
                                 if (!busyGenerating && note != null && !note.isEmpty()) {
-                                    statusLine.setText("🔊 " + note);
+                                    statusLine.setText(note);
                                 }
                             }));
                 }
@@ -3587,17 +3576,17 @@ public final class ColgramAiSheet {
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(999));
         if (speaking) {
-            voiceOverPill.setText("🔊 Говорит… ⏹");
+            voiceOverPill.setText("Озвучка · Стоп");
             voiceOverPill.setTextColor(Color.WHITE);
             bg.setColor(ACCENT_EMERALD);
             bg.setStroke(dp(1), 0x8834D399);
         } else if (enabled) {
-            voiceOverPill.setText(cloneConfigured ? "🔊 Клон голоса" : "🔊 Озвучка");
+            voiceOverPill.setText(cloneConfigured ? "Клон голоса" : "Озвучка: ВКЛ");
             voiceOverPill.setTextColor(isDark ? 0xFF34D399 : 0xFF047857);
             bg.setColor(isDark ? 0x2210B981 : 0x1610B981);
             bg.setStroke(dp(1), 0x5510B981);
         } else {
-            voiceOverPill.setText("🔇 Озвучка");
+            voiceOverPill.setText("Озвучка: ВЫКЛ");
             voiceOverPill.setTextColor(cTextSecondary);
             bg.setColor(cChipBg);
             bg.setStroke(dp(1), cBorder);
@@ -3615,9 +3604,9 @@ public final class ColgramAiSheet {
         String genTok = extractRegexGroup(rawFooter, "gen\\s+([0-9]+)\\s*tok");
         String display;
         if (!tps.isEmpty() && !genTok.isEmpty()) {
-            display = "⚡ " + tps + " tok/s  ·  " + genTok + " tok  ·  ⓘ Инфо";
+            display = tps + " tok/s · " + genTok + " tok · Инфо";
         } else {
-            display = "✦ " + shorten(rawFooter.trim(), 40) + "  ·  ⓘ";
+            display = shorten(rawFooter.trim(), 40) + " · Инфо";
         }
         foot.setVisibility(View.VISIBLE);
         foot.setText(display);

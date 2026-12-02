@@ -36,7 +36,6 @@ TRACK3_UI_TEMPLATES = (
     "ColgramBotLoginBottomSheet.java",
     "ColgramQRLoginBottomSheet.java",
     "ColgramGlobalSearchView.java",
-    "ColgramEasterEggs.java",
     "ColgramNativeColemailerBridge.java",
     "ColgramCallRoutes.java",
     "ColgramBrowserRoutes.java",
@@ -97,7 +96,10 @@ class CustomUiContractsTest(unittest.TestCase):
         ):
             self.assertIn(token, kit, f"ColgramUiKit.java missing contract token: {token}")
 
-        for filename in ("ColgramUiKit.java", "ColgramEasterEggs.java"):
+        for removed in ("ColgramEasterEggs.java", "ColgramColaSlideView.java", "ColgramConfettiView.java"):
+            self.assertFalse((TEMPLATES / removed).exists(), f"{removed} should be deleted")
+
+        for filename in ("ColgramUiKit.java",):
             src = (TEMPLATES / filename).read_text(encoding="utf-8")
             for forbidden in (
                 "import org.colgram.core.ColgramAiConfig;",
@@ -133,20 +135,16 @@ class CustomUiContractsTest(unittest.TestCase):
         self.assertIn("setClipToOutline(true)", chrome)
         self.assertIn("cachedWavePaths", chrome)
         self.assertIn("cachedCrestPaths", chrome)
+        self.assertIn("setupTelegramSectionsList(", chrome)
         self.assertNotIn("canvas.clipPath(", chrome)
+        self.assertNotIn("ColgramEasterEggs", chrome)
 
         ai_sheet = (TEMPLATES / "ColgramAiSheet.java").read_text(encoding="utf-8")
         self.assertIn("onWindowVisibilityChanged", ai_sheet)
         self.assertIn("syncPulseAnimators", ai_sheet)
         self.assertIn("ApplicationLoader.mainInterfacePaused", ai_sheet)
         self.assertIn("ColgramPowerGuard.isPowerSaveMode", ai_sheet)
-
-        eggs = (TEMPLATES / "ColgramEasterEggs.java").read_text(encoding="utf-8")
-        self.assertIn("onWindowVisibilityChanged", eggs)
-        self.assertIn("cachedGrad", eggs)
-        self.assertIn("GLYPH_STRS", eggs)
-        self.assertIn("applyFlagshipSheetChrome", eggs)
-        self.assertNotIn("setShadowLayer(", eggs)
+        self.assertNotIn("ColgramEasterEggs", ai_sheet)
 
     def test_apply_patches_registers_uikit_and_ui_upgrades(self):
         ap = (SCRIPTS / "apply-patches.py").read_text(encoding="utf-8")

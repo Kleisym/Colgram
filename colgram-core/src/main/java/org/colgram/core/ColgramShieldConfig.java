@@ -22,8 +22,9 @@ public final class ColgramShieldConfig {
     private static final String KEY_ANTIPING_STRANGERS_BIG_GROUPS = "anti_ping_strangers_big_groups";
     private static final String KEY_COLLAPSE_SPAM_PINGS = "collapse_spam_pings_enabled";
     private static final String KEY_AUTOCLEAR_SERVER_MENTIONS = "anti_ping_auto_clear_server_mentions";
+    private static final String KEY_SHIELD_SINGULAR_V5_MIGRATED = "colgram_shield_singular_v5_migrated";
 
-    public static final int DEFAULT_STORAGE_HARD_CAP_MB = 1024;
+    public static final int DEFAULT_STORAGE_HARD_CAP_MB = 512;
     public static final int DEFAULT_AUTODOWNLOAD_MOBILE_MB = 15;
     public static final int DEFAULT_AUTODOWNLOAD_WIFI_MB = 50;
 
@@ -32,6 +33,7 @@ public final class ColgramShieldConfig {
 
     private static volatile int storageHardCapMb = DEFAULT_STORAGE_HARD_CAP_MB;
     private static volatile boolean storageCapEnabled = true;
+    private static volatile boolean needsInitialSingularVacuum = false;
     private static volatile boolean infiniteVirtualStorageEnabled = true;
     private static volatile boolean lazyShadowVaultEnabled = true;
     private static volatile boolean malwareDownloadShieldEnabled = true;
@@ -257,17 +259,47 @@ public final class ColgramShieldConfig {
         }
     }
 
-    /** Preserves ci183 explicit Unlimited Memory opt-in across upgrade to v4 hard-cap defaults. */
+    /** One-time v5 Singular Storage rescue migration: enforces 512 MB cap unless explicitly uncapped after v5. */
     public static void applyStorageCapMigration(Context appCtx, SharedPreferences sp) {
-        if (sp == null || sp.contains(KEY_STORAGE_CAP_ENABLED)) return;
+        if (sp == null) return;
         try {
             if (appCtx != null) {
                 ColgramConfig.init(appCtx);
             }
-            if (ColgramConfig.wasPreV4UnlimitedOptIn() || ColgramConfig.isUnlimitedMemoryEnabled()) {
-                sp.edit().putBoolean(KEY_STORAGE_CAP_ENABLED, false).apply();
+            if (!sp.getBoolean(KEY_SHIELD_SINGULAR_V5_MIGRATED, false)) {
+                boolean explicitUncappedV5 = ColgramConfig.isExplicitUncappedLocalV5();
+                boolean preV4Unlimited = ColgramConfig.wasPreV4UnlimitedOptIn();
+                boolean prevCapDisabled = sp.contains(KEY_STORAGE_CAP_ENABLED)
+                        && !sp.getBoolean(KEY_STORAGE_CAP_ENABLED, true);
+                int prevMb = sp.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                SharedPreferences.Editor ed = sp.edit()
+                        .putBoolean(KEY_SHIELD_SINGULAR_V5_MIGRATED, true);
+                if (!explicitUncappedV5) {
+                    boolean legacyUncapped = prevCapDisabled || preV4Unlimited
+                            || ColgramConfig.isUnlimitedMemoryEnabled();
+                    if (legacyUncapped) {
+                        ed.putBoolean(KEY_STORAGE_CAP_ENABLED, true);
+                        ed.putInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                        needsInitialSingularVacuum = true;
+                    } else if (!sp.contains(KEY_STORAGE_CAP_ENABLED)) {
+                        ed.putBoolean(KEY_STORAGE_CAP_ENABLED, true);
+                        if (!sp.contains(KEY_STORAGE_HARD_CAP_MB) || prevMb <= 0) {
+                            ed.putInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                        }
+                    } else if (prevMb <= 0) {
+                        ed.putInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                    }
+                }
+                ed.apply();
             }
         } catch (Throwable ignored) {}
+    }
+
+    public static boolean consumeNeedsInitialSingularVacuum() {
+        boolean shieldNeed = needsInitialSingularVacuum;
+        needsInitialSingularVacuum = false;
+        boolean cfgNeed = ColgramConfig.consumeSingularStorageV5InitialVacuumNeeded();
+        return shieldNeed || cfgNeed;
     }
 
     /** Pure-JVM test helper executing storage cap upgrade migration and loading volatile caches. */
@@ -283,6 +315,7 @@ public final class ColgramShieldConfig {
         prefs = null;
         storageHardCapMb = DEFAULT_STORAGE_HARD_CAP_MB;
         storageCapEnabled = true;
+        needsInitialSingularVacuum = false;
         infiniteVirtualStorageEnabled = true;
         lazyShadowVaultEnabled = true;
         malwareDownloadShieldEnabled = true;

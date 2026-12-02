@@ -669,6 +669,7 @@ public class ColgramForegroundService extends Service {
     /** Schedules a lightweight Doze-proof 3-minute AlarmManager keepalive pulse via ColgramBootReceiver. */
     public static void scheduleDozeKeepalive(Context context) {
         if (context == null || !ColgramConfig.isAlwaysBackgroundEnabled()) return;
+        if (!hasConfiguredBotTokens() && !ColgramDpiBypass.isStrictL3WhitelistDetected()) return;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         try {
             android.app.AlarmManager am = (android.app.AlarmManager) app.getSystemService(Context.ALARM_SERVICE);

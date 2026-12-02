@@ -144,9 +144,11 @@ public class ColgramBootJobService extends JobService {
             ColgramConfig.init(app);
             boolean localHealthy = ColgramDpiBypass.isBound()
                     && !ColgramDpiBypass.isStrictL3WhitelistDetected();
+            boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(app);
             boolean canSkipInBackground = !ColgramUiBridge.isAppInForeground()
                     && !ColgramForegroundService.hasConfiguredBotTokens()
-                    && (ColgramDpiBypass.hasRecentRxWithin(180_000L)
+                    && (!screenInteractive
+                        || ColgramDpiBypass.hasRecentRxWithin(180_000L)
                         || ColgramProxyManager.isTelegramConnected()
                         || localHealthy);
             if (canSkipInBackground) {

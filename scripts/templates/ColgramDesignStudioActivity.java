@@ -235,7 +235,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
         listView = new RecyclerListView(context);
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);
+        ColgramMenuChrome.setupTelegramSectionsList(listView);
         adapter = new ListAdapter(context);
         listView.setAdapter(adapter);
         listView.setOnItemClickListener(this::handleClick);
@@ -315,10 +315,10 @@ public class ColgramDesignStudioActivity extends BaseFragment {
 
         if (position == cardStyleRow) {
             final String[] items = {
-                    "Стеклянные карточки (Cyber Glass)",
-                    "Неоновая акцентная обводка",
+                    "Полупрозрачные карточки",
+                    "Акцентная рамка",
                     "Классический плоский список",
-                    "Мягкие скруглённые капсулы"
+                    "Мягкие капсулы"
             };
             ColgramUiKit.showChoiceSheet(
                     getParentActivity(), getResourceProvider(), R.drawable.msg_customize,
@@ -331,14 +331,14 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             );
         } else if (position == neonIntensityRow) {
             final String[] items = {
-                    "Выключено (строгий минимализм)",
-                    "Нежное свечение (55%)",
+                    "Выключено",
+                    "Мягкая (55%)",
                     "Стандарт (100%)",
-                    "Максимум (140%)"
+                    "Яркая (140%)"
             };
             ColgramUiKit.showChoiceSheet(
                     getParentActivity(), getResourceProvider(), R.drawable.msg_theme,
-                    "Интенсивность неоновых акцентов", null, items, ColgramDesignConfig.getNeonIntensity(),
+                    "Насыщенность акцентов", null, items, ColgramDesignConfig.getNeonIntensity(),
                     which -> {
                         if (isFinishing() || which < 0) return;
                         ColgramDesignConfig.setNeonIntensity(which);
@@ -353,8 +353,8 @@ public class ColgramDesignStudioActivity extends BaseFragment {
         } else if (position == quickBarPlacementRow) {
             final String[] items = {
                     "Полоса под строкой поиска (сворачивается при скролле)",
-                    "Всегда свёрнута в кнопку ⚡ в шапке",
-                    "Полностью скрыть панель"
+                    "Свёрнута в кнопку в шапке",
+                    "Скрыта"
             };
             ColgramUiKit.showChoiceSheet(
                     getParentActivity(), getResourceProvider(), R.drawable.msg_customize,
@@ -616,7 +616,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
         private final LinearLayout headerRow;
         private final TextView titleTv;
         private final ImageView shieldIv;
-        private final TextView quickBadgeTv;
+        private final ImageView quickBadgeIv;
         private final View hairlineView;
         private final LinearLayout chatCard;
         private final TextView unreadBadge;
@@ -627,6 +627,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
 
         LivePreviewCell(Context ctx) {
             super(ctx);
+            setTag(RecyclerListView.TAG_NOT_SECTION);
             setPadding(dp(14), dp(12), dp(14), dp(10));
 
             phoneFrame = new LinearLayout(ctx);
@@ -646,11 +647,10 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             titleTv.setEllipsize(TextUtils.TruncateAt.END);
             headerRow.addView(titleTv, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
-            quickBadgeTv = new TextView(ctx);
-            quickBadgeTv.setText("⚡");
-            quickBadgeTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
-            quickBadgeTv.setPadding(dp(6), dp(2), dp(6), dp(2));
-            headerRow.addView(quickBadgeTv, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+            quickBadgeIv = new ImageView(ctx);
+            quickBadgeIv.setImageResource(R.drawable.msg_instant_link);
+            quickBadgeIv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            headerRow.addView(quickBadgeIv, LayoutHelper.createLinear(18, 18, 0, 0, 8, 0));
 
             shieldIv = new ImageView(ctx);
             shieldIv.setImageResource(R.drawable.outline_shield_check);
@@ -710,7 +710,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             bottomRow.addView(rightCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 8, 0, 0, 0));
 
             bubbleOut = new TextView(ctx);
-            bubbleOut.setText("Привет! Это стиль твоего Colgram ✨");
+            bubbleOut.setText("Привет! Так выглядят сообщения");
             bubbleOut.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
             bubbleOut.setPadding(dp(11), dp(6), dp(11), dp(6));
             rightCol.addView(bubbleOut, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.RIGHT));
@@ -725,7 +725,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             if (phoneFrame == null || orbPreview == null || titleTv == null || chatCard == null) return;
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
             if (pal == null) return;
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray, getResourceProvider()));
+            setBackgroundColor(Color.TRANSPARENT);
 
             int rad = ColgramDesignConfig.getCornerRadiusDp();
             GradientDrawable frameBg = new GradientDrawable(
@@ -744,9 +744,9 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             }
 
             int qb = ColgramDesignConfig.getQuickBarPlacement();
-            if (quickBadgeTv != null) {
-                quickBadgeTv.setVisibility(qb == ColgramDesignConfig.QUICK_BAR_HIDDEN ? GONE : VISIBLE);
-                quickBadgeTv.setTextColor(pal.accentPrimary);
+            if (quickBadgeIv != null) {
+                quickBadgeIv.setVisibility(qb == ColgramDesignConfig.QUICK_BAR_HIDDEN ? GONE : VISIBLE);
+                quickBadgeIv.setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
             }
 
             if (hairlineView != null) {
@@ -837,7 +837,6 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             super(ctx);
             setOrientation(VERTICAL);
             setPadding(dp(16), dp(10), dp(16), dp(12));
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
 
             labelTv = new TextView(ctx);
             labelTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
@@ -919,7 +918,6 @@ public class ColgramDesignStudioActivity extends BaseFragment {
 
         void bindAccent(Context ctx) {
             if (ctx == null || labelTv == null || strip == null) return;
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, getResourceProvider()));
             int cur = ColgramDesignConfig.getAccentColor();
             labelTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, getResourceProvider()));
             labelTv.setText("Акцентный цвет" + (cur == 0 ? " (Авто)" : " (" + ColgramDesignConfig.formatHexColor(cur) + ")"));
@@ -954,7 +952,6 @@ public class ColgramDesignStudioActivity extends BaseFragment {
 
         void bindSurface(Context ctx) {
             if (ctx == null || labelTv == null || strip == null) return;
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, getResourceProvider()));
             int preset = ColgramDesignConfig.getSurfacePreset();
             labelTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, getResourceProvider()));
             labelTv.setText("Фон и поверхность интерфейса");
@@ -996,7 +993,6 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             super(ctx);
             setOrientation(VERTICAL);
             setPadding(dp(16), dp(10), dp(16), dp(10));
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, getResourceProvider()));
 
             LinearLayout top = new LinearLayout(ctx);
             top.setOrientation(HORIZONTAL);
@@ -1018,7 +1014,6 @@ public class ColgramDesignStudioActivity extends BaseFragment {
 
         void bind(String title, int min, int max, int current, String suffix, IntConsumer onChanged) {
             if (titleTv == null || valueTv == null || seekBar == null) return;
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, getResourceProvider()));
             int range = Math.max(1, max - min);
             int clamped = Math.max(min, Math.min(min + range, current));
             String safeSuffix = suffix == null ? "" : suffix;
@@ -1053,6 +1048,38 @@ public class ColgramDesignStudioActivity extends BaseFragment {
 
         ListAdapter(Context context) {
             this.mContext = context;
+            setHasStableIds(true);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            if (position == previewRow) return 1;
+            if (position == sectionPaletteRow) return 2;
+            if (position == accentSwatchesRow) return 3;
+            if (position == surfaceSwatchesRow) return 4;
+            if (position == cardStyleRow) return 5;
+            if (position == cornerRadiusRow) return 6;
+            if (position == neonIntensityRow) return 7;
+            if (position == hideDividersRow) return 8;
+            if (position == sectionLayoutRow) return 9;
+            if (position == quickBarPlacementRow) return 10;
+            if (position == bottomBarButtonsRow) return 11;
+            if (position == showHeaderShieldRow) return 12;
+            if (position == customHeaderTitleRow) return 13;
+            if (position == sectionKolitiRow) return 14;
+            if (position == kolitiOrbSizeRow) return 15;
+            if (position == kolitiOrbAlphaRow) return 16;
+            if (position == kolitiOrbDockRow) return 17;
+            if (position == kolitiAvatarPickRow) return 18;
+            if (position == kolitiAvatarResetRow) return 19;
+            if (position == kolitiNameRow) return 20;
+            if (position == sectionPresetRow) return 21;
+            if (position == exportJsonRow) return 22;
+            if (position == importJsonRow) return 23;
+            if (position == resetAllRow) return 24;
+            if (position == infoRow) return 25;
+            if (position == footerShadowRow) return 26;
+            return position + 100L;
         }
 
         @Override
@@ -1084,18 +1111,18 @@ public class ColgramDesignStudioActivity extends BaseFragment {
         public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
             View v;
             switch (viewType) {
-                case 0: v = new LivePreviewCell(mContext); break;
+                case 0:
+                    v = new LivePreviewCell(mContext);
+                    v.setTag(RecyclerListView.TAG_NOT_SECTION);
+                    break;
                 case 1:
                     v = new HeaderCell(mContext);
-                    v.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 2:
                     v = new TextCheckCell(mContext);
-                    v.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 3:
                     v = new TextDetailSettingsCell(mContext);
-                    v.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 4: v = new TextInfoPrivacyCell(mContext); break;
                 case 6: v = new SwatchRowCell(mContext); break;
@@ -1163,13 +1190,13 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             } else if (type == 3) {
                 TextDetailSettingsCell d = (TextDetailSettingsCell) holder.itemView;
                 if (position == cardStyleRow) {
-                    String[] st = {"Стеклянные карточки (Cyber Glass)", "Неоновая обводка", "Классический плоский", "Мягкие капсулы"};
+                    String[] st = {"Полупрозрачные карточки", "Акцентная рамка", "Классический плоский", "Мягкие капсулы"};
                     ColgramMenuChrome.applyDetailIcon(d, "Стиль карточек чатов", st[clampIndex(ColgramDesignConfig.getCardStyle(), st.length)], R.drawable.msg_theme, ColgramMenuChrome.COLOR_CRIMSON, true);
                 } else if (position == neonIntensityRow) {
-                    String[] ni = {"Выключено", "Нежный (55%)", "Стандарт (100%)", "Максимум (140%)"};
-                    ColgramMenuChrome.applyDetailIcon(d, "Неоновые акценты и свечение", ni[clampIndex(ColgramDesignConfig.getNeonIntensity(), ni.length)], R.drawable.msg_speed, ColgramMenuChrome.COLOR_AMBER, true);
+                    String[] ni = {"Выключено", "Мягкая (55%)", "Стандарт (100%)", "Яркая (140%)"};
+                    ColgramMenuChrome.applyDetailIcon(d, "Насыщенность акцентов", ni[clampIndex(ColgramDesignConfig.getNeonIntensity(), ni.length)], R.drawable.msg_speed, ColgramMenuChrome.COLOR_AMBER, true);
                 } else if (position == quickBarPlacementRow) {
-                    String[] qb = {"Под поиском (сворачивается при скролле)", "Свёрнута в кнопку ⚡ в шапке", "Скрыта"};
+                    String[] qb = {"Под поиском (сворачивается при скролле)", "Свёрнута в шапке", "Скрыта"};
                     ColgramMenuChrome.applyDetailIcon(d, "Панель быстрого доступа", qb[clampIndex(ColgramDesignConfig.getQuickBarPlacement(), qb.length)], R.drawable.msg_folders, ColgramMenuChrome.COLOR_BLUE, true);
                 } else if (position == bottomBarButtonsRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Кнопки нижней панели",
@@ -1222,9 +1249,6 @@ public class ColgramDesignStudioActivity extends BaseFragment {
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR, null, null, null, null, Theme.key_actionBarDefaultTitle));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_SELECTORCOLOR, null, null, null, null, Theme.key_actionBarDefaultSelector));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR, null, null, null, null, Theme.key_listSelector));
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR,
-                new Class[]{HeaderCell.class, TextCheckCell.class, TextDetailSettingsCell.class, SwatchRowCell.class, SliderRowCell.class},
-                null, null, null, Theme.key_windowBackgroundWhite));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{HeaderCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlueHeader));
         list.add(new ThemeDescription(listView, 0,
@@ -1243,14 +1267,12 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 new Class[]{TextInfoPrivacyCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextInfoPrivacyCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText4));
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER,
-                new Class[]{ShadowSectionCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{LivePreviewCell.class, SwatchRowCell.class, SliderRowCell.class}, null, null, () -> {
             if (listView != null && adapter != null) {
-                adapter.notifyDataSetChanged();
+                adapter.notifyItemRangeChanged(0, rowCount);
             }
         }, Theme.key_windowBackgroundWhite));
         return list;

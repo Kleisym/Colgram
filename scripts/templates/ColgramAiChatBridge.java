@@ -941,11 +941,6 @@ public final class ColgramAiChatBridge {
                     }
                     return true;
                 }
-                case "EASTER_EGG":
-                    if (activity != null) {
-                        ColgramEasterEggs.showMatrixOverdriveSheet(presenter);
-                    }
-                    return true;
                 default:
                     return false;
             }

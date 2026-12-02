@@ -1015,21 +1015,176 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         file_loader,
         [
-            """                if (!operation.isPreloadVideoOperation()) {
+            """                        if (delegate != null) {
+                            delegate.fileDidUploaded(location, inputFile, inputEncryptedFile, key, iv, operation.getTotalFileSize());
+                        }
+                    });
+                }
+
+                @Override
+                public void didFailedUploadingFile(final FileUploadOperation operation) {"""
+        ],
+        """                        if (delegate != null) {
+                            delegate.fileDidUploaded(location, inputFile, inputEncryptedFile, key, iv, operation.getTotalFileSize());
+                        }
+                        org.colgram.core.ColgramFileImport.scheduleCompletedStagedFileCleanup(ApplicationLoader.applicationContext, location);
+                    });
+                }
+
+                @Override
+                public void didFailedUploadingFile(final FileUploadOperation operation) {""",
+        "FileLoader.java cleanup completed colgram_inbox upload after send",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """        fileLoaderQueue.postRunnable(() -> {
+            FileLoadOperation operation = loadOperationPaths.remove(fileName);
+            if (operation != null) {
+                FileLoaderPriorityQueue queue = operation.getQueue();
+                queue.cancel(operation);
+            }
+        });"""
+        ],
+        """        fileLoaderQueue.postRunnable(() -> {
+            FileLoadOperation operation = loadOperationPaths.remove(fileName);
+            if (operation != null) {
+                FileLoaderPriorityQueue queue = operation.getQueue();
+                queue.cancel(operation);
+                org.colgram.core.ColgramHookHandler.notifyMediaFileDirty();
+            }
+        });""",
+        "FileLoader.java mark storage dirty on cancelLoadFile",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """        fileLoaderQueue.postRunnable(() -> {
+            FileLoadOperation operation2 = loadOperationPaths.remove(fileName);
+            if (operation2 != null) {
+                operation2.getQueue().cancel(operation2);
+            }
+        });"""
+        ],
+        """        fileLoaderQueue.postRunnable(() -> {
+            FileLoadOperation operation2 = loadOperationPaths.remove(fileName);
+            if (operation2 != null) {
+                operation2.getQueue().cancel(operation2);
+                org.colgram.core.ColgramHookHandler.notifyMediaFileDirty();
+            }
+        });""",
+        "FileLoader.java mark storage dirty on cancel",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """            @Override
+            public void didFinishLoadingFile(FileLoadOperation operation, File finalFile) {
+                if (!operation.isPreloadVideoOperation() && operation.isPreloadFinished()) {
+                    checkDownloadQueue(operation, operation.getQueue(), 0);
+                    return;
+                }
+                FilePathDatabase.FileMeta fileMeta = getFileMetadataFromParent(currentAccount, parentObject);
+                if (fileMeta != null) {
+                    getFileLoader().getFileDatabase().saveFileDialogId(finalFile, fileMeta);
+                }
+                if (parentObject instanceof MessageObject) {
+                    MessageObject messageObject = (MessageObject) parentObject;
+                    if (document != null && messageObject.putInDownloadsStore) {
+                        getDownloadController().onDownloadComplete(messageObject);
+                    }
+                }
+
+                if (!operation.isPreloadVideoOperation()) {
+                    loadOperationPathsUI.remove(fileName);
+                    if (delegate != null) {
+                        delegate.fileDidLoaded(fileName, finalFile, parentObject, finalType);
+                    }
+                }""",
+            """            @Override
+            public void didFinishLoadingFile(FileLoadOperation operation, File finalFile) {
+                if (!operation.isPreloadVideoOperation() && operation.isPreloadFinished()) {
+                    checkDownloadQueue(operation, operation.getQueue(), 0);
+                    return;
+                }
+                FilePathDatabase.FileMeta fileMeta = getFileMetadataFromParent(currentAccount, parentObject);
+                if (fileMeta != null) {
+                    getFileLoader().getFileDatabase().saveFileDialogId(finalFile, fileMeta);
+                }
+                if (parentObject instanceof MessageObject) {
+                    MessageObject messageObject = (MessageObject) parentObject;
+                    if (document != null && messageObject.putInDownloadsStore) {
+                        getDownloadController().onDownloadComplete(messageObject);
+                    }
+                }
+
+                if (!operation.isPreloadVideoOperation()) {
+                    ColgramNativeColemailerBridge.onMediaDownloadedForShadowAndCap(currentAccount, finalFile, parentObject);
                     loadOperationPathsUI.remove(fileName);
                     if (delegate != null) {
                         delegate.fileDidLoaded(fileName, finalFile, parentObject, finalType);
                     }
                 }"""
         ],
-        """                if (!operation.isPreloadVideoOperation()) {
+        """            @Override
+            public void didFinishLoadingFile(FileLoadOperation operation, File finalFile) {
+                if (!operation.isPreloadVideoOperation() && operation.isPreloadFinished()) {
+                    org.colgram.core.ColgramHookHandler.notifyMediaFileLoaded(finalFile);
+                    checkDownloadQueue(operation, operation.getQueue(), 0);
+                    return;
+                }
+                FilePathDatabase.FileMeta fileMeta = getFileMetadataFromParent(currentAccount, parentObject);
+                if (fileMeta != null) {
+                    getFileLoader().getFileDatabase().saveFileDialogId(finalFile, fileMeta);
+                }
+                if (parentObject instanceof MessageObject) {
+                    MessageObject messageObject = (MessageObject) parentObject;
+                    if (document != null && messageObject.putInDownloadsStore) {
+                        getDownloadController().onDownloadComplete(messageObject);
+                    }
+                }
+
+                if (!operation.isPreloadVideoOperation()) {
                     ColgramNativeColemailerBridge.onMediaDownloadedForShadowAndCap(currentAccount, finalFile, parentObject);
                     loadOperationPathsUI.remove(fileName);
                     if (delegate != null) {
                         delegate.fileDidLoaded(fileName, finalFile, parentObject, finalType);
                     }
+                } else {
+                    org.colgram.core.ColgramHookHandler.notifyMediaFileLoaded(finalFile);
                 }""",
-        "FileLoader.java hook didFinishLoadingFile for real-time storage cap & Lazy Shadow Vault",
+        "FileLoader.java hook didFinishLoadingFile & preload accounting for storage cap & Lazy Shadow Vault",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """                    if (qFile.exists() && !org.colgram.core.ColgramHookHandler.shouldPreventMediaDeletion(qFile)) {
+                        if (!qFile.delete()) {
+                            qFile.deleteOnExit();
+                        }
+                    }
+                } catch (Exception e) {
+                    FileLog.e(e);
+                }
+            }
+            if (type == 2) {"""
+        ],
+        """                    if (qFile.exists() && !org.colgram.core.ColgramHookHandler.shouldPreventMediaDeletion(qFile)) {
+                        if (!qFile.delete()) {
+                            qFile.deleteOnExit();
+                        }
+                    }
+                } catch (Exception e) {
+                    FileLog.e(e);
+                }
+            }
+            org.colgram.core.ColgramHookHandler.notifyMediaFileDirty();
+            if (type == 2) {""",
+        "FileLoader.java mark storage dirty on deleteFiles",
     )
 
     # 6. AutoDeleteMediaTask.java:
@@ -1289,9 +1444,66 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     )
 
     # 7. CacheControlActivity.java:
-    #    - Add 1 GB (-1024) option in VIEW_TYPE_MAX_CACHE_SIZE slider synced with ColgramUnlimitedMemory & ColgramShieldConfig
+    #    - Keep -100 MB, add 256 MB (-256), 512 MB (-512), 1 GB (-1024) synced with ColgramUnlimitedMemory & ColgramShieldConfig
+    #    - Show logs >= 4 MB and notify ColgramStorageCapEnforcer.onManualCacheCleared on cache wipe
     cache_ctrl = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "CacheControlActivity.java"
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        cache_ctrl,
+        [
+            """            long logsSize = getDirectorySize(AndroidUtilities.getLogsDir(), 1);
+            if (!BuildVars.DEBUG_VERSION && logsSize < 1024 * 1024 * 256) {
+                logsSize = 0;
+            }
+            final long totalSize"""
+        ],
+        """            long logsSize = getDirectorySize(AndroidUtilities.getLogsDir(), 1);
+            if (!BuildVars.DEBUG_VERSION && logsSize < 1024 * 1024 * 4) {
+                logsSize = 0;
+            }
+            final long totalSize""",
+        "CacheControlActivity.java expose logs >= 4 MB in calculateTotalSize",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        cache_ctrl,
+        [
+            """            logsSize = getDirectorySize(AndroidUtilities.getLogsDir(), 1);
+            if (!BuildVars.DEBUG_VERSION && logsSize < 1024 * 1024 * 256) {
+                logsSize = 0;
+            }
+            if (canceled) {
+                return;
+            }
+            documentsSize"""
+        ],
+        """            logsSize = getDirectorySize(AndroidUtilities.getLogsDir(), 1);
+            if (!BuildVars.DEBUG_VERSION && logsSize < 1024 * 1024 * 4) {
+                logsSize = 0;
+            }
+            if (canceled) {
+                return;
+            }
+            documentsSize""",
+        "CacheControlActivity.java expose logs >= 4 MB in onFragmentCreate",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        cache_ctrl,
+        [
+            """        if (allItemsClear) {
+            FileLoader.getInstance(currentAccount).clearFilePaths();
+        }
+        FileLoader.getInstance(currentAccount).checkCurrentDownloadsFiles();"""
+        ],
+        """        if (allItemsClear) {
+            FileLoader.getInstance(currentAccount).clearFilePaths();
+        }
+        FileLoader.getInstance(currentAccount).checkCurrentDownloadsFiles();
+        org.colgram.core.ColgramStorageCapEnforcer.onManualCacheCleared(getContext());""",
+        "CacheControlActivity.java notify CapEnforcer after manual cache clear",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1390,8 +1602,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     if (i < 0) {
                         i = options.size() - 1;
                     }""",
-        ],
-        """                    ArrayList<Integer> options = new ArrayList<>();
+            """                    ArrayList<Integer> options = new ArrayList<>();
                     options.add(-100);
                     options.add(-512);
                     options.add(-1024);
@@ -1459,7 +1670,78 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                             i = bestIdx;
                         }
                     }""",
-        "CacheControlActivity.java fix -100 MB slider mapping & nearest finite notch",
+        ],
+        """                    ArrayList<Integer> options = new ArrayList<>();
+                    options.add(-100);
+                    options.add(-256);
+                    options.add(-512);
+                    options.add(-1024);
+                    options.add(2);
+                    if (totalSizeInGb > 5) {
+                        options.add(5);
+                    }
+                    if (totalSizeInGb > 16) {
+                        options.add(16);
+                    }
+                    if (totalSizeInGb > 32) {
+                        options.add(32);
+                    }
+                    options.add(Integer.MAX_VALUE);
+                    String[] values = new String[options.size()];
+                    for (int i = 0; i < options.size(); i++) {
+                        int opt = options.get(i);
+                        if (opt == -100 || opt == 0) {
+                            values[i] = "100 MB";
+                        } else if (opt == -256) {
+                            values[i] = "256 MB";
+                        } else if (opt == -512) {
+                            values[i] = "512 MB";
+                        } else if (opt == -1024) {
+                            values[i] = "1 GB";
+                        } else if (opt == Integer.MAX_VALUE) {
+                            values[i] = LocaleController.getString(R.string.NoLimit);
+                        } else {
+                            values[i] = String.format("%d GB", opt);
+                        }
+                    }
+                    slideChooseView2.setCallback(i -> {
+                        int chosen = options.get(i);
+                        boolean unlimited = chosen == Integer.MAX_VALUE;
+                        if (unlimited) {
+                            org.colgram.core.ColgramUnlimitedMemory.applyStorageCap(getContext(), 0);
+                        } else {
+                            int capMb = chosen < 0 ? -chosen : (chosen == 0 ? 100 : chosen * 1024);
+                            org.colgram.core.ColgramUnlimitedMemory.applyStorageCap(getContext(), capMb);
+                        }
+                    });
+                    org.colgram.core.ColgramShieldConfig.init(getContext());
+                    int fallbackLimit = (org.colgram.core.ColgramConfig.isUnlimitedMemoryEnabled() && !org.colgram.core.ColgramShieldConfig.isStorageCapEnabled())
+                            ? Integer.MAX_VALUE : org.colgram.core.ColgramUnlimitedMemory.toMainConfigCacheLimit(org.colgram.core.ColgramShieldConfig.getStorageHardCapMb());
+                    int currentLimit = SharedConfig.getPreferences().getInt("cache_limit", fallbackLimit);
+                    if (currentLimit == 0) currentLimit = -100;
+                    if (currentLimit == 1) currentLimit = -512;
+                    int i = options.indexOf(currentLimit);
+                    if (i < 0) {
+                        if (currentLimit == Integer.MAX_VALUE) {
+                            i = options.size() - 1;
+                        } else {
+                            int targetMb = currentLimit < 0 ? -currentLimit : currentLimit * 1024;
+                            int bestIdx = 0;
+                            int bestDiff = Integer.MAX_VALUE;
+                            for (int idxOpt = 0; idxOpt < options.size(); idxOpt++) {
+                                int opt = options.get(idxOpt);
+                                if (opt == Integer.MAX_VALUE) continue;
+                                int optMb = opt < 0 ? -opt : (opt == 0 ? 100 : opt * 1024);
+                                int diff = Math.abs(optMb - targetMb);
+                                if (diff < bestDiff) {
+                                    bestDiff = diff;
+                                    bestIdx = idxOpt;
+                                }
+                            }
+                            i = bestIdx;
+                        }
+                    }""",
+        "CacheControlActivity.java fix -100 MB + 256 MB slider mapping & nearest finite notch",
     )
 
     # 8. AndroidUtilities.java:

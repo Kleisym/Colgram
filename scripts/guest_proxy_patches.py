@@ -1,7 +1,11 @@
 """Integrate an account-free proxy probe with the existing Telegram JNI callbacks."""
 from pathlib import Path
 import re
-import shutil
+
+try:
+    from sync_utils import sync_file_if_changed
+except ImportError:
+    from scripts.sync_utils import sync_file_if_changed
 
 
 def patch_application(source):
@@ -131,5 +135,7 @@ def apply(repo):
         after = update(before)
         if after != before:
             path.write_text(after, encoding="utf-8", newline="\n")
-    shutil.copyfile(Path(__file__).parent / "templates/ColgramGuestProxyService.java",
-                    telegram / "tgnet/ColgramGuestProxyService.java")
+    sync_file_if_changed(
+        Path(__file__).parent / "templates/ColgramGuestProxyService.java",
+        telegram / "tgnet/ColgramGuestProxyService.java",
+    )

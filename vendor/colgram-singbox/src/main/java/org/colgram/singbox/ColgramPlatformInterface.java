@@ -545,8 +545,10 @@ public final class ColgramPlatformInterface implements PlatformInterface {
 
     @Override
     public void clearDNSCache() {
-        // Android owns its resolver cache and a VpnService cannot reach it. The engine re-resolves
-        // through the TUN's own DNS regardless.
+        try {
+            Class<?> dpi = Class.forName("org.colgram.core.ColgramDpiBypass");
+            dpi.getMethod("flushSystemDpiDnsCache").invoke(null);
+        } catch (Throwable ignored) {}
     }
 
     @Override

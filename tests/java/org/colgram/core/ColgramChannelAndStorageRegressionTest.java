@@ -21,7 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * Pure-JVM regression tests for Workstream B fixes:
  *   1. [M1/R5] Broadcast channel posts (>=3 custom emojis, URLs, >220 chars, \u200e/\u2800, via_bot_id)
  *      NEVER score as spam when isPing=false, while megagroup spam pings ARE caught.
- *   2. [R10] ci183 explicit Unlimited Memory opt-in survives v4 migration in ColgramConfig -> ColgramShieldConfig.
+ *   2. [CG19] v5 Singular rescue migration recovers legacy ci183/v4 unlimited_memory_enabled=true
+ *      to 512 MB cap (preserving colgram_pre_v4_unlimited_optin) while respecting post-v5 uncapped opt-in.
  *   3. [R10] ColgramStorageCapEnforcer protects small .tgs, .webp <= 128 KB, and Cache/*.jpg <= 64 KB avatars
  *      unless emergency ceiling (>115% cap) is breached.
  *   4. ColgramUnlimitedMemory.createWebpTranscoder codec extension guard (.png/.jpg/.webp) & limit mapping.
@@ -197,8 +198,8 @@ public final class ColgramChannelAndStorageRegressionTest {
                 "unsolicited stranger ping in >=50 megagroup must be caught");
     }
 
-    private static void testCi183UnlimitedOptInSurvivesV4Migration() {
-        // Case A: Upgrading ci183 user with explicit unlimited_memory_enabled=true (no v4 key yet)
+    private static void testSingularV5MigrationRescuesLegacyUnlimitedAndPreservesPostV5OptIn() {
+        // Case A: Upgrading ci183/v4 user with legacy unlimited_memory_enabled=true -> rescued to Singular 512 MB
         ColgramConfig.resetForTest();
         ColgramShieldConfig.resetForTest();
         Map<String, Object> cfgStore = new ConcurrentHashMap<>();
@@ -207,23 +208,26 @@ public final class ColgramChannelAndStorageRegressionTest {
         SharedPreferences cfgPrefs = createInMemoryPrefs(cfgStore);
 
         Map<String, Object> shieldStore = new ConcurrentHashMap<>();
+        shieldStore.put("storage_cap_enabled", Boolean.FALSE);
         SharedPreferences shieldPrefs = createInMemoryPrefs(shieldStore);
 
         ColgramConfig.migrateAndLoadForTest(cfgPrefs);
         ColgramShieldConfig.initForTest(shieldPrefs);
 
         check(ColgramConfig.wasPreV4UnlimitedOptIn(),
-                "v4 migration must record pre-v4 unlimited opt-in in colgram_pre_v4_unlimited_optin");
+                "v4 telemetry must record pre-v4 unlimited opt-in in colgram_pre_v4_unlimited_optin");
         check(Boolean.TRUE.equals(cfgStore.get("colgram_pre_v4_unlimited_optin")),
                 "persistent colgram_pre_v4_unlimited_optin key must be true");
-        check(ColgramConfig.isUnlimitedMemoryEnabled(),
-                "ci183 user unlimited_memory_enabled=true must NOT be wiped by v4 migration");
-        check(!ColgramShieldConfig.isStorageCapEnabled(),
-                "ColgramShieldConfig must preserve storage_cap_enabled=false for ci183 unlimited opt-in");
-        check(ColgramShieldConfig.getStorageHardCapBytes() == 0L,
-                "effective storage hard cap bytes must be 0 when ci183 unlimited opt-in is preserved");
+        check(!ColgramConfig.isUnlimitedMemoryEnabled(),
+                "v5 Singular rescue must clear legacy unlimited_memory_enabled=true");
+        check(ColgramShieldConfig.isStorageCapEnabled(),
+                "v5 Singular rescue must enable storage_cap_enabled=true");
+        check(ColgramShieldConfig.getStorageHardCapBytes() == 512L * MB,
+                "v5 Singular rescue must default rescued cap to 512 MB, got=" + ColgramShieldConfig.getStorageHardCapBytes());
+        check(ColgramShieldConfig.consumeNeedsInitialSingularVacuum(),
+                "v5 Singular rescue must flag initial vacuum needed on legacy unlimited upgrade");
 
-        // Case B: Fresh install (no unlimited_memory_enabled key) gets default 1 GB hard cap
+        // Case B: Fresh install gets Singular 512 MB hard cap by default
         ColgramConfig.resetForTest();
         ColgramShieldConfig.resetForTest();
         Map<String, Object> freshCfgStore = new ConcurrentHashMap<>();
@@ -234,8 +238,22 @@ public final class ColgramChannelAndStorageRegressionTest {
         check(!ColgramConfig.wasPreV4UnlimitedOptIn(), "fresh install must have preV4UnlimitedOptIn=false");
         check(!ColgramConfig.isUnlimitedMemoryEnabled(), "fresh install must have unlimitedMemoryEnabled=false");
         check(ColgramShieldConfig.isStorageCapEnabled(), "fresh install must have storageCapEnabled=true");
-        check(ColgramShieldConfig.getStorageHardCapBytes() == 1024L * MB,
-                "fresh install default hard cap must be 1024 MB");
+        check(ColgramShieldConfig.getStorageHardCapBytes() == 512L * MB,
+                "fresh install default hard cap must be 512 MB");
+
+        // Case C: Explicit post-v5 uncapped choice persists across simulated restarts
+        ColgramConfig.setUnlimitedMemoryEnabled(true);
+        ColgramShieldConfig.setStorageCapEnabled(false);
+        ColgramConfig.resetForTest();
+        ColgramShieldConfig.resetForTest();
+        ColgramConfig.migrateAndLoadForTest(createInMemoryPrefs(freshCfgStore));
+        ColgramShieldConfig.initForTest(createInMemoryPrefs(freshShieldStore));
+        check(ColgramConfig.isUnlimitedMemoryEnabled(),
+                "explicit post-v5 unlimited choice must survive restart");
+        check(!ColgramShieldConfig.isStorageCapEnabled(),
+                "explicit post-v5 storage_cap_enabled=false must survive restart");
+        check(ColgramShieldConfig.getStorageHardCapBytes() == 0L,
+                "explicit post-v5 uncapped mode must yield 0L cap bytes");
     }
 
     private static void testStorageCapEnforcerProtectsSmallUiAssetsBelowEmergencyCeiling() throws Exception {
@@ -305,6 +323,7 @@ public final class ColgramChannelAndStorageRegressionTest {
 
     private static void testUnlimitedMemoryCodecFidelityAndLimitMapping() throws Exception {
         check(ColgramUnlimitedMemory.toMainConfigCacheLimit(0) == Integer.MAX_VALUE, "0 MB -> unlimited");
+        check(ColgramUnlimitedMemory.toMainConfigCacheLimit(256) == -256, "256 MB -> -256");
         check(ColgramUnlimitedMemory.toMainConfigCacheLimit(512) == -512, "512 MB -> -512");
         check(ColgramUnlimitedMemory.toMainConfigCacheLimit(1024) == -1024, "1024 MB -> -1024");
         check(ColgramUnlimitedMemory.toMainConfigCacheLimit(2048) == 2, "2048 MB -> 2 GB");
@@ -343,7 +362,7 @@ public final class ColgramChannelAndStorageRegressionTest {
     public static void main(String[] args) throws Exception {
         testBroadcastChannelPostsNeverFlaggedAsSpam();
         testRealMegagroupSpamPingsStillCaught();
-        testCi183UnlimitedOptInSurvivesV4Migration();
+        testSingularV5MigrationRescuesLegacyUnlimitedAndPreservesPostV5OptIn();
         testStorageCapEnforcerProtectsSmallUiAssetsBelowEmergencyCeiling();
         testUnlimitedMemoryCodecFidelityAndLimitMapping();
         System.out.println("ColgramChannelAndStorageRegressionTest: " + checks + " checks PASS");

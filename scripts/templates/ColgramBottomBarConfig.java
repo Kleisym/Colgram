@@ -444,7 +444,7 @@ public final class ColgramBottomBarConfig {
                 rBg.setStroke(dp(1), on ? withAlpha(def.accentColor, dark ? 0x55 : 0x44) : cBorder);
                 row.setBackground(rBg);
 
-                badge.setText(on ? "✓ ВКЛ" : "ВЫКЛ");
+                badge.setText(on ? "ВКЛ" : "ВЫКЛ");
                 badge.setTextColor(on ? (dark ? lighten(def.accentColor) : def.accentColor) : cTextSecondary);
                 GradientDrawable bBg = new GradientDrawable();
                 bBg.setCornerRadius(dp(999));

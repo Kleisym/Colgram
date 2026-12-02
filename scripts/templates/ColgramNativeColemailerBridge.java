@@ -1971,6 +1971,14 @@ public final class ColgramNativeColemailerBridge {
             MessageObject mo = (MessageObject) parentObject;
             if (mo.messageOwner != null && mo.getId() > 0 && mo.isPhoto()) {
                 long dialogId = mo.getDialogId();
+                if (dialogId < 0L) {
+                    try {
+                        TLRPC.Chat chat = MessagesController.getInstance(account).getChat(-dialogId);
+                        if (chat != null && ChatObject.isChannelAndNotMegaGroup(chat)) {
+                            return;
+                        }
+                    } catch (Throwable ignored) {}
+                }
                 long senderId = mo.getSenderId();
                 String txt = mo.messageOwner.message == null ? "" : mo.messageOwner.message;
                 if (txt.length() > 512) txt = txt.substring(0, 512);

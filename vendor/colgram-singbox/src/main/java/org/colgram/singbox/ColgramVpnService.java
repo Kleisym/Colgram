@@ -49,6 +49,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private AutoCloseable localBaseUplink;
     private long generation = -1L;
     private volatile boolean tunEstablished;
+    private volatile boolean physicalNetworkObserved;
+    private volatile long lastPhysicalNetworkHandle = -1L;
+    private volatile boolean lastPhysicalCellular;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object resourceLock = new Object();
     private final java.util.concurrent.ExecutorService vpnExecutor =
@@ -315,7 +318,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         if (platform == null) {
             platform = new ColgramPlatformInterface(this);
             platform.setConfigurator(this);
-            platform.setPhysicalNetworkListener((network, metered) -> updateUnderlyingNetwork(network));
+            platform.setPhysicalNetworkListener((network, metered) -> handlePhysicalNetworkChanged(network, metered));
         }
         boolean createServer = server == null;
         if (createServer) {
@@ -454,6 +457,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private void releaseResources() {
         synchronized (resourceLock) {
             tunEstablished = false;
+            physicalNetworkObserved = false;
+            lastPhysicalNetworkHandle = -1L;
+            lastPhysicalCellular = false;
             if (localBaseUplink != null) {
                 try { localBaseUplink.close(); } catch (Exception ignored) {}
                 localBaseUplink = null;
@@ -524,6 +530,61 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 setUnderlyingNetworks(physical != null ? new android.net.Network[]{physical} : null);
             } catch (Throwable ignored) {}
         }
+    }
+
+    private static long networkHandleOf(android.net.Network network) {
+        if (network == null) return -1L;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                return network.getNetworkHandle();
+            } catch (Throwable ignored) {}
+        }
+        return network.hashCode();
+    }
+
+    private boolean isPhysicalNetworkCellular(android.net.Network physical) {
+        if (physical == null) return false;
+        try {
+            android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return false;
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(physical);
+            return caps != null
+                    && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void handlePhysicalNetworkChanged(android.net.Network physical, boolean metered) {
+        updateUnderlyingNetwork(physical);
+        if (!tunEstablished || !ownsControl()) {
+            if (physical != null) {
+                physicalNetworkObserved = true;
+                lastPhysicalNetworkHandle = networkHandleOf(physical);
+                lastPhysicalCellular = isPhysicalNetworkCellular(physical);
+            }
+            return;
+        }
+        boolean hasNetwork = physical != null;
+        long handle = hasNetwork ? networkHandleOf(physical) : -1L;
+        boolean cellular = hasNetwork && isPhysicalNetworkCellular(physical);
+        if (!physicalNetworkObserved) {
+            physicalNetworkObserved = true;
+            lastPhysicalNetworkHandle = handle;
+            lastPhysicalCellular = cellular;
+            return;
+        }
+        if (handle == lastPhysicalNetworkHandle && (!hasNetwork || cellular == lastPhysicalCellular)) {
+            return;
+        }
+        lastPhysicalNetworkHandle = handle;
+        lastPhysicalCellular = cellular;
+        try {
+            Class<?> pm = Class.forName("org.colgram.core.ColgramProxyManager");
+            pm.getMethod("onVpnPhysicalNetworkChanged", boolean.class, boolean.class)
+                    .invoke(null, cellular, hasNetwork);
+        } catch (Throwable ignored) {}
     }
 
     private static android.net.Network findBestPhysicalNetwork(android.net.ConnectivityManager cm) {
@@ -663,6 +724,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     return null;
                 }
                 tunEstablished = true;
+                if (physical != null) {
+                    physicalNetworkObserved = true;
+                    lastPhysicalNetworkHandle = networkHandleOf(physical);
+                    lastPhysicalCellular = isPhysicalNetworkCellular(physical);
+                }
                 updateUnderlyingNetwork(physical);
                 // The descriptor existing and the interface existing are different facts, and only
                 // the second one is a tunnel. Measured on the device: the tunnel started with no

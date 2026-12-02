@@ -155,7 +155,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         listView = new RecyclerListView(context);
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);
+        ColgramMenuChrome.setupTelegramSectionsList(listView);
         listAdapter = new ListAdapter(context);
         listView.setAdapter(listAdapter);
         listView.setOnItemClickListener((view, position) -> {
@@ -1206,18 +1206,16 @@ public class ColgramAntiSpamActivity extends BaseFragment {
             switch (viewType) {
                 case TYPE_HERO:
                     view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 case TYPE_HEADER:
                     view = new HeaderCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case TYPE_CHECK:
                     view = new TextCheckCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case TYPE_SETTING:
                     view = new TextSettingsCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case TYPE_INFO:
                     view = new TextInfoPrivacyCell(mContext);
@@ -1341,8 +1339,6 @@ public class ColgramAntiSpamActivity extends BaseFragment {
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> list = new ArrayList<>();
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR,
-                new Class[]{HeaderCell.class, TextCheckCell.class, TextSettingsCell.class}, null, null, null, Theme.key_windowBackgroundWhite));
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
@@ -1366,7 +1362,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextSettingsCell.class}, new String[]{"valueTextView"}, null, null, null, Theme.key_windowBackgroundWhiteValueText));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER,
-                new Class[]{TextInfoPrivacyCell.class, ShadowSectionCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
+                new Class[]{TextInfoPrivacyCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextInfoPrivacyCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText4));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,

@@ -173,7 +173,7 @@ public class ColgramAiActivity extends BaseFragment {
         listView = new RecyclerListView(context);
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);
+        ColgramMenuChrome.setupTelegramSectionsList(listView);
         adapter = new ListAdapter(context);
         listView.setAdapter(adapter);
         listView.setOnItemClickListener(this::handleItemClick);
@@ -327,7 +327,7 @@ public class ColgramAiActivity extends BaseFragment {
             final int[] vals = {8, 4, 16};
             final String[] labels = {
                     "Q8_0 (рекомендуется • точный и компактный)",
-                    "Q4_0 (ультра-экономия памяти для 32K)",
+                    "Q4_0 (минимум RAM, контекст 32K)",
                     "FP16 (без сжатия)"
             };
             int curKv = ColgramAiConfig.getKvQuantBits(ctx);
@@ -934,9 +934,9 @@ public class ColgramAiActivity extends BaseFragment {
         void bind(Context ctx) {
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
             boolean dark = pal.dark;
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
+            setBackgroundColor(Color.TRANSPARENT);
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+            bg.setColor(pal.cardSurface);
             bg.setCornerRadius(dp(16));
             bg.setStroke(dp(1), pal.cyber ? pal.borderAccent : pal.borderSubtle);
             card.setBackground(bg);
@@ -1119,7 +1119,7 @@ public class ColgramAiActivity extends BaseFragment {
 
         void bind(Context ctx) {
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
+            setBackgroundColor(Color.TRANSPARENT);
             GradientDrawable bg = new GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
                     pal.dark ? new int[]{0xFF151926, 0xFF10131F} : new int[]{0xFFFFFFFF, 0xFFF8FAFC}
@@ -1139,8 +1139,7 @@ public class ColgramAiActivity extends BaseFragment {
                     ColgramAiConfig.isThinkingEnabled(ctx) ? "Глубокое мышление (CoT)" : "Турбо (мгновенный ответ)", pal, true);
             addRow(ctx, "Голосовой движок", org.colgram.core.ColgramKolitiVoice.getVoiceEngineSummary(ctx), pal, true);
             addRow(ctx, "Память устройства", ramGb + " ГБ RAM · автосон " + ColgramAiConfig.getIdleUnloadSeconds(ctx) + " сек", pal, true);
-            addRow(ctx, "CPU-движок", nativeTxt, pal, true);
-            addRow(ctx, "Пасхалки", "5× заголовок Colgram или .koliti", pal, false);
+            addRow(ctx, "CPU-движок", nativeTxt, pal, false);
         }
 
         private void addRow(Context ctx, String label, String val, ColgramAeroStyler.Palette pal, boolean divider) {
@@ -1212,24 +1211,24 @@ public class ColgramAiActivity extends BaseFragment {
             switch (viewType) {
                 case 0:
                     view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 case 1:
                     view = new HeaderCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 2:
                     view = new TextCheckCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 3:
                     view = new TextDetailSettingsCell(mContext);
-                    view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case 4:
                     view = new KolitiSystemInfoCardView(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 case 6:
                     view = new KolitiCoreCardView(mContext);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 default:
                     view = new ShadowSectionCell(mContext);
@@ -1349,7 +1348,6 @@ public class ColgramAiActivity extends BaseFragment {
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> themeDescriptions = new ArrayList<>();
-        themeDescriptions.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR, new Class[]{HeaderCell.class, TextCheckCell.class, TextDetailSettingsCell.class}, null, null, null, Theme.key_windowBackgroundWhite));
         themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));
         themeDescriptions.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_actionBarDefault));
         themeDescriptions.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR, null, null, null, null, Theme.key_actionBarDefaultIcon));
@@ -1363,7 +1361,7 @@ public class ColgramAiActivity extends BaseFragment {
         themeDescriptions.add(new ThemeDescription(listView, 0, new Class[]{TextCheckCell.class}, new String[]{"valueTextView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText2));
         themeDescriptions.add(new ThemeDescription(listView, 0, new Class[]{TextDetailSettingsCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlackText));
         themeDescriptions.add(new ThemeDescription(listView, 0, new Class[]{TextDetailSettingsCell.class}, new String[]{"valueTextView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText2));
-        themeDescriptions.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER, new Class[]{TextInfoPrivacyCell.class, ShadowSectionCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
+        themeDescriptions.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER, new Class[]{TextInfoPrivacyCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         themeDescriptions.add(new ThemeDescription(listView, 0, new Class[]{TextInfoPrivacyCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText4));
         themeDescriptions.add(new ThemeDescription(listView, 0, new Class[]{ColgramMenuChrome.HeroBannerCell.class, KolitiCoreCardView.class, KolitiSystemInfoCardView.class}, null, null, () -> {
             if (listView != null) {

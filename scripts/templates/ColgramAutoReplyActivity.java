@@ -115,7 +115,7 @@ public class ColgramAutoReplyActivity extends BaseFragment {
         listView = new RecyclerListView(context);
         listView.setLayoutManager(new LinearLayoutManager(context));
         listView.setVerticalScrollBarEnabled(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);
+        ColgramMenuChrome.setupTelegramSectionsList(listView);
         listAdapter = new ListAdapter(context);
         listView.setAdapter(listAdapter);
         frameLayout.addView(listView, LayoutHelper.createFrame(
@@ -355,6 +355,12 @@ public class ColgramAutoReplyActivity extends BaseFragment {
 
         ListAdapter(Context context) {
             this.context = context;
+            setHasStableIds(true);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
         }
 
         @Override
@@ -384,6 +390,7 @@ public class ColgramAutoReplyActivity extends BaseFragment {
             View view;
             if (viewType == 10) {
                 view = new ColgramMenuChrome.HeroBannerCell(context);
+                view.setTag(RecyclerListView.TAG_NOT_SECTION);
                 return new RecyclerListView.Holder(view);
             } else if (viewType == 0) {
                 view = new HeaderCell(context, resourceProvider);
@@ -395,7 +402,6 @@ public class ColgramAutoReplyActivity extends BaseFragment {
             } else {
                 view = new TextSettingsCell(context, resourceProvider);
             }
-            view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
             return new RecyclerListView.Holder(view);
         }
 
@@ -413,7 +419,7 @@ public class ColgramAutoReplyActivity extends BaseFragment {
                 hero.bind(R.drawable.msg_reply_small,
                         masterOn ? ColgramMenuChrome.COLOR_BLUE : ColgramMenuChrome.COLOR_SLATE,
                         "Бизнес-автоответчик",
-                        "Умные шаблоны с переменными, расписание отсутствия и защита от циклов с ботами",
+                        "Шаблоны ответов и расписание отсутствия",
                         masterOn ? "АКТИВЕН" : "ВЫКЛ",
                         audienceLabel(ColgramConfig.getAutoReplyAudience()),
                         schedOn ? ("График: " + schedRange) : "График: выкл",
@@ -501,8 +507,6 @@ public class ColgramAutoReplyActivity extends BaseFragment {
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> list = new ArrayList<>();
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR,
-                new Class[]{HeaderCell.class, TextCheckCell.class, TextSettingsCell.class}, null, null, null, Theme.key_windowBackgroundWhite));
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
@@ -527,8 +531,6 @@ public class ColgramAutoReplyActivity extends BaseFragment {
                 new Class[]{TextSettingsCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlackText));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextSettingsCell.class}, new String[]{"valueTextView"}, null, null, null, Theme.key_windowBackgroundWhiteValueText));
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER,
-                new Class[]{ShadowSectionCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,

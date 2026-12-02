@@ -316,8 +316,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 refreshNetworkAndNotify();
                             }
                         };""",
-        ],
-        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+            "                        " + """networkCallback = new ConnectivityManager.NetworkCallback() {
                             private int colgramCapsMask(NetworkCapabilities caps) {
                                 if (caps == null) return 0;
                                 int mask = 0;
@@ -373,6 +372,80 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 long nowMs = android.os.SystemClock.elapsedRealtime();
                                 if (handle == colgramLastNetHandle
                                         && mask == colgramLastNetMask
+                                        && colgramLastCapRefreshMs > 0L
+                                        && (nowMs - colgramLastCapRefreshMs) < 1500L) {
+                                    return;
+                                }
+                                colgramLastNetHandle = handle;
+                                colgramLastNetMask = mask;
+                                colgramLastNetValidated = validated;
+                                colgramLastCapRefreshMs = nowMs;
+                                refreshNetworkAndNotify();
+                            }
+                        };""",
+        ],
+        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+                            private int colgramCapsMask(NetworkCapabilities caps) {
+                                if (caps == null) return 0;
+                                int mask = 0;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask |= 1;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask |= 2;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask |= 4;
+                                return mask;
+                            }
+
+                            @Override
+                            public void onAvailable(@NonNull Network network) {
+                                colgramLastNetHandle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                NetworkCapabilities caps = null;
+                                try {
+                                    if (connectivityManager != null) {
+                                        caps = connectivityManager.getNetworkCapabilities(network);
+                                    }
+                                } catch (Throwable ignored) {}
+                                colgramLastNetMask = colgramCapsMask(caps);
+                                colgramLastNetValidated = caps != null
+                                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                refreshNetworkAndNotify();
+                            }
+
+                            @Override
+                            public void onLost(@NonNull Network network) {
+                                long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                if (colgramLastNetHandle != -1L && handle != 0L && handle != colgramLastNetHandle) {
+                                    return;
+                                }
+                                colgramLastNetHandle = -1L;
+                                colgramLastNetMask = -1;
+                                colgramLastNetValidated = false;
+                                colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                refreshNetworkAndNotify();
+                            }
+
+                            @Override
+                            public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
+                                long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                int mask = colgramCapsMask(networkCapabilities);
+                                boolean validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                if (handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && validated == colgramLastNetValidated) {
+                                    return;
+                                }
+                                boolean cellularOnly = (mask & 2) != 0 && (mask & 1) == 0 && (mask & 4) == 0;
+                                if (handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && cellularOnly
+                                        && !validated) {
+                                    colgramLastNetValidated = false;
+                                    return;
+                                }
+                                boolean validatedRecovered = !colgramLastNetValidated && validated;
+                                long nowMs = android.os.SystemClock.elapsedRealtime();
+                                if (handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && !validatedRecovered
                                         && colgramLastCapRefreshMs > 0L
                                         && (nowMs - colgramLastCapRefreshMs) < 1500L) {
                                     return;
@@ -4371,3 +4444,37 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }, Theme.key_windowBackgroundWhite));""",
         "ProxyListActivity.java bindTheme() on LiveTelemetryCardView during theme changes",
     )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """            colgramLastProxyPending = proxyPending;
+            colgramLastWarpDesired = warpDesired;
+            colgramRouteHandler.postDelayed(this, 1000L);"""
+        ],
+        """            colgramLastProxyPending = proxyPending;
+            colgramLastWarpDesired = warpDesired;
+            boolean colgramIdleRoute = !proxyPending && !colgramSystemDpiPending && !warpStartPending;
+            colgramRouteHandler.postDelayed(this, colgramIdleRoute ? 2000L : 1000L);""",
+        "ProxyListActivity.java slow colgramRouteRefresh polling when route state is idle",
+    )
+    screen_rx = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java"
+    )
+    if os.path.exists(screen_rx):
+        _patch_eol_variants(
+            eol_patch_fn,
+            screen_rx,
+            [
+                """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(true, true);
+            ApplicationLoader.isScreenOn = false;
+        } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {"""
+            ],
+            """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(true, true);
+            ApplicationLoader.isScreenOn = false;
+            try {
+                org.colgram.core.ColgramProxyManager.onScreenTurnedOff();
+            } catch (Throwable ignored) {}
+        } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {""",
+            "ScreenReceiver.java notify ColgramProxyManager.onScreenTurnedOff on ACTION_SCREEN_OFF",
+        )

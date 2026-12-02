@@ -1,0 +1,501 @@
+"""CG19 UI Polish Patches: Phone Confirmation Red->Blue Fix, Intro Morph, Cyber Keys, and Easter Egg Removal."""
+from __future__ import annotations
+
+import os
+from typing import Callable, Optional, Sequence
+
+
+def _read_norm(path: str) -> tuple[str, str]:
+    with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        raw = fh.read()
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    return raw.replace("\r\n", "\n"), eol
+
+
+def _write_if_changed(path: str, old_norm: str, new_norm: str, eol: str) -> bool:
+    if new_norm == old_norm:
+        return False
+    out = new_norm.replace("\n", eol)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(out)
+    return True
+
+
+def _patch_eol_variants(
+    filepath: str,
+    anchors: Sequence[str],
+    replacement: str,
+    label: str,
+    eol_patch_fn: Optional[Callable[[str, str, str, str], bool]] = None,
+    marker: str = "",
+) -> bool:
+    """Apply an EOL-preserving, 2-pass idempotent, mtime-safe replacement."""
+    if not os.path.isfile(filepath):
+        return False
+    norm, eol = _read_norm(filepath)
+    repl_norm = replacement.replace("\r\n", "\n")
+    if (marker and marker in norm) or (repl_norm and repl_norm in norm):
+        return False
+    for anchor in anchors:
+        anchor_norm = anchor.replace("\r\n", "\n")
+        if anchor_norm in norm:
+            if eol_patch_fn is not None:
+                return bool(eol_patch_fn(filepath, anchor, replacement, label))
+            new_norm = norm.replace(anchor_norm, repl_norm, 1)
+            return _write_if_changed(filepath, norm, new_norm, eol)
+    raise RuntimeError(f"ui_polish_patches: anchor missing for {label} in {filepath}")
+
+
+def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
+    login_act = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "LoginActivity.java"
+    )
+    if not os.path.isfile(login_act):
+        return
+
+    # 1. PhoneNumberConfirmView.updateColors() — fix stock Telegram BLUE FAB & action text/ripples -> Colgram palette
+    _patch_eol_variants(
+        login_act,
+        [
+            """        private void updateColors() {
+            fabTransform.setColor(Theme.getColor(Theme.key_chats_actionIcon));
+            fabTransform.setBackgroundColor(Theme.getColor(Theme.key_chats_actionBackground));
+            popupLayout.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(12), Theme.getColor(Theme.key_dialogBackground)));
+            confirmMessageView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2));
+            numberView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
+            editTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
+            confirmTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
+            fabButton.updateColors();
+        }"""
+        ],
+        """        private void updateColors() {
+            // colgram-cg19-phone-confirm-palette-v1
+            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+            fabButton.updateColors();
+            fabTransform.setColor(0xFFFFFFFF);
+            fabTransform.setBackgroundColor(pal.accentPrimary);
+            fabButton.progressView.setProgressColor(0xFFFFFFFF);
+            fabButton.setBackground(Theme.createSimpleSelectorCircleDrawable(AndroidUtilities.dp(56), pal.accentPrimary, pal.accentSecondary));
+            android.graphics.drawable.GradientDrawable cardBg = new android.graphics.drawable.GradientDrawable();
+            cardBg.setColor(pal.cardSurface);
+            cardBg.setCornerRadius(AndroidUtilities.dp(16));
+            cardBg.setStroke(Math.max(1, AndroidUtilities.dp(1)), pal.borderSubtle);
+            popupLayout.setBackground(cardBg);
+            confirmMessageView.setTextColor(pal.textSecondary);
+            numberView.setTextColor(pal.textPrimary);
+            editTextView.setTextColor(pal.textSecondary);
+            editTextView.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), Color.TRANSPARENT, pal.accentSoft));
+            confirmTextView.setTextColor(pal.accentPrimary);
+            confirmTextView.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), Color.TRANSPARENT, pal.accentSoft));
+        }""",
+        "LoginActivity.PhoneNumberConfirmView.updateColors Colgram palette & crimson FAB",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg19-phone-confirm-palette-v1",
+    )
+
+    # 2. PhoneNumberConfirmView.show()/dismiss() — 120Hz EASE_OUT_QUINT scale + sheetBgBottom blur canvas
+    _patch_eol_variants(
+        login_act,
+        [
+            """        private void show() {
+            ValueAnimator anim = ValueAnimator.ofFloat(0, 1).setDuration(250);
+            anim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationStart(Animator animation) {
+                    fabContainer.setVisibility(GONE);
+
+                    // TODO: Generify this code, currently it's a clone
+                    float scaleFactor = 10;
+                    int w = (int) (fragmentView.getMeasuredWidth() / scaleFactor);
+                    int h = (int) (fragmentView.getMeasuredHeight() / scaleFactor);
+                    Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    Canvas canvas = new Canvas(bitmap);
+                    canvas.scale(1.0f / scaleFactor, 1.0f / scaleFactor);
+                    canvas.drawColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                    fragmentView.draw(canvas);
+                    Utilities.stackBlurBitmap(bitmap, Math.max(8, Math.max(w, h) / 150));
+                    blurredView.setBackground(new BitmapDrawable(getContext().getResources(), bitmap));
+                    blurredView.setAlpha(0.0f);
+                    blurredView.setVisibility(View.VISIBLE);
+
+                    fragmentView.addView(PhoneNumberConfirmView.this);
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (AndroidUtilities.isAccessibilityTouchExplorationEnabled()) {
+                        fabButton.requestFocus();
+                    }
+                }
+            });
+            anim.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                fabTransform.setProgress(val);
+                blurredView.setAlpha(val);
+                dimmView.setAlpha(val);
+
+                popupLayout.setAlpha(val);
+                float scale = 0.5f + val * 0.5f;
+                popupLayout.setScaleX(scale);
+                popupLayout.setScaleY(scale);
+            });
+            anim.setInterpolator(CubicBezierInterpolator.DEFAULT);
+            anim.start();
+        }"""
+        ],
+        """        private void show() {
+            // colgram-cg19-phone-confirm-anim-v1
+            ValueAnimator anim = ValueAnimator.ofFloat(0, 1).setDuration(260);
+            anim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationStart(Animator animation) {
+                    fabContainer.setVisibility(GONE);
+
+                    // TODO: Generify this code, currently it's a clone
+                    float scaleFactor = 10;
+                    int w = Math.max(1, (int) (fragmentView.getMeasuredWidth() / scaleFactor));
+                    int h = Math.max(1, (int) (fragmentView.getMeasuredHeight() / scaleFactor));
+                    Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    Canvas canvas = new Canvas(bitmap);
+                    canvas.scale(1.0f / scaleFactor, 1.0f / scaleFactor);
+                    canvas.drawColor(ColgramAeroStyler.Palette.resolve().sheetBgBottom);
+                    fragmentView.draw(canvas);
+                    Utilities.stackBlurBitmap(bitmap, Math.max(8, Math.max(w, h) / 150));
+                    blurredView.setBackground(new BitmapDrawable(getContext().getResources(), bitmap));
+                    blurredView.setAlpha(0.0f);
+                    blurredView.setVisibility(View.VISIBLE);
+
+                    fragmentView.addView(PhoneNumberConfirmView.this);
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (AndroidUtilities.isAccessibilityTouchExplorationEnabled()) {
+                        fabButton.requestFocus();
+                    }
+                }
+            });
+            anim.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                fabTransform.setProgress(val);
+                blurredView.setAlpha(val);
+                dimmView.setAlpha(val);
+
+                popupLayout.setAlpha(val);
+                float scale = 0.88f + val * 0.12f;
+                popupLayout.setScaleX(scale);
+                popupLayout.setScaleY(scale);
+            });
+            anim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+            anim.start();
+        }""",
+        "LoginActivity.PhoneNumberConfirmView.show crisp 120Hz animation",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg19-phone-confirm-anim-v1",
+    )
+
+    _patch_eol_variants(
+        login_act,
+        [
+            """        private void dismiss() {
+            if (dismissed) return;
+            dismissed = true;
+
+            callback.onDismiss(this);
+
+            ValueAnimator anim = ValueAnimator.ofFloat(1, 0).setDuration(250);
+            anim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (getParent() instanceof ViewGroup) {
+                        ((ViewGroup) getParent()).removeView(PhoneNumberConfirmView.this);
+                    }
+                    fabContainer.setVisibility(VISIBLE);
+                }
+            });
+            anim.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                blurredView.setAlpha(val);
+                dimmView.setAlpha(val);
+                fabTransform.setProgress(val);
+                popupLayout.setAlpha(val);
+
+                float scale = 0.5f + val * 0.5f;
+                popupLayout.setScaleX(scale);
+                popupLayout.setScaleY(scale);
+            });
+            anim.setInterpolator(CubicBezierInterpolator.DEFAULT);
+            anim.start();
+        }"""
+        ],
+        """        private void dismiss() {
+            // colgram-cg19-phone-confirm-dismiss-v1
+            if (dismissed) return;
+            dismissed = true;
+
+            callback.onDismiss(this);
+
+            ValueAnimator anim = ValueAnimator.ofFloat(1, 0).setDuration(200);
+            anim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (getParent() instanceof ViewGroup) {
+                        ((ViewGroup) getParent()).removeView(PhoneNumberConfirmView.this);
+                    }
+                    fabContainer.setVisibility(VISIBLE);
+                }
+            });
+            anim.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                blurredView.setAlpha(val);
+                dimmView.setAlpha(val);
+                fabTransform.setProgress(val);
+                popupLayout.setAlpha(val);
+
+                float scale = 0.88f + val * 0.12f;
+                popupLayout.setScaleX(scale);
+                popupLayout.setScaleY(scale);
+            });
+            anim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+            anim.start();
+        }""",
+        "LoginActivity.PhoneNumberConfirmView.dismiss crisp 120Hz animation",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg19-phone-confirm-dismiss-v1",
+    )
+
+    # 3. LoginActivity.onCustomTransitionAnimation() — fix Intro->Login RED->BLUE->RED morph flash & canvas mismatch
+    _patch_eol_variants(
+        login_act,
+        [
+            """            TransformableLoginButtonView transformButton = new TransformableLoginButtonView(fragmentView.getContext());
+            transformButton.setButtonText(startMessagingButton.getPaint(), startMessagingButton.getText().toString());"""
+        ],
+        """            // colgram-cg19-intro-morph-palette-v1
+            final ColgramAeroStyler.Palette colgramPal = ColgramAeroStyler.Palette.resolve();
+            TransformableLoginButtonView transformButton = new TransformableLoginButtonView(fragmentView.getContext());
+            transformButton.setButtonText(startMessagingButton.getPaint(), startMessagingButton.getText().toString());
+            transformButton.setBackgroundColor(colgramPal.accentPrimary);
+            transformButton.setColor(0xFFFFFFFF);""",
+        "LoginActivity.onCustomTransitionAnimation transformButton crimson palette",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg19-intro-morph-palette-v1",
+    )
+    _patch_eol_variants(
+        login_act,
+        [
+            """                    keyboardLinearLayout.setAlpha(1);
+                    startMessagingButton.setVisibility(View.VISIBLE);
+                    fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                    floatingButton.setButtonVisible(true, false);
+
+                    FrameLayout frameLayout = (FrameLayout) fragmentView;
+                    frameLayout.removeView(transformButton);
+
+                    if (animationFinishCallback != null) {
+                        AndroidUtilities.runOnUIThread(animationFinishCallback);
+                        animationFinishCallback = null;
+                    }
+                    isAnimatingIntro = false;
+
+                    callback.run();
+                }
+            });
+            int bgColor = Theme.getColor(Theme.key_windowBackgroundWhite);"""
+        ],
+        """                    keyboardLinearLayout.setAlpha(1);
+                    startMessagingButton.setVisibility(View.VISIBLE);
+                    fragmentView.setBackgroundColor(colgramPal.sheetBgBottom);
+                    floatingButton.setButtonVisible(true, false);
+
+                    FrameLayout frameLayout = (FrameLayout) fragmentView;
+                    frameLayout.removeView(transformButton);
+
+                    if (animationFinishCallback != null) {
+                        AndroidUtilities.runOnUIThread(animationFinishCallback);
+                        animationFinishCallback = null;
+                    }
+                    isAnimatingIntro = false;
+
+                    callback.run();
+                }
+            });
+            int bgColor = colgramPal.sheetBgBottom;""",
+        "LoginActivity.onCustomTransitionAnimation bgColor uses sheetBgBottom",
+        eol_patch_fn=eol_patch_fn,
+        marker="fragmentView.setBackgroundColor(colgramPal.sheetBgBottom);",
+    )
+    _patch_eol_variants(
+        login_act,
+        [
+            """                transformButton.setTranslationX(fromX + (toX - fromX) * val);
+                transformButton.setTranslationY(fromY + (toY - fromY) * val);
+            });
+            animator.setInterpolator(CubicBezierInterpolator.DEFAULT);"""
+        ],
+        """                transformButton.setTranslationX(fromX + (toX - fromX) * val);
+                transformButton.setTranslationY(fromY + (toY - fromY) * val);
+            });
+            animator.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);""",
+        "LoginActivity.onCustomTransitionAnimation EASE_OUT_QUINT",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # 4. LoginActivity.updateColors() — keep floatingButton progressView white on crimson FAB
+    _patch_eol_variants(
+        login_act,
+        [
+            """        floatingButton.updateColors();
+        floatingButtonIcon.setColor(0xFFFFFFFF);
+        floatingButtonIcon.setBackgroundColor(pal.accentPrimary);
+        floatingButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(56), pal.accentPrimary, pal.accentSecondary));"""
+        ],
+        """        floatingButton.updateColors();
+        floatingButtonIcon.setColor(0xFFFFFFFF);
+        floatingButtonIcon.setBackgroundColor(pal.accentPrimary);
+        floatingButton.progressView.setProgressColor(0xFFFFFFFF);
+        floatingButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(56), pal.accentPrimary, pal.accentSecondary));""",
+        "LoginActivity.updateColors floatingButton white progress indicator",
+        eol_patch_fn=eol_patch_fn,
+        marker="floatingButton.progressView.setProgressColor(0xFFFFFFFF);",
+    )
+
+    # 5. openFragmentButton & resetAccountButton — replace stock blue Theme keys with Colgram palette
+    _patch_eol_variants(
+        login_act,
+        [
+            """                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));"""
+        ],
+        """                ColgramAeroStyler.Palette colgramFragPal = ColgramAeroStyler.Palette.resolve();
+                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramFragPal.accentPrimary, colgramFragPal.accentSecondary));""",
+        "LoginActivity openFragmentButton Colgram palette",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramFragPal.accentPrimary",
+    )
+    _patch_eol_variants(
+        login_act,
+        [
+            """            if (currentType != AUTH_TYPE_FRAGMENT_SMS) {
+                problemText.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
+            }
+            wrongCode.setTextColor(Theme.getColor(Theme.key_text_RedBold));"""
+        ],
+        """            if (openFragmentButton != null) {
+                ColgramAeroStyler.Palette colgramSmsPal = ColgramAeroStyler.Palette.resolve();
+                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramSmsPal.accentPrimary, colgramSmsPal.accentSecondary));
+            }
+            if (currentType != AUTH_TYPE_FRAGMENT_SMS) {
+                problemText.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
+            }
+            wrongCode.setTextColor(Theme.getColor(Theme.key_text_RedBold));""",
+        "LoginActivitySmsView.updateColors refresh openFragmentButton",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramSmsPal.accentPrimary",
+    )
+    _patch_eol_variants(
+        login_act,
+        [
+            """            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));"""
+        ],
+        """            ColgramAeroStyler.Palette colgramResetPal = ColgramAeroStyler.Palette.resolve();
+            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramResetPal.accentPrimary, colgramResetPal.accentSecondary));""",
+        "LoginActivity resetAccountButton Colgram palette",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramResetPal.accentPrimary",
+    )
+
+
+def _patch_theme_java(repo_path: str, eol_patch_fn=None) -> None:
+    theme_java = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar", "Theme.java"
+    )
+    if not os.path.isfile(theme_java):
+        return
+
+    _patch_eol_variants(
+        theme_java,
+        [
+            """        // Accents
+        if (key == key_windowBackgroundWhiteInputFieldActivated
+                || key == key_dialogInputFieldActivated
+                || key == key_chats_actionBackground
+                || key == key_chats_actionPressedBackground
+                || key == key_dialogFloatingButton
+                || key == key_chat_messagePanelSend
+                || key == key_switchTrackChecked
+                || key == key_checkboxCheck
+                || key == key_featuredStickers_addButton
+                || key == key_featuredStickers_addButton2) {
+            return COLGRAM_CYBER_ACCENT;
+        }
+        if (key == key_featuredStickers_addButtonPressed) {
+            return COLGRAM_CYBER_ACCENT_DARK;
+        }"""
+        ],
+        """        // Accents
+        if (key == key_windowBackgroundWhiteInputFieldActivated
+                || key == key_dialogInputFieldActivated
+                || key == key_chats_actionBackground
+                || key == key_dialogFloatingButton
+                || key == key_chat_messagePanelSend
+                || key == key_switchTrackChecked
+                || key == key_checkboxCheck
+                || key == key_featuredStickers_addButton
+                || key == key_featuredStickers_addButton2) {
+            return COLGRAM_CYBER_ACCENT;
+        }
+        if (key == key_featuredStickers_addButtonPressed
+                || key == key_chats_actionPressedBackground) {
+            return COLGRAM_CYBER_ACCENT_DARK;
+        }""",
+        "Theme.colgramCyberOverride actionPressedBackground dark crimson",
+        eol_patch_fn=eol_patch_fn,
+        marker="if (key == key_featuredStickers_addButtonPressed\n                || key == key_chats_actionPressedBackground)",
+    )
+
+    _patch_eol_variants(
+        theme_java,
+        [
+            """                || key == key_windowBackgroundWhiteValueText
+                || key == key_dialogTextLink
+                || key == key_text_RedRegular
+                || key == key_text_RedBold) {"""
+        ],
+        """                || key == key_windowBackgroundWhiteValueText
+                || key == key_changephoneinfo_image2
+                || key == key_dialogTextBlue
+                || key == key_dialogTextBlue2
+                || key == key_dialogTextBlue4
+                || key == key_dialogTextLink
+                || key == key_text_RedRegular
+                || key == key_text_RedBold) {""",
+        "Theme.colgramCyberOverride add changephoneinfo_image2 and dialogTextBlue keys",
+        eol_patch_fn=eol_patch_fn,
+        marker="|| key == key_changephoneinfo_image2",
+    )
+
+
+def _strip_dialogs_easter_egg(repo_path: str) -> None:
+    dialogs = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "DialogsActivity.java"
+    )
+    if not os.path.isfile(dialogs):
+        return
+    norm, eol = _read_norm(dialogs)
+    if "ColgramEasterEggs.handleDialogsTitleTap" not in norm:
+        return
+    target = """        actionBar.setTitleActionRunnable(() -> {
+            if (ColgramEasterEggs.handleDialogsTitleTap(DialogsActivity.this, fragmentView)) {
+                return;
+            }"""
+    replacement = "        actionBar.setTitleActionRunnable(() -> {"
+    if target not in norm:
+        raise RuntimeError(f"ui_polish_patches: DialogsActivity handleDialogsTitleTap anchor mismatch in {dialogs}")
+    _write_if_changed(dialogs, norm, norm.replace(target, replacement, 1), eol)
+
+
+def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:
+    """Apply CG19 UI polish & bugfix patches cleanly and 2-pass idempotently."""
+    _patch_login_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    _patch_theme_java(repo_path, eol_patch_fn=eol_patch_fn)
+    _strip_dialogs_easter_egg(repo_path)

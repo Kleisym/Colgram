@@ -71,6 +71,8 @@ final class ColgramLocalDnsProxy implements Closeable {
     private final Map<String, CacheEntry> cache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CompletableFuture<byte[]>> inflightByKey =
             new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong networkEpoch =
+            new java.util.concurrent.atomic.AtomicLong(0L);
     private final Semaphore inflight = new Semaphore(64);
     private final ExecutorService workers = new java.util.concurrent.ThreadPoolExecutor(
             0, 68, 30L, TimeUnit.SECONDS,
@@ -263,6 +265,7 @@ final class ColgramLocalDnsProxy implements Closeable {
         if (key == null) {
             return lookupUpstream(q, query);
         }
+        final long startEpoch = networkEpoch.get();
         CompletableFuture<byte[]> created = new CompletableFuture<>();
         CompletableFuture<byte[]> existing = inflightByKey.putIfAbsent(key, created);
         if (existing != null) {
@@ -274,7 +277,8 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
         try {
             byte[] result = lookupUpstream(q, query);
-            if (result != null && result.length >= 12 && (result[3] & 0x0F) == 0) {
+            if (result != null && result.length >= 12 && (result[3] & 0x0F) == 0
+                    && startEpoch == networkEpoch.get()) {
                 cacheReply(key, q, result);
             }
             created.complete(result);
@@ -377,6 +381,19 @@ final class ColgramLocalDnsProxy implements Closeable {
         if (pos + 4 > msg.length) return null;
         int qtype = ((msg[pos] & 0xFF) << 8) | (msg[pos + 1] & 0xFF);
         return new Question(name.toString().toLowerCase(Locale.ROOT), qtype);
+    }
+
+    /** Flushes cached/inflight DNS answers and resets DoH state on physical network transitions. */
+    void onNetworkChanged() {
+        networkEpoch.incrementAndGet();
+        cache.clear();
+        for (CompletableFuture<byte[]> f : inflightByKey.values()) {
+            f.complete(null);
+        }
+        inflightByKey.clear();
+        if (customForwarder == null) {
+            ColgramDohResolver.onNetworkChanged();
+        }
     }
 
     @Override

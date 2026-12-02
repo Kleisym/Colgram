@@ -30,6 +30,7 @@ public final class ColgramUnlimitedMemory {
     private static final String KEY_CACHE_LIMIT = "cache_limit";
     private static final String KEY_KEEP_MEDIA = "keep_media";
     private static final String KEY_KEEP_MEDIA_TYPE_PREFIX = "keep_media_type_";
+    private static final int KEEP_MEDIA_ONE_WEEK = 0;
     private static final int KEEP_MEDIA_FOREVER = 2;
     private static final int KEEP_MEDIA_ONE_MONTH = 1;
 
@@ -67,6 +68,7 @@ public final class ColgramUnlimitedMemory {
 
     public static int toMainConfigCacheLimit(int capMb) {
         if (capMb <= 0) return Integer.MAX_VALUE;
+        if (capMb == 256) return -256;
         if (capMb == 512) return -512;
         if (capMb == 1024) return -1024;
         if (capMb == 2048) return 2;
@@ -81,12 +83,16 @@ public final class ColgramUnlimitedMemory {
     public static void applyStorageCap(Context context, int capMb) {
         if (context == null) return;
         final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        ColgramConfig.init(appCtx);
+        ColgramShieldConfig.init(appCtx);
         if (capMb <= 0) {
+            ColgramConfig.setExplicitUncappedLocalV5(true);
             ColgramConfig.setUnlimitedMemoryEnabled(true);
             apply(appCtx, true);
             return;
         }
-        ColgramShieldConfig.init(appCtx);
+        ColgramConfig.setExplicitUncappedLocalV5(false);
+        ColgramShieldConfig.setInfiniteVirtualStorageEnabled(true);
         ColgramShieldConfig.setStorageCapEnabled(true);
         ColgramShieldConfig.setStorageHardCapMb(capMb);
         ColgramConfig.setUnlimitedMemoryEnabled(false);
@@ -101,7 +107,7 @@ public final class ColgramUnlimitedMemory {
         try {
             ColgramBootJobService.scheduleStorageOptimize(appCtx);
         } catch (Throwable ignored) {}
-        ColgramStorageCapEnforcer.enforceIfNeededAsync(appCtx, false);
+        ColgramStorageCapEnforcer.enforceIfNeededAsync(appCtx, true);
     }
 
     /** Syncs cache limits and Shield hard cap across all accounts. */
@@ -142,21 +148,28 @@ public final class ColgramUnlimitedMemory {
                 if (capMb <= 0) capMb = ColgramShieldConfig.DEFAULT_STORAGE_HARD_CAP_MB;
                 int finiteLimit = toMainConfigCacheLimit(capMb);
                 int restoredKeep = prefs.getInt("colgram_prev_keep_media", KEEP_MEDIA_ONE_MONTH);
+                if (restoredKeep == KEEP_MEDIA_FOREVER || restoredKeep < 0) {
+                    restoredKeep = KEEP_MEDIA_ONE_MONTH;
+                }
                 targetGlobalKeep = restoredKeep;
                 editor.putInt(KEY_CACHE_LIMIT, finiteLimit);
                 editor.putInt(KEY_KEEP_MEDIA, restoredKeep);
                 for (int t = 0; t < 4; t++) {
                     String pk = "colgram_prev_" + KEY_KEEP_MEDIA_TYPE_PREFIX + t;
                     String tk = KEY_KEEP_MEDIA_TYPE_PREFIX + t;
+                    int defaultForType = (t == 0) ? KEEP_MEDIA_ONE_MONTH : KEEP_MEDIA_ONE_WEEK;
+                    int val;
                     if (prefs.contains(pk)) {
-                        int val = prefs.getInt(pk, restoredKeep);
-                        editor.putInt(tk, val);
+                        val = prefs.getInt(pk, defaultForType);
                         editor.remove(pk);
-                        targetKeepTypes[t] = val >= 0 ? val : restoredKeep;
                     } else {
-                        editor.remove(tk);
-                        targetKeepTypes[t] = restoredKeep;
+                        val = prefs.getInt(tk, defaultForType);
                     }
+                    if (val == KEEP_MEDIA_FOREVER || val < 0) {
+                        val = defaultForType;
+                    }
+                    editor.putInt(tk, val);
+                    targetKeepTypes[t] = val;
                 }
                 editor.remove("colgram_prev_cache_limit");
                 editor.remove("colgram_prev_keep_media");
@@ -201,22 +214,24 @@ public final class ColgramUnlimitedMemory {
         }
     }
 
-    /** Applied once at startup off the critical UI path so hard 1 GB cap or Unlimited stays consistent. */
+    /** Applied once at startup off the critical UI path so Singular 512 MB cap or explicit Unlimited stays consistent. */
     public static void restore(Context context) {
         if (context == null) return;
         final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         ColgramOptimizer.scheduleAfterStartup(() -> {
             try {
+                ColgramConfig.init(appCtx);
                 ColgramShieldConfig.init(appCtx);
                 ColgramStorageIndex.init(appCtx.getFilesDir());
             } catch (Throwable ignored) {}
+            boolean initialSingularVacuum = ColgramShieldConfig.consumeNeedsInitialSingularVacuum();
             if (!ColgramShieldConfig.isStorageCapEnabled() && ColgramConfig.isUnlimitedMemoryEnabled()) {
                 apply(appCtx, true);
                 if (ColgramConfig.isAutoCompressStorageEnabled()) {
                     autoCompressOversizedCacheImagesAsync(appCtx);
                 }
             } else {
-                // Default 3-tier virtual storage hard cap (default 1024 MB)
+                // Singular Infinite Cloud Storage hard cap (default 512 MB)
                 apply(appCtx, false);
                 if (ColgramConfig.isUnlimitedMemoryEnabled()) {
                     ColgramConfig.setUnlimitedMemoryEnabled(false);
@@ -226,7 +241,11 @@ public final class ColgramUnlimitedMemory {
                 ColgramBootJobService.scheduleStorageOptimize(appCtx);
             } catch (Throwable ignored) {}
             try {
-                ColgramStorageCapEnforcer.scheduleInitialAccountingAndEnforce(appCtx);
+                if (initialSingularVacuum) {
+                    ColgramStorageCapEnforcer.scheduleInitialSingularVacuum(appCtx);
+                } else {
+                    ColgramStorageCapEnforcer.scheduleInitialAccountingAndEnforce(appCtx);
+                }
             } catch (Throwable ignored) {}
         });
     }

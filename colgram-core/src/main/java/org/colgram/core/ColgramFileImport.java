@@ -352,6 +352,28 @@ public final class ColgramFileImport {
     }
 
     public static boolean cleanupRejectedStagedFile(Context context, String path) {
+        return cleanupInboxFileIfSafe(context, path, false);
+    }
+
+    public static boolean cleanupCompletedStagedFile(Context context, String path) {
+        return cleanupInboxFileIfSafe(context, path, true);
+    }
+
+    public static void scheduleCompletedStagedFileCleanup(Context context, String path) {
+        if (context == null || path == null || path.isEmpty()) {
+            return;
+        }
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        File candidate = new File(path);
+        File extInbox = app.getExternalFilesDir("colgram_inbox");
+        File intInbox = app.getFilesDir() != null ? new File(app.getFilesDir(), "colgram_inbox") : null;
+        if (!isPathInsideInbox(extInbox, candidate) && !isPathInsideInbox(intInbox, candidate)) {
+            return;
+        }
+        ColgramStorageCapEnforcer.scheduleInboxFileCleanup(app, path);
+    }
+
+    private static boolean cleanupInboxFileIfSafe(Context context, String path, boolean skipActive) {
         if (context == null || path == null || path.isEmpty()) {
             return false;
         }
@@ -365,7 +387,18 @@ public final class ColgramFileImport {
         if (!isPathInsideInbox(extInbox, candidate) && !isPathInsideInbox(intInbox, candidate)) {
             return false;
         }
-        return candidate.delete();
+        if (skipActive) {
+            Set<String> active = ColgramStorageOptimizer.getActiveTelegramFilePaths();
+            if (ColgramStorageOptimizer.isPathActive(candidate, active)) {
+                return false;
+            }
+        }
+        long len = candidate.length();
+        boolean deleted = candidate.delete();
+        if (deleted) {
+            ColgramStorageCapEnforcer.onFileDeleted(candidate, len);
+        }
+        return deleted;
     }
 
     private static StagedUri openStagedUriSync(Context context, ContentResolver cr, Uri uri,

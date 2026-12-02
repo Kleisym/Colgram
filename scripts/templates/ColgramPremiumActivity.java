@@ -157,7 +157,7 @@ public class ColgramPremiumActivity extends BaseFragment {
         listView = new RecyclerListView(context);
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);
+        ColgramMenuChrome.setupTelegramSectionsList(listView);
         root.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         listAdapter = new ListAdapter(context);
@@ -390,6 +390,12 @@ public class ColgramPremiumActivity extends BaseFragment {
 
         ListAdapter(Context ctx) {
             this.mContext = ctx;
+            setHasStableIds(true);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
         }
 
         @Override
@@ -431,17 +437,16 @@ public class ColgramPremiumActivity extends BaseFragment {
             switch (viewType) {
                 case 5:
                     v = new ColgramMenuChrome.HeroBannerCell(mContext);
+                    v.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 case 0:
                     v = new HeaderCell(mContext, resourceProvider);
-                    v.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
                     break;
                 case 2:
                     v = new ShadowSectionCell(mContext, resourceProvider);
                     break;
                 case 3:
                     v = new TextDetailSettingsCell(mContext);
-                    v.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
                     break;
                 case 4:
                     v = new TextInfoPrivacyCell(mContext, resourceProvider);
@@ -449,7 +454,6 @@ public class ColgramPremiumActivity extends BaseFragment {
                 case 1:
                 default:
                     v = new TextCheckCell(mContext, resourceProvider);
-                    v.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
                     break;
             }
             return new RecyclerListView.Holder(v);
@@ -470,7 +474,7 @@ public class ColgramPremiumActivity extends BaseFragment {
                         R.drawable.msg_reactions,
                         ColgramMenuChrome.COLOR_VIOLET,
                         "Colgram Premium+",
-                        "Реальные клиентские функции без подписки и без фейковых запросов",
+                        "Локальные улучшения чатов и интерфейса",
                         "АКТИВНО",
                         ColgramPremiumConfig.isBlockSponsoredAdsEnabled() ? "Без рекламы" : "Реклама вкл",
                         "Тегов: " + taggedCount,
@@ -563,9 +567,8 @@ public class ColgramPremiumActivity extends BaseFragment {
                             formatActiveIconSummary(),
                             R.drawable.msg_theme, ColgramMenuChrome.COLOR_INDIGO, divider);
                 } else if (position == infiniteStorageRow) {
-                    ColgramMenuChrome.applyDetailIcon(td, "Бесконечное хранилище (≤ 1 ГБ на диске)",
-                            "Лимит: " + (ColgramShieldConfig.getStorageHardCapMb() <= 0 ? "Безлимит" : (ColgramShieldConfig.getStorageHardCapMb() + " МБ"))
-                                    + " · сжатие WebP/zlib и умная дегидратация",
+                    ColgramMenuChrome.applyDetailIcon(td, "Облачное хранилище и кэш",
+                            org.colgram.core.ColgramStorageCapEnforcer.formatSingularSettingsSubtitle(mContext),
                             R.drawable.msg_folders, ColgramMenuChrome.COLOR_AMBER, divider);
                 } else if (position == ghostHubRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Режим призрака и Анти-Удаление",
@@ -591,9 +594,6 @@ public class ColgramPremiumActivity extends BaseFragment {
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> list = new ArrayList<>();
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR,
-                new Class[]{HeaderCell.class, TextCheckCell.class, TextDetailSettingsCell.class},
-                null, null, null, Theme.key_windowBackgroundWhite));
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
@@ -624,8 +624,6 @@ public class ColgramPremiumActivity extends BaseFragment {
                 new Class[]{TextInfoPrivacyCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextInfoPrivacyCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText4));
-        list.add(new ThemeDescription(listView, ThemeDescription.FLAG_BACKGROUNDFILTER,
-                new Class[]{ShadowSectionCell.class}, null, null, null, Theme.key_windowBackgroundGrayShadow));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,

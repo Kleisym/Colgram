@@ -44,6 +44,10 @@ final class ColgramCallUdpRelay {
     private static final ConcurrentHashMap<String, DnsCacheEntry> HOST_DNS_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, CompletableFuture<InetAddress>> HOST_DNS_INFLIGHT =
             new ConcurrentHashMap<>();
+    private static final java.util.Set<Map<InetSocketAddress, DatagramSocket>> ACTIVE_UPSTREAM_MAPS =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final java.util.concurrent.atomic.AtomicLong udpEpoch =
+            new java.util.concurrent.atomic.AtomicLong(0L);
 
     private static ExecutorService createUdpExecutor() {
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
@@ -122,6 +126,7 @@ final class ColgramCallUdpRelay {
             throws IOException {
         if (vpn == null) throw new IOException("Call VPN has stopped");
         Map<InetSocketAddress, DatagramSocket> upstreams = new ConcurrentHashMap<>();
+        ACTIVE_UPSTREAM_MAPS.add(upstreams);
         Map<InetSocketAddress, InetSocketAddress> targetClients = new ConcurrentHashMap<>();
         Map<InetSocketAddress, Long> decoyCooldown = new ConcurrentHashMap<>();
         AtomicReference<InetSocketAddress> activeClient = new AtomicReference<>();
@@ -197,6 +202,7 @@ final class ColgramCallUdpRelay {
                 recycleBuffer(bytes);
             }
         } finally {
+            ACTIVE_UPSTREAM_MAPS.remove(upstreams);
             for (DatagramSocket upstream : upstreams.values()) upstream.close();
         }
     }
@@ -354,9 +360,41 @@ final class ColgramCallUdpRelay {
         HOST_DNS_CACHE.put(host.toLowerCase(java.util.Locale.ROOT), new DnsCacheEntry(address, now + ttl));
     }
 
+    /** Flushes stale host DNS answers and closes protected UDP upstream sockets bound to the prior network. */
+    public static int onNetworkChanged() {
+        udpEpoch.incrementAndGet();
+        HOST_DNS_CACHE.clear();
+        for (CompletableFuture<InetAddress> f : HOST_DNS_INFLIGHT.values()) {
+            f.complete(null);
+        }
+        HOST_DNS_INFLIGHT.clear();
+        int closed = 0;
+        for (Map<InetSocketAddress, DatagramSocket> map : ACTIVE_UPSTREAM_MAPS) {
+            for (DatagramSocket sock : map.values()) {
+                if (sock != null) {
+                    try {
+                        sock.close();
+                        closed++;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            map.clear();
+        }
+        return closed;
+    }
+
+    static void registerUpstreamMapForTest(Map<InetSocketAddress, DatagramSocket> map) {
+        if (map != null) ACTIVE_UPSTREAM_MAPS.add(map);
+    }
+
+    static void unregisterUpstreamMapForTest(Map<InetSocketAddress, DatagramSocket> map) {
+        if (map != null) ACTIVE_UPSTREAM_MAPS.remove(map);
+    }
+
     private static InetAddress resolveHostWithCoalesce(String host, VpnService vpn) {
         InetAddress cached = lookupCachedHost(host);
         if (cached != null) return cached;
+        final long startEpoch = udpEpoch.get();
         String key = host.toLowerCase(java.util.Locale.ROOT);
         CompletableFuture<InetAddress> created = new CompletableFuture<>();
         CompletableFuture<InetAddress> existing = HOST_DNS_INFLIGHT.putIfAbsent(key, created);
@@ -380,7 +418,7 @@ final class ColgramCallUdpRelay {
                     && !ColgramConfig.isMaxAnonymityEnabled()) {
                 resolved = InetAddress.getByName(host);
             }
-            if (resolved != null) cacheHost(host, resolved);
+            if (resolved != null && startEpoch == udpEpoch.get()) cacheHost(host, resolved);
             created.complete(resolved);
             return resolved;
         } catch (Throwable ignored) {

@@ -5,6 +5,11 @@ import os
 import re
 import shutil
 
+try:
+    from sync_utils import write_text_if_changed
+except ImportError:
+    from scripts.sync_utils import write_text_if_changed
+
 _NOOP_COLGRAM_AI_ACTIVITY = """package org.telegram.ui;
 
 import android.content.Context;
@@ -360,9 +365,10 @@ def _write_build_flags(repo_path: str, koliti_enabled: bool) -> None:
         "    private ColgramBuildFlags() {}\n"
         "}\n"
     )
-    with open(flags_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(content)
-    print(f" [+] Set Telegram-Src ColgramBuildFlags.KOLITI_ENABLED = {flag_literal}")
+    if write_text_if_changed(flags_path, content, encoding="utf-8", newline="\n"):
+        print(f" [+] Set Telegram-Src ColgramBuildFlags.KOLITI_ENABLED = {flag_literal}")
+    else:
+        print(f" [=] Telegram-Src ColgramBuildFlags.KOLITI_ENABLED already {flag_literal}")
 
 
 def _configure_standalone_gradle(repo_path: str) -> None:
@@ -421,10 +427,13 @@ def _configure_standalone_gradle(repo_path: str) -> None:
             f"{ind}    shrinkResources true\n"
             f"{ind}    multiDexEnabled true\n"
             f"{ind}    proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), '../TMessagesProj/proguard-rules.pro'\n"
-            f"{ind}    ndk.debugSymbolLevel = 'FULL'\n"
+            f"{ind}    ndk.debugSymbolLevel = 'NONE'\n"
             f"{ind}}}\n"
         )
         text = text[:bt_match.start(2)] + release_block + text[bt_match.start(2):]
+
+    # Standalone APKs never upload Play .aab bundles, so FULL symbol extraction wastes build time.
+    text = text.replace("ndk.debugSymbolLevel = 'FULL'", "ndk.debugSymbolLevel = 'NONE'")
 
     # Allow -PcolgramAbis=arm64-v8a,x86_64 to override afat ABI filters cleanly
     if "colgramAbis" not in text:
@@ -448,9 +457,7 @@ def _configure_standalone_gradle(repo_path: str) -> None:
         )
 
     updated = text.replace("\n", eol)
-    if updated != raw:
-        with open(gradle_path, "w", encoding="utf-8", newline="") as fh:
-            fh.write(updated)
+    if write_text_if_changed(gradle_path, updated, encoding="utf-8", newline=""):
         print(" [+] Configured TMessagesProj_AppStandalone/build.gradle (useLegacyPackaging + R8 release + noCompress + colgramAbis)")
 
 
@@ -517,9 +524,8 @@ def _configure_proguard_rules(repo_path: str) -> None:
         "-dontwarn org.telegram.ui.ColgramAi*\n"
     )
     updated = (text + block).replace("\n", eol)
-    with open(rules_path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(updated)
-    print(" [+] Appended safe Colgram R8 keep & -dontobfuscate rules (v4) to TMessagesProj/proguard-rules.pro")
+    if write_text_if_changed(rules_path, updated, encoding="utf-8", newline=""):
+        print(" [+] Appended safe Colgram R8 keep & -dontobfuscate rules (v4) to TMessagesProj/proguard-rules.pro")
 
 
 def _configure_llama_gradle(repo_path: str, koliti_enabled: bool) -> None:
@@ -542,9 +548,7 @@ def _configure_llama_gradle(repo_path: str, koliti_enabled: bool) -> None:
             if "project(':colgram-llama').projectDir" not in new_text:
                 new_text = new_text.rstrip("\n") + "\nproject(':colgram-llama').projectDir = file('colgram-llama')\n"
         updated = new_text.replace("\n", eol)
-        if updated != raw:
-            with open(settings_path, "w", encoding="utf-8", newline="") as fh:
-                fh.write(updated)
+        write_text_if_changed(settings_path, updated, encoding="utf-8", newline="")
 
     proj_gradle = os.path.join(repo_path, "TMessagesProj", "build.gradle")
     if os.path.isfile(proj_gradle):
@@ -570,9 +574,23 @@ def _configure_llama_gradle(repo_path: str, koliti_enabled: bool) -> None:
                         + new_text[anchor.end():]
                     )
         updated = new_text.replace("\n", eol)
-        if updated != raw:
-            with open(proj_gradle, "w", encoding="utf-8", newline="") as fh:
-                fh.write(updated)
+        write_text_if_changed(proj_gradle, updated, encoding="utf-8", newline="")
+
+
+def _has_stale_koliti_native_libs(repo_path: str) -> bool:
+    koliti_sos = {"libcolgram_llama.so", "libsherpa-onnx-jni.so", "libomp.so"}
+    for stale_rel in (
+        os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "merged_native_libs"),
+        os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "stripped_native_libs"),
+        os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "merged_jni_libs"),
+    ):
+        stale_dir = os.path.join(repo_path, stale_rel)
+        if not os.path.isdir(stale_dir):
+            continue
+        for _root, _dirs, files in os.walk(stale_dir):
+            if any(fn in koliti_sos for fn in files):
+                return True
+    return False
 
 
 def _sync_koliti_assets_and_native(repo_path: str, koliti_enabled: bool) -> None:
@@ -593,16 +611,26 @@ def _sync_koliti_assets_and_native(repo_path: str, koliti_enabled: bool) -> None
         "ColgramNativeAiDeviceTest.java",
     )
 
-    if os.path.isdir(core_build_dir):
-        shutil.rmtree(core_build_dir, ignore_errors=True)
-    for stale_rel in (
-        os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "merged_native_libs"),
-        os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "stripped_native_libs"),
-        os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "merged_jni_libs"),
-    ):
-        stale_dir = os.path.join(repo_path, stale_rel)
-        if os.path.isdir(stale_dir):
-            shutil.rmtree(stale_dir, ignore_errors=True)
+    mode_stamp_path = os.path.join(repo_path, ".colgram-koliti-mode")
+    desired_mode = "1" if koliti_enabled else "0"
+    prev_mode = None
+    if os.path.isfile(mode_stamp_path):
+        with open(mode_stamp_path, "r", encoding="utf-8", errors="ignore") as mf:
+            prev_mode = mf.read().strip()
+    need_build_cleanup = (prev_mode != desired_mode) or (
+        not koliti_enabled and _has_stale_koliti_native_libs(repo_path)
+    )
+    if need_build_cleanup:
+        if os.path.isdir(core_build_dir):
+            shutil.rmtree(core_build_dir, ignore_errors=True)
+        for stale_rel in (
+            os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "merged_native_libs"),
+            os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "stripped_native_libs"),
+            os.path.join("TMessagesProj_AppStandalone", "build", "intermediates", "merged_jni_libs"),
+        ):
+            stale_dir = os.path.join(repo_path, stale_rel)
+            if os.path.isdir(stale_dir):
+                shutil.rmtree(stale_dir, ignore_errors=True)
 
     if not koliti_enabled:
         if os.path.isdir(llama_dir):
@@ -640,11 +668,13 @@ def _sync_koliti_assets_and_native(repo_path: str, koliti_enabled: bool) -> None
             os.remove(test_file)
 
         if os.path.isdir(ui_dir):
+            stubs_written = 0
             for filename, stub_code in _NOOP_KOLITI_UI_STUBS.items():
                 dst = os.path.join(ui_dir, filename)
-                with open(dst, "w", encoding="utf-8", newline="\n") as fh:
-                    fh.write(stub_code)
-            print(" [+] Installed no-op Koliti UI stubs in Telegram-Src for clean Main APK compilation")
+                if write_text_if_changed(dst, stub_code, encoding="utf-8", newline="\n"):
+                    stubs_written += 1
+            if stubs_written:
+                print(" [+] Installed no-op Koliti UI stubs in Telegram-Src for clean Main APK compilation")
     else:
         for key, path in asset_targets:
             stash_dir = os.path.join(stash_root, key)
@@ -652,6 +682,8 @@ def _sync_koliti_assets_and_native(repo_path: str, koliti_enabled: bool) -> None
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 shutil.move(stash_dir, path)
                 print(f" [+] Restored cached assets/{key} into Telegram-Src")
+
+    write_text_if_changed(mode_stamp_path, desired_mode + "\n", encoding="utf-8", newline="\n")
 
 
 def _patch_text_replace_eol(full_path: str, target: str, replacement: str, label: str, eol_patch_fn) -> None:

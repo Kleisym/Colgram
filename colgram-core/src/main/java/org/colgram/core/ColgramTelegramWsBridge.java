@@ -293,7 +293,9 @@ public final class ColgramTelegramWsBridge {
     static final long PREWARM_TTL_MS = 75_000L;
     static final long PREWARM_REFRESH_MS = 60_000L;
     private static final long CELLULAR_PREWARM_TTL_MS = 25_000L;
-    private static final long CELLULAR_PREWARM_REFRESH_MS = 20_000L;
+    private static final long CELLULAR_PREWARM_REFRESH_MS = 45_000L;
+    private static final long CELLULAR_PREWARM_ACTIVITY_WINDOW_MS = 45_000L;
+    private static volatile long lastCellularPrewarmRefreshAtMs = 0L;
     private static final long DC135_DEAD_COOLDOWN_MS = 2_000L;
     private static final long DC135_MAX_BACKOFF_MS = 4_000L;
     private static final int DC135_WIFI_CONNECT_TIMEOUT_MS = 700;
@@ -786,7 +788,12 @@ public final class ColgramTelegramWsBridge {
     }
 
     public static void resetNetworkState() {
+        resetNetworkState(true);
+    }
+
+    public static void resetNetworkState(boolean runWarmup) {
         PREWARMED_POOL.clearAll();
+        lastCellularPrewarmRefreshAtMs = 0L;
         for (int i = 0; i < lastWorkingByDc.length(); i++) {
             lastWorkingByDc.set(i, null);
             lastSuccessAtByDc.set(i, 0L);
@@ -801,7 +808,9 @@ public final class ColgramTelegramWsBridge {
         spoofSniCursor.set(0);
         perHostIps.clear();
         clearCooldowns();
-        warmUp();
+        if (runWarmup) {
+            warmUp();
+        }
     }
 
     /** Clears per-DC transient cooldowns and temporary endpoint deprioritizations without wiping DNS cache. */
@@ -877,13 +886,23 @@ public final class ColgramTelegramWsBridge {
         if (!workedOnNetwork && !ColgramDpiBypass.isWsPreferredAnyBucket()) {
             return;
         }
+        if (cellularNetwork) {
+            if (!ColgramDpiBypass.isActiveCellularKeepaliveMode()) return;
+            if (!ColgramDpiBypass.hasRecentRxWithin(CELLULAR_PREWARM_ACTIVITY_WINDOW_MS)) return;
+            if ((now - lastCellularPrewarmRefreshAtMs) < CELLULAR_PREWARM_REFRESH_MS) return;
+        }
         boolean wantProtected = ColgramDpiBypass.activeSystemDpiVpn() != null;
+        boolean refreshed = false;
         for (int signedDc : PREWARM_TARGET_DCS) {
             int normDc = Math.abs(signedDc);
             boolean media = signedDc < 0;
             if (PREWARMED_POOL.needsForegroundRefresh(normDc, media, wantProtected, now)) {
                 replenishPrewarmedAsync(normDc, media, 1);
+                refreshed = true;
             }
+        }
+        if (refreshed && cellularNetwork) {
+            lastCellularPrewarmRefreshAtMs = now;
         }
     }
 
@@ -912,7 +931,15 @@ public final class ColgramTelegramWsBridge {
         WsSession hit = PREWARMED_POOL.take(norm, media, wantProtected, now);
         if (hit != null) {
             hit.fromPrewarm = true;
-            if (norm == 2 && !media) {
+            if (cellularNetwork) {
+                if (hit.rawSocket instanceof ColgramNativeDesync.NativeSocket) {
+                    applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.rawSocket);
+                }
+                if (hit.socket instanceof ColgramNativeDesync.NativeSocket) {
+                    applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.socket);
+                }
+            }
+            if (norm == 2 && !media && (!cellularNetwork || ColgramDpiBypass.isActiveCellularKeepaliveMode())) {
                 replenishPrewarmedAsync(norm, false);
             }
         }
@@ -1745,8 +1772,8 @@ public final class ColgramTelegramWsBridge {
             if (!upgradeWebSocket(in, out, realHost)) {
                 throw new IOException("WebSocket upgrade rejected by " + ip + " (" + realHost + ")");
             }
-            tuneConnectedSocket(tcp.socket);
-            tuneConnectedSocket(ssl);
+            tuneConnectedSocket(tcp.socket, !forPrewarm);
+            tuneConnectedSocket(ssl, !forPrewarm);
             ssl.setSoTimeout(0);
             int bucket = bucketFor(normDc, media);
             int rttMs = (int) Math.max(1L, Math.min(60_000L, (System.nanoTime() - startNs) / 1_000_000L));
@@ -2187,11 +2214,27 @@ public final class ColgramTelegramWsBridge {
     }
 
     private static void tuneConnectedSocket(Socket s) {
+        tuneConnectedSocket(s, true);
+    }
+
+    private static void tuneConnectedSocket(Socket s, boolean applyCellularKeepalive) {
         if (s == null) return;
         try { s.setTcpNoDelay(true); } catch (Throwable ignored) {}
         try { s.setKeepAlive(true); } catch (Throwable ignored) {}
-        if (cellularNetwork && s instanceof ColgramNativeDesync.NativeSocket) {
-            ((ColgramNativeDesync.NativeSocket) s).setKeepalive(25, 10, 3, 20_000);
+        if (applyCellularKeepalive && cellularNetwork && s instanceof ColgramNativeDesync.NativeSocket) {
+            applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) s);
+        }
+    }
+
+    static void applyAdaptiveWsKeepalive(ColgramNativeDesync.NativeSocket ns) {
+        if (ns == null || !cellularNetwork) return;
+        int mode = ColgramDpiBypass.cellularKeepaliveMode(false);
+        if (mode == ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE) {
+            ns.setKeepalive(25, 10, 3, 20_000);
+        } else if (mode == ColgramDpiBypass.KEEPALIVE_MODE_DOZE) {
+            ns.setKeepalive(150, 30, 3, 45_000);
+        } else {
+            ns.setKeepalive(120, 30, 3, 45_000);
         }
     }
 

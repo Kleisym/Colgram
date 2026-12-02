@@ -79,13 +79,6 @@ public final class ColgramNativeAiDeviceTest {
                 Class<?> orbCls = Class.forName("org.telegram.ui.ColgramAiOrbView", true, ctx.getClassLoader());
                 Object orb = orbCls.getConstructor(Context.class).newInstance(ctx);
                 assertNotNull(orb);
-
-                Class<?> eggsCls = Class.forName("org.telegram.ui.ColgramEasterEggs", true, ctx.getClassLoader());
-                java.lang.reflect.Method match = eggsCls.getDeclaredMethod(
-                        "matchSecretPrompt", String.class, android.view.View.class);
-                Object eggResp = match.invoke(null, ".koliti", null);
-                assertNotNull(eggResp);
-                assertTrue(eggResp.toString().contains("Koliti"));
             } catch (Throwable t) {
                 uiErr.set(t);
             }

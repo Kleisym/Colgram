@@ -282,18 +282,55 @@ public class ColgramUpdater {
         if (context == null || apkUrl == null) return;
         final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
 
-        File dlDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-        if (dlDir != null) {
-            File oldFile = new File(dlDir, "Colgram-Update.apk");
-            if (oldFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                oldFile.delete();
-            }
-        }
+        cleanupStaleUpdateApks(appCtx, 0L);
 
         mainHandler.post(() -> Toast.makeText(
                 appCtx, "Загрузка Colgram " + versionName + " через защищённый канал...", Toast.LENGTH_SHORT).show());
         downloadViaColgramHttpFallback(appCtx, apkUrl, expectedSha256);
+    }
+
+    /** Deletes downloaded Colgram-Update*.apk files when already installed or older than maxAgeMs. */
+    public static long cleanupStaleUpdateApks(Context context, long maxAgeMs) {
+        if (context == null) return 0L;
+        Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        long reclaimed = 0L;
+        long nowMs = System.currentTimeMillis();
+        long appUpdatedMs = 0L;
+        try {
+            android.content.pm.PackageInfo pi = appCtx.getPackageManager()
+                    .getPackageInfo(appCtx.getPackageName(), 0);
+            if (pi != null) {
+                appUpdatedMs = pi.lastUpdateTime;
+            }
+        } catch (Throwable ignored) {}
+
+        File[] dirs = new File[]{
+                appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                appCtx.getFilesDir() != null ? new File(appCtx.getFilesDir(), "cache") : null
+        };
+        for (File dir : dirs) {
+            if (dir == null || !dir.isDirectory()) continue;
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            for (File f : files) {
+                if (f == null || !f.isFile()) continue;
+                String name = f.getName();
+                if (!name.startsWith("Colgram-Update") || !(name.endsWith(".apk") || name.endsWith(".apk.tmp"))) {
+                    continue;
+                }
+                long mtime = f.lastModified();
+                boolean installedAlready = appUpdatedMs > 0L && mtime > 0L && appUpdatedMs >= (mtime + 5000L);
+                boolean expired = maxAgeMs <= 0L || (mtime > 0L && nowMs > mtime && (nowMs - mtime) >= maxAgeMs);
+                if (installedAlready || expired) {
+                    long len = f.length();
+                    if (f.delete()) {
+                        reclaimed += len;
+                        ColgramStorageCapEnforcer.onFileDeleted(f, len);
+                    }
+                }
+            }
+        }
+        return reclaimed;
     }
 
     private static void downloadViaColgramHttpFallback(final Context ctx, final String apkUrl, final String expectedSha256) {
@@ -338,8 +375,13 @@ public class ColgramUpdater {
                         return;
                     }
                 }
+                ColgramStorageCapEnforcer.markDiskDirty();
                 mainHandler.post(() -> installApk(ctx, file));
             } catch (Throwable t) {
+                if (file.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    file.delete();
+                }
                 mainHandler.post(() -> Toast.makeText(ctx, "Загрузка обновления не завершилась: " + t.getMessage(), Toast.LENGTH_LONG).show());
             } finally {
                 if (conn != null) conn.disconnect();

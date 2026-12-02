@@ -157,6 +157,8 @@ public class ColgramConfig {
     private static volatile boolean unlimitedMemoryConfigured = false;
     private static volatile boolean unlimitedMemoryEnabled = false;
     private static volatile boolean preV4UnlimitedOptIn = false;
+    private static volatile boolean explicitUncappedLocalV5 = false;
+    private static volatile boolean singularStorageV5NeedsInitialVacuum = false;
     private static volatile boolean autoCompressStorageEnabled = true;
     private static volatile boolean alwaysBackgroundEnabled = true;
     private static volatile long lastAutoUpdateCheckMs = 0L;
@@ -271,6 +273,23 @@ public class ColgramConfig {
                     .putBoolean("colgram_defaults_v4_cap_migrated", true)
                     .apply();
         }
+        // One-time v5 Singular Infinite Cloud Storage rescue migration:
+        // legacy ci183/v4 unlimited_memory_enabled=true left phones uncapped at 0L cap (3 GB+ bloat).
+        // Rescue to Singular 512 MB cap unless explicitly set uncapped AFTER v5 migration.
+        if (!sp.getBoolean(KEY_SINGULAR_STORAGE_V5_MIGRATED, false)) {
+            boolean explicitUncapped = sp.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
+            boolean wasUnlimited = sp.getBoolean(KEY_UNLIMITED_MEMORY, false);
+            SharedPreferences.Editor v5Ed = sp.edit()
+                    .putBoolean(KEY_SINGULAR_STORAGE_V5_MIGRATED, true)
+                    .putBoolean("auto_compress_storage_enabled", true);
+            if (!explicitUncapped) {
+                v5Ed.putBoolean(KEY_UNLIMITED_MEMORY, false);
+                if (wasUnlimited) {
+                    singularStorageV5NeedsInitialVacuum = true;
+                }
+            }
+            v5Ed.apply();
+        }
         // One-time safety migration: lead auto-forwarding to Saved Messages must be strictly opt-in
         // so messages from other chats are NEVER silently forwarded into Saved Messages by default.
         if (!sp.getBoolean("colgram_save_leads_optin_v1", false)) {
@@ -375,6 +394,8 @@ public class ColgramConfig {
             unlimitedMemoryConfigured = false;
             unlimitedMemoryEnabled = false;
             preV4UnlimitedOptIn = false;
+            explicitUncappedLocalV5 = false;
+            singularStorageV5NeedsInitialVacuum = false;
             autoCompressStorageEnabled = true;
         }
     }
@@ -459,6 +480,7 @@ public class ColgramConfig {
         unlimitedMemoryConfigured = p.contains(KEY_UNLIMITED_MEMORY);
         unlimitedMemoryEnabled = p.getBoolean(KEY_UNLIMITED_MEMORY, false);
         preV4UnlimitedOptIn = p.getBoolean(KEY_PRE_V4_UNLIMITED_OPTIN, false);
+        explicitUncappedLocalV5 = p.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
         autoCompressStorageEnabled = p.getBoolean("auto_compress_storage_enabled", true);
         alwaysBackgroundEnabled = p.getBoolean(KEY_ALWAYS_BACKGROUND, true);
         lastAutoUpdateCheckMs = p.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L);
@@ -568,6 +590,9 @@ public class ColgramConfig {
                 break;
             case KEY_PRE_V4_UNLIMITED_OPTIN:
                 preV4UnlimitedOptIn = p.getBoolean(KEY_PRE_V4_UNLIMITED_OPTIN, false);
+                break;
+            case KEY_EXPLICIT_UNCAPPED_LOCAL_V5:
+                explicitUncappedLocalV5 = p.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
                 break;
             case "auto_compress_storage_enabled":
                 autoCompressStorageEnabled = p.getBoolean("auto_compress_storage_enabled", true);
@@ -1348,6 +1373,8 @@ public class ColgramConfig {
     // --- Unlimited memory ---
     private static final String KEY_UNLIMITED_MEMORY = "unlimited_memory_enabled";
     private static final String KEY_PRE_V4_UNLIMITED_OPTIN = "colgram_pre_v4_unlimited_optin";
+    private static final String KEY_SINGULAR_STORAGE_V5_MIGRATED = "colgram_singular_storage_v5_migrated";
+    private static final String KEY_EXPLICIT_UNCAPPED_LOCAL_V5 = "colgram_explicit_uncapped_local_v5";
 
     // --- Built-in spam guard & Colemailer suite ---
     private static final String KEY_SPAM_GUARD = "spam_guard_enabled";
@@ -1876,11 +1903,33 @@ public class ColgramConfig {
         return preV4UnlimitedOptIn;
     }
 
+    public static boolean isExplicitUncappedLocalV5() {
+        return explicitUncappedLocalV5;
+    }
+
+    public static void setExplicitUncappedLocalV5(boolean explicit) {
+        explicitUncappedLocalV5 = explicit;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, explicit).apply();
+        }
+    }
+
+    public static boolean consumeSingularStorageV5InitialVacuumNeeded() {
+        boolean needed = singularStorageV5NeedsInitialVacuum;
+        singularStorageV5NeedsInitialVacuum = false;
+        return needed;
+    }
+
     public static void setUnlimitedMemoryEnabled(boolean enabled) {
         if (prefs != null) {
             unlimitedMemoryConfigured = true;
             unlimitedMemoryEnabled = enabled;
-            prefs.edit().putBoolean(KEY_UNLIMITED_MEMORY, enabled).apply();
+            SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_UNLIMITED_MEMORY, enabled);
+            if (prefs.getBoolean(KEY_SINGULAR_STORAGE_V5_MIGRATED, false)) {
+                explicitUncappedLocalV5 = enabled;
+                ed.putBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, enabled);
+            }
+            ed.apply();
         }
     }
 
