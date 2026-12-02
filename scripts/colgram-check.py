@@ -52,8 +52,59 @@ import zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(REPO, "Telegram-Src")
-JAVA_HOME = r"C:\colgram-tools\jdk-17.0.20.1+1"
-JAVAC = os.path.join(JAVA_HOME, "bin", "javac.exe")
+def _resolve_java_home():
+    for candidate in (
+        os.environ.get("JAVA_HOME"),
+        r"C:\colgram-tools\jdk-17.0.20.1+1" if os.name == "nt" else None,
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    javac_on_path = shutil.which("javac")
+    if javac_on_path:
+        return os.path.dirname(os.path.dirname(os.path.abspath(javac_on_path)))
+    return r"C:\colgram-tools\jdk-17.0.20.1+1" if os.name == "nt" else ""
+
+
+def _resolve_javac():
+    exe = "javac.exe" if os.name == "nt" else "javac"
+    env_home = os.environ.get("JAVA_HOME")
+    if env_home:
+        cand = os.path.join(env_home, "bin", exe)
+        if os.path.isfile(cand):
+            return cand
+    if os.name == "nt":
+        win_cand = os.path.join(r"C:\colgram-tools\jdk-17.0.20.1+1", "bin", "javac.exe")
+        if os.path.isfile(win_cand):
+            return win_cand
+    which = shutil.which("javac")
+    if which:
+        return which
+    return os.path.join(JAVA_HOME, "bin", exe) if JAVA_HOME else "javac"
+
+
+def _resolve_android_jar():
+    homes = [
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        os.path.join(os.path.expanduser("~"), "Android", "Sdk"),
+    ]
+    if os.name == "nt":
+        homes += [
+            os.path.join(os.path.expanduser("~"), "AppData", "Local", "Android", "Sdk"),
+            r"C:\android-sdk",
+        ]
+    for base in homes:
+        if base:
+            jar = os.path.join(base, "platforms", "android-34", "android.jar")
+            if os.path.isfile(jar):
+                return jar
+    if os.name == "nt":
+        return os.path.join(r"C:\android-sdk", "platforms", "android-34", "android.jar")
+    return ""
+
+
+JAVA_HOME = _resolve_java_home()
+JAVAC = _resolve_javac()
 
 CLASSES_DIRS = [
     os.path.join(SRC, "TMessagesProj", "build", "intermediates", "javac",
@@ -64,7 +115,7 @@ CLASSES_DIRS = [
 CP_FILE = os.path.join(SRC, "TMessagesProj", "build", "colgram-classpath.txt")
 R_JAR = os.path.join(SRC, "TMessagesProj", "build", "intermediates",
                      "compile_r_class_jar", "standalone", "generateStandaloneRFile", "R.jar")
-ANDROID_JAR = r"C:\android-sdk\platforms\android-34\android.jar"
+ANDROID_JAR = _resolve_android_jar()
 
 # Source roots javac may pull dependencies from on demand (via -sourcepath).
 # This is what lets us check one file without compiling all of Telegram.
@@ -477,7 +528,7 @@ def main():
         # Only expose Telegram's source tree if the compiled output is incomplete.
         existing_roots += [fwd(r) for r in missing_source_roots(targets)]
         if existing_roots:
-            f.write(f"-sourcepath\n{';'.join(existing_roots)}\n")
+            f.write(f"-sourcepath\n{os.pathsep.join(existing_roots)}\n")
         for t in targets:
             f.write(f'"{fwd(t)}"\n')
 

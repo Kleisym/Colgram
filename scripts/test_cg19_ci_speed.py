@@ -410,6 +410,43 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
         self.assertNotIn(r"C:\Colgram", prebuild)
         self.assertIn("Path(__file__).resolve().parents[1]", prebuild)
 
+    def test_colgram_check_cross_platform_paths(self):
+        cc_path = SCRIPTS / "colgram-check.py"
+        cc_src = cc_path.read_text(encoding="utf-8")
+        self.assertIn('os.environ.get("JAVA_HOME")', cc_src)
+        self.assertIn('os.environ.get("ANDROID_HOME")', cc_src)
+        self.assertIn('os.environ.get("ANDROID_SDK_ROOT")', cc_src)
+        self.assertIn('shutil.which("javac")', cc_src)
+        self.assertIn("os.pathsep.join(existing_roots)", cc_src)
+        self.assertNotIn('JAVAC = os.path.join(JAVA_HOME, "bin", "javac.exe")', cc_src)
+
+        spec = importlib.util.spec_from_file_location("colgram_check_under_test", str(cc_path))
+        mod = importlib.util.module_from_spec(spec)
+        with tempfile.TemporaryDirectory() as td:
+            fake_jdk = Path(td) / "jdk"
+            fake_sdk = Path(td) / "sdk"
+            javac_name = "javac.exe" if os.name == "nt" else "javac"
+            fake_javac = fake_jdk / "bin" / javac_name
+            fake_javac.parent.mkdir(parents=True)
+            fake_javac.write_text("", encoding="utf-8")
+            fake_jar = fake_sdk / "platforms" / "android-34" / "android.jar"
+            fake_jar.parent.mkdir(parents=True)
+            fake_jar.write_bytes(b"PK")
+            saved = {k: os.environ.get(k) for k in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT")}
+            try:
+                os.environ["JAVA_HOME"] = str(fake_jdk)
+                os.environ["ANDROID_HOME"] = str(fake_sdk)
+                os.environ["ANDROID_SDK_ROOT"] = str(fake_sdk)
+                spec.loader.exec_module(mod)
+                self.assertEqual(Path(mod.JAVAC), fake_javac)
+                self.assertEqual(Path(mod.ANDROID_JAR), fake_jar)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
