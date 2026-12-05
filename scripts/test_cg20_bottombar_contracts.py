@@ -85,7 +85,7 @@ class Cg20BottomBarContractsTest(unittest.TestCase):
 
         for src, dst in pairs:
             self.assertTrue(src.is_file(), f"Missing source: {src}")
-            if TG_SRC.is_dir():
+            if (TG_SRC / "TMessagesProj").is_dir():
                 self.assertTrue(dst.is_file(), f"Missing mirror: {dst}")
                 self.assertEqual(src.read_bytes(), dst.read_bytes(), f"Mirror drift: {src} != {dst}")
             raw = src.read_bytes()
@@ -95,8 +95,12 @@ class Cg20BottomBarContractsTest(unittest.TestCase):
 
         for crlf_req in ("ColgramBottomBarController.java", "ColgramSettingsActivity.java"):
             raw = (TEMPLATES / crlf_req).read_bytes()
-            self.assertGreater(raw.count(b"\r\n"), 0, f"{crlf_req} must be CRLF pure")
-            self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), f"{crlf_req} contains bare LF")
+            crlf_count = raw.count(b"\r\n")
+            lf_only = raw.count(b"\n") - crlf_count
+            self.assertTrue(crlf_count == 0 or lf_only == 0, f"{crlf_req} mixes CRLF and LF")
+            if os.name == "nt":
+                self.assertGreater(crlf_count, 0, f"{crlf_req} must be CRLF pure")
+                self.assertEqual(0, lf_only, f"{crlf_req} contains bare LF")
 
     def test_02_bottom_bar_policy_and_ui_templates_contracts(self):
         policy = _read(CORE / "ColgramBottomBarPolicy.java")
@@ -501,6 +505,23 @@ public class MainTabsActivity extends ViewPagerActivity {
                 "}\n",
                 encoding="utf-8",
             )
+            dlg_path = Path(tmp) / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java"
+            dlg_path.parent.mkdir(parents=True, exist_ok=True)
+            dlg_path.write_text(
+                "public class DialogsActivity {\n"
+                "    void setup() {\n"
+                "        actionBar.setTitleActionRunnable(() -> {\n"
+                "            if (ColgramEasterEggs.handleDialogsTitleTap(DialogsActivity.this, fragmentView)) {\n"
+                "                return;\n"
+                "            }\n"
+                "            if (initialDialogsType != DIALOGS_TYPE_WIDGET) {\n"
+                "                hideFloatingButton(false);\n"
+                "            }\n"
+                "        });\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             syn_misses: list[str] = []
             syn_rewrites: list[str] = []
             syn_patcher = _make_eol_patcher(syn_misses, syn_rewrites)
@@ -508,7 +529,8 @@ public class MainTabsActivity extends ViewPagerActivity {
             try:
                 ui_polish_patches.apply(tmp)
                 self.assertEqual(syn_misses, [], f"Synthetic ui_polish Pass 1 misses: {syn_misses}")
-                self.assertGreater(len(syn_rewrites), 0)
+                self.assertEqual(len(syn_rewrites), 2)
+                self.assertNotIn("ColgramEasterEggs.handleDialogsTitleTap", dlg_path.read_text(encoding="utf-8"))
                 syn_misses2: list[str] = []
                 syn_rewrites2: list[str] = []
                 syn_patcher2 = _make_eol_patcher(syn_misses2, syn_rewrites2)

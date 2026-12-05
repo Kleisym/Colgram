@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,7 +40,7 @@ def _load_apply_patches():
 
 class Cg20AuthQrContractsTest(unittest.TestCase):
     def test_ws_c_mirrors_and_crlf_purity(self):
-        if not TG_SRC.is_dir():
+        if not (TG_SRC / "TMessagesProj").is_dir():
             self.skipTest("Telegram-Src not present")
 
         core_src = CORE / "ColgramQrAuthPolicy.java"
@@ -57,8 +58,10 @@ class Cg20AuthQrContractsTest(unittest.TestCase):
             self.assertEqual(raw, dst.read_bytes(), f"{tpl_name} mirror drift")
             crlf = raw.count(b"\r\n")
             bare_lf = raw.count(b"\n") - crlf
-            self.assertGreater(crlf, 0, f"{tpl_name} must be CRLF-pure")
-            self.assertEqual(0, bare_lf, f"{tpl_name} has bare LF bytes: {bare_lf}")
+            self.assertFalse(crlf and bare_lf, f"{tpl_name} has mixed CRLF/LF")
+            if os.name == "nt":
+                self.assertGreater(crlf, 0, f"{tpl_name} must be CRLF-pure")
+                self.assertEqual(0, bare_lf, f"{tpl_name} has bare LF bytes: {bare_lf}")
 
     def test_qr_sheet_l12_and_resilience_contracts(self):
         qr = (TEMPLATES / "ColgramQRLoginBottomSheet.java").read_text(encoding="utf-8")

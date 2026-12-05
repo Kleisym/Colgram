@@ -49,7 +49,7 @@ def _patch_eol_variants(
         return False
     norm, eol = _read_norm(filepath)
     repl_norm = replacement.replace("\r\n", "\n")
-    if (marker and marker in norm) or (repl_norm and repl_norm in norm):
+    if (marker and marker in norm) or (not marker and repl_norm and repl_norm in norm):
         return False
     eff_eol_fn = eol_patch_fn if eol_patch_fn is not None else DEFAULT_EOL_PATCH_FN
     for anchor in anchors:
@@ -531,21 +531,32 @@ def _strip_dialogs_easter_egg(repo_path: str, eol_patch_fn=None) -> None:
     )
     if not os.path.isfile(dialogs):
         return
-    norm, _ = _read_norm(dialogs)
+    norm, eol = _read_norm(dialogs)
     if "ColgramEasterEggs.handleDialogsTitleTap" not in norm:
         return
-    target = """        actionBar.setTitleActionRunnable(() -> {
+    target_with_next = """        actionBar.setTitleActionRunnable(() -> {
+            if (ColgramEasterEggs.handleDialogsTitleTap(DialogsActivity.this, fragmentView)) {
+                return;
+            }
+            if (initialDialogsType != DIALOGS_TYPE_WIDGET) {"""
+    repl_with_next = """        actionBar.setTitleActionRunnable(() -> {
+            if (initialDialogsType != DIALOGS_TYPE_WIDGET) {"""
+    fallback_target = """        actionBar.setTitleActionRunnable(() -> {
             if (ColgramEasterEggs.handleDialogsTitleTap(DialogsActivity.this, fragmentView)) {
                 return;
             }"""
-    replacement = "        actionBar.setTitleActionRunnable(() -> {"
-    _patch_eol_variants(
-        dialogs,
-        [target],
-        replacement,
-        "DialogsActivity strip ColgramEasterEggs.handleDialogsTitleTap",
-        eol_patch_fn=eol_patch_fn,
-    )
+    fallback_repl = "        actionBar.setTitleActionRunnable(() -> {"
+    eff_eol_fn = eol_patch_fn if eol_patch_fn is not None else DEFAULT_EOL_PATCH_FN
+    if target_with_next in norm:
+        if eff_eol_fn is not None:
+            eff_eol_fn(dialogs, target_with_next, repl_with_next, "DialogsActivity strip ColgramEasterEggs.handleDialogsTitleTap")
+        else:
+            _write_if_changed(dialogs, norm, norm.replace(target_with_next, repl_with_next, 1), eol)
+        return
+    if fallback_target in norm:
+        _write_if_changed(dialogs, norm, norm.replace(fallback_target, fallback_repl, 1), eol)
+        return
+    _record_miss(dialogs, "DialogsActivity strip ColgramEasterEggs.handleDialogsTitleTap")
 
 
 def _patch_chat_attach_alert(repo_path: str, eol_patch_fn=None) -> None:
