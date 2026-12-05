@@ -71,7 +71,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'APK GGUF 4096B alignment failed' }
         & $zipalign -c -P 16 4 $alignedTmp
         if ($LASTEXITCODE -ne 0) { throw 'APK zipalign verification failed' }
-        & $apksigner sign --ks $debugKs --ks-pass 'pass:android' --key-pass 'pass:android' `
+        & $apksigner sign --alignment-preserved true --ks $debugKs --ks-pass 'pass:android' --key-pass 'pass:android' `
             --ks-key-alias 'androiddebugkey' --out $destination $alignedTmp
         if ($LASTEXITCODE -ne 0) { throw 'Debug APK signing failed' }
         & $zipalign -c -P 16 4 $destination

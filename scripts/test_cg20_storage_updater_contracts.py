@@ -287,6 +287,15 @@ class Cg20StorageUpdaterContractsTest(unittest.TestCase):
         self.assertIn("python3 scripts/align_gguf_apk.py /tmp/colgram-koliti-aligned.apk", build_yml)
         self.assertIn("scripts/test_cg20_storage_updater_contracts.py", build_yml)
         self.assertIn("'$ZIPALIGN' -f -P 16 4".replace("'", '"'), build_yml)
+        # apksigner re-pads stored entries to 4 B unless --alignment-preserved is set,
+        # which silently undoes the 4096 B GGUF alignment (CI Run #226 Step #14).
+        koliti_sign = build_yml[build_yml.index("- name: Audit, Zipalign & Sign Koliti APK"):]
+        koliti_sign = koliti_sign[: koliti_sign.index("- name: Upload Koliti APK Artifact")]
+        sign_idx = koliti_sign.index('"$APKSIGNER" sign')
+        self.assertIn("--alignment-preserved true", koliti_sign[sign_idx : koliti_sign.index("--out", sign_idx)])
+        self.assertLess(sign_idx, koliti_sign.index("align_gguf_apk.py --check"))
+        ps1 = _read(ROOT / "scripts/build-apk.ps1")
+        self.assertRegex(ps1, r"\$apksigner sign --alignment-preserved true ")
 
         report = update_upstream.inspect_upstream_status(
             repo_root=str(ROOT),

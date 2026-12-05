@@ -667,7 +667,8 @@ jobs:
           python3 scripts/align_gguf_apk.py /tmp/colgram-koliti-aligned.apk
           "$ZIPALIGN" -c -P 16 4 /tmp/colgram-koliti-aligned.apk
           KOLITI_OUT="Colgram-${UPSTREAM_TAG}-Koliti.apk"
-          "$APKSIGNER" sign --ks colgram.keystore \
+          "$APKSIGNER" sign --alignment-preserved true \
+            --ks colgram.keystore \
             --ks-type PKCS12 \
             --ks-pass "pass:$KEYSTORE_PASS" \
             --key-pass "pass:$KEY_PASS" \
