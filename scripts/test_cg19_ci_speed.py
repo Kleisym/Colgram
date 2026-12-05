@@ -447,6 +447,39 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_colgram_check_syntax_sorts_targets_and_filters_static_import_noise(self):
+        cc_path = SCRIPTS / "colgram-check.py"
+        spec = importlib.util.spec_from_file_location("colgram_check_syntax_test", str(cc_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        tfs = mod.template_files()
+        cfs = mod.core_files()
+        self.assertEqual(tfs, sorted(tfs))
+        self.assertEqual(cfs, sorted(cfs))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            ok_java = Path(td) / "StaticImportDeviceTest.java"
+            ok_java.write_text(
+                "package org.colgram.core;\n"
+                "import static org.junit.Assert.assertTrue;\n"
+                "public class StaticImportDeviceTest {\n"
+                "    public void ok() { assertTrue(true); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc, msg = mod.syntax_only_check([str(ok_java)], str(out_dir))
+            self.assertEqual(rc, 0, msg)
+            argfile = (out_dir / "syntax-args.txt").read_text(encoding="utf-8")
+            self.assertIn('-sourcepath\n""\n', argfile)
+
+            bad_java = Path(td) / "BrokenSyntax.java"
+            bad_java.write_text("package p;\npublic class BrokenSyntax { void f( { }\n", encoding="utf-8")
+            rc_bad, msg_bad = mod.syntax_only_check([str(bad_java)], str(out_dir))
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("error:", msg_bad)
+
     def test_application_loader_turbo1_marker_requires_api24_gate(self):
         patcher = _load_apply_patches()
         marker = patcher._SUPERSEDED_TURBO_MARKERS["ApplicationLoader.java turbo #1"]

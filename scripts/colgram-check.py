@@ -155,13 +155,15 @@ def syntax_only_check(targets, out_dir):
     ~3s of JVM startup each, which dwarfs the actual work once there are more than a
     couple of files.
     """
-    cmd = [
-        JAVAC,
-        "-proc:none",
-        "-encoding", "UTF-8",
-        "-d", out_dir,
-        "-sourcepath", "",   # resolve nothing from source
-    ] + targets
+    os.makedirs(out_dir, exist_ok=True)
+    argfile = os.path.join(out_dir, "syntax-args.txt")
+    with open(argfile, "w", encoding="utf-8") as f:
+        f.write("-proc:none\n-encoding\nUTF-8\n")
+        f.write(f"-d\n{out_dir.replace(chr(92), '/')}\n")
+        f.write("-sourcepath\n\"\"\n")
+        for t in targets:
+            f.write(f'"{t.replace(chr(92), "/")}"\n')
+    cmd = [JAVAC, f"@{argfile}"]
     try:
         res = subprocess.run(cmd, capture_output=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -172,11 +174,26 @@ def syntax_only_check(targets, out_dir):
     #   - "cannot find symbol" / "package ... does not exist"  (classpath absent)
     #   - "cannot access ..."                                  (classpath absent)
     #   - "method does not override ..."                       (@Override needs supertype)
+    #   - "static import only from classes and interfaces"     (static import missing on classpath)
+    #   - "non-static variable super cannot be referenced ..." (supertype missing on classpath)
+    #   - "reference to ... is ambiguous"                      (overload resolution on error types)
     # Anything left is a genuine parse/structure error.
-    noise = ("cannot find symbol", "does not exist", "package ",
-             "cannot access", "does not override", "cannot inherit")
-    real = [ln for ln in out.splitlines()
-            if "error:" in ln and not any(n in ln for n in noise)]
+    noise = (
+        "cannot find symbol",
+        "does not exist",
+        "package ",
+        "cannot access",
+        "does not override",
+        "cannot inherit",
+        "static import only from classes and interfaces",
+        "non-static variable super cannot be referenced",
+    )
+    real = [
+        ln for ln in out.splitlines()
+        if "error:" in ln
+        and not any(n in ln for n in noise)
+        and not ("reference to " in ln and " is ambiguous" in ln)
+    ]
     if real:
         return 1, "\n".join(real)
     return 0, ""
@@ -364,17 +381,18 @@ def template_files():
     tdir = os.path.join(REPO, "scripts", "templates")
     if not os.path.isdir(tdir):
         return []
-    return [os.path.join(tdir, n) for n in os.listdir(tdir) if n.endswith(".java")]
+    return [os.path.join(tdir, n) for n in sorted(os.listdir(tdir)) if n.endswith(".java")]
 
 
 def core_files():
     cdir = os.path.join(REPO, "colgram-core", "src", "main", "java")
     result = []
-    for root, _d, files in os.walk(cdir):
-        for n in files:
+    for root, dirs, files in os.walk(cdir):
+        dirs.sort()
+        for n in sorted(files):
             if n.endswith(".java"):
                 result.append(os.path.join(root, n))
-    return result
+    return sorted(result)
 
 
 def resolve_check_target(src_file):
