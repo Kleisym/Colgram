@@ -195,7 +195,11 @@ class StabilityAndOverlayContractsTest(unittest.TestCase):
         self.assertIn("reapStaleSessions(", dpi)
         self.assertIn("pinnedTelegramL3Relay", dpi)
         self.assertIn("resetL3WhitelistCache()", dpi)
-        self.assertIn("!overlayActive && !telegram && isEligibleForL3RelayCascade", dpi)
+        dpi_norm = " ".join(dpi.split())
+        self.assertIn(
+            "final boolean l3HandoffCapable = !overlayActive && (proxyHop ? isEligibleForL3RelayCascade(destHost, destPort, true) : (!telegram && isEligibleForL3RelayCascade(destHost, destPort)));",
+            dpi_norm,
+        )
 
         pm = read_text("colgram-core/src/main/java/org/colgram/core/ColgramProxyManager.java")
         self.assertIn("public static void onScreenTurnedOn()", pm)

@@ -20,6 +20,7 @@ import org.colgram.core.ColgramAiConfig;
 import org.colgram.core.ColgramBuildFlags;
 import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramProxyManager;
+import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
@@ -28,8 +29,10 @@ import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.LayoutHelper;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Customizable horizontal Quick Access Panel mounted in DialogsActivity's top panel.
@@ -70,6 +73,9 @@ public class ColgramQuickBarView extends FrameLayout {
             new ActionDef("settings", "Colgram", "Настройки Colgram", R.drawable.msg_settings, ColgramMenuChrome.COLOR_SLATE)
     };
 
+    private static final CopyOnWriteArrayList<WeakReference<ColgramQuickBarView>> LIVE_VIEWS =
+            new CopyOnWriteArrayList<>();
+
     private final BaseFragment hostFragment;
     private final HorizontalScrollView scrollView;
     private final LinearLayout chipsRow;
@@ -77,9 +83,53 @@ public class ColgramQuickBarView extends FrameLayout {
     private Runnable onCollapseToButtonRequested;
     private long lastNavActionMs;
 
+    public static void notifyExternalStateChanged() {
+        AndroidUtilities.runOnUIThread(() -> {
+            for (WeakReference<ColgramQuickBarView> ref : LIVE_VIEWS) {
+                ColgramQuickBarView view = ref.get();
+                if (view == null) {
+                    LIVE_VIEWS.remove(ref);
+                } else if (view.isAttachedToWindow()) {
+                    view.rebuild();
+                }
+            }
+        });
+    }
+
+    private void registerLiveView() {
+        for (WeakReference<ColgramQuickBarView> ref : LIVE_VIEWS) {
+            ColgramQuickBarView existing = ref.get();
+            if (existing == null) {
+                LIVE_VIEWS.remove(ref);
+            } else if (existing == this) {
+                return;
+            }
+        }
+        LIVE_VIEWS.add(new WeakReference<>(this));
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        registerLiveView();
+        rebuild();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        for (WeakReference<ColgramQuickBarView> ref : LIVE_VIEWS) {
+            ColgramQuickBarView existing = ref.get();
+            if (existing == null || existing == this) {
+                LIVE_VIEWS.remove(ref);
+            }
+        }
+    }
+
     public ColgramQuickBarView(Context context, BaseFragment hostFragment) {
         super(context);
         this.hostFragment = hostFragment;
+        registerLiveView();
         setClipToPadding(false);
         setPadding(dp(4), dp(4), dp(4), dp(4));
 
@@ -325,6 +375,7 @@ public class ColgramQuickBarView extends FrameLayout {
                     triggerGhostOfflineAllAccounts();
                 }
                 rebuild();
+                ColgramBottomBarConfig.notifyStateRefreshed();
                 ColgramUiKit.showNotice(hostFragment, R.drawable.msg_secret,
                         next ? "Невидимка ВКЛ: оффлайн, чтение и набор скрыты"
                                 : "Невидимка ВЫКЛ: обычный онлайн статус",
@@ -599,14 +650,15 @@ public class ColgramQuickBarView extends FrameLayout {
         });
         footerBtns.addView(hideBtn, LayoutHelper.createLinear(0, 44, 0.9f, 0, 0, 8, 0));
 
+        ColgramAeroStyler.Palette savePal = ColgramAeroStyler.Palette.resolve();
         TextView saveBtn = new TextView(act);
         saveBtn.setText("Сохранить");
         saveBtn.setGravity(Gravity.CENTER);
-        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setTextColor(ColgramThemePolicy.contrastInkOn(savePal.accentPrimary));
         saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
         saveBtn.setTypeface(AndroidUtilities.bold());
         GradientDrawable saveBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0xFFE11D48, 0xFFF43F5E});
+                new int[]{savePal.accentPrimary, savePal.accentSecondary});
         saveBg.setCornerRadius(dp(14));
         saveBtn.setBackground(saveBg);
         ColgramMenuChrome.attachSpringPress(saveBtn);

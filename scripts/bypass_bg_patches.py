@@ -383,8 +383,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 refreshNetworkAndNotify();
                             }
                         };""",
-        ],
-        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+            "                        " + """networkCallback = new ConnectivityManager.NetworkCallback() {
                             private int colgramCapsMask(NetworkCapabilities caps) {
                                 if (caps == null) return 0;
                                 int mask = 0;
@@ -457,7 +456,190 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 refreshNetworkAndNotify();
                             }
                         };""",
+        ],
+        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+                            private int colgramCapsMask(NetworkCapabilities caps) {
+                                if (caps == null) return 0;
+                                int mask = 0;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask |= 1;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask |= 2;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask |= 4;
+                                return mask;
+                            }
+
+                            @Override
+                            public void onAvailable(@NonNull Network network) {
+                                colgramLastNetHandle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                NetworkCapabilities caps = null;
+                                try {
+                                    if (connectivityManager != null) {
+                                        caps = connectivityManager.getNetworkCapabilities(network);
+                                    }
+                                } catch (Throwable ignored) {}
+                                int prevMask = colgramLastNetMask;
+                                int nextMask = colgramCapsMask(caps);
+                                boolean vpnChanged = prevMask != -1 && ((prevMask & 4) != (nextMask & 4));
+                                colgramLastNetMask = nextMask;
+                                colgramLastNetValidated = caps != null
+                                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                colgramNotifySystemNetworkTransition(vpnChanged);
+                                refreshNetworkAndNotify(vpnChanged);
+                            }
+
+                            @Override
+                            public void onLost(@NonNull Network network) {
+                                long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                boolean hadVpn = colgramLastNetMask != -1 && (colgramLastNetMask & 4) != 0;
+                                if (colgramLastNetHandle != -1L && handle != 0L && handle != colgramLastNetHandle && !hadVpn) {
+                                    return;
+                                }
+                                colgramLastNetHandle = -1L;
+                                colgramLastNetMask = -1;
+                                colgramLastNetValidated = false;
+                                colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                colgramNotifySystemNetworkTransition(hadVpn);
+                                refreshNetworkAndNotify(hadVpn);
+                            }
+
+                            @Override
+                            public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
+                                long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                int mask = colgramCapsMask(networkCapabilities);
+                                boolean vpnChanged = colgramLastNetMask != -1 && ((colgramLastNetMask & 4) != (mask & 4));
+                                boolean validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                if (!vpnChanged
+                                        && handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && validated == colgramLastNetValidated) {
+                                    return;
+                                }
+                                boolean cellularOnly = (mask & 2) != 0 && (mask & 1) == 0 && (mask & 4) == 0;
+                                if (!vpnChanged
+                                        && handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && cellularOnly
+                                        && !validated) {
+                                    colgramLastNetValidated = false;
+                                    return;
+                                }
+                                boolean validatedRecovered = !colgramLastNetValidated && validated;
+                                long nowMs = android.os.SystemClock.elapsedRealtime();
+                                if (!vpnChanged
+                                        && handle == colgramLastNetHandle
+                                        && mask == colgramLastNetMask
+                                        && !validatedRecovered
+                                        && colgramLastCapRefreshMs > 0L
+                                        && (nowMs - colgramLastCapRefreshMs) < 1500L) {
+                                    return;
+                                }
+                                colgramLastNetHandle = handle;
+                                colgramLastNetMask = mask;
+                                colgramLastNetValidated = validated;
+                                colgramLastCapRefreshMs = nowMs;
+                                colgramNotifySystemNetworkTransition(vpnChanged);
+                                refreshNetworkAndNotify(vpnChanged);
+                            }
+                        };""",
         "ApplicationLoader.java diff network capabilities to filter LTE RSSI jitter",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """    private static void refreshNetworkAndNotify() {
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    ConnectionsManager cm = ConnectionsManager.getInstance(a);
+                    cm.checkConnection();
+                    cm.resumeNetworkMaybe();
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+    }"""
+        ],
+        """    private static final Runnable colgramDeferredNetworkRefresh = ApplicationLoader::refreshNetworkAndNotify;
+
+    private static void colgramNotifySystemNetworkTransition(boolean isVpnTransition) {
+        try {
+            org.colgram.core.ColgramProxyManager.onSystemNetworkTransition(applicationContext, isVpnTransition);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void refreshNetworkAndNotify(boolean deferOnVpnTransition) {
+        if (!deferOnVpnTransition) {
+            refreshNetworkAndNotify();
+            return;
+        }
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        if (applicationHandler != null) {
+            applicationHandler.removeCallbacks(colgramDeferredNetworkRefresh);
+            applicationHandler.postDelayed(colgramDeferredNetworkRefresh, 150L);
+        } else {
+            refreshNetworkAndNotify();
+        }
+    }
+
+    private static void refreshNetworkAndNotify() {
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    ConnectionsManager cm = ConnectionsManager.getInstance(a);
+                    cm.checkConnection();
+                    cm.resumeNetworkMaybe();
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+    }""",
+        "ApplicationLoader.java defer checkConnection/resumeNetworkMaybe 150ms on VPN transitions",
     )
     eol_patch_fn(
         app_loader,
@@ -3886,9 +4068,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         }
         listAdapter.notifyItemChanged(position);
-    }"""
-        ],
-        """    private boolean colgramRemoteProxyEnabled() {
+    }""",
+            """    private boolean colgramRemoteProxyEnabled() {
         if (org.colgram.core.ColgramProxyManager.isDcRemapActive()) return false;
         org.colgram.core.ColgramProxyManager.ProxyItem active = org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
         return active == null ? org.colgram.core.ColgramProxyManager.isProxyEnabled(getContext()) : !active.isLocalDpi();
@@ -3930,6 +4111,92 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         if (listView != null) {
             RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);
             if (holder != null) {
+                if (holder.itemView instanceof TextCheckCell) {
+                    TextCheckCell checkCell = (TextCheckCell) holder.itemView;
+                    if (useProxyRow == position) {
+                        boolean wantChecked = useProxySettings || org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+                        checkCell.setTextAndValueAndCheck(getString(R.string.UseProxySettings),
+                                colgramUseProxySubtitle(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                    if (warpRow == position) {
+                        boolean wantChecked = org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending;
+                        checkCell.setTextAndValueAndCheck("Использовать Cloudflare WARP",
+                                warpStatusForProxyScreen(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                    if (colgramSystemDpiRow == position) {
+                        boolean sysActive = colgramSystemDpiPending
+                                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())
+                                || "starting".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(getContext()));
+                        checkCell.setTextAndValueAndCheck("Обход для всех приложений",
+                                colgramSystemDpiStatus(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != sysActive) {
+                            checkCell.setChecked(sysActive);
+                        }
+                        return;
+                    }
+                }
+                listAdapter.onBindViewHolder(holder, position);
+                holder.itemView.requestLayout();
+                return;
+            }
+        }
+        listAdapter.notifyItemChanged(position);
+    }"""
+        ],
+        """    private boolean colgramRemoteProxyEnabled() {
+        if (org.colgram.core.ColgramProxyManager.isDcRemapActive()) return false;
+        org.colgram.core.ColgramProxyManager.ProxyItem active = org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
+        return active == null ? org.colgram.core.ColgramProxyManager.isProxyEnabled(getContext()) : !active.isLocalDpi();
+    }
+
+    private String colgramUseProxySubtitle() {
+        boolean remoteOn = colgramRemoteProxyEnabled();
+        boolean pending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        if (!remoteOn && !pending) {
+            if (org.colgram.core.ColgramConfig.isWarpEnabled()) {
+                return ColgramSubscriptionControls.label(
+                        "Выключен · трафик через Cloudflare WARP",
+                        "Off · routed via Cloudflare WARP");
+            }
+            if (colgramSystemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())) {
+                return ColgramSubscriptionControls.label(
+                        "Выключен · активен системный DPI-обход",
+                        "Off · System DPI bypass active");
+            }
+        }
+        return org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+    }
+
+    private void colgramSeedLastRouteState() {
+        colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+        colgramLastProxyStatus = colgramUseProxySubtitle();
+        colgramLastWarpStatus = warpStatusForProxyScreen();
+        colgramLastBackgroundProxyStatus = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
+        colgramLastDpiStatus = colgramDpiStatus();
+        colgramLastSystemDpiStatus = colgramSystemDpiStatus();
+        colgramLastSubscriptionStatus = colgramSubscription.statusLine();
+        colgramLastSubscriptionActive = colgramSubscription.canDisconnect();
+        colgramLastSubscriptionNode = colgramSubscription.nodeLabel();
+    }
+
+    private void colgramRefreshBoundRow(int position) {
+        if (position < 0 || listAdapter == null) return;
+        if (listAdapter.getItemViewType(position) == 8) return;
+        if (listView != null) {
+            RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);
+            if (holder != null) {
+                if (holder.itemView instanceof ColgramUiKit.LiveTelemetryCardView) {
+                    return;
+                }
                 if (holder.itemView instanceof TextCheckCell) {
                     TextCheckCell checkCell = (TextCheckCell) holder.itemView;
                     if (useProxyRow == position) {
@@ -4457,6 +4724,333 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             boolean colgramIdleRoute = !proxyPending && !colgramSystemDpiPending && !warpStartPending;
             colgramRouteHandler.postDelayed(this, colgramIdleRoute ? 2000L : 1000L);""",
         "ProxyListActivity.java slow colgramRouteRefresh polling when route state is idle",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                } else if (currentInfo.available) {
+                    if (currentInfo.ping != 0) {
+                        valueTextView.setText(getString(R.string.Available) + ", " + LocaleController.formatString("Ping", R.string.Ping, currentInfo.ping));
+                    } else {
+                        valueTextView.setText(getString(R.string.Available));
+                    }
+                    colorKey = Theme.key_windowBackgroundWhiteGreenText;"""
+        ],
+        """                } else if (currentInfo.available) {
+                    boolean viaBypass = org.colgram.core.ColgramProxyManager.isViaLocalBypass(currentInfo);
+                    String availLabel = viaBypass
+                            ? ColgramSubscriptionControls.label("Доступен (через обход)", "Available (via bypass)")
+                            : getString(R.string.Available);
+                    if (currentInfo.ping != 0) {
+                        valueTextView.setText(availLabel + ", " + LocaleController.formatString("Ping", R.string.Ping, currentInfo.ping));
+                    } else {
+                        valueTextView.setText(availLabel);
+                    }
+                    colorKey = Theme.key_windowBackgroundWhiteGreenText;""",
+        "ProxyListActivity.java label proxies available via local DPI bypass",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """            final Runnable timeout = () -> {
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                finishProxyCheck(proxyInfo, -1);
+            };
+            AndroidUtilities.runOnUIThread(timeout, STOCK_PROXY_CHECK_TIMEOUT_MS);
+            ConnectionsManager.getInstance(currentAccount).checkProxy(proxyInfo.settings, time -> AndroidUtilities.runOnUIThread(() -> {
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                AndroidUtilities.cancelRunOnUIThread(timeout);
+                finishProxyCheck(proxyInfo, time);
+            }));
+        }
+    }"""
+        ],
+        """            final Runnable timeout = () -> {
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                colgramFinishOrRetryProxyCheck(proxyInfo, -1);
+            };
+            AndroidUtilities.runOnUIThread(timeout, STOCK_PROXY_CHECK_TIMEOUT_MS);
+            ConnectionsManager.getInstance(currentAccount).checkProxy(proxyInfo.settings, time -> AndroidUtilities.runOnUIThread(() -> {
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                AndroidUtilities.cancelRunOnUIThread(timeout);
+                colgramFinishOrRetryProxyCheck(proxyInfo, time);
+            }));
+        }
+    }
+
+    private void colgramFinishOrRetryProxyCheck(final SharedConfig.ProxyInfo proxyInfo, long time) {
+        if (time >= 0 || isFinishing() || proxyInfo == null || proxyInfo.settings == null
+                || proxyInfo.settings.getType() == ProxySettings.Type.WEB
+                || !org.colgram.core.ColgramProxyManager.canUseLocalBypassForProxy(getContext(), proxyInfo.settings.getAddress())) {
+            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);
+            finishProxyCheck(proxyInfo, time);
+            return;
+        }
+        final org.colgram.core.ColgramLocalTcpFront front;
+        try {
+            front = new org.colgram.core.ColgramLocalTcpFront(
+                    proxyInfo.settings.getAddress(), proxyInfo.settings.getPort(), true);
+        } catch (Throwable unavailable) {
+            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);
+            finishProxyCheck(proxyInfo, -1);
+            return;
+        }
+        Object built = org.colgram.core.ColgramProxyManager.buildLocalFrontProxySettings(proxyInfo, front.port());
+        if (!(built instanceof ProxySettings)) {
+            front.close();
+            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);
+            finishProxyCheck(proxyInfo, -1);
+            return;
+        }
+        final AtomicBoolean bypassDone = new AtomicBoolean(false);
+        final Runnable bypassTimeout = () -> {
+            if (!bypassDone.compareAndSet(false, true)) {
+                return;
+            }
+            front.close();
+            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);
+            finishProxyCheck(proxyInfo, -1);
+        };
+        AndroidUtilities.runOnUIThread(bypassTimeout, STOCK_PROXY_CHECK_TIMEOUT_MS);
+        ConnectionsManager.getInstance(currentAccount).checkProxy((ProxySettings) built, bypassTime -> AndroidUtilities.runOnUIThread(() -> {
+            if (!bypassDone.compareAndSet(false, true)) {
+                return;
+            }
+            AndroidUtilities.cancelRunOnUIThread(bypassTimeout);
+            front.close();
+            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, bypassTime >= 0);
+            finishProxyCheck(proxyInfo, bypassTime);
+        }));
+    }""",
+        "ProxyListActivity.java retry failed proxy checks via ColgramDpiBypass/ColgramLocalTcpFront",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
+                    for (SharedConfig.ProxyInfo info : proxyList) {
+                        SharedConfig.deleteProxy(info);
+                    }
+                    useProxySettings = false;
+                    NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                    NotificationCenter.getGlobalInstance().addObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                    updateRows(true);
+                    if (listAdapter != null) {
+                        listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
+                        listAdapter.clearSelected();
+                    }
+                });"""
+        ],
+        """                builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
+                    for (SharedConfig.ProxyInfo info : proxyList) {
+                        SharedConfig.deleteProxy(info);
+                    }
+                    useProxySettings = false;
+                    org.colgram.core.ColgramProxyManager.onTelegramProxyCleared();
+                    NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                    NotificationCenter.getGlobalInstance().addObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                    updateRows(true);
+                    if (listAdapter != null) {
+                        listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
+                        listAdapter.clearSelected();
+                    }
+                });""",
+        "ProxyListActivity.java sync ColgramProxyManager when deleting all proxies",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                    case MENU_DELETE:
+                        AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
+                        builder.setMessage(getString(selectedItems.size() > 1 ? R.string.DeleteProxyMultiConfirm : R.string.DeleteProxyConfirm));
+                        builder.setNegativeButton(getString(R.string.Cancel), null);
+                        builder.setTitle(getString(R.string.DeleteProxyTitle));
+                        builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
+                            for (SharedConfig.ProxyInfo info : selectedItems) {
+                                SharedConfig.deleteProxy(info);
+                            }
+                            if (SharedConfig.currentProxy == null) {
+                                useProxySettings = false;
+                            }
+                            NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            NotificationCenter.getGlobalInstance().addObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                            updateRows(true);
+                            if (listAdapter != null) {
+                                if (SharedConfig.currentProxy == null) {
+                                    listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
+                                }
+                                listAdapter.clearSelected();
+                            }
+                        });
+                        AlertDialog dialog = builder.create();
+                        showDialog(dialog);
+                        TextView button = (TextView) dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+                        if (button != null) {
+                            button.setTextColor(Theme.getColor(Theme.key_text_RedBold));
+                        }
+                        break;
+                    case MENU_SHARE:
+                        StringBuilder links = new StringBuilder();
+                        for (SharedConfig.ProxyInfo info : selectedItems) {
+                            if (links.length() > 0) {
+                                links.append("\\n\\n");
+                            }
+                            links.append(info.settings.getLink());
+                        }
+
+                        Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                        shareIntent.setType("text/plain");
+                        shareIntent.putExtra(Intent.EXTRA_TEXT, links.toString());
+                        Intent chooserIntent = Intent.createChooser(shareIntent, getString(selectedItems.size() > 1 ? R.string.ShareLinks : R.string.ShareLink));
+                        chooserIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        context.startActivity(chooserIntent);
+
+                        if (listAdapter != null) {
+                            listAdapter.clearSelected();
+                        }
+                        break;"""
+        ],
+        """                    case MENU_DELETE:
+                        android.app.Activity deleteAct = getParentActivity();
+                        if (isFinishing() || deleteAct == null || deleteAct.isFinishing() || deleteAct.isDestroyed() || visibleDialog != null) {
+                            break;
+                        }
+                        AlertDialog.Builder builder = new AlertDialog.Builder(deleteAct, getResourceProvider());
+                        builder.setMessage(getString(selectedItems.size() > 1 ? R.string.DeleteProxyMultiConfirm : R.string.DeleteProxyConfirm));
+                        builder.setNegativeButton(getString(R.string.Cancel), null);
+                        builder.setTitle(getString(R.string.DeleteProxyTitle));
+                        builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
+                            boolean deletedCurrent = SharedConfig.currentProxy != null && selectedItems.contains(SharedConfig.currentProxy);
+                            for (SharedConfig.ProxyInfo info : selectedItems) {
+                                SharedConfig.deleteProxy(info);
+                            }
+                            if (SharedConfig.currentProxy == null || deletedCurrent) {
+                                useProxySettings = false;
+                                org.colgram.core.ColgramProxyManager.onTelegramProxyCleared();
+                            }
+                            NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            NotificationCenter.getGlobalInstance().addObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                            updateRows(true);
+                            if (listAdapter != null) {
+                                if (SharedConfig.currentProxy == null) {
+                                    listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
+                                }
+                                listAdapter.clearSelected();
+                            }
+                        });
+                        AlertDialog dialog = builder.create();
+                        showDialog(dialog);
+                        TextView button = (TextView) dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+                        if (button != null) {
+                            button.setTextColor(Theme.getColor(Theme.key_text_RedBold));
+                        }
+                        break;
+                    case MENU_SHARE:
+                        StringBuilder links = new StringBuilder();
+                        for (SharedConfig.ProxyInfo info : selectedItems) {
+                            if (links.length() > 0) {
+                                links.append("\\n\\n");
+                            }
+                            links.append(info.settings.getLink());
+                        }
+
+                        Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                        shareIntent.setType("text/plain");
+                        shareIntent.putExtra(Intent.EXTRA_TEXT, links.toString());
+                        Intent chooserIntent = Intent.createChooser(shareIntent, getString(selectedItems.size() > 1 ? R.string.ShareLinks : R.string.ShareLink));
+                        chooserIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        android.app.Activity shareAct = getParentActivity();
+                        android.content.Context shareCtx = shareAct != null ? shareAct : context;
+                        try {
+                            if (shareCtx != null) {
+                                shareCtx.startActivity(chooserIntent);
+                            }
+                        } catch (android.content.ActivityNotFoundException ignored) {}
+
+                        if (listAdapter != null) {
+                            listAdapter.clearSelected();
+                        }
+                        break;""",
+        "ProxyListActivity.java harden MENU_DELETE and MENU_SHARE guards and sync manager",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        public void clearSelected() {
+            selectedItems.clear();
+            notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_CHANGED);
+            checkActionMode();
+        }
+
+        private void checkActionMode() {
+            int selectedCount = selectedItems.size();
+            boolean actionModeShowed = actionBar.isActionModeShowed();
+            if (selectedCount > 0) {
+                selectedCountTextView.setNumber(selectedCount, actionModeShowed);
+                if (!actionModeShowed) {
+                    actionBar.showActionMode();
+                    notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
+                }
+            } else if (actionModeShowed) {
+                actionBar.hideActionMode();
+                notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
+            }
+        }"""
+        ],
+        """        public void clearSelected() {
+            selectedItems.clear();
+            if (proxyStartRow >= 0 && proxyEndRow > proxyStartRow) {
+                notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_CHANGED);
+            }
+            checkActionMode();
+        }
+
+        private void checkActionMode() {
+            int selectedCount = selectedItems.size();
+            boolean actionModeShowed = actionBar.isActionModeShowed();
+            if (selectedCount > 0) {
+                selectedCountTextView.setNumber(selectedCount, actionModeShowed);
+                if (!actionModeShowed) {
+                    actionBar.showActionMode();
+                    if (proxyStartRow >= 0 && proxyEndRow > proxyStartRow) {
+                        notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
+                    }
+                }
+            } else if (actionModeShowed) {
+                actionBar.hideActionMode();
+                if (proxyStartRow >= 0 && proxyEndRow > proxyStartRow) {
+                    notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
+                }
+            }
+        }""",
+        "ProxyListActivity.java guard clearSelected and checkActionMode against unset proxyStartRow",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));"""
+        ],
+        """        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));
+        themeDescriptions.add(new ThemeDescription(actionBar, 0, null, null, null, () -> ColgramMenuChrome.styleActionBar(actionBar), Theme.key_actionBarDefault));""",
+        "ProxyListActivity.java restyle actionBar via ThemeDescriptionDelegate on theme switch",
     )
     screen_rx = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java"

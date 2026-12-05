@@ -23,6 +23,7 @@ public final class ColgramShieldConfig {
     private static final String KEY_COLLAPSE_SPAM_PINGS = "collapse_spam_pings_enabled";
     private static final String KEY_AUTOCLEAR_SERVER_MENTIONS = "anti_ping_auto_clear_server_mentions";
     private static final String KEY_SHIELD_SINGULAR_V5_MIGRATED = "colgram_shield_singular_v5_migrated";
+    private static final String KEY_SHIELD_SINGULAR_V6_MIGRATED = "colgram_shield_singular_v6_migrated";
 
     public static final int DEFAULT_STORAGE_HARD_CAP_MB = 512;
     public static final int DEFAULT_AUTODOWNLOAD_MOBILE_MB = 15;
@@ -291,6 +292,20 @@ public final class ColgramShieldConfig {
                     }
                 }
                 ed.apply();
+            }
+            // One-time v6 CG20 Singular 512 MB cap alignment: migrates CG18 1024 MB defaults
+            // down to 512 MB unless the user explicitly opted into uncapped local storage.
+            if (!sp.getBoolean(KEY_SHIELD_SINGULAR_V6_MIGRATED, false)) {
+                boolean explicitUncappedV5 = ColgramConfig.isExplicitUncappedLocalV5();
+                int curMb = sp.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                SharedPreferences.Editor edV6 = sp.edit()
+                        .putBoolean(KEY_SHIELD_SINGULAR_V6_MIGRATED, true);
+                if (!explicitUncappedV5 && (curMb > DEFAULT_STORAGE_HARD_CAP_MB || curMb <= 0 || ColgramConfig.isUnlimitedMemoryEnabled())) {
+                    edV6.putBoolean(KEY_STORAGE_CAP_ENABLED, true);
+                    edV6.putInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                    needsInitialSingularVacuum = true;
+                }
+                edV6.apply();
             }
         } catch (Throwable ignored) {}
     }

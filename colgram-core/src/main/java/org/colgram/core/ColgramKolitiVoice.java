@@ -942,56 +942,105 @@ public final class ColgramKolitiVoice {
         });
     }
 
+    private static boolean hasAssetInDir(AssetManager am, String dir, String name) {
+        if (am == null || dir == null || name == null) return false;
+        try {
+            String[] list = am.list(dir);
+            if (list != null) {
+                for (String item : list) {
+                    if (name.equals(item)) return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void deleteLegacyDirQuietly(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteLegacyDirQuietly(child);
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        dir.delete();
+    }
+
     private static boolean ensureSherpaTtsLoadedLocked(Context app, String voiceKey) throws Exception {
         synchronized (SHERPA_LOCK) {
             if (sherpaTtsInstance != null && voiceKey.equals(sherpaLoadedLang)) {
                 return true;
             }
-            File engineDir = ensureSherpaTtsExtracted(app);
-            if (engineDir == null) return false;
+            AssetManager am = app.getAssets();
             String onnxName;
             String tokName;
             if ("en_ryan".equals(voiceKey)) {
                 onnxName = "en_US-ryan-medium.onnx";
                 tokName = "en_tokens.txt";
-            } else if ("ru_denis".equals(voiceKey) && new File(engineDir, "ru_RU-denis-medium.onnx").isFile()) {
+            } else if ("ru_denis".equals(voiceKey) && hasAssetInDir(am, "koliti_tts", "ru_RU-denis-medium.onnx")) {
                 onnxName = "ru_RU-denis-medium.onnx";
                 tokName = "ru_denis_tokens.txt";
             } else {
                 onnxName = "ru_RU-dmitri-medium.onnx";
                 tokName = "ru_tokens.txt";
             }
-            File onnxFile = new File(engineDir, onnxName);
-            File tokensFile = new File(engineDir, tokName);
-            File espeakDir = new File(engineDir, "espeak-ng-data");
-            if (!onnxFile.isFile() || !tokensFile.isFile() || !espeakDir.isDirectory()) {
-                Log.w(TAG, "Missing extracted Sherpa TTS files for " + voiceKey);
+            if (!hasAssetInDir(am, "koliti_tts", onnxName) || !hasAssetInDir(am, "koliti_tts", tokName)) {
+                Log.w(TAG, "Missing bundled Sherpa TTS assets for " + voiceKey);
+                return false;
+            }
+            File espeakDir = ensureEspeakDataExtracted(app);
+            if (espeakDir == null || !espeakDir.isDirectory()) {
+                Log.w(TAG, "Missing espeak-ng-data for Sherpa TTS");
                 return false;
             }
             releaseSherpaLocked();
             long t0 = System.currentTimeMillis();
             int threads = 2; // Cap at 2 threads to avoid big.LITTLE stalls & LLM CPU contention
             Class<?> vitsCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig");
+            Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig");
+            Class<?> cfgCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig");
+            Class<?> ttsCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts");
+
             Object vits = vitsCls.getDeclaredConstructor().newInstance();
-            vitsCls.getMethod("setModel", String.class).invoke(vits, onnxFile.getAbsolutePath());
-            vitsCls.getMethod("setTokens", String.class).invoke(vits, tokensFile.getAbsolutePath());
+            vitsCls.getMethod("setModel", String.class).invoke(vits, "koliti_tts/" + onnxName);
+            vitsCls.getMethod("setTokens", String.class).invoke(vits, "koliti_tts/" + tokName);
             vitsCls.getMethod("setDataDir", String.class).invoke(vits, espeakDir.getAbsolutePath());
 
-            Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig");
             Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
             modelCls.getMethod("setVits", vitsCls).invoke(modelCfg, vits);
             modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, threads);
             modelCls.getMethod("setProvider", String.class).invoke(modelCfg, "cpu");
 
-            Class<?> cfgCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig");
             Object cfg = cfgCls.getDeclaredConstructor().newInstance();
             cfgCls.getMethod("setModel", modelCls).invoke(cfg, modelCfg);
             cfgCls.getMethod("setMaxNumSentences", int.class).invoke(cfg, 1);
 
-            Class<?> ttsCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts");
-            sherpaTtsInstance = ttsCls.getDeclaredConstructor(AssetManager.class, cfgCls).newInstance(null, cfg);
+            try {
+                sherpaTtsInstance = ttsCls.getDeclaredConstructor(AssetManager.class, cfgCls).newInstance(am, cfg);
+                deleteLegacyDirQuietly(new File(app.getFilesDir(), "koliti_tts_engine"));
+            } catch (Throwable assetLoadErr) {
+                Log.w(TAG, "AssetManager TTS load failed, using cache extract fallback: " + assetLoadErr.getMessage());
+                File fallbackDir = extractSingleTtsAssetFallback(app, onnxName, tokName);
+                if (fallbackDir == null) {
+                    return false;
+                }
+                Object fbVits = vitsCls.getDeclaredConstructor().newInstance();
+                vitsCls.getMethod("setModel", String.class).invoke(fbVits, new File(fallbackDir, onnxName).getAbsolutePath());
+                vitsCls.getMethod("setTokens", String.class).invoke(fbVits, new File(fallbackDir, tokName).getAbsolutePath());
+                vitsCls.getMethod("setDataDir", String.class).invoke(fbVits, espeakDir.getAbsolutePath());
+                Object fbModel = modelCls.getDeclaredConstructor().newInstance();
+                modelCls.getMethod("setVits", vitsCls).invoke(fbModel, fbVits);
+                modelCls.getMethod("setNumThreads", int.class).invoke(fbModel, threads);
+                modelCls.getMethod("setProvider", String.class).invoke(fbModel, "cpu");
+                Object fbCfg = cfgCls.getDeclaredConstructor().newInstance();
+                cfgCls.getMethod("setModel", modelCls).invoke(fbCfg, fbModel);
+                cfgCls.getMethod("setMaxNumSentences", int.class).invoke(fbCfg, 1);
+                sherpaTtsInstance = ttsCls.getDeclaredConstructor(AssetManager.class, cfgCls).newInstance(null, fbCfg);
+            }
             sherpaLoadedLang = voiceKey;
-            Log.i(TAG, "Loaded offline neural TTS (" + voiceKey + ", threads=" + threads + ") in " + (System.currentTimeMillis() - t0) + "ms");
+            Log.i(TAG, "Loaded offline neural TTS (" + voiceKey + ", asset=direct, threads=" + threads + ") in "
+                    + (System.currentTimeMillis() - t0) + "ms");
             return true;
         }
     }
@@ -1053,45 +1102,27 @@ public final class ColgramKolitiVoice {
         }
     }
 
-    private static File ensureSherpaTtsExtracted(Context app) {
-        File dir = new File(app.getFilesDir(), "koliti_tts_engine/v2");
-        File marker = new File(dir, ".ready");
-        if (marker.isFile()
-                && new File(dir, "ru_RU-denis-medium.onnx").isFile()
-                && new File(dir, "ru_RU-dmitri-medium.onnx").isFile()
-                && new File(dir, "espeak-ng-data").isDirectory()) {
-            return dir;
+    private static File ensureEspeakDataExtracted(Context app) {
+        File baseDir = new File(app.getCacheDir(), "koliti_tts_espeak/v2");
+        File espeakDir = new File(baseDir, "espeak-ng-data");
+        File marker = new File(baseDir, ".ready");
+        if (marker.isFile() && espeakDir.isDirectory()) {
+            String[] list = espeakDir.list();
+            if (list != null && list.length >= 5) {
+                return espeakDir;
+            }
         }
         try {
-            if (!dir.exists() && !dir.mkdirs()) return null;
+            if (!baseDir.exists() && !baseDir.mkdirs()) return null;
             AssetManager am = app.getAssets();
-            String[] directAssets = {
-                    "ru_RU-denis-medium.onnx",
-                    "ru_denis_tokens.txt",
-                    "ru_RU-dmitri-medium.onnx",
-                    "ru_tokens.txt",
-                    "en_US-ryan-medium.onnx",
-                    "en_tokens.txt"
-            };
             byte[] buf = new byte[32768];
-            for (String name : directAssets) {
-                File dst = new File(dir, name);
-                if (dst.isFile() && dst.length() > 16) continue;
-                try (InputStream is = am.open("koliti_tts/" + name);
-                     BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(dst), 32768)) {
-                    int n;
-                    while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
-                    bos.flush();
-                }
-            }
-            File espeakDir = new File(dir, "espeak-ng-data");
             if (!espeakDir.isDirectory() || espeakDir.list() == null || espeakDir.list().length < 5) {
                 try (InputStream raw = am.open("koliti_tts/espeak-ng-data.zip");
                      ZipInputStream zis = new ZipInputStream(new BufferedInputStream(raw, 32768))) {
                     ZipEntry entry;
-                    String canonicalRoot = dir.getCanonicalPath() + File.separator;
+                    String canonicalRoot = baseDir.getCanonicalPath() + File.separator;
                     while ((entry = zis.getNextEntry()) != null) {
-                        File target = new File(dir, entry.getName());
+                        File target = new File(baseDir, entry.getName());
                         if (!target.getCanonicalPath().startsWith(canonicalRoot)) {
                             zis.closeEntry();
                             continue;
@@ -1118,9 +1149,32 @@ public final class ColgramKolitiVoice {
             try (FileOutputStream fos = new FileOutputStream(marker)) {
                 fos.write('1');
             }
+            return espeakDir;
+        } catch (Throwable err) {
+            Log.w(TAG, "ensureEspeakDataExtracted failed: " + err.getMessage());
+            return null;
+        }
+    }
+
+    private static File extractSingleTtsAssetFallback(Context app, String onnxName, String tokName) {
+        File dir = new File(app.getCacheDir(), "koliti_tts_fallback/v2");
+        try {
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            AssetManager am = app.getAssets();
+            byte[] buf = new byte[32768];
+            for (String name : new String[]{onnxName, tokName}) {
+                File dst = new File(dir, name);
+                if (dst.isFile() && dst.length() > 16) continue;
+                try (InputStream is = am.open("koliti_tts/" + name);
+                     BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(dst), 32768)) {
+                    int n;
+                    while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                    bos.flush();
+                }
+            }
             return dir;
         } catch (Throwable err) {
-            Log.w(TAG, "ensureSherpaTtsExtracted failed: " + err.getMessage());
+            Log.w(TAG, "extractSingleTtsAssetFallback failed: " + err.getMessage());
             return null;
         }
     }
@@ -1590,8 +1644,8 @@ public final class ColgramKolitiVoice {
         });
     }
 
-    private static File ensureSherpaAsrExtracted(Context app) {
-        File dir = new File(app.getFilesDir(), "koliti_asr_engine/v1");
+    private static File extractSherpaAsrFallback(Context app) {
+        File dir = new File(app.getCacheDir(), "koliti_asr_fallback/v1");
         File marker = new File(dir, ".ready");
         if (marker.isFile()
                 && new File(dir, "encoder.int8.onnx").isFile()
@@ -1620,46 +1674,78 @@ public final class ColgramKolitiVoice {
             }
             return dir;
         } catch (Throwable err) {
-            Log.w(TAG, "ensureSherpaAsrExtracted failed: " + err.getMessage());
+            Log.w(TAG, "extractSherpaAsrFallback failed: " + err.getMessage());
             return null;
         }
     }
 
+    private static boolean ensureSherpaAsrLoadedLocked(Context app) throws Exception {
+        if (sherpaAsrInstance != null) return true;
+        AssetManager am = app.getAssets();
+        if (!hasAssetInDir(am, "koliti_asr", "encoder.int8.onnx")
+                || !hasAssetInDir(am, "koliti_asr", "decoder.onnx")
+                || !hasAssetInDir(am, "koliti_asr", "joiner.int8.onnx")
+                || !hasAssetInDir(am, "koliti_asr", "tokens.txt")) {
+            return false;
+        }
+        long t0 = System.currentTimeMillis();
+        int threads = 2; // Keep offline ASR light on mobile big.LITTLE cores
+        Class<?> transCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig");
+        Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineModelConfig");
+        Class<?> cfgCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizerConfig");
+        Class<?> recCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer");
+
+        Object trans = transCls.getDeclaredConstructor().newInstance();
+        transCls.getMethod("setEncoder", String.class).invoke(trans, "koliti_asr/encoder.int8.onnx");
+        transCls.getMethod("setDecoder", String.class).invoke(trans, "koliti_asr/decoder.onnx");
+        transCls.getMethod("setJoiner", String.class).invoke(trans, "koliti_asr/joiner.int8.onnx");
+
+        Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
+        modelCls.getMethod("setTransducer", transCls).invoke(modelCfg, trans);
+        modelCls.getMethod("setTokens", String.class).invoke(modelCfg, "koliti_asr/tokens.txt");
+        modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, threads);
+        modelCls.getMethod("setProvider", String.class).invoke(modelCfg, "cpu");
+
+        Object cfg = cfgCls.getDeclaredConstructor().newInstance();
+        cfgCls.getMethod("setModelConfig", modelCls).invoke(cfg, modelCfg);
+
+        try {
+            sherpaAsrInstance = recCls.getDeclaredConstructor(AssetManager.class, cfgCls).newInstance(am, cfg);
+            deleteLegacyDirQuietly(new File(app.getFilesDir(), "koliti_asr_engine"));
+        } catch (Throwable assetErr) {
+            Log.w(TAG, "AssetManager ASR load failed, using cache extract fallback: " + assetErr.getMessage());
+            File asrDir = extractSherpaAsrFallback(app);
+            if (asrDir == null) return false;
+            Object fbTrans = transCls.getDeclaredConstructor().newInstance();
+            transCls.getMethod("setEncoder", String.class).invoke(fbTrans, new File(asrDir, "encoder.int8.onnx").getAbsolutePath());
+            transCls.getMethod("setDecoder", String.class).invoke(fbTrans, new File(asrDir, "decoder.onnx").getAbsolutePath());
+            transCls.getMethod("setJoiner", String.class).invoke(fbTrans, new File(asrDir, "joiner.int8.onnx").getAbsolutePath());
+
+            Object fbModel = modelCls.getDeclaredConstructor().newInstance();
+            modelCls.getMethod("setTransducer", transCls).invoke(fbModel, fbTrans);
+            modelCls.getMethod("setTokens", String.class).invoke(fbModel, new File(asrDir, "tokens.txt").getAbsolutePath());
+            modelCls.getMethod("setNumThreads", int.class).invoke(fbModel, threads);
+            modelCls.getMethod("setProvider", String.class).invoke(fbModel, "cpu");
+
+            Object fbCfg = cfgCls.getDeclaredConstructor().newInstance();
+            cfgCls.getMethod("setModelConfig", modelCls).invoke(fbCfg, fbModel);
+            sherpaAsrInstance = recCls.getDeclaredConstructor(AssetManager.class, cfgCls).newInstance(null, fbCfg);
+        }
+        Log.i(TAG, "Loaded offline RU ASR (Vosk Zipformer, asset=direct) in " + (System.currentTimeMillis() - t0) + "ms");
+        return true;
+    }
+
     /**
-     * Pre-extracts and warms up the offline Vosk Zipformer RU ASR recognizer in background while
-     * the user is recording a voice message so transcription finishes in ~150-300ms after release!
+     * Pre-warms offline Vosk Zipformer RU ASR recognizer in background directly from APK assets
+     * so transcription finishes in ~150-300ms with 0 bytes extracted to app storage!
      */
     public static void warmUpOfflineAsrAsync(Context ctx) {
         if (ctx == null) return;
         final Context app = ctx.getApplicationContext();
         ASR_EXEC.execute(() -> {
             try {
-                File asrDir = ensureSherpaAsrExtracted(app);
-                if (asrDir == null) return;
                 synchronized (ASR_LOCK) {
-                    if (sherpaAsrInstance != null) return;
-                    long t0 = System.currentTimeMillis();
-                    int threads = 2; // Keep offline ASR light on mobile big.LITTLE cores
-                    Class<?> transCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig");
-                    Object trans = transCls.getDeclaredConstructor().newInstance();
-                    transCls.getMethod("setEncoder", String.class).invoke(trans, new File(asrDir, "encoder.int8.onnx").getAbsolutePath());
-                    transCls.getMethod("setDecoder", String.class).invoke(trans, new File(asrDir, "decoder.onnx").getAbsolutePath());
-                    transCls.getMethod("setJoiner", String.class).invoke(trans, new File(asrDir, "joiner.int8.onnx").getAbsolutePath());
-
-                    Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineModelConfig");
-                    Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
-                    modelCls.getMethod("setTransducer", transCls).invoke(modelCfg, trans);
-                    modelCls.getMethod("setTokens", String.class).invoke(modelCfg, new File(asrDir, "tokens.txt").getAbsolutePath());
-                    modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, threads);
-                    modelCls.getMethod("setProvider", String.class).invoke(modelCfg, "cpu");
-
-                    Class<?> cfgCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizerConfig");
-                    Object cfg = cfgCls.getDeclaredConstructor().newInstance();
-                    cfgCls.getMethod("setModelConfig", modelCls).invoke(cfg, modelCfg);
-
-                    Class<?> recCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer");
-                    sherpaAsrInstance = recCls.getDeclaredConstructor(AssetManager.class, cfgCls).newInstance(null, cfg);
-                    Log.i(TAG, "Pre-warmed offline RU ASR (Vosk Zipformer) in " + (System.currentTimeMillis() - t0) + "ms");
+                    if (!ensureSherpaAsrLoadedLocked(app)) return;
                 }
                 scheduleAsrIdleUnload();
             } catch (Throwable ignored) {}
@@ -1683,33 +1769,8 @@ public final class ColgramKolitiVoice {
                 DecodedPcm decoded = decodeAudioFileToMonoFloat(audioFile, 45);
                 if (decoded != null && decoded.samples != null && decoded.samples.length >= 1024) {
                     float[] pcm16k = ColgramVoiceTimbreDsp.resampleToRate(decoded.samples, decoded.sampleRate, 16000);
-                    File asrDir = ensureSherpaAsrExtracted(app);
-                    if (asrDir != null) {
-                        synchronized (ASR_LOCK) {
-                            if (sherpaAsrInstance == null) {
-                                long t0 = System.currentTimeMillis();
-                                int threads = 2; // Keep offline ASR light on mobile big.LITTLE cores
-                                Class<?> transCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig");
-                                Object trans = transCls.getDeclaredConstructor().newInstance();
-                                transCls.getMethod("setEncoder", String.class).invoke(trans, new File(asrDir, "encoder.int8.onnx").getAbsolutePath());
-                                transCls.getMethod("setDecoder", String.class).invoke(trans, new File(asrDir, "decoder.onnx").getAbsolutePath());
-                                transCls.getMethod("setJoiner", String.class).invoke(trans, new File(asrDir, "joiner.int8.onnx").getAbsolutePath());
-
-                                Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineModelConfig");
-                                Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
-                                modelCls.getMethod("setTransducer", transCls).invoke(modelCfg, trans);
-                                modelCls.getMethod("setTokens", String.class).invoke(modelCfg, new File(asrDir, "tokens.txt").getAbsolutePath());
-                                modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, threads);
-                                modelCls.getMethod("setProvider", String.class).invoke(modelCfg, "cpu");
-
-                                Class<?> cfgCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizerConfig");
-                                Object cfg = cfgCls.getDeclaredConstructor().newInstance();
-                                cfgCls.getMethod("setModelConfig", modelCls).invoke(cfg, modelCfg);
-
-                                Class<?> recCls = Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer");
-                                sherpaAsrInstance = recCls.getDeclaredConstructor(AssetManager.class, cfgCls).newInstance(null, cfg);
-                                Log.i(TAG, "Loaded offline RU ASR (Vosk Zipformer) in " + (System.currentTimeMillis() - t0) + "ms");
-                            }
+                    synchronized (ASR_LOCK) {
+                        if (ensureSherpaAsrLoadedLocked(app)) {
 
                             long tDec = System.currentTimeMillis();
                             Class<?> recCls = sherpaAsrInstance.getClass();

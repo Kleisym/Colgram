@@ -290,6 +290,18 @@ public class ColgramConfig {
             }
             v5Ed.apply();
         }
+        // One-time v6 CG20 storage cap alignment alongside ColgramShieldConfig v6 migration
+        if (!sp.getBoolean("colgram_singular_storage_v6_migrated", false)) {
+            boolean explicitUncapped = sp.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
+            boolean wasUnlimited = sp.getBoolean(KEY_UNLIMITED_MEMORY, false);
+            SharedPreferences.Editor v6Ed = sp.edit()
+                    .putBoolean("colgram_singular_storage_v6_migrated", true);
+            if (!explicitUncapped && wasUnlimited) {
+                v6Ed.putBoolean(KEY_UNLIMITED_MEMORY, false);
+                singularStorageV5NeedsInitialVacuum = true;
+            }
+            v6Ed.apply();
+        }
         // One-time safety migration: lead auto-forwarding to Saved Messages must be strictly opt-in
         // so messages from other chats are NEVER silently forwarded into Saved Messages by default.
         if (!sp.getBoolean("colgram_save_leads_optin_v1", false)) {

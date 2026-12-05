@@ -84,6 +84,9 @@ public class ColgramProxyManager {
         boolean appliedOnce = false;
         /** Fake-TLS (an "ee" secret): the handshake is wrapped in a plausible TLS record. */
         public final boolean fakeTls;
+        /** Which route reached the proxy during TCP/protocol verification. */
+        public enum Reachability { UNKNOWN, DIRECT, VIA_LOCAL_BYPASS, DEAD }
+        public volatile Reachability reachability = Reachability.UNKNOWN;
         /** Last plain TCP connect result: -1 unknown, -2 unreachable, else RTT ms. */
         public volatile int tcpMs = -1;
         /** elapsedRealtime of the last TCP-level check. */
@@ -247,7 +250,9 @@ public class ColgramProxyManager {
     private static final ExecutorService selectionTcpWorkers = newBgPool(SELECTION_TCP_PARALLEL, "colgram-tcp");
     private static final java.util.concurrent.Semaphore selectionTcpSlots =
             new java.util.concurrent.Semaphore(SELECTION_TCP_PARALLEL);
-    private static final long SOURCE_BATCH_TIMEOUT_MS = 7_500L;
+    private static final long SOURCE_BATCH_TIMEOUT_MS = 10_000L;
+    private static final java.util.Map<String, Boolean> stockProxyViaLocalBypass =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static final int SOURCE_IO_TIMEOUT_MS = 4_000;
     private static final int SOURCE_MAX_BYTES = 512 * 1024;
     private static final ScheduledExecutorService scheduler = createBgScheduler();
@@ -690,6 +695,12 @@ public class ColgramProxyManager {
         return "starting".equals(st) || "running".equals(st);
     }
 
+    private static boolean isMeteredWifiHotspot(android.net.NetworkCapabilities caps) {
+        return caps != null
+                && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                && !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+    }
+
     private static volatile long lastLostAtMs = 0L;
     private static final Object LOST_REAP_LOCK = new Object();
     private static java.util.concurrent.ScheduledFuture<?> pendingLostReapTask = null;
@@ -757,15 +768,45 @@ public class ColgramProxyManager {
 
     /** Isolated holder so host JVM verification of ColgramProxyManager never loads Android NetworkCallback. */
     private static final class NetworkCallbackBridge {
+        private static volatile boolean lastThirdPartyVpnActive = false;
+
+        private static boolean isThirdPartyVpnCaps(android.net.NetworkCapabilities caps) {
+            return caps != null
+                    && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                    && !isOwnSystemDpiVpn(caps);
+        }
+
+        private static void handleThirdPartyVpnTransitionIfChanged(
+                ConnectivityManager manager, boolean thirdPartyVpnNow, String trigger) {
+            if (thirdPartyVpnNow == lastThirdPartyVpnActive) {
+                return;
+            }
+            lastThirdPartyVpnActive = thirdPartyVpnNow;
+            lastSystemVpnCheckedAtMs = 0L;
+            lastSystemVpnResult = thirdPartyVpnNow;
+            lastActiveNetworkHandle = -1L;
+            lastCapNetworkHandle = -1L;
+            lastCapTransportMask = -1;
+            ColgramDpiBypass.invalidateOverlayVpnCache();
+            ColgramDpiBypass.resetL3WhitelistCache();
+            ColgramSessionHygiene.resetEgressForNetworkChange();
+            ColgramDpiBypass.closeAllActiveSessions();
+            updateTransportCapabilities(manager, null);
+            invalidateNetworkProbeState("overlay transport changed");
+            executor.execute(() -> tgnetForceReconnect("overlay transport changed:" + trigger));
+        }
+
         static Object register(final ConnectivityManager manager) {
             ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
                     cancelPendingLostReap();
                     lastSystemVpnCheckedAtMs = 0L;
+                    ColgramDpiBypass.invalidateOverlayVpnCache();
                     android.net.NetworkCapabilities caps = null;
                     try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
                     if (isOwnSystemDpiVpn(caps)) {
+                        lastThirdPartyVpnActive = false;
                         android.net.NetworkCapabilities physical = findPhysicalNetworkCapabilities(manager);
                         int physTransport = classifyTransport(physical);
                         int prevTransport = lastConfirmedTransport;
@@ -780,6 +821,13 @@ public class ColgramProxyManager {
                         if (crossTransport) {
                             invalidateNetworkProbeState("cellular transport changed");
                         }
+                        return;
+                    }
+                    boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
+                    if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
+                        initialNetworkSeen = true;
+                        defaultNetworkLost = false;
+                        handleThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "available");
                         return;
                     }
                     long handle = networkHandleOf(network);
@@ -849,7 +897,16 @@ public class ColgramProxyManager {
                 public void onCapabilitiesChanged(Network network, android.net.NetworkCapabilities caps) {
                     if (caps == null) return;
                     lastSystemVpnCheckedAtMs = 0L;
+                    ColgramDpiBypass.invalidateOverlayVpnCache();
                     long nowMs = SystemClock.elapsedRealtime();
+                    if (!isOwnSystemDpiVpn(caps)) {
+                        boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
+                        if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
+                            initialNetworkSeen = true;
+                            handleThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "capabilities");
+                            return;
+                        }
+                    }
                     if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
                         // Never clear cellularNetwork when our own VPN/local-DPI TUN comes up;
                         // inspect the underlying physical network instead.
@@ -881,11 +938,12 @@ public class ColgramProxyManager {
                     }
                     boolean hasWifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
                     boolean hasCell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
+                    boolean meteredHotspot = isMeteredWifiHotspot(caps);
                     boolean validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                    int transportMask = (hasWifi ? 1 : 0) | (hasCell ? 2 : 0);
+                    int transportMask = (hasWifi ? 1 : 0) | (hasCell ? 2 : 0) | (meteredHotspot ? 4 : 0);
                     long handle = networkHandleOf(network);
 
-                    // Ignore LTE RSSI / NOT_METERED / link-bandwidth ticks when handle, (wifi,cell), and validation didn't change.
+                    // Ignore LTE RSSI / link-bandwidth ticks when handle, (wifi,cell,hotspot), and validation didn't change.
                     if (handle == lastCapNetworkHandle
                             && transportMask == lastCapTransportMask
                             && validated == lastCapValidated) {
@@ -900,7 +958,7 @@ public class ColgramProxyManager {
                     if (newTransport != TRANSPORT_NONE) {
                         lastConfirmedTransport = newTransport;
                     }
-                    boolean cellular = hasCell && !hasWifi;
+                    boolean cellular = (hasCell && !hasWifi) || meteredHotspot;
                     boolean cellularChanged = (cellular != ColgramDpiBypass.isCellularNetwork());
                     boolean crossTransport = cellularChanged
                             || (prevTransport != TRANSPORT_NONE && newTransport != TRANSPORT_NONE
@@ -971,6 +1029,17 @@ public class ColgramProxyManager {
                 @Override
                 public void onLost(Network network) {
                     lastSystemVpnCheckedAtMs = 0L;
+                    ColgramDpiBypass.invalidateOverlayVpnCache();
+                    if (lastThirdPartyVpnActive) {
+                        try {
+                            Network active = manager.getActiveNetwork();
+                            android.net.NetworkCapabilities activeCaps = active != null
+                                    ? manager.getNetworkCapabilities(active) : null;
+                            if (!isThirdPartyVpnCaps(activeCaps)) {
+                                handleThirdPartyVpnTransitionIfChanged(manager, false, "lost");
+                            }
+                        } catch (Throwable ignored) {}
+                    }
                     long handle = networkHandleOf(network);
                     if (lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) {
                         return;
@@ -1009,10 +1078,11 @@ public class ColgramProxyManager {
                 if (physical != null) caps = physical;
             }
             if (caps != null && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                boolean cellular = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
-                        && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                boolean cellular = (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                        && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))
+                        || isMeteredWifiHotspot(caps);
                 if (cellular != ColgramDpiBypass.isCellularNetwork()) {
-                    Log.i(TAG, "physical transport detected: cellular=" + cellular);
+                    Log.i(TAG, "physical transport detected: carrierBacked=" + cellular);
                 }
                 ColgramDpiBypass.setCellularNetwork(cellular);
             }
@@ -1022,6 +1092,16 @@ public class ColgramProxyManager {
     @SuppressWarnings("deprecation")
     private static android.net.NetworkCapabilities findPhysicalNetworkCapabilities(ConnectivityManager manager) {
         try {
+            Network active = manager.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities ac = manager.getNetworkCapabilities(active);
+                if (ac != null && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                        && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && (ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                            || ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED))) {
+                    return ac;
+                }
+            }
             Network[] all = manager.getAllNetworks();
             if (all == null) return null;
             android.net.NetworkCapabilities bestAnyValidated = null;
@@ -1051,6 +1131,31 @@ public class ColgramProxyManager {
         }
     }
 
+    /** Called synchronously from ApplicationLoader's network callback on VPN / system network transitions. */
+    public static void onSystemNetworkTransition(Context context, boolean isVpnTransition) {
+        if (context != null && appContext == null) {
+            appContext = context.getApplicationContext();
+        }
+        lastSystemVpnCheckedAtMs = 0L;
+        ColgramDpiBypass.invalidateOverlayVpnCache();
+        if (isVpnTransition) {
+            ColgramDpiBypass.resetL3WhitelistCache();
+            ColgramSessionHygiene.resetEgressForNetworkChange();
+            ColgramDpiBypass.closeAllActiveSessions();
+            invalidateNetworkProbeState("overlay transport changed");
+        } else {
+            ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
+            Context ctx = appContext;
+            if (ctx != null) {
+                try {
+                    ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (cm != null) updateTransportCapabilities(cm, null);
+                } catch (Throwable ignored) {}
+            }
+            tgnetSoftResume("system network transition");
+        }
+    }
+
     private static void invalidateNetworkProbeState(String reason) {
         networkProbeEpoch.incrementAndGet();
         boolean manual = "manual recheck".equals(reason);
@@ -1077,6 +1182,10 @@ public class ColgramProxyManager {
             proxy.socksGreetedOk = false;
             proxy.lastCheckAt = 0L;
             proxy.tcpMs = -1;
+            proxy.reachability = ProxyItem.Reachability.UNKNOWN;
+        }
+        if (networkSwitched || manual) {
+            stockProxyViaLocalBypass.clear();
         }
         if (active != null && (manual || (!preConnected && !recentlyAppliedRemote))) {
             active.isAvailable = false;
@@ -1084,6 +1193,7 @@ public class ColgramProxyManager {
             active.socksConnectOk = false;
             active.socksGreetedOk = false;
             active.lastCheckAt = 0L;
+            active.reachability = ProxyItem.Reachability.UNKNOWN;
         }
         deadRelayUntil.clear();
         if (networkSwitched || manual) {
@@ -1125,7 +1235,8 @@ public class ColgramProxyManager {
             ColgramCallUdpRelay.onNetworkChanged();
             if (appContext != null) {
                 ColgramDohResolver.prefetchCriticalHosts();
-                if (ColgramDpiBypass.isCellularNetwork() && !ColgramConfig.isWarpEnabled()) {
+                if (ColgramDpiBypass.isCellularNetwork() && !ColgramConfig.isWarpEnabled()
+                        && !hasSystemVpn(appContext) && !ColgramDpiBypass.isOverlayVpnActive()) {
                     if (verifiedPool.isEmpty()) {
                         initVerifiedPool();
                     }
@@ -1447,6 +1558,7 @@ public class ColgramProxyManager {
         localRouteUnavailableUntil = 0L;
         ColgramDpiBypass.reapStaleSessions(25_000L, 120_000L);
         ColgramTelegramWsBridge.drainPrewarmedPool();
+        ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
         if (ColgramDpiBypass.isStrictL3WhitelistDetected()) {
             ColgramDpiBypass.clearTransientCooldowns();
             executor.execute(() -> {
@@ -1697,6 +1809,17 @@ public class ColgramProxyManager {
                 + " answers but carries nothing; rotating to another node");
         watchdogRedials = 0;
         switchToNextProxy(true);
+    }
+
+    public static boolean hasExternalSystemVpn(Context context) {
+        return hasSystemVpn(context);
+    }
+
+    public static boolean canUseLocalBypassForProxy(Context context, String host) {
+        return host != null && !host.isEmpty() && !isLoopbackHost(host)
+                && ColgramDpiBypass.isBound()
+                && !hasSystemVpn(context)
+                && !ColgramDpiBypass.isOverlayVpnActive();
     }
 
     private static boolean hasSystemVpn(Context context) {
@@ -2248,14 +2371,28 @@ public class ColgramProxyManager {
                         if (finished % 10 == 0) postSweepProgress();
                         return;
                     }
-                    int rtt = testProxy(item.address, item.port, SELECTION_TCP_TIMEOUT_MS);
+                    int rtt = testProxy(item.address, item.port, Math.min(1_000, SELECTION_TCP_TIMEOUT_MS));
                     if (isProxySelectionPending()) return;
                     if (rtt >= 0) {
+                        item.reachability = ProxyItem.Reachability.DIRECT;
                         item.tcpMs = rtt;
                         item.chainRelay = null;
                         // A live mimic front IS this node's route; the sweep must not wipe it.
                         if (!item.mimicActive) item.chainPort = 0;
                     } else {
+                        int bypassRtt = canUseLocalBypassForProxy(appContext, item.address)
+                                ? testProxyViaLocalBypass(item.address, item.port, 2_500) : -1;
+                        if (isProxySelectionPending()) return;
+                        if (bypassRtt >= 0) {
+                            item.reachability = ProxyItem.Reachability.VIA_LOCAL_BYPASS;
+                            item.tcpMs = bypassRtt;
+                            item.chainRelay = null;
+                            if (!item.mimicActive) item.chainPort = 0;
+                            item.tcpCheckedAt = SystemClock.elapsedRealtime();
+                            int finished = doneCount.incrementAndGet();
+                            if (finished % 10 == 0) postSweepProgress();
+                            return;
+                        }
                         item.tcpMs = -2;
                         // A previous native success does not make a route that now fails TCP
                         // usable. Clear any old loopback chain before trying a fresh relay; if
@@ -2278,6 +2415,7 @@ public class ColgramProxyManager {
                             }
                         }
                         if (item.chainRelay == null) {
+                            item.reachability = ProxyItem.Reachability.DEAD;
                             item.isAvailable = false;
                             item.nativeVerified = false;
                             item.pingMs = -2;
@@ -2859,6 +2997,13 @@ public class ColgramProxyManager {
     private static void onVerdict(ProxyItem item, boolean alive) {
         item.lastCheckAt = SystemClock.elapsedRealtime();
         if (alive) {
+            if (item.reachability == ProxyItem.Reachability.UNKNOWN) {
+                item.reachability = (item.baseFront != null && item.baseFront.isViaLocalBypass())
+                        ? ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                        : ProxyItem.Reachability.DIRECT;
+            }
+            stockProxyViaLocalBypass.put(proxyIdentity(item),
+                    item.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS);
             item.isAvailable = true;
             item.nativeVerified = true;
             if (item.type == 0) item.socksConnectOk = true;
@@ -2901,6 +3046,8 @@ public class ColgramProxyManager {
             item.isAvailable = false;
             item.socksConnectOk = false;
             item.pingMs = -2;
+            item.reachability = ProxyItem.Reachability.DEAD;
+            stockProxyViaLocalBypass.remove(proxyIdentity(item));
             item.failedVerdicts++;
             if (item.failedVerdicts == 1 && isLocalRelayRoute(item)
                     && ColgramConfig.isAutoProxyEnabled()) {
@@ -3391,7 +3538,18 @@ public class ColgramProxyManager {
         }
     }
 
+    private static void closeFrontQuietly(ColgramLocalTcpFront front) {
+        if (front != null) {
+            try { front.close(); } catch (Throwable ignored) {}
+        }
+    }
+
     private static boolean checkOne(final ProxyItem item, final AvailabilityHandler onResult) {
+        return checkOneInternal(item, false, onResult);
+    }
+
+    private static boolean checkOneInternal(final ProxyItem item, final boolean viaBypassRetry,
+                                            final AvailabilityHandler onResult) {
         final Object owner = new Object();
         synchronized (nativeProbeOwners) {
             // Leave native slots available for Telegram's own screen and never queue six
@@ -3402,16 +3560,41 @@ public class ColgramProxyManager {
         }
         final String checkedEndpoint = probeEndpoint(item);
         final long checkedNetwork = networkProbeEpoch.get();
+        final boolean eligibleForBypass = !isInternalLoopbackEndpoint(item)
+                && item.type != 2 && item.chainPort == 0 && item.baseFront == null;
+        final boolean forceBypass = eligibleForBypass
+                && (viaBypassRetry || item.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS)
+                && canUseLocalBypassForProxy(appContext, item.address);
+        ColgramLocalTcpFront openedFront = null;
+        if (forceBypass) {
+            try {
+                openedFront = new ColgramLocalTcpFront(item.address, item.port, true);
+            } catch (IOException | IllegalArgumentException unavailable) {
+                openedFront = null;
+            }
+        }
+        final ColgramLocalTcpFront ephemeralFront = openedFront;
         final Runnable timeout = () -> {
             if (!finishNativeProbe(item, owner)) return;
+            closeFrontQuietly(ephemeralFront);
+            if (ephemeralFront == null && !viaBypassRetry && eligibleForBypass
+                    && checkedNetwork == networkProbeEpoch.get()
+                    && canUseLocalBypassForProxy(appContext, item.address)
+                    && checkOneInternal(item, true, onResult)) {
+                return;
+            }
             item.pingMs = -2;
+            item.reachability = ProxyItem.Reachability.DEAD;
             onResult.onResult(false);
         };
         try {
             Class<?> cmClass = Class.forName("org.telegram.tgnet.ConnectionsManager");
             Class<?> rtdClass = Class.forName("org.telegram.tgnet.RequestTimeDelegate");
-            final Object settings = buildProxySettings(item, item.baseFront == null);
+            final Object settings = ephemeralFront != null
+                    ? buildProxySettingsEndpoint(item, "127.0.0.1", ephemeralFront.port())
+                    : buildProxySettings(item, item.baseFront == null);
             if (settings == null) {
+                closeFrontQuietly(ephemeralFront);
                 finishNativeProbe(item, owner);
                 return false;
             }
@@ -3426,13 +3609,28 @@ public class ColgramProxyManager {
                             mainHandler.post(() -> {
                                 if (!finishNativeProbe(item, owner)) return;
                                 mainHandler.removeCallbacks(timeout);
-                                // Only the measurement belongs here; onVerdict owns the state it
-                                // feeds, so a verdict cannot be recorded one way by the probe and
-                                // another way by the caller.
+                                closeFrontQuietly(ephemeralFront);
                                 boolean alive = time >= 0 && checkedNetwork == networkProbeEpoch.get()
                                         && checkedEndpoint.equals(probeEndpoint(item));
+                                if (!alive && ephemeralFront == null && !viaBypassRetry && eligibleForBypass
+                                        && checkedNetwork == networkProbeEpoch.get()
+                                        && checkedEndpoint.equals(probeEndpoint(item))
+                                        && canUseLocalBypassForProxy(appContext, item.address)
+                                        && checkOneInternal(item, true, onResult)) {
+                                    return;
+                                }
                                 item.pingMs = alive ? (int) Math.min(Integer.MAX_VALUE, Math.max(0L, time)) : -2;
-                                if (alive) item.verifiedEndpoint = checkedEndpoint;
+                                if (alive) {
+                                    item.verifiedEndpoint = checkedEndpoint;
+                                    item.reachability = (ephemeralFront != null
+                                            || (item.baseFront != null && item.baseFront.isViaLocalBypass()))
+                                            ? ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                                            : ProxyItem.Reachability.DIRECT;
+                                    stockProxyViaLocalBypass.put(proxyIdentity(item),
+                                            item.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS);
+                                } else {
+                                    item.reachability = ProxyItem.Reachability.DEAD;
+                                }
                                 onResult.onResult(alive);
                             });
                         }
@@ -3447,6 +3645,7 @@ public class ColgramProxyManager {
             return true;
         } catch (Throwable t) {
             mainHandler.removeCallbacks(timeout);
+            closeFrontQuietly(ephemeralFront);
             finishNativeProbe(item, owner);
             Log.w(TAG, "native proxy check unavailable: " + t.getMessage());
             return false;
@@ -3477,6 +3676,12 @@ public class ColgramProxyManager {
     }
 
     private static Object buildProxySettings(ProxyItem item, boolean useEffectiveEndpoint) {
+        return buildProxySettingsEndpoint(item,
+                useEffectiveEndpoint ? item.effectiveHost() : item.address,
+                useEffectiveEndpoint ? item.effectivePort() : item.port);
+    }
+
+    private static Object buildProxySettingsEndpoint(ProxyItem item, String host, int port) {
         try {
             Class<?> psClass = Class.forName("org.telegram.utils.proxy.ProxySettings");
             Class<?> pstClass = Class.forName("org.telegram.utils.proxy.ProxySettings$Type");
@@ -3486,10 +3691,8 @@ public class ColgramProxyManager {
             Object builder = psClass.getDeclaredMethod("builder").invoke(null);
             Class<?> bClass = builder.getClass();
             bClass.getDeclaredMethod("setType", pstClass).invoke(builder, typeObj);
-            bClass.getDeclaredMethod("setAddress", String.class).invoke(builder,
-                    useEffectiveEndpoint ? item.effectiveHost() : item.address);
-            bClass.getDeclaredMethod("setPort", int.class).invoke(builder,
-                    useEffectiveEndpoint ? item.effectivePort() : item.port);
+            bClass.getDeclaredMethod("setAddress", String.class).invoke(builder, host);
+            bClass.getDeclaredMethod("setPort", int.class).invoke(builder, port);
             bClass.getDeclaredMethod("setSecret", String.class)
                     .invoke(builder, item.secret == null ? "" : item.secret);
             bClass.getDeclaredMethod("setUser", String.class).invoke(builder, item.user);
@@ -3498,6 +3701,38 @@ public class ColgramProxyManager {
         } catch (Throwable t) {
             Log.w(TAG, "buildProxySettings failed for " + item.address, t);
             return null;
+        }
+    }
+
+    public static Object buildLocalFrontProxySettings(Object proxyInfo, int frontPort) {
+        ProxyItem item = itemFromProxyInfo(proxyInfo);
+        if (item == null || frontPort < 1 || frontPort > 65535) return null;
+        return buildProxySettingsEndpoint(item, "127.0.0.1", frontPort);
+    }
+
+    public static boolean isViaLocalBypass(Object proxyInfo) {
+        ProxyItem item = itemFromProxyInfo(proxyInfo);
+        if (item == null) return false;
+        Boolean tracked = stockProxyViaLocalBypass.get(proxyIdentity(item));
+        if (tracked != null) return tracked;
+        ProxyItem pooled = findPoolCandidate(item);
+        return pooled != null && pooled.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS;
+    }
+
+    public static void markViaLocalBypass(Object proxyInfo, boolean viaBypass) {
+        ProxyItem item = itemFromProxyInfo(proxyInfo);
+        if (item == null) return;
+        String id = proxyIdentity(item);
+        if (viaBypass) {
+            stockProxyViaLocalBypass.put(id, Boolean.TRUE);
+        } else {
+            stockProxyViaLocalBypass.put(id, Boolean.FALSE);
+        }
+        ProxyItem pooled = findPoolCandidate(item);
+        if (pooled != null) {
+            pooled.reachability = viaBypass
+                    ? ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                    : ProxyItem.Reachability.DIRECT;
         }
     }
 
@@ -3897,10 +4132,16 @@ public static void reportProxyFailure() {
                 SystemClock.elapsedRealtime(), REMEMBERED_VALID_MS);
     }
 
-    /** Ordinary public choices never silently introduce an additional relay or local front. */
+    /** Ordinary public choices allow direct or local-DPI-front backed routes, never external relays. */
     private static boolean isPubliclySelectable(ProxyItem proxy) {
         return proxy != null && !isInternalLoopbackEndpoint(proxy) && proxy.chainRelay == null
-                && proxy.chainPort == 0 && !proxy.mimicActive && isFreshProtocolVerified(proxy);
+                && proxy.chainPort == 0 && !proxy.mimicActive
+                && proxy.reachability != ProxyItem.Reachability.DEAD
+                && isFreshProtocolVerified(proxy);
+    }
+
+    static boolean isPubliclySelectableForTest(ProxyItem proxy) {
+        return isPubliclySelectable(proxy);
     }
 
     public static List<ProxyItem> getSelectableProxies() {
@@ -4094,20 +4335,32 @@ public static void reportProxyFailure() {
         final SourceBatch batch = new SourceBatch(mtLimit + jsonLimit + socksLimit);
         lastSourceBatch = batch;
         final List<Runnable> tasks = new ArrayList<>(mtLimit + jsonLimit + socksLimit);
+        final int round = Math.max(0, sourceRound);
+        final String[] mtChosen = new String[mtLimit];
+        final String[] socksChosen = new String[socksLimit];
+        final String[] jsonChosen = new String[jsonLimit];
         int count = Math.max(socksLimit, mtLimit);
         for (int i = 0; i < count; i++) {
-            if (i < mtLimit) tasks.add(feedTask(batch,
-                    PROXY_SOURCES_MTPROTO_LINKS[i], 140, ColgramProxyManager::fetchProxiesLinkList));
-            if (i < socksLimit) tasks.add(feedTask(batch,
-                    PROXY_SOURCES_SOCKS[i], 140, ColgramProxyManager::fetchSocksList));
+            if (i < mtLimit) {
+                String u = PROXY_SOURCES_MTPROTO_LINKS[(round + i) % PROXY_SOURCES_MTPROTO_LINKS.length];
+                mtChosen[i] = u;
+                tasks.add(feedTask(batch, u, 140, ColgramProxyManager::fetchProxiesLinkList));
+            }
+            if (i < socksLimit) {
+                String u = PROXY_SOURCES_SOCKS[(round + i) % PROXY_SOURCES_SOCKS.length];
+                socksChosen[i] = u;
+                tasks.add(feedTask(batch, u, 140, ColgramProxyManager::fetchSocksList));
+            }
         }
         for (int i = 0; i < jsonLimit; i++) {
-            tasks.add(feedTask(batch, PROXY_SOURCES_MTPROTO_JSON[i], 140, ColgramProxyManager::fetchProxiesJson));
+            String u = PROXY_SOURCES_MTPROTO_JSON[(round + i) % PROXY_SOURCES_MTPROTO_JSON.length];
+            jsonChosen[i] = u;
+            tasks.add(feedTask(batch, u, 140, ColgramProxyManager::fetchProxiesJson));
         }
         runSourceFetchTasks(tasks, "proxy feed");
-        for (int i = 0; i < mtLimit; i++) batch.outcomes.putIfAbsent(PROXY_SOURCES_MTPROTO_LINKS[i], "TIMEOUT (batch deadline)");
-        for (int i = 0; i < jsonLimit; i++) batch.outcomes.putIfAbsent(PROXY_SOURCES_MTPROTO_JSON[i], "TIMEOUT (batch deadline)");
-        for (int i = 0; i < socksLimit; i++) batch.outcomes.putIfAbsent(PROXY_SOURCES_SOCKS[i], "TIMEOUT (batch deadline)");
+        for (String u : mtChosen) batch.outcomes.putIfAbsent(u, "TIMEOUT (batch deadline)");
+        for (String u : jsonChosen) batch.outcomes.putIfAbsent(u, "TIMEOUT (batch deadline)");
+        for (String u : socksChosen) batch.outcomes.putIfAbsent(u, "TIMEOUT (batch deadline)");
     }
 
     public static String getSourceDiagnostics() {
@@ -4632,6 +4885,15 @@ public static void reportProxyFailure() {
         }
         boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected();
         IOException firstFailure = null;
+        if (ColgramDpiBypass.isBound() && !hasSystemVpn(appContext) && !ColgramDpiBypass.isOverlayVpnActive()) {
+            try {
+                java.net.Proxy localDpi = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
+                        new InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort()));
+                return httpGetOnce(url, localDpi, false, 3_500);
+            } catch (IOException ignoredLocal) {
+                firstFailure = ignoredLocal;
+            }
+        }
         if (strictL3) {
             List<ColgramProxyChain.Relay> relays = getReachableRelays();
             int triedRelays = 0;
@@ -4659,7 +4921,7 @@ public static void reportProxyFailure() {
             return httpGetOnce(url, java.net.Proxy.NO_PROXY, true, strictL3 ? 5_000 : 6_000);
         } catch (IOException directErr) {
             if (firstFailure == null) firstFailure = directErr;
-            if (!strictL3 && ColgramDpiBypass.isBound()) {
+            if (!strictL3 && ColgramDpiBypass.isBound() && !hasSystemVpn(appContext)) {
                 try {
                     java.net.Proxy localDpi = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
                             new InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort()));
@@ -4694,6 +4956,13 @@ public static void reportProxyFailure() {
             throw new IOException("expected an HTTPS source");
         }
         int bounded = Math.max(1_200, budgetMs);
+        if (ColgramDpiBypass.isBound() && !hasSystemVpn(appContext) && !ColgramDpiBypass.isOverlayVpnActive()) {
+            try {
+                java.net.Proxy localDpi = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
+                        new InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort()));
+                return httpGetOnce(url, localDpi, false, Math.min(bounded, 3_500));
+            } catch (IOException ignoredLocal) {}
+        }
         try {
             String desyncBody = httpGetViaNativeMultiSplit(url, bounded);
             if (desyncBody != null) return desyncBody;
@@ -4878,11 +5147,12 @@ public static void reportProxyFailure() {
                                       boolean useSniSplit, int budgetMs) throws IOException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1_200, budgetMs));
         final String host = url.getHost();
+        final boolean isSocksProxy = proxy != null && proxy.type() == java.net.Proxy.Type.SOCKS;
+        final boolean hasNonDirectProxy = proxy != null && proxy.type() != java.net.Proxy.Type.DIRECT;
         java.net.URL targetUrl = url;
         String pinnedIp = null;
-        // Resolve via DoH on BOTH direct NO_PROXY and localDpi (127.0.0.1) paths so poisoned carrier DNS
-        // never redirects proxy feed fetches into ISP blockpage IPs!
-        if (ColgramConfig.isDohEnabled() && !ColgramDohResolver.isIpLiteral(host)) {
+        // Preserve domain routing (ATYP=3) for SOCKS5 and HTTP-bridge proxy paths; use DoH IP pinning only on direct paths.
+        if (!isSocksProxy && ColgramConfig.isDohEnabled() && !hasNonDirectProxy && !ColgramDohResolver.isIpLiteral(host)) {
             java.net.InetAddress resolved = ColgramDohResolver.resolveOrNull(host);
             if (!(resolved instanceof java.net.Inet4Address)) {
                 java.net.InetAddress[] all = ColgramDohResolver.resolve(host);
@@ -4904,67 +5174,75 @@ public static void reportProxyFailure() {
                 throw new IOException("DoH unresolved on strict-L3 network for " + host);
             }
         }
-        javax.net.ssl.HttpsURLConnection connection =
-                (javax.net.ssl.HttpsURLConnection) targetUrl.openConnection(proxy);
         try {
-            connection.setInstanceFollowRedirects(false);
-            int timeoutFloorMs = budgetMs <= 2_800 ? 1_200 : 4_500;
-            int timeoutMs = Math.max(timeoutFloorMs, Math.min(budgetMs,
-                    ColgramDpiBypass.isCellularNetwork() ? SOURCE_IO_TIMEOUT_MS + 4_500 : SOURCE_IO_TIMEOUT_MS + 2_000));
-            connection.setConnectTimeout(timeoutMs);
-            connection.setReadTimeout(timeoutMs);
-            connection.setRequestProperty("Host", host);
-            connection.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
-            connection.setRequestProperty("Accept-Encoding", "identity");
-            if (useSniSplit) {
-                try {
-                    connection.setSSLSocketFactory(ColgramDohResolver.createSniFragmentingFactory(pinnedIp, host, null));
-                } catch (Exception ignored) {
-                }
-            } else if (pinnedIp != null) {
-                try {
-                    connection.setSSLSocketFactory(ColgramDohResolver.createSniOverrideFactory(host));
-                } catch (Exception ignored) {
-                }
-            } else if (proxy == java.net.Proxy.NO_PROXY) {
-                final android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-                if (sysVpn != null) {
-                    final javax.net.ssl.SSLSocketFactory baseFactory = connection.getSSLSocketFactory();
-                    connection.setSSLSocketFactory(new javax.net.ssl.SSLSocketFactory() {
-                        private Socket protectSock(Socket s) throws IOException {
-                            if (s != null && !sysVpn.protect(s)) {
-                                try { s.close(); } catch (Throwable ignored) {}
-                                throw new IOException("System VPN protect failed");
+            javax.net.ssl.HttpsURLConnection connection =
+                    (javax.net.ssl.HttpsURLConnection) targetUrl.openConnection(proxy);
+            try {
+                connection.setInstanceFollowRedirects(false);
+                int timeoutFloorMs = budgetMs <= 2_800 ? 1_200 : 4_500;
+                int timeoutMs = Math.max(timeoutFloorMs, Math.min(budgetMs,
+                        ColgramDpiBypass.isCellularNetwork() ? SOURCE_IO_TIMEOUT_MS + 4_500 : SOURCE_IO_TIMEOUT_MS + 2_000));
+                connection.setConnectTimeout(timeoutMs);
+                connection.setReadTimeout(timeoutMs);
+                connection.setRequestProperty("Host", host);
+                connection.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
+                connection.setRequestProperty("Accept-Encoding", "identity");
+                if (useSniSplit) {
+                    try {
+                        connection.setSSLSocketFactory(ColgramDohResolver.createSniFragmentingFactory(pinnedIp, host, null));
+                    } catch (Exception ignored) {
+                    }
+                } else if (isSocksProxy || pinnedIp != null) {
+                    try {
+                        connection.setSSLSocketFactory(ColgramDohResolver.createSniOverrideFactory(host, proxy));
+                    } catch (Exception ignored) {
+                    }
+                } else if (proxy == java.net.Proxy.NO_PROXY) {
+                    final android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                    if (sysVpn != null) {
+                        final javax.net.ssl.SSLSocketFactory baseFactory = connection.getSSLSocketFactory();
+                        connection.setSSLSocketFactory(new javax.net.ssl.SSLSocketFactory() {
+                            private Socket protectSock(Socket s) throws IOException {
+                                if (s != null && !sysVpn.protect(s)) {
+                                    try { s.close(); } catch (Throwable ignored) {}
+                                    throw new IOException("System VPN protect failed");
+                                }
+                                return s;
                             }
-                            return s;
-                        }
-                        @Override public String[] getDefaultCipherSuites() { return baseFactory.getDefaultCipherSuites(); }
-                        @Override public String[] getSupportedCipherSuites() { return baseFactory.getSupportedCipherSuites(); }
-                        @Override public Socket createSocket() throws IOException { return protectSock(baseFactory.createSocket()); }
-                        @Override public Socket createSocket(Socket s, String h, int p, boolean autoClose) throws IOException {
-                            return baseFactory.createSocket(protectSock(s), h, p, autoClose);
-                        }
-                        @Override public Socket createSocket(String h, int p) throws IOException { return protectSock(baseFactory.createSocket(h, p)); }
-                        @Override public Socket createSocket(String h, int p, java.net.InetAddress la, int lp) throws IOException {
-                            return protectSock(baseFactory.createSocket(h, p, la, lp));
-                        }
-                        @Override public Socket createSocket(java.net.InetAddress h, int p) throws IOException { return protectSock(baseFactory.createSocket(h, p)); }
-                        @Override public Socket createSocket(java.net.InetAddress a, int p, java.net.InetAddress la, int lp) throws IOException {
-                            return protectSock(baseFactory.createSocket(a, p, la, lp));
-                        }
-                    });
+                            @Override public String[] getDefaultCipherSuites() { return baseFactory.getDefaultCipherSuites(); }
+                            @Override public String[] getSupportedCipherSuites() { return baseFactory.getSupportedCipherSuites(); }
+                            @Override public Socket createSocket() throws IOException { return protectSock(baseFactory.createSocket()); }
+                            @Override public Socket createSocket(Socket s, String h, int p, boolean autoClose) throws IOException {
+                                return baseFactory.createSocket(protectSock(s), h, p, autoClose);
+                            }
+                            @Override public Socket createSocket(String h, int p) throws IOException { return protectSock(baseFactory.createSocket(h, p)); }
+                            @Override public Socket createSocket(String h, int p, java.net.InetAddress la, int lp) throws IOException {
+                                return protectSock(baseFactory.createSocket(h, p, la, lp));
+                            }
+                            @Override public Socket createSocket(java.net.InetAddress h, int p) throws IOException { return protectSock(baseFactory.createSocket(h, p)); }
+                            @Override public Socket createSocket(java.net.InetAddress a, int p, java.net.InetAddress la, int lp) throws IOException {
+                                return protectSock(baseFactory.createSocket(a, p, la, lp));
+                            }
+                        });
+                    }
                 }
+                if (pinnedIp != null) {
+                    connection.setHostnameVerifier((ignoredHost, session) ->
+                            javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session));
+                }
+                int status = connection.getResponseCode();
+                if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
+                if (connection.getContentLengthLong() > SOURCE_MAX_BYTES) throw new IOException("feed exceeds byte budget");
+                return ColgramProxyPolicy.readBounded(connection.getInputStream(), SOURCE_MAX_BYTES, deadline);
+            } finally {
+                connection.disconnect();
             }
-            if (pinnedIp != null) {
-                connection.setHostnameVerifier((ignoredHost, session) ->
-                        javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session));
-            }
-            int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
-            if (connection.getContentLengthLong() > SOURCE_MAX_BYTES) throw new IOException("feed exceeds byte budget");
-            return ColgramProxyPolicy.readBounded(connection.getInputStream(), SOURCE_MAX_BYTES, deadline);
-        } finally {
-            connection.disconnect();
+        } catch (IOException socksOrDnsFailure) {
+            if (!isSocksProxy) throw socksOrDnsFailure;
+            int timeoutMs = Math.max(2_500, Math.min(budgetMs, 4_500));
+            java.net.Proxy domainBridge = ColgramDohResolver.createProtectedConnectProxy(
+                    ColgramDpiBypass.activeSystemDpiVpn(), proxy, null, timeoutMs, timeoutMs);
+            return httpGetOnce(url, domainBridge, false, budgetMs);
         }
     }
 
@@ -5178,6 +5456,58 @@ public static void reportProxyFailure() {
         }
     }
 
+    private static Socket openProxyHopViaLocalBypass(String host, int port, int timeoutMs) throws IOException {
+        if (!canUseLocalBypassForProxy(appContext, host) || port < 1 || port > 65535) {
+            return null;
+        }
+        int bypassPort = ColgramDpiBypass.activePort();
+        if (bypassPort <= 0 || bypassPort == port || ColgramLocalTcpFront.isActiveFrontPort(port)) {
+            return null;
+        }
+        Socket socket = new Socket(java.net.Proxy.NO_PROXY);
+        try {
+            socket.setTcpNoDelay(true);
+            socket.connect(new InetSocketAddress("127.0.0.1", bypassPort), Math.min(1_200, Math.max(400, timeoutMs)));
+            socket.setSoTimeout(Math.max(800, timeoutMs));
+            java.io.OutputStream out = socket.getOutputStream();
+            java.io.InputStream in = socket.getInputStream();
+            out.write(new byte[]{0x05, 0x02, ColgramDpiBypass.PROXY_HOP_BYPASS_METHOD, 0x00});
+            out.flush();
+            int ver = in.read();
+            int method = in.read();
+            if (ver != 5 || ((byte) method != ColgramDpiBypass.PROXY_HOP_BYPASS_METHOD && method != 0)) {
+                socket.close();
+                return null;
+            }
+            String cleanHost = host.trim();
+            boolean connected;
+            if (ColgramDohResolver.isIpLiteral(cleanHost)) {
+                byte[] ip = java.net.InetAddress.getByName(cleanHost).getAddress();
+                connected = ColgramSocks5Codec.requestConnect(out, in::read, ip, port);
+            } else {
+                connected = ColgramSocks5Codec.requestDomainConnectAfterAuth(out, in, cleanHost, port);
+            }
+            if (!connected) {
+                socket.close();
+                return null;
+            }
+            return socket;
+        } catch (Throwable failed) {
+            try { socket.close(); } catch (Throwable ignored) {}
+            return null;
+        }
+    }
+
+    private static int testProxyViaLocalBypass(String host, int port, int timeoutMs) {
+        long start = System.currentTimeMillis();
+        try (Socket socket = openProxyHopViaLocalBypass(host, port, timeoutMs)) {
+            if (socket == null) return -1;
+            return (int) Math.max(1L, System.currentTimeMillis() - start);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     /**
      * Apply proxy into Telegram's native layer, SharedPreferences, and SharedConfig.
      */
@@ -5269,9 +5599,17 @@ public static void reportProxyFailure() {
         resolveChain(proxy);
         if (!isInternalLoopbackEndpoint(proxy) && !isFreshProtocolVerified(proxy)) return;
         if (!isInternalLoopbackEndpoint(proxy) && proxy.type != 2 && proxy.chainPort == 0) {
+            boolean useBypass = proxy.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                    && canUseLocalBypassForProxy(ctx, proxy.address);
             try {
-                if (proxy.baseFront == null || proxy.baseFront.port() == 0)
-                    proxy.baseFront = new ColgramLocalTcpFront(proxy.address, proxy.port);
+                if (proxy.baseFront == null || proxy.baseFront.port() == 0
+                        || proxy.baseFront.isViaLocalBypass() != useBypass) {
+                    if (proxy.baseFront != null) {
+                        proxy.baseFront.close();
+                        proxy.baseFront = null;
+                    }
+                    proxy.baseFront = new ColgramLocalTcpFront(proxy.address, proxy.port, useBypass);
+                }
             } catch (IOException failed) {
                 Log.e(TAG, "Could not attach the local base to the selected proxy", failed);
                 return;
@@ -5659,6 +5997,7 @@ public static void reportProxyFailure() {
             }
             int state = tgnetConnectionState();
             if (state != TG_STATE_CONNECTED && state != TG_STATE_UPDATING) {
+                ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
                 if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
                     ColgramDpiBypass.resetL3WhitelistCache();
                 }
@@ -5701,6 +6040,7 @@ public static void reportProxyFailure() {
                         && awayMs < 30_000L
                         && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L));
                 if (state != TG_STATE_CONNECTED && !updatingHealthy) {
+                    ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
                     if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
                         ColgramDpiBypass.resetL3WhitelistCache();
                     }
@@ -6078,8 +6418,10 @@ public static void reportProxyFailure() {
 
     private static boolean startBackgroundGuestProbe(ProxySelection selection, ProxyItem source, ProxyItem candidate) {
         final String endpoint = probeEndpoint(candidate);
+        boolean preferBypass = candidate.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS;
         boolean started = ColgramGuestProxyProbe.checkThroughBase(appContext, candidate.address, candidate.port,
-                candidate.user, candidate.password, candidate.secret, true, (time, reason) -> {
+                candidate.user, candidate.password, candidate.secret, true, preferBypass,
+                (time, reason, viaLocalBypass) -> {
                     if (backgroundProxySelection != selection) return;
                     selection.guestInFlight--;
                     selection.guestPending = selection.guestInFlight > 0;
@@ -6092,7 +6434,12 @@ public static void reportProxyFailure() {
                             selection.protocolAnswered++;
                             candidate.pingMs = (int) Math.min(Integer.MAX_VALUE, time);
                             candidate.verifiedEndpoint = endpoint;
+                            candidate.reachability = viaLocalBypass
+                                    ? ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                                    : ProxyItem.Reachability.DIRECT;
                             measured = storePinnedCandidate(source, candidate);
+                        } else {
+                            candidate.reachability = ProxyItem.Reachability.DEAD;
                         }
                         enterCatalogNetwork(measured, selection.network);
                         if (measured != source) {
@@ -6104,6 +6451,10 @@ public static void reportProxyFailure() {
                             measured.lastCheckAt = measured.catalogProtocolAt;
                             measured.nativeVerified = measured.isAvailable = true;
                             if (measured.type == 0) measured.socksConnectOk = true;
+                            measured.reachability = viaLocalBypass
+                                    ? ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                                    : ProxyItem.Reachability.DIRECT;
+                            stockProxyViaLocalBypass.put(proxyIdentity(measured), viaLocalBypass);
                             measured.failedVerdicts = 0;
                             rememberAlive();
                             // Keep 127.0.0.1:9876 pinned (zero port churn): newly verified SOCKS5 relays
@@ -6124,6 +6475,7 @@ public static void reportProxyFailure() {
                                 measured.nativeVerified = measured.isAvailable = false;
                                 measured.socksConnectOk = false;
                                 measured.pingMs = -2;
+                                measured.reachability = ProxyItem.Reachability.DEAD;
                             }
                         }
                         publishPoolToStock();
@@ -6183,7 +6535,11 @@ public static void reportProxyFailure() {
                                        int type, String user, String password) {
         ProxyItem requested = new ProxyItem(address, port, secret, type, user, password);
         ProxyItem pooled = findPoolCandidate(requested);
-        if (pooled != null) requested = pooled;
+        if (pooled != null) {
+            requested = pooled;
+        } else if (Boolean.TRUE.equals(stockProxyViaLocalBypass.get(proxyIdentity(requested)))) {
+            requested.reachability = ProxyItem.Reachability.VIA_LOCAL_BYPASS;
+        }
         selectUserProxyForEpoch(context, requested, ColgramRouteEpoch.next(), true);
     }
 
@@ -6252,12 +6608,18 @@ public static void reportProxyFailure() {
         final int rtt;
         final boolean greeted;
         final boolean ready;
+        final boolean viaLocalBypass;
 
         SelectionTcpResult(String address, int rtt, boolean greeted, boolean ready) {
+            this(address, rtt, greeted, ready, false);
+        }
+
+        SelectionTcpResult(String address, int rtt, boolean greeted, boolean ready, boolean viaLocalBypass) {
             this.address = address;
             this.rtt = rtt;
             this.greeted = greeted;
             this.ready = ready;
+            this.viaLocalBypass = viaLocalBypass;
         }
     }
 
@@ -6275,27 +6637,59 @@ public static void reportProxyFailure() {
         return (int) Math.max(0, budgetMs - (SystemClock.elapsedRealtime() - startedAt));
     }
 
+    private static SelectionTcpResult probePublicCandidateTcpViaBypass(
+            ProxyItem candidate, java.net.InetAddress address, long started) {
+        int remaining = remainingSelectionTcp(started);
+        if (remaining <= 200 || address == null) return null;
+        String numeric = address.getHostAddress();
+        try (Socket socket = openProxyHopViaLocalBypass(numeric, candidate.port, Math.min(2_200, remaining))) {
+            if (socket == null) return null;
+            int rtt = (int) Math.max(1L, SystemClock.elapsedRealtime() - started);
+            if (candidate.type != 0) {
+                return new SelectionTcpResult(numeric, rtt, false, true, true);
+            }
+            if (remainingSelectionTcp(started) <= 0) return null;
+            socket.getOutputStream().write(new byte[]{5, 1, 0});
+            socket.getOutputStream().flush();
+            int version = readSelectionSocksByteWithDeadline(socket, started, selectionTcpBudgetMs());
+            int method = readSelectionSocksByteWithDeadline(socket, started, selectionTcpBudgetMs());
+            if (version == 5 && method == 0) {
+                final long connectStarted = SystemClock.elapsedRealtime();
+                if (ColgramSocks5Codec.requestConnect(socket.getOutputStream(),
+                        () -> readSelectionSocksByteWithDeadline(socket, connectStarted, SOCKS_CONNECT_STAGE_BUDGET_MS),
+                        ColgramTelegramDcAddresses.bootstrapIpv4(), 443)) {
+                    return new SelectionTcpResult(numeric, rtt, true, true, true);
+                }
+                return new SelectionTcpResult(numeric, rtt, true, false, true);
+            }
+        } catch (IOException ignored) {}
+        return null;
+    }
+
     private static SelectionTcpResult probePublicCandidateTcp(ProxyItem candidate) {
         final long started = SystemClock.elapsedRealtime();
         SelectionTcpResult reachable = null;
+        java.net.InetAddress firstPublic = null;
         try {
             java.net.InetAddress[] resolved = ColgramDohResolver.isIpLiteral(candidate.address)
                     ? java.net.InetAddress.getAllByName(candidate.address)
                     : ColgramDohResolver.resolveOrSystem(candidate.address);
             if (resolved == null) return null;
+            int directConnectBudget = ColgramDpiBypass.isCellularNetwork() ? 1_600 : 1_200;
             for (java.net.InetAddress address : resolved) {
                 int remaining = remainingSelectionTcp(started);
                 if (remaining <= 0) break;
                 if (!ColgramProxyPolicy.isPublicAddress(address)) continue;
+                if (firstPublic == null) firstPublic = address;
                 try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
                     socket.setTcpNoDelay(true);
                     android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
                     if (sysVpn != null && !sysVpn.protect(socket)) continue;
-                    socket.connect(new InetSocketAddress(address, candidate.port), Math.min(2_200, remaining));
+                    socket.connect(new InetSocketAddress(address, candidate.port), Math.min(directConnectBudget, remaining));
                     String numeric = address.getHostAddress();
                     int rtt = (int) (SystemClock.elapsedRealtime() - started);
-                    if (candidate.type != 0) return new SelectionTcpResult(numeric, rtt, false, true);
-                    if (reachable == null) reachable = new SelectionTcpResult(numeric, rtt, false, false);
+                    if (candidate.type != 0) return new SelectionTcpResult(numeric, rtt, false, true, false);
+                    if (reachable == null) reachable = new SelectionTcpResult(numeric, rtt, false, false, false);
                     // A public SOCKS5 feed supplies no credentials. Only accept a no-auth greeting.
                     // This is a transport filter, not proof that Telegram is reachable.
                     if (remainingSelectionTcp(started) <= 0) break;
@@ -6303,18 +6697,25 @@ public static void reportProxyFailure() {
                     int version = readSelectionSocksByteWithDeadline(socket, started, selectionTcpBudgetMs());
                     int method = readSelectionSocksByteWithDeadline(socket, started, selectionTcpBudgetMs());
                     if (version == 5 && method == 0) {
-                        reachable = new SelectionTcpResult(numeric, rtt, true, false);
+                        reachable = new SelectionTcpResult(numeric, rtt, true, false, false);
                         final long connectStarted = SystemClock.elapsedRealtime();
                         if (ColgramSocks5Codec.requestConnect(socket.getOutputStream(),
                                 () -> readSelectionSocksByteWithDeadline(socket, connectStarted, SOCKS_CONNECT_STAGE_BUDGET_MS),
                                 ColgramTelegramDcAddresses.bootstrapIpv4(), 443)) {
-                            return new SelectionTcpResult(numeric, rtt, true, true);
+                            return new SelectionTcpResult(numeric, rtt, true, true, false);
                         }
                         if (remainingSelectionTcp(started) >= 1400 && probeRelayViaWssOverSocks(address, candidate.port, remainingSelectionTcp(started))) {
-                            return new SelectionTcpResult(numeric, rtt, true, true);
+                            return new SelectionTcpResult(numeric, rtt, true, true, false);
                         }
                     }
                 } catch (IOException ignored) { }
+            }
+            if ((reachable == null || !reachable.ready) && firstPublic != null
+                    && canUseLocalBypassForProxy(appContext, candidate.address)) {
+                SelectionTcpResult bypassed = probePublicCandidateTcpViaBypass(candidate, firstPublic, started);
+                if (bypassed != null && (bypassed.ready || reachable == null)) {
+                    return bypassed;
+                }
             }
         } catch (IOException | SecurityException ignored) { }
         return reachable;
@@ -6449,10 +6850,19 @@ public static void reportProxyFailure() {
                                     candidate.socksConnectOk = false;
                                 }
                             }
-                            if (measured.ready) selection.tcpReachable.put(candidate, measured.address);
+                            if (measured.ready) {
+                                candidate.reachability = measured.viaLocalBypass
+                                        ? ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                                        : ProxyItem.Reachability.DIRECT;
+                                stockProxyViaLocalBypass.put(proxyIdentity(candidate), measured.viaLocalBypass);
+                                selection.tcpReachable.put(candidate, measured.address);
+                            }
                         } else if (candidate.type == 0 && !candidate.isAvailable) {
                             candidate.socksConnectOk = false;
                             candidate.socksGreetedOk = false;
+                            candidate.reachability = ProxyItem.Reachability.DEAD;
+                        } else {
+                            candidate.reachability = ProxyItem.Reachability.DEAD;
                         }
                         long finishedAt = SystemClock.elapsedRealtime();
                         if (selection.catalogOnly) {
@@ -6522,6 +6932,7 @@ public static void reportProxyFailure() {
                 source.user, source.password);
         target.tcpMs = source.tcpMs;
         target.tcpCheckedAt = source.tcpCheckedAt;
+        target.reachability = source.reachability;
         return target;
     }
 
@@ -6538,6 +6949,7 @@ public static void reportProxyFailure() {
                 existing.tcpMs = candidate.tcpMs;
                 existing.tcpCheckedAt = candidate.tcpCheckedAt;
                 existing.verifiedEndpoint = candidate.verifiedEndpoint;
+                existing.reachability = candidate.reachability;
                 if (index >= 0) verifiedPool.remove(index);
                 return existing;
             }
@@ -6557,9 +6969,10 @@ public static void reportProxyFailure() {
                 || selection.deadline - SystemClock.elapsedRealtime() < ColgramGuestProxyProbe.CHECK_TIMEOUT_MS
                 || candidate.type == 2) return false;
         final String endpoint = probeEndpoint(candidate);
+        boolean preferBypass = candidate.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS;
         boolean started = ColgramGuestProxyProbe.checkThroughBase(appContext, candidate.address, candidate.port,
-                candidate.user, candidate.password, candidate.secret, selection.requested == null,
-                (time, reason) -> mainHandler.post(() -> {
+                candidate.user, candidate.password, candidate.secret, selection.requested == null, preferBypass,
+                (time, reason, viaLocalBypass) -> mainHandler.post(() -> {
                     if (!selectionIsCurrent(selection) || selection.network != networkProbeEpoch.get()) return;
                     selection.inFlight--;
                     selection.guestInFlight--;
@@ -6569,6 +6982,12 @@ public static void reportProxyFailure() {
                     if (alive) {
                         candidate.pingMs = (int) Math.min(Integer.MAX_VALUE, time);
                         candidate.verifiedEndpoint = endpoint;
+                        candidate.reachability = viaLocalBypass
+                                ? ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                                : ProxyItem.Reachability.DIRECT;
+                        stockProxyViaLocalBypass.put(proxyIdentity(candidate), viaLocalBypass);
+                    } else {
+                        candidate.reachability = ProxyItem.Reachability.DEAD;
                     }
                     onSelectionProtocolResult(selection, source, candidate, alive);
                 }));
@@ -7257,7 +7676,17 @@ public static void reportProxyFailure() {
         if (item.chainPort > 0 || item.chainRelay != null || item.mimicActive) return;
         if (time < 0 && item == currentActiveProxy && isTelegramConnected()) return;
         item.pingMs = time >= 0 ? (int) Math.min(Integer.MAX_VALUE, time) : -2;
-        if (time >= 0) item.verifiedEndpoint = probeEndpoint(item);
+        if (time >= 0) {
+            item.verifiedEndpoint = probeEndpoint(item);
+            if (isViaLocalBypass(proxyInfo)) {
+                item.reachability = ProxyItem.Reachability.VIA_LOCAL_BYPASS;
+            } else if (item.reachability == ProxyItem.Reachability.UNKNOWN) {
+                item.reachability = ProxyItem.Reachability.DIRECT;
+            }
+        } else if (item != currentActiveProxy || !isTelegramConnected()) {
+            stockProxyViaLocalBypass.remove(proxyIdentity(item));
+            item.reachability = ProxyItem.Reachability.DEAD;
+        }
         onVerdict(item, time >= 0);
     }
 

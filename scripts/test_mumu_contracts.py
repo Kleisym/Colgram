@@ -61,7 +61,9 @@ class MuMuContractsTest(unittest.TestCase):
         self.assertIn("++listenerGeneration", method(text, "private static synchronized void stopInternal("))
 
     def test_every_native_check_has_its_own_bounded_deadline(self):
-        body = method(source("ColgramProxyManager.java"), "private static boolean checkOne")
+        src = source("ColgramProxyManager.java")
+        self.assertIn("return checkOneInternal(item, false, onResult);", method(src, "private static boolean checkOne"))
+        body = method(src, "private static boolean checkOneInternal")
         self.assertIn("mainHandler.postDelayed(timeout, NATIVE_CHECK_TIMEOUT_MS)", body)
         self.assertIn("finishNativeProbe(item, owner)", body)
 

@@ -5,7 +5,6 @@ import android.text.TextUtils;
 import android.webkit.CookieManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
-import android.widget.Toast;
 
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
@@ -492,7 +491,8 @@ public final class ColgramBrowserRoutes {
     private static void pickSocksEndpoint(Activity activity, Runnable onChanged) {
         List<SocksEndpoint> options = collectSocksEndpoints();
         if (options.isEmpty()) {
-            Toast.makeText(activity, "Сначала добавьте рабочий SOCKS5-прокси в список", Toast.LENGTH_SHORT).show();
+            ColgramUiKit.showNotice(activity, org.telegram.messenger.R.drawable.msg_link2,
+                    "Сначала добавьте рабочий SOCKS5-прокси в список", true);
             return;
         }
         if (options.size() == 1) {

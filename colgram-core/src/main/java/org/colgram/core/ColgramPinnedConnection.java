@@ -93,7 +93,7 @@ final class ColgramPinnedConnection {
             });
             copy.setConnectTimeout(connectTimeoutMs);
             copy.setReadTimeout(readTimeoutMs);
-            copy.setInstanceFollowRedirects(original.getInstanceFollowRedirects());
+            copy.setInstanceFollowRedirects(false);
             copy.setUseCaches(original.getUseCaches());
             copy.setDoInput(original.getDoInput());
             copy.setDoOutput(original.getDoOutput());

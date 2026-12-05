@@ -53,6 +53,7 @@ import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramDpiBypass;
 import org.colgram.core.ColgramPolymorphicStealth;
 import org.colgram.core.ColgramTelegramWsBridge;
+import org.colgram.core.ColgramThemePolicy;
 import org.colgram.core.ColgramUiBridge;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -217,9 +218,12 @@ public final class ColgramUiKit {
     public static TextView makeCtaButton(Context ctx, CharSequence text, int fillColor, int textColor,
                                          boolean outlined, int strokeColor) {
         ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        int resolvedTextColor = (!outlined && (textColor == 0 || textColor == 0xFFFFFFFF))
+                ? ColgramThemePolicy.contrastInkOn(fillColor)
+                : textColor;
         TextView btn = new TextView(ctx);
         btn.setText(text);
-        btn.setTextColor(textColor);
+        btn.setTextColor(resolvedTextColor);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
         btn.setTypeface(AndroidUtilities.bold());
         btn.setGravity(Gravity.CENTER);
@@ -229,7 +233,9 @@ public final class ColgramUiKit {
         btn.setEllipsize(TextUtils.TruncateAt.END);
         int bg = outlined ? pal.cardSurface : fillColor;
         int stroke = outlined ? (strokeColor != 0 ? strokeColor : pal.borderSubtle) : 0;
-        int ripple = outlined ? withAlpha(pal.accentPrimary, pal.dark ? 0x28 : 0x1A) : 0x33FFFFFF;
+        int ripple = outlined
+                ? withAlpha(pal.accentPrimary, pal.dark ? 0x28 : 0x1A)
+                : withAlpha(ColgramThemePolicy.contrastInkOn(fillColor), 0x33);
         ColgramMenuChrome.attachTactileFeedback(btn, INNER_CARD_RADIUS_DP, bg, stroke, ripple);
         return btn;
     }
@@ -612,11 +618,13 @@ public final class ColgramUiKit {
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView btnNeg = makeCtaButton(act, negLabel, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         btnNeg.setOnClickListener(v -> {
+            ColgramHudManager.getInstance().markSheetDismissing(sheet);
             sheet.dismiss();
             if (onCancel != null) onCancel.run();
         });
-        TextView btnPos = makeCtaButton(act, posLabel, ctaColor, 0xFFFFFFFF, false, 0);
+        TextView btnPos = makeCtaButton(act, posLabel, ctaColor, ColgramThemePolicy.contrastInkOn(ctaColor), false, 0);
         btnPos.setOnClickListener(v -> {
+            ColgramHudManager.getInstance().markSheetDismissing(sheet);
             sheet.dismiss();
             if (onConfirm != null) onConfirm.run();
         });
@@ -628,6 +636,7 @@ public final class ColgramUiKit {
             TextView btnNeutral = makeCtaButton(act, neutralText, pal.cardSurface, pal.accentPrimary, true,
                     withAlpha(pal.accentPrimary, 0x45));
             btnNeutral.setOnClickListener(v -> {
+                ColgramHudManager.getInstance().markSheetDismissing(sheet);
                 sheet.dismiss();
                 if (onNeutral != null) onNeutral.run();
             });
@@ -670,6 +679,7 @@ public final class ColgramUiKit {
             if (!TextUtils.isEmpty(secondaryText)) {
                 TextView btnSec = makeCtaButton(act, secondaryText, pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
                 btnSec.setOnClickListener(v -> {
+                    ColgramHudManager.getInstance().markSheetDismissing(sheet);
                     sheet.dismiss();
                     if (onSecondary != null) onSecondary.run();
                 });
@@ -677,8 +687,9 @@ public final class ColgramUiKit {
                         !TextUtils.isEmpty(primaryText) ? 10 : 0, 0));
             }
             if (!TextUtils.isEmpty(primaryText)) {
-                TextView btnPri = makeCtaButton(act, primaryText, pal.accentPrimary, 0xFFFFFFFF, false, 0);
+                TextView btnPri = makeCtaButton(act, primaryText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
                 btnPri.setOnClickListener(v -> {
+                    ColgramHudManager.getInstance().markSheetDismissing(sheet);
                     sheet.dismiss();
                     if (onPrimary != null) onPrimary.run();
                 });
@@ -687,7 +698,7 @@ public final class ColgramUiKit {
             root.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         } else {
             TextView closeBtn = makeCtaButton(act, LocaleController.getString(R.string.Close),
-                    pal.accentPrimary, 0xFFFFFFFF, false, 0);
+                    pal.accentPrimary, pal.onAccentPrimary, false, 0);
             closeBtn.setOnClickListener(v -> sheet.dismiss());
             root.addView(closeBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP));
         }
@@ -748,7 +759,7 @@ public final class ColgramUiKit {
             sheet.dismiss();
         });
         String okLabel = TextUtils.isEmpty(confirmText) ? LocaleController.getString(R.string.Save) : confirmText.toString();
-        TextView confirmBtn = makeCtaButton(act, okLabel, pal.accentPrimary, 0xFFFFFFFF, false, 0);
+        TextView confirmBtn = makeCtaButton(act, okLabel, pal.accentPrimary, pal.onAccentPrimary, false, 0);
         confirmBtn.setOnClickListener(v -> submit.run());
         btnRow.addView(cancelBtn, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1f, 0, 0, 10, 0));
         btnRow.addView(confirmBtn, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1.3f));
@@ -760,6 +771,7 @@ public final class ColgramUiKit {
             nBtn.setOnClickListener(v -> {
                 AndroidUtilities.hideKeyboard(editText);
                 String val = editText.getText() == null ? "" : editText.getText().toString();
+                ColgramHudManager.getInstance().markSheetDismissing(sheet);
                 sheet.dismiss();
                 if (onNeutral != null) onNeutral.onConfirmed(val);
             });
@@ -812,11 +824,17 @@ public final class ColgramUiKit {
                         !TextUtils.isEmpty(positiveText) ? 10 : 0, 0));
             }
             if (!TextUtils.isEmpty(positiveText)) {
-                TextView btnPos = makeCtaButton(act, positiveText, pal.accentPrimary, 0xFFFFFFFF, false, 0);
+                TextView btnPos = makeCtaButton(act, positiveText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
                 btnPos.setOnClickListener(v -> {
-                    if (onPositive == null || onPositive.onClick(sheet)) {
-                        AndroidUtilities.hideKeyboard(root);
-                        sheet.dismiss();
+                    ColgramHudManager.getInstance().beginSheetButtonAction(sheet);
+                    try {
+                        if (onPositive == null || onPositive.onClick(sheet)) {
+                            ColgramHudManager.getInstance().markSheetDismissing(sheet);
+                            AndroidUtilities.hideKeyboard(root);
+                            sheet.dismiss();
+                        }
+                    } finally {
+                        ColgramHudManager.getInstance().endSheetButtonAction(sheet);
                     }
                 });
                 row.addView(btnPos, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1.25f));
@@ -828,9 +846,15 @@ public final class ColgramUiKit {
             TextView btnNeutral = makeCtaButton(act, neutralText, pal.cardSurface, pal.accentPrimary, true,
                     withAlpha(pal.accentPrimary, 0x45));
             btnNeutral.setOnClickListener(v -> {
-                if (onNeutral == null || onNeutral.onClick(sheet)) {
-                    AndroidUtilities.hideKeyboard(root);
-                    sheet.dismiss();
+                ColgramHudManager.getInstance().beginSheetButtonAction(sheet);
+                try {
+                    if (onNeutral == null || onNeutral.onClick(sheet)) {
+                        ColgramHudManager.getInstance().markSheetDismissing(sheet);
+                        AndroidUtilities.hideKeyboard(root);
+                        sheet.dismiss();
+                    }
+                } finally {
+                    ColgramHudManager.getInstance().endSheetButtonAction(sheet);
                 }
             });
             root.addView(btnNeutral, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP, 0, 8, 0, 0));
@@ -1143,6 +1167,7 @@ public final class ColgramUiKit {
                 withAlpha(pal.semanticCrimson, 0x60)
         );
         proceedBtn.setOnClickListener(v -> {
+            ColgramHudManager.getInstance().markSheetDismissing(sheet);
             sheet.dismiss();
             if (onProceedConfirmed != null) onProceedConfirmed.run();
         });
@@ -1151,7 +1176,7 @@ public final class ColgramUiKit {
                 act,
                 LocaleController.getString(R.string.Cancel),
                 pal.accentPrimary,
-                0xFFFFFFFF,
+                pal.onAccentPrimary,
                 false,
                 0
         );
@@ -1566,8 +1591,32 @@ public final class ColgramUiKit {
             return INSTANCE;
         }
 
+        private static final class PendingBanner {
+            final Activity act;
+            final String title;
+            final String subtitle;
+            final int iconRes;
+            final int accentColor;
+            final String actionLabel;
+            final Runnable onAction;
+
+            PendingBanner(Activity act, String title, String subtitle, int iconRes,
+                          int accentColor, String actionLabel, Runnable onAction) {
+                this.act = act;
+                this.title = title;
+                this.subtitle = subtitle;
+                this.iconRes = iconRes;
+                this.accentColor = accentColor;
+                this.actionLabel = actionLabel;
+                this.onAction = onAction;
+            }
+        }
+
         private HudCardView activeBanner;
         private HudCardView activeProgress;
+        private BottomSheet activeActionSheet;
+        private BottomSheet dismissingSheet;
+        private PendingBanner pendingBanner;
         private final Runnable autoDismissBanner = () -> {
             if (activeBanner != null) {
                 dismissCard(activeBanner);
@@ -1579,8 +1628,35 @@ public final class ColgramUiKit {
             }
         };
 
+        void beginSheetButtonAction(BottomSheet sheet) {
+            activeActionSheet = sheet;
+            pendingBanner = null;
+        }
+
+        void markSheetDismissing(BottomSheet sheet) {
+            if (sheet != null) {
+                dismissingSheet = sheet;
+            }
+        }
+
+        void endSheetButtonAction(BottomSheet sheet) {
+            if (activeActionSheet == sheet) {
+                activeActionSheet = null;
+            }
+            PendingBanner deferred = pendingBanner;
+            pendingBanner = null;
+            if (deferred != null) {
+                showBanner(deferred.act, deferred.title, deferred.subtitle, deferred.iconRes,
+                        deferred.accentColor, deferred.actionLabel, deferred.onAction);
+            }
+        }
+
         void showBanner(Activity act, String title, String subtitle, int iconRes, int accentColor,
                         String actionLabel, Runnable onAction) {
+            if (activeActionSheet != null) {
+                pendingBanner = new PendingBanner(act, title, subtitle, iconRes, accentColor, actionLabel, onAction);
+                return;
+            }
             UI_HANDLER.removeCallbacks(autoDismissBanner);
             ViewGroup host = resolveOverlayHost(act);
             if (host == null) return;
@@ -1694,9 +1770,13 @@ public final class ColgramUiKit {
             if (!isValidActivity(act)) return null;
             try {
                 BaseFragment last = LaunchActivity.getSafeLastFragment();
+                if (last == null || last.getVisibleDialog() != dismissingSheet) {
+                    dismissingSheet = null;
+                }
                 if (last != null && last.getVisibleDialog() instanceof BottomSheet) {
                     BottomSheet bs = (BottomSheet) last.getVisibleDialog();
-                    if (bs.isShowing() && !bs.isDismissed() && bs.getWindow() != null
+                    if (bs != dismissingSheet && bs.isShowing() && !bs.isDismissed()
+                            && bs.getWindow() != null
                             && bs.getWindow().getDecorView() instanceof ViewGroup
                             && bs.getWindow().getDecorView().isAttachedToWindow()) {
                         return (ViewGroup) bs.getWindow().getDecorView();

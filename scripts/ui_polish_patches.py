@@ -1,8 +1,23 @@
-"""CG19 UI Polish Patches: Phone Confirmation Red->Blue Fix, Intro Morph, Cyber Keys, and Easter Egg Removal."""
+"""CG19/CG20 UI Polish Patches: Contrast Inks, ChatAttachAlert Tab Fix, Intro Morph, Cyber Keys, and Easter Egg Removal."""
 from __future__ import annotations
 
 import os
 from typing import Callable, Optional, Sequence
+
+PATCH_MISSES: list[str] = []
+DEFAULT_EOL_PATCH_FN: Optional[Callable[[str, str, str, str], bool]] = None
+
+
+def set_default_eol_patch_fn(fn: Optional[Callable[[str, str, str, str], bool]]) -> None:
+    """Register fallback eol_patch_fn when apply(repo_path) is invoked with a single argument."""
+    global DEFAULT_EOL_PATCH_FN
+    DEFAULT_EOL_PATCH_FN = fn
+
+
+def _record_miss(filepath: str, label: str) -> None:
+    msg = f"ui_polish_patches: anchor missing for {label} in {filepath}"
+    if msg not in PATCH_MISSES:
+        PATCH_MISSES.append(msg)
 
 
 def _read_norm(path: str) -> tuple[str, str]:
@@ -36,14 +51,18 @@ def _patch_eol_variants(
     repl_norm = replacement.replace("\r\n", "\n")
     if (marker and marker in norm) or (repl_norm and repl_norm in norm):
         return False
+    eff_eol_fn = eol_patch_fn if eol_patch_fn is not None else DEFAULT_EOL_PATCH_FN
     for anchor in anchors:
         anchor_norm = anchor.replace("\r\n", "\n")
         if anchor_norm in norm:
-            if eol_patch_fn is not None:
-                return bool(eol_patch_fn(filepath, anchor, replacement, label))
+            if eff_eol_fn is not None:
+                return bool(eff_eol_fn(filepath, anchor, replacement, label))
             new_norm = norm.replace(anchor_norm, repl_norm, 1)
             return _write_if_changed(filepath, norm, new_norm, eol)
-    raise RuntimeError(f"ui_polish_patches: anchor missing for {label} in {filepath}")
+    _record_miss(filepath, label)
+    if eff_eol_fn is not None and anchors:
+        return bool(eff_eol_fn(filepath, anchors[0], replacement, label))
+    return False
 
 
 def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
@@ -53,22 +72,11 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
     if not os.path.isfile(login_act):
         return
 
-    # 1. PhoneNumberConfirmView.updateColors() — fix stock Telegram BLUE FAB & action text/ripples -> Colgram palette
+    # 1. PhoneNumberConfirmView.updateColors() — fix stock Telegram BLUE FAB & enforce contrast ink on accentPrimary
     _patch_eol_variants(
         login_act,
         [
             """        private void updateColors() {
-            fabTransform.setColor(Theme.getColor(Theme.key_chats_actionIcon));
-            fabTransform.setBackgroundColor(Theme.getColor(Theme.key_chats_actionBackground));
-            popupLayout.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(12), Theme.getColor(Theme.key_dialogBackground)));
-            confirmMessageView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2));
-            numberView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
-            editTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
-            confirmTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
-            fabButton.updateColors();
-        }"""
-        ],
-        """        private void updateColors() {
             // colgram-cg19-phone-confirm-palette-v1
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
             fabButton.updateColors();
@@ -88,9 +96,40 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
             confirmTextView.setTextColor(pal.accentPrimary);
             confirmTextView.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), Color.TRANSPARENT, pal.accentSoft));
         }""",
-        "LoginActivity.PhoneNumberConfirmView.updateColors Colgram palette & crimson FAB",
+            """        private void updateColors() {
+            fabTransform.setColor(Theme.getColor(Theme.key_chats_actionIcon));
+            fabTransform.setBackgroundColor(Theme.getColor(Theme.key_chats_actionBackground));
+            popupLayout.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(12), Theme.getColor(Theme.key_dialogBackground)));
+            confirmMessageView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2));
+            numberView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
+            editTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
+            confirmTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
+            fabButton.updateColors();
+        }""",
+        ],
+        """        private void updateColors() {
+            // colgram-cg19-phone-confirm-palette-v1 colgram-cg20-contrast-v1
+            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+            fabButton.updateColors();
+            fabTransform.setColor(pal.onAccentPrimary);
+            fabTransform.setBackgroundColor(pal.accentPrimary);
+            fabButton.progressView.setProgressColor(pal.onAccentPrimary);
+            fabButton.setBackground(Theme.createSimpleSelectorCircleDrawable(AndroidUtilities.dp(56), pal.accentPrimary, pal.accentSecondary));
+            android.graphics.drawable.GradientDrawable cardBg = new android.graphics.drawable.GradientDrawable();
+            cardBg.setColor(pal.cardSurface);
+            cardBg.setCornerRadius(AndroidUtilities.dp(16));
+            cardBg.setStroke(Math.max(1, AndroidUtilities.dp(1)), pal.borderSubtle);
+            popupLayout.setBackground(cardBg);
+            confirmMessageView.setTextColor(pal.textSecondary);
+            numberView.setTextColor(pal.textPrimary);
+            editTextView.setTextColor(pal.textSecondary);
+            editTextView.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), Color.TRANSPARENT, pal.accentSoft));
+            confirmTextView.setTextColor(pal.accentPrimary);
+            confirmTextView.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), Color.TRANSPARENT, pal.accentSoft));
+        }""",
+        "LoginActivity.PhoneNumberConfirmView.updateColors Colgram palette & contrast ink",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg19-phone-confirm-palette-v1",
+        marker="fabTransform.setColor(pal.onAccentPrimary);",
     )
 
     # 2. PhoneNumberConfirmView.show()/dismiss() — 120Hz EASE_OUT_QUINT scale + sheetBgBottom blur canvas
@@ -264,22 +303,28 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
         marker="// colgram-cg19-phone-confirm-dismiss-v1",
     )
 
-    # 3. LoginActivity.onCustomTransitionAnimation() — fix Intro->Login RED->BLUE->RED morph flash & canvas mismatch
+    # 3. LoginActivity.onCustomTransitionAnimation() — fix Intro->Login morph & contrast ink
     _patch_eol_variants(
         login_act,
         [
-            """            TransformableLoginButtonView transformButton = new TransformableLoginButtonView(fragmentView.getContext());
-            transformButton.setButtonText(startMessagingButton.getPaint(), startMessagingButton.getText().toString());"""
-        ],
-        """            // colgram-cg19-intro-morph-palette-v1
+            """            // colgram-cg19-intro-morph-palette-v1
             final ColgramAeroStyler.Palette colgramPal = ColgramAeroStyler.Palette.resolve();
             TransformableLoginButtonView transformButton = new TransformableLoginButtonView(fragmentView.getContext());
             transformButton.setButtonText(startMessagingButton.getPaint(), startMessagingButton.getText().toString());
             transformButton.setBackgroundColor(colgramPal.accentPrimary);
             transformButton.setColor(0xFFFFFFFF);""",
-        "LoginActivity.onCustomTransitionAnimation transformButton crimson palette",
+            """            TransformableLoginButtonView transformButton = new TransformableLoginButtonView(fragmentView.getContext());
+            transformButton.setButtonText(startMessagingButton.getPaint(), startMessagingButton.getText().toString());""",
+        ],
+        """            // colgram-cg19-intro-morph-palette-v1 colgram-cg20-contrast-v1
+            final ColgramAeroStyler.Palette colgramPal = ColgramAeroStyler.Palette.resolve();
+            TransformableLoginButtonView transformButton = new TransformableLoginButtonView(fragmentView.getContext());
+            transformButton.setButtonText(startMessagingButton.getPaint(), startMessagingButton.getText().toString());
+            transformButton.setBackgroundColor(colgramPal.accentPrimary);
+            transformButton.setColor(colgramPal.onAccentPrimary);""",
+        "LoginActivity.onCustomTransitionAnimation transformButton contrast ink",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg19-intro-morph-palette-v1",
+        marker="transformButton.setColor(colgramPal.onAccentPrimary);",
     )
     _patch_eol_variants(
         login_act,
@@ -341,23 +386,28 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
         eol_patch_fn=eol_patch_fn,
     )
 
-    # 4. LoginActivity.updateColors() — keep floatingButton progressView white on crimson FAB
+    # 4. LoginActivity.updateColors() — contrast ink on floatingButtonIcon & floatingButton.progressView
     _patch_eol_variants(
         login_act,
         [
             """        floatingButton.updateColors();
         floatingButtonIcon.setColor(0xFFFFFFFF);
         floatingButtonIcon.setBackgroundColor(pal.accentPrimary);
-        floatingButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(56), pal.accentPrimary, pal.accentSecondary));"""
-        ],
-        """        floatingButton.updateColors();
-        floatingButtonIcon.setColor(0xFFFFFFFF);
-        floatingButtonIcon.setBackgroundColor(pal.accentPrimary);
         floatingButton.progressView.setProgressColor(0xFFFFFFFF);
         floatingButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(56), pal.accentPrimary, pal.accentSecondary));""",
-        "LoginActivity.updateColors floatingButton white progress indicator",
+            """        floatingButton.updateColors();
+        floatingButtonIcon.setColor(0xFFFFFFFF);
+        floatingButtonIcon.setBackgroundColor(pal.accentPrimary);
+        floatingButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(56), pal.accentPrimary, pal.accentSecondary));""",
+        ],
+        """        floatingButton.updateColors();
+        floatingButtonIcon.setColor(pal.onAccentPrimary);
+        floatingButtonIcon.setBackgroundColor(pal.accentPrimary);
+        floatingButton.progressView.setProgressColor(pal.onAccentPrimary);
+        floatingButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(56), pal.accentPrimary, pal.accentSecondary));""",
+        "LoginActivity.updateColors floatingButton contrast ink indicator",
         eol_patch_fn=eol_patch_fn,
-        marker="floatingButton.progressView.setProgressColor(0xFFFFFFFF);",
+        marker="floatingButton.progressView.setProgressColor(pal.onAccentPrimary);",
     )
 
     # 5. openFragmentButton & resetAccountButton — replace stock blue Theme keys with Colgram palette
@@ -475,13 +525,13 @@ def _patch_theme_java(repo_path: str, eol_patch_fn=None) -> None:
     )
 
 
-def _strip_dialogs_easter_egg(repo_path: str) -> None:
+def _strip_dialogs_easter_egg(repo_path: str, eol_patch_fn=None) -> None:
     dialogs = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "DialogsActivity.java"
     )
     if not os.path.isfile(dialogs):
         return
-    norm, eol = _read_norm(dialogs)
+    norm, _ = _read_norm(dialogs)
     if "ColgramEasterEggs.handleDialogsTitleTap" not in norm:
         return
     target = """        actionBar.setTitleActionRunnable(() -> {
@@ -489,13 +539,191 @@ def _strip_dialogs_easter_egg(repo_path: str) -> None:
                 return;
             }"""
     replacement = "        actionBar.setTitleActionRunnable(() -> {"
-    if target not in norm:
-        raise RuntimeError(f"ui_polish_patches: DialogsActivity handleDialogsTitleTap anchor mismatch in {dialogs}")
-    _write_if_changed(dialogs, norm, norm.replace(target, replacement, 1), eol)
+    _patch_eol_variants(
+        dialogs,
+        [target],
+        replacement,
+        "DialogsActivity strip ColgramEasterEggs.handleDialogsTitleTap",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+
+def _patch_chat_attach_alert(repo_path: str, eol_patch_fn=None) -> None:
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "ChatAttachAlert.java"
+    )
+    if not os.path.isfile(path):
+        return
+
+    # 1. Declare COLGRAM_FILES_TAB_ID = 18 (14 is LAYOUT_TYPE_EMOJI; 10 collides with colorsLayout)
+    _patch_eol_variants(
+        path,
+        [
+            """    public static final int LAYOUT_TYPE_RICH = 16;"""
+        ],
+        """    public static final int LAYOUT_TYPE_RICH = 16;
+    public static final int COLGRAM_FILES_TAB_ID = 18;""",
+        "ChatAttachAlert declare COLGRAM_FILES_TAB_ID = 18",
+        eol_patch_fn=eol_patch_fn,
+        marker="public static final int COLGRAM_FILES_TAB_ID = 18;",
+    )
+
+    # 2. Switch click handler num == 10 -> COLGRAM_FILES_TAB_ID + open with highlight ID 18
+    _patch_eol_variants(
+        path,
+        [
+            """                } else if (num == 10) {
+                    if (!documentsEnabled && checkCanRemoveRestrictionsByBoosts()) {
+                        return;
+                    }
+                    openDocumentsLayout(true);
+                    if (documentLayout != null && documentsEnabled) {
+                        File colgramSandboxDir = org.colgram.core.ColgramStorageSandbox.getSandboxRootDir(getContext());
+                        if (colgramSandboxDir != null) {
+                            documentLayout.colgramOpenDirectory(colgramSandboxDir, "Папка Colgram");
+                        }
+                    }"""
+        ],
+        """                } else if (num == COLGRAM_FILES_TAB_ID) {
+                    if (!documentsEnabled && checkCanRemoveRestrictionsByBoosts()) {
+                        return;
+                    }
+                    openDocumentsLayout(false);
+                    if (documentLayout != null) {
+                        showLayout(documentLayout, COLGRAM_FILES_TAB_ID, true);
+                        if (documentsEnabled) {
+                            File colgramSandboxDir = org.colgram.core.ColgramStorageSandbox.getSandboxRootDir(getContext());
+                            if (colgramSandboxDir != null) {
+                                documentLayout.colgramOpenDirectory(colgramSandboxDir, "Папка Colgram");
+                            }
+                        }
+                    }""",
+        "ChatAttachAlert num == COLGRAM_FILES_TAB_ID handler",
+        eol_patch_fn=eol_patch_fn,
+        marker="} else if (num == COLGRAM_FILES_TAB_ID) {",
+    )
+
+    # 3. Fix showLayout active tab highlight when switching between Files (4) and Colgram Folder (18)
+    _patch_eol_variants(
+        path,
+        [
+            """        if (currentAttachLayout == layout) {
+            currentAttachLayout.scrollToTop();
+            return;
+        }"""
+        ],
+        """        if (currentAttachLayout == layout && selectedId == newId) {
+            currentAttachLayout.scrollToTop();
+            return;
+        }
+        if (currentAttachLayout == layout) {
+            selectedId = newId;
+            animatorCurrentVisibleLayout.replace(newId, animated);
+            int count = buttonsRecyclerView.getChildCount();
+            for (int a = 0; a < count; a++) {
+                View child = buttonsRecyclerView.getChildAt(a);
+                if (child instanceof AttachButton) {
+                    ((AttachButton) child).updateCheckedState(true);
+                } else if (child instanceof AttachBotButton) {
+                    ((AttachBotButton) child).updateCheckedState(true);
+                }
+            }
+            if (actionBar != null && (newId == LAYOUT_TYPE_DOCUMENTS || newId == COLGRAM_FILES_TAB_ID)) {
+                actionBar.setForcedMenuWidth(dp(84));
+            }
+            currentAttachLayout.scrollToTop();
+            return;
+        }""",
+        "ChatAttachAlert.showLayout refresh active tab selection on shared documentLayout",
+        eol_patch_fn=eol_patch_fn,
+        marker="if (currentAttachLayout == layout && selectedId == newId) {",
+    )
+
+    # 4. Include COLGRAM_FILES_TAB_ID in actionBar menuWidth and gray sheet surface styling
+    _patch_eol_variants(
+        path,
+        [
+            """            } else if (newId == LAYOUT_TYPE_DOCUMENTS) {
+                menuWidth = dp(84);"""
+        ],
+        """            } else if (newId == LAYOUT_TYPE_DOCUMENTS || newId == COLGRAM_FILES_TAB_ID) {
+                menuWidth = dp(84);""",
+        "ChatAttachAlert actionBar menuWidth for COLGRAM_FILES_TAB_ID",
+        eol_patch_fn=eol_patch_fn,
+        marker="else if (newId == LAYOUT_TYPE_DOCUMENTS || newId == COLGRAM_FILES_TAB_ID)",
+    )
+    _patch_eol_variants(
+        path,
+        [
+            """            if (id == LAYOUT_TYPE_PHOTO || id == LAYOUT_TYPE_MUSIC || id == LAYOUT_TYPE_DOCUMENTS || id == LAYOUT_TYPE_CONTACTS || id == LAYOUT_TYPE_LOCATION || id == LAYOUT_TYPE_POLL || id == LAYOUT_TYPE_REPLIES || id == LAYOUT_TYPE_TODO) {"""
+        ],
+        """            if (id == LAYOUT_TYPE_PHOTO || id == LAYOUT_TYPE_MUSIC || id == LAYOUT_TYPE_DOCUMENTS || id == COLGRAM_FILES_TAB_ID || id == LAYOUT_TYPE_CONTACTS || id == LAYOUT_TYPE_LOCATION || id == LAYOUT_TYPE_POLL || id == LAYOUT_TYPE_REPLIES || id == LAYOUT_TYPE_TODO) {""",
+        "ChatAttachAlert gray background styling for COLGRAM_FILES_TAB_ID",
+        eol_patch_fn=eol_patch_fn,
+        marker="id == LAYOUT_TYPE_DOCUMENTS || id == COLGRAM_FILES_TAB_ID",
+    )
+
+    # 5. Bind colgramFilesButton with COLGRAM_FILES_TAB_ID instead of colliding ID 10
+    _patch_eol_variants(
+        path,
+        [
+            """                    } else if (position == colgramFilesButton) {
+                        attachButton.setTextAndIcon(10, "Папка Colgram", GlassTabView.TabAnimation.FILES);
+                        attachButton.setTag(10);"""
+        ],
+        """                    } else if (position == colgramFilesButton) {
+                        attachButton.setTextAndIcon(COLGRAM_FILES_TAB_ID, "Папка Colgram", GlassTabView.TabAnimation.FILES);
+                        attachButton.setTag(COLGRAM_FILES_TAB_ID);""",
+        "ChatAttachAlert bind colgramFilesButton with COLGRAM_FILES_TAB_ID",
+        eol_patch_fn=eol_patch_fn,
+        marker="attachButton.setTag(COLGRAM_FILES_TAB_ID);",
+    )
+
+
+def _patch_chat_attach_document_layout(repo_path: str, eol_patch_fn=None) -> None:
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "ChatAttachAlertDocumentLayout.java"
+    )
+    if not os.path.isfile(path):
+        return
+
+    _patch_eol_variants(
+        path,
+        [
+            """    public void colgramOpenDirectory(File dir, String title) {
+        if (dir == null || !dir.isDirectory() || !dir.canRead()) {
+            return;
+        }
+        HistoryEntry he = new HistoryEntry();"""
+        ],
+        """    public void colgramOpenDirectory(File dir, String title) {
+        if (dir == null || !dir.isDirectory() || !dir.canRead()) {
+            return;
+        }
+        if (currentDir != null) {
+            try {
+                if (dir.getCanonicalPath().equals(currentDir.getCanonicalPath())) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+                if (dir.equals(currentDir)) {
+                    return;
+                }
+            }
+        }
+        HistoryEntry he = new HistoryEntry();""",
+        "ChatAttachAlertDocumentLayout guard duplicate colgramOpenDirectory push",
+        eol_patch_fn=eol_patch_fn,
+        marker="if (dir.getCanonicalPath().equals(currentDir.getCanonicalPath()))",
+    )
 
 
 def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:
-    """Apply CG19 UI polish & bugfix patches cleanly and 2-pass idempotently."""
-    _patch_login_activity(repo_path, eol_patch_fn=eol_patch_fn)
-    _patch_theme_java(repo_path, eol_patch_fn=eol_patch_fn)
-    _strip_dialogs_easter_egg(repo_path)
+    """Apply CG19/CG20 UI polish & bugfix patches cleanly and 2-pass idempotently."""
+    PATCH_MISSES.clear()
+    eff_eol_fn = eol_patch_fn if eol_patch_fn is not None else DEFAULT_EOL_PATCH_FN
+    _patch_login_activity(repo_path, eol_patch_fn=eff_eol_fn)
+    _patch_theme_java(repo_path, eol_patch_fn=eff_eol_fn)
+    _strip_dialogs_easter_egg(repo_path, eol_patch_fn=eff_eol_fn)
+    _patch_chat_attach_alert(repo_path, eol_patch_fn=eff_eol_fn)
+    _patch_chat_attach_document_layout(repo_path, eol_patch_fn=eff_eol_fn)

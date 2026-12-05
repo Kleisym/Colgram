@@ -765,6 +765,11 @@ public final class ColgramDohResolver {
         resetHealth();
     }
 
+    public static void resetForTest() {
+        onNetworkChanged();
+        setCellularNetwork(false);
+    }
+
     public static String activeResolver() {
         return lastResolver;
     }
@@ -1816,7 +1821,15 @@ public final class ColgramDohResolver {
      * over our local SOCKS5 DPI proxy (127.0.0.1), using Conscrypt engine-socket mode.
      */
     public static javax.net.ssl.SSLSocketFactory createSniOverrideFactory(final String sniHost) throws Exception {
+        return createSniOverrideFactory(sniHost, java.net.Proxy.NO_PROXY);
+    }
+
+    public static javax.net.ssl.SSLSocketFactory createSniOverrideFactory(
+            final String sniHost, final java.net.Proxy proxy) throws Exception {
         final javax.net.ssl.SSLSocketFactory delegate = ColgramNativeDesync.createEngineSslSocketFactory();
+        final boolean isSocksProxy = proxy != null
+                && proxy.type() == java.net.Proxy.Type.SOCKS
+                && proxy.address() instanceof java.net.InetSocketAddress;
         return new javax.net.ssl.SSLSocketFactory() {
             private String effectiveHost(String host) {
                 return (sniHost != null && !sniHost.isEmpty()) ? sniHost : host;
@@ -1824,6 +1837,35 @@ public final class ColgramDohResolver {
             private java.net.Socket openRawProtected(String host, int port) throws java.io.IOException {
                 int timeoutMs = cellularNetwork ? CELLULAR_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS;
                 android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (isSocksProxy) {
+                    java.net.InetSocketAddress proxyAddr = (java.net.InetSocketAddress) proxy.address();
+                    InetAddress pIp = proxyAddr.getAddress();
+                    if (pIp == null) {
+                        String pHost = proxyAddr.getHostString();
+                        pIp = isIpLiteral(pHost) ? InetAddress.getByName(pHost) : resolveOrNull(pHost);
+                        if (pIp == null && sysVpn == null && !isStrictEncryptedDnsOnly()) {
+                            pIp = InetAddress.getByName(pHost);
+                        }
+                        if (pIp == null) {
+                            throw new java.io.IOException("Failed to resolve SOCKS5 proxy " + pHost);
+                        }
+                    }
+                    java.net.Socket raw = new java.net.Socket(java.net.Proxy.NO_PROXY);
+                    raw.setTcpNoDelay(true);
+                    if (sysVpn != null && !isLoopbackProxy(proxy) && !sysVpn.protect(raw)) {
+                        try { raw.close(); } catch (Throwable ignored) {}
+                        throw new java.io.IOException("System DPI socket protection failed");
+                    }
+                    ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(pIp, proxyAddr.getPort()), timeoutMs);
+                    raw.setSoTimeout(timeoutMs);
+                    String targetHost = effectiveHost(host);
+                    if (!ColgramSocks5Codec.requestConnectHost(
+                            raw.getOutputStream(), raw.getInputStream(), targetHost, port, null, null)) {
+                        try { raw.close(); } catch (Throwable ignored) {}
+                        throw new java.io.IOException("SOCKS5 CONNECT failed for " + targetHost + ":" + port);
+                    }
+                    return raw;
+                }
                 InetAddress addr = isIpLiteral(host) ? InetAddress.getByName(host) : resolveOrNull(host);
                 if (addr == null && sysVpn == null && !isStrictEncryptedDnsOnly()) {
                     addr = InetAddress.getByName(host);
@@ -1850,18 +1892,24 @@ public final class ColgramDohResolver {
                 return tls;
             }
             @Override public java.net.Socket createSocket(String host, int port) throws java.io.IOException {
-                return createSocket(openRawProtected(host, port), host, port, true);
+                String target = effectiveHost(host);
+                return createSocket(openRawProtected(isSocksProxy ? target : host, port), target, port, true);
             }
             @Override public java.net.Socket createSocket(String host, int port, InetAddress localHost, int localPort)
                     throws java.io.IOException {
-                return createSocket(openRawProtected(host, port), host, port, true);
+                String target = effectiveHost(host);
+                return createSocket(openRawProtected(isSocksProxy ? target : host, port), target, port, true);
             }
             @Override public java.net.Socket createSocket(InetAddress host, int port) throws java.io.IOException {
-                return createSocket(openRawProtected(host.getHostAddress(), port), host.getHostName(), port, true);
+                String target = effectiveHost(host.getHostName());
+                return createSocket(openRawProtected(isSocksProxy ? target : host.getHostAddress(), port),
+                        target, port, true);
             }
             @Override public java.net.Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort)
                     throws java.io.IOException {
-                return createSocket(openRawProtected(address.getHostAddress(), port), address.getHostName(), port, true);
+                String target = effectiveHost(address.getHostName());
+                return createSocket(openRawProtected(isSocksProxy ? target : address.getHostAddress(), port),
+                        target, port, true);
             }
         };
     }
@@ -1930,7 +1978,7 @@ public final class ColgramDohResolver {
             if (firstLine == null || firstLine.isEmpty()) return;
 
             int cTimeout = Math.max(2500, connectTimeoutMs);
-            if (!sysVpn.protect(upstream)) {
+            if (sysVpn != null && !isLoopbackProxy(upstreamProxy) && !sysVpn.protect(upstream)) {
                 cOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                 return;
             }
@@ -1997,7 +2045,7 @@ public final class ColgramDohResolver {
             if (pIp == null) {
                 String pHost = pAddr.getHostString();
                 pIp = isIpLiteral(pHost) ? InetAddress.getByName(pHost)
-                        : resolveProtected(pHost, sysVpn::protect, sysVpn::protect);
+                        : (sysVpn != null ? resolveProtected(pHost, sysVpn::protect, sysVpn::protect) : resolveOrNull(pHost));
             }
             if (pIp == null) return false;
             ColgramDpiBypass.connectTracked(upstream, new java.net.InetSocketAddress(pIp, pAddr.getPort()), timeoutMs);
@@ -2012,7 +2060,7 @@ public final class ColgramDohResolver {
             if (pIp == null) {
                 String pHost = pAddr.getHostString();
                 pIp = isIpLiteral(pHost) ? InetAddress.getByName(pHost)
-                        : resolveProtected(pHost, sysVpn::protect, sysVpn::protect);
+                        : (sysVpn != null ? resolveProtected(pHost, sysVpn::protect, sysVpn::protect) : resolveOrNull(pHost));
             }
             if (pIp == null) return false;
             ColgramDpiBypass.connectTracked(upstream, new java.net.InetSocketAddress(pIp, pAddr.getPort()), timeoutMs);
@@ -2072,7 +2120,14 @@ public final class ColgramDohResolver {
     }
 
     private static void spliceBridge(java.net.Socket a, java.net.Socket b) {
-        Runnable copyBtoA = () -> copyBridgeStream(b, a);
+        final java.util.concurrent.CountDownLatch downDone = new java.util.concurrent.CountDownLatch(1);
+        Runnable copyBtoA = () -> {
+            try {
+                copyBridgeStream(b, a);
+            } finally {
+                downDone.countDown();
+            }
+        };
         try {
             DOH_RACE_POOL.execute(copyBtoA);
         } catch (Throwable rejected) {
@@ -2081,6 +2136,11 @@ public final class ColgramDohResolver {
             t.start();
         }
         copyBridgeStream(a, b);
+        try {
+            downDone.await(15_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void copyBridgeStream(java.net.Socket src, java.net.Socket dst) {

@@ -62,6 +62,17 @@ public final class ColgramNativeLlama {
             boolean flashAttn
     );
 
+    public static native int nativeInitFromFd(
+            int fd,
+            long offset,
+            long length,
+            String mmprojPath,
+            int nCtx,
+            int nThreads,
+            int kvQuantBits,
+            boolean flashAttn
+    );
+
     public static native int nativeWarmUpPrompt(String systemPrompt);
 
     public static native String nativeGetModelInfo();

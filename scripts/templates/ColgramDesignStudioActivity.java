@@ -441,6 +441,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                     val -> {
                         if (isFinishing() || getParentLayout() == null) return;
                         if (ColgramDesignConfig.importJson(val)) {
+                            ColgramBottomBarConfig.invalidateCache();
                             applyLiveDesignEverywhere(true);
                             ColgramUiKit.showNotice(appCtx, R.drawable.msg_check_s, "Дизайн успешно применён!", false);
                         } else {
@@ -469,6 +470,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                             }
                         }
                         ColgramDesignConfig.resetAll();
+                        ColgramBottomBarConfig.invalidateCache();
                         ColgramAeroStyler.invalidateKolitiAvatarCache();
                         applyLiveDesignEverywhere(true);
                         ColgramUiKit.showNotice(this, R.drawable.msg_theme, "Дизайн сброшен к стандарту Colgram", false);
@@ -1199,8 +1201,8 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                     String[] qb = {"Под поиском (сворачивается при скролле)", "Свёрнута в шапке", "Скрыта"};
                     ColgramMenuChrome.applyDetailIcon(d, "Панель быстрого доступа", qb[clampIndex(ColgramDesignConfig.getQuickBarPlacement(), qb.length)], R.drawable.msg_folders, ColgramMenuChrome.COLOR_BLUE, true);
                 } else if (position == bottomBarButtonsRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "Кнопки нижней панели",
-                            ColgramBottomBarConfig.getSummaryText() + " · доп. страницы при свайпе",
+                    ColgramMenuChrome.applyDetailIcon(d, "Нижняя панель и вкладки",
+                            ColgramBottomBarConfig.getSummaryText() + " · вкладки и свайп",
                             R.drawable.msg_list, ColgramMenuChrome.COLOR_INDIGO, true);
                 } else if (position == customHeaderTitleRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Заголовок в шапке чатов", ColgramDesignConfig.getEffectiveHeaderTitle() + " (нажмите, чтобы переименовать)", R.drawable.msg_edit, ColgramMenuChrome.COLOR_TEAL, false);
@@ -1271,7 +1273,12 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{LivePreviewCell.class, SwatchRowCell.class, SliderRowCell.class}, null, null, () -> {
+            ColgramMenuChrome.styleActionBar(actionBar);
+            if (fragmentView != null) {
+                fragmentView.setBackgroundColor(ColgramAeroStyler.Palette.resolve().sheetBgBottom);
+            }
             if (listView != null && adapter != null) {
+                listView.invalidate();
                 adapter.notifyItemRangeChanged(0, rowCount);
             }
         }, Theme.key_windowBackgroundWhite));

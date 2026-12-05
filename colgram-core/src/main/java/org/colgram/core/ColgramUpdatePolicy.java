@@ -19,7 +19,8 @@ public final class ColgramUpdatePolicy {
     private static final Pattern DOTTED_VERSION_PATTERN = Pattern.compile("(\\d+(?:\\.\\d+)+)");
     private static final Pattern SINGLE_NUMBER_PATTERN = Pattern.compile("(?:^|\\s)v?(\\d+)(?:$|\\s)", Pattern.CASE_INSENSITIVE);
     private static final Pattern LOCAL_STAMP_PATTERN = Pattern.compile("-colgram\\.\\d{8}-\\d{4}$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern TRAILING_BUILD_PATTERN = Pattern.compile("(?:^|[.-])(?:ci)?(\\d+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LOCAL_SUFFIX_PATTERN = Pattern.compile("-colgram\\.local$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TRAILING_BUILD_PATTERN = Pattern.compile("(?:[._-]ci|[-_])(\\d+)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern SHA256_PATTERN = Pattern.compile("(?:^|[^0-9a-fA-F])([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])");
 
     public static final class ApkAsset {
@@ -268,14 +269,17 @@ public final class ColgramUpdatePolicy {
     private static int extractTrailingBuildNumber(String tag) {
         if (tag == null) return -1;
         String trimmed = tag.trim();
-        if (LOCAL_STAMP_PATTERN.matcher(trimmed).find()) {
+        if (trimmed.isEmpty() || LOCAL_STAMP_PATTERN.matcher(trimmed).find()) {
             return -1;
+        }
+        if (LOCAL_SUFFIX_PATTERN.matcher(trimmed).find()) {
+            return 0;
         }
         Matcher m = TRAILING_BUILD_PATTERN.matcher(trimmed);
         if (m.find()) {
             return parsePositiveIntBounded(m.group(1));
         }
-        return -1;
+        return DOTTED_VERSION_PATTERN.matcher(trimmed).find() ? 0 : -1;
     }
 
     private static String bytesToHex(byte[] bytes) {

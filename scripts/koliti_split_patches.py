@@ -1255,6 +1255,10 @@ def _configure_provider_paths_koliti(repo_path: str, eol_patch_fn) -> None:
     provider_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "res", "xml", "provider_paths.xml"
     )
+    if os.path.isfile(provider_path):
+        with open(provider_path, "r", encoding="utf-8", errors="ignore") as f:
+            if 'name="koliti_media"' in f.read():
+                return
     _apply_first_matching_eol(
         provider_path,
         (

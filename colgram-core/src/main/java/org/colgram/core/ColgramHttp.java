@@ -38,6 +38,7 @@ public final class ColgramHttp {
     private static final String TAG = "ColgramHttp";
     private static final int CONNECT_TIMEOUT_MS = 8000;
     private static final int READ_TIMEOUT_MS = 12000;
+    private static final int MAX_REDIRECT_HOPS = 6;
     /** Public source feeds are expendable; one stalled mirror must not stall the entire refresh. */
     private static final int FAST_CONNECT_TIMEOUT_MS = 1800;
     private static final int FAST_READ_TIMEOUT_MS = 2800;
@@ -522,36 +523,76 @@ public final class ColgramHttp {
                 socksPort = ColgramDpiBypass.activePort();
             }
         }
-        HttpURLConnection conn = openConfiguredConnection(urlStr, socksHost, socksPort);
+        HttpURLConnection conn = openConfiguredConnection(
+                urlStr, socksHost, socksPort, connectTimeoutMs, readTimeoutMs);
         conn.setConnectTimeout(connectTimeoutMs);
         conn.setReadTimeout(readTimeoutMs);
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
         conn.setRequestProperty("Accept", "application/octet-stream, */*");
         return conn;
     }
 
+    /**
+     * Connects a binary download stream while manually resolving up to 6 HTTP redirects,
+     * opening a freshly pinned connection to each redirect target host (e.g. GitHub Release ->
+     * release-assets.githubusercontent.com) and preserving any {@code Range} header across hops.
+     */
+    public static HttpURLConnection openConnectedBinaryStream(
+            String urlStr,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            boolean directOnly,
+            String rangeHeader
+    ) throws IOException {
+        String currentUrl = urlStr;
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            HttpURLConnection conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, directOnly);
+            if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                conn.setRequestProperty("Range", rangeHeader);
+            }
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new IOException("Empty redirect location from " + hostOf(currentUrl));
+                }
+                URL nextUrl = new URL(new URL(currentUrl), loc);
+                String proto = nextUrl.getProtocol();
+                if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
+                    throw new IOException("Unsupported redirect scheme: " + proto);
+                }
+                currentUrl = nextUrl.toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects (>" + MAX_REDIRECT_HOPS + ")");
+    }
+
     private static HttpURLConnection openConfiguredConnection(String urlStr, String socksHost, int socksPort) throws IOException {
+        return openConfiguredConnection(urlStr, socksHost, socksPort, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+    }
+
+    private static HttpURLConnection openConfiguredConnection(
+            String urlStr,
+            String socksHost,
+            int socksPort,
+            int connectTimeoutMs,
+            int readTimeoutMs
+    ) throws IOException {
+        int safeConnectMs = connectTimeoutMs > 0 ? connectTimeoutMs : CONNECT_TIMEOUT_MS;
+        int safeReadMs = readTimeoutMs > 0 ? readTimeoutMs : READ_TIMEOUT_MS;
         HttpURLConnection conn;
         URL url = new URL(urlStr);
         if (socksHost == null) {
-            // Explicitly direct.
-            //
-            // This app installs a SOCKS front on loopback as the platform proxy, so an unnamed
-            // openConnection goes through it - and the front answers for hosts it cannot reach:
-            //
-            //   напрямую: failed to connect to api.cloudflareclient.com/104.16.24.84 (port 443)
-            //            after 8000ms
-            //   127.0.0.1:37091 -> SOCKS: Host unreachable
-            //
-            // while the same address is open from the device:
-            //
-            //   nc -z -w 6 104.16.24.84 443   rc=0
-            //
-            // So the branch named "direct" was not direct. It asks for DIRECT explicitly, and the pinned
-            // address is aimed at a socket that leaves on its own.
             java.net.InetAddress resolved = ColgramDohResolver.resolveOrNull(url.getHost());
             if (resolved != null && "https".equalsIgnoreCase(url.getProtocol())) {
                 conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+                conn.setConnectTimeout(safeConnectMs);
+                conn.setReadTimeout(safeReadMs);
+                conn.setInstanceFollowRedirects(false);
                 if (conn instanceof javax.net.ssl.HttpsURLConnection) {
                     conn = ColgramPinnedConnection.create(
                             (javax.net.ssl.HttpsURLConnection) conn, url, resolved, Proxy.NO_PROXY);
@@ -559,13 +600,19 @@ public final class ColgramHttp {
             } else if ("https".equalsIgnoreCase(url.getProtocol())
                     && ColgramDpiBypass.activeSystemDpiVpn() != null) {
                 conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+                conn.setConnectTimeout(safeConnectMs);
+                conn.setReadTimeout(safeReadMs);
+                conn.setInstanceFollowRedirects(false);
                 if (conn instanceof javax.net.ssl.HttpsURLConnection) {
                     conn = ColgramPinnedConnection.create(
                             (javax.net.ssl.HttpsURLConnection) conn, url, null, Proxy.NO_PROXY);
                 }
             } else {
                 conn = ColgramDohResolver.openProtectedHttpConnection(
-                        url, Proxy.NO_PROXY, resolved, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+                        url, Proxy.NO_PROXY, resolved, safeConnectMs, safeReadMs);
+                conn.setConnectTimeout(safeConnectMs);
+                conn.setReadTimeout(safeReadMs);
+                conn.setInstanceFollowRedirects(false);
             }
         } else {
             if (ColgramConfig.isStrictProxySecurityEnabled()
@@ -577,21 +624,19 @@ public final class ColgramHttp {
                     new InetSocketAddress(socksHost, socksPort));
             if ("https".equalsIgnoreCase(url.getProtocol())) {
                 conn = (HttpURLConnection) url.openConnection(socksProxy);
-                if (ColgramConfig.isStrictProxySecurityEnabled()
-                        && !ColgramDohResolver.isLoopbackHost(socksHost)) {
-                    conn.setInstanceFollowRedirects(false);
-                }
+                conn.setConnectTimeout(safeConnectMs);
+                conn.setReadTimeout(safeReadMs);
+                conn.setInstanceFollowRedirects(false);
                 if (conn instanceof javax.net.ssl.HttpsURLConnection) {
                     conn = ColgramPinnedConnection.create(
                             (javax.net.ssl.HttpsURLConnection) conn, url, null, socksProxy);
                 }
             } else {
                 conn = ColgramDohResolver.openProtectedHttpConnection(
-                        url, socksProxy, null, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
-                if (ColgramConfig.isStrictProxySecurityEnabled()
-                        && !ColgramDohResolver.isLoopbackHost(socksHost)) {
-                    conn.setInstanceFollowRedirects(false);
-                }
+                        url, socksProxy, null, safeConnectMs, safeReadMs);
+                conn.setConnectTimeout(safeConnectMs);
+                conn.setReadTimeout(safeReadMs);
+                conn.setInstanceFollowRedirects(false);
             }
         }
         return conn;
@@ -599,43 +644,61 @@ public final class ColgramHttp {
 
     private static Response open(String urlStr, String socksHost, int socksPort,
                                  String jsonBody, String bearer) throws Exception {
-        HttpURLConnection conn = openConfiguredConnection(urlStr, socksHost, socksPort);
-        try {
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
-            conn.setRequestProperty("Accept", "application/json");
-            if (bearer != null && !bearer.isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + bearer);
-            }
-            if (jsonBody != null) {
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json");
-                java.io.OutputStream os = conn.getOutputStream();
-                os.write(jsonBody.getBytes("UTF-8"));
-                os.close();
-            }
-            int code = conn.getResponseCode();
-            InputStream stream = (code >= 200 && code < 300)
-                    ? conn.getInputStream() : conn.getErrorStream();
-            StringBuilder sb = new StringBuilder();
-            if (stream != null) {
-                BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(stream, Charset.forName("UTF-8")));
-                String line;
-                while ((line = reader.readLine()) != null) sb.append(line).append('\n');
-                reader.close();
-            }
-            if (code < 200 || code >= 300) {
-                // A 4xx/5xx is an answer. It must not be retried through six relays, so it is
-                // returned rather than thrown; callers decide what to do with it.
+        String currentUrl = urlStr;
+        String methodBody = jsonBody;
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            HttpURLConnection conn = openConfiguredConnection(
+                    currentUrl, socksHost, socksPort, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+            try {
+                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
+                conn.setRequestProperty("Accept", "application/json");
+                if (bearer != null && !bearer.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + bearer);
+                }
+                if (methodBody != null) {
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    java.io.OutputStream os = conn.getOutputStream();
+                    os.write(methodBody.getBytes("UTF-8"));
+                    os.close();
+                }
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) {
+                        return new Response(code, "");
+                    }
+                    URL nextUrl = new URL(new URL(currentUrl), loc);
+                    String proto = nextUrl.getProtocol();
+                    if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
+                        throw new IOException("Unsupported redirect scheme: " + proto);
+                    }
+                    if (code == 303) {
+                        methodBody = null;
+                    }
+                    currentUrl = nextUrl.toString();
+                    continue;
+                }
+                InputStream stream = (code >= 200 && code < 300)
+                        ? conn.getInputStream() : conn.getErrorStream();
+                StringBuilder sb = new StringBuilder();
+                if (stream != null) {
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(stream, Charset.forName("UTF-8")));
+                    String line;
+                    while ((line = reader.readLine()) != null) sb.append(line).append('\n');
+                    reader.close();
+                }
                 return new Response(code, sb.toString());
+            } finally {
+                conn.disconnect();
             }
-            return new Response(code, sb.toString());
-        } finally {
-            conn.disconnect();
         }
+        throw new IOException("Too many redirects (>" + MAX_REDIRECT_HOPS + ")");
     }
 
     /**

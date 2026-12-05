@@ -56,7 +56,32 @@ try {
     if (-not (Test-Path -LiteralPath $apk -PathType Leaf)) { throw 'Gradle produced no debug APK' }
     $destination = [IO.Path]::GetFullPath($Output)
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
-    Copy-Item -LiteralPath $apk -Destination $destination -Force
+    $btDir = Get-ChildItem -LiteralPath (Join-Path $AndroidSdk 'build-tools') -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending | Select-Object -First 1
+    $zipalign = if ($btDir) { Join-Path $btDir.FullName 'zipalign.exe' } else { '' }
+    $apksigner = if ($btDir) { Join-Path $btDir.FullName 'apksigner.bat' } else { '' }
+    $debugKs = Join-Path $env:USERPROFILE '.android\debug.keystore'
+    if ($zipalign -and (Test-Path -LiteralPath $zipalign -PathType Leaf) -and
+        $apksigner -and (Test-Path -LiteralPath $apksigner -PathType Leaf) -and
+        (Test-Path -LiteralPath $debugKs -PathType Leaf)) {
+        $alignedTmp = "$destination.aligned.tmp.apk"
+        & $zipalign -f -P 16 4 $apk $alignedTmp
+        if ($LASTEXITCODE -ne 0) { throw 'APK zipalign failed' }
+        & python (Join-Path $PSScriptRoot 'align_gguf_apk.py') $alignedTmp
+        if ($LASTEXITCODE -ne 0) { throw 'APK GGUF 4096B alignment failed' }
+        & $zipalign -c -P 16 4 $alignedTmp
+        if ($LASTEXITCODE -ne 0) { throw 'APK zipalign verification failed' }
+        & $apksigner sign --ks $debugKs --ks-pass 'pass:android' --key-pass 'pass:android' `
+            --ks-key-alias 'androiddebugkey' --out $destination $alignedTmp
+        if ($LASTEXITCODE -ne 0) { throw 'Debug APK signing failed' }
+        & $zipalign -c -P 16 4 $destination
+        if ($LASTEXITCODE -ne 0) { throw 'Signed APK zipalign verification failed' }
+        & python (Join-Path $PSScriptRoot 'align_gguf_apk.py') --check $destination
+        if ($LASTEXITCODE -ne 0) { throw 'Signed APK GGUF alignment verification failed' }
+        Remove-Item -LiteralPath $alignedTmp -Force -ErrorAction SilentlyContinue
+    } else {
+        Copy-Item -LiteralPath $apk -Destination $destination -Force
+    }
     $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Output "APK BUILD: PASS abi=$Abi sha256=$hash path=$destination"
 } finally {

@@ -30,20 +30,32 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
                 t.setUncaughtExceptionHandler((th, ex) -> {});
                 return t;
             });
+    private static final Set<Integer> ACTIVE_FRONT_PORTS = ConcurrentHashMap.newKeySet();
     private final ServerSocket listener;
     private final String host;
     private final int targetPort;
+    private final boolean viaLocalBypass;
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.CountDownLatch acceptExited = new java.util.concurrent.CountDownLatch(1);
     private volatile Thread acceptThread;
     private volatile boolean closed;
 
+    public static boolean isActiveFrontPort(int port) {
+        return port > 0 && ACTIVE_FRONT_PORTS.contains(port);
+    }
+
     public ColgramLocalTcpFront(String host, int port) throws IOException {
+        this(host, port, false);
+    }
+
+    public ColgramLocalTcpFront(String host, int port, boolean viaLocalBypass) throws IOException {
         if (host == null || host.isEmpty() || port < 1 || port > 65535)
             throw new IllegalArgumentException("Invalid base destination");
-        this.host = host;
+        this.host = host.trim();
         this.targetPort = port;
+        this.viaLocalBypass = viaLocalBypass;
         listener = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
+        ACTIVE_FRONT_PORTS.add(listener.getLocalPort());
         try {
             IO.execute(this::accept);
         } catch (Throwable rejected) {
@@ -52,6 +64,12 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
             throw rejected;
         }
     }
+
+    public boolean isViaLocalBypass() { return viaLocalBypass; }
+
+    public String targetHost() { return host; }
+
+    public int targetPort() { return targetPort; }
 
     public int port() { return closed ? 0 : listener.getLocalPort(); }
 
@@ -77,18 +95,69 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         }
     }
 
+    private static boolean connectViaLocalBypass(Socket target, String host, int targetPort, int listenerPort)
+            throws IOException {
+        int bypassPort = ColgramDpiBypass.activePort();
+        if (!ColgramDpiBypass.isBound() || bypassPort <= 0 || bypassPort == targetPort
+                || targetPort == listenerPort || ColgramDohResolver.isLoopbackHost(host)
+                || isActiveFrontPort(targetPort)) {
+            return false;
+        }
+        target.connect(new InetSocketAddress("127.0.0.1", bypassPort), 4500);
+        target.setSoTimeout(6000);
+        OutputStream tOut = target.getOutputStream();
+        InputStream tIn = target.getInputStream();
+        tOut.write(new byte[]{0x05, 0x02, ColgramDpiBypass.PROXY_HOP_BYPASS_METHOD, 0x00});
+        tOut.flush();
+        int ver = tIn.read();
+        int method = tIn.read();
+        if (ver != 5 || ((byte) method != ColgramDpiBypass.PROXY_HOP_BYPASS_METHOD && method != 0)) {
+            throw new IOException("Unexpected SOCKS5 bypass method " + ver + ":" + method);
+        }
+        String cleanHost = host.trim();
+        if (cleanHost.startsWith("[") && cleanHost.endsWith("]") && cleanHost.length() > 2) {
+            cleanHost = cleanHost.substring(1, cleanHost.length() - 1);
+        }
+        boolean connected;
+        if (ColgramDohResolver.isIpLiteral(cleanHost)) {
+            byte[] ipBytes = InetAddress.getByName(cleanHost).getAddress();
+            connected = ColgramSocks5Codec.requestConnect(tOut, tIn::read, ipBytes, targetPort);
+        } else {
+            connected = ColgramSocks5Codec.requestDomainConnectAfterAuth(tOut, tIn, cleanHost, targetPort);
+        }
+        if (!connected) {
+            throw new IOException("Local DPI bypass CONNECT failed for " + host + ":" + targetPort);
+        }
+        target.setSoTimeout(0);
+        return true;
+    }
+
     private void relay(Socket client) {
         Socket target = new Socket(java.net.Proxy.NO_PROXY);
         sockets.add(target);
         try {
             if (closed) return;
-            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-            if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(host) && !sysVpn.protect(target)) {
-                return;
+            boolean useBypass = viaLocalBypass
+                    && ColgramDpiBypass.isBound()
+                    && !ColgramDohResolver.isLoopbackHost(host)
+                    && targetPort != ColgramDpiBypass.activePort()
+                    && targetPort != listener.getLocalPort()
+                    && !isActiveFrontPort(targetPort);
+            if (!useBypass) {
+                android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(host) && !sysVpn.protect(target)) {
+                    return;
+                }
             }
             tuneSocketBuffers(client);
             tuneSocketBuffers(target);
-            target.connect(new InetSocketAddress(host, targetPort), 4500);
+            if (useBypass) {
+                if (!connectViaLocalBypass(target, host, targetPort, listener.getLocalPort())) {
+                    return;
+                }
+            } else {
+                target.connect(new InetSocketAddress(host, targetPort), 4500);
+            }
             if (closed) return;
             try {
                 client.setSoTimeout(0);
@@ -105,7 +174,7 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
                 downstream.countDown();
                 return;
             }
-            copy(client.getInputStream(), target.getOutputStream(), true);
+            copy(client.getInputStream(), target.getOutputStream(), !useBypass);
             target.shutdownOutput();
             // Preserve downstream after the caller's FIN (TLS close_notify / final response).
             downstream.await();
@@ -192,6 +261,7 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        ACTIVE_FRONT_PORTS.remove(listener.getLocalPort());
         try { listener.close(); } catch (IOException ignored) {}
         if (Thread.currentThread() != acceptThread) {
             try { acceptExited.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS); }

@@ -18,10 +18,11 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
+import org.colgram.core.ColgramBottomBarPolicy;
 import org.colgram.core.ColgramBuildFlags;
 import org.colgram.core.ColgramConfig;
+import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.R;
@@ -36,6 +37,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -46,6 +48,8 @@ public final class ColgramBottomBarConfig {
 
     private static final String PREFS_NAME = "colgram_prefs";
     private static final String KEY_EXTRA_BUTTONS = "bottom_bar_extra_buttons";
+    private static final String KEY_DISABLED_NATIVE_TABS = "bottom_bar_disabled_native_tabs";
+    private static final String KEY_DISCOVERED_NATIVE_TABS = "bottom_bar_discovered_native_tabs";
 
     public static final class ButtonDef {
         public final String id;
@@ -81,6 +85,8 @@ public final class ColgramBottomBarConfig {
 
     private static final CopyOnWriteArrayList<Runnable> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile List<String> cachedEnabledIds;
+    private static volatile Set<String> cachedDisabledNativeKeys;
+    private static volatile List<ColgramBottomBarPolicy.DiscoveredTabRecord> cachedDiscoveredTabs;
     private static long lastActionMs;
 
     private ColgramBottomBarConfig() {}
@@ -97,6 +103,17 @@ public final class ColgramBottomBarConfig {
         }
     }
 
+    public static void invalidateCache() {
+        cachedEnabledIds = null;
+        cachedDisabledNativeKeys = null;
+        cachedDiscoveredTabs = null;
+        AndroidUtilities.runOnUIThread(ColgramBottomBarConfig::notifyListeners);
+    }
+
+    public static void notifyStateRefreshed() {
+        AndroidUtilities.runOnUIThread(ColgramBottomBarConfig::notifyListeners);
+    }
+
     private static void notifyListeners() {
         for (Runnable r : LISTENERS) {
             try {
@@ -109,6 +126,80 @@ public final class ColgramBottomBarConfig {
         Context app = ApplicationLoader.applicationContext;
         if (app == null) return null;
         return app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static Set<String> getDisabledNativeKeys() {
+        Set<String> cached = cachedDisabledNativeKeys;
+        if (cached != null) {
+            return cached;
+        }
+        SharedPreferences prefs = getPrefs();
+        String raw = prefs != null ? prefs.getString(KEY_DISABLED_NATIVE_TABS, "") : "";
+        Set<String> parsed = Collections.unmodifiableSet(ColgramBottomBarPolicy.parseDisabledKeys(raw));
+        cachedDisabledNativeKeys = parsed;
+        return parsed;
+    }
+
+    public static boolean isNativeTabEnabled(String key) {
+        return ColgramBottomBarPolicy.isNativeTabEnabled(key, getDisabledNativeKeys());
+    }
+
+    public static void setDisabledNativeKeys(Set<String> keys) {
+        Set<String> clean = new LinkedHashSet<>();
+        if (keys != null) {
+            for (String k : keys) {
+                if (k == null) continue;
+                String norm = k.trim().toLowerCase(java.util.Locale.ROOT);
+                if (!norm.isEmpty() && !ColgramBottomBarPolicy.isToggleLocked(norm)) {
+                    clean.add(norm);
+                }
+            }
+        }
+        Set<String> normalized = Collections.unmodifiableSet(clean);
+        cachedDisabledNativeKeys = normalized;
+        SharedPreferences prefs = getPrefs();
+        if (prefs != null) {
+            prefs.edit().putString(
+                    KEY_DISABLED_NATIVE_TABS,
+                    ColgramBottomBarPolicy.serializeDisabledKeys(normalized)).apply();
+        }
+        notifyListeners();
+    }
+
+    public static List<ColgramBottomBarPolicy.DiscoveredTabRecord> getDiscoveredNativeTabs() {
+        List<ColgramBottomBarPolicy.DiscoveredTabRecord> cached = cachedDiscoveredTabs;
+        if (cached != null) {
+            return cached;
+        }
+        SharedPreferences prefs = getPrefs();
+        String raw = prefs != null ? prefs.getString(KEY_DISCOVERED_NATIVE_TABS, "") : "";
+        List<ColgramBottomBarPolicy.DiscoveredTabRecord> parsed =
+                Collections.unmodifiableList(ColgramBottomBarPolicy.parseDiscoveredTabs(raw));
+        cachedDiscoveredTabs = parsed;
+        return parsed;
+    }
+
+    public static void recordDiscoveredNativeTabs(List<ColgramBottomBarPolicy.DiscoveredTabRecord> observed) {
+        if (observed == null || observed.isEmpty()) {
+            return;
+        }
+        List<ColgramBottomBarPolicy.DiscoveredTabRecord> existing = getDiscoveredNativeTabs();
+        String prevSerialized = ColgramBottomBarPolicy.serializeDiscoveredTabs(existing);
+        List<ColgramBottomBarPolicy.DiscoveredTabRecord> merged =
+                ColgramBottomBarPolicy.mergeDiscoveredTabs(existing, observed);
+        String nextSerialized = ColgramBottomBarPolicy.serializeDiscoveredTabs(merged);
+        if (prevSerialized.equals(nextSerialized)) {
+            return;
+        }
+        cachedDiscoveredTabs = Collections.unmodifiableList(merged);
+        SharedPreferences prefs = getPrefs();
+        if (prefs != null) {
+            prefs.edit().putString(KEY_DISCOVERED_NATIVE_TABS, nextSerialized).apply();
+        }
+    }
+
+    public static List<ColgramBottomBarPolicy.SettingsTabEntry> getNativeTabEntries() {
+        return ColgramBottomBarPolicy.buildSettingsEntries(getDisabledNativeKeys(), getDiscoveredNativeTabs());
     }
 
     public static List<String> getEnabledIds() {
@@ -163,16 +254,28 @@ public final class ColgramBottomBarConfig {
     }
 
     public static int getPageCount() {
-        int extra = getEnabledIds().size();
-        return extra <= 0 ? 1 : (1 + (extra + 3) / 4);
+        return ColgramBottomBarPolicy.computePageCount(getEnabledIds().size(), 4);
+    }
+
+    public static int getPageCount(int slotsPerPage) {
+        return ColgramBottomBarPolicy.computePageCount(getEnabledIds().size(), slotsPerPage);
     }
 
     public static String getSummaryText() {
-        int count = getEnabledIds().size();
-        if (count <= 0) {
-            return "Стандартно (4)";
+        int extraCount = getEnabledIds().size();
+        int hiddenNative = getDisabledNativeKeys().size();
+        if (extraCount <= 0 && hiddenNative <= 0) {
+            return "Стандартно · все вкладки";
         }
-        return "+" + count + " доп. · " + getPageCount() + " стр.";
+        StringBuilder sb = new StringBuilder();
+        if (hiddenNative > 0) {
+            sb.append("Скрыто вкладок: ").append(hiddenNative);
+        }
+        if (extraCount > 0) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("+").append(extraCount).append(" доп. · ").append(getPageCount()).append(" стр.");
+        }
+        return sb.toString();
     }
 
     private static boolean isButtonAvailable(ButtonDef def) {
@@ -214,10 +317,11 @@ public final class ColgramBottomBarConfig {
                 ColgramQuickBarView.triggerGhostOfflineAllAccounts();
             }
             if (onUiChanged != null) onUiChanged.run();
-            Toast.makeText(appCtx,
+            ColgramQuickBarView.notifyExternalStateChanged();
+            ColgramUiKit.showNotice(hostFragment, R.drawable.msg_secret,
                     next ? "Невидимка ВКЛ: оффлайн и скрытое чтение"
                             : "Невидимка ВЫКЛ: обычный онлайн статус",
-                    Toast.LENGTH_SHORT).show();
+                    false);
             return;
         }
         if ("theme".equals(id)) {
@@ -234,9 +338,9 @@ public final class ColgramBottomBarConfig {
                     LaunchActivity.colgramSyncAllPanesAfterTheme(target, !currentlyDark);
                 }
                 if (onUiChanged != null) onUiChanged.run();
-                Toast.makeText(appCtx,
+                ColgramUiKit.showNotice(hostFragment, R.drawable.msg_theme,
                         currentlyDark ? "Светлая тема включена" : "Тёмная тема включена",
-                        Toast.LENGTH_SHORT).show();
+                        false);
             } catch (Throwable ignored) {}
             return;
         }
@@ -304,7 +408,12 @@ public final class ColgramBottomBarConfig {
         if (hostFragment == null || hostFragment.isFinishing() || hostFragment.getVisibleDialog() != null) return;
         final Activity act = hostFragment.getParentActivity();
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
-        final Context appCtx = act.getApplicationContext();
+
+        final List<ColgramBottomBarPolicy.SettingsTabEntry> nativeEntries = getNativeTabEntries();
+        final boolean[] nativeEnabled = new boolean[nativeEntries.size()];
+        for (int i = 0; i < nativeEntries.size(); i++) {
+            nativeEnabled[i] = nativeEntries.get(i).lockedOn || nativeEntries.get(i).enabled;
+        }
 
         final List<String> current = getEnabledIds();
         final boolean[] checked = new boolean[ALL_BUTTONS.length];
@@ -333,7 +442,7 @@ public final class ColgramBottomBarConfig {
         root.addView(handle, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12));
 
         TextView titleTv = new TextView(act);
-        titleTv.setText("Кнопки нижней панели");
+        titleTv.setText("Нижняя панель и вкладки");
         titleTv.setTextColor(cTextPrimary);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f);
         titleTv.setTypeface(AndroidUtilities.bold());
@@ -344,14 +453,17 @@ public final class ColgramBottomBarConfig {
         livePageInfoTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
         root.addView(livePageInfoTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
+        final Runnable[] nativeSyncs = new Runnable[nativeEntries.size()];
         final Runnable[] rowSyncs = new Runnable[ALL_BUTTONS.length];
         Runnable updateHeaderMeta = () -> {
+            int activeTabs = 0;
+            for (boolean b : nativeEnabled) if (b) activeTabs++;
             int cnt = 0;
             for (boolean b : checked) if (b) cnt++;
-            int pages = cnt <= 0 ? 1 : (1 + (cnt + 3) / 4);
+            int pages = ColgramBottomBarPolicy.computePageCount(cnt, 4);
             livePageInfoTv.setText(cnt <= 0
-                    ? "Стандартно: 4 вкладки (1 страница)"
-                    : "Выбрано +" + cnt + " кнопок · свайп по нижней панели: " + pages + " стр.");
+                    ? ("Вкладок Telegram: " + activeTabs + "/" + nativeEntries.size() + " · 1 страница")
+                    : ("Вкладок: " + activeTabs + "/" + nativeEntries.size() + " · +" + cnt + " доп. · " + pages + " стр."));
         };
         updateHeaderMeta.run();
 
@@ -364,7 +476,7 @@ public final class ColgramBottomBarConfig {
         presetsRow.addView(popularQuickBtn, LayoutHelper.createLinear(0, 34, 1.3f));
         root.addView(presetsRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-        final int maxH = Math.round(AndroidUtilities.displaySize.y * 0.52f);
+        final int maxH = Math.round(AndroidUtilities.displaySize.y * 0.54f);
         ScrollView scroll = new ScrollView(act) {
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
@@ -382,6 +494,87 @@ public final class ColgramBottomBarConfig {
         scroll.addView(listCol, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
+
+        addSectionLabel(act, listCol, "Вкладки Telegram", cTextSecondary);
+        for (int i = 0; i < nativeEntries.size(); i++) {
+            final int nIdx = i;
+            final ColgramBottomBarPolicy.SettingsTabEntry entry = nativeEntries.get(i);
+            final int accent = resolveNativeTabAccent(entry.key, pal);
+            final int iconRes = resolveNativeTabIcon(entry.key);
+
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(11), dp(9), dp(12), dp(9));
+
+            ImageView ic = new ImageView(act);
+            GradientDrawable icBg = new GradientDrawable();
+            icBg.setCornerRadius(dp(11));
+            icBg.setColor(withAlpha(accent, dark ? 0x2E : 0x1E));
+            ic.setBackground(icBg);
+            ic.setImageResource(iconRes);
+            ic.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            ic.setPadding(dp(7), dp(7), dp(7), dp(7));
+            ic.setColorFilter(dark ? lighten(accent) : accent, PorterDuff.Mode.SRC_IN);
+            row.addView(ic, LayoutHelper.createLinear(34, 34, 0, 0, 11, 0));
+
+            LinearLayout textCol = new LinearLayout(act);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            TextView lbl = new TextView(act);
+            lbl.setText(entry.title);
+            lbl.setTextColor(cTextPrimary);
+            lbl.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            lbl.setTypeface(AndroidUtilities.bold());
+            lbl.setMaxLines(1);
+            lbl.setEllipsize(TextUtils.TruncateAt.END);
+            textCol.addView(lbl);
+
+            TextView sub = new TextView(act);
+            sub.setText(entry.subtitle);
+            sub.setTextColor(cTextSecondary);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+            sub.setMaxLines(2);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            textCol.addView(sub);
+            row.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
+
+            TextView badge = new TextView(act);
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+            badge.setTypeface(AndroidUtilities.bold());
+            badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+            row.addView(badge, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+
+            Runnable syncNativeRow = () -> {
+                boolean on = entry.lockedOn || nativeEnabled[nIdx];
+                GradientDrawable rBg = new GradientDrawable();
+                rBg.setCornerRadius(dp(14));
+                rBg.setColor(on ? withAlpha(accent, dark ? 0x20 : 0x12) : cCard);
+                rBg.setStroke(dp(1), on ? withAlpha(accent, dark ? 0x55 : 0x44) : cBorder);
+                row.setBackground(rBg);
+
+                badge.setText(entry.lockedOn ? "ВСЕГДА" : (on ? "ВКЛ" : "ВЫКЛ"));
+                badge.setTextColor(on ? (dark ? lighten(accent) : accent) : cTextSecondary);
+                GradientDrawable bBg = new GradientDrawable();
+                bBg.setCornerRadius(dp(999));
+                bBg.setColor(on ? withAlpha(accent, dark ? 0x2C : 0x1A) : (dark ? 0x14FFFFFF : 0x0C0F172A));
+                badge.setBackground(bBg);
+            };
+            nativeSyncs[nIdx] = syncNativeRow;
+            syncNativeRow.run();
+            ColgramMenuChrome.attachSpringPress(row);
+            row.setOnClickListener(v -> {
+                if (entry.lockedOn) {
+                    ColgramUiKit.showNotice(act, R.drawable.msg_info, "Вкладка «Чаты» всегда закреплена", false);
+                    return;
+                }
+                nativeEnabled[nIdx] = !nativeEnabled[nIdx];
+                syncNativeRow.run();
+                updateHeaderMeta.run();
+            });
+            listCol.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 7));
+        }
+
+        addSectionLabel(act, listCol, "Дополнительные кнопки (свайп влево)", cTextSecondary);
 
         for (int i = 0; i < ALL_BUTTONS.length; i++) {
             final int idx = i;
@@ -463,6 +656,8 @@ public final class ColgramBottomBarConfig {
         }
 
         resetQuickBtn.setOnClickListener(v -> {
+            Arrays.fill(nativeEnabled, true);
+            for (Runnable r : nativeSyncs) if (r != null) r.run();
             Arrays.fill(checked, false);
             for (Runnable r : rowSyncs) if (r != null) r.run();
             updateHeaderMeta.run();
@@ -482,32 +677,71 @@ public final class ColgramBottomBarConfig {
         TextView saveBtn = new TextView(act);
         saveBtn.setText("Применить");
         saveBtn.setGravity(Gravity.CENTER);
-        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setTextColor(ColgramThemePolicy.contrastInkOn(pal.accentPrimary));
         saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
         saveBtn.setTypeface(AndroidUtilities.bold());
         GradientDrawable saveBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0xFFE11D48, 0xFFF43F5E});
+                new int[]{pal.accentPrimary, pal.accentSecondary});
         saveBg.setCornerRadius(dp(14));
         saveBtn.setBackground(saveBg);
         ColgramMenuChrome.attachSpringPress(saveBtn);
         saveBtn.setOnClickListener(v -> {
+            Set<String> disabledNative = new LinkedHashSet<>();
+            for (int i = 0; i < nativeEntries.size(); i++) {
+                ColgramBottomBarPolicy.SettingsTabEntry entry = nativeEntries.get(i);
+                if (!entry.lockedOn && !nativeEnabled[i]) {
+                    disabledNative.add(entry.key);
+                }
+            }
             ArrayList<String> selected = new ArrayList<>();
             for (int i = 0; i < ALL_BUTTONS.length; i++) {
                 if (checked[i] && isButtonAvailable(ALL_BUTTONS[i])) selected.add(ALL_BUTTONS[i].id);
             }
+            setDisabledNativeKeys(disabledNative);
             setEnabledIds(selected);
             if (onApplied != null) onApplied.run();
             sheet.dismiss();
-            Toast.makeText(appCtx,
+            ColgramUiKit.showNotice(act, R.drawable.msg_check_s,
                     selected.isEmpty()
-                            ? "Нижняя панель: стандартные 4 вкладки"
+                            ? (disabledNative.isEmpty()
+                                    ? "Нижняя панель: все вкладки включены"
+                                    : "Нижняя панель: скрыто вкладок — " + disabledNative.size())
                             : "Нижняя панель: +" + selected.size() + " доп. (" + getPageCount() + " стр.)",
-                    Toast.LENGTH_SHORT).show();
+                    false);
         });
         root.addView(saveBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 46));
 
         sheet.setCustomView(root);
         hostFragment.showDialog(sheet);
+    }
+
+    private static void addSectionLabel(Context ctx, LinearLayout parent, String title, int color) {
+        TextView tv = new TextView(ctx);
+        tv.setText(title);
+        tv.setTextColor(color);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        tv.setTypeface(AndroidUtilities.bold());
+        parent.addView(tv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 2, 6, 2, 6));
+    }
+
+    private static int resolveNativeTabIcon(String key) {
+        if (ColgramBottomBarPolicy.KEY_CHATS.equals(key)) return R.drawable.msg_msgbubble3;
+        if (ColgramBottomBarPolicy.KEY_NEWS.equals(key)) return R.drawable.msg_channel;
+        if (ColgramBottomBarPolicy.KEY_CONTACTS.equals(key)) return R.drawable.msg_contacts;
+        if (ColgramBottomBarPolicy.KEY_CALLS.equals(key)) return R.drawable.msg_calls;
+        if (ColgramBottomBarPolicy.KEY_SETTINGS.equals(key)) return R.drawable.msg_settings;
+        if (ColgramBottomBarPolicy.KEY_PROFILE.equals(key)) return R.drawable.settings_account;
+        return R.drawable.msg_list;
+    }
+
+    private static int resolveNativeTabAccent(String key, ColgramAeroStyler.Palette pal) {
+        if (ColgramBottomBarPolicy.KEY_CHATS.equals(key)) return ColgramMenuChrome.COLOR_BLUE;
+        if (ColgramBottomBarPolicy.KEY_NEWS.equals(key)) return ColgramMenuChrome.COLOR_EMERALD;
+        if (ColgramBottomBarPolicy.KEY_CONTACTS.equals(key)) return ColgramMenuChrome.COLOR_INDIGO;
+        if (ColgramBottomBarPolicy.KEY_CALLS.equals(key)) return ColgramMenuChrome.COLOR_TEAL;
+        if (ColgramBottomBarPolicy.KEY_SETTINGS.equals(key)) return ColgramMenuChrome.COLOR_SLATE;
+        if (ColgramBottomBarPolicy.KEY_PROFILE.equals(key)) return ColgramMenuChrome.COLOR_VIOLET;
+        return pal != null ? pal.accentPrimary : ColgramMenuChrome.COLOR_CYAN;
     }
 
     private static TextView makeQuickPresetBtn(Context ctx, String text, int bgColor, int fgColor) {

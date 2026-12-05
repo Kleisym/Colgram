@@ -29,10 +29,25 @@ public final class ColgramGuestProxyProbe {
 
     public interface Result { void complete(long timeMs, String reason); }
 
+    public interface RouteResult { void complete(long timeMs, String reason, boolean viaLocalBypass); }
+
     /** Use the same transparent local base for verification and for the selected live route. */
     public static boolean checkThroughBase(Context context, String host, int port,
                                            String user, String pass, String secret, boolean publicOnly,
                                            Result result) {
+        if (result == null) return false;
+        return checkThroughBase(context, host, port, user, pass, secret, publicOnly, false,
+                (timeMs, reason, viaLocalBypass) -> result.complete(timeMs, reason));
+    }
+
+    /**
+     * Checks a proxy through {@link ColgramLocalTcpFront}: probes directly first (unless
+     * {@code preferLocalBypassOnly} is set) and automatically retries via local DPI bypass on
+     * failure for non-loopback targets when no system/overlay VPN is active.
+     */
+    public static boolean checkThroughBase(Context context, String host, int port,
+                                           String user, String pass, String secret, boolean publicOnly,
+                                           boolean preferLocalBypassOnly, RouteResult result) {
         if (result == null || host == null) return false;
         if (!LANES.hasCapacity()) return false;
         // Public callers supply the numeric address pinned by their preflight; no DNS rebinding.
@@ -42,15 +57,54 @@ public final class ColgramGuestProxyProbe {
                 if (!ColgramProxyPolicy.isPublicAddress(java.net.InetAddress.getByName(host))) return false;
             } catch (java.net.UnknownHostException invalid) { return false; }
         }
-        final ColgramLocalTcpFront front;
-        try { front = new ColgramLocalTcpFront(host, port); }
+        final boolean bypassEligible = !ColgramDohResolver.isLoopbackHost(host)
+                && ColgramDpiBypass.isBound()
+                && !ColgramProxyManager.hasExternalSystemVpn(context)
+                && !ColgramDpiBypass.isOverlayVpnActive();
+        if (preferLocalBypassOnly && bypassEligible) {
+            final ColgramLocalTcpFront bypassFront;
+            try { bypassFront = new ColgramLocalTcpFront(host, port, true); }
+            catch (java.io.IOException | IllegalArgumentException unavailable) { return false; }
+            boolean started = check(context, "127.0.0.1", bypassFront.port(), user, pass, secret, false,
+                    (time, reason) -> {
+                        try { result.complete(time, reason, time > 0); }
+                        finally { bypassFront.close(); }
+                    });
+            if (!started) bypassFront.close();
+            return started;
+        }
+        final ColgramLocalTcpFront directFront;
+        try { directFront = new ColgramLocalTcpFront(host, port, false); }
         catch (java.io.IOException | IllegalArgumentException unavailable) { return false; }
-        boolean started = check(context, "127.0.0.1", front.port(), user, pass, secret, false,
+        boolean started = check(context, "127.0.0.1", directFront.port(), user, pass, secret, false,
                 (time, reason) -> {
-                    try { result.complete(time, reason); }
-                    finally { front.close(); }
+                    directFront.close();
+                    boolean retryBypass = time <= 0
+                            && !ColgramDohResolver.isLoopbackHost(host)
+                            && ColgramDpiBypass.isBound()
+                            && !ColgramProxyManager.hasExternalSystemVpn(context)
+                            && !ColgramDpiBypass.isOverlayVpnActive();
+                    if (!retryBypass) {
+                        result.complete(time, reason, false);
+                        return;
+                    }
+                    final ColgramLocalTcpFront bypassFront;
+                    try { bypassFront = new ColgramLocalTcpFront(host, port, true); }
+                    catch (java.io.IOException | IllegalArgumentException unavailable) {
+                        result.complete(time, reason, false);
+                        return;
+                    }
+                    boolean retryStarted = check(context, "127.0.0.1", bypassFront.port(), user, pass, secret, false,
+                            (bypassTime, bypassReason) -> {
+                                try { result.complete(bypassTime, bypassReason, bypassTime > 0); }
+                                finally { bypassFront.close(); }
+                            });
+                    if (!retryStarted) {
+                        bypassFront.close();
+                        result.complete(time, reason, false);
+                    }
                 });
-        if (!started) front.close();
+        if (!started) directFront.close();
         return started;
     }
 

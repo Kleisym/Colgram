@@ -2,6 +2,7 @@ package org.colgram.core;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -193,6 +194,7 @@ public final class ColgramAiEngine {
     private volatile int loadedCtxBudget = 0;
     private volatile boolean loadedWithVision = false;
     private volatile boolean modelLoaded = false;
+    private volatile Context appCtxRef = null;
     private final AtomicBoolean warmUpQueued = new AtomicBoolean(false);
 
     private final Runnable idleUnloadTask = this::unloadModelAsync;
@@ -281,6 +283,9 @@ public final class ColgramAiEngine {
                 loadedModelKey = "";
                 loadedCtxBudget = 0;
             }
+            if (appCtxRef != null) {
+                ColgramAiModelManager.cleanupLazyVisionCache(appCtxRef);
+            }
         });
     }
 
@@ -291,7 +296,58 @@ public final class ColgramAiEngine {
     public void unloadIfIdleInBackground() {
         if (modelLoaded && !busy.get()) {
             unloadModelAsync();
+        } else if (!modelLoaded && !busy.get() && appCtxRef != null) {
+            worker.execute(() -> ColgramAiModelManager.cleanupLazyVisionCache(appCtxRef));
         }
+    }
+
+    private int initNativeModelWithFallback(
+            Context ctx,
+            ColgramAiModelManager.ResolvedModelPaths paths,
+            String mmprojArg,
+            int ctxBudget,
+            int threads,
+            int kvBits,
+            boolean flash
+    ) {
+        if (paths.directApkFd) {
+            try (AssetFileDescriptor afd = ColgramAiModelManager.openEmbeddedCoreFd(ctx)) {
+                if (afd != null && afd.getParcelFileDescriptor() != null) {
+                    try {
+                        int rc = ColgramNativeLlama.nativeInitFromFd(
+                                afd.getParcelFileDescriptor().getFd(),
+                                afd.getStartOffset(),
+                                afd.getLength(),
+                                mmprojArg,
+                                ctxBudget,
+                                threads,
+                                kvBits,
+                                flash
+                        );
+                        if (rc == 0) {
+                            return 0;
+                        }
+                        if (rc != -1 && rc != -4) {
+                            return rc;
+                        }
+                    } catch (UnsatisfiedLinkError ignored) {
+                        ColgramAiModelManager.setDirectFdBlocked(true);
+                    }
+                } else {
+                    ColgramAiModelManager.setDirectFdBlocked(true);
+                }
+            } catch (Throwable ignored) {
+                ColgramAiModelManager.setDirectFdBlocked(true);
+            }
+            ColgramAiModelManager.setDirectFdBlocked(true);
+            ColgramAiModelManager.ResolvedModelPaths extracted =
+                    ColgramAiModelManager.ensureEmbeddedReadySync(ctx, null);
+            if (!extracted.isReady() || extracted.directApkFd) {
+                return -1;
+            }
+            return ColgramNativeLlama.nativeInit(extracted.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
+        }
+        return ColgramNativeLlama.nativeInit(paths.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
     }
 
     /**
@@ -303,6 +359,7 @@ public final class ColgramAiEngine {
         if (appCtx == null || !ColgramNativeLlama.isLoaded() || busy.get()) return;
         if (!warmUpQueued.compareAndSet(false, true)) return;
         final Context ctx = appCtx.getApplicationContext();
+        this.appCtxRef = ctx;
         worker.execute(() -> {
             try {
                 if (busy.get()) return;
@@ -325,11 +382,10 @@ public final class ColgramAiEngine {
                 int threads = resolveThreads(ctx);
                 String baseKey = paths.modelPath + "|" + kvBits + "|" + (flash ? 1 : 0) + "|" + threads;
                 if (!modelLoaded || !baseKey.equals(loadedModelKey) || loadedCtxBudget < ctxBudget) {
-                    String mmprojArg = paths.hasVision() ? paths.mmprojPath : "";
-                    int rc = ColgramNativeLlama.nativeInit(paths.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
+                    int rc = initNativeModelWithFallback(ctx, paths, "", ctxBudget, threads, kvBits, flash);
                     if (rc != 0) return;
                     modelLoaded = true;
-                    loadedWithVision = paths.hasVision();
+                    loadedWithVision = false;
                     loadedModelKey = baseKey;
                     loadedCtxBudget = ctxBudget;
                 }
@@ -366,6 +422,8 @@ public final class ColgramAiEngine {
 
     public void runRequest(final Context appCtx, final Request req, final ResponseListener listener) {
         if (appCtx == null || req == null || listener == null) return;
+        final Context safeCtx = appCtx.getApplicationContext();
+        this.appCtxRef = safeCtx;
         final long myReqId = requestSeq.incrementAndGet();
         cancelCurrent();
         mainHandler.removeCallbacks(idleUnloadTask);
@@ -517,7 +575,9 @@ public final class ColgramAiEngine {
             return;
         }
 
-        if (nativeAvailable && !processedImagePaths.isEmpty() && !paths.hasVision()) {
+        final boolean bundledVisionAvailable = !paths.isCustom && ColgramAiModelManager.hasEmbeddedVisionAsset(ctx);
+        final boolean visionCapable = paths.hasVision() || bundledVisionAvailable;
+        if (nativeAvailable && !processedImagePaths.isEmpty() && !visionCapable) {
             if (docTextSb.length() == 0) {
                 postFor(reqId, () -> listener.onError(
                         "Модуль Vision для анализа фото, видео и PDF не установлен. "
@@ -535,7 +595,16 @@ public final class ColgramAiEngine {
 
         // 3. Focused BM25 + Recency compression — ONLY inject Telegram chat/channel context when asked or explicitly attached!
         long totalRamMb = queryTotalRamMb(ctx);
-        boolean needsVision = !processedImagePaths.isEmpty() && paths.hasVision();
+        boolean needsVision = !processedImagePaths.isEmpty() && visionCapable;
+        if (nativeAvailable && needsVision && !paths.hasVision() && bundledVisionAvailable) {
+            postFor(reqId, () -> listener.onStage("Подготовка Vision-модуля…"));
+            String lazyVis = ColgramAiModelManager.ensureLazyVisionExtracted(ctx);
+            if (!lazyVis.isEmpty()) {
+                paths = paths.withMmprojPath(lazyVis);
+            } else {
+                needsVision = false;
+            }
+        }
         int ctxBudget = resolveEffectiveContext(ctx, totalRamMb, processedImagePaths.size(), docBlock.length());
         int maxChatChars = Math.min(1800, Math.max(900, (ctxBudget * 2) / 3));
 
@@ -642,8 +711,8 @@ public final class ColgramAiEngine {
         if (alreadySatisfied) return true;
 
         postFor(reqId, () -> listener.onStage(needsVision ? "Подключаю модуль Vision…" : "Запуск Koliti Core…"));
-        String mmprojArg = paths.hasVision() ? paths.mmprojPath : "";
-        int rc = ColgramNativeLlama.nativeInit(paths.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
+        String mmprojArg = (needsVision && paths.hasVision()) ? paths.mmprojPath : "";
+        int rc = initNativeModelWithFallback(ctx, paths, mmprojArg, ctxBudget, threads, kvBits, flash);
         if (rc != 0) {
             modelLoaded = false;
             loadedWithVision = false;
@@ -654,7 +723,7 @@ public final class ColgramAiEngine {
             return false;
         }
         modelLoaded = true;
-        loadedWithVision = paths.hasVision();
+        loadedWithVision = !mmprojArg.isEmpty();
         loadedModelKey = targetBaseKey;
         loadedCtxBudget = ctxBudget;
         return true;

@@ -516,6 +516,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     @Override
     public void onRevoke() {
+        // Clear activeSystemDpiVpn synchronously BEFORE queuing async teardown so outbound dials
+        // never skip/misdetect system VPN state during the revoke->stop window.
+        try {
+            Class.forName("org.colgram.core.ColgramDpiBypass")
+                    .getMethod("setActiveSystemDpiVpn", android.net.VpnService.class)
+                    .invoke(null, (android.net.VpnService) null);
+        } catch (Throwable ignored) {}
         // The user revoked consent in system settings. Leaving a tunnel running after that would
         // be routing traffic the user has just said no to.
         Log.i(TAG, "consent revoked; taking the tunnel down");

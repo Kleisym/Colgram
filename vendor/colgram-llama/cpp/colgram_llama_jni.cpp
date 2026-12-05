@@ -3,10 +3,11 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <mutex>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -63,6 +64,7 @@ std::atomic<bool> g_cancel{false};
 std::once_flag g_backend_once;
 
 llama_model * g_model = nullptr;
+std::FILE * g_model_fp = nullptr;
 llama_context * g_ctx = nullptr;
 mtmd_context * g_mtmd = nullptr;
 ggml_threadpool_t g_tp_decode = nullptr;
@@ -461,6 +463,10 @@ void unload_locked() {
         llama_model_free(g_model);
         g_model = nullptr;
     }
+    if (g_model_fp) {
+        std::fclose(g_model_fp);
+        g_model_fp = nullptr;
+    }
     g_has_vision = false;
     g_mmproj_path.clear();
     g_cached_tokens.clear();
@@ -679,41 +685,22 @@ Java_org_colgram_core_ColgramNativeLlama_nativeGetSystemInfo(JNIEnv * env, jclas
     }
 }
 
-static jint native_init_impl(
-        JNIEnv * env,
-        jstring jModelPath,
-        jstring jMmprojPath,
-        jint nCtx,
-        jint nThreads,
-        jint kvQuantBits,
-        jboolean flashAttn) {
-    std::lock_guard<std::mutex> lock(g_engine_mutex);
-    ensure_backend_initialized();
-    g_cancel.store(false);
-    set_last_error("");
-    unload_locked();
-
-    const std::string modelPath = jstring_to_std(env, jModelPath);
-    const std::string mmprojPath = jstring_to_std(env, jMmprojPath);
-    if (modelPath.empty()) {
-        set_last_error("Empty GGUF model path");
-        return -1;
-    }
-
+static llama_model_params make_default_mmap_model_params() {
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     mparams.check_tensors = false;
     mparams.use_extra_bufts = true;
+    return mparams;
+}
 
-    const auto tLoad0 = std::chrono::steady_clock::now();
-    LOGI("Loading GGUF model (mmap+repack): %s", modelPath.c_str());
-    g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
-    if (!g_model) {
-        set_last_error("Failed to load GGUF model: " + modelPath);
-        return -2;
-    }
-
+static jint finish_model_init_locked(
+        const std::string & mmprojPath,
+        jint nCtx,
+        jint nThreads,
+        jint kvQuantBits,
+        jboolean flashAttn,
+        std::chrono::steady_clock::time_point tLoad0) {
     g_topology = detect_cpu_topology(static_cast<int>(nThreads));
     const int decodeThreads = g_topology.decode_threads;
     const int batchThreads = g_topology.batch_threads;
@@ -817,6 +804,101 @@ static jint native_init_impl(
     return 0;
 }
 
+static jint native_init_impl(
+        JNIEnv * env,
+        jstring jModelPath,
+        jstring jMmprojPath,
+        jint nCtx,
+        jint nThreads,
+        jint kvQuantBits,
+        jboolean flashAttn) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    ensure_backend_initialized();
+    g_cancel.store(false);
+    set_last_error("");
+    unload_locked();
+
+    const std::string modelPath = jstring_to_std(env, jModelPath);
+    const std::string mmprojPath = jstring_to_std(env, jMmprojPath);
+    if (modelPath.empty()) {
+        set_last_error("Empty GGUF model path");
+        return -1;
+    }
+
+    llama_model_params mparams = make_default_mmap_model_params();
+
+    const auto tLoad0 = std::chrono::steady_clock::now();
+    LOGI("Loading GGUF model (mmap+repack): %s", modelPath.c_str());
+    g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
+    if (!g_model) {
+        set_last_error("Failed to load GGUF model: " + modelPath);
+        return -2;
+    }
+
+    return finish_model_init_locked(mmprojPath, nCtx, nThreads, kvQuantBits, flashAttn, tLoad0);
+}
+
+static jint native_init_from_fd_impl(
+        JNIEnv * env,
+        jint fd,
+        jlong offset,
+        jlong length,
+        jstring jMmprojPath,
+        jint nCtx,
+        jint nThreads,
+        jint kvQuantBits,
+        jboolean flashAttn) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    ensure_backend_initialized();
+    g_cancel.store(false);
+    set_last_error("");
+    unload_locked();
+
+    if (fd < 0 || offset < 0 || length <= 0) {
+        set_last_error("Invalid APK GGUF asset descriptor parameters");
+        return -1;
+    }
+    if ((static_cast<uint64_t>(offset) % 32ULL) != 0ULL) {
+        set_last_error("APK GGUF offset is not 32-byte aligned for zero-copy mmap");
+        return -4;
+    }
+
+    const int dupFd = dup(static_cast<int>(fd));
+    if (dupFd < 0) {
+        set_last_error(std::string("dup(fd) failed: ") + std::strerror(errno));
+        return -1;
+    }
+    std::FILE * fp = fdopen(dupFd, "rb");
+    if (!fp) {
+        const int err = errno;
+        close(dupFd);
+        set_last_error(std::string("fdopen(dupFd) failed: ") + std::strerror(err));
+        return -1;
+    }
+    if (fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0) {
+        const int err = errno;
+        std::fclose(fp);
+        set_last_error(std::string("fseeko(offset) failed: ") + std::strerror(err));
+        return -1;
+    }
+
+    g_model_fp = fp;
+    const std::string mmprojPath = jstring_to_std(env, jMmprojPath);
+    llama_model_params mparams = make_default_mmap_model_params();
+
+    const auto tLoad0 = std::chrono::steady_clock::now();
+    LOGI("Loading GGUF model directly from FD (mmap, offset=%lld, length=%lld)",
+         static_cast<long long>(offset), static_cast<long long>(length));
+    g_model = llama_model_load_from_file_ptr(g_model_fp, mparams);
+    if (!g_model) {
+        unload_locked();
+        set_last_error("Failed to load GGUF model directly from APK asset descriptor");
+        return -2;
+    }
+
+    return finish_model_init_locked(mmprojPath, nCtx, nThreads, kvQuantBits, flashAttn, tLoad0);
+}
+
 JNIEXPORT jint JNICALL
 Java_org_colgram_core_ColgramNativeLlama_nativeInit(
         JNIEnv * env,
@@ -834,6 +916,29 @@ Java_org_colgram_core_ColgramNativeLlama_nativeInit(
         return -99;
     } catch (...) {
         set_last_error("nativeInit unknown exception");
+        return -99;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_org_colgram_core_ColgramNativeLlama_nativeInitFromFd(
+        JNIEnv * env,
+        jclass /*clazz*/,
+        jint fd,
+        jlong offset,
+        jlong length,
+        jstring jMmprojPath,
+        jint nCtx,
+        jint nThreads,
+        jint kvQuantBits,
+        jboolean flashAttn) {
+    try {
+        return native_init_from_fd_impl(env, fd, offset, length, jMmprojPath, nCtx, nThreads, kvQuantBits, flashAttn);
+    } catch (const std::exception & e) {
+        set_last_error(std::string("nativeInitFromFd exception: ") + e.what());
+        return -99;
+    } catch (...) {
+        set_last_error("nativeInitFromFd unknown exception");
         return -99;
     }
 }

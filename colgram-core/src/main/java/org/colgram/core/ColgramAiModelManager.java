@@ -1,6 +1,7 @@
 package org.colgram.core;
 
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
 
 import java.io.BufferedInputStream;
@@ -97,16 +98,32 @@ public final class ColgramAiModelManager {
         public final String mmprojPath;
         public final String displayName;
         public final boolean isCustom;
+        public final boolean directApkFd;
 
         public ResolvedModelPaths(String modelPath, String mmprojPath, String displayName, boolean isCustom) {
+            this(modelPath, mmprojPath, displayName, isCustom, false);
+        }
+
+        public ResolvedModelPaths(
+                String modelPath,
+                String mmprojPath,
+                String displayName,
+                boolean isCustom,
+                boolean directApkFd
+        ) {
             this.modelPath = modelPath;
             this.mmprojPath = mmprojPath;
             this.displayName = displayName;
             this.isCustom = isCustom;
+            this.directApkFd = directApkFd;
+        }
+
+        public ResolvedModelPaths withMmprojPath(String newMmprojPath) {
+            return new ResolvedModelPaths(modelPath, newMmprojPath == null ? "" : newMmprojPath, displayName, isCustom, directApkFd);
         }
 
         public boolean isReady() {
-            return modelPath != null && !modelPath.isEmpty() && isValidGgufFile(new File(modelPath));
+            return directApkFd || (modelPath != null && !modelPath.isEmpty() && isValidGgufFile(new File(modelPath)));
         }
 
         public boolean hasVision() {
@@ -137,6 +154,9 @@ public final class ColgramAiModelManager {
     private static volatile boolean extracting = false;
     private static volatile Boolean cachedHasEmbeddedAssets = null;
     private static volatile Boolean cachedHasEmbeddedVision = null;
+    private static volatile Boolean cachedDirectCoreFdCapable = null;
+    private static volatile boolean directFdBlocked = false;
+    private static final AtomicBoolean LEGACY_EXTRACTED_CLEANED = new AtomicBoolean(false);
     private static volatile DownloadState currentState = DownloadState.IDLE;
     private static volatile Closeable activeStreamCloseable = null;
     private static volatile Thread activeDownloadThread = null;
@@ -288,7 +308,132 @@ public final class ColgramAiModelManager {
         }
     }
 
-    /** Returns true when the bundled koliti_vision.gguf is present in assets/koliti/ but missing/corrupt on disk. */
+    /** Returns temporary cache file used only on active Vision turns. */
+    public static File lazyVisionTempFile(Context ctx) {
+        if (ctx == null) return null;
+        File dir = new File(ctx.getCacheDir(), "koliti_vision_tmp");
+        return new File(dir, "koliti_vision.gguf");
+    }
+
+    /** Marks zero-copy APK FD loading unavailable on this runtime so file extraction fallback is used. */
+    public static void setDirectFdBlocked(boolean blocked) {
+        directFdBlocked = blocked;
+        if (blocked) {
+            cachedDirectCoreFdCapable = Boolean.FALSE;
+        }
+    }
+
+    /** Opens an aligned, uncompressed AssetFileDescriptor for bundled koliti_core.gguf, or null. */
+    public static AssetFileDescriptor openEmbeddedCoreFd(Context ctx) {
+        if (ctx == null || directFdBlocked) return null;
+        try {
+            ColgramAiModels.ModelSpec spec = ColgramAiModels.primary();
+            if (!spec.hasBundledAssets() || !hasEmbeddedAssets(ctx)) return null;
+            AssetFileDescriptor afd = ctx.getAssets().openFd(spec.bundledModelAsset);
+            long off = afd.getStartOffset();
+            long len = afd.getLength();
+            if (off < 0L || len < 65536L || (off % 32L) != 0L) {
+                afd.close();
+                return null;
+            }
+            return afd;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Returns true when bundled koliti_core.gguf is stored uncompressed and 32B-aligned inside APK. */
+    public static boolean canLoadEmbeddedCoreFromApk(Context ctx) {
+        if (ctx == null || directFdBlocked) return false;
+        if (!ColgramAiConfig.getCustomModelPath(ctx).isEmpty()) return false;
+        if (!ColgramAiModels.KOLITI_MODEL_ID.equals(ColgramAiConfig.getActiveModelId(ctx))) return false;
+        if (!hasEmbeddedAssets(ctx)) return false;
+        Boolean cached = cachedDirectCoreFdCapable;
+        if (cached != null) return cached;
+        boolean ok = false;
+        try (AssetFileDescriptor afd = openEmbeddedCoreFd(ctx)) {
+            ok = afd != null;
+        } catch (Throwable ignored) {}
+        cachedDirectCoreFdCapable = ok;
+        return ok;
+    }
+
+    /** Deletes legacy ~1.45 GB extracted core/vision copies and voice `.onnx` copies once direct APK load works. */
+    public static void cleanupLegacyExtractedEmbeddedModels(Context ctx) {
+        if (ctx == null) return;
+        ColgramAiModels.ModelSpec spec = ColgramAiModels.primary();
+        if (spec != null && spec.hasBundledAssets() && canLoadEmbeddedCoreFromApk(ctx)) {
+            File legacyDir = new File(new File(ctx.getFilesDir(), "colgram_ai_models"), spec.id);
+            if (legacyDir.exists()) {
+                deleteRecursive(legacyDir);
+            }
+        }
+        try {
+            AssetManager am = ctx.getAssets();
+            String[] ttsList = am.list("koliti_tts");
+            if (ttsList != null && ttsList.length > 0) {
+                File legacyTts = new File(ctx.getFilesDir(), "koliti_tts_engine");
+                if (legacyTts.exists()) deleteRecursive(legacyTts);
+            }
+            String[] asrList = am.list("koliti_asr");
+            if (asrList != null && asrList.length > 0) {
+                File legacyAsr = new File(ctx.getFilesDir(), "koliti_asr_engine");
+                if (legacyAsr.exists()) deleteRecursive(legacyAsr);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void cleanupLegacyEmbeddedOnceAsync(Context ctx) {
+        if (ctx == null || !LEGACY_EXTRACTED_CLEANED.compareAndSet(false, true)) return;
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        Thread t = new Thread(() -> cleanupLegacyExtractedEmbeddedModels(app), "colgram-legacy-ai-clean");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
+    }
+
+    /** Extracts koliti_vision.gguf lazily into cacheDir/koliti_vision_tmp/ ONLY for image/PDF turns. */
+    public static String ensureLazyVisionExtracted(Context ctx) {
+        if (ctx == null || !hasEmbeddedVisionAsset(ctx)) return "";
+        File destVis = lazyVisionTempFile(ctx);
+        if (destVis != null && isValidGgufFile(destVis) && destVis.length() >= 10_000_000L) {
+            return destVis.getAbsolutePath();
+        }
+        ColgramAiModels.ModelSpec spec = ColgramAiModels.primary();
+        if (destVis == null || spec.bundledMmprojAsset == null || spec.bundledMmprojAsset.isEmpty()) {
+            return "";
+        }
+        synchronized (EXTRACT_LOCK) {
+            if (isValidGgufFile(destVis) && destVis.length() >= 10_000_000L) {
+                return destVis.getAbsolutePath();
+            }
+            try {
+                File parent = destVis.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    parent.mkdirs();
+                }
+                extractAssetFile(ctx.getAssets(), spec.bundledMmprojAsset, destVis,
+                        spec.id, spec.title,
+                        "Подготовка Vision-модуля", spec.approxMmprojBytes, null);
+                return isValidGgufFile(destVis) ? destVis.getAbsolutePath() : "";
+            } catch (Throwable err) {
+                deleteQuietly(destVis);
+                return "";
+            }
+        }
+    }
+
+    /** Deletes lazy temporary koliti_vision.gguf from cache once model unloads or idles. */
+    public static void cleanupLazyVisionCache(Context ctx) {
+        if (ctx == null) return;
+        File dir = new File(ctx.getCacheDir(), "koliti_vision_tmp");
+        if (dir.exists()) {
+            deleteRecursive(dir);
+        }
+    }
+
+    /** Returns true when the bundled koliti_vision.gguf is present in assets/koliti/ but missing from lazy temp cache. */
     public static boolean needsEmbeddedVisionExtract(Context ctx) {
         if (ctx == null || !hasEmbeddedVisionAsset(ctx)) return false;
         if (!ColgramAiConfig.getCustomModelPath(ctx).isEmpty()) return false;
@@ -296,7 +441,7 @@ public final class ColgramAiModelManager {
         if (!ColgramAiModels.KOLITI_MODEL_ID.equals(activeId)) {
             return false;
         }
-        File destVis = mmprojFileFor(ctx, ColgramAiModels.primary());
+        File destVis = lazyVisionTempFile(ctx);
         return destVis == null || !isValidGgufFile(destVis) || destVis.length() < 10_000_000L;
     }
 
@@ -304,22 +449,28 @@ public final class ColgramAiModelManager {
         return extracting;
     }
 
-    /** Returns true when the given catalog model's GGUF file is installed and valid on disk. */
+    /** Returns true when the given catalog model is available directly via APK FD or valid GGUF on disk. */
     public static boolean isModelDownloaded(Context ctx, ColgramAiModels.ModelSpec spec) {
         if (ctx == null || spec == null) return false;
+        if (spec.hasBundledAssets() && canLoadEmbeddedCoreFromApk(ctx)) {
+            return true;
+        }
         return isValidGgufFile(modelFileFor(ctx, spec));
     }
 
-    /** Returns true when the given catalog model's Vision projector file is installed and valid on disk. */
+    /** Returns true when the given catalog model's Vision projector is bundled in APK or valid on disk. */
     public static boolean isVisionDownloaded(Context ctx, ColgramAiModels.ModelSpec spec) {
         if (ctx == null || spec == null || !spec.supportsVision()) return false;
+        if (spec.hasBundledAssets() && hasEmbeddedVisionAsset(ctx)) {
+            return true;
+        }
         File vf = mmprojFileFor(ctx, spec);
         return vf != null && isValidGgufFile(vf);
     }
 
-    /** Returns true when this APK bundles a newer koliti_core.gguf revision or unextracted koliti_vision.gguf. */
+    /** Returns true when this APK bundles koliti_core.gguf without APK-direct FD support and needs extraction. */
     public static boolean needsEmbeddedUpgrade(Context ctx) {
-        if (ctx == null || (!hasEmbeddedAssets(ctx) && !hasEmbeddedVisionAsset(ctx))) return false;
+        if (ctx == null || !hasEmbeddedAssets(ctx)) return false;
         if (!ColgramAiConfig.getCustomModelPath(ctx).isEmpty()) return false;
         String activeId = ColgramAiConfig.getActiveModelId(ctx);
         if (!ColgramAiModels.KOLITI_MODEL_ID.equals(activeId)) {
@@ -328,9 +479,11 @@ public final class ColgramAiModelManager {
                 return false;
             }
         }
+        if (canLoadEmbeddedCoreFromApk(ctx)) {
+            return false;
+        }
         File destModel = modelFileFor(ctx, ColgramAiModels.primary());
-        return (hasEmbeddedAssets(ctx) && needsEmbeddedCoreUpgrade(ctx, destModel))
-                || needsEmbeddedVisionExtract(ctx);
+        return needsEmbeddedCoreUpgrade(ctx, destModel);
     }
 
     private static boolean needsEmbeddedCoreUpgrade(Context ctx, File destModel) {
@@ -355,28 +508,35 @@ public final class ColgramAiModelManager {
         }
         ColgramAiModels.ModelSpec spec = ColgramAiModels.primary();
         boolean hasCoreAsset = hasEmbeddedAssets(ctx);
-        boolean hasVisAsset = hasEmbeddedVisionAsset(ctx);
-        if (!hasCoreAsset && !hasVisAsset) {
+        if (!hasCoreAsset) {
+            return resolveActiveModel(ctx);
+        }
+        if (canLoadEmbeddedCoreFromApk(ctx)) {
+            ColgramAiConfig.setActiveModelId(ctx, spec.id);
+            ColgramAiConfig.setEmbeddedCoreRevision(ctx, EMBEDDED_CORE_REVISION);
+            cleanupLegacyEmbeddedOnceAsync(ctx);
+            publishState(DownloadState.IDLE);
+            if (progressListener != null) {
+                progressListener.onComplete(true, "Встроенное ядро " + spec.title + " готово!");
+            }
             return resolveActiveModel(ctx);
         }
         File checkModel = modelFileFor(ctx, spec);
-        boolean upgradeNeeded = (hasCoreAsset && needsEmbeddedCoreUpgrade(ctx, checkModel))
-                || needsEmbeddedVisionExtract(ctx);
+        boolean upgradeNeeded = needsEmbeddedCoreUpgrade(ctx, checkModel);
         ResolvedModelPaths existing = resolveActiveModel(ctx);
-        if (!upgradeNeeded && existing.isReady() && (existing.hasVision() || !hasVisAsset)) {
+        if (!upgradeNeeded && existing.isReady()) {
             return existing;
         }
 
         synchronized (EXTRACT_LOCK) {
             existing = resolveActiveModel(ctx);
-            boolean coreNeeded = hasCoreAsset && needsEmbeddedCoreUpgrade(ctx, modelFileFor(ctx, spec));
-            boolean visNeeded = needsEmbeddedVisionExtract(ctx);
-            if (!coreNeeded && !visNeeded && existing.isReady() && (existing.hasVision() || !hasVisAsset)) {
+            boolean coreNeeded = needsEmbeddedCoreUpgrade(ctx, modelFileFor(ctx, spec));
+            if (!coreNeeded && existing.isReady()) {
                 return existing;
             }
             extracting = true;
-            String initPhase = coreNeeded ? "Распаковка встроенного ядра…" : "Распаковка Vision-модуля…";
-            long approxInitBytes = coreNeeded ? spec.approxModelBytes : spec.approxMmprojBytes;
+            String initPhase = "Распаковка встроенного ядра…";
+            long approxInitBytes = spec.approxModelBytes;
             publishState(new DownloadState(
                     true, true, spec.id, spec.title,
                     initPhase, 0L, approxInitBytes, 0.0, false, ""));
@@ -390,24 +550,16 @@ public final class ColgramAiModelManager {
                         ColgramAiConfig.setEmbeddedCoreRevision(ctx, EMBEDDED_CORE_REVISION);
                     }
                 }
-                File destVis = mmprojFileFor(ctx, spec);
-                if (hasVisAsset && destVis != null && spec.bundledMmprojAsset != null && !spec.bundledMmprojAsset.isEmpty()) {
-                    if (!isValidGgufFile(destVis) || destVis.length() < 10_000_000L) {
-                        extractAssetFile(ctx.getAssets(), spec.bundledMmprojAsset, destVis,
-                                spec.id, spec.title,
-                                "Распаковка Vision-модуля (фото/видео)", spec.approxMmprojBytes, progressListener);
-                    }
-                }
                 ColgramAiConfig.setActiveModelId(ctx, spec.id);
-                boolean ok = isValidGgufFile(destModel) && (!hasVisAsset || isValidGgufFile(destVis));
+                boolean ok = isValidGgufFile(destModel);
                 extracting = false;
                 publishState(ok
                         ? DownloadState.IDLE
                         : new DownloadState(false, false, spec.id, spec.title, "", 0L, approxInitBytes,
-                                0.0, false, "Не удалось распаковать ядро/Vision"));
+                                0.0, false, "Не удалось распаковать ядро"));
                 if (progressListener != null) {
                     progressListener.onComplete(ok,
-                            ok ? ("Встроенное ядро " + spec.title + " готово!") : "Не удалось распаковать ядро/Vision");
+                            ok ? ("Встроенное ядро " + spec.title + " готово!") : "Не удалось распаковать ядро");
                 }
             } catch (Throwable err) {
                 extracting = false;
@@ -424,20 +576,25 @@ public final class ColgramAiModelManager {
         return resolveActiveModel(ctx);
     }
 
-    /** Unpacks embedded APK model weights on a low-priority background thread (zero UI-thread disk I/O). */
+    /** Unpacks embedded APK model weights on a low-priority background thread only when APK-direct FD load is unavailable. */
     public static void ensureEmbeddedReadyAsync(final Context ctx, final DownloadListener listener) {
         if (ctx == null) {
             if (listener != null) listener.onComplete(false, "Контекст недоступен");
             return;
         }
         final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (canLoadEmbeddedCoreFromApk(appCtx)) {
+            cleanupLegacyEmbeddedOnceAsync(appCtx);
+            if (listener != null) {
+                listener.onComplete(true, "Встроенное ядро " + ColgramAiModels.primary().title + " готово!");
+            }
+            return;
+        }
         Thread t = new Thread(() -> {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             } catch (Throwable ignored) {}
-            boolean hasCoreAsset = hasEmbeddedAssets(appCtx);
-            boolean hasVisAsset = hasEmbeddedVisionAsset(appCtx);
-            if (!hasCoreAsset && !hasVisAsset) {
+            if (!hasEmbeddedAssets(appCtx)) {
                 if (listener != null) {
                     ResolvedModelPaths cur = resolveActiveModel(appCtx);
                     listener.onComplete(cur != null && cur.isReady(),
@@ -447,9 +604,7 @@ public final class ColgramAiModelManager {
             }
             ResolvedModelPaths existing = resolveActiveModel(appCtx);
             File checkModel = modelFileFor(appCtx, ColgramAiModels.primary());
-            boolean coreOk = !hasCoreAsset || (!needsEmbeddedCoreUpgrade(appCtx, checkModel) && existing.isReady());
-            boolean visOk = !hasVisAsset || existing.hasVision();
-            if (coreOk && visOk) {
+            if (!needsEmbeddedCoreUpgrade(appCtx, checkModel) && existing.isReady()) {
                 if (listener != null) listener.onComplete(true, "Встроенное ядро " + ColgramAiModels.primary().title + " готово!");
                 return;
             }
@@ -528,6 +683,12 @@ public final class ColgramAiModelManager {
 
         String activeId = ColgramAiConfig.getActiveModelId(ctx);
         ColgramAiModels.ModelSpec spec = ColgramAiModels.findById(activeId);
+        if (spec.hasBundledAssets() && canLoadEmbeddedCoreFromApk(ctx)) {
+            cleanupLegacyEmbeddedOnceAsync(ctx);
+            File lazyVis = lazyVisionTempFile(ctx);
+            String vPath = (lazyVis != null && isValidGgufFile(lazyVis)) ? lazyVis.getAbsolutePath() : "";
+            return new ResolvedModelPaths("asset://" + spec.bundledModelAsset, vPath, spec.title, false, true);
+        }
         File mFile = modelFileFor(ctx, spec);
         File vFile = mmprojFileFor(ctx, spec);
         if (isValidGgufFile(mFile)) {

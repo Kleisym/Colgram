@@ -232,6 +232,63 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     public void processEphemeralMessages(ArrayList<TL_ephemeral.EphemeralMessage> messages, Runnable callback) {""",
         "MessagesStorage.java pre-filter incoming spam pings before putMessagesInternal",
     )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_storage,
+        [
+            """        AndroidUtilities.runOnUIThread(() -> {
+            //TODO add progress view and uncomment
+            showClearDatabaseAlert = false;//getDatabaseSize() > 150 * 1024 * 1024;
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onDatabaseOpened);
+        });
+    }"""
+        ],
+        """        AndroidUtilities.runOnUIThread(() -> {
+            //TODO add progress view and uncomment
+            showClearDatabaseAlert = false;//getDatabaseSize() > 150 * 1024 * 1024;
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onDatabaseOpened);
+        });
+        if (storageQueue != null) {
+            storageQueue.postRunnable(this::colgramCheckpointWalIfIdle, 15000L);
+        }
+    }
+
+    private long colgramLastWalCheckpointMs = 0L;
+
+    public void colgramCheckpointWalIfIdle() {
+        try {
+            if (database == null || walCacheFile == null || !walCacheFile.isFile()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (colgramLastWalCheckpointMs > 0L && now >= colgramLastWalCheckpointMs && (now - colgramLastWalCheckpointMs) < 600_000L) {
+                return;
+            }
+            if (walCacheFile.length() < 4L * 1024L * 1024L) {
+                return;
+            }
+            colgramLastWalCheckpointMs = now;
+            database.executeFast("PRAGMA wal_checkpoint(TRUNCATE)").stepThis().dispose();
+        } catch (Throwable ignored) {}
+    }""",
+        "MessagesStorage.java add idle PRAGMA wal_checkpoint(TRUNCATE) hook",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_storage,
+        [
+            """                database.executeFast("PRAGMA journal_size_limit = 0").stepThis().dispose();
+                database.executeFast("VACUUM").stepThis().dispose();
+                database.executeFast("PRAGMA journal_size_limit = 10485760").stepThis().dispose();"""
+        ],
+        """                database.executeFast("PRAGMA journal_size_limit = 0").stepThis().dispose();
+                database.executeFast("VACUUM").stepThis().dispose();
+                database.executeFast("PRAGMA journal_size_limit = 10485760").stepThis().dispose();
+                try {
+                    database.executeFast("PRAGMA wal_checkpoint(TRUNCATE)").stepThis().dispose();
+                } catch (Throwable ignored) {}""",
+        "MessagesStorage.java truncate WAL after cleanup VACUUM",
+    )
 
     # 2. MessagesController.java:
     #    - Reconcile unread spam mentions after TL_updates_channelDifferenceTooLong
@@ -1185,6 +1242,24 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             org.colgram.core.ColgramHookHandler.notifyMediaFileDirty();
             if (type == 2) {""",
         "FileLoader.java mark storage dirty on deleteFiles",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """            @Override
+            public void saveFilePath(FilePathDatabase.PathData pathSaveData, File cacheFileFinal) {
+                getFileDatabase().putPath(pathSaveData.id, pathSaveData.dc, pathSaveData.type, 0, cacheFileFinal != null ? cacheFileFinal.toString() : null);
+            }"""
+        ],
+        """            @Override
+            public void saveFilePath(FilePathDatabase.PathData pathSaveData, File cacheFileFinal) {
+                getFileDatabase().putPath(pathSaveData.id, pathSaveData.dc, pathSaveData.type, 0, cacheFileFinal != null ? cacheFileFinal.toString() : null);
+                if (cacheFileFinal != null) {
+                    org.colgram.core.ColgramHookHandler.notifyMediaFileLoaded(cacheFileFinal);
+                }
+            }""",
+        "FileLoader.java write-trigger accounting on saveFilePath",
     )
 
     # 6. AutoDeleteMediaTask.java:

@@ -41,23 +41,34 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "LoginActivity.java"
     )
 
-    # 1. Restore allow_missed_call (no permission prompt) & stop advertising false allow_app_hash.
-    #    Preserves LoginActivity.java:3252 and the bypass_bg_patches allow_app_hash/allow_firebase line verbatim.
+    # 1. Allow Firebase / Play Integrity SMS challenge via ColgramQrAuthPolicy when Play Services
+    #    are present and Max Anonymity is OFF (do not kill allow_firebase merely because legacy
+    #    SAFETYNET_KEY is empty). Preserves LoginActivity.java:3262 and bypass_bg_patches line.
     _patch_eol_variants(
         eol_patch_fn,
         login_act,
         [
             """            if (forceDisableSafetyNet || TextUtils.isEmpty(BuildVars.SAFETYNET_KEY)) {
                 settings.allow_firebase = false;
-            }"""
-        ],
-        """            if (forceDisableSafetyNet || TextUtils.isEmpty(BuildVars.SAFETYNET_KEY)) {
-                settings.allow_firebase = false;
             }
             // colgram-cg18-code-settings
             settings.allow_missed_call = AndroidUtilities.isSimAvailable();
             settings.allow_app_hash = false;""",
-        "LoginActivity.java restore allow_missed_call and disable dishonest allow_app_hash",
+            """            if (forceDisableSafetyNet || TextUtils.isEmpty(BuildVars.SAFETYNET_KEY)) {
+                settings.allow_firebase = false;
+            }""",
+        ],
+        """            if (forceDisableSafetyNet) {
+                settings.allow_firebase = false;
+            } else {
+                settings.allow_firebase = org.colgram.core.ColgramQrAuthPolicy.shouldAllowFirebaseSmsChallenge(
+                        org.colgram.core.ColgramConfig.isMaxAnonymityEnabled(),
+                        PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices());
+            }
+            // colgram-cg18-code-settings
+            settings.allow_missed_call = AndroidUtilities.isSimAvailable();
+            settings.allow_app_hash = false;""",
+        "LoginActivity.java gate allow_firebase via ColgramQrAuthPolicy and restore allow_missed_call",
     )
 
     # 2. Fix all 7 TL_auth_resendCode / TL_auth_resetLoginEmail TL_auth_sentCodePaymentRequired
@@ -577,30 +588,232 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
         "LoginActivity.updateProxyButton refresh PhoneView egress banner",
     )
 
-    # 6. Fix Sign in with Google silent ApiException swallow in SetupEmail & EmailCodeView.
+    # 6. Top-right visual overlap fix (Bug #6): hide proxyButtonView when emailChangeSkipButton != null
+    #    and fade/hide proxyButtonView whenever radialProgressView is visible in showEditDoneProgress.
+    #    Strictly preserves the trailing 3 lines of updateProxyButton for session_hygiene_patches.py!
     _patch_eol_variants(
         eol_patch_fn,
         login_act,
         [
-            """                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
-                            try {
-                                googleAccount = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
-                                onNextPressed(null);
-                            } catch (ApiException e) {
-                                FileLog.e(e);
-                            }
-                        }
-                    }
-                }, NotificationCenter.onActivityResultReceived);
-
-                GoogleSignInClient googleClient = GoogleSignIn.getClient(getContext(), new GoogleSignInOptions.Builder()
-                        .requestIdToken(BuildVars.GOOGLE_AUTH_CLIENT_ID)
-                        .requestEmail()
-                        .build());
-                googleClient.signOut().addOnCompleteListener(command -> {
-                    if (getParentActivity() == null || getParentActivity().isFinishing()) {"""
+            """        proxyDrawable.setConnected(proxyEnabled, connected, animated);
+        if (showProxyButtonDelayed != null) {
+            AndroidUtilities.cancelRunOnUIThread(showProxyButtonDelayed);
+            showProxyButtonDelayed = null;
+        }"""
         ],
-        """                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
+        """        proxyDrawable.setConnected(proxyEnabled, connected, animated);
+        if (showProxyButtonDelayed != null) {
+            AndroidUtilities.cancelRunOnUIThread(showProxyButtonDelayed);
+            showProxyButtonDelayed = null;
+        }
+        if (colgramShouldHideProxyButton()) {
+            proxyButtonView.animate().cancel();
+            proxyButtonVisible = false;
+            proxyButtonView.setVisibility(View.GONE);
+            proxyButtonView.setAlpha(0f);
+            return;
+        }""",
+        "LoginActivity.updateProxyButton hide proxyButtonView when skip or progress visible",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """    private boolean proxyButtonVisible;
+    private Runnable showProxyButtonDelayed;"""
+        ],
+        """    private boolean colgramShouldHideProxyButton() {
+        if (emailChangeSkipButton != null) {
+            return true;
+        }
+        return radialProgressView != null
+                && (radialProgressView.getVisibility() == View.VISIBLE || radialProgressView.getAlpha() > 0.05f);
+    }
+
+    private boolean proxyButtonVisible;
+    private Runnable showProxyButtonDelayed;""",
+        "LoginActivity add colgramShouldHideProxyButton helper",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """        if (animated) {
+            doneItemAnimation = new AnimatorSet();
+            ValueAnimator animator = ValueAnimator.ofFloat(show ? 0 : 1, show ? 1 : 0);
+            animator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationStart(Animator animation) {
+                    if (show) {
+                        radialProgressView.setVisibility(View.VISIBLE);
+                    }
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (!show) {
+                        radialProgressView.setVisibility(View.INVISIBLE);
+                    }
+
+                    if (doneItemAnimation != null && doneItemAnimation.equals(animation)) {
+                        doneItemAnimation = null;
+                    }
+                }
+            });
+            animator.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                float scale = 0.1f + 0.9f * val;
+                radialProgressView.setScaleX(scale);
+                radialProgressView.setScaleY(scale);
+                radialProgressView.setAlpha(val);
+            });
+            doneItemAnimation.playTogether(animator);
+            doneItemAnimation.setDuration(150);
+            doneItemAnimation.start();
+        } else {
+            if (show) {
+                radialProgressView.setVisibility(View.VISIBLE);
+                radialProgressView.setScaleX(1.0f);
+                radialProgressView.setScaleY(1.0f);
+                radialProgressView.setAlpha(1.0f);
+            } else {
+                radialProgressView.setTag(null);
+                radialProgressView.setVisibility(View.INVISIBLE);
+                radialProgressView.setScaleX(0.1f);
+                radialProgressView.setScaleY(0.1f);
+                radialProgressView.setAlpha(0.0f);
+            }
+        }"""
+        ],
+        """        if (animated) {
+            doneItemAnimation = new AnimatorSet();
+            ValueAnimator animator = ValueAnimator.ofFloat(show ? 0 : 1, show ? 1 : 0);
+            animator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationStart(Animator animation) {
+                    if (show) {
+                        radialProgressView.setVisibility(View.VISIBLE);
+                    } else if (proxyButtonView != null && emailChangeSkipButton == null) {
+                        proxyButtonView.animate().cancel();
+                        proxyButtonView.setVisibility(View.VISIBLE);
+                    }
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (!show) {
+                        radialProgressView.setVisibility(View.INVISIBLE);
+                    }
+                    if (proxyButtonView != null) {
+                        boolean hideProxy = emailChangeSkipButton != null || doneProgressVisible[DONE_TYPE_ACTION];
+                        proxyButtonVisible = !hideProxy;
+                        proxyButtonView.setVisibility(hideProxy ? View.GONE : View.VISIBLE);
+                        proxyButtonView.setAlpha(hideProxy ? 0f : 1f);
+                    }
+
+                    if (doneItemAnimation != null && doneItemAnimation.equals(animation)) {
+                        doneItemAnimation = null;
+                    }
+                }
+            });
+            animator.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                float scale = 0.1f + 0.9f * val;
+                radialProgressView.setScaleX(scale);
+                radialProgressView.setScaleY(scale);
+                radialProgressView.setAlpha(val);
+                if (proxyButtonView != null && emailChangeSkipButton == null) {
+                    proxyButtonView.setAlpha(1f - val);
+                }
+            });
+            doneItemAnimation.playTogether(animator);
+            doneItemAnimation.setDuration(150);
+            doneItemAnimation.start();
+        } else {
+            if (show) {
+                radialProgressView.setVisibility(View.VISIBLE);
+                radialProgressView.setScaleX(1.0f);
+                radialProgressView.setScaleY(1.0f);
+                radialProgressView.setAlpha(1.0f);
+                if (proxyButtonView != null) {
+                    proxyButtonView.animate().cancel();
+                    proxyButtonVisible = false;
+                    proxyButtonView.setVisibility(View.GONE);
+                    proxyButtonView.setAlpha(0f);
+                }
+            } else {
+                radialProgressView.setTag(null);
+                radialProgressView.setVisibility(View.INVISIBLE);
+                radialProgressView.setScaleX(0.1f);
+                radialProgressView.setScaleY(0.1f);
+                radialProgressView.setAlpha(0.0f);
+                if (proxyButtonView != null && emailChangeSkipButton == null) {
+                    proxyButtonView.animate().cancel();
+                    proxyButtonVisible = true;
+                    proxyButtonView.setVisibility(View.VISIBLE);
+                    proxyButtonView.setAlpha(1f);
+                }
+            }
+        }""",
+        "LoginActivity.showEditDoneProgress fade/hide proxyButtonView while radialProgressView visible",
+    )
+
+    # 7. Gmail / Google Sign-In UX fixes:
+    #    - Hide dead Google Sign-In button/container on non-official packages via ColgramLoginPayHelper.isOfficialGoogleSignInSupported()
+    #    - Fix NotificationCenter.onActivityResultReceived observer leak & request-code guard
+    #    - Add AUTOFILL_HINT_EMAIL_ADDRESS on emailField & 1-tap "Открыть почту" on EmailCodeView
+    #    - Preserve BOTH ColgramLoginPayHelper.onGoogleSignInApiException( call sites (L12)
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """        private TextView signInWithGoogleView;
+        private LoginOrView loginOrView;
+        private RLottieImageView inboxImageView;"""
+        ],
+        """        private TextView signInWithGoogleView;
+        private LoginOrView loginOrView;
+        private FrameLayout bottomContainer;
+        private RLottieImageView inboxImageView;
+        private NotificationCenter.NotificationCenterDelegate colgramGoogleDelegate;""",
+        "LoginActivitySetupEmail promote bottomContainer and colgramGoogleDelegate fields",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            emailField.setInputType(EditorInfo.TYPE_CLASS_TEXT | EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+            emailField.setOnFocusChangeListener((v, hasFocus) -> emailOutlineView.animateSelection(hasFocus ? 1f : 0f));"""
+        ],
+        """            emailField.setInputType(EditorInfo.TYPE_CLASS_TEXT | EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+            if (Build.VERSION.SDK_INT >= 26) {
+                emailField.setAutofillHints(View.AUTOFILL_HINT_EMAIL_ADDRESS);
+                emailField.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
+            }
+            emailField.setOnFocusChangeListener((v, hasFocus) -> emailOutlineView.animateSelection(hasFocus ? 1f : 0f));""",
+        "LoginActivitySetupEmail add AUTOFILL_HINT_EMAIL_ADDRESS on emailField",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            FrameLayout bottomContainer = new FrameLayout(context);
+            bottomContainer.addView(signInWithGoogleView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 24));
+            bottomContainer.addView(loginOrView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 16, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 70));
+            loginOrView.setMeasureAfter(signInWithGoogleView);
+            addView(bottomContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            VerticalPositionAutoAnimator.attach(bottomContainer);
+
+            bottomContainer.setOnClickListener(view -> {
+                NotificationCenter.getGlobalInstance().addObserver(new NotificationCenter.NotificationCenterDelegate() {
+                    @Override
+                    public void didReceivedNotification(int id, int account, Object... args) {
+                        int request = (int) args[0];
+                        int result = (int) args[1];
+                        Intent data = (Intent) args[2];
+                        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.onActivityResultReceived);
+
+                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
                             try {
                                 googleAccount = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
                                 onNextPressed(null);
@@ -617,14 +830,29 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
                         .requestEmail()
                         .build());
                 googleClient.signOut().addOnCompleteListener(command -> {
-                    if (getParentActivity() == null || getParentActivity().isFinishing()) {""",
-        "LoginActivitySetupEmail show honest notice on Google Sign-In ApiException",
-    )
-    _patch_eol_variants(
-        eol_patch_fn,
-        login_act,
-        [
-            """                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
+                    if (getParentActivity() == null || getParentActivity().isFinishing()) {
+                        return;
+                    }
+                    getParentActivity().startActivityForResult(googleClient.getSignInIntent(), BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE);
+                });
+            });""",
+            """            FrameLayout bottomContainer = new FrameLayout(context);
+            bottomContainer.addView(signInWithGoogleView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 24));
+            bottomContainer.addView(loginOrView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 16, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 70));
+            loginOrView.setMeasureAfter(signInWithGoogleView);
+            addView(bottomContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            VerticalPositionAutoAnimator.attach(bottomContainer);
+
+            bottomContainer.setOnClickListener(view -> {
+                NotificationCenter.getGlobalInstance().addObserver(new NotificationCenter.NotificationCenterDelegate() {
+                    @Override
+                    public void didReceivedNotification(int id, int account, Object... args) {
+                        int request = (int) args[0];
+                        int result = (int) args[1];
+                        Intent data = (Intent) args[2];
+                        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.onActivityResultReceived);
+
+                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
                             try {
                                 googleAccount = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
                                 onNextPressed(null);
@@ -636,13 +864,213 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
                 }, NotificationCenter.onActivityResultReceived);
 
                 GoogleSignInClient googleClient = GoogleSignIn.getClient(getContext(), new GoogleSignInOptions.Builder()
-                                .requestIdToken(BuildVars.GOOGLE_AUTH_CLIENT_ID)
-                                .requestEmail()
-                                .build());
+                        .requestIdToken(BuildVars.GOOGLE_AUTH_CLIENT_ID)
+                        .requestEmail()
+                        .build());
                 googleClient.signOut().addOnCompleteListener(command -> {
-                    if (getParentActivity() == null) {"""
+                    if (getParentActivity() == null || getParentActivity().isFinishing()) {
+                        return;
+                    }
+                    getParentActivity().startActivityForResult(googleClient.getSignInIntent(), BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE);
+                });
+            });""",
         ],
-        """                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
+        """            bottomContainer = new FrameLayout(context);
+            bottomContainer.addView(signInWithGoogleView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 24));
+            bottomContainer.addView(loginOrView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 16, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 70));
+            loginOrView.setMeasureAfter(signInWithGoogleView);
+            addView(bottomContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            VerticalPositionAutoAnimator.attach(bottomContainer);
+
+            bottomContainer.setOnClickListener(view -> {
+                if (!ColgramLoginPayHelper.isOfficialGoogleSignInSupported()) {
+                    return;
+                }
+                if (colgramGoogleDelegate != null) {
+                    NotificationCenter.getGlobalInstance().removeObserver(colgramGoogleDelegate, NotificationCenter.onActivityResultReceived);
+                }
+                final NotificationCenter.NotificationCenterDelegate delegate = new NotificationCenter.NotificationCenterDelegate() {
+                    @Override
+                    public void didReceivedNotification(int id, int account, Object... args) {
+                        if (args == null || args.length < 3 || !(args[0] instanceof Integer)) {
+                            return;
+                        }
+                        int request = (int) args[0];
+                        if (request != BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
+                            return;
+                        }
+                        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.onActivityResultReceived);
+                        if (colgramGoogleDelegate == this) {
+                            colgramGoogleDelegate = null;
+                        }
+                        Intent data = (Intent) args[2];
+                        try {
+                            googleAccount = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
+                            onNextPressed(null);
+                        } catch (ApiException e) {
+                            FileLog.e(e);
+                            ColgramLoginPayHelper.onGoogleSignInApiException(LoginActivity.this, e, false);
+                        }
+                    }
+                };
+                colgramGoogleDelegate = delegate;
+                NotificationCenter.getGlobalInstance().addObserver(delegate, NotificationCenter.onActivityResultReceived);
+
+                GoogleSignInClient googleClient = GoogleSignIn.getClient(getContext(), new GoogleSignInOptions.Builder()
+                        .requestIdToken(BuildVars.GOOGLE_AUTH_CLIENT_ID)
+                        .requestEmail()
+                        .build());
+                googleClient.signOut().addOnCompleteListener(command -> {
+                    if (getParentActivity() == null || getParentActivity().isFinishing()) {
+                        NotificationCenter.getGlobalInstance().removeObserver(delegate, NotificationCenter.onActivityResultReceived);
+                        if (colgramGoogleDelegate == delegate) {
+                            colgramGoogleDelegate = null;
+                        }
+                        return;
+                    }
+                    try {
+                        getParentActivity().startActivityForResult(googleClient.getSignInIntent(), BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE);
+                    } catch (Throwable t) {
+                        NotificationCenter.getGlobalInstance().removeObserver(delegate, NotificationCenter.onActivityResultReceived);
+                        if (colgramGoogleDelegate == delegate) {
+                            colgramGoogleDelegate = null;
+                        }
+                        FileLog.e(t);
+                    }
+                });
+            });""",
+        "LoginActivitySetupEmail fix Google Sign-In observer leak and honor notice",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """        @Override
+        public void updateColors() {
+            titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            subtitleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText6));
+            emailField.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            subtitleView.setLinkTextColor(Theme.getColor(Theme.key_chat_messageLinkIn));
+            signInWithGoogleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
+            loginOrView.updateColors();
+
+            emailOutlineView.invalidate();
+        }"""
+        ],
+        """        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            if (colgramGoogleDelegate != null) {
+                NotificationCenter.getGlobalInstance().removeObserver(colgramGoogleDelegate, NotificationCenter.onActivityResultReceived);
+                colgramGoogleDelegate = null;
+            }
+        }
+
+        @Override
+        public void updateColors() {
+            titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            subtitleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText6));
+            emailField.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            subtitleView.setLinkTextColor(Theme.getColor(Theme.key_chat_messageLinkIn));
+            signInWithGoogleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
+            loginOrView.updateColors();
+
+            emailOutlineView.invalidate();
+        }""",
+        "LoginActivitySetupEmail detach colgramGoogleDelegate on detach",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            int v = params.getBoolean("googleSignInAllowed") && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices() ? VISIBLE : GONE;
+            loginOrView.setVisibility(v);
+            signInWithGoogleView.setVisibility(v);
+
+            showKeyboard(emailField);"""
+        ],
+        """            int v = params.getBoolean("googleSignInAllowed")
+                    && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices()
+                    && ColgramLoginPayHelper.isOfficialGoogleSignInSupported() ? VISIBLE : GONE;
+            loginOrView.setVisibility(v);
+            signInWithGoogleView.setVisibility(v);
+            signInWithGoogleView.setEnabled(v == VISIBLE);
+            signInWithGoogleView.setClickable(v == VISIBLE);
+            if (bottomContainer != null) {
+                bottomContainer.setVisibility(v);
+                bottomContainer.setEnabled(v == VISIBLE);
+                bottomContainer.setClickable(v == VISIBLE);
+            }
+
+            showKeyboard(emailField);""",
+        "LoginActivitySetupEmail hide Google Sign-In UI on non-official packages",
+    )
+
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """        private TextView wrongCodeView;
+        private LoginOrView loginOrView;
+        private RLottieImageView inboxImageView;"""
+        ],
+        """        private TextView wrongCodeView;
+        private LoginOrView loginOrView;
+        private FrameLayout bottomContainer;
+        private FrameLayout colgramGoogleBottomContainer;
+        private TextView colgramOpenMailView;
+        private RLottieImageView inboxImageView;
+        private NotificationCenter.NotificationCenterDelegate colgramGoogleDelegate;""",
+        "LoginActivityEmailCodeView declare open-mail, container, and observer fields",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            addView(codeFieldContainer, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 42, Gravity.CENTER_HORIZONTAL, 0, setup ? 48 : 32, 0, 0));"""
+        ],
+        """            addView(codeFieldContainer, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 42, Gravity.CENTER_HORIZONTAL, 0, setup ? 48 : 32, 0, 0));
+
+            colgramOpenMailView = new TextView(context);
+            colgramOpenMailView.setGravity(Gravity.CENTER);
+            colgramOpenMailView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+            colgramOpenMailView.setTypeface(AndroidUtilities.bold());
+            colgramOpenMailView.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(9), AndroidUtilities.dp(18), AndroidUtilities.dp(9));
+            boolean ruEmail = LocaleController.getInstance().getCurrentLocaleInfo() != null
+                    && "ru".equalsIgnoreCase(LocaleController.getInstance().getCurrentLocaleInfo().shortName);
+            colgramOpenMailView.setText(ruEmail ? "Открыть почту" : "Open Mail");
+            colgramOpenMailView.setOnClickListener(v -> {
+                if (getParentActivity() == null) {
+                    return;
+                }
+                try {
+                    Intent emailIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_EMAIL);
+                    emailIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getParentActivity().startActivity(emailIntent);
+                } catch (Throwable ignored) {
+                    boolean ruNow = LocaleController.getInstance().getCurrentLocaleInfo() != null
+                            && "ru".equalsIgnoreCase(LocaleController.getInstance().getCurrentLocaleInfo().shortName);
+                    ColgramUiKit.showNotice(LoginActivity.this, R.drawable.msg_info,
+                            ruNow ? "Почтовое приложение не найдено" : "No email app found", false);
+                }
+            });
+            addView(colgramOpenMailView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 0, 12, 0, 0));""",
+        "LoginActivityEmailCodeView add 1-tap Open Mail CTA",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            signInWithGoogleView.setOnClickListener(view -> {
+                NotificationCenter.getGlobalInstance().addObserver(new NotificationCenter.NotificationCenterDelegate() {
+                    @Override
+                    public void didReceivedNotification(int id, int account, Object... args) {
+                        int request = (int) args[0];
+                        int result = (int) args[1];
+                        Intent data = (Intent) args[2];
+                        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.onActivityResultReceived);
+
+                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
                             try {
                                 googleAccount = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
                                 onNextPressed(null);
@@ -659,8 +1087,204 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
                                 .requestEmail()
                                 .build());
                 googleClient.signOut().addOnCompleteListener(command -> {
-                    if (getParentActivity() == null) {""",
-        "LoginActivityEmailCodeView show honest notice on Google Sign-In ApiException",
+                    if (getParentActivity() == null) {
+                        return;
+                    }
+                    getParentActivity().startActivityForResult(googleClient.getSignInIntent(), BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE);
+                });
+            });""",
+            """            signInWithGoogleView.setOnClickListener(view -> {
+                NotificationCenter.getGlobalInstance().addObserver(new NotificationCenter.NotificationCenterDelegate() {
+                    @Override
+                    public void didReceivedNotification(int id, int account, Object... args) {
+                        int request = (int) args[0];
+                        int result = (int) args[1];
+                        Intent data = (Intent) args[2];
+                        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.onActivityResultReceived);
+
+                        if (request == BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
+                            try {
+                                googleAccount = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
+                                onNextPressed(null);
+                            } catch (ApiException e) {
+                                FileLog.e(e);
+                            }
+                        }
+                    }
+                }, NotificationCenter.onActivityResultReceived);
+
+                GoogleSignInClient googleClient = GoogleSignIn.getClient(getContext(), new GoogleSignInOptions.Builder()
+                                .requestIdToken(BuildVars.GOOGLE_AUTH_CLIENT_ID)
+                                .requestEmail()
+                                .build());
+                googleClient.signOut().addOnCompleteListener(command -> {
+                    if (getParentActivity() == null) {
+                        return;
+                    }
+                    getParentActivity().startActivityForResult(googleClient.getSignInIntent(), BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE);
+                });
+            });""",
+        ],
+        """            signInWithGoogleView.setOnClickListener(view -> {
+                if (!ColgramLoginPayHelper.isOfficialGoogleSignInSupported()) {
+                    return;
+                }
+                if (colgramGoogleDelegate != null) {
+                    NotificationCenter.getGlobalInstance().removeObserver(colgramGoogleDelegate, NotificationCenter.onActivityResultReceived);
+                }
+                final NotificationCenter.NotificationCenterDelegate delegate = new NotificationCenter.NotificationCenterDelegate() {
+                    @Override
+                    public void didReceivedNotification(int id, int account, Object... args) {
+                        if (args == null || args.length < 3 || !(args[0] instanceof Integer)) {
+                            return;
+                        }
+                        int request = (int) args[0];
+                        if (request != BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE) {
+                            return;
+                        }
+                        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.onActivityResultReceived);
+                        if (colgramGoogleDelegate == this) {
+                            colgramGoogleDelegate = null;
+                        }
+                        Intent data = (Intent) args[2];
+                        try {
+                            googleAccount = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
+                            onNextPressed(null);
+                        } catch (ApiException e) {
+                            FileLog.e(e);
+                            ColgramLoginPayHelper.onGoogleSignInApiException(LoginActivity.this, e, true);
+                        }
+                    }
+                };
+                colgramGoogleDelegate = delegate;
+                NotificationCenter.getGlobalInstance().addObserver(delegate, NotificationCenter.onActivityResultReceived);
+
+                GoogleSignInClient googleClient = GoogleSignIn.getClient(getContext(), new GoogleSignInOptions.Builder()
+                                .requestIdToken(BuildVars.GOOGLE_AUTH_CLIENT_ID)
+                                .requestEmail()
+                                .build());
+                googleClient.signOut().addOnCompleteListener(command -> {
+                    if (getParentActivity() == null || getParentActivity().isFinishing()) {
+                        NotificationCenter.getGlobalInstance().removeObserver(delegate, NotificationCenter.onActivityResultReceived);
+                        if (colgramGoogleDelegate == delegate) {
+                            colgramGoogleDelegate = null;
+                        }
+                        return;
+                    }
+                    try {
+                        getParentActivity().startActivityForResult(googleClient.getSignInIntent(), BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE);
+                    } catch (Throwable t) {
+                        NotificationCenter.getGlobalInstance().removeObserver(delegate, NotificationCenter.onActivityResultReceived);
+                        if (colgramGoogleDelegate == delegate) {
+                            colgramGoogleDelegate = null;
+                        }
+                        FileLog.e(t);
+                    }
+                });
+            });""",
+        "LoginActivityEmailCodeView fix Google Sign-In observer leak and honor notice",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            FrameLayout bottomContainer = new FrameLayout(context);
+            if (setup) {
+                bottomContainer.addView(errorViewSwitcher, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM, 0, 0, 0, 32));
+            } else {
+                bottomContainer.addView(errorViewSwitcher, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+                bottomContainer.addView(cantAccessEmailFrameLayout, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+                bottomContainer.addView(loginOrView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 16, Gravity.CENTER, 0, 0, 0, 16));
+                bottomContainer.addView(signInWithGoogleView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM, 0, 0, 0, 16));
+            }
+            addView(bottomContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));"""
+        ],
+        """            bottomContainer = new FrameLayout(context);
+            if (setup) {
+                bottomContainer.addView(errorViewSwitcher, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM, 0, 0, 0, 32));
+            } else {
+                bottomContainer.addView(errorViewSwitcher, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+                bottomContainer.addView(cantAccessEmailFrameLayout, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+                colgramGoogleBottomContainer = new FrameLayout(context);
+                colgramGoogleBottomContainer.addView(loginOrView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 16, Gravity.CENTER, 0, 0, 0, 16));
+                colgramGoogleBottomContainer.addView(signInWithGoogleView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM, 0, 0, 0, 16));
+                bottomContainer.addView(colgramGoogleBottomContainer, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+            }
+            addView(bottomContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));""",
+        "LoginActivityEmailCodeView isolate Google Sign-In container inside bottomContainer",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            wrongCodeView.setTextColor(Theme.getColor(Theme.key_text_RedBold));
+
+            codeFieldContainer.invalidate();"""
+        ],
+        """            wrongCodeView.setTextColor(Theme.getColor(Theme.key_text_RedBold));
+            if (colgramOpenMailView != null) {
+                ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+                colgramOpenMailView.setTextColor(pal.accentPrimary);
+                ColgramMenuChrome.attachTactileFeedback(
+                        colgramOpenMailView,
+                        ColgramUiKit.PILL_RADIUS_DP,
+                        ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x26 : 0x14),
+                        ColgramUiKit.withAlpha(pal.accentPrimary, 0x48),
+                        ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x36 : 0x22)
+                );
+            }
+
+            codeFieldContainer.invalidate();""",
+        "LoginActivityEmailCodeView.updateColors theme Open Mail pill",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            removeCallbacks(errorColorTimeout);
+            removeCallbacks(resendCodeTimeout);
+        }"""
+        ],
+        """        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            removeCallbacks(errorColorTimeout);
+            removeCallbacks(resendCodeTimeout);
+            if (colgramGoogleDelegate != null) {
+                NotificationCenter.getGlobalInstance().removeObserver(colgramGoogleDelegate, NotificationCenter.onActivityResultReceived);
+                colgramGoogleDelegate = null;
+            }
+        }""",
+        "LoginActivityEmailCodeView detach colgramGoogleDelegate on detach",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """            int v = params.getBoolean("googleSignInAllowed") && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices() ? VISIBLE : GONE;
+            loginOrView.setVisibility(v);
+            signInWithGoogleView.setVisibility(v);
+
+            showKeyboard(codeFieldContainer.codeField[0]);"""
+        ],
+        """            int v = params.getBoolean("googleSignInAllowed")
+                    && PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices()
+                    && ColgramLoginPayHelper.isOfficialGoogleSignInSupported() ? VISIBLE : GONE;
+            loginOrView.setVisibility(v);
+            signInWithGoogleView.setVisibility(v);
+            signInWithGoogleView.setEnabled(v == VISIBLE);
+            signInWithGoogleView.setClickable(v == VISIBLE);
+            if (colgramGoogleBottomContainer != null) {
+                colgramGoogleBottomContainer.setVisibility(v);
+                colgramGoogleBottomContainer.setEnabled(v == VISIBLE);
+                colgramGoogleBottomContainer.setClickable(v == VISIBLE);
+            }
+
+            showKeyboard(codeFieldContainer.codeField[0]);""",
+        "LoginActivityEmailCodeView hide Google Sign-In UI on non-official packages",
     )
 
 

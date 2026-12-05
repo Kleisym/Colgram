@@ -50,6 +50,7 @@ public final class ColgramAeroStyler {
         public final int textPrimary;
         public final int textSecondary;
         public final int accentPrimary;
+        public final int onAccentPrimary;
         public final int accentSecondary;
         public final int accentSoft;
         public final int semanticEmerald;
@@ -61,7 +62,7 @@ public final class ColgramAeroStyler {
                 boolean dark, boolean cyber,
                 int sheetBgTop, int sheetBgBottom, int cardSurface, int cardElevated,
                 int inputSurface, int chipSurface, int borderSubtle, int borderAccent,
-                int textPrimary, int textSecondary, int accentPrimary, int accentSecondary, int accentSoft,
+                int textPrimary, int textSecondary, int accentPrimary, int onAccentPrimary, int accentSecondary, int accentSoft,
                 int semanticEmerald, int semanticAmber, int semanticCyan, int semanticCrimson
         ) {
             this.dark = dark;
@@ -77,6 +78,7 @@ public final class ColgramAeroStyler {
             this.textPrimary = textPrimary;
             this.textSecondary = textSecondary;
             this.accentPrimary = accentPrimary;
+            this.onAccentPrimary = onAccentPrimary;
             this.accentSecondary = accentSecondary;
             this.accentSoft = accentSoft;
             this.semanticEmerald = semanticEmerald;
@@ -197,12 +199,13 @@ public final class ColgramAeroStyler {
                     semanticCyan, cardSurface, 0xFF7DD3FC, 0xFF0369A1, 4.5);
             semanticCrimson = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
                     semanticCrimson, cardSurface, 0xFFFF8290, 0xFFBE123C, 4.5);
+            int onAccentPrimary = org.colgram.core.ColgramThemePolicy.contrastInkOn(accentPrimary);
 
             return new Palette(
                     dark, cyber,
                     sheetBgTop, sheetBgBottom, cardSurface, cardElevated,
                     inputSurface, chipSurface, borderSubtle, borderAccent,
-                    textPrimary, textSecondary, accentPrimary, accentSecondary, accentSoft,
+                    textPrimary, textSecondary, accentPrimary, onAccentPrimary, accentSecondary, accentSoft,
                     semanticEmerald, semanticAmber, semanticCyan, semanticCrimson
             );
         }

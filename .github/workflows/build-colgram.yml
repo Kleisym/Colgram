@@ -179,7 +179,7 @@ jobs:
           python3 scripts/verify-privacy.py --strict colgram-core
           python3 scripts/verify-privacy.py --strict scripts
           python3 scripts/colgram-check.py --syntax --core --all-templates
-          PYTHONPATH=scripts python3 -m unittest scripts/test_cg19_ci_speed.py scripts/test_update_upstream.py scripts/test_startup_resources.py scripts/test_ai_and_fx_patches.py scripts/test_custom_ui_contracts.py
+          PYTHONPATH=scripts python3 -m unittest scripts/test_cg19_ci_speed.py scripts/test_update_upstream.py scripts/test_startup_resources.py scripts/test_ai_and_fx_patches.py scripts/test_custom_ui_contracts.py scripts/test_cg20_storage_updater_contracts.py
 
       - name: Run Host JVM Verification
         run: |
@@ -664,6 +664,7 @@ jobs:
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$ZIPALIGN" -f -P 16 4 "$APK" /tmp/colgram-koliti-aligned.apk
           rm -f "$APK"
+          python3 scripts/align_gguf_apk.py /tmp/colgram-koliti-aligned.apk
           "$ZIPALIGN" -c -P 16 4 /tmp/colgram-koliti-aligned.apk
           KOLITI_OUT="Colgram-${UPSTREAM_TAG}-Koliti.apk"
           "$APKSIGNER" sign --ks colgram.keystore \
@@ -673,6 +674,7 @@ jobs:
             --ks-key-alias "$KEY_ALIAS" \
             --out "$KOLITI_OUT" /tmp/colgram-koliti-aligned.apk
           "$ZIPALIGN" -c -P 16 4 "$KOLITI_OUT"
+          python3 scripts/align_gguf_apk.py --check "$KOLITI_OUT"
           EXPECTED="3c5326960d586b6906a7ab09f7f3039f2385c0c5f8190527614569169e132d41"
           ACTUAL=$("$APKSIGNER" verify --print-certs "$KOLITI_OUT" | grep -a "certificate SHA-256 digest" | awk '{print $NF}')
           if [ "$ACTUAL" != "$EXPECTED" ]; then

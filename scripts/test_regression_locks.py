@@ -1328,5 +1328,131 @@ class Cg19FixLocksTest(unittest.TestCase):
         self.assertIn("ndk.debugSymbolLevel = 'NONE'", _read(SCRIPTS / "apply-patches.py"))
 
 
+class Cg20FixLocksTest(unittest.TestCase):
+    """Permanent regression locks across all 4 CG20 workstreams (append-only)."""
+
+    def test_workstream_a_cg20_bypass_proxy_and_vpn_transition_locks(self):
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "enum Reachability { UNKNOWN, DIRECT, VIA_LOCAL_BYPASS, DEAD }",
+            "private static String httpGet(",
+            "private static String httpGetL3Fast(",
+            "lastThirdPartyVpnActive",
+            "ColgramLocalTcpFront",
+            "VIA_LOCAL_BYPASS",
+        ):
+            self.assertIn(sym, pm, sym)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "PROXY_HOP_BYPASS_METHOD",
+            "clearStaleL3WhitelistIfRecovered()",
+            "invalidateOverlayVpnCache()",
+            "isEligibleForL3RelayCascade(String targetHost, int targetPort, boolean isProxyHop)",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        ltf = _read(CORE / "ColgramLocalTcpFront.java")
+        self.assertIn("boolean viaLocalBypass", ltf)
+
+        vpn_path = ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java"
+        vpn = _read(vpn_path)
+        on_revoke = _extract_method(vpn, "public void onRevoke()")
+        self.assertIn("setActiveSystemDpiVpn", on_revoke)
+
+    def test_workstream_b_cg20_storage_zerocopy_ota_and_upstream_locks(self):
+        cpp = _read(ROOT / "vendor/colgram-llama/cpp/colgram_llama_jni.cpp")
+        for sym in (
+            "Java_org_colgram_core_ColgramNativeLlama_nativeInitFromFd",
+            "llama_model_load_from_file_ptr(g_model_fp",
+            "fseeko(",
+        ):
+            self.assertIn(sym, cpp, sym)
+
+        nl = _read(CORE / "ColgramNativeLlama.java")
+        self.assertIn("nativeInitFromFd(", nl)
+
+        self.assertTrue((SCRIPTS / "align_gguf_apk.py").is_file())
+        self.assertIn("scripts/align_gguf_apk.py", _read(ROOT / ".github/workflows/build-colgram.yml"))
+        self.assertIn("align_gguf_apk.py", _read(SCRIPTS / "build-apk.ps1"))
+
+        voice = _read(CORE / "ColgramKolitiVoice.java")
+        self.assertIn(".newInstance(am, cfg)", voice)
+        self.assertIn("com.k2fsa.sherpa.onnx.OfflineTts", voice)
+        self.assertIn("com.k2fsa.sherpa.onnx.OnlineRecognizer", voice)
+
+        pinned = _read(CORE / "ColgramPinnedConnection.java")
+        self.assertIn("copy.setInstanceFollowRedirects(false);", pinned)
+
+        http = _read(CORE / "ColgramHttp.java")
+        self.assertIn("openConnectedBinaryStream(", http)
+
+        updater = _read(CORE / "ColgramUpdater.java")
+        self.assertIn("public static boolean isDownloadActive()", updater)
+        self.assertIn("public static boolean resumePendingInstallIfAllowed(", updater)
+
+        up_patches = _read(SCRIPTS / "updater_patches.py")
+        self.assertIn("def apply(", up_patches)
+        self.assertTrue((ROOT / ".github/workflows/upstream-check.yml").is_file())
+
+    def test_workstream_c_cg20_qr_auth_and_gmail_sms_locks(self):
+        qr_pol = _read(CORE / "ColgramQrAuthPolicy.java")
+        self.assertIn("computeNextRefreshDelayMs(", qr_pol)
+
+        qr_sheet = _read(TEMPLATES / "ColgramQRLoginBottomSheet.java")
+        for sym in (
+            "computeNextRefreshDelayMs(",
+            "except_ids",
+            "migrate.dc_id",
+            "cancelRefresh()",
+            "Utilities.stageQueue",
+            '"Обновить QR"',
+        ):
+            self.assertIn(sym, qr_sheet, sym)
+
+        qr_patches = _read(SCRIPTS / "qr_login_patches.py")
+        for sym in ("TL_updateShort", "TL_updates", "TL_updatesCombined"):
+            self.assertIn(sym, qr_patches, sym)
+
+        pay_helper = _read(TEMPLATES / "ColgramLoginPayHelper.java")
+        self.assertIn("public static boolean isOfficialGoogleSignInSupported()", pay_helper)
+        self.assertIn('"Перезапустить и применить"', pay_helper)
+
+        signup = _read(SCRIPTS / "signup_hardening_patches.py")
+        self.assertIn("proxyButtonView", signup)
+        self.assertIn("signInWithGoogleView", signup)
+
+    def test_workstream_d_cg20_bottom_bar_and_apply_wiring_locks(self):
+        bb_pol = _read(CORE / "ColgramBottomBarPolicy.java")
+        for sym in ("classifyNativeTab(", "computeProjection(", "computeAdaptiveDockWidthPx("):
+            self.assertIn(sym, bb_pol, sym)
+
+        bb_ctrl = _read(TEMPLATES / "ColgramBottomBarController.java")
+        self.assertIn("class ColgramBottomBarController", bb_ctrl)
+
+        bb_patches = _read(SCRIPTS / "bottom_bar_patches.py")
+        for sym in (
+            "def apply(",
+            'ColgramBottomBarConfig.isNativeTabEnabled("settings")',
+            "0.99f",
+        ):
+            self.assertIn(sym, bb_patches, sym)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        self.assertIn("infiniteStorageRow", csa)
+        self.assertNotIn("unlimitedMemoryRow", csa)
+        self.assertIn("ColgramMenuChrome.styleActionBar(actionBar);", csa)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        for sym in (
+            "qr_login_patches",
+            "bottom_bar_patches",
+            "updater_patches",
+            "set_ui_polish_eol_patch_fn",
+            "inject_ui_polish_patches(target_repo)",
+        ):
+            self.assertIn(sym, ap, sym)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,172 @@
+name: Upstream Telegram Check
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      create_pr:
+        description: 'Open or update bump PR if dry-run patches pass cleanly'
+        required: false
+        default: 'true'
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  check-upstream:
+    name: Check DrKLO/Telegram & Dry-Run Patches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Colgram
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Query Upstream Release & Run Local Patch Check
+        id: check
+        run: |
+          set -euo pipefail
+          python3 scripts/update_upstream.py --json --markdown-out /tmp/upstream_report.md > /tmp/upstream_report.json
+          cat /tmp/upstream_report.json
+          UPDATE_AVAILABLE=$(python3 - <<'PY'
+          import json
+          r = json.load(open('/tmp/upstream_report.json', encoding='utf-8'))
+          print('true' if r.get('update_available') else 'false')
+          PY
+          )
+          REMOTE_TAG=$(python3 - <<'PY'
+          import json
+          r = json.load(open('/tmp/upstream_report.json', encoding='utf-8'))
+          print(r.get('remote_tag') or '')
+          PY
+          )
+          REMOTE_SHA=$(python3 - <<'PY'
+          import json
+          r = json.load(open('/tmp/upstream_report.json', encoding='utf-8'))
+          print(r.get('remote_commit') or '')
+          PY
+          )
+          LOCAL_VER=$(python3 - <<'PY'
+          import json
+          r = json.load(open('/tmp/upstream_report.json', encoding='utf-8'))
+          print(r.get('local_version') or 'unknown')
+          PY
+          )
+          echo "update_available=${UPDATE_AVAILABLE}" >> "$GITHUB_OUTPUT"
+          echo "remote_tag=${REMOTE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "remote_sha=${REMOTE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "local_version=${LOCAL_VER}" >> "$GITHUB_OUTPUT"
+          cat /tmp/upstream_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dry-Run Colgram Patches Against Newer Upstream Tag
+        id: dryrun
+        if: steps.check.outputs.update_available == 'true' && steps.check.outputs.remote_tag != ''
+        run: |
+          set -uo pipefail
+          TAG="${{ steps.check.outputs.remote_tag }}"
+          DRY_DIR="/tmp/upstream-dry-run"
+          rm -rf "$DRY_DIR"
+          git clone --depth 1 --branch "$TAG" https://github.com/DrKLO/Telegram.git "$DRY_DIR"
+          DRY_SHA=$(git -C "$DRY_DIR" rev-parse HEAD)
+          echo "resolved_sha=${DRY_SHA}" >> "$GITHUB_OUTPUT"
+          set +e
+          python3 scripts/apply-patches.py "$DRY_DIR" --koliti > /tmp/dryrun_apply.log 2>&1
+          APPLY_RC=$?
+          python3 scripts/verify-privacy.py --strict "$DRY_DIR/colgram-core" >> /tmp/dryrun_apply.log 2>&1
+          PRIV_RC=$?
+          set -e
+          if [ "$APPLY_RC" -eq 0 ] && [ "$PRIV_RC" -eq 0 ]; then
+            echo "dry_run_ok=true" >> "$GITHUB_OUTPUT"
+            echo "Dry-run patch & privacy status: PASS" >> /tmp/upstream_report.md
+          else
+            echo "dry_run_ok=false" >> "$GITHUB_OUTPUT"
+            echo "Dry-run patch status: NEEDS REBASE (apply_rc=$APPLY_RC, privacy_rc=$PRIV_RC)" >> /tmp/upstream_report.md
+          fi
+          tail -n 60 /tmp/dryrun_apply.log >> /tmp/dryrun_report_tail.txt || true
+
+      - name: Open or Update Upstream Tracking Issue
+        if: steps.check.outputs.update_available == 'true' && steps.check.outputs.remote_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.check.outputs.remote_tag }}"
+          LOCAL="${{ steps.check.outputs.local_version }}"
+          SHA="${{ steps.dryrun.outputs.resolved_sha || steps.check.outputs.remote_sha }}"
+          DRY_OK="${{ steps.dryrun.outputs.dry_run_ok || 'false' }}"
+          TITLE="[Upstream] DrKLO/Telegram ${TAG} available (base ${LOCAL})"
+          {
+            echo "## Upstream Telegram Update Detected"
+            echo ""
+            echo "- **Current pinned base:** \`${LOCAL}\`"
+            echo "- **Latest upstream tag:** \`${TAG}\` (\`${SHA:-unknown}\`)"
+            echo "- **Patch dry-run (\`apply-patches.py --koliti\`):** \`${DRY_OK}\`"
+            echo ""
+            echo "### Build Command"
+            echo "\`\`\`bash"
+            echo "gh workflow run build-colgram.yml -f telegram_version=${TAG}"
+            echo "\`\`\`"
+            if [ -f /tmp/dryrun_report_tail.txt ]; then
+              echo ""
+              echo "<details><summary>Dry-run log tail</summary>"
+              echo ""
+              echo "\`\`\`text"
+              cat /tmp/dryrun_report_tail.txt
+              echo "\`\`\`"
+              echo "</details>"
+            fi
+          } > /tmp/issue_body.md
+
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "[Upstream] DrKLO/Telegram in:title" --json number,title --jq '.[0].number // empty' || true)
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/issue_body.md || true
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/issue_body.md || true
+          fi
+
+      - name: Open Automated Upstream Bump PR (When Dry-Run Clean)
+        if: inputs.create_pr != 'false' && steps.check.outputs.update_available == 'true' && steps.dryrun.outputs.dry_run_ok == 'true' && steps.dryrun.outputs.resolved_sha != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.check.outputs.remote_tag }}"
+          SHA="${{ steps.dryrun.outputs.resolved_sha }}"
+          BRANCH="chore/upstream-${TAG}"
+          python3 - "$TAG" "$SHA" <<'PY'
+          import json, re, sys
+          tag, sha = sys.argv[1], sys.argv[2]
+          m = re.search(r"(\d+(?:\.\d+)+)", tag)
+          ver = m.group(1) if m else tag
+          cfg_path = "config/telegram-native.json"
+          data = json.load(open(cfg_path, encoding="utf-8"))
+          data["telegram_version"] = ver
+          data["telegram_commit"] = sha
+          with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+          if git diff --quiet config/telegram-native.json; then
+            echo "config/telegram-native.json already matches ${TAG}"
+            exit 0
+          fi
+          git config user.name "colgram-upstream-bot"
+          git config user.email "colgram-upstream-bot@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add config/telegram-native.json
+          git commit -m "chore(upstream): bump pinned base to ${TAG}"
+          git push --force-with-lease origin "$BRANCH" || exit 0
+          EXISTING_PR=$(gh pr list --repo "${{ github.repository }}" --head "$BRANCH" --state open --json number --jq '.[0].number // empty' || true)
+          if [ -z "$EXISTING_PR" ]; then
+            gh pr create --repo "${{ github.repository }}" \
+              --title "chore(upstream): update Telegram base to ${TAG}" \
+              --body "Automated upstream bump verified via \`apply-patches.py --koliti\` dry-run on \`${TAG}\` (\`${SHA}\`)." \
+              --head "$BRANCH" || true
+          fi

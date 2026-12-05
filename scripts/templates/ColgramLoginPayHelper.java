@@ -2,6 +2,7 @@ package org.telegram.ui;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.PorterDuff;
 import android.text.TextUtils;
@@ -19,18 +20,22 @@ import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramDohResolver;
 import org.colgram.core.ColgramDpiBypass;
 import org.colgram.core.ColgramProxyManager;
+import org.colgram.core.ColgramQrAuthPolicy;
 import org.colgram.core.ColgramSessionHygiene;
+import org.colgram.core.ColgramWarpTunnel;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
+import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.Components.LayoutHelper;
 
 /**
  * ColgramLoginPayHelper — Honest pre-login egress guidance, LoginPayView escape hatches,
- * and Google Sign-In failure fallback for sideloaded builds.
+ * official-package Google Sign-In gating, and live-vs-restart Cloak feedback.
  *
  * Strictly zero AI module references and no Android Toast popups so all
  * build variants compile identically.
@@ -95,6 +100,20 @@ public final class ColgramLoginPayHelper {
         return info != null && "ru".equalsIgnoreCase(info.shortName);
     }
 
+    /**
+     * Google Sign-In OAuth client ID is bound to official Telegram's package + signing key.
+     * Sideloaded / fork packages always fail with DEVELOPER_ERROR (10).
+     */
+    public static boolean isOfficialGoogleSignInSupported() {
+        try {
+            Context appCtx = ApplicationLoader.applicationContext;
+            String pkg = appCtx != null ? appCtx.getPackageName() : "";
+            return ColgramQrAuthPolicy.isOfficialGoogleSignInPackage(pkg);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Returns true when current pre-login traffic egresses via scraped L3 relay, WARP, or remote user proxy. */
     public static boolean isForeignProxyEgressActive() {
         ColgramSessionHygiene.EgressMode mode = ColgramSessionHygiene.getActiveEgressMode();
@@ -124,15 +143,15 @@ public final class ColgramLoginPayHelper {
     private static String describeForeignEgress(boolean ru) {
         ColgramSessionHygiene.EgressMode mode = ColgramSessionHygiene.getActiveEgressMode();
         if (mode == ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY || ColgramDpiBypass.isL3RelayCascadeActive()) {
-            return ru ? "Трафик идёт через L3-релей" : "Routed via L3 relay";
+            return ru ? "Внимание: трафик идёт через L3-релей" : "Warning: routed via public L3 relay";
         }
         if (mode == ColgramSessionHygiene.EgressMode.WARP_VPN || ColgramConfig.isWarpEnabled()) {
-            return ru ? "Включён WARP VPN" : "WARP VPN is active";
+            return ru ? "Внимание: включён WARP VPN" : "Warning: WARP VPN is active";
         }
-        return ru ? "Включён внешний прокси" : "External proxy is active";
+        return ru ? "Внимание: активен публичный/внешний прокси" : "Warning: public/external proxy is active";
     }
 
-    /** Creates the non-blocking foreign-proxy warning banner mounted inside PhoneView. */
+    /** Creates the non-blocking foreign-proxy warning banner mounted inside PhoneView with 1-tap local DPI switch. */
     public static View createPhoneEgressBanner(final LoginActivity activity) {
         final Context ctx = activity.getParentActivity() != null ? activity.getParentActivity() : activity.getContext();
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
@@ -176,17 +195,68 @@ public final class ColgramLoginPayHelper {
 
         TextView actionView = ColgramUiKit.makePillChip(
                 ctx,
-                isRu() ? "Маршрут" : "Route",
+                isRu() ? "Локальный DPI" : "Local DPI",
                 ColgramUiKit.withAlpha(pal.semanticAmber, pal.dark ? 0x2A : 0x18),
                 pal.semanticAmber,
                 ColgramUiKit.withAlpha(pal.semanticAmber, 0x55)
         );
+        actionView.setPadding(ColgramUiKit.dp(10), ColgramUiKit.dp(6), ColgramUiKit.dp(10), ColgramUiKit.dp(6));
         container.addView(actionView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
 
         container.setTag(R.id.object_tag, new EgressBannerRefs(container, titleView, subtitleView, actionView));
         container.setOnClickListener(v -> openProxySettings(activity));
+        actionView.setOnClickListener(v -> switchToLocalDpiDirect(activity, container));
         updatePhoneEgressBanner(container);
         return container;
+    }
+
+    /** Switches away from PINNED_L3_RELAY / public proxy / WARP to local DPI direct in 1 tap. */
+    private static void switchToLocalDpiDirect(final LoginActivity activity, final View bannerView) {
+        final Context appCtx = ApplicationLoader.applicationContext != null
+                ? ApplicationLoader.applicationContext
+                : (activity != null ? activity.getParentActivity() : null);
+
+        if (ColgramConfig.isWarpEnabled()) {
+            ColgramConfig.setWarpEnabled(false);
+            ColgramWarpTunnel.cancelPendingStart();
+            if (appCtx != null) {
+                Utilities.globalQueue.postRunnable(() -> {
+                    try {
+                        ColgramWarpTunnel.bringDown(appCtx);
+                    } catch (Throwable ignored) {}
+                });
+            }
+        }
+
+        try {
+            ColgramProxyManager.onStockProxyToggle(false);
+        } catch (Throwable ignored) {}
+
+        if (ColgramDpiBypass.isL3RelayCascadeActive()
+                || ColgramSessionHygiene.getActiveEgressMode() == ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY) {
+            try {
+                ColgramDpiBypass.resetL3WhitelistCache();
+                ColgramDpiBypass.closeAllActiveSessions();
+                if (appCtx != null) {
+                    ColgramProxyManager.ensureLocalBaseRoute(appCtx);
+                }
+                ColgramProxyManager.notifyProxySettingsChanged();
+            } catch (Throwable ignored) {}
+        }
+
+        try {
+            int acct = activity != null ? activity.getCurrentAccount() : UserConfig.selectedAccount;
+            ConnectionsManager.getInstance(acct).checkConnection();
+        } catch (Throwable ignored) {}
+
+        updatePhoneEgressBanner(bannerView);
+        boolean ru = isRu();
+        ColgramUiKit.showNotice(
+                activity,
+                R.drawable.msg_check_s,
+                ru ? "Включён локальный DPI-маршрут" : "Switched to local DPI direct route",
+                false
+        );
     }
 
     /** Refreshes PhoneView's foreign-proxy banner visibility and theme colors. */
@@ -212,17 +282,18 @@ public final class ColgramLoginPayHelper {
         refs.titleView.setText(describeForeignEgress(ru));
         refs.titleView.setTextColor(pal.textPrimary);
         refs.subtitleView.setText(ru
-                ? "Зарубежный IP повышает риск платы за SMS (SMS Fee) и антифрода при регистрации +7."
-                : "Foreign proxy IP increases Telegram SMS-Fee and anti-fraud risk during new signup.");
+                ? "Зарубежный IP до auth.sendCode вызывает плату за SMS (SMS Fee) и антифрод. Нажмите «Локальный DPI» для прямого обхода."
+                : "Foreign IP before auth.sendCode triggers SMS Fee and anti-fraud. Tap 'Local DPI' to switch to local direct bypass.");
         refs.subtitleView.setTextColor(pal.textSecondary);
-        refs.actionView.setText(ru ? "Маршрут" : "Route");
+        refs.actionView.setText(ru ? "Локальный DPI" : "Local DPI");
         refs.actionView.setTextColor(pal.semanticAmber);
-        refs.actionView.setBackground(ColgramUiKit.makeRoundedBg(
-                ColgramUiKit.withAlpha(pal.semanticAmber, pal.dark ? 0x2A : 0x18),
+        ColgramMenuChrome.attachTactileFeedback(
+                refs.actionView,
                 ColgramUiKit.PILL_RADIUS_DP,
+                ColgramUiKit.withAlpha(pal.semanticAmber, pal.dark ? 0x2A : 0x18),
                 ColgramUiKit.withAlpha(pal.semanticAmber, 0x55),
-                1f
-        ));
+                ColgramUiKit.withAlpha(pal.semanticAmber, pal.dark ? 0x44 : 0x2A)
+        );
     }
 
     /** Builds the honest escape-hatch card with 4 1-tap actions on LoginPayView (VIEW_PAY). */
@@ -358,11 +429,16 @@ public final class ColgramLoginPayHelper {
         }
 
         boolean cloakOrAnon = ColgramConfig.isCloakEnabled() || ColgramConfig.isMaxAnonymityEnabled();
+        boolean restartPending = ConnectionsManager.colgramIsDeviceIdentityRestartPending();
         refs.cloakTitleView.setText(ru ? "Временно отключить Cloak" : "Temporarily disable Cloak");
         if (cloakOrAnon) {
             refs.cloakSubView.setText(ru
                     ? "Отключить маскировку модели и повторить вход с реальным устройством"
                     : "Disable device masking and retry with real device identity");
+        } else if (restartPending) {
+            refs.cloakSubView.setText(ru
+                    ? "Cloak отключён — требуется перезапуск приложения для применения"
+                    : "Cloak disabled — restart app to apply real device identity");
         } else {
             refs.cloakSubView.setText(ru
                     ? "Cloak уже отключён — используется реальное устройство"
@@ -485,7 +561,8 @@ public final class ColgramLoginPayHelper {
     private static void handleDisableCloakAction(final LoginActivity activity, final Runnable onStateChanged) {
         boolean ru = isRu();
         boolean cloakOrAnon = ColgramConfig.isCloakEnabled() || ColgramConfig.isMaxAnonymityEnabled();
-        if (!cloakOrAnon) {
+        boolean restartAlreadyPending = ConnectionsManager.colgramIsDeviceIdentityRestartPending();
+        if (!cloakOrAnon && !restartAlreadyPending) {
             ColgramUiKit.showNotice(
                     activity,
                     R.drawable.msg_secret,
@@ -498,13 +575,42 @@ public final class ColgramLoginPayHelper {
         if (ColgramConfig.isMaxAnonymityEnabled()) {
             ColgramConfig.setMaxAnonymityEnabled(false);
         }
-        ColgramConfig.setCloakEnabled(false);
-        ConnectionsManager.colgramReloadDeviceIdentity();
+        if (ColgramConfig.isCloakEnabled()) {
+            ColgramConfig.setCloakEnabled(false);
+        }
+        boolean appliedLive = ConnectionsManager.colgramReloadDeviceIdentity();
         if (onStateChanged != null) {
             try {
                 onStateChanged.run();
             } catch (Throwable ignored) {
             }
+        }
+        if (!appliedLive || ConnectionsManager.colgramIsDeviceIdentityRestartPending()) {
+            Activity act = activity != null ? activity.getParentActivity() : null;
+            if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                ColgramUiKit.showConfirmSheet(
+                        act,
+                        activity.getResourceProvider(),
+                        R.drawable.msg_secret,
+                        ru ? "Нужен перезапуск для применения" : "Restart required to apply",
+                        ru
+                                ? "Встроенная библиотека не может изменить device_model на лету. Перезапустите Colgram, чтобы initConnection отправил реальное устройство до входа."
+                                : "Prebuilt native library cannot reload device_model live. Restart Colgram so initConnection sends your real device identity before sign-in.",
+                        ru ? "Перезапустить и применить" : "Restart & Apply",
+                        false,
+                        () -> restartApplicationCleanly(act),
+                        LocaleController.getString(R.string.Cancel),
+                        null
+                );
+            } else {
+                ColgramUiKit.showNotice(
+                        activity,
+                        R.drawable.msg_secret,
+                        ru ? "Cloak выключен — перезапустите Colgram" : "Cloak disabled — restart Colgram to apply",
+                        false
+                );
+            }
+            return;
         }
         ColgramUiKit.showNotice(
                 activity,
@@ -513,6 +619,26 @@ public final class ColgramLoginPayHelper {
                 false
         );
         activity.onBackPressed(true);
+    }
+
+    private static void restartApplicationCleanly(Activity activity) {
+        if (activity == null) {
+            return;
+        }
+        try {
+            Intent launchIntent = activity.getPackageManager().getLaunchIntentForPackage(activity.getPackageName());
+            if (launchIntent != null && launchIntent.getComponent() != null) {
+                Intent restart = Intent.makeRestartActivityTask(launchIntent.getComponent());
+                restart.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                activity.startActivity(restart);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            activity.finishAffinity();
+        } catch (Throwable ignored) {}
+        try {
+            android.os.Process.killProcess(android.os.Process.myPid());
+        } catch (Throwable ignored) {}
     }
 
     private static void openProxySettings(LoginActivity activity) {

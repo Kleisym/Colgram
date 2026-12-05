@@ -1,7 +1,11 @@
 package org.colgram.core;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -14,25 +18,65 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * ColgramUpdater — In-app OTA & upstream Telegram update checker.
  * Checks GitHub Releases via ColgramHttp (with proxy/relay support), verifies semantic versions,
- * ABI-matching APKs, and optional SHA-256 digests, downloads strictly via active Colgram
- * transport/proxy, and safely launches PackageInstaller.
+ * ABI/edition-matching APKs, and per-asset SHA-256 digests, downloads resumably strictly through
+ * ColgramHttp bypass routes into {@code colgram_ota}, and launches PackageInstaller cleanly.
  */
 public class ColgramUpdater {
 
     private static final String UPSTREAM_REPO = "DrKLO/Telegram";
+    private static final String PREFS_NAME = "colgram_updater_prefs";
+    private static final String KEY_PENDING_APK_PATH = "pending_install_apk_path";
+    private static final String KEY_PENDING_APK_SHA256 = "pending_install_sha256";
+    private static final String KEY_PENDING_APK_TS = "pending_install_ts";
+    private static final String OTA_DIR_NAME = "colgram_ota";
+    private static final String OTA_CHANNEL_ID = "colgram_ota_updates";
+    private static final int OTA_NOTIFICATION_ID = 49107;
+    private static final int MAX_OTA_ATTEMPTS = 5;
+    private static final int BUFFER_BYTES = 65536;
+    private static final long PENDING_INSTALL_MAX_AGE_MS = 15L * 60_000L;
+
     private static final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
+    private static volatile Handler mainHandler;
+
+    private static void postToMain(Runnable r) {
+        if (r == null) return;
+        try {
+            Handler h = mainHandler;
+            if (h == null) {
+                Looper lp = Looper.getMainLooper();
+                if (lp != null) {
+                    h = new Handler(lp);
+                    mainHandler = h;
+                }
+            }
+            if (h != null) {
+                h.post(r);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        r.run();
+    }
     private static final Map<String, String> EXPECTED_SHA256_BY_URL = new ConcurrentHashMap<>();
+    private static final AtomicBoolean DOWNLOAD_ACTIVE = new AtomicBoolean(false);
+    private static final AtomicBoolean CANCEL_REQUESTED = new AtomicBoolean(false);
+    private static volatile DownloadProgressListener activeProgressListener;
     private static volatile PendingUpdate pendingUpdate;
 
     public static final class PendingUpdate {
@@ -59,6 +103,11 @@ public class ColgramUpdater {
         void onResult(String latestUpstreamTag, boolean newerThanBase, String error);
     }
 
+    public interface DownloadProgressListener {
+        void onProgress(int percent, long downloadedBytes, long totalBytes, String statusText);
+        void onComplete(boolean success, File apkFile, String message);
+    }
+
     public static PendingUpdate getPendingUpdate() {
         return pendingUpdate;
     }
@@ -69,11 +118,23 @@ public class ColgramUpdater {
         return current;
     }
 
+    public static boolean isDownloadActive() {
+        return DOWNLOAD_ACTIVE.get();
+    }
+
+    public static void cancelActiveDownload() {
+        CANCEL_REQUESTED.set(true);
+    }
+
+    public static void attachProgressListener(DownloadProgressListener listener) {
+        activeProgressListener = listener;
+    }
+
     /** Checks updates only when auto-update is enabled in ColgramConfig. */
     public static void checkForUpdatesIfEnabled(final String currentVersion, final UpdateCheckCallback callback) {
         if (!ColgramConfig.isAutoUpdateEnabled()) {
             if (callback != null) {
-                mainHandler.post(callback::onUpToDate);
+                postToMain(callback::onUpToDate);
             }
             return;
         }
@@ -97,11 +158,10 @@ public class ColgramUpdater {
                     }
                 } else if (resp.code != 404 && resp.code != 403) {
                     final int code = resp.code;
-                    mainHandler.post(() -> callback.onError("Server returned code " + code));
+                    postToMain(() -> callback.onError("Server returned code " + code));
                     return;
                 }
                 if (release == null) {
-                    // Repository may publish pre-releases (CI tags) or /latest without matching-edition APK.
                     ColgramHttp.Response listResp = ColgramHttp.get(
                             "https://api.github.com/repos/" + repo + "/releases?per_page=10");
                     if (listResp.code == 200) {
@@ -117,13 +177,13 @@ public class ColgramUpdater {
                         }
                     } else {
                         final int listCode = listResp.code;
-                        mainHandler.post(() -> callback.onError("Server returned code " + listCode));
+                        postToMain(() -> callback.onError("Server returned code " + listCode));
                         return;
                     }
                 }
 
                 if (release == null) {
-                    mainHandler.post(callback::onUpToDate);
+                    postToMain(callback::onUpToDate);
                     return;
                 }
 
@@ -131,18 +191,17 @@ public class ColgramUpdater {
                 String body = release.optString("body", "");
 
                 List<ColgramUpdatePolicy.ApkAsset> apkAssets = new ArrayList<>();
-                String shaAssetUrl = null;
+                java.util.HashMap<String, String> shaByName = new java.util.HashMap<>();
+                String shaSumsUrl = null;
                 if (release.has("assets")) {
                     JSONArray assets = release.getJSONArray("assets");
-                    java.util.HashMap<String, String> shaByName = new java.util.HashMap<>();
-                    String shaSumsUrl = null;
                     for (int i = 0; i < assets.length(); i++) {
                         JSONObject asset = assets.optJSONObject(i);
                         if (asset == null) continue;
                         String name = asset.optString("name", "");
                         String dl = asset.optString("browser_download_url", "");
                         if (dl.isEmpty()) continue;
-                        String low = name.toLowerCase(java.util.Locale.US);
+                        String low = name.toLowerCase(Locale.US);
                         if (low.endsWith(".apk")) {
                             apkAssets.add(new ColgramUpdatePolicy.ApkAsset(name, dl));
                         } else if (low.endsWith(".sha256")) {
@@ -151,44 +210,30 @@ public class ColgramUpdater {
                             shaSumsUrl = dl;
                         }
                     }
-                    ColgramUpdatePolicy.ApkAsset preBest = ColgramUpdatePolicy.pickBestApkAsset(
-                            apkAssets, Build.SUPPORTED_ABIS, ColgramBuildFlags.KOLITI_ENABLED);
-                    if (preBest != null) {
-                        String exactKey = (preBest.name + ".sha256").toLowerCase(java.util.Locale.US);
-                        shaAssetUrl = shaByName.containsKey(exactKey) ? shaByName.get(exactKey) : shaSumsUrl;
-                    }
                 }
 
                 ColgramUpdatePolicy.ApkAsset bestApk = ColgramUpdatePolicy.pickBestApkAsset(
                         apkAssets, Build.SUPPORTED_ABIS, ColgramBuildFlags.KOLITI_ENABLED);
+                String shaAssetUrl = null;
+                if (bestApk != null) {
+                    String exactKey = (bestApk.name + ".sha256").toLowerCase(Locale.US);
+                    shaAssetUrl = shaByName.containsKey(exactKey) ? shaByName.get(exactKey) : shaSumsUrl;
+                }
                 String apkDownloadUrl = bestApk != null ? bestApk.downloadUrl : null;
 
                 if (apkDownloadUrl != null && isNewerTag(tagName, currentVersion)) {
-                    String expectedSha = null;
-                    if (shaAssetUrl != null) {
-                        try {
-                            ColgramHttp.Response shaResp = ColgramHttp.get(shaAssetUrl);
-                            if (shaResp.code >= 200 && shaResp.code < 300) {
-                                expectedSha = ColgramUpdatePolicy.extractSha256FromText(
-                                        shaResp.body, bestApk != null ? bestApk.name : null);
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                    if (expectedSha == null) {
-                        expectedSha = ColgramUpdatePolicy.extractSha256FromText(
-                                body, bestApk != null ? bestApk.name : null);
-                    }
+                    String expectedSha = resolveExpectedSha256(shaAssetUrl, body, bestApk.name);
                     if (expectedSha != null) {
                         EXPECTED_SHA256_BY_URL.put(apkDownloadUrl, expectedSha);
                     }
                     pendingUpdate = new PendingUpdate(tagName, body, apkDownloadUrl, expectedSha);
                     final String finalApkUrl = apkDownloadUrl;
-                    mainHandler.post(() -> callback.onUpdateAvailable(tagName, body, finalApkUrl));
+                    postToMain(() -> callback.onUpdateAvailable(tagName, body, finalApkUrl));
                 } else {
-                    mainHandler.post(callback::onUpToDate);
+                    postToMain(callback::onUpToDate);
                 }
             } catch (Exception e) {
-                mainHandler.post(() -> callback.onError(e.getMessage() != null ? e.getMessage() : e.toString()));
+                postToMain(() -> callback.onError(e.getMessage() != null ? e.getMessage() : e.toString()));
             }
         });
     }
@@ -215,14 +260,14 @@ public class ColgramUpdater {
                     }
                     boolean newer = bestTag != null && ColgramUpdatePolicy.isUpstreamTelegramNewer(currentVersion, bestTag);
                     final String found = bestTag;
-                    mainHandler.post(() -> callback.onResult(found, newer, null));
+                    postToMain(() -> callback.onResult(found, newer, null));
                 } else {
                     final int code = resp.code;
-                    mainHandler.post(() -> callback.onResult(null, false, "HTTP " + code));
+                    postToMain(() -> callback.onResult(null, false, "HTTP " + code));
                 }
             } catch (Exception e) {
                 final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
-                mainHandler.post(() -> callback.onResult(null, false, msg));
+                postToMain(() -> callback.onResult(null, false, msg));
             }
         });
     }
@@ -235,11 +280,27 @@ public class ColgramUpdater {
             if (asset == null) continue;
             String name = asset.optString("name", "");
             String dl = asset.optString("browser_download_url", "");
-            if (name.toLowerCase(java.util.Locale.US).endsWith(".apk") && !dl.isEmpty()) {
+            if (name.toLowerCase(Locale.US).endsWith(".apk") && !dl.isEmpty()) {
                 apks.add(new ColgramUpdatePolicy.ApkAsset(name, dl));
             }
         }
         return ColgramUpdatePolicy.pickBestApkAsset(apks, Build.SUPPORTED_ABIS, ColgramBuildFlags.KOLITI_ENABLED) != null;
+    }
+
+    private static String resolveExpectedSha256(String shaAssetUrl, String releaseBody, String assetName) {
+        String expectedSha = null;
+        if (shaAssetUrl != null && !shaAssetUrl.isEmpty()) {
+            try {
+                ColgramHttp.Response shaResp = ColgramHttp.get(shaAssetUrl);
+                if (shaResp.code >= 200 && shaResp.code < 300) {
+                    expectedSha = ColgramUpdatePolicy.extractSha256FromText(shaResp.body, assetName);
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (expectedSha == null && releaseBody != null) {
+            expectedSha = ColgramUpdatePolicy.extractSha256FromText(releaseBody, assetName);
+        }
+        return expectedSha;
     }
 
     public static int[] parseSemver(String version) {
@@ -269,33 +330,148 @@ public class ColgramUpdater {
     /** Downloads the APK file, optionally verifies SHA-256 checksum if known, and launches installer. */
     public static void downloadAndInstall(final Context context, final String apkUrl, final String versionName) {
         String cachedSha = apkUrl != null ? EXPECTED_SHA256_BY_URL.get(apkUrl) : null;
-        downloadAndInstall(context, apkUrl, versionName, cachedSha);
+        downloadAndInstall(context, apkUrl, versionName, cachedSha, null, null);
     }
 
-    /**
-     * Downloads the APK file through {@link ColgramHttp} (using active SOCKS5 proxy, local DPI
-     * tunnel, or DoH pinning) so OS download services never bypass Colgram's proxy route,
-     * verifies expectedSha256 (when provided), and launches installer.
-     */
+    /** Downloads the APK file through ColgramHttp bypass routes, verifies SHA-256, and launches installer. */
     public static void downloadAndInstall(final Context context, final String apkUrl,
                                           final String versionName, final String expectedSha256) {
-        if (context == null || apkUrl == null) return;
-        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-
-        cleanupStaleUpdateApks(appCtx, 0L);
-
-        mainHandler.post(() -> Toast.makeText(
-                appCtx, "Загрузка Colgram " + versionName + " через защищённый канал...", Toast.LENGTH_SHORT).show());
-        downloadViaColgramHttpFallback(appCtx, apkUrl, expectedSha256);
+        downloadAndInstall(context, apkUrl, versionName, expectedSha256, null, null);
     }
 
-    /** Deletes downloaded Colgram-Update*.apk files when already installed or older than maxAgeMs. */
+    /** Downloads the APK resumably into {@code colgram_ota}, publishing progress to listener & Notification. */
+    public static void downloadAndInstall(
+            final Context context,
+            final String apkUrl,
+            final String versionName,
+            final String expectedSha256,
+            final DownloadProgressListener listener
+    ) {
+        downloadAndInstall(context, apkUrl, versionName, expectedSha256, null, listener);
+    }
+
+    /** Full OTA entrypoint resolving optional .sha256 asset URL before resumable download. */
+    public static void downloadAndInstall(
+            final Context context,
+            final String apkUrl,
+            final String versionName,
+            final String expectedSha256,
+            final String sha256Url,
+            final DownloadProgressListener listener
+    ) {
+        if (context == null || apkUrl == null || apkUrl.trim().isEmpty()) return;
+        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final String displayVersion = versionName == null || versionName.trim().isEmpty() ? "Colgram" : versionName.trim();
+        if (listener != null) {
+            activeProgressListener = listener;
+        }
+        if (!DOWNLOAD_ACTIVE.compareAndSet(false, true)) {
+            notifyListenerComplete(false, null, "Загрузка обновления уже выполняется");
+            return;
+        }
+        CANCEL_REQUESTED.set(false);
+        cleanupStaleUpdateApks(appCtx, 0L);
+
+        if (listener == null) {
+            postToMain(() -> Toast.makeText(
+                    appCtx, "Загрузка " + displayVersion + " через защищённый канал...", Toast.LENGTH_SHORT).show());
+        }
+        updateProgressNotification(appCtx, displayVersion, -1, "Подключение к каналу загрузки…", true);
+        downloadViaColgramHttpResumable(appCtx, apkUrl, displayVersion, expectedSha256, sha256Url);
+    }
+
+    /** Resumes package installation if user just granted unknown-app-sources permission on resume. */
+    public static boolean resumePendingInstallIfAllowed(Context context) {
+        if (context == null) return false;
+        Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        try {
+            SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String path = sp.getString(KEY_PENDING_APK_PATH, "");
+            String expectedSha = sp.getString(KEY_PENDING_APK_SHA256, "");
+            long ts = sp.getLong(KEY_PENDING_APK_TS, 0L);
+            if (path == null || path.isEmpty()) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            if (ts > 0L && now > ts && (now - ts) > PENDING_INSTALL_MAX_AGE_MS) {
+                clearPendingInstallPrefs(sp);
+                return false;
+            }
+            File apk = new File(path);
+            if (!apk.isFile() || apk.length() < 65536L) {
+                clearPendingInstallPrefs(sp);
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= 26 && !appCtx.getPackageManager().canRequestPackageInstalls()) {
+                return false;
+            }
+            if (expectedSha != null && !expectedSha.isEmpty()) {
+                String actual = sha256Hex(apk);
+                if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    apk.delete();
+                    clearPendingInstallPrefs(sp);
+                    return false;
+                }
+            }
+            clearPendingInstallPrefs(sp);
+            return launchApkInstallerIntent(appCtx, apk);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void savePendingInstallPrefs(Context appCtx, File apk, String expectedSha) {
+        try {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putString(KEY_PENDING_APK_PATH, apk.getAbsolutePath())
+                    .putString(KEY_PENDING_APK_SHA256, expectedSha == null ? "" : expectedSha)
+                    .putLong(KEY_PENDING_APK_TS, System.currentTimeMillis())
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean preparePendingInstallDispatch(SharedPreferences sp, boolean canInstallPackages) {
+        if (!canInstallPackages) {
+            return false;
+        }
+        clearPendingInstallPrefs(sp);
+        return true;
+    }
+
+    private static void clearPendingInstallPrefs(Context context) {
+        if (context == null) return;
+        try {
+            Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            clearPendingInstallPrefs(appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE));
+        } catch (Throwable ignored) {}
+    }
+
+    private static void clearPendingInstallPrefs(SharedPreferences sp) {
+        if (sp == null) return;
+        try {
+            sp.edit()
+                    .remove(KEY_PENDING_APK_PATH)
+                    .remove(KEY_PENDING_APK_SHA256)
+                    .remove(KEY_PENDING_APK_TS)
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    /** Deletes downloaded OTA APK files when already installed or older than maxAgeMs, unless active/pending. */
     public static long cleanupStaleUpdateApks(Context context, long maxAgeMs) {
-        if (context == null) return 0L;
+        if (context == null || DOWNLOAD_ACTIVE.get()) return 0L;
         Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         long reclaimed = 0L;
         long nowMs = System.currentTimeMillis();
         long appUpdatedMs = 0L;
+        String pendingPath = "";
+        long pendingTs = 0L;
+        try {
+            SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            pendingPath = sp.getString(KEY_PENDING_APK_PATH, "");
+            pendingTs = sp.getLong(KEY_PENDING_APK_TS, 0L);
+        } catch (Throwable ignored) {}
         try {
             android.content.pm.PackageInfo pi = appCtx.getPackageManager()
                     .getPackageInfo(appCtx.getPackageName(), 0);
@@ -304,23 +480,34 @@ public class ColgramUpdater {
             }
         } catch (Throwable ignored) {}
 
+        File dlRoot = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         File[] dirs = new File[]{
-                appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-                appCtx.getFilesDir() != null ? new File(appCtx.getFilesDir(), "cache") : null
+                dlRoot != null ? new File(dlRoot, OTA_DIR_NAME) : null,
+                dlRoot,
+                appCtx.getFilesDir() != null ? new File(appCtx.getFilesDir(), "cache") : null,
+                appCtx.getCacheDir() != null ? new File(appCtx.getCacheDir(), OTA_DIR_NAME) : null
         };
         for (File dir : dirs) {
             if (dir == null || !dir.isDirectory()) continue;
+            boolean isOtaDir = OTA_DIR_NAME.equals(dir.getName());
             File[] files = dir.listFiles();
             if (files == null) continue;
             for (File f : files) {
                 if (f == null || !f.isFile()) continue;
                 String name = f.getName();
-                if (!name.startsWith("Colgram-Update") || !(name.endsWith(".apk") || name.endsWith(".apk.tmp"))) {
+                boolean isOtaFile = name.endsWith(".apk") || name.endsWith(".apk.tmp") || name.endsWith(".apk.part");
+                if (!isOtaFile) continue;
+                if (!isOtaDir && !name.startsWith("Colgram-Update")) continue;
+                if (pendingPath != null && !pendingPath.isEmpty()
+                        && f.getAbsolutePath().equals(pendingPath)
+                        && (nowMs - pendingTs) < PENDING_INSTALL_MAX_AGE_MS) {
                     continue;
                 }
                 long mtime = f.lastModified();
                 boolean installedAlready = appUpdatedMs > 0L && mtime > 0L && appUpdatedMs >= (mtime + 5000L);
-                boolean expired = maxAgeMs <= 0L || (mtime > 0L && nowMs > mtime && (nowMs - mtime) >= maxAgeMs);
+                boolean expired = maxAgeMs <= 0L
+                        ? installedAlready
+                        : (mtime > 0L && nowMs > mtime && (nowMs - mtime) >= maxAgeMs);
                 if (installedAlready || expired) {
                     long len = f.length();
                     if (f.delete()) {
@@ -333,65 +520,296 @@ public class ColgramUpdater {
         return reclaimed;
     }
 
-    private static void downloadViaColgramHttpFallback(final Context ctx, final String apkUrl, final String expectedSha256) {
-        executor.execute(() -> {
-            File dlDir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            if (dlDir == null) dlDir = new File(ctx.getFilesDir(), "cache");
-            if (!dlDir.exists()) dlDir.mkdirs();
-            final File file = new File(dlDir, "Colgram-Update.apk");
-            java.net.HttpURLConnection conn = null;
+    private static File resolveOtaDir(Context ctx) {
+        File dlDir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dlDir == null) dlDir = ctx.getCacheDir();
+        if (dlDir == null && ctx.getFilesDir() != null) dlDir = new File(ctx.getFilesDir(), "cache");
+        File otaDir = dlDir != null ? new File(dlDir, OTA_DIR_NAME) : new File(OTA_DIR_NAME);
+        if (!otaDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            otaDir.mkdirs();
+        }
+        return otaDir;
+    }
+
+    private static String deriveAssetFileName(String apkUrl) {
+        String raw = "Colgram-Update.apk";
+        try {
+            int q = apkUrl.indexOf('?');
+            String clean = q >= 0 ? apkUrl.substring(0, q) : apkUrl;
+            int slash = clean.lastIndexOf('/');
+            if (slash >= 0 && slash + 1 < clean.length()) {
+                raw = clean.substring(slash + 1);
+            }
+        } catch (Throwable ignored) {}
+        String safe = raw.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (!safe.toLowerCase(Locale.US).endsWith(".apk")) {
+            safe = safe + ".apk";
+        }
+        return safe;
+    }
+
+    private static void downloadViaColgramHttpResumable(
+            final Context ctx,
+            final String apkUrl,
+            final String versionName,
+            final String initialExpectedSha256,
+            final String sha256Url
+    ) {
+        downloadExecutor.execute(() -> {
+            File otaDir = resolveOtaDir(ctx);
+            String assetName = deriveAssetFileName(apkUrl);
+            File finalApk = new File(otaDir, assetName);
+            File partFile = new File(otaDir, assetName + ".part");
             try {
-                String currentUrl = apkUrl;
-                int finalCode = -1;
-                for (int r = 0; r < 6; r++) {
-                    conn = ColgramHttp.openBinaryStream(currentUrl, 15000, 60000);
-                    int code = conn.getResponseCode();
-                    if (code >= 300 && code < 400) {
-                        String loc = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        conn = null;
-                        if (loc == null || loc.isEmpty()) throw new java.io.IOException("Redirect empty");
-                        currentUrl = new java.net.URL(new java.net.URL(currentUrl), loc).toString();
-                        continue;
+                String expectedSha = initialExpectedSha256;
+                if ((expectedSha == null || expectedSha.isEmpty()) && sha256Url != null && !sha256Url.isEmpty()) {
+                    expectedSha = resolveExpectedSha256(sha256Url, null, assetName);
+                }
+                if ((expectedSha == null || expectedSha.isEmpty()) && EXPECTED_SHA256_BY_URL.containsKey(apkUrl)) {
+                    expectedSha = EXPECTED_SHA256_BY_URL.get(apkUrl);
+                }
+
+                if (finalApk.isFile() && expectedSha != null && !expectedSha.isEmpty()) {
+                    String existingSha = sha256Hex(finalApk);
+                    if (existingSha != null && existingSha.equalsIgnoreCase(expectedSha)) {
+                        notifyListenerProgress(100, finalApk.length(), finalApk.length(), "Файл проверен");
+                        finishDownloadSuccess(ctx, finalApk, versionName, expectedSha);
+                        return;
                     }
-                    finalCode = code;
-                    break;
+                    //noinspection ResultOfMethodCallIgnored
+                    finalApk.delete();
                 }
-                if (conn == null) throw new java.io.IOException("Too many redirects");
-                if (finalCode < 200 || finalCode >= 300) throw new java.io.IOException("HTTP " + finalCode);
-                try (java.io.InputStream in = conn.getInputStream();
-                     java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
-                    byte[] buf = new byte[16384];
-                    int n;
-                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-                    out.flush();
+
+                Throwable lastErr = null;
+                boolean downloadedOk = false;
+                for (int attempt = 0; attempt < MAX_OTA_ATTEMPTS && !CANCEL_REQUESTED.get(); attempt++) {
+                    boolean directOnly = (attempt % 2 == 1);
+                    long existingLen = partFile.isFile() ? Math.max(0L, partFile.length()) : 0L;
+                    String rangeHeader = existingLen > 0L ? ("bytes=" + existingLen + "-") : null;
+                    String routeLabel = directOnly ? "DoH напрямую" : "канал Colgram";
+                    HttpURLConnection conn = null;
+                    try {
+                        updateProgressNotification(ctx, versionName,
+                                -1, "Подключение (" + routeLabel + ", попытка " + (attempt + 1) + "/" + MAX_OTA_ATTEMPTS + ")…",
+                                true);
+                        conn = ColgramHttp.openConnectedBinaryStream(apkUrl, 20_000, 45_000, directOnly, rangeHeader);
+                        int code = conn.getResponseCode();
+                        if (code == 416) {
+                            //noinspection ResultOfMethodCallIgnored
+                            partFile.delete();
+                            continue;
+                        }
+                        if (code < 200 || code >= 300) {
+                            throw new IOException("HTTP " + code);
+                        }
+                        boolean append = (code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L);
+                        long total = append
+                                ? parseContentRangeTotal(conn.getHeaderField("Content-Range"), existingLen, conn.getContentLengthLong())
+                                : conn.getContentLengthLong();
+                        long downloaded = append ? existingLen : 0L;
+                        byte[] buf = new byte[BUFFER_BYTES];
+                        long lastNotifyMs = 0L;
+                        int lastPct = -2;
+                        try (InputStream in = conn.getInputStream();
+                             FileOutputStream out = new FileOutputStream(partFile, append)) {
+                            int n;
+                            while ((n = in.read(buf)) != -1) {
+                                if (CANCEL_REQUESTED.get()) {
+                                    throw new IOException("Загрузка отменена");
+                                }
+                                out.write(buf, 0, n);
+                                downloaded += n;
+                                long now = System.currentTimeMillis();
+                                int pct = total > 0L ? (int) Math.min(100L, (downloaded * 100L) / total) : -1;
+                                if ((now - lastNotifyMs) >= 400L || (pct >= 0 && pct != lastPct && (pct % 2 == 0 || pct == 100))) {
+                                    lastNotifyMs = now;
+                                    lastPct = pct;
+                                    String status = total > 0L
+                                            ? formatProgressText(downloaded, total, routeLabel)
+                                            : ("Загружено " + (downloaded / (1024L * 1024L)) + " МБ");
+                                    notifyListenerProgress(pct, downloaded, total, status);
+                                    updateProgressNotification(ctx, versionName, pct, status, true);
+                                }
+                            }
+                            out.flush();
+                        }
+                        if (total > 0L && downloaded < total) {
+                            throw new IOException("Поток оборвался (" + downloaded + "/" + total + ")");
+                        }
+                        downloadedOk = true;
+                        break;
+                    } catch (Throwable err) {
+                        lastErr = err;
+                        if (CANCEL_REQUESTED.get()) {
+                            break;
+                        }
+                        if (attempt + 1 < MAX_OTA_ATTEMPTS) {
+                            try {
+                                Thread.sleep(1000L * (attempt + 1));
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
                 }
-                if (expectedSha256 != null && !expectedSha256.isEmpty()) {
-                    String actual = sha256Hex(file);
-                    if (actual == null || !actual.equalsIgnoreCase(expectedSha256)) {
+
+                if (CANCEL_REQUESTED.get()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    updateProgressNotification(ctx, versionName, 0, "Загрузка отменена", false);
+                    notifyListenerComplete(false, null, "Загрузка отменена");
+                    return;
+                }
+                if (!downloadedOk || !partFile.isFile()) {
+                    String errMsg = lastErr != null && lastErr.getMessage() != null
+                            ? lastErr.getMessage() : "неизвестная ошибка сети";
+                    updateProgressNotification(ctx, versionName, 0, "Ошибка загрузки: " + errMsg, false);
+                    notifyListenerComplete(false, null, "Загрузка не завершилась: " + errMsg);
+                    if (activeProgressListener == null) {
+                        postToMain(() -> Toast.makeText(
+                                ctx, "Загрузка обновления не завершилась: " + errMsg, Toast.LENGTH_LONG).show());
+                    }
+                    return;
+                }
+
+                updateProgressNotification(ctx, versionName, 100, "Проверка SHA-256…", true);
+                if (expectedSha != null && !expectedSha.isEmpty()) {
+                    String actual = sha256Hex(partFile);
+                    if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
                         //noinspection ResultOfMethodCallIgnored
-                        file.delete();
-                        mainHandler.post(() -> Toast.makeText(ctx, "Ошибка SHA-256: файл обновления повреждён", Toast.LENGTH_LONG).show());
+                        partFile.delete();
+                        updateProgressNotification(ctx, versionName, 0, "Ошибка SHA-256: файл повреждён", false);
+                        notifyListenerComplete(false, null, "Контрольная сумма SHA-256 не совпала");
+                        if (activeProgressListener == null) {
+                            postToMain(() -> Toast.makeText(
+                                    ctx, "Ошибка SHA-256: файл обновления повреждён", Toast.LENGTH_LONG).show());
+                        }
                         return;
                     }
                 }
-                ColgramStorageCapEnforcer.markDiskDirty();
-                mainHandler.post(() -> installApk(ctx, file));
-            } catch (Throwable t) {
-                if (file.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    file.delete();
+                if (finalApk.exists() && !finalApk.delete()) {
+                    throw new IOException("Не удалось заменить " + finalApk.getName());
                 }
-                mainHandler.post(() -> Toast.makeText(ctx, "Загрузка обновления не завершилась: " + t.getMessage(), Toast.LENGTH_LONG).show());
+                if (!partFile.renameTo(finalApk)) {
+                    throw new IOException("Не удалось переименовать " + partFile.getName());
+                }
+                finishDownloadSuccess(ctx, finalApk, versionName, expectedSha);
+            } catch (Throwable t) {
+                String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+                updateProgressNotification(ctx, versionName, 0, "Ошибка: " + msg, false);
+                notifyListenerComplete(false, null, "Загрузка не завершилась: " + msg);
+                if (activeProgressListener == null) {
+                    postToMain(() -> Toast.makeText(
+                            ctx, "Загрузка обновления не завершилась: " + msg, Toast.LENGTH_LONG).show());
+                }
             } finally {
-                if (conn != null) conn.disconnect();
+                DOWNLOAD_ACTIVE.set(false);
             }
         });
     }
 
+    private static void finishDownloadSuccess(Context ctx, File finalApk, String versionName, String expectedSha) {
+        ColgramStorageCapEnforcer.markDiskDirty();
+        savePendingInstallPrefs(ctx, finalApk, expectedSha);
+        cancelProgressNotification(ctx);
+        notifyListenerComplete(true, finalApk, "Готово к установке");
+        postToMain(() -> installApk(ctx, finalApk));
+    }
+
+    private static long parseContentRangeTotal(String contentRange, long existingLen, long contentLength) {
+        if (contentRange != null) {
+            int slash = contentRange.lastIndexOf('/');
+            if (slash > 0 && slash + 1 < contentRange.length()) {
+                String tail = contentRange.substring(slash + 1).trim();
+                if (!"*".equals(tail)) {
+                    try {
+                        return Long.parseLong(tail);
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return contentLength > 0L ? (existingLen + contentLength) : -1L;
+    }
+
+    private static String formatProgressText(long done, long total, String routeLabel) {
+        double doneMb = done / (1024.0 * 1024.0);
+        double totalMb = total / (1024.0 * 1024.0);
+        return String.format(Locale.US, "%.1f / %.1f МБ (%s)", doneMb, totalMb, routeLabel);
+    }
+
+    private static void notifyListenerProgress(int pct, long done, long total, String status) {
+        DownloadProgressListener l = activeProgressListener;
+        if (l == null) return;
+        postToMain(() -> {
+            try {
+                l.onProgress(pct, done, total, status);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private static void notifyListenerComplete(boolean success, File apk, String msg) {
+        DownloadProgressListener l = activeProgressListener;
+        activeProgressListener = null;
+        if (l == null) return;
+        postToMain(() -> {
+            try {
+                l.onComplete(success, apk, msg);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private static void updateProgressNotification(
+            Context ctx, String versionName, int pct, String status, boolean ongoing) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(
+                        OTA_CHANNEL_ID, "Обновления Colgram", NotificationManager.IMPORTANCE_LOW);
+                nm.createNotificationChannel(ch);
+                b = new Notification.Builder(ctx, OTA_CHANNEL_ID);
+            } else {
+                //noinspection deprecation
+                b = new Notification.Builder(ctx);
+            }
+            b.setSmallIcon(ongoing ? android.R.drawable.stat_sys_download : android.R.drawable.stat_sys_warning)
+                    .setContentTitle("Colgram " + versionName)
+                    .setContentText(status)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(ongoing)
+                    .setAutoCancel(!ongoing);
+            if (ongoing) {
+                b.setProgress(100, Math.max(0, Math.min(100, pct)), pct < 0);
+            } else {
+                b.setProgress(0, 0, false);
+            }
+            nm.notify(OTA_NOTIFICATION_ID, b.build());
+        } catch (Throwable ignored) {}
+    }
+
+    private static void cancelProgressNotification(Context ctx) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(OTA_NOTIFICATION_ID);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void installApk(Context context, File apkFile) {
         try {
-            if (Build.VERSION.SDK_INT >= 26 && !context.getPackageManager().canRequestPackageInstalls()) {
+            boolean canInstall = Build.VERSION.SDK_INT < 26 || context.getPackageManager().canRequestPackageInstalls();
+            SharedPreferences sp = null;
+            try {
+                Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+                sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            } catch (Throwable ignored) {}
+            if (!preparePendingInstallDispatch(sp, canInstall)) {
                 Toast.makeText(context, "Разрешите установку обновлений Colgram из неизвестных источников", Toast.LENGTH_LONG).show();
                 Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:" + context.getPackageName()));
@@ -399,6 +817,17 @@ public class ColgramUpdater {
                 context.startActivity(perm);
                 return;
             }
+            if (sp == null) {
+                clearPendingInstallPrefs(context);
+            }
+            launchApkInstallerIntent(context, apkFile);
+        } catch (Throwable t) {
+            Toast.makeText(context, "Не удалось запустить установщик: " + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static boolean launchApkInstallerIntent(Context context, File apkFile) {
+        try {
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -409,8 +838,11 @@ public class ColgramUpdater {
                 intent.setDataAndType(Uri.fromFile(apkFile), "application/vnd.android.package-archive");
             }
             context.startActivity(intent);
+            return true;
         } catch (Throwable t) {
-            Toast.makeText(context, "Не удалось запустить установщик: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            postToMain(() -> Toast.makeText(
+                    context, "Не удалось запустить установщик: " + t.getMessage(), Toast.LENGTH_LONG).show());
+            return false;
         }
     }
 

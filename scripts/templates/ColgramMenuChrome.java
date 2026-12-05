@@ -214,8 +214,7 @@ public final class ColgramMenuChrome {
             @Override
             public void onChildViewAttachedToWindow(@NonNull View view) {
                 view.animate().cancel();
-                final float targetAlpha = (view.getAlpha() > 0f && view.getAlpha() < 1f) ? view.getAlpha() : 1f;
-                view.setAlpha(targetAlpha);
+                view.setAlpha(1f);
                 view.setTranslationX(0f);
                 boolean animOk = !entranceDone[0]
                         && ValueAnimator.areAnimatorsEnabled()
@@ -245,7 +244,7 @@ public final class ColgramMenuChrome {
                             .setStartDelay(delay)
                             .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
                             .withEndAction(() -> {
-                                view.setAlpha(targetAlpha);
+                                view.setAlpha(1f);
                                 view.setTranslationY(0f);
                                 view.setScaleX(1f);
                                 view.setScaleY(1f);

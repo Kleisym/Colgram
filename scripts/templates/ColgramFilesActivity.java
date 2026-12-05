@@ -447,11 +447,15 @@ public class ColgramFilesActivity extends BaseFragment {
                     ColgramUnlimitedMemory.applyStorageCap(getParentActivity(), capMb);
                 }
                 CacheControlActivity.resetCalculatedTotalSIze();
+                virtualStats.capBytes = ColgramShieldConfig.isStorageCapEnabled()
+                        ? ColgramShieldConfig.getStorageHardCapBytes()
+                        : 0L;
                 if (listAdapter != null) {
                     if (heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
                     if (storageCapRow >= 0) listAdapter.notifyItemChanged(storageCapRow);
                     listAdapter.notifyItemChanged(unlimitedCacheRow);
                 }
+                reload();
                 ColgramUiKit.showHudBanner(
                         getParentActivity(),
                         next ? "Режим Безлимита включён" : "Лимит " + formatCapLabel(),
@@ -1238,8 +1242,22 @@ public class ColgramFilesActivity extends BaseFragment {
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> list = new ArrayList<>();
+        ThemeDescription.ThemeDescriptionDelegate themeDelegate = () -> {
+            ColgramMenuChrome.styleActionBar(actionBar);
+            if (listView != null) {
+                for (int i = 0; i < listView.getChildCount(); i++) {
+                    View ch = listView.getChildAt(i);
+                    if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
+                        ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
+                    }
+                }
+            }
+            if (listAdapter != null) {
+                listAdapter.notifyDataSetChanged();
+            }
+        };
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_windowBackgroundGray));
+                null, null, null, themeDelegate, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_actionBarDefault));
         list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
