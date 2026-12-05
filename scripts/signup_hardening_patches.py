@@ -588,9 +588,31 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
         "LoginActivity.updateProxyButton refresh PhoneView egress banner",
     )
 
-    # 6. Top-right visual overlap fix (Bug #6): hide proxyButtonView when emailChangeSkipButton != null
-    #    and fade/hide proxyButtonView whenever radialProgressView is visible in showEditDoneProgress.
+    # 6. Top-right visual overlap fix (Bug #6 + CG21 shield flicker fix):
+    #    - Initialize radialProgressView as View.INVISIBLE (default View.VISIBLE previously tripped
+    #      colgramShouldHideProxyButton() on launch even at alpha=0).
+    #    - Require visibility == VISIBLE && alpha > 0.05f for both emailChangeSkipButton and radialProgressView.
+    #    - Handle onAnimationCancel / onAnimationEnd & early-cancel grace path in showEditDoneProgress so
+    #      proxyButtonView always restores cleanly to VISIBLE + alpha=1f when progress ends/cancels.
     #    Strictly preserves the trailing 3 lines of updateProxyButton for session_hygiene_patches.py!
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """        radialProgressView = new RadialProgressView(context);
+        radialProgressView.setSize(AndroidUtilities.dp(20));
+        radialProgressView.setAlpha(0);
+        radialProgressView.setScaleX(0.1f);
+        radialProgressView.setScaleY(0.1f);"""
+        ],
+        """        radialProgressView = new RadialProgressView(context);
+        radialProgressView.setSize(AndroidUtilities.dp(20));
+        radialProgressView.setAlpha(0);
+        radialProgressView.setVisibility(View.INVISIBLE);
+        radialProgressView.setScaleX(0.1f);
+        radialProgressView.setScaleY(0.1f);""",
+        "LoginActivity initialize radialProgressView INVISIBLE",
+    )
     _patch_eol_variants(
         eol_patch_fn,
         login_act,
@@ -619,15 +641,33 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         login_act,
         [
-            """    private boolean proxyButtonVisible;
-    private Runnable showProxyButtonDelayed;"""
-        ],
-        """    private boolean colgramShouldHideProxyButton() {
+            """    private boolean colgramShouldHideProxyButton() {
         if (emailChangeSkipButton != null) {
             return true;
         }
         return radialProgressView != null
                 && (radialProgressView.getVisibility() == View.VISIBLE || radialProgressView.getAlpha() > 0.05f);
+    }
+
+    private boolean proxyButtonVisible;
+    private Runnable showProxyButtonDelayed;""",
+            """    private boolean proxyButtonVisible;
+    private Runnable showProxyButtonDelayed;"""
+        ],
+        """    private boolean colgramShouldHideProxyButton() {
+        if (emailChangeSkipButton != null
+                && emailChangeSkipButton.getVisibility() == View.VISIBLE
+                && emailChangeSkipButton.getAlpha() > 0.05f) {
+            return true;
+        }
+        if (doneProgressVisible != null
+                && doneProgressVisible.length > DONE_TYPE_ACTION
+                && doneProgressVisible[DONE_TYPE_ACTION]) {
+            return true;
+        }
+        return radialProgressView != null
+                && radialProgressView.getVisibility() == View.VISIBLE
+                && radialProgressView.getAlpha() > 0.05f;
     }
 
     private boolean proxyButtonVisible;
@@ -638,54 +678,30 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         login_act,
         [
-            """        if (animated) {
-            doneItemAnimation = new AnimatorSet();
-            ValueAnimator animator = ValueAnimator.ofFloat(show ? 0 : 1, show ? 1 : 0);
-            animator.addListener(new AnimatorListenerAdapter() {
-                @Override
-                public void onAnimationStart(Animator animation) {
-                    if (show) {
-                        radialProgressView.setVisibility(View.VISIBLE);
-                    }
-                }
-
-                @Override
-                public void onAnimationEnd(Animator animation) {
-                    if (!show) {
-                        radialProgressView.setVisibility(View.INVISIBLE);
-                    }
-
-                    if (doneItemAnimation != null && doneItemAnimation.equals(animation)) {
-                        doneItemAnimation = null;
-                    }
-                }
-            });
-            animator.addUpdateListener(animation -> {
-                float val = (float) animation.getAnimatedValue();
-                float scale = 0.1f + 0.9f * val;
-                radialProgressView.setScaleX(scale);
-                radialProgressView.setScaleY(scale);
-                radialProgressView.setAlpha(val);
-            });
-            doneItemAnimation.playTogether(animator);
-            doneItemAnimation.setDuration(150);
-            doneItemAnimation.start();
-        } else {
-            if (show) {
-                radialProgressView.setVisibility(View.VISIBLE);
-                radialProgressView.setScaleX(1.0f);
-                radialProgressView.setScaleY(1.0f);
-                radialProgressView.setAlpha(1.0f);
-            } else {
-                radialProgressView.setTag(null);
-                radialProgressView.setVisibility(View.INVISIBLE);
-                radialProgressView.setScaleX(0.1f);
-                radialProgressView.setScaleY(0.1f);
-                radialProgressView.setAlpha(0.0f);
-            }
-        }"""
+            """                if (postedEditDoneCallback[currentDoneType]) {
+                    AndroidUtilities.cancelRunOnUIThread(editDoneCallback[currentDoneType]);
+                    postedEditDoneCallback[currentDoneType] = false;
+                    return;
+                } else if (show) {"""
         ],
-        """        if (animated) {
+        """                if (postedEditDoneCallback[currentDoneType]) {
+                    AndroidUtilities.cancelRunOnUIThread(editDoneCallback[currentDoneType]);
+                    postedEditDoneCallback[currentDoneType] = false;
+                    if (!show && proxyButtonView != null && !colgramShouldHideProxyButton()) {
+                        proxyButtonView.animate().cancel();
+                        proxyButtonVisible = true;
+                        proxyButtonView.setVisibility(View.VISIBLE);
+                        proxyButtonView.setAlpha(1f);
+                    }
+                    return;
+                } else if (show) {""",
+        "LoginActivity.showEditDoneProgress restore proxyButtonView on early grace cancel",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        login_act,
+        [
+            """        if (animated) {
             doneItemAnimation = new AnimatorSet();
             ValueAnimator animator = ValueAnimator.ofFloat(show ? 0 : 1, show ? 1 : 0);
             animator.addListener(new AnimatorListenerAdapter() {
@@ -748,6 +764,163 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
                 radialProgressView.setScaleY(0.1f);
                 radialProgressView.setAlpha(0.0f);
                 if (proxyButtonView != null && emailChangeSkipButton == null) {
+                    proxyButtonView.animate().cancel();
+                    proxyButtonVisible = true;
+                    proxyButtonView.setVisibility(View.VISIBLE);
+                    proxyButtonView.setAlpha(1f);
+                }
+            }
+        }""",
+            """        if (animated) {
+            doneItemAnimation = new AnimatorSet();
+            ValueAnimator animator = ValueAnimator.ofFloat(show ? 0 : 1, show ? 1 : 0);
+            animator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationStart(Animator animation) {
+                    if (show) {
+                        radialProgressView.setVisibility(View.VISIBLE);
+                    }
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (!show) {
+                        radialProgressView.setVisibility(View.INVISIBLE);
+                    }
+
+                    if (doneItemAnimation != null && doneItemAnimation.equals(animation)) {
+                        doneItemAnimation = null;
+                    }
+                }
+            });
+            animator.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                float scale = 0.1f + 0.9f * val;
+                radialProgressView.setScaleX(scale);
+                radialProgressView.setScaleY(scale);
+                radialProgressView.setAlpha(val);
+            });
+            doneItemAnimation.playTogether(animator);
+            doneItemAnimation.setDuration(150);
+            doneItemAnimation.start();
+        } else {
+            if (show) {
+                radialProgressView.setVisibility(View.VISIBLE);
+                radialProgressView.setScaleX(1.0f);
+                radialProgressView.setScaleY(1.0f);
+                radialProgressView.setAlpha(1.0f);
+            } else {
+                radialProgressView.setTag(null);
+                radialProgressView.setVisibility(View.INVISIBLE);
+                radialProgressView.setScaleX(0.1f);
+                radialProgressView.setScaleY(0.1f);
+                radialProgressView.setAlpha(0.0f);
+            }
+        }"""
+        ],
+        """        if (animated) {
+            final AnimatorSet colgramAnimSet = new AnimatorSet();
+            doneItemAnimation = colgramAnimSet;
+            ValueAnimator animator = ValueAnimator.ofFloat(show ? 0 : 1, show ? 1 : 0);
+            animator.addListener(new AnimatorListenerAdapter() {
+                private boolean colgramCanceled;
+
+                @Override
+                public void onAnimationStart(Animator animation) {
+                    if (show) {
+                        radialProgressView.setVisibility(View.VISIBLE);
+                    } else if (proxyButtonView != null
+                            && !(emailChangeSkipButton != null
+                                    && emailChangeSkipButton.getVisibility() == View.VISIBLE
+                                    && emailChangeSkipButton.getAlpha() > 0.05f)) {
+                        proxyButtonView.animate().cancel();
+                        proxyButtonView.setVisibility(View.VISIBLE);
+                    }
+                }
+
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    colgramCanceled = true;
+                    if (!show) {
+                        radialProgressView.setVisibility(View.INVISIBLE);
+                        radialProgressView.setScaleX(0.1f);
+                        radialProgressView.setScaleY(0.1f);
+                        radialProgressView.setAlpha(0.0f);
+                    }
+                    if (proxyButtonView != null) {
+                        if (!show && !colgramShouldHideProxyButton()) {
+                            proxyButtonView.animate().cancel();
+                            proxyButtonVisible = true;
+                            proxyButtonView.setVisibility(View.VISIBLE);
+                            proxyButtonView.setAlpha(1f);
+                        } else if (colgramShouldHideProxyButton()) {
+                            proxyButtonView.animate().cancel();
+                            proxyButtonVisible = false;
+                            proxyButtonView.setVisibility(View.GONE);
+                            proxyButtonView.setAlpha(0f);
+                        }
+                    }
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (!colgramCanceled) {
+                        if (!show) {
+                            radialProgressView.setVisibility(View.INVISIBLE);
+                            radialProgressView.setScaleX(0.1f);
+                            radialProgressView.setScaleY(0.1f);
+                            radialProgressView.setAlpha(0.0f);
+                        }
+                        if (proxyButtonView != null) {
+                            boolean hideProxy = colgramShouldHideProxyButton();
+                            proxyButtonVisible = !hideProxy;
+                            proxyButtonView.setVisibility(hideProxy ? View.GONE : View.VISIBLE);
+                            proxyButtonView.setAlpha(hideProxy ? 0f : 1f);
+                        }
+                    }
+                    if (doneItemAnimation == colgramAnimSet) {
+                        doneItemAnimation = null;
+                    }
+                }
+            });
+            animator.addUpdateListener(animation -> {
+                float val = (float) animation.getAnimatedValue();
+                float scale = 0.1f + 0.9f * val;
+                radialProgressView.setScaleX(scale);
+                radialProgressView.setScaleY(scale);
+                radialProgressView.setAlpha(val);
+                if (proxyButtonView != null
+                        && !(emailChangeSkipButton != null
+                                && emailChangeSkipButton.getVisibility() == View.VISIBLE
+                                && emailChangeSkipButton.getAlpha() > 0.05f)) {
+                    proxyButtonView.setAlpha(1f - val);
+                }
+            });
+            colgramAnimSet.playTogether(animator);
+            colgramAnimSet.setDuration(150);
+            colgramAnimSet.start();
+        } else {
+            if (show) {
+                radialProgressView.setVisibility(View.VISIBLE);
+                radialProgressView.setScaleX(1.0f);
+                radialProgressView.setScaleY(1.0f);
+                radialProgressView.setAlpha(1.0f);
+                if (proxyButtonView != null) {
+                    proxyButtonView.animate().cancel();
+                    proxyButtonVisible = false;
+                    proxyButtonView.setVisibility(View.GONE);
+                    proxyButtonView.setAlpha(0f);
+                }
+            } else {
+                radialProgressView.setTag(null);
+                radialProgressView.setVisibility(View.INVISIBLE);
+                radialProgressView.setScaleX(0.1f);
+                radialProgressView.setScaleY(0.1f);
+                radialProgressView.setAlpha(0.0f);
+                if (proxyButtonView != null
+                        && !(emailChangeSkipButton != null
+                                && emailChangeSkipButton.getVisibility() == View.VISIBLE
+                                && emailChangeSkipButton.getAlpha() > 0.05f)) {
                     proxyButtonView.animate().cancel();
                     proxyButtonVisible = true;
                     proxyButtonView.setVisibility(View.VISIBLE);

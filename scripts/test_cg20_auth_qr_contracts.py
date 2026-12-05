@@ -118,6 +118,10 @@ class Cg20AuthQrContractsTest(unittest.TestCase):
         for required in (
             "isOfficialGoogleSignInSupported()",
             "ColgramQrAuthPolicy.isOfficialGoogleSignInPackage(",
+            "ColgramQrAuthPolicy.shouldShowForeignEgressWarning(",
+            "ColgramSessionHygiene.resetEgressForNetworkChange(",
+            "ColgramConfig.setDpiBypassEnabled(true);",
+            "ColgramProxyManager.ensureLocalBaseRoute(appCtx);",
             "boolean appliedLive = ConnectionsManager.colgramReloadDeviceIdentity()",
             "Перезапустить и применить",
             "switchToLocalDpiDirect(",
@@ -198,6 +202,8 @@ class Cg20AuthQrContractsTest(unittest.TestCase):
             self.assertIn("Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_EMAIL)", la)
             self.assertIn("Открыть почту", la)
             self.assertIn("colgramShouldHideProxyButton()", la)
+            self.assertIn("radialProgressView.setVisibility(View.INVISIBLE);", la)
+            self.assertIn("onAnimationCancel(Animator animation)", la)
             self.assertIn("if (request != BasePermissionsActivity.REQUEST_CODE_SIGN_IN_WITH_GOOGLE)", la)
             self.assertEqual(2, la.count("ColgramLoginPayHelper.onGoogleSignInApiException("))
 

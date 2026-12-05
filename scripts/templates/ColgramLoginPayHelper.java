@@ -27,6 +27,7 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
+import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
@@ -114,39 +115,58 @@ public final class ColgramLoginPayHelper {
         }
     }
 
-    /** Returns true when current pre-login traffic egresses via scraped L3 relay, WARP, or remote user proxy. */
+    /** Returns true when current pre-login traffic egresses via WARP, remote user proxy, or unbypassed L3 relay. */
     public static boolean isForeignProxyEgressActive() {
+        boolean localDpiEnabled = ColgramConfig.isDpiBypassEnabled();
+        boolean localDpiBound = ColgramDpiBypass.isBound();
         ColgramSessionHygiene.EgressMode mode = ColgramSessionHygiene.getActiveEgressMode();
-        if (mode == ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY
-                || mode == ColgramSessionHygiene.EgressMode.WARP_VPN
-                || mode == ColgramSessionHygiene.EgressMode.USER_PROXY) {
-            return true;
-        }
-        if (ColgramDpiBypass.isL3RelayCascadeActive() || ColgramConfig.isWarpEnabled()) {
-            return true;
-        }
-        try {
-            Context appCtx = ApplicationLoader.applicationContext;
-            if (appCtx != null) {
-                SharedPreferences prefs = appCtx.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
-                boolean proxyEnabled = prefs.getBoolean("proxy_enabled", false);
-                String proxyIp = prefs.getString("proxy_ip", "");
-                if (proxyEnabled && !TextUtils.isEmpty(proxyIp) && !ColgramDohResolver.isLoopbackHost(proxyIp)) {
-                    return true;
+
+        boolean remoteUserProxyEnabled = false;
+        SharedConfig.ProxyInfo activeProxy = SharedConfig.currentProxy;
+        if (activeProxy != null) {
+            if (SharedConfig.isProxyEnabled() && activeProxy.settings != null) {
+                String addr = activeProxy.settings.getAddress();
+                if (!TextUtils.isEmpty(addr) && !ColgramDohResolver.isLoopbackHost(addr)) {
+                    remoteUserProxyEnabled = true;
                 }
             }
-        } catch (Throwable ignored) {
+        } else {
+            try {
+                Context appCtx = ApplicationLoader.applicationContext;
+                if (appCtx != null) {
+                    SharedPreferences prefs = appCtx.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
+                    boolean proxyEnabled = prefs.getBoolean("proxy_enabled", false);
+                    String proxyIp = prefs.getString("proxy_ip", "");
+                    if (proxyEnabled && !TextUtils.isEmpty(proxyIp)
+                            && !ColgramDohResolver.isLoopbackHost(proxyIp)
+                            && !localDpiBound) {
+                        remoteUserProxyEnabled = true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
-        return false;
+
+        return ColgramQrAuthPolicy.shouldShowForeignEgressWarning(
+                localDpiEnabled,
+                localDpiBound,
+                ColgramConfig.isWarpEnabled() || mode == ColgramSessionHygiene.EgressMode.WARP_VPN,
+                remoteUserProxyEnabled,
+                mode == ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY
+                        || ColgramDpiBypass.isL3RelayCascadeActive()
+        );
     }
 
     private static String describeForeignEgress(boolean ru) {
         ColgramSessionHygiene.EgressMode mode = ColgramSessionHygiene.getActiveEgressMode();
-        if (mode == ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY || ColgramDpiBypass.isL3RelayCascadeActive()) {
-            return ru ? "Внимание: трафик идёт через L3-релей" : "Warning: routed via public L3 relay";
-        }
         if (mode == ColgramSessionHygiene.EgressMode.WARP_VPN || ColgramConfig.isWarpEnabled()) {
             return ru ? "Внимание: включён WARP VPN" : "Warning: WARP VPN is active";
+        }
+        boolean localBypassActive = ColgramConfig.isDpiBypassEnabled() && ColgramDpiBypass.isBound();
+        if (!localBypassActive
+                && (mode == ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY
+                        || ColgramDpiBypass.isL3RelayCascadeActive())) {
+            return ru ? "Внимание: трафик идёт через L3-релей" : "Warning: routed via public L3 relay";
         }
         return ru ? "Внимание: активен публичный/внешний прокси" : "Warning: public/external proxy is active";
     }
@@ -216,6 +236,8 @@ public final class ColgramLoginPayHelper {
                 ? ApplicationLoader.applicationContext
                 : (activity != null ? activity.getParentActivity() : null);
 
+        ColgramConfig.setDpiBypassEnabled(true);
+
         if (ColgramConfig.isWarpEnabled()) {
             ColgramConfig.setWarpEnabled(false);
             ColgramWarpTunnel.cancelPendingStart();
@@ -228,21 +250,22 @@ public final class ColgramLoginPayHelper {
             }
         }
 
+        ColgramSessionHygiene.resetEgressForNetworkChange(System.currentTimeMillis());
+
         try {
             ColgramProxyManager.onStockProxyToggle(false);
         } catch (Throwable ignored) {}
 
-        if (ColgramDpiBypass.isL3RelayCascadeActive()
-                || ColgramSessionHygiene.getActiveEgressMode() == ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY) {
-            try {
+        try {
+            if (ColgramDpiBypass.isL3RelayCascadeActive()) {
                 ColgramDpiBypass.resetL3WhitelistCache();
                 ColgramDpiBypass.closeAllActiveSessions();
-                if (appCtx != null) {
-                    ColgramProxyManager.ensureLocalBaseRoute(appCtx);
-                }
-                ColgramProxyManager.notifyProxySettingsChanged();
-            } catch (Throwable ignored) {}
-        }
+            }
+            if (appCtx != null) {
+                ColgramProxyManager.ensureLocalBaseRoute(appCtx);
+            }
+            ColgramProxyManager.notifyProxySettingsChanged();
+        } catch (Throwable ignored) {}
 
         try {
             int acct = activity != null ? activity.getCurrentAccount() : UserConfig.selectedAccount;

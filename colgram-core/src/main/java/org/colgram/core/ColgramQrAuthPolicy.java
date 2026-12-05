@@ -82,4 +82,20 @@ public final class ColgramQrAuthPolicy {
     public static boolean isRequestGenerationCurrent(int callbackGeneration, int activeGeneration, boolean dismissed) {
         return !dismissed && callbackGeneration == activeGeneration;
     }
+
+    /**
+     * Returns true only when pre-login traffic genuinely exits via WARP VPN, a user-configured
+     * remote proxy, or an L3 public relay while local DPI bypass is NOT enabled and bound.
+     */
+    public static boolean shouldShowForeignEgressWarning(
+            boolean localDpiEnabled,
+            boolean localDpiBound,
+            boolean warpEnabled,
+            boolean remoteUserProxyEnabled,
+            boolean l3RelayActive) {
+        if (warpEnabled || remoteUserProxyEnabled) {
+            return true;
+        }
+        return l3RelayActive && !(localDpiEnabled && localDpiBound);
+    }
 }

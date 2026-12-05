@@ -1454,5 +1454,63 @@ class Cg20FixLocksTest(unittest.TestCase):
             self.assertIn(sym, ap, sym)
 
 
+class Cg21FixLocksTest(unittest.TestCase):
+    """Permanent regression locks for CG21 real-phone hotfixes (shield flicker & false local-bypass banner)."""
+
+    def test_cg21_login_shield_and_egress_banner_locks(self):
+        shp = _read(SCRIPTS / "signup_hardening_patches.py")
+        for sym in (
+            "radialProgressView.setVisibility(View.INVISIBLE);",
+            "emailChangeSkipButton.getVisibility() == View.VISIBLE",
+            "emailChangeSkipButton.getAlpha() > 0.05f",
+            "doneProgressVisible[DONE_TYPE_ACTION]",
+            "radialProgressView.getVisibility() == View.VISIBLE",
+            "radialProgressView.getAlpha() > 0.05f",
+            "onAnimationCancel(Animator animation)",
+        ):
+            self.assertIn(sym, shp, sym)
+        helper_block = shp.rsplit("    private boolean colgramShouldHideProxyButton() {", 1)[1].split(
+            "    private boolean proxyButtonVisible;", 1
+        )[0]
+        self.assertNotIn(
+            "radialProgressView.getVisibility() == View.VISIBLE || radialProgressView.getAlpha() > 0.05f",
+            helper_block,
+        )
+
+        qr_pol = _read(CORE / "ColgramQrAuthPolicy.java")
+        self.assertIn("public static boolean shouldShowForeignEgressWarning(", qr_pol)
+        self.assertIn("return l3RelayActive && !(localDpiEnabled && localDpiBound);", qr_pol)
+
+        lph = _read(TEMPLATES / "ColgramLoginPayHelper.java")
+        for sym in (
+            "ColgramQrAuthPolicy.shouldShowForeignEgressWarning(",
+            "SharedConfig.isProxyEnabled()",
+            "SharedConfig.currentProxy",
+            "ColgramConfig.setDpiBypassEnabled(true);",
+            "ColgramSessionHygiene.resetEgressForNetworkChange(",
+            "ColgramProxyManager.onStockProxyToggle(false);",
+            "ColgramProxyManager.ensureLocalBaseRoute(appCtx);",
+        ):
+            self.assertIn(sym, lph, sym)
+
+        if TG_SRC.is_dir():
+            self.assertEqual(
+                (CORE / "ColgramQrAuthPolicy.java").read_bytes(),
+                (TG_SRC / "colgram-core/src/main/java/org/colgram/core/ColgramQrAuthPolicy.java").read_bytes(),
+                "ColgramQrAuthPolicy mirror drift",
+            )
+            self.assertEqual(
+                (TEMPLATES / "ColgramLoginPayHelper.java").read_bytes(),
+                (TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ColgramLoginPayHelper.java").read_bytes(),
+                "ColgramLoginPayHelper mirror drift",
+            )
+            la = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java")
+            self.assertIn("radialProgressView.setVisibility(View.INVISIBLE);", la)
+            la_helper = _extract_method(la, "    private boolean colgramShouldHideProxyButton() {")
+            self.assertIn("radialProgressView.getVisibility() == View.VISIBLE", la_helper)
+            self.assertIn("radialProgressView.getAlpha() > 0.05f", la_helper)
+            self.assertNotIn("|| radialProgressView.getAlpha() > 0.05f", la_helper)
+
+
 if __name__ == "__main__":
     unittest.main()

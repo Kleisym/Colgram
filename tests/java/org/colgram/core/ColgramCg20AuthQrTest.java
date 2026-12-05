@@ -104,12 +104,32 @@ public final class ColgramCg20AuthQrTest {
                 "dismissed sheet rejects callback");
     }
 
+    private static void testForeignEgressWarningPolicy() {
+        check(!ColgramQrAuthPolicy.shouldShowForeignEgressWarning(true, true, false, false, false),
+                "local DPI active & bound without external proxy -> false");
+        check(!ColgramQrAuthPolicy.shouldShowForeignEgressWarning(true, true, false, false, true),
+                "local DPI ON & bound + L3 cascade active -> false (never nag user when local bypass already ON)");
+        check(ColgramQrAuthPolicy.shouldShowForeignEgressWarning(true, true, false, true, false),
+                "local DPI ON & bound + remote user proxy -> true");
+        check(ColgramQrAuthPolicy.shouldShowForeignEgressWarning(true, true, true, false, false),
+                "local DPI ON & bound + WARP VPN -> true");
+        check(ColgramQrAuthPolicy.shouldShowForeignEgressWarning(false, false, false, false, true),
+                "local DPI OFF + L3 relay active -> true");
+        check(ColgramQrAuthPolicy.shouldShowForeignEgressWarning(true, false, false, false, true),
+                "local DPI enabled in config but NOT bound + L3 relay -> true");
+        check(ColgramQrAuthPolicy.shouldShowForeignEgressWarning(false, true, false, false, true),
+                "local DPI disabled in config + L3 relay -> true");
+        check(!ColgramQrAuthPolicy.shouldShowForeignEgressWarning(false, false, false, false, false),
+                "direct connection with nothing external active -> false");
+    }
+
     public static void main(String[] args) {
         testRefreshDelayComputation();
         testCountdownTicker();
         testGoogleSignInPackageGate();
         testFirebaseSmsChallengeGate();
         testErrorAndGenerationGuards();
-        System.out.println("ColgramCg20AuthQrTest: ALL 5 TEST GROUPS PASSED");
+        testForeignEgressWarningPolicy();
+        System.out.println("ColgramCg20AuthQrTest: ALL 6 TEST GROUPS PASSED");
     }
 }
