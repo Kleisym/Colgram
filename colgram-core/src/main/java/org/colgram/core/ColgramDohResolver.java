@@ -246,7 +246,15 @@ public final class ColgramDohResolver {
         return true;
     }
 
+    private static volatile Boolean ipv6RoutableOverrideForTest = null;
+
+    static void setIpv6RoutableOverrideForTest(Boolean override) {
+        ipv6RoutableOverrideForTest = override;
+    }
+
     public static boolean hasRoutableIpv6ForCurrentSocket(boolean isProtected) {
+        Boolean testOverride = ipv6RoutableOverrideForTest;
+        if (testOverride != null) return testOverride;
         return hasRoutableIpv6ForCurrentSocket(
                 isProtected,
                 hasGlobalRoutableIpv6(),
@@ -893,7 +901,9 @@ public final class ColgramDohResolver {
         String key = cleaned.toLowerCase(java.util.Locale.ROOT);
         InetAddress[] cachedV6 = null;
         java.util.concurrent.CompletableFuture<InetAddress[]> v6Future = null;
-        if (ColgramConfig.isDohEnabled()) {
+        boolean isProtected = ColgramDpiBypass.activeSystemDpiVpn() != null;
+        boolean wantIpv6 = ColgramConfig.isDohEnabled() && hasRoutableIpv6ForCurrentSocket(isProtected);
+        if (wantIpv6) {
             InetAddress[] hit6 = getCachedEntry(aaaaCache, key, System.currentTimeMillis());
             if (hit6 != null) {
                 cachedV6 = hit6;
@@ -912,7 +922,7 @@ public final class ColgramDohResolver {
                 if (a != null && !merged.contains(a)) merged.add(a);
             }
         }
-        if (ColgramConfig.isDohEnabled()) {
+        if (wantIpv6) {
             InetAddress[] v6 = cachedV6;
             if (v6 == null) {
                 if (v6Future != null) {

@@ -41,11 +41,12 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
     def test_dpi_bypass_concurrency_timeouts_and_no_sleep_fast_paths(self):
         dpi = read_text(CORE / "ColgramDpiBypass.java")
 
-        # Concurrent permit backoff (maxConcurrent = 4) and raised pool/session limits
+        # Concurrent permit backoff (maxConcurrent = 12) and raised pool/session limits
         self.assertRegex(
             dpi,
-            r"new\s+ColgramConnectFailureBackoff\(\s*CONNECT_FAILURE_BASE_DELAY_MS\s*,\s*CONNECT_FAILURE_MAX_DELAY_MS\s*,\s*4\s*\)",
+            r"new\s+ColgramConnectFailureBackoff\(\s*CONNECT_FAILURE_BASE_DELAY_MS\s*,\s*CONNECT_FAILURE_MAX_DELAY_MS\s*,\s*12\s*\)",
         )
+        self.assertIn("private static boolean ownsListener(ServerSocket listener, long generation)", dpi)
         for const_pattern in (
             r"MAX_WORKER_POOL_THREADS\s*=\s*384\b",
             r"SYSTEM_WIDE_CLIENT_CAP\s*=\s*256\b",
@@ -53,8 +54,8 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
             r"DIAL_GROUPS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*28\s*\)",
             r"MAX_ACTIVE_SESSIONS\s*=\s*160\b",
             r"REJECT_RETRY_DELAY_MS\s*=\s*120L\b",
-            r"CONNECT_FAILURE_BASE_DELAY_MS\s*=\s*1200L\b",
-            r"CONNECT_FAILURE_MAX_DELAY_MS\s*=\s*15000L\b",
+            r"CONNECT_FAILURE_BASE_DELAY_MS\s*=\s*400L\b",
+            r"CONNECT_FAILURE_MAX_DELAY_MS\s*=\s*4000L\b",
             r"FIRST_REPLY_TIMEOUT_MS\s*=\s*750\b",
             r"CELLULAR_FIRST_REPLY_TIMEOUT_MS\s*=\s*1800\b",
             r"TELEGRAM_DIAL_BUDGET_MS\s*=\s*1100\b",

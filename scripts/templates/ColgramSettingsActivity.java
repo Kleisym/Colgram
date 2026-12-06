@@ -132,16 +132,21 @@ public class ColgramSettingsActivity extends BaseFragment {
         }
     };
     private String lastVisibleNetworkState = "";
+
+    private String buildVisibleNetworkState() {
+        return warpStatusLine() + "|" + ColgramProxyDoctor.getStatusSummary()
+                + "|" + ColgramConfig.isWarpEnabled() + "|" + dpiStatusLine()
+                + "|" + systemDpiStatusLine() + "|" + systemDpiPending
+                + "|" + ColgramProxyManager.hasActiveRouteForUi()
+                + "|" + ColgramProxyManager.getProxySelectionStatus() + "|" + subscriptionStatusLine()
+                + "|" + isAndroidVpnActive();
+    }
+
     private final Runnable refreshVisibleNetworkState = new Runnable() {
         @Override
         public void run() {
             if (!screenVisible) return;
-            String state = warpStatusLine() + "|" + ColgramProxyDoctor.getStatusSummary()
-                    + "|" + ColgramConfig.isWarpEnabled() + "|" + dpiStatusLine()
-                    + "|" + systemDpiStatusLine() + "|" + systemDpiPending
-                    + "|" + ColgramProxyManager.hasActiveRouteForUi()
-                    + "|" + ColgramProxyManager.getProxySelectionStatus() + "|" + subscriptionStatusLine()
-                    + "|" + isAndroidVpnActive();
+            String state = buildVisibleNetworkState();
             if (!state.equals(lastVisibleNetworkState)) {
                 lastVisibleNetworkState = state;
                 if (listAdapter != null && getParentActivity() != null) {
@@ -931,6 +936,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             showWarpRelayDialog();
             return true;
         });
+        lastVisibleNetworkState = buildVisibleNetworkState();
         return fragmentView;
     }
 
@@ -939,7 +945,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         super.onResume();
         screenVisible = true;
         uiHandler.removeCallbacks(refreshVisibleNetworkState);
-        uiHandler.post(refreshVisibleNetworkState);
+        uiHandler.postDelayed(refreshVisibleNetworkState, 400L);
     }
 
     @Override
@@ -965,6 +971,7 @@ public class ColgramSettingsActivity extends BaseFragment {
 
     private void refreshSettings() {
         if (isFinishing() || listAdapter == null || getParentActivity() == null) return;
+        lastVisibleNetworkState = buildVisibleNetworkState();
         listAdapter.notifyItemRangeChanged(0, rowCount);
     }
 

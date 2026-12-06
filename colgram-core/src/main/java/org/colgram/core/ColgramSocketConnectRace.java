@@ -18,14 +18,45 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** Small endpoint race under a single deadline. The result is only a TCP socket, not MTProto. */
 public final class ColgramSocketConnectRace {
     private static final int SOCKET_BUFFER_BYTES = 262144;
-    private static final ExecutorService RACE_POOL = new ThreadPoolExecutor(
-            0, 64, 30L, TimeUnit.SECONDS,
-            new SynchronousQueue<>(),
-            r -> {
-                Thread t = new Thread(r, "colgram-race-dial");
-                t.setDaemon(true);
-                return t;
-            });
+    static final int MAX_RACE_POOL_THREADS = 192;
+    private static final ThreadPoolExecutor RACE_POOL = createRacePool();
+
+    private static ThreadPoolExecutor createRacePool() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                0, MAX_RACE_POOL_THREADS, 30L, TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "colgram-race-dial");
+                    t.setDaemon(true);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    static int racePoolMaxThreadsForTest() {
+        return RACE_POOL.getMaximumPoolSize();
+    }
+
+    static boolean submitRaceTask(List<Future<?>> futures, Runnable task) {
+        if (task == null) return false;
+        try {
+            Future<?> f = RACE_POOL.submit(task);
+            if (futures != null) futures.add(f);
+            return true;
+        } catch (Throwable rejected) {
+            try {
+                java.util.concurrent.FutureTask<Void> fallback = new java.util.concurrent.FutureTask<>(task, null);
+                Thread overflow = new Thread(fallback, "colgram-race-overflow");
+                overflow.setDaemon(true);
+                overflow.start();
+                if (futures != null) futures.add(fallback);
+                return true;
+            } catch (Throwable oom) {
+                return false;
+            }
+        }
+    }
 
     private ColgramSocketConnectRace() {}
 
@@ -199,9 +230,7 @@ public final class ColgramSocketConnectRace {
             }
         };
 
-        try {
-            futures.add(RACE_POOL.submit(primaryTask));
-        } catch (Throwable rejected) {
+        if (!submitRaceTask(futures, primaryTask)) {
             primaryDone.countDown();
             if (remaining.decrementAndGet() == 0) outcome.countDown();
         }
@@ -272,9 +301,7 @@ public final class ColgramSocketConnectRace {
                     if (remaining.decrementAndGet() == 0) outcome.countDown();
                 }
             };
-            try {
-                futures.add(RACE_POOL.submit(altTask));
-            } catch (Throwable rejected) {
+            if (!submitRaceTask(futures, altTask)) {
                 if (remaining.decrementAndGet() == 0) outcome.countDown();
             }
         }

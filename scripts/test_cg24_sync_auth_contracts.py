@@ -97,6 +97,7 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
         self.assertNotIn("import org.json.", drp)
         self.assertIn('REPLY_BAR_DELETED_SUBTITLE = "Ответ на удалённое сообщение"', drp)
         self.assertIn("public static ComposedReply composeDeletedReply(", drp)
+        self.assertIn("public static String stripLeadingQuotePrefix(String text, int leadingBlockquoteEnd)", drp)
 
         am = (CORE / "ColgramAccountManager.java").read_text(encoding="utf-8")
         self.assertIn("canOverwriteWrappedMasterKey(", am)
@@ -281,6 +282,12 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
 
             chat = snap1["TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java"].decode("utf-8")
             self.assertIn("ColgramDeletedReplyPolicy.formatReplyBarTitle(", chat)
+            self.assertGreaterEqual(chat.count("ColgramDeletedReplyPolicy.formatReplyBarTitle("), 2)
+            self.assertIn("} else if (user != null) {", chat)
+            self.assertIn("ColgramDeletedReplyPolicy.stripLeadingQuotePrefix(colgramRawPreview, colgramLeadBqEnd)", chat)
+            self.assertIn("boolean colgramKeepActiveReply = false;", chat)
+            self.assertIn("showFieldPanelForReplyQuote(replyingMessageObject, replyingQuote);", chat)
+            self.assertIn("showFieldPanelForReply(replyingMessageObject);", chat)
             self.assertIn("shouldPreserveDeletedForDialog(dialog_id, getMessagesController().isDialogMuted(dialog_id, 0))", chat)
             self.assertIn("shouldPreserveDeletedForDialog(did, colgramClearMuted)", chat)
 
@@ -288,11 +295,22 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             self.assertIn("colgramBuildDeletedReplyPayload(", smh)
             self.assertIn("TL_messageEntityBlockquote", smh)
             self.assertIn("TL_inputMessageEntityMentionName", smh)
-            self.assertIn("replyToMsg = replyToTopMsg;", smh)
-            # M1 + S7 locks in SendMessagesHelper
+            # CG25 Bug 4A-4C & 4F locks
+            self.assertIn("deletedMsg.messageOwner.post", smh)
+            self.assertIn("deletedMsg.isOutOwner() ? getUserConfig().getClientUserId() : deletedMsg.getDialogId()", smh)
+            self.assertIn("TLRPC.TL_inputUser selfInput = new TLRPC.TL_inputUser();", smh)
+            self.assertIn("inUser instanceof TLRPC.TL_inputUser && inUser.access_hash != 0L", smh)
+            self.assertIn("inUser instanceof TLRPC.TL_inputUserFromMessage", smh)
+            self.assertIn("colgramFindLeadingBlockquoteEnd(deletedMsg)", smh)
+            self.assertIn("ColgramDeletedReplyPolicy.stripLeadingQuotePrefix(rawText, leadingBqEnd)", smh)
+            self.assertIn("MessageObject colgramSafeTop = (replyToTopMsg != null", smh)
+            self.assertIn("boolean colgramSkipDuplicateAlbumQuote = false;", smh)
+            self.assertIn("replyToMsg = colgramSafeTop;", smh)
+            self.assertIn("sendMessageParams.replyToMsg = colgramSafeTop;", smh)
+            # M1 + S7/4F locks in SendMessagesHelper
             self.assertIn("getMessagesController().colgramSnapshotLiveMessageMedia(colgramEditDid, newMsg);", smh)
             self.assertNotIn("SendMessageParams.of(comp.fullText, peer, replyToTopMsg, replyToTopMsg", smh)
-            self.assertIn("SendMessageParams.of(comp.fullText, peer, null, null, null, false, quoteEnts", smh)
+            self.assertIn("SendMessageParams.of(comp.fullText, peer, colgramSafeTop, colgramSafeTop, null, false, quoteEnts", smh)
 
             for mute_ui_rel in (
                 "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatNotificationsPopupWrapper.java",
@@ -407,6 +425,198 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
         self.assertNotIn("if _raw_mc_read in _mc_norm:", rsp_src)
         self.assertNotIn("and _max_poison_old in _mc_norm:", rsp_src)
         self.assertNotIn("and _read_task_old in _mc_norm:", rsp_src)
+
+    def test_cg25_deleted_reply_pristine_and_upgrade_two_pass_idempotency(self) -> None:
+        import subprocess
+        import cg24_sync_auth_patches as cg24_sync
+
+        def _make_patcher(misses: list, rewrites: list):
+            def _eol_patch(path: str, old: str, new: str, label: str) -> bool:
+                p = Path(path)
+                raw = p.read_bytes()
+                use_crlf = b"\r\n" in raw
+                norm = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+                old_norm = old.replace("\r\n", "\n")
+                new_norm = new.replace("\r\n", "\n")
+                if new_norm in norm:
+                    return True
+                if old_norm not in norm:
+                    misses.append(f"{label} ({p.name})")
+                    return False
+                updated = norm.replace(old_norm, new_norm, 1)
+                if use_crlf:
+                    updated = updated.replace("\n", "\r\n")
+                p.write_bytes(updated.encode("utf-8"))
+                rewrites.append(f"{label} ({p.name})")
+                return True
+
+            return _eol_patch
+
+        # 1) Always-run synthetic pristine (f2908b14 + 010) 2-pass idempotency test (Linux + Windows CI)
+        pristine_chat = (
+            "                } else if (name == null && messageObjectToReply.isFromUser()) {\n"
+            "                    if (messageObjectToReply.messageOwner.from_id.channel_id != 0) {\n"
+            "                        TLRPC.Chat chat = getMessagesController().getChat(messageObjectToReply.messageOwner.from_id.channel_id);\n"
+            "                        if (chat == null) {\n"
+            "                            return;\n"
+            "                        }\n"
+            '                        name = new SpannableStringBuilder(ChatObject.isChannelAndNotMegaGroup(chat) ? MessageObject.channelSpan() : MessageObject.groupSpan()).append(" ").append(chat.title);\n'
+            "                    } else {\n"
+            "                        TLRPC.User user = getMessagesController().getUser(messageObjectToReply.messageOwner.from_id.user_id);\n"
+            "                        if (user == null) {\n"
+            "                            return;\n"
+            "                        }\n"
+            "                        name = UserObject.getUserName(user);\n"
+            "                    }\n"
+            "                } else if (name == null) {\n"
+            "                    TLRPC.Chat chat = null;\n"
+            "                    TLRPC.User user = null;\n"
+            "                    if (ChatObject.isChannel(currentChat) && currentChat.megagroup && messageObjectToReply.isForwardedChannelPost()) {\n"
+            "                        chat = getMessagesController().getChat(messageObjectToReply.messageOwner.fwd_from.from_id.channel_id);\n"
+            "                    } else {\n"
+            "                        final long did = messageObjectToReply.getSenderId();\n"
+            "                        if (did < 0) {\n"
+            "                            chat = getMessagesController().getChat(-did);\n"
+            "                        } else {\n"
+            "                            user = getMessagesController().getUser(did);\n"
+            "                        }\n"
+            "                    }\n"
+            "                    if (chat == null && user == null) {\n"
+            "                        return;\n"
+            "                    }\n"
+            "                    if (chat != null) {\n"
+            '                        name = new SpannableStringBuilder(ChatObject.isChannelAndNotMegaGroup(chat) ? MessageObject.channelSpan() : MessageObject.groupSpan()).append(" ").append(chat.title);\n'
+            "                    } else {\n"
+            "                        name = UserObject.getUserName(user);\n"
+            "                    }\n"
+            "                }\n"
+            "                } else if (quote != null && !quote.todo && !quote.poll) {\n"
+            "                    replyIconImageView.setImageResource(R.drawable.filled_reply_quote);\n"
+            '                    nameText = AndroidUtilities.replaceCharSequence("%s", LocaleController.getString(R.string.ReplyToQuote), name == null ? "" : name);\n'
+            "                } else {\n"
+            "                    if (messagePreviewParams == null || messagePreviewParams.hasSecretMessages || isQuickRepliesOrWelcomeMessagesMode()) {\n"
+            "                        replyIconImageView.setImageResource(R.drawable.ic_ab_reply);\n"
+            "                    } else {\n"
+            "                        replyIconImageView.setImageResource(R.drawable.filled_reply_settings);\n"
+            "                    }\n\n"
+            "                    if (messageObjectToReply != null && messageObjectToReply.isEphemeral()) {\n"
+            "                        final ColoredImageSpan coloredImageSpan = new ColoredImageSpan(R.drawable.mini_ephemeral_hidden_14);\n"
+            "                        coloredImageSpan.setColorKey(Theme.key_chat_replyPanelName);\n"
+            "                        SpannableStringBuilder ssb = new SpannableStringBuilder();\n"
+            '                        ssb.append("* ");\n'
+            '                        ssb.append(name == null ? LocaleController.formatString(R.string.ReplyTo, "") : name);\n'
+            "                        ssb.setSpan(coloredImageSpan, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);\n"
+            "                        nameText = ssb;\n"
+            "                    } else {\n"
+            '                        nameText = AndroidUtilities.replaceCharSequence("%s", LocaleController.getString(R.string.ReplyTo), name == null ? "" : name);\n'
+            "                    }\n"
+            "                }\n"
+            "                } else if (messageObjectToReply.messageText != null || messageObjectToReply.caption != null) {\n"
+            "                    CharSequence mess = new SpannableStringBuilder(messageObjectToReply.caption != null ? messageObjectToReply.caption : messageObjectToReply.messageText);\n"
+            "                    mess = FormattedDateSpan.restoreFormatedDateEntities(mess);\n"
+            "                    sourceText = mess;\n"
+            "                    if (mess.length() > 150) {\n"
+            "                        mess = mess.subSequence(0, 150);\n"
+            "                    }\n"
+            "                    mess = AndroidUtilities.replaceNewLines(mess);\n"
+            "                    mess = Emoji.replaceEmoji(mess, replyObjectTextView.getPaint().getFontMetricsInt(), false);\n"
+            "                    if (messageObjectToReply.messageOwner != null && messageObjectToReply.messageOwner.entities != null) {\n"
+            "                        mess = MessageObject.replaceAnimatedEmoji(mess, messageObjectToReply.messageOwner.entities, replyObjectTextView.getPaint().getFontMetricsInt());\n"
+            "                    }\n"
+            "                    replyObjectText = mess;\n"
+            "                }\n"
+            "                for (Integer messageId : preserveIds) {\n"
+            "                    if (replyingMessageObject != null && replyingMessageObject.getId() == messageId) {\n"
+            "                        replyingMessageObject = null;\n"
+            "                        replyingQuote = null;\n"
+            "                        fallbackFieldPanel();\n"
+            "                    }\n"
+            "                    if (editingMessageObject != null && editingMessageObject.getId() == messageId) {\n"
+            "                        hideFieldPanel(true);\n"
+            "                    }\n"
+            "                    for (int sIdx = 0; sIdx <= 1; sIdx++) {\n"
+            "                        if (selectedMessagesIds[sIdx].indexOfKey(messageId) >= 0) {\n"
+            "                            selectedMessagesIds[sIdx].remove(messageId);\n"
+            "                            selectedMessagesCanCopyIds[sIdx].remove(messageId);\n"
+            "                            selectedMessagesCanStarIds[sIdx].remove(messageId);\n"
+            "                            selectionTouched = true;\n"
+            "                        }\n"
+            "                    }\n"
+            "                    // CRITICAL: Check if this message actually belongs to the open chat BEFORE marking dialog_id deleted!\n"
+            "                    // Otherwise remote private-chat deletes (channelId == 0) poison unrelated open chats!\n"
+            "                    if (retained == null || retained.deleted) {\n"
+            "                        continue;\n"
+            "                    }\n"
+            "                    org.colgram.core.ColgramHookHandler.hookShouldPreventDelete(retained.getDialogId(), messageId);\n"
+            "                    if (retained.getDialogId() != dialog_id) {\n"
+            "                        org.colgram.core.ColgramHookHandler.hookShouldPreventDelete(dialog_id, messageId);\n"
+            "                    }\n"
+            "                }\n"
+        )
+        pristine_smh = (
+            "public class SendMessagesHelper {\n"
+            "    public void sendMessage(SendMessageParams sendMessageParams) {\n"
+            "        if (replyQuote != null && replyQuote.message != null && replyToMsg != null) {\n"
+            "            replyToMsg = replyQuote.message;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_repo = Path(tmp) / "pristine"
+            chat_f = tmp_repo / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java"
+            smh_f = tmp_repo / "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java"
+            chat_f.parent.mkdir(parents=True, exist_ok=True)
+            smh_f.parent.mkdir(parents=True, exist_ok=True)
+            chat_f.write_text(pristine_chat, encoding="utf-8")
+            smh_f.write_text(pristine_smh, encoding="utf-8")
+
+            m1, r1 = [], []
+            cg24_sync._patch_deleted_reply(str(tmp_repo), _make_patcher(m1, r1))
+            self.assertEqual([], m1, f"Synthetic pristine Pass 1 misses: {m1}")
+            self.assertGreaterEqual(len(r1), 6)
+            snap_chat = chat_f.read_bytes()
+            snap_smh = smh_f.read_bytes()
+
+            m2, r2 = [], []
+            cg24_sync._patch_deleted_reply(str(tmp_repo), _make_patcher(m2, r2))
+            self.assertEqual([], m2, f"Synthetic pristine Pass 2 misses: {m2}")
+            self.assertEqual([], r2, f"Synthetic pristine Pass 2 rewrites: {r2}")
+            self.assertEqual(snap_chat, chat_f.read_bytes())
+            self.assertEqual(snap_smh, smh_f.read_bytes())
+
+        # 2) Real git f2908b14 upstream copies when Telegram-Src git checkout is present
+        if (TG_SRC / "TMessagesProj").is_dir() and (TG_SRC / ".git").exists():
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_repo = Path(tmp) / "f2908b14"
+                for rel in (
+                    "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+                    "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java",
+                ):
+                    raw_bytes = subprocess.check_output(
+                        ["git", "-C", str(TG_SRC), "show", f"f2908b14:{rel}"]
+                    )
+                    dst = tmp_repo / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(raw_bytes)
+                m1, r1 = [], []
+                cg24_sync._patch_deleted_reply(str(tmp_repo), _make_patcher(m1, r1))
+                self.assertEqual([], m1, f"Real f2908b14 Pass 1 misses: {m1}")
+                self.assertGreaterEqual(len(r1), 5)
+                snap = {
+                    rel: (tmp_repo / rel).read_bytes()
+                    for rel in (
+                        "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+                        "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java",
+                    )
+                }
+                m2, r2 = [], []
+                cg24_sync._patch_deleted_reply(str(tmp_repo), _make_patcher(m2, r2))
+                self.assertEqual([], m2, f"Real f2908b14 Pass 2 misses: {m2}")
+                self.assertEqual([], r2, f"Real f2908b14 Pass 2 rewrites: {r2}")
+                for rel, b in snap.items():
+                    self.assertEqual(b, (tmp_repo / rel).read_bytes(), f"Real f2908b14 drift on {rel}")
 
 
 if __name__ == "__main__":

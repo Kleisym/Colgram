@@ -545,37 +545,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         };""",
         "ApplicationLoader.java diff network capabilities to filter LTE RSSI jitter",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        app_loader,
-        [
-            """    private static void refreshNetworkAndNotify() {
-        lastKnownNetworkType = -1;
-        lastNetworkCheckTypeTime = 0;
-        try {
-            if (connectivityManager != null) {
-                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
-            }
-        } catch (Throwable ignore) {
-        }
-        if (!applicationInited) {
-            return;
-        }
-        boolean isSlow = isConnectionSlow();
-        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-            try {
-                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
-                    ConnectionsManager cm = ConnectionsManager.getInstance(a);
-                    cm.checkConnection();
-                    cm.resumeNetworkMaybe();
-                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
-                }
-            } catch (Throwable ignore) {
-            }
-        }
-    }"""
-        ],
-        """    private static final Runnable colgramDeferredNetworkRefresh = ApplicationLoader::refreshNetworkAndNotify;
+    # Clean up if an earlier suffix-ordered run left the legacy CG24 colgramDeferredNetworkRefresh header above the CG25 block
+    if os.path.exists(app_loader):
+        with open(app_loader, "r", encoding="utf-8", errors="ignore") as _af:
+            _al_txt = _af.read()
+        _legacy_dup_hdr = """    private static final Runnable colgramDeferredNetworkRefresh = ApplicationLoader::refreshNetworkAndNotify;
 
     private static void colgramNotifySystemNetworkTransition(boolean isVpnTransition) {
         try {
@@ -612,6 +586,156 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             applicationHandler.removeCallbacks(colgramDeferredNetworkRefresh);
             applicationHandler.postDelayed(colgramDeferredNetworkRefresh, 150L);
         } else {
+            refreshNetworkAndNotify();
+        }
+    }
+
+"""
+        if "hasRecentForceReconnectWithin(650L)" in _al_txt and "ApplicationLoader::refreshNetworkAndNotify" in _al_txt:
+            eol_patch_fn(app_loader, _legacy_dup_hdr, "", "ApplicationLoader.java strip duplicate legacy colgramDeferredNetworkRefresh")
+
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """    private static final Runnable colgramDeferredNetworkRefresh = ApplicationLoader::refreshNetworkAndNotify;
+
+    private static void colgramNotifySystemNetworkTransition(boolean isVpnTransition) {
+        try {
+            org.colgram.core.ColgramProxyManager.onSystemNetworkTransition(applicationContext, isVpnTransition);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void refreshNetworkAndNotify(boolean deferOnVpnTransition) {
+        if (!deferOnVpnTransition) {
+            refreshNetworkAndNotify();
+            return;
+        }
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        if (applicationHandler != null) {
+            applicationHandler.removeCallbacks(colgramDeferredNetworkRefresh);
+            applicationHandler.postDelayed(colgramDeferredNetworkRefresh, 150L);
+        } else {
+            refreshNetworkAndNotify();
+        }
+    }
+
+    private static void refreshNetworkAndNotify() {
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    ConnectionsManager cm = ConnectionsManager.getInstance(a);
+                    cm.checkConnection();
+                    cm.resumeNetworkMaybe();
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+    }""",
+            """    private static void refreshNetworkAndNotify() {
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    ConnectionsManager cm = ConnectionsManager.getInstance(a);
+                    cm.checkConnection();
+                    cm.resumeNetworkMaybe();
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+    }"""
+        ],
+        """    private static final Runnable colgramDeferredNetworkRefresh = () -> {
+        if (org.colgram.core.ColgramProxyManager.hasRecentForceReconnectWithin(650L)) {
+            return;
+        }
+        refreshNetworkAndNotify();
+    };
+
+    private static void colgramNotifySystemNetworkTransition(boolean isVpnTransition) {
+        try {
+            org.colgram.core.ColgramProxyManager.onSystemNetworkTransition(applicationContext, isVpnTransition);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void refreshNetworkAndNotify(boolean deferOnVpnTransition) {
+        boolean colgramOwnsCallback = false;
+        try {
+            colgramOwnsCallback = org.colgram.core.ColgramProxyManager.isNetworkCallbackRegistered();
+        } catch (Throwable ignored) {}
+        if (!deferOnVpnTransition && !colgramOwnsCallback) {
+            refreshNetworkAndNotify();
+            return;
+        }
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        if (applicationHandler != null) {
+            applicationHandler.removeCallbacks(colgramDeferredNetworkRefresh);
+            applicationHandler.postDelayed(colgramDeferredNetworkRefresh, 180L);
+        } else if (!org.colgram.core.ColgramProxyManager.hasRecentForceReconnectWithin(650L)) {
             refreshNetworkAndNotify();
         }
     }

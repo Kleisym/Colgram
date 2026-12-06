@@ -1062,7 +1062,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         for sym in (
             "L3_PIN_MONITOR",
             "compareRelaysByStability",
-            "setKeepalive(25, 10, 3, 20_000)",
+            "setKeepalive(60, 15, 4, 60_000)",
             "SYSTEM_WIDE_SESSIONS",
             "MAX_SYSTEM_WIDE_SESSIONS = 384",
             "systemWideWorkerPool",
@@ -1074,7 +1074,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         self.assertNotIn("l3RelayPenaltyUntil.clear()", clear_cd)
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
-        self.assertIn("setKeepalive(25, 10, 3, 20_000)", wss)
+        self.assertIn("setKeepalive(60, 15, 4, 60_000)", wss)
         self.assertIn("PREWARM_TTL_MS = 75_000L;", wss)
         self.assertIn("25_000L", wss)
 
@@ -1230,7 +1230,7 @@ class Cg19FixLocksTest(unittest.TestCase):
             "onClientTx(long",
             "txBytesSinceReply",
             "flushSystemDpiDnsCache(",
-            "setKeepalive(25, 10, 3, 20_000)",
+            "setKeepalive(60, 15, 4, 60_000)",
             "setKeepalive(120, 30, 3, 45_000)",
         ):
             self.assertIn(sym, dpi, sym)
@@ -1924,6 +1924,165 @@ class Cg24FixLocksTest(unittest.TestCase):
             self.assertIn("ColgramObservedPresenceStore.formatObservedSuffix(", lc_src)
             self.assertIn("colgram_dialog_id", la_src)
             self.assertIn("colgramIsScrimOrOverlayBgKey", th_src)
+
+
+class Cg25FixLocksTest(unittest.TestCase):
+    """Locks all 7 CG25 upgrades across CG25-1 (Turbo Instant Bypass & Zero Flap),
+    CG25-2 (News Edge-to-Edge/No-Toast, Settings Crop Fix & Nested Deleted-Reply 4A-4F),
+    and CG25-3 (Colemailer Rich Composer, Premium Emoji & 1-Tap Chat/Folder Menus)."""
+
+    def test_cg25_stream1_turbo_instant_bypass_zero_flap_and_passive_catalog_isolation(self):
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "shouldSkipRawForWsFast(",
+            "persistWssTransportPreferred(",
+            "speculativeWsByRawSocket",
+            "hasLiveEstablishedMainDcSession()",
+            "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 256L;",
+            "CONNECT_FAILURE_BASE_DELAY_MS = 400L;",
+            "CONNECT_FAILURE_MAX_DELAY_MS = 4000L;",
+            "setKeepalive(60, 15, 4, 60_000)",
+            "private static boolean ownsListener(ServerSocket listener, long generation)",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        wss = _read(CORE / "ColgramTelegramWsBridge.java")
+        for sym in (
+            "PREWARM_TARGET_DCS = {2, -2, 4, -4};",
+            "DNS_REFRESH_POOL",
+            "buildSecondaryDcRaceModes(",
+            "buildColdRaceModes(",
+            "buildUniqueEdgeRacePlan(",
+            "effectivePrewarmCapFor(",
+            "setKeepalive(60, 15, 4, 60_000)",
+        ):
+            self.assertIn(sym, wss, sym)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "PASSIVE_CATALOG_SETTLE_AFTER_CONNECT_MS = 15_000L;",
+            "PASSIVE_FEED_CONCURRENCY = 3;",
+            "PASSIVE_SELECTION_TCP_CONCURRENCY = 4;",
+            "PASSIVE_GUEST_PROBE_CONCURRENCY = 2;",
+            "shouldAllowLocalBypassForCatalogProbe(",
+            "shouldThrottlePassiveCatalogForLiveDpi(",
+            "passiveCatalogDeferDelayMs(",
+            "isNetworkCallbackRegistered()",
+            "hasRecentForceReconnectWithin(",
+        ):
+            self.assertIn(sym, pm, sym)
+
+        doh = _read(CORE / "ColgramDohResolver.java")
+        res_v6 = _extract_method(doh, "public static InetAddress[] resolveWithIpv6(String hostname)")
+        self.assertIn("hasRoutableIpv6ForCurrentSocket(isProtected)", res_v6)
+
+        race = _read(CORE / "ColgramSocketConnectRace.java")
+        self.assertIn("MAX_RACE_POOL_THREADS = 192;", race)
+        self.assertIn("submitRaceTask(", race)
+
+        bbp = _read(SCRIPTS / "bypass_bg_patches.py")
+        self.assertIn("hasRecentForceReconnectWithin(650L)", bbp)
+
+    def test_cg25_stream2_news_ui_settings_crop_and_nested_deleted_reply_locks(self):
+        news = _read(TEMPLATES / "ColgramNewsFeedActivity.java")
+        self.assertNotIn("ColgramUiKit.showNotice(", _extract_method(news, "private void finishNetworkRefresh("))
+        for sym in (
+            "isSupportEdgeToEdge()",
+            "drawEdgeNavigationBar()",
+            "setOnApplyWindowInsetsListener(",
+            "pullStartX",
+            "pullStartY",
+            "DefaultItemAnimator",
+        ):
+            self.assertIn(sym, news, sym)
+
+        chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
+        anim_fn = _extract_method(chrome, "public static void attachDynamicListAnimations(")
+        self.assertIn("listView.hasSections()", anim_fn)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        self.assertIn("buildVisibleNetworkState()", csa)
+        self.assertIn("400L", csa)
+
+        drp = _read(CORE / "ColgramDeletedReplyPolicy.java")
+        self.assertIn("public static String stripLeadingQuotePrefix(String text, int leadingBlockquoteEnd)", drp)
+        self.assertNotIn("import android.", drp)
+        self.assertNotIn("import org.telegram.", drp)
+
+        cg24_sync = _read(SCRIPTS / "cg24_sync_auth_patches.py")
+        for sym in (
+            "stripLeadingQuotePrefix(",
+            "TL_inputUserFromMessage",
+            "colgramSafeTop",
+        ):
+            self.assertIn(sym, cg24_sync, sym)
+
+    def test_cg25_stream3_colemailer_rich_composer_premium_emoji_and_menus_locks(self):
+        cme = _read(CORE / "ColgramColemailerEngine.java")
+        for sym in (
+            "class TextEntity",
+            "class RenderedTemplate",
+            "serializeEntitiesJson(",
+            "deserializeEntitiesJson(",
+            "toBotApiEntitiesJson(",
+            "renderBroadcastTemplateWithEntities(",
+        ):
+            self.assertIn(sym, cme, sym)
+        self.assertNotIn("import org.telegram.", cme)
+        self.assertNotIn("import org.json.", cme)
+
+        bcast = _read(TEMPLATES / "ColgramBroadcastActivity.java")
+        for sym in (
+            "public ColgramBroadcastActivity()",
+            "openForChat(long dialogId, String title)",
+            "openForFolder(int folderId, String folderName)",
+            "EditTextCaption",
+            "EmojiView",
+        ):
+            self.assertIn(sym, bcast, sym)
+        self.assertNotIn("Toast.makeText", bcast)
+        self.assertNotIn("AlertDialog.Builder", bcast)
+
+        bridge = _read(TEMPLATES / "ColgramNativeColemailerBridge.java")
+        for sym in (
+            "TL_messageEntityCustomEmoji",
+            "prepareSendingVideo(",
+            "prepareSendingDocuments(",
+            "toBotApiEntitiesJson(",
+        ):
+            self.assertIn(sym, bridge, sym)
+
+        def_mail = _read(SCRIPTS / "cg24_def_mail_patches.py")
+        for sym in (
+            "ColgramBroadcastActivity.openForChat(",
+            "ColgramBroadcastActivity.openForFolder(",
+            "Настроить рассылку на папку",
+        ):
+            self.assertIn(sym, def_mail, sym)
+
+        if os.name == "nt":
+            for tpl_name in (
+                "ColgramNewsFeedActivity.java",
+                "ColgramMenuChrome.java",
+                "ColgramSettingsActivity.java",
+                "ColgramBroadcastActivity.java",
+                "ColgramNativeColemailerBridge.java",
+                "ColgramAntiSpamActivity.java",
+            ):
+                raw = (TEMPLATES / tpl_name).read_bytes()
+                crlf = raw.count(b"\r\n")
+                self.assertGreater(crlf, 0, tpl_name)
+                self.assertEqual(0, raw.count(b"\n") - crlf, tpl_name)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            ca_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
+            da_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
+            sm_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
+            sa_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java")
+            self.assertIn("ColgramBroadcastActivity.openForChat(", ca_src)
+            self.assertIn("ColgramBroadcastActivity.openForFolder(", da_src)
+            self.assertIn("stripLeadingQuotePrefix(", sm_src)
+            self.assertNotIn("ColgramMenuChrome.attachDynamicListAnimations(listView);", sa_src)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.recyclerview.widget.DefaultItemAnimator;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -45,6 +49,7 @@ import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeDescription;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
+import org.telegram.ui.Components.CubicBezierInterpolator;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RecyclerListView;
 
@@ -138,6 +143,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private final Set<Integer> activeReqIds = Collections.synchronizedSet(new HashSet<>());
 
     private FrameLayout rootContainer;
+    private LinearLayout contentCol;
     private HorizontalScrollView chipsScrollView;
     private LinearLayout chipsContainer;
     private TextView pullStatusBar;
@@ -145,7 +151,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private LinearLayoutManager layoutManager;
     private FeedAdapter adapter;
 
+    private int statusBarTop;
+    private int navBarBottom;
+    private float pullStartX;
     private float pullStartY;
+    private boolean pullTracking;
     private boolean pullingDown;
     private int touchSlop;
 
@@ -235,12 +245,56 @@ public class ColgramNewsFeedActivity extends BaseFragment
     }
 
     @Override
+    public boolean isSupportEdgeToEdge() {
+        return hasMainTabs;
+    }
+
+    @Override
+    public boolean drawEdgeNavigationBar() {
+        return false;
+    }
+
+    private boolean isTouchInsideChips(MotionEvent ev) {
+        if (ev == null || chipsScrollView == null || chipsScrollView.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        Rect r = new Rect();
+        return chipsScrollView.getGlobalVisibleRect(r)
+                && r.contains((int) ev.getRawX(), (int) ev.getRawY());
+    }
+
+    private void applyLayoutInsets() {
+        int topOffset = hasMainTabs ? (statusBarTop + ActionBar.getCurrentActionBarHeight()) : 0;
+        if (contentCol != null && contentCol.getPaddingTop() != topOffset) {
+            contentCol.setPadding(0, topOffset, 0, 0);
+        }
+        if (pullStatusBar != null && pullStatusBar.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams plp = (FrameLayout.LayoutParams) pullStatusBar.getLayoutParams();
+            int chipsHeight = (chipsScrollView != null && chipsScrollView.getHeight() > 0)
+                    ? chipsScrollView.getHeight() : dp(48);
+            int targetTop = topOffset + chipsHeight + dp(4);
+            if (plp.topMargin != targetTop) {
+                plp.topMargin = targetTop;
+                pullStatusBar.setLayoutParams(plp);
+            }
+        }
+        if (listView != null) {
+            int bottomPad = navBarBottom + (hasMainTabs
+                    ? (AndroidUtilities.dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS) + dp(12))
+                    : dp(16));
+            listView.setPadding(dp(10), dp(2), dp(10), bottomPad);
+        }
+    }
+
+    @Override
     public View createView(Context context) {
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         boolean ru = isRuLocale();
 
         if (!hasMainTabs) {
             actionBar.setBackButtonImage(R.drawable.ic_ab_back);
+        } else {
+            actionBar.setOccupyStatusBar(true);
         }
         actionBar.setAllowOverlayTitle(true);
         actionBar.setTitle(ru ? "Новости" : "News");
@@ -266,20 +320,44 @@ public class ColgramNewsFeedActivity extends BaseFragment
                     int action = ev.getActionMasked();
                     if (pullingDown && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
                         pullingDown = false;
+                        pullTracking = false;
                         if (action == MotionEvent.ACTION_UP && !refreshingNetwork) {
                             refreshFromNetwork(true);
                         } else {
                             updatePullStatusBanner(null, false);
                         }
-                    } else if (listView != null && !listView.canScrollVertically(-1) && !refreshingNetwork) {
-                        if (action == MotionEvent.ACTION_DOWN) {
+                    } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                        pullTracking = false;
+                        pullingDown = false;
+                    } else if (action == MotionEvent.ACTION_DOWN) {
+                        pullingDown = false;
+                        if (listView != null && !listView.canScrollVertically(-1)
+                                && !refreshingNetwork && !isTouchInsideChips(ev)) {
+                            pullStartX = ev.getX();
                             pullStartY = ev.getY();
-                            pullingDown = false;
-                        } else if (action == MotionEvent.ACTION_MOVE) {
+                            pullTracking = true;
+                        } else {
+                            pullTracking = false;
+                        }
+                    } else if (action == MotionEvent.ACTION_MOVE && pullTracking) {
+                        if (listView == null || listView.canScrollVertically(-1) || refreshingNetwork) {
+                            pullTracking = false;
+                            if (pullingDown) {
+                                pullingDown = false;
+                                updatePullStatusBanner(null, false);
+                            }
+                        } else {
+                            float dx = ev.getX() - pullStartX;
                             float dy = ev.getY() - pullStartY;
-                            if (dy > touchSlop * 3 && ev.getY() > dp(52)) {
-                                pullingDown = true;
-                                updatePullStatusBanner(ru ? "Отпустите для обновления ленты…" : "Release to refresh feed…", true);
+                            int pullThreshold = Math.max(AndroidUtilities.dp(64), touchSlop * 5);
+                            if (!pullingDown) {
+                                if (dy > pullThreshold && dy > Math.abs(dx) * 2.0f) {
+                                    pullingDown = true;
+                                    updatePullStatusBanner(ru ? "Отпустите для обновления ленты…" : "Release to refresh feed…", true);
+                                }
+                            } else if (dy < AndroidUtilities.dp(48)) {
+                                pullingDown = false;
+                                updatePullStatusBanner(null, false);
                             }
                         }
                     }
@@ -290,7 +368,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         rootContainer.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
         fragmentView = rootContainer;
 
-        LinearLayout contentCol = new LinearLayout(context);
+        contentCol = new LinearLayout(context);
         contentCol.setOrientation(LinearLayout.VERTICAL);
         rootContainer.addView(contentCol, LayoutHelper.createFrame(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
@@ -308,25 +386,19 @@ public class ColgramNewsFeedActivity extends BaseFragment
         contentCol.addView(chipsScrollView, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-        pullStatusBar = new TextView(context);
-        pullStatusBar.setGravity(Gravity.CENTER);
-        pullStatusBar.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
-        pullStatusBar.setTypeface(AndroidUtilities.bold());
-        pullStatusBar.setPadding(dp(12), dp(6), dp(12), dp(6));
-        pullStatusBar.setVisibility(View.GONE);
-        contentCol.addView(pullStatusBar, LayoutHelper.createLinear(
-                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-
         listView = new RecyclerListView(context);
         layoutManager = new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false);
         listView.setLayoutManager(layoutManager);
         listView.setVerticalScrollBarEnabled(false);
         listView.setClipToPadding(false);
-        int bottomPad = hasMainTabs
-                ? (dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS + 12) + AndroidUtilities.navigationBarHeight)
-                : (dp(16) + AndroidUtilities.navigationBarHeight);
-        listView.setPadding(dp(10), dp(2), dp(10), bottomPad);
-        ColgramMenuChrome.setupTelegramSectionsList(listView);
+        DefaultItemAnimator itemAnimator = new DefaultItemAnimator();
+        itemAnimator.setDelayAnimations(false);
+        itemAnimator.setSupportsChangeAnimations(false);
+        itemAnimator.setMoveDuration(220L);
+        itemAnimator.setAddDuration(200L);
+        itemAnimator.setRemoveDuration(160L);
+        itemAnimator.setTranslationInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+        listView.setItemAnimator(itemAnimator);
         adapter = new FeedAdapter(context);
         listView.setAdapter(adapter);
         listView.setOnItemClickListener((view, position) -> {
@@ -356,6 +428,28 @@ public class ColgramNewsFeedActivity extends BaseFragment
         contentCol.addView(listView, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, 0, 1f));
 
+        pullStatusBar = new TextView(context);
+        pullStatusBar.setGravity(Gravity.CENTER);
+        pullStatusBar.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        pullStatusBar.setTypeface(AndroidUtilities.bold());
+        pullStatusBar.setPadding(dp(14), dp(6), dp(14), dp(6));
+        pullStatusBar.setElevation(dp(4));
+        pullStatusBar.setVisibility(View.GONE);
+        rootContainer.addView(pullStatusBar, LayoutHelper.createFrame(
+                LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL, 16, 0, 16, 0));
+
+        statusBarTop = AndroidUtilities.statusBarHeight;
+        navBarBottom = AndroidUtilities.navigationBarHeight;
+        applyLayoutInsets();
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer, (v, insets) -> {
+            final Insets systemInsets = AndroidUtilities.getDefaultWindowInsets(insets, false);
+            statusBarTop = systemInsets.top;
+            navBarBottom = systemInsets.bottom;
+            applyLayoutInsets();
+            return hasMainTabs ? WindowInsetsCompat.CONSUMED : insets;
+        });
+
         applyThemeToChrome();
         loadFromCacheAndMaybeRefresh(true);
         return fragmentView;
@@ -371,13 +465,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
     @Override
     public boolean canParentTabsSlide(MotionEvent ev, boolean forward) {
-        if (ev != null && chipsScrollView != null && chipsScrollView.getVisibility() == View.VISIBLE) {
-            Rect r = new Rect();
-            if (chipsScrollView.getGlobalVisibleRect(r) && r.contains((int) ev.getRawX(), (int) ev.getRawY())) {
-                return false;
-            }
-        }
-        return true;
+        return !isTouchInsideChips(ev);
     }
 
     @Override
@@ -399,7 +487,13 @@ public class ColgramNewsFeedActivity extends BaseFragment
             pullStatusBar.setVisibility(View.GONE);
             return;
         }
+        applyLayoutInsets();
         ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setCornerRadius(dp(999));
+        pillBg.setColor(pal.cardSurface);
+        pillBg.setStroke(Math.max(1, dp(0.8f)), pal.borderSubtle);
+        pullStatusBar.setBackground(pillBg);
         pullStatusBar.setText(text);
         pullStatusBar.setTextColor(pal.accentPrimary);
         pullStatusBar.setVisibility(View.VISIBLE);
@@ -612,7 +706,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         refreshingNetwork = true;
         lastNetworkRefreshMs = now;
-        updatePullStatusBanner(isRuLocale() ? "Обновление ленты каналов…" : "Refreshing channel feed…", true);
+        if (manual) {
+            updatePullStatusBanner(isRuLocale() ? "Обновление ленты каналов…" : "Refreshing channel feed…", true);
+        }
 
         final MessagesController mc = MessagesController.getInstance(currentAccount);
         final ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
@@ -686,12 +782,6 @@ public class ColgramNewsFeedActivity extends BaseFragment
                     rebuildChannelChips();
                     applyChannelFilterAndNotify();
                     updateSubtitle();
-                    if (manual) {
-                        ColgramUiKit.showNotice(this, R.drawable.msg_channel,
-                                isRuLocale() ? ("Лента обновлена: " + visiblePosts.size() + " записей")
-                                        : ("Feed refreshed: " + visiblePosts.size() + " posts"),
-                                false);
-                    }
                 });
             });
         });

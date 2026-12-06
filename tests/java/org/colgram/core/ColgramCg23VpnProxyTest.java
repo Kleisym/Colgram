@@ -246,6 +246,14 @@ public final class ColgramCg23VpnProxyTest {
         ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, true, false);
         check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
                 "Direct MTProto success must clear bypass-first preference");
+
+        // CG25 Wave 3: passive background catalog discovery stays active without tunneling via 127.0.0.1:9876
+        check(!ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false),
+                "Passive catalog scan without strict-L3 must skip 127.0.0.1:9876 bypass tunneling");
+        check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(true, false),
+                "Manual catalog scan must still allow local bypass tunneling");
+        check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, true),
+                "Strict-L3 rescue must still allow local bypass tunneling");
     }
 
     private static void testVoipCallStatusSeparationFromSystemDpi() {

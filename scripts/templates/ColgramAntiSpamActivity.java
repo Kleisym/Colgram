@@ -871,10 +871,16 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                     ColgramColemailerEngine.ScheduleSpec spec = ColgramColemailerEngine.parseSchedule(schedEt.getText().toString());
                     ColgramColemailerEngine.ParsedPost parsed = ColgramColemailerEngine.extractButtonsFromPost(rawPayload);
                     String folderInput = folderEt.getText().toString().trim();
+                    String newBody = parsed.body == null ? "" : parsed.body;
+                    boolean textUnchanged = existing != null
+                            && newBody.equals(existing.text == null ? "" : existing.text);
                     ColgramColemailerEngine.BroadcastCampaign camp;
                     if (existing != null && name.equals(existing.name)) {
                         camp = existing;
-                        camp.text = parsed.body == null ? "" : parsed.body;
+                        camp.text = newBody;
+                        if (!textUnchanged) {
+                            camp.setEntities(java.util.Collections.emptyList());
+                        }
                         camp.mode = spec.mode;
                         camp.intervalSec = spec.intervalSec;
                         camp.counterThreshold = spec.counterThreshold;
@@ -888,7 +894,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                         camp.buttons.addAll(parsed.buttons);
                     } else {
                         camp = new ColgramColemailerEngine.BroadcastCampaign(
-                                name, parsed.body, spec.mode, spec.intervalSec, spec.counterThreshold, folderInput);
+                                name, newBody, spec.mode, spec.intervalSec, spec.counterThreshold, folderInput);
                         camp.ownerAccount = currentAccount;
                         camp.disablePreview = noPreviewCb.isChecked();
                         camp.buttons.addAll(parsed.buttons);
@@ -915,6 +921,9 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                             camp.batchPauseSec = existing.batchPauseSec;
                             camp.repeatIntervalMin = existing.repeatIntervalMin;
                             camp.mediaPath = existing.mediaPath;
+                            if (textUnchanged) {
+                                camp.setEntities(existing.getEntitiesSnapshot());
+                            }
                         }
                     }
                     ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();

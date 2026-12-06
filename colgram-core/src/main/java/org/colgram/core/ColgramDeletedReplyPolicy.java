@@ -106,6 +106,35 @@ public final class ColgramDeletedReplyPolicy {
         return "\uD83D\uDDD1 " + REPLY_BAR_DELETED_SUBTITLE + " · " + clean;
     }
 
+    /**
+     * Strips a leading blockquote prefix (e.g. from a prior Colgram deleted-message reply whose
+     * {@code TL_messageEntityBlockquote} starts at offset 0 and spans {@code leadingBlockquoteEnd}
+     * UTF-16 code units) followed by a newline separator, returning only the author's actual reply
+     * text trimmed. Falls back to the original {@code text} when nothing meaningful follows.
+     */
+    public static String stripLeadingQuotePrefix(String text, int leadingBlockquoteEnd) {
+        if (text == null || text.isEmpty()) {
+            return text == null ? "" : text;
+        }
+        if (leadingBlockquoteEnd <= 0 || leadingBlockquoteEnd >= text.length()) {
+            return text;
+        }
+        char atEnd = text.charAt(leadingBlockquoteEnd);
+        char prev = text.charAt(leadingBlockquoteEnd - 1);
+        if (atEnd != '\n' && atEnd != '\r' && prev != '\n' && prev != '\r') {
+            return text;
+        }
+        int start = leadingBlockquoteEnd;
+        while (start < text.length() && (text.charAt(start) == '\n' || text.charAt(start) == '\r')) {
+            start++;
+        }
+        if (start >= text.length()) {
+            return text;
+        }
+        String remainder = text.substring(start).trim();
+        return remainder.isEmpty() ? text : remainder;
+    }
+
     public static String formatDeletedBodyWithMedia(String deletedText, String mediaLabel) {
         String txt = deletedText == null ? "" : deletedText.trim();
         String media = mediaLabel == null ? "" : mediaLabel.trim();

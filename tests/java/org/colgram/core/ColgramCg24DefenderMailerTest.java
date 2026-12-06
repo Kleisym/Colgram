@@ -398,12 +398,155 @@ public final class ColgramCg24DefenderMailerTest {
         ColgramAiChatStore.resetForTest();
     }
 
+    private static void testCg25RichEntitiesPersistenceAndTemplateShifting() {
+        // 1. TextEntity JSON round-trip across all 12 entity types + escaping & unknown-key tolerance
+        List<ColgramColemailerEngine.TextEntity> allTypes = Arrays.asList(
+                new ColgramColemailerEngine.TextEntity("bold", 0, 5, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("italic", 1, 4, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("underline", 6, 3, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("strike", 10, 4, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("code", 15, 3, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("pre", 19, 8, 0L, "", "java", false, 0L),
+                new ColgramColemailerEngine.TextEntity("spoiler", 28, 6, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("blockquote", 35, 10, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("blockquote", 46, 12, 0L, "", "", true, 0L),
+                new ColgramColemailerEngine.TextEntity("text_url", 59, 4, 0L, "https://example.com/a?x=1&q=\"hi\"", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("url", 64, 12, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("custom_emoji", 77, 2, 5368324170671202286L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("mention_name", 80, 5, 0L, "", "", false, 987654321L)
+        );
+        String json = ColgramColemailerEngine.serializeEntitiesJson(allTypes);
+        check(json.contains("\"d\":5368324170671202286"), "serializes 64-bit custom_emoji doc id");
+        check(json.contains("\"c\":true"), "serializes collapsed blockquote");
+        check(json.contains("\"lang\":\"java\""), "serializes pre language");
+        List<ColgramColemailerEngine.TextEntity> parsed = ColgramColemailerEngine.deserializeEntitiesJson(json);
+        checkEq(allTypes.size(), parsed.size(), "all 13 entities round-trip through JSON");
+        checkEq("https://example.com/a?x=1&q=\"hi\"", parsed.get(9).url, "escaped URL quotes round-trip");
+        checkEq(5368324170671202286L, parsed.get(11).documentId, "64-bit custom_emoji documentId round-trip");
+        checkEq(987654321L, parsed.get(12).userId, "mention_name userId round-trip");
+        check(!parsed.get(7).collapsed && parsed.get(8).collapsed, "blockquote collapsed flag preserved");
+
+        // Unknown keys & unicode escapes tolerated without throwing
+        List<ColgramColemailerEngine.TextEntity> tolerant = ColgramColemailerEngine.deserializeEntitiesJson(
+                "[{\"t\":\"text_url\",\"o\":0,\"l\":3,\"u\":\"https://t.me/\\u0061bc\",\"future\":{\"nested\":[1,2]}}]");
+        checkEq(1, tolerant.size(), "parser ignores unknown nested keys");
+        checkEq("https://t.me/abc", tolerant.get(0).url, "parser decodes \\uXXXX escape");
+        check(ColgramColemailerEngine.deserializeEntitiesJson("not-json").isEmpty(), "malformed json returns empty safely");
+
+        // 2. CAMPEX 17-col round-trip + backward compatibility with 13-col & 16-col saved states
+        ColgramColemailerEngine eng = ColgramColemailerEngine.newStandaloneForTest();
+        ColgramColemailerEngine.BroadcastCampaign richCamp = new ColgramColemailerEngine.BroadcastCampaign(
+                "rich_camp", "Привет, {first_name}! \uD83D\uDD25", ColgramColemailerEngine.MODE_INTERVAL, 120L, 0, "Work");
+        richCamp.setEntities(Arrays.asList(
+                new ColgramColemailerEngine.TextEntity("bold", 0, 21, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("custom_emoji", 22, 2, 5368324170671202286L, "", "", false, 0L)
+        ));
+        eng.addOrUpdateCampaign(richCamp);
+        String serialized17 = eng.serializeState();
+        ColgramColemailerEngine restored17 = ColgramColemailerEngine.newStandaloneForTest();
+        restored17.loadFromSerializedState(serialized17);
+        ColgramColemailerEngine.BroadcastCampaign rc17 = restored17.getCampaign("rich_camp");
+        check(rc17 != null && rc17.getEntitiesSnapshot().size() == 2, "CAMPEX 17-col restores entities");
+        checkEq(5368324170671202286L, rc17.getEntitiesSnapshot().get(1).documentId, "CAMPEX restores custom_emoji doc id");
+
+        // resetCampaignSettings clears entities & entitiesJson
+        restored17.resetCampaignSettings("rich_camp");
+        check(rc17.getEntitiesSnapshot().isEmpty() && rc17.entities.isEmpty() && rc17.entitiesJson.isEmpty(),
+                "resetCampaignSettings clears entities");
+
+        // Legacy 13-col and 16-col CAMPEX states deserialize cleanly with empty entities
+        String legacyStates = ""
+                + "CAMP\tleg13\tHello\t0\t60\t0\tF1\t0\t1\t\t\t0\n"
+                + "CAMPEX\tleg13\t2\tF1\t\t\t10\t2\t5\t10\t30\t0\t\n"
+                + "CAMP\tleg16\tWorld\t0\t60\t0\tF2\t0\t1\t\t\t0\n"
+                + "CAMPEX\tleg16\t3\tF2\t\t\t10\t3\t7\t12\t20\t0\t/a.jpg\t4\t1\terr\n";
+        ColgramColemailerEngine legacyEng = ColgramColemailerEngine.newStandaloneForTest();
+        legacyEng.loadFromSerializedState(legacyStates);
+        ColgramColemailerEngine.BroadcastCampaign c13 = legacyEng.getCampaign("leg13");
+        ColgramColemailerEngine.BroadcastCampaign c16 = legacyEng.getCampaign("leg16");
+        check(c13 != null && c13.getEntitiesSnapshot().isEmpty() && c13.folderIds.contains(2),
+                "13-col CAMPEX backward compatible");
+        check(c16 != null && c16.getEntitiesSnapshot().isEmpty() && c16.sentCount == 4 && "err".equals(c16.lastError),
+                "16-col CAMPEX backward compatible");
+
+        // 3. Single-pass UTF-16 offset-safe template rendering (surrogate-pair emoji + overlapping styles)
+        String tpl = "Привет, {first_name}! \uD83D\uDD25"; // len=24: "Привет, "=0..8, "{first_name}"=8..20, "! "=20..22, "🔥"=22..24
+        List<ColgramColemailerEngine.TextEntity> tplEnts = Arrays.asList(
+                new ColgramColemailerEngine.TextEntity("bold", 0, 21, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("italic", 8, 12, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("custom_emoji", 22, 2, 5368324170671202286L, "", "", false, 0L)
+        );
+        ColgramColemailerEngine.RenderedTemplate rt = ColgramColemailerEngine.renderBroadcastTemplateWithEntities(
+                tpl, tplEnts, "Александр Иванов", "Александр", "alex", 9, 5);
+        checkEq("Привет, Александр! \uD83D\uDD25", rt.text, "template text rendered");
+        checkEq(3, rt.entities.size(), "all 3 entities preserved");
+        checkEq(0, rt.entities.get(0).offset, "bold offset");
+        checkEq(18, rt.entities.get(0).length, "bold length shrunk by -3 (21->18)");
+        checkEq(8, rt.entities.get(1).offset, "italic offset");
+        checkEq(9, rt.entities.get(1).length, "italic length matches 'Александр'");
+        checkEq(19, rt.entities.get(2).offset, "custom_emoji shifted to 19");
+        checkEq(2, rt.entities.get(2).length, "custom_emoji surrogate pair length=2 preserved");
+        checkEq("\uD83D\uDD25", rt.text.substring(rt.entities.get(2).offset, rt.entities.get(2).offset + rt.entities.get(2).length),
+                "custom_emoji slice matches exact UTF-16 surrogate pair");
+
+        // Adjacent placeholders stay strictly disjoint & no double-expansion if user's name literally contains {time}
+        String adjTpl = "{first_name}{time} \uD83D\uDE80";
+        List<ColgramColemailerEngine.TextEntity> adjEnts = Arrays.asList(
+                new ColgramColemailerEngine.TextEntity("bold", 0, 12, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("underline", 12, 6, 0L, "", "", false, 0L),
+                new ColgramColemailerEngine.TextEntity("custom_emoji", 19, 2, 111222333L, "", "", false, 0L)
+        );
+        ColgramColemailerEngine.RenderedTemplate adjRt = ColgramColemailerEngine.renderBroadcastTemplateWithEntities(
+                adjTpl, adjEnts, "{time} \uD83D\uDE0E", "{time} \uD83D\uDE0E", "", 14, 30);
+        checkEq("{time} \uD83D\uDE0E14:30 \uD83D\uDE80", adjRt.text, "single-pass prevents double expansion of literal {time}");
+        checkEq(0, adjRt.entities.get(0).offset, "adjacent bold start");
+        checkEq(9, adjRt.entities.get(0).length, "adjacent bold covers '{time} 😎' (9 UTF-16 units)");
+        checkEq(9, adjRt.entities.get(1).offset, "adjacent underline starts disjoint at 9");
+        checkEq(5, adjRt.entities.get(1).length, "adjacent underline covers '14:30'");
+        checkEq("\uD83D\uDE80", adjRt.text.substring(adjRt.entities.get(2).offset, adjRt.entities.get(2).offset + adjRt.entities.get(2).length),
+                "trailing custom_emoji aligned after surrogate-containing replacement");
+
+        // Custom emoji overlapping placeholder is dropped safely
+        ColgramColemailerEngine.RenderedTemplate overlapRt = ColgramColemailerEngine.renderBroadcastTemplateWithEntities(
+                "Hi {name}!",
+                Collections.singletonList(new ColgramColemailerEngine.TextEntity("custom_emoji", 3, 6, 999L, "", "", false, 0L)),
+                "Bob", null, "", System.currentTimeMillis());
+        checkEq("Hi Bob!", overlapRt.text, "nowMs overload renders text");
+        check(overlapRt.entities.isEmpty(), "custom_emoji overlapping placeholder must be dropped");
+
+        // 4. Bot API entities JSON mapping
+        String botJson = ColgramColemailerEngine.toBotApiEntitiesJson(allTypes);
+        check(botJson.contains("\"type\":\"strikethrough\""), "strike -> strikethrough");
+        check(botJson.contains("\"type\":\"text_link\""), "text_url -> text_link");
+        check(botJson.contains("\"type\":\"blockquote\""), "normal blockquote -> blockquote");
+        check(botJson.contains("\"type\":\"expandable_blockquote\""), "collapsed blockquote -> expandable_blockquote");
+        check(botJson.contains("\"type\":\"custom_emoji\"") && botJson.contains("\"custom_emoji_id\":\"5368324170671202286\""),
+                "custom_emoji -> custom_emoji with string custom_emoji_id");
+        check(botJson.contains("\"language\":\"java\""), "pre preserves language");
+        check(botJson.contains("\"type\":\"text_mention\""), "mention_name -> text_mention");
+
+        // 5. sliceAndShiftEntities trims prefix and drops partially-sliced custom_emoji
+        List<ColgramColemailerEngine.TextEntity> sliced = ColgramColemailerEngine.sliceAndShiftEntities(
+                Arrays.asList(
+                        new ColgramColemailerEngine.TextEntity("bold", 0, 12, 0L, "", "", false, 0L),
+                        new ColgramColemailerEngine.TextEntity("custom_emoji", 7, 2, 777L, "", "", false, 0L),
+                        new ColgramColemailerEngine.TextEntity("custom_emoji", 5, 2, 888L, "", "", false, 0L)
+                ),
+                6, 12);
+        checkEq(2, sliced.size(), "partially sliced custom_emoji (5..7) dropped, bold & full custom_emoji kept");
+        checkEq(0, sliced.get(0).offset, "bold shifted to 0");
+        checkEq(6, sliced.get(0).length, "bold clamped to slice len");
+        checkEq(1, sliced.get(1).offset, "custom_emoji shifted 7-6=1");
+        checkEq(2, sliced.get(1).length, "custom_emoji length preserved");
+    }
+
     public static void main(String[] args) throws Exception {
         testExpandedLogRedactionAndReportExport();
         testCrashClassifierAndLoopbackDrift();
         testColemailerBugfixesAndExtendedCampaign();
         testCandidateFilteringTemplatesAndBangCommands();
         testCg24CoreBugfixRegressions();
+        testCg25RichEntitiesPersistenceAndTemplateShifting();
         System.out.println("ColgramCg24DefenderMailerTest: PASS");
     }
 }

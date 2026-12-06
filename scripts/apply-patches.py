@@ -3304,20 +3304,32 @@ def inject_hooks(repo_path):
                 if case_anchor in content:
                     content = content.replace(case_anchor, case_repl, 1)
                     changed = True
-            if "ColgramMenuChrome.attachDynamicListAnimations(listView);" not in content:
-                anim_anchor = "        listView.setClipToPadding(false);"
-                anim_repl = """        listView.setClipToPadding(false);
-        ColgramMenuChrome.attachDynamicListAnimations(listView);"""
-                if anim_anchor in content:
-                    content = content.replace(anim_anchor, anim_repl, 1)
-                    changed = True
-            return content if changed else CONVERGED
+            if "ColgramMenuChrome.attachDynamicListAnimations(listView);" in content:
+                anim_with_anchor = (
+                    "        listView.setClipToPadding(false);\n"
+                    "        ColgramMenuChrome.attachDynamicListAnimations(listView);"
+                )
+                if anim_with_anchor in content:
+                    content = content.replace(anim_with_anchor, "        listView.setClipToPadding(false);", 1)
+                else:
+                    content = content.replace("        ColgramMenuChrome.attachDynamicListAnimations(listView);\n", "")
+                    content = content.replace("ColgramMenuChrome.attachDynamicListAnimations(listView);", "")
+                changed = True
+            if changed:
+                return content
+            if (
+                "SettingCell.Factory.of(108," in content
+                and "case 108:" in content
+                and "ColgramMenuChrome.attachDynamicListAnimations(listView);" not in content
+            ):
+                return CONVERGED
+            return content
 
         patch_file(
             settings_activity,
             settings_ai_and_anim_injector,
-            "case 108:",
-            "SettingsActivity Aero AI Row and Dynamic List Animations"
+            "",
+            "SettingsActivity Aero AI Row (strip sectioned list entrance animation)"
         )
 
         # 26. DialogsActivity.java & ContactsActivity.java -> Complete Permission Suppression
@@ -19166,6 +19178,31 @@ def inject_cg24_theme_contrast_patches(repo_path):
         _patch_file_eol(full_path, target, replacement, label)
 
 
+def strip_settings_activity_list_animation(repo_path):
+    """Strip legacy ColgramMenuChrome.attachDynamicListAnimations(listView) from SettingsActivity (both consolidated & fresh)."""
+    sa_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "SettingsActivity.java")
+    if not os.path.isfile(sa_path):
+        return
+    with open(sa_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        raw = fh.read()
+    if "ColgramMenuChrome.attachDynamicListAnimations(listView);" not in raw:
+        return
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    norm = raw.replace("\r\n", "\n")
+    anim_with_anchor = (
+        "        listView.setClipToPadding(false);\n"
+        "        ColgramMenuChrome.attachDynamicListAnimations(listView);"
+    )
+    if anim_with_anchor in norm:
+        norm = norm.replace(anim_with_anchor, "        listView.setClipToPadding(false);", 1)
+    else:
+        norm = norm.replace("        ColgramMenuChrome.attachDynamicListAnimations(listView);\n", "")
+        norm = norm.replace("ColgramMenuChrome.attachDynamicListAnimations(listView);", "")
+    updated = norm.replace("\n", eol) if eol == "\r\n" else norm
+    if write_text_if_changed(sa_path, updated, encoding="utf-8", newline=""):
+        print(" [+] Stripped sectioned list entrance animation from SettingsActivity.java")
+
+
 def ensure_buildvars_proguard_keep(repo_path):
     """Ensure R8 keeps BuildVars.BUILD_VERSION_STRING for reflective plugin version lookup."""
     rules_path = os.path.join(repo_path, "TMessagesProj", "proguard-rules.pro")
@@ -19295,6 +19332,7 @@ def main():
     from cg24_notifications_patches import apply as inject_cg24_notifications_patches
     inject_cg24_notifications_patches(target_repo, patch_file, _patch_file_eol)
     inject_cg24_theme_contrast_patches(target_repo)
+    strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)
     inject_warp_device_test_support(target_repo, root_dir)

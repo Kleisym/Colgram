@@ -98,6 +98,57 @@ public final class ColgramColemailerEngine {
     private static final Pattern SCHEDULE_BARE_NUM_RE = Pattern.compile("^\\d+$");
     private static final Pattern FLOOD_WAIT_RE = Pattern.compile(
             "(?:FLOOD_WAIT_|SLOWMODE_WAIT_|retry_after[\"']?\\s*[:=]\\s*)(\\d+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TEMPLATE_PLACEHOLDER_RE = Pattern.compile(
+            "\\{(name|first_name|username|time)\\}");
+
+    public static final class TextEntity {
+        public final String type;
+        public final int offset;
+        public final int length;
+        public final long documentId;
+        public final String url;
+        public final String language;
+        public final boolean collapsed;
+        public final long userId;
+
+        public TextEntity(String type, int offset, int length, long documentId,
+                          String url, String language, boolean collapsed, long userId) {
+            this.type = type == null ? "" : type;
+            this.offset = offset;
+            this.length = length;
+            this.documentId = documentId;
+            this.url = url == null ? "" : url;
+            this.language = language == null ? "" : language;
+            this.collapsed = collapsed;
+            this.userId = userId;
+        }
+    }
+
+    public static final class RenderedTemplate {
+        public final String text;
+        public final List<TextEntity> entities;
+
+        public RenderedTemplate(String text, List<TextEntity> entities) {
+            this.text = text == null ? "" : text;
+            this.entities = entities == null || entities.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(entities));
+        }
+    }
+
+    private static final class ReplacementSpan {
+        final int origStart;
+        final int origEnd;
+        final int newStart;
+        final int newEnd;
+
+        ReplacementSpan(int origStart, int origEnd, int newStart, int newEnd) {
+            this.origStart = origStart;
+            this.origEnd = origEnd;
+            this.newStart = newStart;
+            this.newEnd = newEnd;
+        }
+    }
 
     public static final class ButtonSpec {
         public final String text;
@@ -163,9 +214,12 @@ public final class ColgramColemailerEngine {
         public volatile int batchPauseSec = 30;
         public volatile int repeatIntervalMin = 0;
         public volatile String mediaPath = "";
+        public final List<TextEntity> entities = new ArrayList<>();
+        public volatile String entitiesJson = "";
         final Object counterLock = new Object();
         private volatile Set<Long> targetChatsSnapshot = Collections.emptySet();
         private volatile List<List<ButtonSpec>> buttonsSnapshot = Collections.emptyList();
+        private volatile List<TextEntity> entitiesSnapshot = Collections.emptyList();
 
         public BroadcastCampaign(String name, String text, int mode, long intervalSec,
                                  int counterThreshold, String folderName) {
@@ -193,6 +247,21 @@ public final class ColgramColemailerEngine {
                 }
                 buttonsSnapshot = Collections.unmodifiableList(copy);
             }
+            if (entities.isEmpty()) {
+                entitiesSnapshot = Collections.emptyList();
+                entitiesJson = "";
+            } else {
+                List<TextEntity> eCopy = new ArrayList<>(entities.size());
+                for (TextEntity te : entities) {
+                    if (te != null && !te.type.isEmpty() && te.offset >= 0 && te.length > 0) {
+                        eCopy.add(te);
+                    }
+                }
+                entitiesSnapshot = eCopy.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(eCopy);
+                entitiesJson = serializeEntitiesJson(entitiesSnapshot);
+            }
         }
 
         Set<Long> fastTargets() {
@@ -205,6 +274,25 @@ public final class ColgramColemailerEngine {
 
         public List<List<ButtonSpec>> getButtonsSnapshot() {
             return buttonsSnapshot;
+        }
+
+        public List<TextEntity> getEntitiesSnapshot() {
+            return entitiesSnapshot;
+        }
+
+        public void setEntities(List<TextEntity> list) {
+            entities.clear();
+            if (list != null) {
+                for (TextEntity te : list) {
+                    if (te != null && !te.type.isEmpty() && te.offset >= 0 && te.length > 0) {
+                        entities.add(te);
+                    }
+                }
+            }
+            entitiesSnapshot = entities.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(entities));
+            entitiesJson = serializeEntitiesJson(entitiesSnapshot);
         }
     }
 
@@ -725,6 +813,8 @@ public final class ColgramColemailerEngine {
         c.batchPauseSec = 30;
         c.repeatIntervalMin = 0;
         c.mediaPath = "";
+        c.entities.clear();
+        c.entitiesJson = "";
         c.enabled = false;
         c.refreshTargetSnapshot();
         recomputeActiveCampaignCountLocked();
@@ -1266,6 +1356,494 @@ public final class ColgramColemailerEngine {
         return ColgramAutoReplyPolicy.renderTemplate(template, fullName, username, hour, minute);
     }
 
+    /**
+     * Single-pass UTF-16 offset-safe renderer for rich formatted broadcast templates.
+     * Substitutes {name}, {first_name}, {username}, {time} once left-to-right and adjusts every
+     * TextEntity offset and length without corrupting surrogate-pair emojis or double-expanding user text.
+     */
+    public static RenderedTemplate renderBroadcastTemplateWithEntities(
+            String template,
+            List<TextEntity> srcEntities,
+            String chatTitle,
+            String firstName,
+            String username,
+            long nowMs) {
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        if (nowMs > 0L) {
+            cal.setTimeInMillis(nowMs);
+        }
+        return renderBroadcastTemplateWithEntities(
+                template,
+                srcEntities,
+                chatTitle,
+                firstName,
+                username,
+                cal.get(java.util.Calendar.HOUR_OF_DAY),
+                cal.get(java.util.Calendar.MINUTE));
+    }
+
+    public static RenderedTemplate renderBroadcastTemplateWithEntities(
+            String template,
+            List<TextEntity> srcEntities,
+            String chatTitle,
+            String firstName,
+            String username,
+            int hour,
+            int minute) {
+        if (template == null || template.isEmpty()) {
+            return new RenderedTemplate("", Collections.emptyList());
+        }
+        String cleanName = (chatTitle != null && !chatTitle.trim().isEmpty()) ? chatTitle.trim() : "друг";
+        String resolvedFirst;
+        if (firstName != null && !firstName.trim().isEmpty()) {
+            resolvedFirst = firstName.trim();
+        } else {
+            int sp = cleanName.indexOf(' ');
+            resolvedFirst = sp > 0 ? cleanName.substring(0, sp) : cleanName;
+        }
+        String cleanUser = (username != null && !username.trim().isEmpty())
+                ? ("@" + username.trim().replaceFirst("^@", ""))
+                : cleanName;
+        String timeStr = String.format(Locale.US, "%02d:%02d",
+                Math.floorMod(hour, 24), Math.floorMod(minute, 60));
+
+        Matcher m = TEMPLATE_PLACEHOLDER_RE.matcher(template);
+        StringBuilder out = new StringBuilder(template.length() + 32);
+        List<ReplacementSpan> reps = new ArrayList<>();
+        int cursor = 0;
+        while (m.find()) {
+            if (m.start() > cursor) {
+                out.append(template, cursor, m.start());
+            }
+            String key = m.group(1);
+            String val;
+            if ("name".equals(key)) {
+                val = cleanName;
+            } else if ("first_name".equals(key)) {
+                val = resolvedFirst;
+            } else if ("username".equals(key)) {
+                val = cleanUser;
+            } else {
+                val = timeStr;
+            }
+            int newStart = out.length();
+            out.append(val);
+            int newEnd = out.length();
+            reps.add(new ReplacementSpan(m.start(), m.end(), newStart, newEnd));
+            cursor = m.end();
+        }
+        if (cursor < template.length()) {
+            out.append(template, cursor, template.length());
+        }
+
+        String renderedText = out.toString();
+        if (srcEntities == null || srcEntities.isEmpty()) {
+            return new RenderedTemplate(renderedText, Collections.emptyList());
+        }
+
+        int origLen = template.length();
+        int outLen = renderedText.length();
+        List<TextEntity> mapped = new ArrayList<>(srcEntities.size());
+        for (int i = 0; i < srcEntities.size(); i++) {
+            TextEntity e = srcEntities.get(i);
+            if (e == null || e.type.isEmpty() || e.offset < 0 || e.length <= 0 || e.offset >= origLen) {
+                continue;
+            }
+            int s0 = Math.max(0, Math.min(e.offset, origLen));
+            int e0 = Math.max(s0, Math.min(e.offset + e.length, origLen));
+            if (e0 <= s0) continue;
+
+            if ("custom_emoji".equals(e.type)) {
+                boolean overlapsReplacement = false;
+                for (int rIdx = 0; rIdx < reps.size(); rIdx++) {
+                    ReplacementSpan r = reps.get(rIdx);
+                    if (r.origStart < e0 && r.origEnd > s0) {
+                        overlapsReplacement = true;
+                        break;
+                    }
+                }
+                if (overlapsReplacement) {
+                    continue;
+                }
+            }
+
+            int s1 = mapTemplateOffset(s0, reps, false);
+            int e1 = mapTemplateOffset(e0, reps, true);
+            s1 = Math.max(0, Math.min(s1, outLen));
+            e1 = Math.max(0, Math.min(e1, outLen));
+            if (e1 > s1) {
+                mapped.add(new TextEntity(
+                        e.type, s1, e1 - s1, e.documentId, e.url, e.language, e.collapsed, e.userId));
+            }
+        }
+        return new RenderedTemplate(renderedText, mapped);
+    }
+
+    private static int mapTemplateOffset(int pos, List<ReplacementSpan> reps, boolean isEnd) {
+        int deltaSoFar = 0;
+        for (int i = 0; i < reps.size(); i++) {
+            ReplacementSpan r = reps.get(i);
+            if (pos <= r.origStart) {
+                return pos + deltaSoFar;
+            }
+            if (pos >= r.origEnd) {
+                deltaSoFar += (r.newEnd - r.newStart) - (r.origEnd - r.origStart);
+            } else {
+                return isEnd ? r.newEnd : r.newStart;
+            }
+        }
+        return pos + deltaSoFar;
+    }
+
+    /** Clips and shifts entities for a substring [sliceStart, sliceEnd) (e.g. stripping command prefix or trailing buttons). */
+    public static List<TextEntity> sliceAndShiftEntities(List<TextEntity> src, int sliceStart, int sliceEnd) {
+        if (src == null || src.isEmpty() || sliceEnd <= sliceStart) {
+            return Collections.emptyList();
+        }
+        List<TextEntity> out = new ArrayList<>(src.size());
+        for (int i = 0; i < src.size(); i++) {
+            TextEntity e = src.get(i);
+            if (e == null || e.type.isEmpty() || e.offset < 0 || e.length <= 0) continue;
+            int es = e.offset;
+            int ee = e.offset + e.length;
+            if ("custom_emoji".equals(e.type)) {
+                if (es < sliceStart || ee > sliceEnd) continue;
+                out.add(new TextEntity(e.type, es - sliceStart, ee - es,
+                        e.documentId, e.url, e.language, e.collapsed, e.userId));
+            } else {
+                int ns = Math.max(es, sliceStart);
+                int ne = Math.min(ee, sliceEnd);
+                if (ne > ns) {
+                    out.add(new TextEntity(e.type, ns - sliceStart, ne - ns,
+                            e.documentId, e.url, e.language, e.collapsed, e.userId));
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Compact pure-Java JSON serializer for TextEntity lists stored in CAMPEX column 17. */
+    public static String serializeEntitiesJson(List<TextEntity> entities) {
+        if (entities == null || entities.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (int i = 0; i < entities.size(); i++) {
+            TextEntity e = entities.get(i);
+            if (e == null || e.type.isEmpty() || e.offset < 0 || e.length <= 0) continue;
+            if (!first) sb.append(',');
+            first = false;
+            sb.append("{\"t\":\"").append(jsonEsc(e.type))
+                    .append("\",\"o\":").append(e.offset)
+                    .append(",\"l\":").append(e.length);
+            if (e.documentId != 0L) {
+                sb.append(",\"d\":").append(e.documentId);
+            }
+            if (!e.url.isEmpty()) {
+                sb.append(",\"u\":\"").append(jsonEsc(e.url)).append('"');
+            }
+            if (!e.language.isEmpty()) {
+                sb.append(",\"lang\":\"").append(jsonEsc(e.language)).append('"');
+            }
+            if (e.collapsed) {
+                sb.append(",\"c\":true");
+            }
+            if (e.userId != 0L) {
+                sb.append(",\"uid\":").append(e.userId);
+            }
+            sb.append('}');
+        }
+        if (first) return "";
+        sb.append(']');
+        return sb.toString();
+    }
+
+    /** Pure-Java JSON deserializer for TextEntity arrays (handles escapes & unknown keys safely). */
+    public static List<TextEntity> deserializeEntitiesJson(String json) {
+        if (json == null || json.isEmpty()) return Collections.emptyList();
+        EntityJsonReader reader = new EntityJsonReader(json);
+        return reader.parseArray();
+    }
+
+    /** Converts TextEntity list into Telegram Bot API `entities` JSON array (pure Java, no org.json). */
+    public static String toBotApiEntitiesJson(List<TextEntity> entities) {
+        if (entities == null || entities.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (int i = 0; i < entities.size(); i++) {
+            TextEntity e = entities.get(i);
+            if (e == null || e.type.isEmpty() || e.offset < 0 || e.length <= 0) continue;
+            String apiType;
+            switch (e.type) {
+                case "bold": apiType = "bold"; break;
+                case "italic": apiType = "italic"; break;
+                case "underline": apiType = "underline"; break;
+                case "strike": apiType = "strikethrough"; break;
+                case "code": apiType = "code"; break;
+                case "pre": apiType = "pre"; break;
+                case "spoiler": apiType = "spoiler"; break;
+                case "blockquote":
+                    apiType = e.collapsed ? "expandable_blockquote" : "blockquote";
+                    break;
+                case "text_url":
+                    if (e.url.isEmpty()) continue;
+                    apiType = "text_link";
+                    break;
+                case "url": apiType = "url"; break;
+                case "custom_emoji":
+                    if (e.documentId == 0L) continue;
+                    apiType = "custom_emoji";
+                    break;
+                case "mention_name":
+                    if (e.userId <= 0L) continue;
+                    apiType = "text_mention";
+                    break;
+                default:
+                    continue;
+            }
+            if (!first) sb.append(',');
+            first = false;
+            sb.append("{\"type\":\"").append(apiType)
+                    .append("\",\"offset\":").append(e.offset)
+                    .append(",\"length\":").append(e.length);
+            if ("text_link".equals(apiType)) {
+                sb.append(",\"url\":\"").append(jsonEsc(e.url)).append('"');
+            } else if ("pre".equals(apiType) && !e.language.isEmpty()) {
+                sb.append(",\"language\":\"").append(jsonEsc(e.language)).append('"');
+            } else if ("custom_emoji".equals(apiType)) {
+                sb.append(",\"custom_emoji_id\":\"").append(e.documentId).append('"');
+            } else if ("text_mention".equals(apiType)) {
+                sb.append(",\"user\":{\"id\":").append(e.userId)
+                        .append(",\"is_bot\":false,\"first_name\":\"user\"}");
+            }
+            sb.append('}');
+        }
+        if (first) return "";
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static final class EntityJsonReader {
+        private final String s;
+        private final int n;
+        private int pos;
+
+        EntityJsonReader(String s) {
+            this.s = s;
+            this.n = s.length();
+        }
+
+        List<TextEntity> parseArray() {
+            List<TextEntity> out = new ArrayList<>();
+            skipWs();
+            if (pos >= n || s.charAt(pos) != '[') return Collections.emptyList();
+            pos++;
+            while (pos < n) {
+                skipWs();
+                if (pos >= n) break;
+                char c = s.charAt(pos);
+                if (c == ']') {
+                    pos++;
+                    break;
+                }
+                if (c == ',') {
+                    pos++;
+                    continue;
+                }
+                if (c == '{') {
+                    TextEntity ent = parseObject();
+                    if (ent != null) out.add(ent);
+                } else {
+                    skipValue();
+                }
+            }
+            return out;
+        }
+
+        private TextEntity parseObject() {
+            pos++; // consume '{'
+            String type = "";
+            int offset = -1;
+            int length = -1;
+            long docId = 0L;
+            String url = "";
+            String lang = "";
+            boolean collapsed = false;
+            long userId = 0L;
+
+            while (pos < n) {
+                skipWs();
+                if (pos >= n) break;
+                char c = s.charAt(pos);
+                if (c == '}') {
+                    pos++;
+                    break;
+                }
+                if (c == ',') {
+                    pos++;
+                    continue;
+                }
+                if (c != '"') {
+                    skipValue();
+                    continue;
+                }
+                String key = readString();
+                skipWs();
+                if (pos < n && s.charAt(pos) == ':') pos++;
+                skipWs();
+                if ("t".equals(key) || "type".equals(key)) {
+                    type = readStringOrSkip();
+                } else if ("o".equals(key) || "offset".equals(key)) {
+                    offset = (int) readLongOrSkip(-1L);
+                } else if ("l".equals(key) || "length".equals(key)) {
+                    length = (int) readLongOrSkip(-1L);
+                } else if ("d".equals(key) || "document_id".equals(key) || "custom_emoji_id".equals(key)) {
+                    docId = readLongOrStringLong(0L);
+                } else if ("u".equals(key) || "url".equals(key)) {
+                    url = readStringOrSkip();
+                } else if ("lang".equals(key) || "language".equals(key)) {
+                    lang = readStringOrSkip();
+                } else if ("c".equals(key) || "collapsed".equals(key)) {
+                    collapsed = readBoolOrSkip(false);
+                } else if ("uid".equals(key) || "user_id".equals(key)) {
+                    userId = readLongOrStringLong(0L);
+                } else {
+                    skipValue();
+                }
+            }
+            if (!type.isEmpty() && offset >= 0 && length > 0) {
+                return new TextEntity(type, offset, length, docId, url, lang, collapsed, userId);
+            }
+            return null;
+        }
+
+        private void skipWs() {
+            while (pos < n) {
+                char c = s.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') pos++;
+                else break;
+            }
+        }
+
+        private String readStringOrSkip() {
+            if (pos < n && s.charAt(pos) == '"') return readString();
+            skipValue();
+            return "";
+        }
+
+        private String readString() {
+            if (pos >= n || s.charAt(pos) != '"') return "";
+            pos++; // consume opening '"'
+            StringBuilder sb = new StringBuilder();
+            while (pos < n) {
+                char c = s.charAt(pos++);
+                if (c == '"') {
+                    return sb.toString();
+                }
+                if (c == '\\' && pos < n) {
+                    char esc = s.charAt(pos++);
+                    switch (esc) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 <= n) {
+                                try {
+                                    int cp = Integer.parseInt(s.substring(pos, pos + 4), 16);
+                                    sb.append((char) cp);
+                                    pos += 4;
+                                } catch (NumberFormatException ignored) {
+                                    sb.append('u');
+                                }
+                            }
+                            break;
+                        default:
+                            sb.append(esc);
+                            break;
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            return sb.toString();
+        }
+
+        private long readLongOrStringLong(long fallback) {
+            if (pos < n && s.charAt(pos) == '"') {
+                String raw = readString();
+                try {
+                    return Long.parseLong(raw.trim());
+                } catch (NumberFormatException ignored) {
+                    return fallback;
+                }
+            }
+            return readLongOrSkip(fallback);
+        }
+
+        private long readLongOrSkip(long fallback) {
+            int start = pos;
+            if (pos < n && (s.charAt(pos) == '-' || s.charAt(pos) == '+')) pos++;
+            while (pos < n && s.charAt(pos) >= '0' && s.charAt(pos) <= '9') pos++;
+            if (pos == start) {
+                skipValue();
+                return fallback;
+            }
+            try {
+                return Long.parseLong(s.substring(start, pos));
+            } catch (NumberFormatException ignored) {
+                return fallback;
+            }
+        }
+
+        private boolean readBoolOrSkip(boolean fallback) {
+            if (s.startsWith("true", pos)) {
+                pos += 4;
+                return true;
+            }
+            if (s.startsWith("false", pos)) {
+                pos += 5;
+                return false;
+            }
+            skipValue();
+            return fallback;
+        }
+
+        private void skipValue() {
+            skipWs();
+            if (pos >= n) return;
+            char c = s.charAt(pos);
+            if (c == '"') {
+                readString();
+            } else if (c == '{' || c == '[') {
+                char open = c;
+                char close = (c == '{') ? '}' : ']';
+                int depth = 0;
+                while (pos < n) {
+                    char ch = s.charAt(pos);
+                    if (ch == '"') {
+                        readString();
+                    } else {
+                        pos++;
+                        if (ch == open) depth++;
+                        else if (ch == close && --depth <= 0) break;
+                    }
+                }
+            } else {
+                while (pos < n) {
+                    char ch = s.charAt(pos);
+                    if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+                        break;
+                    }
+                    pos++;
+                }
+            }
+        }
+    }
+
     /** Formats active filter flags into a concise Russian summary. */
     public static String formatFilterSummary(int flags) {
         List<String> parts = new ArrayList<>();
@@ -1792,7 +2370,8 @@ public final class ColgramColemailerEngine {
                     .append('\t').append(esc(c.mediaPath))
                     .append('\t').append(c.sentCount)
                     .append('\t').append(c.failedCount)
-                    .append('\t').append(esc(c.lastError)).append('\n');
+                    .append('\t').append(esc(c.lastError))
+                    .append('\t').append(esc(serializeEntitiesJson(c.getEntitiesSnapshot()))).append('\n');
             for (Map.Entry<Long, Long> tsEntry : c.chatLastSentAt.entrySet()) {
                 Long cid = tsEntry.getKey();
                 Long ts = tsEntry.getValue();
@@ -1932,6 +2511,11 @@ public final class ColgramColemailerEngine {
                             c.failedCount = Math.max(0, Integer.parseInt(p[14]));
                             c.lastError = unesc(p[15]);
                         }
+                        if (p.length >= 17 && !p[16].isEmpty()) {
+                            c.setEntities(deserializeEntitiesJson(unesc(p[16])));
+                        } else {
+                            c.setEntities(Collections.emptyList());
+                        }
                         c.refreshTargetSnapshot();
                     }
                 } else if ("TS".equals(p[0]) && p.length >= 4) {
@@ -2024,10 +2608,27 @@ public final class ColgramColemailerEngine {
     }
 
     private static String jsonEsc(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r");
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            switch (ch) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                default:
+                    if (ch < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", (int) ch));
+                    } else {
+                        sb.append(ch);
+                    }
+                    break;
+            }
+        }
+        return sb.toString();
     }
 }

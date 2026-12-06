@@ -25,6 +25,7 @@ import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ColgramMenuChrome;
 import org.telegram.ui.ColgramUiKit;
+import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.LaunchActivity;
@@ -870,13 +871,199 @@ public final class ColgramNativeColemailerBridge {
         }
     }
 
-    private static String renderPersonalizedText(String template, String title, String username) {
-        if (TextUtils.isEmpty(template)) return "";
-        java.util.Calendar cal = java.util.Calendar.getInstance();
-        return ColgramColemailerEngine.renderBroadcastTemplate(
-                template, title, username,
-                cal.get(java.util.Calendar.HOUR_OF_DAY),
-                cal.get(java.util.Calendar.MINUTE));
+    private static String resolveDialogFirstName(int account, long dialogId) {
+        if (dialogId <= 0L) return null;
+        MessagesController mc = MessagesController.getInstance(account);
+        if (mc == null) return null;
+        TLRPC.User u = mc.getUser(dialogId);
+        if (u != null && !TextUtils.isEmpty(u.first_name)) {
+            return u.first_name.trim();
+        }
+        return null;
+    }
+
+    private static ColgramColemailerEngine.RenderedTemplate renderPersonalizedTemplate(
+            int account,
+            ColgramColemailerEngine.BroadcastCampaign campaign,
+            long dialogId,
+            String title,
+            String username) {
+        if (campaign == null || TextUtils.isEmpty(campaign.text)) {
+            return new ColgramColemailerEngine.RenderedTemplate("", Collections.emptyList());
+        }
+        String firstName = resolveDialogFirstName(account, dialogId);
+        return ColgramColemailerEngine.renderBroadcastTemplateWithEntities(
+                campaign.text,
+                campaign.getEntitiesSnapshot(),
+                title,
+                firstName,
+                username,
+                System.currentTimeMillis());
+    }
+
+    /** Converts pure-Java TextEntity models into Telegram TLRPC.MessageEntity objects for MTProto send. */
+    public static ArrayList<TLRPC.MessageEntity> toTlMessageEntities(
+            int account,
+            List<ColgramColemailerEngine.TextEntity> src,
+            int maxLen) {
+        if (src == null || src.isEmpty()) return null;
+        ArrayList<TLRPC.MessageEntity> out = new ArrayList<>(src.size());
+        MessagesController mc = MessagesController.getInstance(account);
+        for (int i = 0; i < src.size(); i++) {
+            ColgramColemailerEngine.TextEntity e = src.get(i);
+            if (e == null || TextUtils.isEmpty(e.type) || e.offset < 0 || e.length <= 0) continue;
+            int offset = e.offset;
+            int len = e.length;
+            if (maxLen >= 0) {
+                if (offset >= maxLen) continue;
+                if ("custom_emoji".equals(e.type)) {
+                    if (offset + len > maxLen) continue;
+                } else {
+                    len = Math.min(len, maxLen - offset);
+                    if (len <= 0) continue;
+                }
+            }
+            TLRPC.MessageEntity tl = null;
+            switch (e.type) {
+                case "bold":
+                    tl = new TLRPC.TL_messageEntityBold();
+                    break;
+                case "italic":
+                    tl = new TLRPC.TL_messageEntityItalic();
+                    break;
+                case "underline":
+                    tl = new TLRPC.TL_messageEntityUnderline();
+                    break;
+                case "strike":
+                    tl = new TLRPC.TL_messageEntityStrike();
+                    break;
+                case "code":
+                    tl = new TLRPC.TL_messageEntityCode();
+                    break;
+                case "pre": {
+                    TLRPC.TL_messageEntityPre pre = new TLRPC.TL_messageEntityPre();
+                    pre.language = e.language == null ? "" : e.language;
+                    tl = pre;
+                    break;
+                }
+                case "spoiler":
+                    tl = new TLRPC.TL_messageEntitySpoiler();
+                    break;
+                case "blockquote": {
+                    TLRPC.TL_messageEntityBlockquote bq = new TLRPC.TL_messageEntityBlockquote();
+                    bq.collapsed = e.collapsed;
+                    if (e.collapsed) {
+                        bq.flags |= 1;
+                    }
+                    tl = bq;
+                    break;
+                }
+                case "text_url": {
+                    if (TextUtils.isEmpty(e.url)) continue;
+                    TLRPC.TL_messageEntityTextUrl tu = new TLRPC.TL_messageEntityTextUrl();
+                    tu.url = e.url;
+                    tl = tu;
+                    break;
+                }
+                case "url":
+                    tl = new TLRPC.TL_messageEntityUrl();
+                    break;
+                case "custom_emoji": {
+                    if (e.documentId == 0L) continue;
+                    TLRPC.TL_messageEntityCustomEmoji ce = new TLRPC.TL_messageEntityCustomEmoji();
+                    ce.document_id = e.documentId;
+                    try {
+                        ce.document = AnimatedEmojiDrawable.findDocument(account, e.documentId);
+                    } catch (Throwable ignored) {}
+                    tl = ce;
+                    break;
+                }
+                case "mention_name": {
+                    if (e.userId <= 0L || mc == null) continue;
+                    TLRPC.InputUser iu = mc.getInputUser(e.userId);
+                    if (iu == null || iu instanceof TLRPC.TL_inputUserEmpty) continue;
+                    TLRPC.TL_inputMessageEntityMentionName mn = new TLRPC.TL_inputMessageEntityMentionName();
+                    mn.user_id = iu;
+                    tl = mn;
+                    break;
+                }
+                default:
+                    continue;
+            }
+            if (tl != null) {
+                tl.offset = offset;
+                tl.length = len;
+                out.add(tl);
+            }
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    /** Converts Telegram TLRPC.MessageEntity objects into pure-Java TextEntity models for persistence. */
+    public static List<ColgramColemailerEngine.TextEntity> fromTlMessageEntities(
+            List<TLRPC.MessageEntity> src,
+            int maxLen) {
+        if (src == null || src.isEmpty()) return Collections.emptyList();
+        List<ColgramColemailerEngine.TextEntity> out = new ArrayList<>(src.size());
+        for (int i = 0; i < src.size(); i++) {
+            TLRPC.MessageEntity ent = src.get(i);
+            if (ent == null || ent.offset < 0 || ent.length <= 0) continue;
+            int offset = ent.offset;
+            int len = ent.length;
+            boolean isCustomEmoji = ent instanceof TLRPC.TL_messageEntityCustomEmoji;
+            if (maxLen >= 0) {
+                if (offset >= maxLen) continue;
+                if (isCustomEmoji) {
+                    if (offset + len > maxLen) continue;
+                } else {
+                    len = Math.min(len, maxLen - offset);
+                    if (len <= 0) continue;
+                }
+            }
+            if (ent instanceof TLRPC.TL_messageEntityBold) {
+                out.add(new ColgramColemailerEngine.TextEntity("bold", offset, len, 0L, "", "", false, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntityItalic) {
+                out.add(new ColgramColemailerEngine.TextEntity("italic", offset, len, 0L, "", "", false, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntityUnderline) {
+                out.add(new ColgramColemailerEngine.TextEntity("underline", offset, len, 0L, "", "", false, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntityStrike) {
+                out.add(new ColgramColemailerEngine.TextEntity("strike", offset, len, 0L, "", "", false, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntityCode) {
+                out.add(new ColgramColemailerEngine.TextEntity("code", offset, len, 0L, "", "", false, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntityPre) {
+                out.add(new ColgramColemailerEngine.TextEntity("pre", offset, len, 0L, "",
+                        ent.language == null ? "" : ent.language, false, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntitySpoiler) {
+                out.add(new ColgramColemailerEngine.TextEntity("spoiler", offset, len, 0L, "", "", false, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntityBlockquote) {
+                out.add(new ColgramColemailerEngine.TextEntity("blockquote", offset, len, 0L, "", "",
+                        ent.collapsed, 0L));
+            } else if (ent instanceof TLRPC.TL_messageEntityTextUrl) {
+                if (!TextUtils.isEmpty(ent.url)) {
+                    out.add(new ColgramColemailerEngine.TextEntity("text_url", offset, len, 0L, ent.url, "", false, 0L));
+                }
+            } else if (ent instanceof TLRPC.TL_messageEntityUrl) {
+                out.add(new ColgramColemailerEngine.TextEntity("url", offset, len, 0L, "", "", false, 0L));
+            } else if (isCustomEmoji) {
+                TLRPC.TL_messageEntityCustomEmoji ce = (TLRPC.TL_messageEntityCustomEmoji) ent;
+                long docId = ce.document_id != 0L ? ce.document_id : (ce.document != null ? ce.document.id : 0L);
+                if (docId != 0L) {
+                    out.add(new ColgramColemailerEngine.TextEntity("custom_emoji", offset, len, docId, "", "", false, 0L));
+                }
+            } else if (ent instanceof TLRPC.TL_messageEntityMentionName) {
+                long uid = ((TLRPC.TL_messageEntityMentionName) ent).user_id;
+                if (uid > 0L) {
+                    out.add(new ColgramColemailerEngine.TextEntity("mention_name", offset, len, 0L, "", "", false, uid));
+                }
+            } else if (ent instanceof TLRPC.TL_inputMessageEntityMentionName) {
+                TLRPC.InputUser iu = ((TLRPC.TL_inputMessageEntityMentionName) ent).user_id;
+                long uid = iu != null ? iu.user_id : 0L;
+                if (uid > 0L) {
+                    out.add(new ColgramColemailerEngine.TextEntity("mention_name", offset, len, 0L, "", "", false, uid));
+                }
+            }
+        }
+        return out;
     }
 
     private static boolean dispatchCampaignToChatSync(int account,
@@ -889,11 +1076,12 @@ public final class ColgramNativeColemailerBridge {
         if (baseCampaign.ownerAccount >= 0 && baseCampaign.ownerAccount != account) return false;
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         if (engine.isFloodBackedOff(account, dialogId, System.currentTimeMillis())) return false;
-        String renderedText = renderPersonalizedText(contentCampaign.text, chatTitle, username);
+        ColgramColemailerEngine.RenderedTemplate rendered =
+                renderPersonalizedTemplate(account, contentCampaign, dialogId, chatTitle, username);
         List<List<ColgramColemailerEngine.ButtonSpec>> btns = contentCampaign.getButtonsSnapshot();
         String botToken = ColgramConfig.getHelperBotToken();
         if (!btns.isEmpty() && TextUtils.isEmpty(contentCampaign.mediaPath) && !TextUtils.isEmpty(botToken)) {
-            int botStatus = trySendViaBotApi(account, baseCampaign, contentCampaign, btns, renderedText, dialogId, chatTitle, botToken);
+            int botStatus = trySendViaBotApi(account, baseCampaign, contentCampaign, btns, rendered, dialogId, chatTitle, botToken);
             if (botStatus != 0) {
                 return botStatus > 0;
             }
@@ -902,7 +1090,7 @@ public final class ColgramNativeColemailerBridge {
         final boolean[] okOut = new boolean[]{false};
         AndroidUtilities.runOnUIThread(() -> {
             try {
-                okOut[0] = sendClientPost(account, baseCampaign, contentCampaign, renderedText, dialogId, chatTitle);
+                okOut[0] = sendClientPost(account, baseCampaign, contentCampaign, rendered, dialogId, chatTitle);
             } finally {
                 latch.countDown();
             }
@@ -927,18 +1115,19 @@ public final class ColgramNativeColemailerBridge {
         if (baseCampaign.ownerAccount >= 0 && baseCampaign.ownerAccount != account) return false;
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         if (engine.isFloodBackedOff(account, dialogId, System.currentTimeMillis())) return false;
-        String renderedText = renderPersonalizedText(contentCampaign.text, chatTitle, username);
+        ColgramColemailerEngine.RenderedTemplate rendered =
+                renderPersonalizedTemplate(account, contentCampaign, dialogId, chatTitle, username);
         List<List<ColgramColemailerEngine.ButtonSpec>> btns = contentCampaign.getButtonsSnapshot();
         String botToken = ColgramConfig.getHelperBotToken();
         if (!btns.isEmpty() && TextUtils.isEmpty(contentCampaign.mediaPath) && !TextUtils.isEmpty(botToken)) {
-            int botStatus = trySendViaBotApi(account, baseCampaign, contentCampaign, btns, renderedText, dialogId, chatTitle, botToken);
+            int botStatus = trySendViaBotApi(account, baseCampaign, contentCampaign, btns, rendered, dialogId, chatTitle, botToken);
             if (botStatus != 0) {
                 return false;
             }
         }
         AndroidUtilities.runOnUIThread(() -> {
             try {
-                sendClientPost(account, baseCampaign, contentCampaign, renderedText, dialogId, chatTitle);
+                sendClientPost(account, baseCampaign, contentCampaign, rendered, dialogId, chatTitle);
             } finally {
                 inFlightBroadcastKeys.remove(flightKey);
                 engine.releaseBroadcastInFlight(baseCampaign.name, dialogId);
@@ -953,20 +1142,31 @@ public final class ColgramNativeColemailerBridge {
                                         ColgramColemailerEngine.BroadcastCampaign baseCampaign,
                                         ColgramColemailerEngine.BroadcastCampaign contentCampaign,
                                         List<List<ColgramColemailerEngine.ButtonSpec>> btns,
-                                        String renderedText,
+                                        ColgramColemailerEngine.RenderedTemplate rendered,
                                         long dialogId,
                                         String chatTitle,
                                         String botToken) {
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         final String markupJson = ColgramColemailerEngine.toBotApiReplyMarkupJson(btns);
         final String botChatId = toBotApiChatId(account, dialogId);
+        final String renderedText = rendered != null ? rendered.text : "";
+        final String entitiesJson = rendered != null
+                ? ColgramColemailerEngine.toBotApiEntitiesJson(rendered.entities)
+                : "";
         try {
             String apiUrl = "https://api.telegram.org/bot" + botToken + "/sendMessage";
-            String json = "{\"chat_id\":" + botChatId
-                    + ",\"text\":\"" + jsonEscape(renderedText) + "\""
-                    + ",\"disable_web_page_preview\":" + contentCampaign.disablePreview
-                    + ",\"reply_markup\":" + markupJson + "}";
-            ColgramHttp.Response resp = ColgramHttp.post(apiUrl, json, null);
+            StringBuilder json = new StringBuilder(256);
+            json.append("{\"chat_id\":").append(botChatId)
+                    .append(",\"text\":\"").append(jsonEscape(renderedText)).append('"')
+                    .append(",\"disable_web_page_preview\":").append(contentCampaign.disablePreview);
+            if (!TextUtils.isEmpty(entitiesJson)) {
+                json.append(",\"entities\":").append(entitiesJson);
+            }
+            if (!TextUtils.isEmpty(markupJson)) {
+                json.append(",\"reply_markup\":").append(markupJson);
+            }
+            json.append('}');
+            ColgramHttp.Response resp = ColgramHttp.post(apiUrl, json.toString(), null);
             if (resp != null && resp.code >= 200 && resp.code < 300) {
                 engine.markBroadcastSent(baseCampaign, dialogId, System.currentTimeMillis() / 1000L);
                 engine.recordCampaignDispatchOutcome(baseCampaign.name, true, null);
@@ -1014,39 +1214,69 @@ public final class ColgramNativeColemailerBridge {
         return low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp");
     }
 
+    private static boolean isVideoFilePath(String path) {
+        if (TextUtils.isEmpty(path)) return false;
+        String low = path.toLowerCase(Locale.ROOT);
+        return low.endsWith(".mp4") || low.endsWith(".mov") || low.endsWith(".mkv")
+                || low.endsWith(".webm") || low.endsWith(".m4v");
+    }
+
     private static boolean sendClientPost(int account,
                                           ColgramColemailerEngine.BroadcastCampaign baseCampaign,
                                           ColgramColemailerEngine.BroadcastCampaign contentCampaign,
-                                          String renderedText,
+                                          ColgramColemailerEngine.RenderedTemplate rendered,
                                           long dialogId,
                                           String chatTitle) {
         if (baseCampaign == null || contentCampaign == null || isBlockedTargetDialog(account, dialogId)) return false;
         if (baseCampaign.ownerAccount >= 0 && baseCampaign.ownerAccount != account) return false;
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         try {
-            StringBuilder payload = new StringBuilder(renderedText == null ? "" : renderedText);
+            String baseText = rendered != null ? rendered.text : "";
+            List<ColgramColemailerEngine.TextEntity> storedEntities = contentCampaign.getEntitiesSnapshot();
+            ArrayList<TLRPC.MessageEntity> finalEntities;
+            String finalBody;
+            if (!storedEntities.isEmpty()) {
+                finalBody = baseText;
+                finalEntities = toTlMessageEntities(account, rendered.entities, finalBody.length());
+            } else {
+                CharSequence[] msgHolder = new CharSequence[]{baseText};
+                finalEntities = MediaDataController.getInstance(account).getEntities(msgHolder, true, true);
+                finalBody = msgHolder[0] == null ? "" : msgHolder[0].toString();
+            }
+
+            StringBuilder payload = new StringBuilder(finalBody);
             List<List<ColgramColemailerEngine.ButtonSpec>> btns = contentCampaign.getButtonsSnapshot();
             if (!btns.isEmpty()) {
-                StringBuilder links = new StringBuilder();
+                boolean anyBtn = false;
                 for (List<ColgramColemailerEngine.ButtonSpec> row : btns) {
-                    boolean added = false;
+                    if (row == null) continue;
+                    boolean rowAdded = false;
                     for (ColgramColemailerEngine.ButtonSpec b : row) {
-                        if ("url".equals(b.type) && !TextUtils.isEmpty(b.value)) {
-                            if (added) links.append(" | ");
-                            links.append("[").append(b.text).append("](").append(b.value).append(")");
-                            added = true;
+                        if (b != null && "url".equals(b.type)
+                                && !TextUtils.isEmpty(b.value) && !TextUtils.isEmpty(b.text)) {
+                            if (!anyBtn) {
+                                if (payload.length() > 0) payload.append("\n\n");
+                                anyBtn = true;
+                            } else if (!rowAdded) {
+                                payload.append('\n');
+                            } else {
+                                payload.append(" | ");
+                            }
+                            int btnStart = payload.length();
+                            payload.append(b.text);
+                            if (finalEntities == null) finalEntities = new ArrayList<>();
+                            TLRPC.TL_messageEntityTextUrl linkEnt = new TLRPC.TL_messageEntityTextUrl();
+                            linkEnt.offset = btnStart;
+                            linkEnt.length = b.text.length();
+                            linkEnt.url = b.value;
+                            finalEntities.add(linkEnt);
+                            rowAdded = true;
                         }
                     }
-                    if (added) links.append("\n");
-                }
-                if (links.length() > 0) {
-                    if (payload.length() > 0) payload.append("\n\n");
-                    payload.append(links.toString().trim());
                 }
             }
-            CharSequence[] msgHolder = new CharSequence[]{payload.toString()};
-            ArrayList<TLRPC.MessageEntity> entities = MediaDataController.getInstance(account)
-                    .getEntities(msgHolder, true, true);
+            String finalText = payload.toString();
+
             Long prevTsObj = baseCampaign.chatLastSentAt.get(dialogId);
             long prevTs = prevTsObj == null ? 0L : prevTsObj;
             lastDispatchedCampaignByDialog.put(
@@ -1059,19 +1289,29 @@ public final class ColgramNativeColemailerBridge {
                 if (isImageFilePath(mediaPath)) {
                     SendMessagesHelper.prepareSendingPhoto(
                             ai, mediaPath, null, dialogId, null, null, null,
-                            msgHolder[0], entities, null, null, 0, null, true, 0, 0, null);
+                            finalText, finalEntities, null, null, 0, null, true, 0, 0, null);
+                } else if (isVideoFilePath(mediaPath)) {
+                    SendMessagesHelper.prepareSendingVideo(
+                            ai, mediaPath, null, null, null, dialogId,
+                            null, null, null, null, finalEntities,
+                            0, null, true, 0, 0, false, false,
+                            finalText, null, 0L, 0L);
                 } else {
-                    SendMessagesHelper.prepareSendingDocument(
-                            ai, mediaPath, mediaPath, null, msgHolder[0].toString(), null,
-                            dialogId, null, null, null, null, null, true, 0, null, null, false);
+                    ArrayList<String> docPaths = new ArrayList<>(1);
+                    docPaths.add(mediaPath);
+                    SendMessagesHelper.prepareSendingDocuments(
+                            ai, docPaths, docPaths, null,
+                            finalText, finalEntities, null, dialogId,
+                            null, null, null, null, null,
+                            true, 0, 0, null, null, 0L, false, 0L, 0L, null);
                 }
             } else {
                 SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(
-                        msgHolder[0].toString(),
+                        finalText,
                         dialogId,
                         null, null, null,
                         !contentCampaign.disablePreview,
-                        entities,
+                        finalEntities,
                         null, null, true, 0, 0, null, false
                 );
                 SendMessagesHelper.getInstance(account).sendMessage(params);
@@ -1132,7 +1372,8 @@ public final class ColgramNativeColemailerBridge {
      *  3. Never fires on incoming messages or in any group/channel/DM with another user.
      *  4. Zero recursion guaranteed via ThreadLocal `inBangCommandReply` guard + `📨 ` reply prefix.
      */
-    public static boolean tryHandleSelfSavedCommand(int account, long peerDialogId, String text) {
+    public static boolean tryHandleSelfSavedCommand(int account, long peerDialogId, String text,
+                                                    ArrayList<TLRPC.MessageEntity> entities) {
         if (Boolean.TRUE.equals(inBangCommandReply.get())) return false;
         if (!ColgramConfig.isColemailerCommandsEnabled()) return false;
         if (TextUtils.isEmpty(text)) return false;
@@ -1145,14 +1386,19 @@ public final class ColgramNativeColemailerBridge {
         if (cmd == null) {
             return false;
         }
-        String reply = executeSelfSavedBangCommand(safeAcc, cmd);
+        String reply = executeSelfSavedBangCommand(safeAcc, cmd, text, entities);
         ColgramColemailerEngine.getInstance().notifyBroadcastEvent(
                 "Команда !" + cmd.action + (cmd.valid ? " выполнена" : ": ошибка"), !cmd.valid);
         postSavedCommandReply(safeAcc, selfId, reply);
         return true;
     }
 
-    private static String executeSelfSavedBangCommand(int account, ColgramColemailerEngine.BangCommand cmd) {
+    public static boolean tryHandleSelfSavedCommand(int account, long peerDialogId, String text) {
+        return tryHandleSelfSavedCommand(account, peerDialogId, text, null);
+    }
+
+    private static String executeSelfSavedBangCommand(int account, ColgramColemailerEngine.BangCommand cmd,
+                                                      String rawText, ArrayList<TLRPC.MessageEntity> rawEntities) {
         if (!cmd.valid) {
             return "📨 Ошибка: " + cmd.error;
         }
@@ -1222,8 +1468,24 @@ public final class ColgramNativeColemailerBridge {
                 camp.text = parsed.body;
                 camp.buttons.clear();
                 camp.buttons.addAll(parsed.buttons);
+                List<ColgramColemailerEngine.TextEntity> preservedEntities = Collections.emptyList();
+                if (rawEntities != null && !rawEntities.isEmpty() && rawText != null && !parsed.body.isEmpty()) {
+                    int cmdEnd = 0;
+                    while (cmdEnd < rawText.length() && Character.isWhitespace(rawText.charAt(cmdEnd))) cmdEnd++;
+                    while (cmdEnd < rawText.length() && !Character.isWhitespace(rawText.charAt(cmdEnd))) cmdEnd++;
+                    int bodyStart = rawText.indexOf(parsed.body, cmdEnd);
+                    if (bodyStart >= 0) {
+                        List<ColgramColemailerEngine.TextEntity> rawConverted =
+                                fromTlMessageEntities(rawEntities, rawText.length());
+                        preservedEntities = ColgramColemailerEngine.sliceAndShiftEntities(
+                                rawConverted, bodyStart, bodyStart + parsed.body.length());
+                    }
+                }
+                camp.setEntities(preservedEntities);
                 engine.addOrUpdateCampaign(camp);
+                int entCount = camp.getEntitiesSnapshot().size();
                 return "📨 Текст рассылки обновлён (" + camp.text.length() + " симв."
+                        + (entCount > 0 ? ", стилей/эмодзи: " + entCount : "")
                         + (camp.buttons.isEmpty() ? "" : ", рядов кнопок: " + camp.buttons.size()) + ").";
             }
 
@@ -1289,9 +1551,14 @@ public final class ColgramNativeColemailerBridge {
                 }
                 if (!TextUtils.isEmpty(camp.text)) {
                     String previewSample = resolved.isEmpty()
-                            ? renderPersonalizedText(camp.text, "Имя Получателя", "username")
-                            : renderPersonalizedText(camp.text, resolved.get(0).title, resolved.get(0).username);
+                            ? ColgramColemailerEngine.renderBroadcastTemplateWithEntities(
+                                    camp.text, camp.getEntitiesSnapshot(), "Имя Получателя", null, "username", System.currentTimeMillis()).text
+                            : renderPersonalizedTemplate(account, camp, resolved.get(0).dialogId, resolved.get(0).title, resolved.get(0).username).text;
                     sb.append("\nПример текста:\n").append(previewSample);
+                    int entCount = camp.getEntitiesSnapshot().size();
+                    if (entCount > 0) {
+                        sb.append("\n(форматирование/премиум-эмодзи: ").append(entCount).append(')');
+                    }
                 } else {
                     sb.append("\nТекст ещё не задан (!текст <сообщение>).");
                 }

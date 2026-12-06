@@ -198,6 +198,20 @@ public final class ColgramMenuChrome {
     public static void attachDynamicListAnimations(RecyclerListView listView) {
         if (listView == null || Boolean.TRUE.equals(listView.getTag(0x636f6c02))) return;
         listView.setTag(0x636f6c02, Boolean.TRUE);
+        if (listView.hasSections()) {
+            for (int i = 0, n = listView.getChildCount(); i < n; i++) {
+                View view = listView.getChildAt(i);
+                if (view != null) {
+                    view.animate().cancel();
+                    view.setAlpha(1f);
+                    view.setTranslationX(0f);
+                    view.setTranslationY(0f);
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
+                }
+            }
+            return;
+        }
         final boolean[] entranceDone = new boolean[]{false};
         final boolean[] finishScheduled = new boolean[]{false};
         listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
@@ -216,6 +230,12 @@ public final class ColgramMenuChrome {
                 view.animate().cancel();
                 view.setAlpha(1f);
                 view.setTranslationX(0f);
+                if (listView.hasSections()) {
+                    view.setTranslationY(0f);
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
+                    return;
+                }
                 boolean animOk = !entranceDone[0]
                         && ValueAnimator.areAnimatorsEnabled()
                         && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(listView.getContext());

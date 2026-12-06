@@ -518,6 +518,127 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
             for rel in rel_files:
                 self.assertEqual((Path(tmp) / rel).read_bytes(), snap1[rel], f"Pass 2 drift in {rel}")
 
+    def test_08_cg25_news_tab_and_settings_crop_contracts(self):
+        # 1. BUG 1 & BUG 2: ColgramNewsFeedActivity — no nagging refresh notice, tightened pull-to-refresh,
+        #    edge-to-edge + WindowInsets top/bottom offsets, floating pullStatusBar pill, no setSections()
+        news = _read(TEMPLATES / "ColgramNewsFeedActivity.java")
+        fin_fn = _extract_method(news, "private void finishNetworkRefresh(")
+        self.assertIn("AndroidUtilities.runOnUIThread(", fin_fn)
+        self.assertNotIn("ColgramUiKit.showNotice(", fin_fn)
+        self.assertNotIn("Лента обновлена", news)
+        self.assertNotIn("Feed refreshed", news)
+
+        ref_fn = _extract_method(news, "private void refreshFromNetwork(boolean manual)")
+        self.assertIn("if (manual) {\n            updatePullStatusBanner(", ref_fn)
+
+        for required in (
+            "public boolean isSupportEdgeToEdge()",
+            "public boolean drawEdgeNavigationBar()",
+            "actionBar.setOccupyStatusBar(true);",
+            "ViewCompat.setOnApplyWindowInsetsListener(rootContainer,",
+            "AndroidUtilities.getDefaultWindowInsets(insets, false)",
+            "ActionBar.getCurrentActionBarHeight()",
+            "private float pullStartX;",
+            "private float pullStartY;",
+            "isTouchInsideChips(ev)",
+            "Math.max(AndroidUtilities.dp(64), touchSlop * 5)",
+            "dy > Math.abs(dx) * 2.0f",
+            "dy < AndroidUtilities.dp(48)",
+            "if (pullingDown && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL))",
+            "rootContainer.addView(pullStatusBar,",
+            "new DefaultItemAnimator()",
+        ):
+            self.assertIn(required, news, f"Missing CG25 NewsFeed fix token: {required}")
+        self.assertNotIn("contentCol.addView(pullStatusBar", news)
+        self.assertNotIn("ColgramMenuChrome.setupTelegramSectionsList(", news)
+
+        # 2. BUG 3: ColgramMenuChrome — skip transforms on sectioned RecyclerListView (keep DialogsActivity intact)
+        chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
+        attach_fn = _extract_method(chrome, "public static void attachDynamicListAnimations(")
+        self.assertIn("if (listView.hasSections())", attach_fn)
+        self.assertIn("view.setAlpha(1f);", attach_fn)
+        self.assertNotIn("view.getAlpha() < 1f", attach_fn)
+        self.assertIn("setupTelegramSectionsList(", chrome)
+
+        # 3. BUG 3: ColgramSettingsActivity — seed lastVisibleNetworkState in createView & delay onResume poll 400ms
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        self.assertIn("private String buildVisibleNetworkState()", csa)
+        create_fn = _extract_method(csa, "public View createView(Context context)")
+        self.assertIn("lastVisibleNetworkState = buildVisibleNetworkState();", create_fn)
+        resume_fn = _extract_method(csa, "public void onResume()")
+        self.assertIn("uiHandler.postDelayed(refreshVisibleNetworkState, 400L);", resume_fn)
+        self.assertNotIn("uiHandler.post(refreshVisibleNetworkState);", resume_fn)
+        rows_block = csa[csa.index("int[] rowsToUpdate = {") : csa.index("};", csa.index("int[] rowsToUpdate = {")) + 2]
+        self.assertNotIn("liveTelemetryRow", rows_block)
+
+        # 4. BUG 3: apply-patches.py — strip attachDynamicListAnimations(listView) from SettingsActivity,
+        #    while keeping DialogsActivity attachDynamicListAnimations(viewPage.listView) intact
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertIn("ColgramMenuChrome.attachDynamicListAnimations(viewPage.listView);", ap)
+        settings_inj = ap.split("def settings_ai_and_anim_injector(content):", 1)[1].split("patch_file(", 1)[0]
+        self.assertIn('if "ColgramMenuChrome.attachDynamicListAnimations(listView);" in content:', settings_inj)
+        self.assertNotIn('if "ColgramMenuChrome.attachDynamicListAnimations(listView);" not in content:', settings_inj)
+
+        # Isolated 2-pass verification of SettingsActivity injector on BOTH already-patched and pristine forms
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("apply_patches_cg25", SCRIPTS / "apply-patches.py")
+        ap_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ap_mod)
+
+        # Verify CRLF purity on edited templates + apply-patches.py on Windows (uniform EOL on POSIX)
+        for p in (
+            TEMPLATES / "ColgramNewsFeedActivity.java",
+            TEMPLATES / "ColgramMenuChrome.java",
+            TEMPLATES / "ColgramSettingsActivity.java",
+            SCRIPTS / "apply-patches.py",
+        ):
+            raw = p.read_bytes()
+            crlf_c = raw.count(b"\r\n")
+            lf_only = raw.count(b"\n") - crlf_c
+            self.assertTrue(crlf_c == 0 or lf_only == 0, f"Mixed EOL in {p}")
+            if os.name == "nt":
+                self.assertGreater(crlf_c, 0, f"{p} must be CRLF pure")
+                self.assertEqual(0, lf_only, f"{p} contains bare LF")
+
+        # Execute the exact settings_ai_and_anim_injector logic extracted from apply-patches.py
+        ns = {"CONVERGED": ap_mod.CONVERGED}
+        fn_src = "if True:\n    if True:\n        def settings_ai_and_anim_injector(content):" + settings_inj
+        exec(fn_src, ns)
+        injector = ns["settings_ai_and_anim_injector"]
+
+        legacy_settings = (
+            '        items.add(SettingCell.Factory.of(108, 0xFFE11D48, 0xFF9F1239, R.drawable.msg_bot, "Koliti AI", "x"));\n'
+            '        items.add(SettingCell.Factory.of(101, 0, 0, 0, "a", "b"));\n'
+            "            case 107:\n"
+            "                presentSettingFragment(new ColgramDefenderActivity());\n"
+            "                break;\n"
+            "            case 108:\n"
+            "                presentSettingFragment(new ColgramAiActivity());\n"
+            "                break;\n"
+            "        listView.setClipToPadding(false);\n"
+            "        ColgramMenuChrome.attachDynamicListAnimations(listView);\n"
+        )
+        p1 = injector(legacy_settings)
+        self.assertIsInstance(p1, str)
+        self.assertNotIn("ColgramMenuChrome.attachDynamicListAnimations(listView);", p1)
+        self.assertIn("        listView.setClipToPadding(false);\n", p1)
+        self.assertIs(injector(p1), ap_mod.CONVERGED)
+
+        pristine_settings = (
+            '        items.add(SettingCell.Factory.of(101, 0, 0, 0, "a", "b"));\n'
+            "            case 107:\n"
+            "                presentSettingFragment(new ColgramDefenderActivity());\n"
+            "                break;\n"
+            "        listView.setClipToPadding(false);\n"
+        )
+        q1 = injector(pristine_settings)
+        self.assertIsInstance(q1, str)
+        self.assertIn("SettingCell.Factory.of(108,", q1)
+        self.assertIn("case 108:", q1)
+        self.assertNotIn("ColgramMenuChrome.attachDynamicListAnimations(listView);", q1)
+        self.assertIs(injector(q1), ap_mod.CONVERGED)
+
 
 if __name__ == "__main__":
     unittest.main()

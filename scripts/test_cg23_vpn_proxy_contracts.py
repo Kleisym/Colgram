@@ -146,6 +146,7 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         self.assertIn("Math.max(1_200, Math.min(5_500, budgetMs))", http_bridge)
         http_get = _extract_method(pm, "private static String httpGet(String sourceUrl)")
         self.assertIn("12_000L", http_get)
+        self.assertIn("shouldAllowLocalBypassForCatalogProbe(", http_get)
         self.assertIn("httpGetViaDpiBypassBridge(url, dpiBypassFeedBudgetMs())", http_get)
         self.assertIn("httpGetOnce(url, java.net.Proxy.NO_PROXY", http_get)
         http_l3 = _extract_method(pm, "private static String httpGetL3Fast(String sourceUrl, int budgetMs)")
@@ -166,6 +167,7 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         self.assertIn("long directTimeoutMs = bypassEligible ? DIRECT_FIRST_PROBE_TIMEOUT_MS : CHECK_TIMEOUT_MS;", gp)
         bg_guest = _extract_method(pm, "private static boolean startBackgroundGuestProbe(")
         self.assertIn("shouldPreferBypassForBackgroundProbe(candidate, selection.network)", bg_guest)
+        self.assertIn("allowLocalBypassInCurrentCatalogScan()", bg_guest)
         self.assertIn("recordDirectMtprotoProbeOutcome(", bg_guest)
 
         nd = _read(CORE / "ColgramNativeDesync.java")

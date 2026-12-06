@@ -345,6 +345,45 @@ public final class ColgramCg24SyncAuthTest {
         check(capped.generatedEntities.get(0).collapsed, "Long quote marks collapsed=true");
         check(ColgramDeletedReplyPolicy.formatReplyBarTitle("Алиса").contains(
                 ColgramDeletedReplyPolicy.REPLY_BAR_DELETED_SUBTITLE), "Reply bar subtitle present");
+
+        // CG25 BUG 4C: stripLeadingQuotePrefix prevents recursive blockquote snowballing on deleted-replies
+        checkEq("Как дела?",
+                ColgramDeletedReplyPolicy.stripLeadingQuotePrefix("Alice\nПривет\nКак дела?", "Alice\nПривет".length()),
+                "Strips leading blockquote + newline cleanly");
+        checkEq("Как дела?",
+                ColgramDeletedReplyPolicy.stripLeadingQuotePrefix("Alice\nПривет\nКак дела?", "Alice\nПривет\n".length()),
+                "Handles blockquote length that includes trailing newline");
+        checkEq("Ответ",
+                ColgramDeletedReplyPolicy.stripLeadingQuotePrefix("Alice\nПривет\r\n\r\n  Ответ  ", "Alice\nПривет".length()),
+                "Trims CRLF and extra whitespace after leading blockquote");
+        String surrogateNested = "Алиса \uD83E\uDD8A\nПривет \uD83D\uDD25\nОтвет \uD83D\uDE80";
+        int surrogateBqLen = "Алиса \uD83E\uDD8A\nПривет \uD83D\uDD25".length();
+        checkEq("Ответ \uD83D\uDE80",
+                ColgramDeletedReplyPolicy.stripLeadingQuotePrefix(surrogateNested, surrogateBqLen),
+                "Preserves surrogate emoji in author/body/reply when stripping leading quote");
+        checkEq("Alice\nПривет",
+                ColgramDeletedReplyPolicy.stripLeadingQuotePrefix("Alice\nПривет", "Alice\nПривет".length()),
+                "Falls back to original when blockquote covers entire text");
+        checkEq("Alice\nПривет\n   ",
+                ColgramDeletedReplyPolicy.stripLeadingQuotePrefix("Alice\nПривет\n   ", "Alice\nПривет".length()),
+                "Falls back to original when remainder after blockquote is blank");
+        checkEq("", ColgramDeletedReplyPolicy.stripLeadingQuotePrefix(null, 5), "Null safe");
+        checkEq("plain text", ColgramDeletedReplyPolicy.stripLeadingQuotePrefix("plain text", 0), "Zero end unchanged");
+        checkEq("plain text", ColgramDeletedReplyPolicy.stripLeadingQuotePrefix("plain text", 5), "Non-newline mid-line end unchanged");
+
+        // Multi-level depth-3 nested deleted-reply simulation: Alice -> Bob -> Charlie -> User
+        ColgramDeletedReplyPolicy.ComposedReply bobReply = ColgramDeletedReplyPolicy.composeDeletedReply(
+                "Alice", 100L, true, "alice", "Привет", "", "Как дела?", Collections.emptyList(), 4096);
+        int bobBqEnd = bobReply.generatedEntities.get(0).length;
+        String strippedBob = ColgramDeletedReplyPolicy.stripLeadingQuotePrefix(bobReply.fullText, bobBqEnd);
+        checkEq("Как дела?", strippedBob, "Depth-2 strips Alice quote leaving Bob reply");
+
+        ColgramDeletedReplyPolicy.ComposedReply charlieReply = ColgramDeletedReplyPolicy.composeDeletedReply(
+                "Bob", 200L, true, "bob", strippedBob, "", "Хорошо!", Collections.emptyList(), 4096);
+        checkEq("Bob\nКак дела?", charlieReply.quoteBlock, "Depth-2 quotes Bob without snowballing Alice");
+        int charlieBqEnd = charlieReply.generatedEntities.get(0).length;
+        String strippedCharlie = ColgramDeletedReplyPolicy.stripLeadingQuotePrefix(charlieReply.fullText, charlieBqEnd);
+        checkEq("Хорошо!", strippedCharlie, "Depth-3 strips Bob quote leaving Charlie reply");
     }
 
     private static void testMutedDmKeepDeletedAndDefenderSlashCommands() {
