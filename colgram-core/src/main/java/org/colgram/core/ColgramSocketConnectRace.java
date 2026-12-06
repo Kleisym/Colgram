@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Small endpoint race under a single deadline. The result is only a TCP socket, not MTProto. */
 public final class ColgramSocketConnectRace {
+    private static final String TAG = "ColgramSocketConnectRace";
     private static final int SOCKET_BUFFER_BYTES = 262144;
     static final int MAX_RACE_POOL_THREADS = 192;
     private static final ThreadPoolExecutor RACE_POOL = createRacePool();
@@ -89,7 +90,7 @@ public final class ColgramSocketConnectRace {
             }
         }
         return raceNativeWithHeadStart(primary, new ArrayList<>(distinct), deadline, primaryHeadStartMs,
-                0, 0, null, null, false);
+                0, 0, null, null, false, false);
     }
 
     /**
@@ -111,6 +112,15 @@ public final class ColgramSocketConnectRace {
                                                 int timeoutMs, int mssClamp, int windowClamp,
                                                 ColgramDohResolver.SocketProtector sockProtector,
                                                 ColgramNativeDesync.FdProtector fdProtector) {
+        return connectPreferredNative(primary, alternatives, timeoutMs, mssClamp, windowClamp,
+                sockProtector, fdProtector, false);
+    }
+
+    public static Socket connectPreferredNative(InetSocketAddress primary, InetSocketAddress[] alternatives,
+                                                int timeoutMs, int mssClamp, int windowClamp,
+                                                ColgramDohResolver.SocketProtector sockProtector,
+                                                ColgramNativeDesync.FdProtector fdProtector,
+                                                boolean softProtectFallback) {
         if (primary == null || timeoutMs <= 0) return null;
         boolean nativeOk = ColgramNativeDesync.isAvailable() && extractIpLiteral(primary) != null;
         LinkedHashSet<InetSocketAddress> distinct = new LinkedHashSet<>();
@@ -126,25 +136,67 @@ public final class ColgramSocketConnectRace {
         int primaryHeadStartMs = ColgramDpiBypass.isCellularNetwork() ? 65 : 35;
         if (distinct.isEmpty()) {
             if (nativeOk) {
-                try {
-                    return ColgramNativeDesync.connect(
-                            extractIpLiteral(primary), primary.getPort(), timeoutMs, safeMss, windowClamp, fdProtector);
-                } catch (IOException | RuntimeException unavailable) {
-                    return null;
-                }
+                return connectNativeWithFallback(extractIpLiteral(primary), primary, timeoutMs,
+                        safeMss, windowClamp, sockProtector, fdProtector, softProtectFallback);
             }
-            return connectSingleProtected(primary, timeoutMs, sockProtector);
+            return connectSingleProtected(primary, timeoutMs, sockProtector, softProtectFallback);
         }
         return raceNativeWithHeadStart(primary, new ArrayList<>(distinct), deadline, primaryHeadStartMs,
-                safeMss, windowClamp, sockProtector, fdProtector, nativeOk);
+                safeMss, windowClamp, sockProtector, fdProtector, nativeOk, softProtectFallback);
+    }
+
+    static Socket connectNativeWithFallback(String ip, InetSocketAddress endpoint, int timeoutMs,
+                                            int mssClamp, int windowClamp,
+                                            ColgramDohResolver.SocketProtector sockProtector,
+                                            ColgramNativeDesync.FdProtector fdProtector,
+                                            boolean softProtectFallback) {
+        long startedNs = System.nanoTime();
+        try {
+            return ColgramNativeDesync.connect(
+                    ip, endpoint.getPort(), timeoutMs, mssClamp, windowClamp, fdProtector);
+        } catch (IOException | RuntimeException primaryErr) {
+            if (!softProtectFallback || fdProtector == null) {
+                return null;
+            }
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs);
+            int remMs = (int) Math.max(400L, timeoutMs - elapsedMs);
+            try {
+                android.util.Log.w(TAG, "protected native connect failed on self-excluded app ("
+                        + primaryErr.getClass().getSimpleName() + "); retrying unprotected native/Java socket");
+            } catch (Throwable ignored) {}
+            try {
+                return ColgramNativeDesync.connect(
+                        ip, endpoint.getPort(), remMs, mssClamp, windowClamp, null);
+            } catch (IOException | RuntimeException unprotErr) {
+                long elapsed2Ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs);
+                int rem2Ms = (int) (timeoutMs - elapsed2Ms);
+                if (rem2Ms < 250) return null;
+                return connectSingleProtected(endpoint, rem2Ms, sockProtector, true);
+            }
+        }
+    }
+
+    static boolean applySocketProtector(Socket socket,
+                                        ColgramDohResolver.SocketProtector sockProtector,
+                                        boolean softProtectFallback) {
+        if (sockProtector == null) return true;
+        if (sockProtector.protect(socket)) return true;
+        if (softProtectFallback) {
+            try {
+                android.util.Log.w(TAG, "VpnService.protect(Socket) returned false on self-excluded app; continuing unprotected");
+            } catch (Throwable ignored) {}
+            return true;
+        }
+        return false;
     }
 
     private static Socket connectSingleProtected(InetSocketAddress endpoint, int timeoutMs,
-                                                 ColgramDohResolver.SocketProtector sockProtector) {
+                                                 ColgramDohResolver.SocketProtector sockProtector,
+                                                 boolean softProtectFallback) {
         Socket socket = new Socket(Proxy.NO_PROXY);
         try {
             preTuneSocket(socket);
-            if (sockProtector != null && !sockProtector.protect(socket)) {
+            if (!applySocketProtector(socket, sockProtector, softProtectFallback)) {
                 close(socket);
                 return null;
             }
@@ -173,7 +225,8 @@ public final class ColgramSocketConnectRace {
                                                   int windowClamp,
                                                   ColgramDohResolver.SocketProtector sockProtector,
                                                   ColgramNativeDesync.FdProtector fdProtector,
-                                                  boolean allowNative) {
+                                                  boolean allowNative,
+                                                  boolean softProtectFallback) {
         final Object gate = new Object();
         final Socket[] winner = new Socket[1];
         final boolean[] finished = new boolean[1];
@@ -196,7 +249,9 @@ public final class ColgramSocketConnectRace {
                 int waitMs = (int) Math.max(1L, TimeUnit.NANOSECONDS.toMillis(left));
                 String ip = allowNative ? extractIpLiteral(primary) : null;
                 if (ip != null) {
-                    socket = ColgramNativeDesync.connect(ip, primary.getPort(), waitMs, mssClamp, windowClamp, fdProtector);
+                    socket = connectNativeWithFallback(ip, primary, waitMs, mssClamp, windowClamp,
+                            sockProtector, fdProtector, softProtectFallback);
+                    if (socket == null) return;
                 } else {
                     Socket j = new Socket(Proxy.NO_PROXY);
                     preTuneSocket(j);
@@ -208,7 +263,7 @@ public final class ColgramSocketConnectRace {
                         pending.add(j);
                     }
                     socket = j;
-                    if (sockProtector != null && !sockProtector.protect(j)) {
+                    if (!applySocketProtector(j, sockProtector, softProtectFallback)) {
                         return;
                     }
                     ColgramDpiBypass.connectTracked(j, primary, waitMs);
@@ -269,7 +324,9 @@ public final class ColgramSocketConnectRace {
                     int waitMs = (int) Math.max(1L, TimeUnit.NANOSECONDS.toMillis(left));
                     String ip = allowNative ? extractIpLiteral(endpoint) : null;
                     if (ip != null) {
-                        socket = ColgramNativeDesync.connect(ip, endpoint.getPort(), waitMs, mssClamp, windowClamp, fdProtector);
+                        socket = connectNativeWithFallback(ip, endpoint, waitMs, mssClamp, windowClamp,
+                                sockProtector, fdProtector, softProtectFallback);
+                        if (socket == null) return;
                     } else {
                         Socket j = new Socket(Proxy.NO_PROXY);
                         preTuneSocket(j);
@@ -281,7 +338,7 @@ public final class ColgramSocketConnectRace {
                             pending.add(j);
                         }
                         socket = j;
-                        if (sockProtector != null && !sockProtector.protect(j)) {
+                        if (!applySocketProtector(j, sockProtector, softProtectFallback)) {
                             return;
                         }
                         ColgramDpiBypass.connectTracked(j, endpoint, waitMs);
@@ -330,7 +387,7 @@ public final class ColgramSocketConnectRace {
                                      ColgramNativeDesync.FdProtector fdProtector) {
         if (endpoints == null || endpoints.isEmpty()) return null;
         return raceNativeWithHeadStart(endpoints.get(0), endpoints.subList(1, endpoints.size()),
-                deadline, 0, mssClamp, windowClamp, sockProtector, fdProtector, true);
+                deadline, 0, mssClamp, windowClamp, sockProtector, fdProtector, true, false);
     }
 
     private static Socket raceProtected(List<InetSocketAddress> endpoints, long deadline,

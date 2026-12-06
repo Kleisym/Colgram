@@ -45,6 +45,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private ColgramPlatformInterface platform;
     private String profilePath;
     private AppProfile appProfile;
+    private volatile boolean appProfileAttached;
     private static volatile ColgramVpnService runningService;
     private AutoCloseable localBaseUplink;
     private long generation = -1L;
@@ -281,6 +282,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             generation = requestedGeneration;
             profilePath = path;
             appProfile = pendingAppProfile;
+            appProfileAttached = false;
             pendingAppProfile = null;
         }
         vpnExecutor.execute(() -> startProfile(startId));
@@ -291,7 +293,6 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     private void startProfile(int startId) {
         try {
-            if (appProfile != null && appProfile.attach != null) appProfile.attach.accept(this);
             bringUp();
             if (!ownsControl()) {
                 releaseResources();
@@ -519,6 +520,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 appProfile.close();
                 appProfile = null;
             }
+            appProfileAttached = false;
             stopForeground(true);
         }
         invalidateSystemVpnCachesViaCore();
@@ -972,6 +974,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     lastPhysicalCellular = isPhysicalNetworkCellular(physical);
                 }
                 updateUnderlyingNetwork(physical);
+                // Defer attach() (activeSystemDpiVpn + localDns prewarm) until AFTER builder.establish()
+                // succeeds so VpnService.protect(fd) is already authorized in netd/FwmarkServer.
+                AppProfile currentAppProfile = appProfile;
+                if (currentAppProfile != null && currentAppProfile.attach != null && !appProfileAttached) {
+                    appProfileAttached = true;
+                    currentAppProfile.attach.accept(this);
+                }
                 invalidateSystemVpnCachesViaCore();
                 // The descriptor existing and the interface existing are different facts, and only
                 // the second one is a tunnel. Measured on the device: the tunnel started with no

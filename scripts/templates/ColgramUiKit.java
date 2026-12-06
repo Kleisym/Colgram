@@ -35,6 +35,7 @@ import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -228,8 +229,9 @@ public final class ColgramUiKit {
         btn.setTypeface(AndroidUtilities.bold());
         btn.setGravity(Gravity.CENTER);
         btn.setMinHeight(dp(CTA_HEIGHT_DP));
-        btn.setPadding(dp(14), dp(10), dp(14), dp(10));
-        btn.setMaxLines(1);
+        btn.setPadding(dp(12), dp(9), dp(12), dp(9));
+        btn.setMaxLines(2);
+        btn.setLineSpacing(0f, 1.05f);
         btn.setEllipsize(TextUtils.TruncateAt.END);
         int bg = outlined ? pal.cardSurface : fillColor;
         int stroke = outlined ? (strokeColor != 0 ? strokeColor : pal.borderSubtle) : 0;
@@ -238,6 +240,52 @@ public final class ColgramUiKit {
                 : withAlpha(ColgramThemePolicy.contrastInkOn(fillColor), 0x33);
         ColgramMenuChrome.attachTactileFeedback(btn, INNER_CARD_RADIUS_DP, bg, stroke, ripple);
         return btn;
+    }
+
+    /**
+     * Lays out primary/secondary sheet CTA buttons horizontally when concise, or stacks them
+     * vertically (primary on top, cancel/secondary below) whenever labels or system fontScale
+     * would truncate on 360dp-412dp screens.
+     */
+    public static LinearLayout buildAdaptiveActionButtons(Context act, TextView neg, TextView pos,
+                                                          float wNeg, float wPos) {
+        LinearLayout container = new LinearLayout(act);
+        if (neg == null && pos == null) {
+            container.setOrientation(LinearLayout.HORIZONTAL);
+            return container;
+        }
+        if (neg == null) {
+            container.setOrientation(LinearLayout.VERTICAL);
+            container.addView(pos, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            return container;
+        }
+        if (pos == null) {
+            container.setOrientation(LinearLayout.VERTICAL);
+            container.addView(neg, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            return container;
+        }
+        CharSequence negCs = neg.getText();
+        CharSequence posCs = pos.getText();
+        int negLen = negCs != null ? negCs.length() : 0;
+        int posLen = posCs != null ? posCs.length() : 0;
+        float fontScale = 1f;
+        try {
+            if (act != null && act.getResources() != null && act.getResources().getConfiguration() != null) {
+                fontScale = act.getResources().getConfiguration().fontScale;
+            }
+        } catch (Throwable ignored) {}
+        boolean stackVertical = negLen > 15 || posLen > 15 || (negLen + posLen) > 26 || fontScale > 1.08f;
+        if (stackVertical) {
+            container.setOrientation(LinearLayout.VERTICAL);
+            container.addView(pos, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+            container.addView(neg, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        } else {
+            container.setOrientation(LinearLayout.HORIZONTAL);
+            container.setGravity(Gravity.CENTER_VERTICAL);
+            container.addView(neg, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, wNeg, 0, 0, 10, 0));
+            container.addView(pos, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, wPos));
+        }
+        return container;
     }
 
     public static LinearLayout makeCard(Context ctx, ColgramAeroStyler.Palette pal, boolean elevated) {
@@ -570,7 +618,7 @@ public final class ColgramUiKit {
         TextView cancelBtn = makeCtaButton(act, LocaleController.getString(R.string.Cancel),
                 pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         cancelBtn.setOnClickListener(v -> sheet.dismiss());
-        root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP));
+        root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         presentBottomSheet(act, sheet);
         return sheet;
@@ -614,8 +662,6 @@ public final class ColgramUiKit {
         String posLabel = TextUtils.isEmpty(confirmText) ? LocaleController.getString(R.string.OK) : confirmText.toString();
         String negLabel = TextUtils.isEmpty(cancelText) ? LocaleController.getString(R.string.Cancel) : cancelText.toString();
 
-        LinearLayout btnRow = new LinearLayout(act);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView btnNeg = makeCtaButton(act, negLabel, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         btnNeg.setOnClickListener(v -> {
             ColgramHudManager.getInstance().markSheetDismissing(sheet);
@@ -628,8 +674,7 @@ public final class ColgramUiKit {
             sheet.dismiss();
             if (onConfirm != null) onConfirm.run();
         });
-        btnRow.addView(btnNeg, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1f, 0, 0, 10, 0));
-        btnRow.addView(btnPos, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1.25f));
+        LinearLayout btnRow = buildAdaptiveActionButtons(act, btnNeg, btnPos, 1f, 1.25f);
         root.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         if (!TextUtils.isEmpty(neutralText)) {
@@ -640,7 +685,7 @@ public final class ColgramUiKit {
                 sheet.dismiss();
                 if (onNeutral != null) onNeutral.run();
             });
-            root.addView(btnNeutral, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP, 0, 8, 0, 0));
+            root.addView(btnNeutral, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
         }
 
         presentBottomSheet(act, sheet);
@@ -674,33 +719,31 @@ public final class ColgramUiKit {
         final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
 
         if (!TextUtils.isEmpty(primaryText) || !TextUtils.isEmpty(secondaryText)) {
-            LinearLayout row = new LinearLayout(act);
-            row.setOrientation(LinearLayout.HORIZONTAL);
+            TextView btnSec = null;
             if (!TextUtils.isEmpty(secondaryText)) {
-                TextView btnSec = makeCtaButton(act, secondaryText, pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
+                btnSec = makeCtaButton(act, secondaryText, pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
                 btnSec.setOnClickListener(v -> {
                     ColgramHudManager.getInstance().markSheetDismissing(sheet);
                     sheet.dismiss();
                     if (onSecondary != null) onSecondary.run();
                 });
-                row.addView(btnSec, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1f, 0, 0,
-                        !TextUtils.isEmpty(primaryText) ? 10 : 0, 0));
             }
+            TextView btnPri = null;
             if (!TextUtils.isEmpty(primaryText)) {
-                TextView btnPri = makeCtaButton(act, primaryText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
+                btnPri = makeCtaButton(act, primaryText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
                 btnPri.setOnClickListener(v -> {
                     ColgramHudManager.getInstance().markSheetDismissing(sheet);
                     sheet.dismiss();
                     if (onPrimary != null) onPrimary.run();
                 });
-                row.addView(btnPri, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1.2f));
             }
+            LinearLayout row = buildAdaptiveActionButtons(act, btnSec, btnPri, 1f, 1.2f);
             root.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         } else {
             TextView closeBtn = makeCtaButton(act, LocaleController.getString(R.string.Close),
                     pal.accentPrimary, pal.onAccentPrimary, false, 0);
             closeBtn.setOnClickListener(v -> sheet.dismiss());
-            root.addView(closeBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP));
+            root.addView(closeBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         }
 
         presentBottomSheet(act, sheet);
@@ -750,8 +793,6 @@ public final class ColgramUiKit {
             });
         }
 
-        LinearLayout btnRow = new LinearLayout(act);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView cancelBtn = makeCtaButton(act, LocaleController.getString(R.string.Cancel),
                 pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         cancelBtn.setOnClickListener(v -> {
@@ -761,8 +802,7 @@ public final class ColgramUiKit {
         String okLabel = TextUtils.isEmpty(confirmText) ? LocaleController.getString(R.string.Save) : confirmText.toString();
         TextView confirmBtn = makeCtaButton(act, okLabel, pal.accentPrimary, pal.onAccentPrimary, false, 0);
         confirmBtn.setOnClickListener(v -> submit.run());
-        btnRow.addView(cancelBtn, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1f, 0, 0, 10, 0));
-        btnRow.addView(confirmBtn, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1.3f));
+        LinearLayout btnRow = buildAdaptiveActionButtons(act, cancelBtn, confirmBtn, 1f, 1.3f);
         root.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         if (!TextUtils.isEmpty(neutralText)) {
@@ -775,7 +815,7 @@ public final class ColgramUiKit {
                 sheet.dismiss();
                 if (onNeutral != null) onNeutral.onConfirmed(val);
             });
-            root.addView(nBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP, 0, 8, 0, 0));
+            root.addView(nBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
         }
 
         sheet.setOnShowListener(d -> UI_HANDLER.postDelayed(() -> {
@@ -812,19 +852,17 @@ public final class ColgramUiKit {
         final BottomSheet sheet = createFlagshipSheet(act, rp, needFocus, secureWindow, root);
 
         if (!TextUtils.isEmpty(positiveText) || !TextUtils.isEmpty(negativeText)) {
-            LinearLayout row = new LinearLayout(act);
-            row.setOrientation(LinearLayout.HORIZONTAL);
+            TextView btnNeg = null;
             if (!TextUtils.isEmpty(negativeText)) {
-                TextView btnNeg = makeCtaButton(act, negativeText, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
+                btnNeg = makeCtaButton(act, negativeText, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
                 btnNeg.setOnClickListener(v -> {
                     AndroidUtilities.hideKeyboard(root);
                     sheet.dismiss();
                 });
-                row.addView(btnNeg, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1f, 0, 0,
-                        !TextUtils.isEmpty(positiveText) ? 10 : 0, 0));
             }
+            TextView btnPos = null;
             if (!TextUtils.isEmpty(positiveText)) {
-                TextView btnPos = makeCtaButton(act, positiveText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
+                btnPos = makeCtaButton(act, positiveText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
                 btnPos.setOnClickListener(v -> {
                     ColgramHudManager.getInstance().beginSheetButtonAction(sheet);
                     try {
@@ -837,8 +875,8 @@ public final class ColgramUiKit {
                         ColgramHudManager.getInstance().endSheetButtonAction(sheet);
                     }
                 });
-                row.addView(btnPos, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1.25f));
             }
+            LinearLayout row = buildAdaptiveActionButtons(act, btnNeg, btnPos, 1f, 1.25f);
             root.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         }
 
@@ -857,7 +895,7 @@ public final class ColgramUiKit {
                     ColgramHudManager.getInstance().endSheetButtonAction(sheet);
                 }
             });
-            root.addView(btnNeutral, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP, 0, 8, 0, 0));
+            root.addView(btnNeutral, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
         }
 
         presentBottomSheet(act, sheet);
@@ -980,7 +1018,7 @@ public final class ColgramUiKit {
                 sheet.dismiss();
                 fireCancelOnce.run();
             });
-            root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, CTA_HEIGHT_DP));
+            root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         } else {
             sheet.setCancelable(false);
             sheet.setCanceledOnTouchOutside(false);
@@ -1153,8 +1191,6 @@ public final class ColgramUiKit {
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 14));
 
         final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
-        LinearLayout btnRow = new LinearLayout(act);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
 
         TextView proceedBtn = makeCtaButton(
                 act,
@@ -1182,8 +1218,7 @@ public final class ColgramUiKit {
         );
         cancelBtn.setOnClickListener(v -> sheet.dismiss());
 
-        btnRow.addView(proceedBtn, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1.05f, 0, 0, 10, 0));
-        btnRow.addView(cancelBtn, LayoutHelper.createLinear(0, CTA_HEIGHT_DP, 1f));
+        LinearLayout btnRow = buildAdaptiveActionButtons(act, proceedBtn, cancelBtn, 1.05f, 1f);
         root.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         presentBottomSheet(act, sheet);
@@ -1373,6 +1408,7 @@ public final class ColgramUiKit {
 
         private void syncShimmerAnim() {
             boolean shouldRun = indeterminate
+                    && org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
                     && isAttachedToWindow()
                     && getVisibility() == VISIBLE
                     && getWindowVisibility() == VISIBLE
@@ -1445,13 +1481,19 @@ public final class ColgramUiKit {
             }
 
             if (indeterminate) {
-                float barW = w * 0.42f;
-                float startX = (w + barW) * shimmerOffset - barW;
-                shimmerMatrix.setTranslate(startX, 0f);
-                shimmerShader.setLocalMatrix(shimmerMatrix);
-                fillRect.set(Math.max(0f, startX), 0f, Math.min(w, startX + barW), h);
-                if (fillRect.width() > 0f) {
-                    canvas.drawRoundRect(fillRect, r, r, shimmerPaint);
+                if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()) {
+                    float barW = w * 0.35f;
+                    fillRect.set(0f, 0f, Math.min(w, barW), h);
+                    canvas.drawRoundRect(fillRect, r, r, fillPaint);
+                } else {
+                    float barW = w * 0.42f;
+                    float startX = (w + barW) * shimmerOffset - barW;
+                    shimmerMatrix.setTranslate(startX, 0f);
+                    shimmerShader.setLocalMatrix(shimmerMatrix);
+                    fillRect.set(Math.max(0f, startX), 0f, Math.min(w, startX + barW), h);
+                    if (fillRect.width() > 0f) {
+                        canvas.drawRoundRect(fillRect, r, r, shimmerPaint);
+                    }
                 }
             } else if (animatedFraction > 0f) {
                 float fillW = Math.max(h, w * animatedFraction);
@@ -2251,16 +2293,22 @@ public final class ColgramUiKit {
             header.addView(modePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                     Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
 
+            HorizontalScrollView chipsScroll = new HorizontalScrollView(context);
+            chipsScroll.setHorizontalScrollBarEnabled(false);
+            chipsScroll.setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
+            chipsScroll.setClipToPadding(false);
             LinearLayout chipsRow = new LinearLayout(context);
             chipsRow.setOrientation(LinearLayout.HORIZONTAL);
-            card.addView(chipsRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+            chipsRow.setGravity(Gravity.CENTER_VERTICAL);
+            chipsScroll.addView(chipsRow, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            card.addView(chipsScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
             chipRtt = makePillChip(context, "RTT —", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
             chipSni = makePillChip(context, "SNI —", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
             chipSessions = makePillChip(context, isRu() ? "Сессии 0" : "Sessions 0", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
-            chipsRow.addView(chipRtt, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
-            chipsRow.addView(chipSni, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
-            chipsRow.addView(chipSessions, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+            chipsRow.addView(chipRtt, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+            chipsRow.addView(chipSni, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+            chipsRow.addView(chipSessions, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
 
             lineStealth = new TextView(context);
             lineStealth.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);

@@ -506,11 +506,11 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
     def test_foreground_service_stops_heartbeat_in_background_without_bots(self):
         src = read_text(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramForegroundService.java")
         on_start = extract_method(src, "public int onStartCommand(Intent intent, int flags, int startId)")
-        self.assertIn("if (ColgramUiBridge.isAppInForeground() || hasAnyBotTokens())", on_start)
+        self.assertIn("if (ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive())", on_start)
         self.assertIn("stopHeartbeat();", on_start)
 
         start_hb = extract_method(src, "private void startHeartbeat()")
-        self.assertIn("if (!fg && !hasAnyBotTokens())", start_hb)
+        self.assertIn("if (!fg && !shouldKeepBackgroundAlive())", start_hb)
         self.assertIn("stopHeartbeat();", start_hb)
         idx_stop = start_hb.index("stopHeartbeat();")
         idx_post = start_hb.index("handler.postDelayed(this, delay);")

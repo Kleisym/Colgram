@@ -902,7 +902,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                         updateSubtitle();
                     }
                 }),
-                LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 32, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+                LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
         int chipLimit = Math.min(18, channels.size());
         for (int i = 0; i < chipLimit; i++) {
@@ -915,7 +915,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                         applyChannelFilterAndNotify();
                         updateSubtitle();
                     }),
-                    LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 32, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+                    LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
         }
     }
 
@@ -926,11 +926,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
         tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
         tv.setTypeface(AndroidUtilities.bold());
         tv.setGravity(Gravity.CENTER);
-        tv.setSingleLine(true);
-        tv.setMaxLines(1);
+        tv.setMinHeight(dp(32));
+        tv.setMaxLines(2);
         tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setMaxWidth(dp(160));
-        tv.setPadding(dp(12), 0, dp(12), 0);
+        tv.setPadding(dp(12), dp(5), dp(12), dp(5));
 
         GradientDrawable gd = new GradientDrawable();
         gd.setCornerRadius(dp(999));

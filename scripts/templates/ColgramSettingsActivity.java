@@ -210,6 +210,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int accountVaultRow;
     private int accountExportImportRow;
     private int liveWallpaperRow;
+    private int menuEffectsRow;
     private int alwaysBackgroundRow;
     private int batteryAutostartRow;
     private int settingsBackupRow;
@@ -355,6 +356,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         accountVaultRow = rowCount++;
         accountExportImportRow = rowCount++;
         liveWallpaperRow = rowCount++;
+        menuEffectsRow = rowCount++;
         alwaysBackgroundRow = rowCount++;
         batteryAutostartRow = rowCount++;
         settingsBackupRow = rowCount++;
@@ -876,6 +878,32 @@ public class ColgramSettingsActivity extends BaseFragment {
                 ColgramAccountSwitcherHelper.showAccountExportImportSheet(this);
             } else if (position == liveWallpaperRow) {
                 showLiveWallpaperPicker();
+            } else if (position == menuEffectsRow) {
+                Context ctx = getContext();
+                if (ctx != null) {
+                    org.colgram.core.ColgramDesignConfig.init(ctx);
+                }
+                boolean next = !org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled();
+                org.colgram.core.ColgramDesignConfig.setMenuEffectsEnabled(next);
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(next);
+                }
+                try {
+                    org.telegram.messenger.NotificationCenter.getGlobalInstance().postNotificationName(
+                            org.telegram.messenger.NotificationCenter.didSetNewWallpapper);
+                    org.telegram.messenger.NotificationCenter.getGlobalInstance().postNotificationName(
+                            org.telegram.messenger.NotificationCenter.didSetNewTheme,
+                            Theme.isCurrentThemeNight(), true, false);
+                } catch (Throwable ignored) {}
+                if (listView != null) {
+                    for (int i = 0; i < listView.getChildCount(); i++) {
+                        View ch = listView.getChildAt(i);
+                        if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
+                            ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
+                        }
+                    }
+                    listView.invalidate();
+                }
             } else if (position == alwaysBackgroundRow) {
                 boolean val = !ColgramConfig.isAlwaysBackgroundEnabled();
                 ColgramConfig.setAlwaysBackgroundEnabled(val);
@@ -1978,7 +2006,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
-                   position == sandboxStorageRow || position == sandboxFilesRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
+                   position == sandboxStorageRow || position == sandboxFilesRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == menuEffectsRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
                    position == defenderRow || position == botRealtimeRow || position == botTestRow || position == postButtonsRow || position == pluginsRow ||
                    position == antiSpamRow || position == colemailerBroadcastRow || position == autoReplyRow || position == tempMailRow || position == versionsRow ||
                    position == cloudflareWarpRow || position == subscriptionRow || position == directConnectionRow
@@ -2006,13 +2034,14 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == directConnectionRow || position == publicProxyRow || position == cloudflareWarpRow
                     || position == subscriptionRow || position == subscriptionNodeRow
                     || position == callsRow || position == browserRow
-                    || position == bottomBarRow || position == colgramNotificationsRow || position == premiumRow || position == filesHubRow || position == storageCapRow) {
+                    || position == bottomBarRow || position == colgramNotificationsRow || position == premiumRow || position == filesHubRow || position == storageCapRow
+                    || position == liveWallpaperRow || position == settingsBackupRow || position == pluginsRow
+                    || position == autoReplyRow || position == botTestRow || position == dataSettingsRow) {
                 return 7; // TextDetailSettingsCell (two-line wrap-safe layout)
-            } else if (position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow
-                    || position == batteryAutostartRow || position == settingsBackupRow
-                    || position == pluginsRow || position == botTestRow || position == postButtonsRow
-                    || position == antiSpamRow || position == colemailerBroadcastRow || position == autoReplyRow || position == tempMailRow || position == versionsRow
-                    || position == dataSettingsRow) {
+            } else if (position == accountVaultRow || position == accountExportImportRow
+                    || position == batteryAutostartRow
+                    || position == postButtonsRow
+                    || position == antiSpamRow || position == colemailerBroadcastRow || position == tempMailRow || position == versionsRow) {
                 return 2; // TextSettingsCell
             } else if (position == cloakingSectionRow || position == vaultSectionRow || position == ghostSectionRow ||
                        position == networkSectionRow || position == resourceSectionRow || position == sandboxSectionRow ||
@@ -2184,12 +2213,14 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndCheck("Сохранять свои удалённые сообщения", ColgramConfig.isAntiDeleteSelfEnabled(), true);
                     } else if (position == antiDeleteWipeRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_SLATE, R.drawable.msg_clear);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Стирать текст удалённых (иначе — архив)", ColgramConfig.isAntiDeleteWipeEnabled(), true);
                     } else if (position == autoHidePhoneRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_TEAL, R.drawable.settings_privacy);
                         checkCell.setTextAndCheck("Скрывать номер телефона при входе", ColgramConfig.isAutoHidePhoneEnabled(), true);
                     } else if (position == saveOneTimeMediaRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_view_file);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Сохранять одноразовые (без ограничений)", ColgramConfig.isSaveOneTimeMediaEnabled(), true);
                     } else if (position == hideScreenshotNotifyRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_photos);
@@ -2199,21 +2230,25 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndCheck("Пересылка без автора (NoQuote)", ColgramConfig.isForwardNoQuoteEnabled(), true);
                     } else if (position == showMessageSecondsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_online);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Секунды во времени сообщений (HH:mm:ss)", ColgramConfig.isShowMessageSecondsEnabled(), true);
                     } else if (position == showMessageIdRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_copy);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Кнопка «Копировать ID» в меню сообщений", ColgramConfig.isShowMessageIdEnabled(), false);
                     } else if (position == quickBarRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_ROSE, R.drawable.msg_list);
                         checkCell.setTextAndCheck("Панель быстрого доступа (чаты)", ColgramConfig.isQuickBarEnabled(), true);
                     } else if (position == maxAnonymityRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.outline_shield_check);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Максимальная анонимность (включить всё)", ColgramConfig.isMaxAnonymityEnabled(), true);
                     } else if (position == ghostReadRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_secret);
                         checkCell.setTextAndCheck("Не отправлять отчет о прочтении", ColgramConfig.isGhostReadEnabled(), true);
                     } else if (position == ghostTypingRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_edit);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Скрывать «печатает...» и запись аудио", ColgramConfig.isGhostTypingEnabled(), true);
                     } else if (position == ghostOnlineRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_TEAL, R.drawable.msg_online);
@@ -2244,6 +2279,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 ColgramConfig.isContactSyncOptInEnabled(), true, true);
                     } else if (position == bypassFlagSecureRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_photos);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Разрешить скриншоты везде (FLAG_SECURE)", ColgramConfig.isBypassFlagSecureEnabled(), true);
                     } else if (position == confirmCallsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_calls);
@@ -2253,9 +2289,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndCheck("Подтверждение отправки стикеров", ColgramConfig.isConfirmStickersEnabled(), true);
                     } else if (position == confirmLinksRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_ROSE, R.drawable.msg_link);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Подтверждение открытия внешних ссылок", ColgramConfig.isConfirmLinksEnabled(), false);
                     } else if (position == autoProxyRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CYAN, R.drawable.msg_speed);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Самоподключение прокси, если Telegram не отвечает",
                                 ColgramConfig.isAutoProxyEnabled(), true);
                     } else if (position == dohRow) {
@@ -2266,15 +2304,24 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndCheck("Обновлять каталог MTProto / SOCKS5", ColgramConfig.isBuiltinProxyEnabled(), true);
                     } else if (position == proxyBrowserRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_TEAL, R.drawable.msg_link2);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Открывать ссылки в защищенном браузере", ColgramConfig.isProxyBrowserEnabled(), true);
                     } else if (position == sandboxStorageRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_folders);
                         checkCell.setTextAndCheck("Изолировать файлы в папке Colgram", ColgramConfig.isSandboxStorageEnabled(), true);
+                    } else if (position == menuEffectsRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CYAN, R.drawable.msg_theme);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Эффекты и волны в меню",
+                                "Сияние, волны баннеров, блики, ripple и анимации",
+                                org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled(), true, true);
                     } else if (position == alwaysBackgroundRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.settings_power);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Постоянная работа в фоне и автозапуск", ColgramConfig.isAlwaysBackgroundEnabled(), true);
                     } else if (position == dcRemapRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_speed_fast);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck(
                                 "Обход без прокси: звонить на доступный адрес Telegram",
                                 ColgramConfig.isDcRemapEnabled(), false);
@@ -2291,6 +2338,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 ColgramConfig.isIpv6BypassEnabled(), true);
                     } else if (position == botRealtimeRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CYAN, R.drawable.msg_bots);
+                        checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck("Получать сообщения бота в реальном времени",
                                 !ColgramBotSync.isPassiveBotMode(getContext(), currentAccount), true);
                     }
@@ -2301,28 +2349,16 @@ public class ColgramSettingsActivity extends BaseFragment {
                     if (position == accountVaultRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.settings_account, ColgramMenuChrome.COLOR_INDIGO);
                         settingsCell.setTextAndValue("Сейф аккаунтов (без лимита)",
-                                "управление и пины", true);
+                                "открыть", true);
                     } else if (position == accountExportImportRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_archive, ColgramMenuChrome.COLOR_TEAL);
                         settingsCell.setTextAndValue("Экспорт / импорт аккаунтов",
-                                "AES-256 (.colgram-acc)", true);
-                    } else if (position == liveWallpaperRow) {
-                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_theme, ColgramMenuChrome.COLOR_ROSE);
-                        settingsCell.setTextAndValue("Живые обои и волны чатов",
-                                org.colgram.core.ColgramLiveWallpaper.styleLabel(ColgramConfig.getLiveWallpaperStyle()), true);
+                                ".colgram-acc", true);
                     } else if (position == batteryAutostartRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.settings_power, ColgramMenuChrome.COLOR_EMERALD);
                         boolean exempt = org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(getContext());
                         settingsCell.setTextAndValue("Эко-фон 24/7 и автозапуск",
-                                exempt ? "без ограничений" : "настроить без ограничений", true);
-                    } else if (position == settingsBackupRow) {
-                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_pin_code, ColgramMenuChrome.COLOR_TEAL);
-                        settingsCell.setTextAndValue("Бэкап аккаунтов и настроек (AES-256)",
-                                "экспорт / импорт", false);
-                    } else if (position == pluginsRow) {
-                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_customize, ColgramMenuChrome.COLOR_VIOLET);
-                        settingsCell.setTextAndValue("Плагины: маркетплейс, exteraGram, Python",
-                                "открыть", true);
+                                exempt ? "вкл" : "настроить", true);
                     } else if (position == antiSpamRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_block, ColgramMenuChrome.COLOR_CRIMSON);
                         settingsCell.setTextAndValue("Антиспам и Colemailer",
@@ -2330,11 +2366,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     } else if (position == colemailerBroadcastRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_send, ColgramMenuChrome.COLOR_INDIGO);
                         settingsCell.setTextAndValue("Рассыльщик (Colemailer)",
-                                "папки и шаблоны", true);
-                    } else if (position == autoReplyRow) {
-                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_reply_small, ColgramMenuChrome.COLOR_BLUE);
-                        settingsCell.setTextAndValue("Автоответчик и ключевые слова",
-                                "открыть", true);
+                                "шаблоны", true);
                     } else if (position == tempMailRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_send, ColgramMenuChrome.COLOR_CYAN);
                         settingsCell.setTextAndValue("Временная почта (Temp Mail)",
@@ -2343,23 +2375,16 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_download, ColgramMenuChrome.COLOR_EMERALD);
                         settingsCell.setTextAndValue("Версии и обновления Colgram",
                                 "открыть", false);
-                    } else if (position == botTestRow) {
-                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_bots, ColgramMenuChrome.COLOR_INDIGO);
-                        settingsCell.setTextAndValue("Проверка Bot API (имя и описание)",
-                                botTestSummary(), true);
                     } else if (position == postButtonsRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_bots, ColgramMenuChrome.COLOR_VIOLET);
                         ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.getGlobalBot(getContext());
                         boolean ru = ColgramPostButtonsBridge.isRuLocale();
                         String botVal = bot != null && bot.hasValidToken()
                                 ? bot.displayHandle()
-                                : (ru ? "настроить бота и пресеты" : "configure bot & presets");
+                                : (ru ? "настроить" : "setup");
                         settingsCell.setTextAndValue(
                                 ru ? "Кнопки постов (каналы и боты)" : "Post Buttons (Channels & Bots)",
                                 botVal, true);
-                    } else if (position == dataSettingsRow) {
-                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.settings_data, ColgramMenuChrome.COLOR_BLUE);
-                        settingsCell.setTextAndValue("Экономия трафика и автозагрузка", "настроить", true);
                     }
                     break;
                 }
@@ -2370,6 +2395,30 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Нижняя панель и вкладки",
                                 ColgramBottomBarConfig.getSummaryText(),
                                 R.drawable.msg_list, ColgramMenuChrome.COLOR_INDIGO, true);
+                    } else if (position == liveWallpaperRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Живые обои и волны чатов",
+                                org.colgram.core.ColgramLiveWallpaper.styleLabel(ColgramConfig.getLiveWallpaperStyle()),
+                                R.drawable.msg_theme, ColgramMenuChrome.COLOR_ROSE, true);
+                    } else if (position == settingsBackupRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Бэкап аккаунтов и настроек (AES-256)",
+                                "Экспорт и импорт резервной копии",
+                                R.drawable.msg_pin_code, ColgramMenuChrome.COLOR_TEAL, false);
+                    } else if (position == pluginsRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Плагины: маркетплейс, exteraGram, Python",
+                                "Открыть каталог и установленные модули",
+                                R.drawable.msg_customize, ColgramMenuChrome.COLOR_VIOLET, true);
+                    } else if (position == autoReplyRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Автоответчик и ключевые слова",
+                                "Шаблоны ответов и график «Нет на месте»",
+                                R.drawable.msg_reply_small, ColgramMenuChrome.COLOR_BLUE, true);
+                    } else if (position == botTestRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Проверка Bot API (имя и описание)",
+                                botTestSummary(),
+                                R.drawable.msg_bots, ColgramMenuChrome.COLOR_INDIGO, true);
+                    } else if (position == dataSettingsRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Экономия трафика и автозагрузка",
+                                "Настроить кэш, медиа и расход сети",
+                                R.drawable.settings_data, ColgramMenuChrome.COLOR_BLUE, true);
                     } else if (position == colgramNotificationsRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Уведомления Colgram",
                                 org.colgram.core.ColgramNotificationPrefs.formatSummary(),

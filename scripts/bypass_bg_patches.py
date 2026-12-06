@@ -5668,6 +5668,70 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         themeDescriptions.add(new ThemeDescription(actionBar, 0, null, null, null, () -> ColgramMenuChrome.styleActionBar(actionBar), Theme.key_actionBarDefault));""",
         "ProxyListActivity.java restyle actionBar via ThemeDescriptionDelegate on theme switch",
     )
+    # Two-tier setAppPaused: Tier 1 (screen ON + minimized) skips native_pauseNetwork while still
+    # setting Java lastPauseTime (zero fake-online leak); Tier 2 (screen OFF / throttled / alwaysBg OFF)
+    # calls native_pauseNetwork for low overnight battery; screen-ON wake calls native_resumeNetwork(false)
+    # when alwaysBg && !throttled (leaving turbo #7's verbatim block intact for 0-miss Pass-2 convergence).
+    _patch_eol_variants(
+        eol_patch_fn,
+        conn_mgr,
+        [
+            """            if (appResumeCount < 0) {
+                appResumeCount = 0;
+            }
+        }
+        if (appResumeCount == 0) {
+            if (!value && byScreenState) {"""
+        ],
+        """            if (appResumeCount < 0) {
+                appResumeCount = 0;
+            }
+        }
+        if (appResumeCount == 0 && !value && byScreenState) {
+            android.content.Context colgramWakeCtx = ApplicationLoader.applicationContext;
+            boolean colgramAlwaysBgWake = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
+            boolean colgramThrottleWake = colgramWakeCtx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramWakeCtx);
+            if (colgramAlwaysBgWake && !colgramThrottleWake) {
+                try {
+                    native_setPushConnectionEnabled(currentAccount, true);
+                } catch (Throwable ignored) {}
+                native_resumeNetwork(currentAccount, false);
+                checkConnection();
+                return;
+            }
+        }
+        if (appResumeCount == 0) {
+            if (!value && byScreenState) {""",
+        "ConnectionsManager.java CG26 screen-ON wake full native_resumeNetwork when always-background enabled",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        conn_mgr,
+        [
+            """            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                try {
+                    native_setPushConnectionEnabled(currentAccount, true);
+                } catch (Throwable ignored) {}
+            }
+            native_pauseNetwork(currentAccount);
+        } else {"""
+        ],
+        """            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                try {
+                    native_setPushConnectionEnabled(currentAccount, true);
+                } catch (Throwable ignored) {}
+            }
+            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
+            boolean colgramKeepGenericAlive = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
+                    && !byScreenState
+                    && ApplicationLoader.isScreenOn
+                    && (colgramPauseCtx == null || !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx));
+            if (!colgramKeepGenericAlive) {
+                native_pauseNetwork(currentAccount);
+            }
+        } else {""",
+        "ConnectionsManager.java CG26 two-tier setAppPaused keep generic live while screen ON",
+    )
     screen_rx = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java"
     )
@@ -5678,13 +5742,59 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             [
                 """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(true, true);
             ApplicationLoader.isScreenOn = false;
-        } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {"""
+            try {
+                org.colgram.core.ColgramProxyManager.onScreenTurnedOff();
+            } catch (Throwable ignored) {}
+        } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {""",
+                """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(true, true);
+            ApplicationLoader.isScreenOn = false;
+        } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {""",
             ],
-            """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(true, true);
+            """            ApplicationLoader.isScreenOn = false;
+            for (int colgramAcc = 0; colgramAcc < UserConfig.MAX_ACCOUNT_COUNT; colgramAcc++) {
+                if (colgramAcc == UserConfig.selectedAccount) continue;
+                try {
+                    if (UserConfig.getInstance(colgramAcc).isClientActivated()) {
+                        ConnectionsManager.getInstance(colgramAcc).setAppPaused(true, true);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(true, true);
             ApplicationLoader.isScreenOn = false;
             try {
                 org.colgram.core.ColgramProxyManager.onScreenTurnedOff();
             } catch (Throwable ignored) {}
         } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {""",
-            "ScreenReceiver.java notify ColgramProxyManager.onScreenTurnedOff on ACTION_SCREEN_OFF",
+            "ScreenReceiver.java notify ColgramProxyManager.onScreenTurnedOff and pause all accounts on ACTION_SCREEN_OFF",
+        )
+        _patch_eol_variants(
+            eol_patch_fn,
+            screen_rx,
+            [
+                """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(false, true);
+            ApplicationLoader.isScreenOn = true;
+            try {
+                org.colgram.core.ColgramProxyManager.onScreenTurnedOn();
+            } catch (Throwable ignored) {}
+        }""",
+                """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(false, true);
+            ApplicationLoader.isScreenOn = true;
+        }""",
+            ],
+            """            ApplicationLoader.isScreenOn = true;
+            for (int colgramAcc = 0; colgramAcc < UserConfig.MAX_ACCOUNT_COUNT; colgramAcc++) {
+                if (colgramAcc == UserConfig.selectedAccount) continue;
+                try {
+                    if (UserConfig.getInstance(colgramAcc).isClientActivated()) {
+                        ConnectionsManager.getInstance(colgramAcc).setAppPaused(false, true);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(false, true);
+            ApplicationLoader.isScreenOn = true;
+            try {
+                org.colgram.core.ColgramProxyManager.onScreenTurnedOn();
+            } catch (Throwable ignored) {}
+        }""",
+            "ScreenReceiver.java wake all activated accounts and keep onScreenTurnedOn hook on ACTION_SCREEN_ON",
         )

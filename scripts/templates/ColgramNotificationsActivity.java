@@ -930,12 +930,14 @@ public class ColgramNotificationsActivity extends BaseFragment {
                     cell.setTextAndCheck("Обновления Colgram (OTA)", ColgramNotificationPrefs.isCategoryEnabled(ColgramNotificationPrefs.CAT_OTA), true);
                 } else if (position == defenderCriticalOnlyRow) {
                     ColgramMenuChrome.applyCheckIcon(cell, ColgramMenuChrome.COLOR_ROSE, R.drawable.outline_shield_check);
+                    cell.setColgramWrapTitle(true);
                     cell.setTextAndCheck("Защитник: только критичные", ColgramNotificationPrefs.isDefenderCriticalOnly(), false);
                 } else if (position == soundEnabledRow) {
                     ColgramMenuChrome.applyCheckIcon(cell, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_unmute);
                     cell.setTextAndCheck("Звук", ColgramNotificationPrefs.isSoundEnabled(), true);
                 } else if (position == showPreviewRow) {
                     ColgramMenuChrome.applyCheckIcon(cell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_viewchats);
+                    cell.setColgramWrapTitle(true);
                     cell.setTextAndCheck("Показывать текст сообщений", ColgramNotificationPrefs.isShowContentPreview(), false);
                 } else if (position == ignoreMutedRow) {
                     ColgramMenuChrome.applyCheckIcon(cell, ColgramMenuChrome.COLOR_SLATE, R.drawable.msg_mute);
@@ -992,7 +994,7 @@ public class ColgramNotificationsActivity extends BaseFragment {
                             ColgramNotificationPrefs.isQuietSuppressCompletely() ? "Полностью отключать" : "Тихий режим", false);
                 } else if (position == testNotificationRow) {
                     ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_notifications, ColgramMenuChrome.COLOR_EMERALD);
-                    cell.setTextAndValue("Отправить тестовое уведомление", "Проверить", true);
+                    cell.setTextAndValue("Отправить тестовое уведомление", "Тест", true);
                 } else if (position == systemChannelsRow) {
                     ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_settings, ColgramMenuChrome.COLOR_BLUE);
                     cell.setTextAndValue("Системные каналы Android", "Открыть", true);
@@ -1004,7 +1006,7 @@ public class ColgramNotificationsActivity extends BaseFragment {
                     cell.setTextAndValue("Фильтр рекламы", "Антиспам", true);
                 } else if (position == resetRow) {
                     ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_reset, ColgramMenuChrome.COLOR_CRIMSON);
-                    cell.setTextAndValue("Сбросить настройки уведомлений", "По умолчанию", false);
+                    cell.setTextAndValue("Сбросить настройки уведомлений", "Сброс", false);
                 }
             }
         }

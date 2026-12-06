@@ -655,6 +655,10 @@ public class ColgramQuickBarView extends FrameLayout {
         TextView hideBtn = new TextView(act);
         hideBtn.setText("Скрыть");
         hideBtn.setGravity(Gravity.CENTER);
+        hideBtn.setMinHeight(dp(44));
+        hideBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        hideBtn.setMaxLines(2);
+        hideBtn.setEllipsize(TextUtils.TruncateAt.END);
         hideBtn.setTextColor(dark ? 0xFFFDA4AF : 0xFFE11D48);
         hideBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
         hideBtn.setTypeface(AndroidUtilities.bold());
@@ -670,12 +674,16 @@ public class ColgramQuickBarView extends FrameLayout {
             sheet.dismiss();
             ColgramUiKit.showNotice(act, R.drawable.msg_info, "Панель скрыта (вернуть: Настройки Colgram)", false);
         });
-        footerBtns.addView(hideBtn, LayoutHelper.createLinear(0, 44, 0.9f, 0, 0, 8, 0));
+        footerBtns.addView(hideBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 0.9f, 0, 0, 8, 0));
 
         ColgramAeroStyler.Palette savePal = ColgramAeroStyler.Palette.resolve();
         TextView saveBtn = new TextView(act);
         saveBtn.setText("Сохранить");
         saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setMinHeight(dp(44));
+        saveBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        saveBtn.setMaxLines(2);
+        saveBtn.setEllipsize(TextUtils.TruncateAt.END);
         saveBtn.setTextColor(ColgramThemePolicy.contrastInkOn(savePal.accentPrimary));
         saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
         saveBtn.setTypeface(AndroidUtilities.bold());
@@ -694,7 +702,7 @@ public class ColgramQuickBarView extends FrameLayout {
             sheet.dismiss();
             ColgramUiKit.showNotice(act, R.drawable.msg_check_s, "Панель обновлена (" + selected.size() + " кнопок)", false);
         });
-        footerBtns.addView(saveBtn, LayoutHelper.createLinear(0, 44, 1.5f));
+        footerBtns.addView(saveBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.5f));
         root.addView(footerBtns, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         sheet.setCustomView(root);

@@ -1062,7 +1062,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         for sym in (
             "L3_PIN_MONITOR",
             "compareRelaysByStability",
-            "setKeepalive(60, 15, 4, 60_000)",
+            "setKeepalive(45, 15, 4, 60_000)",
             "SYSTEM_WIDE_SESSIONS",
             "MAX_SYSTEM_WIDE_SESSIONS = 384",
             "systemWideWorkerPool",
@@ -1074,7 +1074,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         self.assertNotIn("l3RelayPenaltyUntil.clear()", clear_cd)
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
-        self.assertIn("setKeepalive(60, 15, 4, 60_000)", wss)
+        self.assertIn("setKeepalive(45, 15, 4, 60_000)", wss)
         self.assertIn("PREWARM_TTL_MS = 75_000L;", wss)
         self.assertIn("25_000L", wss)
 
@@ -1230,8 +1230,8 @@ class Cg19FixLocksTest(unittest.TestCase):
             "onClientTx(long",
             "txBytesSinceReply",
             "flushSystemDpiDnsCache(",
-            "setKeepalive(60, 15, 4, 60_000)",
-            "setKeepalive(120, 30, 3, 45_000)",
+            "setKeepalive(45, 15, 4, 60_000)",
+            "setKeepalive(40, 10, 3, 35_000)",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -1941,7 +1941,7 @@ class Cg25FixLocksTest(unittest.TestCase):
             "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 256L;",
             "CONNECT_FAILURE_BASE_DELAY_MS = 400L;",
             "CONNECT_FAILURE_MAX_DELAY_MS = 4000L;",
-            "setKeepalive(60, 15, 4, 60_000)",
+            "setKeepalive(45, 15, 4, 60_000)",
             "private static boolean ownsListener(ServerSocket listener, long generation)",
         ):
             self.assertIn(sym, dpi, sym)
@@ -1954,7 +1954,7 @@ class Cg25FixLocksTest(unittest.TestCase):
             "buildColdRaceModes(",
             "buildUniqueEdgeRacePlan(",
             "effectivePrewarmCapFor(",
-            "setKeepalive(60, 15, 4, 60_000)",
+            "setKeepalive(45, 15, 4, 60_000)",
         ):
             self.assertIn(sym, wss, sym)
 
@@ -2083,6 +2083,157 @@ class Cg25FixLocksTest(unittest.TestCase):
             self.assertIn("ColgramBroadcastActivity.openForFolder(", da_src)
             self.assertIn("stripLeadingQuotePrefix(", sm_src)
             self.assertNotIn("ColgramMenuChrome.attachDynamicListAnimations(listView);", sa_src)
+
+
+class Cg26FixLocksTest(unittest.TestCase):
+    """CG26 locks: system-wide VPN bypass, local bypass catalog discovery, 24/7 pure-Java BG, UI waves/clipping."""
+
+    def test_cg26_system_wide_vpn_bypass_locks(self):
+        vpn = _read(ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java")
+        self.assertIn("appProfileAttached", vpn)
+        self.assertNotIn("t.getMessage()", vpn)
+        start_fn = _extract_method(vpn, "private void startProfile(")
+        self.assertNotIn("appProfile.attach.accept(this)", start_fn)
+        open_fn = _extract_method(vpn, "public ParcelFileDescriptor open(TunOptions options)")
+        self.assertLess(open_fn.index("builder.establish()"), open_fn.index("currentAppProfile.attach.accept(this)"))
+        self.assertLess(open_fn.index("tunEstablished = true;"), open_fn.index("currentAppProfile.attach.accept(this)"))
+        self.assertLess(open_fn.index("updateUnderlyingNetwork(physical);"), open_fn.index("currentAppProfile.attach.accept(this)"))
+
+        pb = _read(CORE / "ColgramProfileBuilder.java")
+        fn6 = pb.index("int localDnsPort, boolean enableIpv6)")
+        sys_dpi = pb[fn6:fn6 + 3500]
+        idx_dns = sys_dpi.index('.put("port", 53).put("action", "hijack-dns")')
+        idx_quic = sys_dpi.index('.put("network", "udp").put("port", 443).put("action", "reject")')
+        idx_priv = sys_dpi.index('.put("ip_is_private", true).put("outbound", "direct")')
+        idx_udp = sys_dpi.index('.put("network", "udp").put("outbound", "direct")')
+        self.assertTrue(idx_dns < idx_quic < idx_priv < idx_udp)
+
+        race = _read(CORE / "ColgramSocketConnectRace.java")
+        for sym in ("applySocketProtector(", "softProtectFallback"):
+            self.assertIn(sym, race, sym)
+
+        doh = _read(CORE / "ColgramDohResolver.java")
+        self.assertIn("shouldAllowSystemDnsFallbackForSelf(", doh)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "systemWideHandshakePool",
+            "NON_TG_DIAL_GROUPS",
+            "DIAL_GROUPS_TELEGRAM_RESERVED = 12;",
+            "call != null && !call.systemWide",
+            "isSessionListenerAlive(call, generation)",
+            "call == null || call.systemWide",
+        ):
+            self.assertIn(sym, dpi, sym)
+        redial_fn = _extract_method(dpi, "private static ColgramTelegramWsBridge.WsSession tryRedialFreshPrewarmSession(")
+        self.assertIn("isSessionListenerAlive(call, generation)", redial_fn)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        phys_fn = _extract_method(pm, "public static void onVpnPhysicalNetworkChanged(")
+        self.assertIn("!transportChanged && !wasLost", phys_fn)
+
+    def test_cg26_local_bypass_proxy_discovery_locks(self):
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "catalogBypassPool",
+            "CATALOG_BYPASS_SLOTS",
+            "CATALOG_BYPASS_PASSIVE_CAP = 4;",
+            "CATALOG_BYPASS_MANUAL_CAP = 8;",
+            "relaySocks5MultiStageDesync(",
+            "sendSocks5ConnectDesynced(",
+            "isSocks5Greeting(",
+            "isSocks5ConnectPacket(",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        doh = _read(CORE / "ColgramDohResolver.java")
+        for sym in ("FEED_BRIDGE_POOL", "MAX_BRIDGE_ACCEPTS = 3;"):
+            self.assertIn(sym, doh, sym)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "shouldStampLastSourceFetchAt(",
+            "shouldAllowLocalBypassForCatalogProbe(",
+            "DIRECT_MTPROTO_BYPASS_PREFER_THRESHOLD = 1;",
+            "probeRelayViaWssOverSocksViaBypass",
+        ):
+            self.assertIn(sym, pm, sym)
+        allow2 = _extract_method(pm, "static boolean shouldAllowLocalBypassForCatalogProbe(boolean manualOrExplicitSelection, boolean strictL3Whitelist)")
+        self.assertIn("return true;", allow2)
+
+    def test_cg26_background_connectivity_locks(self):
+        bbp = _read(SCRIPTS / "bypass_bg_patches.py")
+        for sym in ("colgramKeepGenericAlive", "colgramAlwaysBgWake", "UserConfig.MAX_ACCOUNT_COUNT"):
+            self.assertIn(sym, bbp, sym)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "keepaliveParamsForMode(",
+            "setKeepalive(45, 15, 4, 60_000)",
+            "setKeepalive(40, 10, 3, 35_000)",
+            "setKeepalive(55, 15, 3, 45_000)",
+            "setKeepalive(45, 15, 3, 45_000)",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        wss = _read(CORE / "ColgramTelegramWsBridge.java")
+        for sym in (
+            "setKeepalive(45, 15, 4, 60_000)",
+            "setKeepalive(40, 10, 3, 35_000)",
+            "setKeepalive(55, 15, 3, 45_000)",
+            "setKeepalive(45, 15, 3, 45_000)",
+        ):
+            self.assertIn(sym, wss, sym)
+
+        fg = _read(CORE / "ColgramForegroundService.java")
+        self.assertIn("shouldKeepBackgroundAlive(", fg)
+        self.assertNotIn("kickActiveHumanAccounts(true, true)", fg)
+
+        boot = _read(CORE / "ColgramBootJobService.java")
+        self.assertIn("shouldSkipBackgroundJob(", boot)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        self.assertIn("computeLocalWatchPeriodSec(", pm)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            cm = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
+            sr = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ScreenReceiver.java")
+            self.assertIn("colgramKeepGenericAlive", cm)
+            self.assertIn("colgramAlwaysBgWake", cm)
+            self.assertGreaterEqual(sr.count("UserConfig.MAX_ACCOUNT_COUNT"), 2)
+
+    def test_cg26_design_effects_off_and_text_clipping_locks(self):
+        dc = _read(CORE / "ColgramDesignConfig.java")
+        for sym in ("KEY_MENU_EFFECTS_ENABLED", "isMenuEffectsEnabled()", "applyCleanTelegramPreset()"):
+            self.assertIn(sym, dc, sym)
+
+        cfg = _read(CORE / "ColgramConfig.java")
+        self.assertIn("if (!sp.contains(KEY_LIVE_WALLPAPER_STYLE))", cfg)
+        self.assertNotIn("cur = ColgramLiveWallpaper.STYLE_AURORA;", cfg)
+
+        aero = _read(TEMPLATES / "ColgramAeroStyler.java")
+        self.assertIn("isMenuEffectsEnabled()", aero)
+        self.assertIn("STYLE_OFF", aero)
+        self.assertNotIn("STYLE_AURORA", aero)
+
+        uikit = _read(TEMPLATES / "ColgramUiKit.java")
+        self.assertIn("buildAdaptiveActionButtons(", uikit)
+        tel_idx = uikit.index("public static final class LiveTelemetryCardView")
+        self.assertIn("HorizontalScrollView", uikit[tel_idx:tel_idx + 4000])
+
+        if os.name == "nt":
+            for tpl_name in (
+                "ColgramAccountSwitcherHelper.java",
+                "ColgramAeroStyler.java",
+                "ColgramDesignStudioActivity.java",
+                "ColgramMenuChrome.java",
+                "ColgramSettingsActivity.java",
+                "ColgramUiKit.java",
+            ):
+                raw = (TEMPLATES / tpl_name).read_bytes()
+                crlf = raw.count(b"\r\n")
+                self.assertGreater(crlf, 0, tpl_name)
+                self.assertEqual(0, raw.count(b"\n") - crlf, tpl_name)
 
 
 if __name__ == "__main__":

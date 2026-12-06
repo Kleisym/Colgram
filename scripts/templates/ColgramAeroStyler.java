@@ -739,7 +739,8 @@ public final class ColgramAeroStyler {
 
         @Override
         protected void onDraw(Canvas canvas) {
-            if (org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) return;
+            if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                    || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) return;
             int w = getWidth();
             int h = getHeight();
             if (w <= 0 || h <= 0) return;
@@ -854,7 +855,9 @@ public final class ColgramAeroStyler {
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
-            if (w <= 0 || h <= 0 || org.colgram.core.ColgramConfig.getLiveWallpaperStyle() == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF) {
+            if (w <= 0 || h <= 0
+                    || !org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                    || org.colgram.core.ColgramConfig.getLiveWallpaperStyle() == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF) {
                 releaseCachedBitmap();
                 return;
             }
@@ -887,7 +890,8 @@ public final class ColgramAeroStyler {
             int h = getHeight();
             if (w <= 0 || h <= 0) return;
             int style = org.colgram.core.ColgramConfig.getLiveWallpaperStyle();
-            if (style == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF) {
+            if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                    || style == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF) {
                 releaseCachedBitmap();
                 return;
             }

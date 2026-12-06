@@ -479,6 +479,9 @@ public final class ColgramAccountSwitcherHelper {
         saveBtn.setTextColor(pal.textPrimary);
         saveBtn.setGravity(Gravity.CENTER);
         saveBtn.setMinHeight(dp(44));
+        saveBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        saveBtn.setMaxLines(2);
+        saveBtn.setEllipsize(TextUtils.TruncateAt.END);
         ColgramMenuChrome.attachTactileFeedback(saveBtn, 12, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
         saveBtn.setOnClickListener(v -> {
             saveBtn.setEnabled(false);
@@ -500,7 +503,7 @@ public final class ColgramAccountSwitcherHelper {
                 });
             });
         });
-        actions.addView(saveBtn, LayoutHelper.createLinear(0, 44, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+        actions.addView(saveBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
         TextView addBtn = new TextView(activity);
         addBtn.setText("+ Добавить аккаунт");
@@ -509,13 +512,16 @@ public final class ColgramAccountSwitcherHelper {
         addBtn.setTextColor(pal.onAccentPrimary);
         addBtn.setGravity(Gravity.CENTER);
         addBtn.setMinHeight(dp(44));
+        addBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        addBtn.setMaxLines(2);
+        addBtn.setEllipsize(TextUtils.TruncateAt.END);
         addBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(12), pal.accentPrimary, pal.accentSecondary));
         ColgramMenuChrome.attachSpringPress(addBtn);
         addBtn.setOnClickListener(v -> {
             if (holder[0] != null) holder[0].dismiss();
             openAddAccount(fragment, currentAccount);
         });
-        actions.addView(addBtn, LayoutHelper.createLinear(0, 44, 1.35f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
+        actions.addView(addBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.35f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
         root.addView(actions, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         // Full persistent backup / restore row (survives app updates AND full uninstall + reinstall)
@@ -530,7 +536,10 @@ public final class ColgramAccountSwitcherHelper {
         fullBackupBtn.setTypeface(AndroidUtilities.bold());
         fullBackupBtn.setTextColor(pal.textPrimary);
         fullBackupBtn.setGravity(Gravity.CENTER);
-        fullBackupBtn.setMinHeight(dp(40));
+        fullBackupBtn.setMinHeight(dp(42));
+        fullBackupBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        fullBackupBtn.setMaxLines(2);
+        fullBackupBtn.setEllipsize(TextUtils.TruncateAt.END);
         ColgramMenuChrome.attachTactileFeedback(fullBackupBtn, 12, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
         fullBackupBtn.setOnClickListener(v -> {
             if (activity.isFinishing() || activity.isDestroyed()) return;
@@ -582,7 +591,7 @@ public final class ColgramAccountSwitcherHelper {
                     null
             );
         });
-        backupRow.addView(fullBackupBtn, LayoutHelper.createLinear(0, 40, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+        backupRow.addView(fullBackupBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
         TextView restoreBtn = new TextView(activity);
         restoreBtn.setText("Восстановить копию");
@@ -590,13 +599,16 @@ public final class ColgramAccountSwitcherHelper {
         restoreBtn.setTypeface(AndroidUtilities.bold());
         restoreBtn.setTextColor(pal.accentPrimary);
         restoreBtn.setGravity(Gravity.CENTER);
-        restoreBtn.setMinHeight(dp(40));
+        restoreBtn.setMinHeight(dp(42));
+        restoreBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        restoreBtn.setMaxLines(2);
+        restoreBtn.setEllipsize(TextUtils.TruncateAt.END);
         ColgramMenuChrome.attachTactileFeedback(restoreBtn, 12, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
         restoreBtn.setOnClickListener(v -> {
             if (holder[0] != null) holder[0].dismiss();
             launchPersistentBackupRestore(activity);
         });
-        backupRow.addView(restoreBtn, LayoutHelper.createLinear(0, 40, 1f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
+        backupRow.addView(restoreBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
         root.addView(backupRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         TextView singleExportImportBtn = new TextView(activity);
@@ -605,13 +617,16 @@ public final class ColgramAccountSwitcherHelper {
         singleExportImportBtn.setTypeface(AndroidUtilities.bold());
         singleExportImportBtn.setTextColor(pal.textPrimary);
         singleExportImportBtn.setGravity(Gravity.CENTER);
-        singleExportImportBtn.setMinHeight(dp(40));
+        singleExportImportBtn.setMinHeight(dp(42));
+        singleExportImportBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        singleExportImportBtn.setMaxLines(2);
+        singleExportImportBtn.setEllipsize(TextUtils.TruncateAt.END);
         ColgramMenuChrome.attachTactileFeedback(singleExportImportBtn, 12, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
         singleExportImportBtn.setOnClickListener(v -> {
             if (holder[0] != null) holder[0].dismiss();
             showAccountExportImportSheet(fragment);
         });
-        root.addView(singleExportImportBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 40, 0, 8, 0, 2));
+        root.addView(singleExportImportBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 2));
 
         final int maxH = Math.round(AndroidUtilities.displaySize.y * 0.72f);
         ScrollView scroll = new ScrollView(activity) {
@@ -822,39 +837,42 @@ public final class ColgramAccountSwitcherHelper {
             rowSub.setTextColor(pal.textSecondary);
             card.addView(rowSub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 8));
 
-            LinearLayout btnRow = new LinearLayout(activity);
-            btnRow.setOrientation(LinearLayout.HORIZONTAL);
-
             TextView expAccBtn = new TextView(activity);
-            expAccBtn.setText("Экспорт .colgram-acc");
+            expAccBtn.setText("Экспорт файла");
             expAccBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
             expAccBtn.setTypeface(AndroidUtilities.bold());
             expAccBtn.setTextColor(pal.onAccentPrimary);
             expAccBtn.setGravity(Gravity.CENTER);
-            expAccBtn.setMinHeight(dp(36));
+            expAccBtn.setMinHeight(dp(42));
+            expAccBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+            expAccBtn.setMaxLines(2);
+            expAccBtn.setEllipsize(TextUtils.TruncateAt.END);
             expAccBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(10), pal.accentPrimary, pal.accentSecondary));
             expAccBtn.setOnClickListener(v -> {
                 if (holder[0] != null) holder[0].dismiss();
                 promptExportSlotArchive(activity, slot, uid, uName, uNick, uPhone, isBot);
             });
-            btnRow.addView(expAccBtn, LayoutHelper.createLinear(0, 36, 1.25f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
+            TextView strBtn = null;
             if (tgInfo != null && !isBot) {
-                TextView strBtn = new TextView(activity);
+                strBtn = new TextView(activity);
                 strBtn.setText("StringSession");
                 strBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
                 strBtn.setTypeface(AndroidUtilities.bold());
                 strBtn.setTextColor(pal.textPrimary);
                 strBtn.setGravity(Gravity.CENTER);
-                strBtn.setMinHeight(dp(36));
+                strBtn.setMinHeight(dp(42));
+                strBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+                strBtn.setMaxLines(2);
+                strBtn.setEllipsize(TextUtils.TruncateAt.END);
                 ColgramMenuChrome.attachTactileFeedback(strBtn, 10, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
                 strBtn.setOnClickListener(v -> {
                     if (holder[0] != null) holder[0].dismiss();
                     promptCopyStringSession(activity, slot, uName);
                 });
-                btnRow.addView(strBtn, LayoutHelper.createLinear(0, 36, 0.9f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
             }
 
+            LinearLayout btnRow = ColgramUiKit.buildAdaptiveActionButtons(activity, strBtn, expAccBtn, 0.9f, 1.25f);
             card.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
             root.addView(card, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
         }
@@ -877,14 +895,18 @@ public final class ColgramAccountSwitcherHelper {
             vName.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
             vName.setTypeface(AndroidUtilities.bold());
             vName.setTextColor(pal.textPrimary);
-            vRow.addView(vName, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+            vRow.addView(vName, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
 
             TextView vExpBtn = new TextView(activity);
-            vExpBtn.setText("Экспорт .colgram-acc");
+            vExpBtn.setText("Экспорт файла");
             vExpBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
             vExpBtn.setTypeface(AndroidUtilities.bold());
             vExpBtn.setTextColor(pal.accentPrimary);
-            vExpBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            vExpBtn.setGravity(Gravity.CENTER);
+            vExpBtn.setMinHeight(dp(36));
+            vExpBtn.setMaxLines(2);
+            vExpBtn.setEllipsize(TextUtils.TruncateAt.END);
+            vExpBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
             ColgramMenuChrome.attachTactileFeedback(vExpBtn, 8, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
             vExpBtn.setOnClickListener(v -> {
                 if (holder[0] != null) holder[0].dismiss();
@@ -912,12 +934,15 @@ public final class ColgramAccountSwitcherHelper {
         impFileBtn.setTextColor(pal.onAccentPrimary);
         impFileBtn.setGravity(Gravity.CENTER);
         impFileBtn.setMinHeight(dp(42));
+        impFileBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        impFileBtn.setMaxLines(2);
+        impFileBtn.setEllipsize(TextUtils.TruncateAt.END);
         impFileBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(12), pal.accentPrimary, pal.accentSecondary));
         impFileBtn.setOnClickListener(v -> {
             if (holder[0] != null) holder[0].dismiss();
             launchSingleAccountImport(activity);
         });
-        importActions.addView(impFileBtn, LayoutHelper.createLinear(0, 42, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+        importActions.addView(impFileBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
         TextView impStrBtn = new TextView(activity);
         impStrBtn.setText("Вставить StringSession");
@@ -926,12 +951,15 @@ public final class ColgramAccountSwitcherHelper {
         impStrBtn.setTextColor(pal.textPrimary);
         impStrBtn.setGravity(Gravity.CENTER);
         impStrBtn.setMinHeight(dp(42));
+        impStrBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        impStrBtn.setMaxLines(2);
+        impStrBtn.setEllipsize(TextUtils.TruncateAt.END);
         ColgramMenuChrome.attachTactileFeedback(impStrBtn, 12, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
         impStrBtn.setOnClickListener(v -> {
             if (holder[0] != null) holder[0].dismiss();
             promptImportTelethonStringSession(activity);
         });
-        importActions.addView(impStrBtn, LayoutHelper.createLinear(0, 42, 1f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
+        importActions.addView(impStrBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
 
         root.addView(importActions, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 

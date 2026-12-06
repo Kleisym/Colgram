@@ -920,20 +920,22 @@ public class ColgramAiActivity extends BaseFragment {
             card.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             primaryBtn = makeButton(context, true);
-            btnRow.addView(primaryBtn, LayoutHelper.createLinear(0, 42, 1.4f, 0, 0, 8, 0));
+            btnRow.addView(primaryBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.4f, 0, 0, 8, 0));
 
             secondaryBtn = makeButton(context, false);
-            btnRow.addView(secondaryBtn, LayoutHelper.createLinear(0, 42, 1f));
+            btnRow.addView(secondaryBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         }
 
         private TextView makeButton(Context ctx, boolean primary) {
             TextView tv = new TextView(ctx);
             tv.setGravity(Gravity.CENTER);
+            tv.setMinHeight(dp(42));
             tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
             tv.setTypeface(AndroidUtilities.bold());
-            tv.setSingleLine(true);
+            tv.setMaxLines(2);
+            tv.setLineSpacing(0f, 1.05f);
             tv.setEllipsize(TextUtils.TruncateAt.END);
-            tv.setPadding(dp(12), 0, dp(12), 0);
+            tv.setPadding(dp(10), dp(8), dp(10), dp(8));
             ColgramAeroStyler.Palette initPal = ColgramAeroStyler.Palette.resolve();
             tv.setTextColor(primary ? initPal.onAccentPrimary : 0xFFE2E8F0);
             if (primary) {

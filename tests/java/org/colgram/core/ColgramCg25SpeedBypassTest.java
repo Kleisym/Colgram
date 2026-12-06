@@ -233,8 +233,8 @@ public final class ColgramCg25SpeedBypassTest {
 
     private static void testWave2ActiveCellularKeepaliveAndWidenedConnectBackoff() throws Exception {
         int[] ka = ColgramDpiBypass.activeKeepaliveParamsForTest();
-        check(Arrays.equals(ka, new int[]{60, 15, 4, 60_000}),
-                "Active cellular keepalive must be raised to (60, 15, 4, 60_000)");
+        check(Arrays.equals(ka, new int[]{45, 15, 4, 60_000}),
+                "Active cellular keepalive must beat 60s CGNAT while preserving 60s USER_TIMEOUT: (45, 15, 4, 60_000)");
 
         Field cfField = ColgramDpiBypass.class.getDeclaredField("connectFailures");
         cfField.setAccessible(true);
@@ -332,12 +332,20 @@ public final class ColgramCg25SpeedBypassTest {
         ColgramConfig.resetForTest();
         check(ColgramProxyManager.catalogDiscoveryNeeded(),
                 "Passive catalog discovery stays enabled when autoProxyEnabled=false");
-        check(!ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false),
-                "Passive catalog scan must NOT tunnel probes/feeds through 127.0.0.1:9876");
+        check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false),
+                "CG26: automatic catalog scan routes through dedicated bounded CATALOG_BYPASS_SLOTS lane");
         check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(true, false),
                 "Manual scan permits 127.0.0.1:9876 bypass probes");
         check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, true),
                 "Strict-L3 rescue permits 127.0.0.1:9876 bypass probes");
+        check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false, true, false, false),
+                "5-arg predicate permits auto local bypass when bound and no external/overlay VPN");
+        check(!ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false, false, false, false),
+                "5-arg predicate blocks local bypass when 127.0.0.1:9876 is unbound");
+        check(!ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(true, false, true, true, false),
+                "5-arg predicate blocks local bypass when external system VPN is active");
+        check(!ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(true, false, true, false, true),
+                "5-arg predicate blocks local bypass when overlay VPN is active");
 
         check(ColgramProxyManager.shouldThrottlePassiveCatalogForLiveDpi(false, false, false, true),
                 "Passive catalog throttles concurrency when local DPI is bound & autoProxy=false");

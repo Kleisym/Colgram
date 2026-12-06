@@ -146,7 +146,8 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
             if (!useBypass) {
                 android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
                 if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(host) && !sysVpn.protect(target)) {
-                    return;
+                    android.util.Log.w("ColgramLocalTcpFront",
+                            "VpnService.protect returned false on self-excluded socket; continuing unprotected");
                 }
             }
             tuneSocketBuffers(client);
@@ -174,6 +175,10 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
                 downstream.countDown();
                 return;
             }
+            // When useBypass is true, runReplayableProxyHopSession() performs multi-stage native
+            // kernel desync on SOCKS5 greeting, SOCKS5 CONNECT, and the first post-CONNECT payload
+            // (or direct FakeTLS/MTProto hello), so keep the loopback stream unsplit here to avoid
+            // slicing frames before the bypass proxy sees the full record.
             copy(client.getInputStream(), target.getOutputStream(), !useBypass);
             target.shutdownOutput();
             // Preserve downstream after the caller's FIN (TLS close_notify / final response).

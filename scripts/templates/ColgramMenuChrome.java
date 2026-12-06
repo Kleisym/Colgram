@@ -237,6 +237,7 @@ public final class ColgramMenuChrome {
                     return;
                 }
                 boolean animOk = !entranceDone[0]
+                        && org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
                         && ValueAnimator.areAnimatorsEnabled()
                         && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(listView.getContext());
                 if (!animOk || view instanceof HeroBannerCell || !listView.isShown()) {
@@ -523,6 +524,10 @@ public final class ColgramMenuChrome {
                     int w = getWidth();
                     int h = getHeight();
                     if (w <= 0 || h <= 0) return;
+                    if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                            || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) {
+                        return;
+                    }
 
                     boolean dark = Theme.isCurrentThemeDark();
                     boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
@@ -704,6 +709,17 @@ public final class ColgramMenuChrome {
         }
 
         private void triggerRipple(float x, float y) {
+            if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                    || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) {
+                rippleProgress = 1f;
+                rippleX = -1f;
+                rippleY = -1f;
+                if (rippleAnim != null) {
+                    rippleAnim.cancel();
+                    rippleAnim = null;
+                }
+                return;
+            }
             rippleX = x;
             rippleY = y;
             if (rippleAnim != null) {
@@ -786,8 +802,17 @@ public final class ColgramMenuChrome {
             setBackgroundColor(Color.TRANSPARENT);
 
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+            boolean effectsOn = org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                    && org.colgram.core.ColgramDesignConfig.getNeonIntensity() > 0;
             int surfaceCol = pal.cardSurface;
-            int strokeCol = withAlpha(effectiveAccent, dark ? 0x3A : 0x26);
+            int strokeCol = effectsOn ? withAlpha(effectiveAccent, dark ? 0x3A : 0x26) : pal.borderSubtle;
+            if (!effectsOn && rippleAnim != null) {
+                rippleAnim.cancel();
+                rippleAnim = null;
+                rippleProgress = 1f;
+                rippleX = -1f;
+                rippleY = -1f;
+            }
             int titleCol = pal.textPrimary;
             int subCol = pal.textSecondary;
             int pillBgCol = withAlpha(effectiveAccent, dark ? 0x24 : 0x14);

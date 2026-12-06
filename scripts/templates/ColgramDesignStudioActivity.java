@@ -30,7 +30,9 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramBuildFlags;
+import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramDesignConfig;
+import org.colgram.core.ColgramLiveWallpaper;
 import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.NotificationCenter;
@@ -123,6 +125,8 @@ public class ColgramDesignStudioActivity extends BaseFragment {
     private int cardStyleRow;
     private int cornerRadiusRow;
     private int neonIntensityRow;
+    private int menuEffectsRow;
+    private int liveWallpaperRow;
     private int hideDividersRow;
     private int sectionLayoutRow;
     private int quickBarPlacementRow;
@@ -137,6 +141,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
     private int kolitiAvatarResetRow;
     private int kolitiNameRow;
     private int sectionPresetRow;
+    private int cleanTelegramPresetRow;
     private int exportJsonRow;
     private int importJsonRow;
     private int resetAllRow;
@@ -179,6 +184,8 @@ public class ColgramDesignStudioActivity extends BaseFragment {
         cardStyleRow = rowCount++;
         cornerRadiusRow = rowCount++;
         neonIntensityRow = rowCount++;
+        menuEffectsRow = rowCount++;
+        liveWallpaperRow = rowCount++;
         hideDividersRow = rowCount++;
         sectionLayoutRow = rowCount++;
         quickBarPlacementRow = rowCount++;
@@ -203,6 +210,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             kolitiNameRow = -1;
         }
         sectionPresetRow = rowCount++;
+        cleanTelegramPresetRow = rowCount++;
         exportJsonRow = rowCount++;
         importJsonRow = rowCount++;
         resetAllRow = rowCount++;
@@ -306,7 +314,9 @@ public class ColgramDesignStudioActivity extends BaseFragment {
         final Context ctx = act;
         final Context appCtx = act.getApplicationContext();
 
-        if (position != hideDividersRow && position != showHeaderShieldRow && position != exportJsonRow && (kolitiAvatarResetRow < 0 || position != kolitiAvatarResetRow)) {
+        if (position != menuEffectsRow && position != hideDividersRow && position != showHeaderShieldRow
+                && position != cleanTelegramPresetRow && position != exportJsonRow
+                && (kolitiAvatarResetRow < 0 || position != kolitiAvatarResetRow)) {
             if (getVisibleDialog() != null) return;
             long now = android.os.SystemClock.uptimeMillis();
             if (now - lastDialogTapMs < 320L) return;
@@ -342,7 +352,36 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                     which -> {
                         if (isFinishing() || which < 0) return;
                         ColgramDesignConfig.setNeonIntensity(which);
-                        applyLiveDesignEverywhere(false);
+                        applyLiveDesignEverywhere(true);
+                    }
+            );
+        } else if (position == menuEffectsRow) {
+            boolean next = !ColgramDesignConfig.isMenuEffectsEnabled();
+            ColgramDesignConfig.setMenuEffectsEnabled(next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            try {
+                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetNewWallpapper);
+            } catch (Throwable ignored) {}
+            applyLiveDesignEverywhere(true);
+        } else if (position == liveWallpaperRow) {
+            final String[] items = {
+                    ColgramLiveWallpaper.styleLabel(ColgramLiveWallpaper.STYLE_OFF),
+                    ColgramLiveWallpaper.styleLabel(ColgramLiveWallpaper.STYLE_AURORA),
+                    ColgramLiveWallpaper.styleLabel(ColgramLiveWallpaper.STYLE_CYBER_GRID),
+                    ColgramLiveWallpaper.styleLabel(ColgramLiveWallpaper.STYLE_CONSTELLATION),
+                    ColgramLiveWallpaper.styleLabel(ColgramLiveWallpaper.STYLE_COLA_FIZZ)
+            };
+            ColgramUiKit.showChoiceSheet(
+                    getParentActivity(), getResourceProvider(), R.drawable.msg_media_gallery,
+                    "Фоновые волны и обои", "Волны в списке чатов и на фоне переписок",
+                    items, ColgramConfig.getLiveWallpaperStyle(),
+                    which -> {
+                        if (isFinishing() || which < 0) return;
+                        ColgramConfig.setLiveWallpaperStyle(which);
+                        try {
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetNewWallpapper);
+                        } catch (Throwable ignored) {}
+                        applyLiveDesignEverywhere(true);
                     }
             );
         } else if (position == hideDividersRow) {
@@ -423,6 +462,19 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                         ColgramDesignConfig.setKolitiCustomName(val);
                         applyLiveDesignEverywhere(false);
                     });
+        } else if (position == cleanTelegramPresetRow) {
+            ColgramDesignConfig.applyCleanTelegramPreset();
+            ColgramConfig.setLiveWallpaperStyle(ColgramLiveWallpaper.STYLE_OFF);
+            refreshPreviewOnly();
+            try {
+                NotificationCenter.getGlobalInstance().postNotificationName(
+                        NotificationCenter.didSetNewWallpapper);
+                NotificationCenter.getGlobalInstance().postNotificationName(
+                        NotificationCenter.didSetNewTheme, Theme.isCurrentThemeNight(), true, false);
+            } catch (Throwable ignored) {}
+            applyLiveDesignEverywhere(true);
+            ColgramUiKit.showNotice(this, R.drawable.msg_check_s,
+                    "Включён чистый Telegram (волны и эффекты отключены)", false);
         } else if (position == exportJsonRow) {
             String json = ColgramDesignConfig.exportJson();
             try {
@@ -752,7 +804,9 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             }
 
             if (hairlineView != null) {
-                hairlineView.setVisibility(ColgramDesignConfig.getNeonIntensity() == 0 ? INVISIBLE : VISIBLE);
+                hairlineView.setVisibility(
+                        (!ColgramDesignConfig.isMenuEffectsEnabled() || ColgramDesignConfig.getNeonIntensity() == 0)
+                                ? INVISIBLE : VISIBLE);
                 hairlineView.setBackgroundColor(pal.accentPrimary);
             }
 
@@ -1062,6 +1116,8 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             if (position == cardStyleRow) return 5;
             if (position == cornerRadiusRow) return 6;
             if (position == neonIntensityRow) return 7;
+            if (position == menuEffectsRow) return 27;
+            if (position == liveWallpaperRow) return 28;
             if (position == hideDividersRow) return 8;
             if (position == sectionLayoutRow) return 9;
             if (position == quickBarPlacementRow) return 10;
@@ -1076,6 +1132,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             if (position == kolitiAvatarResetRow) return 19;
             if (position == kolitiNameRow) return 20;
             if (position == sectionPresetRow) return 21;
+            if (position == cleanTelegramPresetRow) return 29;
             if (position == exportJsonRow) return 22;
             if (position == importJsonRow) return 23;
             if (position == resetAllRow) return 24;
@@ -1100,7 +1157,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             if (position == previewRow) return 0;
             if (position == sectionPaletteRow || position == sectionLayoutRow
                     || position == sectionKolitiRow || position == sectionPresetRow) return 1;
-            if (position == hideDividersRow || position == showHeaderShieldRow) return 2;
+            if (position == menuEffectsRow || position == hideDividersRow || position == showHeaderShieldRow) return 2;
             if (position == accentSwatchesRow || position == surfaceSwatchesRow) return 6;
             if (position == cornerRadiusRow || position == kolitiOrbSizeRow || position == kolitiOrbAlphaRow) return 7;
             if (position == infoRow) return 4;
@@ -1180,12 +1237,21 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 }
             } else if (type == 2) {
                 TextCheckCell c = (TextCheckCell) holder.itemView;
-                if (position == hideDividersRow) {
+                c.setColgramWrapTitle(false);
+                if (position == menuEffectsRow) {
+                    ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_CYAN, R.drawable.msg_theme);
+                    c.setColgramWrapTitle(true);
+                    c.setTextAndValueAndCheck("Эффекты и волны в меню",
+                            "Сияние, волны баннеров, блики, ripple и анимации",
+                            ColgramDesignConfig.isMenuEffectsEnabled(), true, true);
+                } else if (position == hideDividersRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_SLATE, R.drawable.msg_customize);
+                    c.setColgramWrapTitle(true);
                     c.setTextAndValueAndCheck("Скрыть тонкие разделители", "Более чистый безрамочный список",
                             ColgramDesignConfig.isHideDividers(), true, false);
                 } else if (position == showHeaderShieldRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_EMERALD, R.drawable.outline_shield_check);
+                    c.setColgramWrapTitle(true);
                     c.setTextAndValueAndCheck("Иконка Щита (обход РКН) в шапке", "Показывать быстрый вход в прокси рядом с заголовком",
                             ColgramDesignConfig.isShowHeaderShield(), true, true);
                 }
@@ -1197,6 +1263,10 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 } else if (position == neonIntensityRow) {
                     String[] ni = {"Выключено", "Мягкая (55%)", "Стандарт (100%)", "Яркая (140%)"};
                     ColgramMenuChrome.applyDetailIcon(d, "Насыщенность акцентов", ni[clampIndex(ColgramDesignConfig.getNeonIntensity(), ni.length)], R.drawable.msg_speed, ColgramMenuChrome.COLOR_AMBER, true);
+                } else if (position == liveWallpaperRow) {
+                    ColgramMenuChrome.applyDetailIcon(d, "Фоновые волны и обои",
+                            ColgramLiveWallpaper.styleLabel(ColgramConfig.getLiveWallpaperStyle()),
+                            R.drawable.msg_media_gallery, ColgramMenuChrome.COLOR_ROSE, true);
                 } else if (position == quickBarPlacementRow) {
                     String[] qb = {"Под поиском (сворачивается при скролле)", "Свёрнута в шапке", "Скрыта"};
                     ColgramMenuChrome.applyDetailIcon(d, "Панель быстрого доступа", qb[clampIndex(ColgramDesignConfig.getQuickBarPlacement(), qb.length)], R.drawable.msg_folders, ColgramMenuChrome.COLOR_BLUE, true);
@@ -1218,6 +1288,10 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                     ColgramMenuChrome.applyDetailIcon(d, "Сбросить аватар Koliti", "Вернуть фирменный аватар Koliti", R.drawable.msg_clear, ColgramMenuChrome.COLOR_SLATE, true);
                 } else if (position == kolitiNameRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Имя ассистента", ColgramDesignConfig.getKolitiDisplayName() + " • отображается в чате и панели", R.drawable.msg_edit, ColgramMenuChrome.COLOR_INDIGO, false);
+                } else if (position == cleanTelegramPresetRow) {
+                    ColgramMenuChrome.applyDetailIcon(d, "Чистый Telegram (без волн и эффектов)",
+                            "Отключить волны, свечение, блики, акценты и обои в 1 нажатие",
+                            R.drawable.msg_check_s, ColgramMenuChrome.COLOR_TEAL, true);
                 } else if (position == exportJsonRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Экспортировать дизайн (JSON)", "Скопировать все настройки дизайна в буфер обмена", R.drawable.msg_share, ColgramMenuChrome.COLOR_EMERALD, true);
                 } else if (position == importJsonRow) {

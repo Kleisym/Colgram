@@ -360,14 +360,12 @@ public class ColgramConfig {
                     .apply();
         }
         if (!sp.getBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, false)) {
-            int cur = sp.getInt(KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA);
-            if (cur == ColgramLiveWallpaper.STYLE_OFF) {
-                cur = ColgramLiveWallpaper.STYLE_AURORA;
+            SharedPreferences.Editor lwEd = sp.edit()
+                    .putBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, true);
+            if (!sp.contains(KEY_LIVE_WALLPAPER_STYLE)) {
+                lwEd.putInt(KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA);
             }
-            sp.edit()
-                    .putInt(KEY_LIVE_WALLPAPER_STYLE, cur)
-                    .putBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, true)
-                    .apply();
+            lwEd.apply();
         }
         if (!sp.getBoolean(KEY_CLOAK_REINIT_MIGRATED, false)) {
             sp.edit()

@@ -1142,6 +1142,7 @@ public class ColgramFilesActivity extends BaseFragment {
                             ColgramShieldConfig.isLazyShadowVaultEnabled(), true);
                 } else {
                     ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.outline_shield_check);
+                    checkCell.setColgramWrapTitle(true);
                     checkCell.setTextAndCheck("Щит автозагрузки (>15/50 MB, APK/EXE)",
                             ColgramShieldConfig.isMalwareDownloadShieldEnabled(), true);
                 }
@@ -1163,12 +1164,12 @@ public class ColgramFilesActivity extends BaseFragment {
             if (position == unlimitedCacheRow) {
                 ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_folders, ColgramMenuChrome.COLOR_EMERALD);
                 boolean on = ColgramConfig.isUnlimitedMemoryEnabled() && !ColgramShieldConfig.isStorageCapEnabled();
-                cell.setTextAndValue("Безлимитный локальный кэш", on ? "Вкл (без квоты)" : "Управляется квотой", true);
+                cell.setTextAndValue("Безлимитный локальный кэш", on ? "Вкл" : "Квота", true);
                 return;
             }
             if (position == compressCleanNowRow) {
                 ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_clearcache, ColgramMenuChrome.COLOR_BLUE);
-                cell.setTextAndValue("Сжать до сингулярного кэша", "Запуск", false);
+                cell.setTextAndValue("Сжать до сингулярного кэша", "Старт", false);
                 return;
             }
             if (position == bdVideoRow) {

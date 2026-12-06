@@ -512,8 +512,8 @@ public final class ColgramBottomBarConfig {
         presetsRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView resetQuickBtn = makeQuickPresetBtn(act, "Сбросить", dark ? 0x20FFFFFF : 0x100F172A, cTextPrimary);
         TextView popularQuickBtn = makeQuickPresetBtn(act, "Популярные (+4)", withAlpha(pal.accentPrimary, dark ? 0x32 : 0x1C), dark ? lighten(pal.accentPrimary) : pal.accentPrimary);
-        presetsRow.addView(resetQuickBtn, LayoutHelper.createLinear(0, 34, 1f, 0, 0, 8, 0));
-        presetsRow.addView(popularQuickBtn, LayoutHelper.createLinear(0, 34, 1.3f));
+        presetsRow.addView(resetQuickBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
+        presetsRow.addView(popularQuickBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.3f));
         root.addView(presetsRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         final int maxH = Math.round(AndroidUtilities.displaySize.y * 0.54f);
@@ -717,6 +717,10 @@ public final class ColgramBottomBarConfig {
         TextView saveBtn = new TextView(act);
         saveBtn.setText("Применить");
         saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setMinHeight(dp(46));
+        saveBtn.setPadding(dp(12), dp(9), dp(12), dp(9));
+        saveBtn.setMaxLines(2);
+        saveBtn.setEllipsize(TextUtils.TruncateAt.END);
         saveBtn.setTextColor(ColgramThemePolicy.contrastInkOn(pal.accentPrimary));
         saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
         saveBtn.setTypeface(AndroidUtilities.bold());
@@ -763,7 +767,7 @@ public final class ColgramBottomBarConfig {
                             : "Нижняя панель: +" + selected.size() + " доп. (" + getPageCount() + " стр.)",
                     false);
         });
-        root.addView(saveBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 46));
+        root.addView(saveBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         sheet.setCustomView(root);
         hostFragment.showDialog(sheet);
@@ -802,6 +806,10 @@ public final class ColgramBottomBarConfig {
         TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setGravity(Gravity.CENTER);
+        tv.setMinHeight(dp(38));
+        tv.setPadding(dp(10), dp(7), dp(10), dp(7));
+        tv.setMaxLines(2);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setTextColor(fgColor);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
         tv.setTypeface(AndroidUtilities.bold());

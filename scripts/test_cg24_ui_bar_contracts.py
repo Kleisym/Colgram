@@ -639,6 +639,201 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
         self.assertNotIn("ColgramMenuChrome.attachDynamicListAnimations(listView);", q1)
         self.assertIs(injector(q1), ap_mod.CONVERGED)
 
+    def test_09_cg26_design_effects_and_phone_clipping_contracts(self):
+        # --- Bug D1: fully disableable waves / glow / sheen / ripple / ambient effects ---
+        dc = _read(CORE / "ColgramDesignConfig.java")
+        for sym in (
+            'KEY_MENU_EFFECTS_ENABLED = "menu_effects_enabled"',
+            "public static boolean isMenuEffectsEnabled()",
+            "public static void setMenuEffectsEnabled(boolean enabled)",
+            "public static void applyCleanTelegramPreset()",
+            '\\"menuEffectsEnabled\\": ',
+            'kv.containsKey("menuEffectsEnabled")',
+            "cardStyle = CARD_STYLE_CLASSIC_FLAT;",
+        ):
+            self.assertIn(sym, dc, f"ColgramDesignConfig missing: {sym}")
+
+        cfg_core = _read(CORE / "ColgramConfig.java")
+        mig_idx = cfg_core.index("if (!sp.getBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, false))")
+        mig_slice = cfg_core[mig_idx : mig_idx + 420]
+        self.assertNotIn("if (cur == ColgramLiveWallpaper.STYLE_OFF)", mig_slice)
+        self.assertIn("if (!sp.contains(KEY_LIVE_WALLPAPER_STYLE))", mig_slice)
+
+        studio = _read(TEMPLATES / "ColgramDesignStudioActivity.java")
+        for sym in (
+            '"Эффекты и волны в меню"',
+            '"Фоновые волны и обои"',
+            '"Чистый Telegram (без волн и эффектов)"',
+            "ColgramDesignConfig.applyCleanTelegramPreset()",
+            "ColgramConfig.setLiveWallpaperStyle(ColgramLiveWallpaper.STYLE_OFF)",
+            "NotificationCenter.didSetNewTheme",
+            "ColgramDesignConfig.isMenuEffectsEnabled()",
+        ):
+            self.assertIn(sym, studio, f"ColgramDesignStudioActivity missing: {sym}")
+        self.assertIn(
+            "ColgramMenuChrome.styleActionBar(actionBar);",
+            _extract_method(studio, "public ArrayList<ThemeDescription> getThemeDescriptions()"),
+        )
+        self.assertNotIn("Toast.makeText", studio)
+        self.assertNotIn("AlertDialog.Builder", studio)
+
+        chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
+        attach_fn = _extract_method(chrome, "public static void attachDynamicListAnimations(")
+        self.assertIn("ColgramDesignConfig.isMenuEffectsEnabled()", attach_fn)
+        self.assertIn("view.setAlpha(1f);", attach_fn)
+        self.assertNotIn("view.getAlpha() < 1f", attach_fn)
+        self.assertIn("cachedWavePaths", chrome)
+        self.assertIn("cachedCrestPaths", chrome)
+        ripple_fn = _extract_method(chrome, "private void triggerRipple(float x, float y)")
+        self.assertIn("!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()", ripple_fn)
+        self.assertIn("ColgramDesignConfig.getNeonIntensity() == 0", ripple_fn)
+
+        aero = _read(TEMPLATES / "ColgramAeroStyler.java")
+        self.assertGreaterEqual(aero.count("ColgramDesignConfig.isMenuEffectsEnabled()"), 3)
+
+        uikit = _read(TEMPLATES / "ColgramUiKit.java")
+        shimmer_fn = _extract_method(uikit, "private void syncShimmerAnim()")
+        self.assertIn("ColgramDesignConfig.isMenuEffectsEnabled()", shimmer_fn)
+
+        # --- Bug D2: adaptive / multi-line CTA buttons & collision-free 360dp-412dp rows ---
+        cta_fn = _extract_method(uikit, "public static TextView makeCtaButton(")
+        self.assertIn("btn.setMaxLines(2);", cta_fn)
+        self.assertNotIn("btn.setMaxLines(1);", cta_fn)
+        self.assertIn("btn.setLineSpacing(0f, 1.05f);", cta_fn)
+        self.assertIn("btn.setPadding(dp(12), dp(9), dp(12), dp(9));", cta_fn)
+        self.assertIn("btn.setMinHeight(dp(CTA_HEIGHT_DP));", cta_fn)
+
+        adapt_fn = _extract_method(uikit, "public static LinearLayout buildAdaptiveActionButtons(")
+        self.assertIn("negLen > 15 || posLen > 15 || (negLen + posLen) > 26 || fontScale > 1.08f", adapt_fn)
+        self.assertNotIn(", CTA_HEIGHT_DP", uikit, "Sheet buttons must use WRAP_CONTENT instead of fixed CTA_HEIGHT_DP")
+
+        telem_fn = _extract_method(uikit, "public LiveTelemetryCardView(@NonNull Context context)")
+        self.assertIn("HorizontalScrollView chipsScroll = new HorizontalScrollView(context);", telem_fn)
+        self.assertIn("chipsScroll.setHorizontalScrollBarEnabled(false);", telem_fn)
+        self.assertNotIn("chipsRow.addView(chipRtt, LayoutHelper.createLinear(0,", telem_fn)
+
+        ash = _read(TEMPLATES / "ColgramAccountSwitcherHelper.java")
+        for fixed in (
+            "actions.addView(saveBtn, LayoutHelper.createLinear(0, 44,",
+            "actions.addView(addBtn, LayoutHelper.createLinear(0, 44,",
+            "backupRow.addView(fullBackupBtn, LayoutHelper.createLinear(0, 40,",
+            "backupRow.addView(restoreBtn, LayoutHelper.createLinear(0, 40,",
+            "root.addView(singleExportImportBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 40,",
+            "btnRow.addView(expAccBtn, LayoutHelper.createLinear(0, 36,",
+            "btnRow.addView(strBtn, LayoutHelper.createLinear(0, 36,",
+            "importActions.addView(impFileBtn, LayoutHelper.createLinear(0, 42,",
+            "importActions.addView(impStrBtn, LayoutHelper.createLinear(0, 42,",
+        ):
+            self.assertNotIn(fixed, ash, f"Fixed-height button leaked in ColgramAccountSwitcherHelper: {fixed}")
+        self.assertIn('"Экспорт файла"', ash)
+        self.assertIn("ColgramUiKit.buildAdaptiveActionButtons(", ash)
+        self.assertGreaterEqual(ash.count("setMaxLines(2);"), 7)
+
+        bb = _read(TEMPLATES / "ColgramBottomBarConfig.java")
+        self.assertNotIn("createLinear(0, 34,", bb)
+        self.assertNotIn("root.addView(saveBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 46))", bb)
+        self.assertIn("tv.setMinHeight(dp(38));", bb)
+        self.assertIn("tv.setMaxLines(2);", bb)
+
+        qb = _read(TEMPLATES / "ColgramQuickBarView.java")
+        self.assertNotIn("footerBtns.addView(hideBtn, LayoutHelper.createLinear(0, 44,", qb)
+        self.assertNotIn("footerBtns.addView(saveBtn, LayoutHelper.createLinear(0, 44,", qb)
+        self.assertIn("hideBtn.setMinHeight(dp(44));", qb)
+        self.assertIn("saveBtn.setMinHeight(dp(44));", qb)
+
+        ai = _read(TEMPLATES / "ColgramAiActivity.java")
+        self.assertNotIn("btnRow.addView(primaryBtn, LayoutHelper.createLinear(0, 42,", ai)
+        self.assertNotIn("btnRow.addView(secondaryBtn, LayoutHelper.createLinear(0, 42,", ai)
+        ai_btn = _extract_method(ai, "private TextView makeButton(Context ctx, boolean primary)")
+        self.assertNotIn("tv.setSingleLine(true);", ai_btn)
+        self.assertIn("tv.setMaxLines(2);", ai_btn)
+        self.assertIn("tv.setMinHeight(dp(42));", ai_btn)
+
+        news = _read(TEMPLATES / "ColgramNewsFeedActivity.java")
+        self.assertNotIn("LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 32,", news)
+        chip_fn = _extract_method(news, "private TextView makeChip(")
+        self.assertIn("tv.setMinHeight(dp(32));", chip_fn)
+        self.assertIn("tv.setMaxLines(2);", chip_fn)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        self.assertIn("checkCell.setColgramWrapTitle(false);", csa)
+        self.assertIn("menuEffectsRow", csa)
+        self.assertIn('"Эффекты и волны в меню"', csa)
+        self.assertIn(
+            'checkCell.setColgramWrapTitle(true);\n                        checkCell.setTextAndCheck("Кнопка «Копировать ID» в меню сообщений"',
+            csa,
+        )
+        self.assertIn(
+            'checkCell.setColgramWrapTitle(true);\n                        checkCell.setTextAndCheck("Подтверждение открытия внешних ссылок"',
+            csa,
+        )
+        for detail_title in (
+            '"Живые обои и волны чатов"',
+            '"Бэкап аккаунтов и настроек (AES-256)"',
+            '"Плагины: маркетплейс, exteraGram, Python"',
+            '"Автоответчик и ключевые слова"',
+            '"Проверка Bot API (имя и описание)"',
+            '"Экономия трафика и автозагрузка"',
+        ):
+            self.assertIn(f"applyDetailIcon(detailCell, {detail_title}", csa)
+
+        notif = _read(TEMPLATES / "ColgramNotificationsActivity.java")
+        self.assertIn(
+            'cell.setColgramWrapTitle(true);\n                    cell.setTextAndCheck("Защитник: только критичные"',
+            notif,
+        )
+        self.assertIn(
+            'cell.setColgramWrapTitle(true);\n                    cell.setTextAndCheck("Показывать текст сообщений"',
+            notif,
+        )
+        self.assertIn('cell.setTextAndValue("Отправить тестовое уведомление", "Тест", true);', notif)
+        self.assertIn('cell.setTextAndValue("Сбросить настройки уведомлений", "Сброс", false);', notif)
+
+        fa = _read(TEMPLATES / "ColgramFilesActivity.java")
+        self.assertIn('on ? "Вкл" : "Квота"', fa)
+        self.assertIn('cell.setTextAndValue("Сжать до сингулярного кэша", "Старт", false);', fa)
+        self.assertEqual(fa.count("bgExecutor.execute("), 1)
+        self.assertEqual(fa.count("IMPORT_EXECUTOR.execute("), 1)
+
+        plug = _read(TEMPLATES / "ColgramPluginsActivity.java")
+        self.assertIn('s.setTextAndValue("Установить по ссылке", ".py / URL", divider);', plug)
+        self.assertIn('s.setTextAndValue("Рассыльщик по папкам", "Открыть", divider);', plug)
+        self.assertIn('catalogLoading ? "…" : "GitHub"', plug)
+        self.assertEqual(plug.count("executor.execute("), 1)
+
+        ar = _read(TEMPLATES / "ColgramAutoReplyActivity.java")
+        self.assertIn('cell.setTextAndValue("Проверить шаблон сейчас", "Превью", false);', ar)
+
+        cg26_templates = (
+            "ColgramDesignStudioActivity.java",
+            "ColgramMenuChrome.java",
+            "ColgramAeroStyler.java",
+            "ColgramUiKit.java",
+            "ColgramSettingsActivity.java",
+            "ColgramAccountSwitcherHelper.java",
+            "ColgramBottomBarConfig.java",
+            "ColgramQuickBarView.java",
+            "ColgramAiActivity.java",
+            "ColgramNewsFeedActivity.java",
+            "ColgramNotificationsActivity.java",
+            "ColgramFilesActivity.java",
+            "ColgramPluginsActivity.java",
+            "ColgramAutoReplyActivity.java",
+        )
+        for name in cg26_templates:
+            p = TEMPLATES / name
+            raw = p.read_bytes()
+            crlf_c = raw.count(b"\r\n")
+            lf_only = raw.count(b"\n") - crlf_c
+            self.assertTrue(crlf_c == 0 or lf_only == 0, f"Mixed EOL in {p}")
+            if os.name == "nt":
+                self.assertGreater(crlf_c, 0, f"{p} must be CRLF pure")
+                self.assertEqual(0, lf_only, f"{p} contains bare LF")
+            txt = raw.decode("utf-8", errors="ignore")
+            self.assertNotIn("AlertDialog.Builder", txt, f"Raw AlertDialog.Builder in {name}")
+            if name != "ColgramUiKit.java":
+                self.assertNotIn("Toast.makeText", txt, f"Toast.makeText in {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

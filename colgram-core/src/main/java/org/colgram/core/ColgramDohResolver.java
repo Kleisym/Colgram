@@ -615,6 +615,26 @@ public final class ColgramDohResolver {
     }
 
     /**
+     * org.colgram.messenger is excluded from colgram0 via addDisallowedApplication(), so its own
+     * system DNS fallback cannot recurse through colgram0 when DoH returns null — unless strict
+     * proxy security or max anonymity explicitly forbids system DNS.
+     */
+    static boolean shouldAllowSystemDnsFallbackForSelf(boolean maxAnonymity,
+                                                       boolean strictProxySecurity,
+                                                       boolean systemDpiVpnActive) {
+        if (maxAnonymity) return false;
+        if (systemDpiVpnActive && strictProxySecurity) return false;
+        return true;
+    }
+
+    private static boolean canUseSystemDnsFallbackForSelf() {
+        return shouldAllowSystemDnsFallbackForSelf(
+                ColgramConfig.isMaxAnonymityEnabled(),
+                ColgramConfig.isStrictProxySecurityEnabled(),
+                ColgramDpiBypass.activeSystemDpiVpn() != null);
+    }
+
+    /**
      * Resolve a name using DoH first when enabled so ISP/system DNS never sees queried domains,
      * falling back to system DNS only when DoH fails and strict proxy security allows it.
      */
@@ -625,7 +645,7 @@ public final class ColgramDohResolver {
         if (isIpLiteral(cleaned)) return resolveSystem(cleaned);
         InetAddress[] viaDoh = resolve(cleaned);
         if (viaDoh != null && viaDoh.length > 0) return viaDoh;
-        if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
+        if (!canUseSystemDnsFallbackForSelf()) {
             return new InetAddress[0];
         }
         InetAddress[] system = resolveSystem(cleaned);
@@ -643,7 +663,7 @@ public final class ColgramDohResolver {
         InetAddress[] viaDoh = resolve(cleaned);
         InetAddress usable = pickReachable(viaDoh);
         if (usable != null) return usable;
-        if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
+        if (!canUseSystemDnsFallbackForSelf()) {
             return null;
         }
         InetAddress[] system = resolveSystem(cleaned);
@@ -878,11 +898,11 @@ public final class ColgramDohResolver {
                 result = queryEndpoints(key, cleaned, System.currentTimeMillis(), true);
                 if (result != null) return result;
             }
-            if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
+            if (!canUseSystemDnsFallbackForSelf()) {
                 return null;
             }
         }
-        if (ColgramConfig.isMaxAnonymityEnabled() || ColgramDpiBypass.activeSystemDpiVpn() != null) {
+        if (!canUseSystemDnsFallbackForSelf()) {
             return null;
         }
         return resolveSystem(cleaned);
@@ -940,8 +960,7 @@ public final class ColgramDohResolver {
                 }
             }
         }
-        if (merged.isEmpty() && !ColgramConfig.isMaxAnonymityEnabled()
-                && ColgramDpiBypass.activeSystemDpiVpn() == null) {
+        if (merged.isEmpty() && canUseSystemDnsFallbackForSelf()) {
             InetAddress[] sys = resolveSystem(cleaned);
             if (sys != null) {
                 for (InetAddress a : sys) {
@@ -1947,6 +1966,25 @@ public final class ColgramDohResolver {
         return (java.net.HttpURLConnection) url.openConnection(bridge);
     }
 
+    static final int MAX_BRIDGE_ACCEPTS = 3;
+    private static final int BRIDGE_FOLLOWUP_MIN_TIMEOUT_MS = 2_500;
+    private static final int BRIDGE_FOLLOWUP_MAX_TIMEOUT_MS = 6_000;
+    private static final java.util.concurrent.ThreadPoolExecutor FEED_BRIDGE_POOL = createFeedBridgePool();
+
+    private static java.util.concurrent.ThreadPoolExecutor createFeedBridgePool() {
+        java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                0, 48, 45L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "colgram-feed-bridge-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
     static java.net.Proxy createProtectedConnectProxy(
             final android.net.VpnService sysVpn,
             final java.net.Proxy upstreamProxy,
@@ -1954,13 +1992,13 @@ public final class ColgramDohResolver {
             final int connectTimeoutMs,
             final int readTimeoutMs) throws java.io.IOException {
         final java.net.ServerSocket ss = new java.net.ServerSocket(
-                0, 4, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+                0, 8, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         final int acceptTimeout = Math.max(5000, connectTimeoutMs + 2000);
         ss.setSoTimeout(acceptTimeout);
         Runnable worker = () -> runProtectedProxyBridge(
                 ss, sysVpn, upstreamProxy, pinnedAddr, connectTimeoutMs, readTimeoutMs);
         try {
-            DOH_RACE_POOL.execute(worker);
+            FEED_BRIDGE_POOL.execute(worker);
         } catch (Throwable rejected) {
             Thread t = new Thread(worker, "colgram-vpn-http-bridge");
             t.setDaemon(true);
@@ -1977,8 +2015,43 @@ public final class ColgramDohResolver {
             InetAddress pinnedAddr,
             int connectTimeoutMs,
             int readTimeoutMs) {
-        try (java.net.ServerSocket server = ss;
-             java.net.Socket client = server.accept();
+        try (java.net.ServerSocket server = ss) {
+            for (int accepted = 0; accepted < MAX_BRIDGE_ACCEPTS; accepted++) {
+                if (accepted > 0) {
+                    try {
+                        int followupTimeout = Math.max(BRIDGE_FOLLOWUP_MIN_TIMEOUT_MS,
+                                Math.min(connectTimeoutMs, BRIDGE_FOLLOWUP_MAX_TIMEOUT_MS));
+                        server.setSoTimeout(followupTimeout);
+                    } catch (Throwable ignored) {}
+                }
+                final java.net.Socket client;
+                try {
+                    client = server.accept();
+                } catch (java.net.SocketTimeoutException idleDone) {
+                    break;
+                }
+                Runnable clientTask = () -> handleSingleBridgeClient(
+                        client, sysVpn, upstreamProxy, pinnedAddr, connectTimeoutMs, readTimeoutMs);
+                try {
+                    FEED_BRIDGE_POOL.execute(clientTask);
+                } catch (Throwable rejected) {
+                    Thread t = new Thread(clientTask, "colgram-vpn-bridge-cli");
+                    t.setDaemon(true);
+                    t.start();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void handleSingleBridgeClient(
+            java.net.Socket acceptedClient,
+            android.net.VpnService sysVpn,
+            java.net.Proxy upstreamProxy,
+            InetAddress pinnedAddr,
+            int connectTimeoutMs,
+            int readTimeoutMs) {
+        try (java.net.Socket client = acceptedClient;
              java.net.Socket upstream = new java.net.Socket(java.net.Proxy.NO_PROXY)) {
             int ioTimeout = Math.max(5000, readTimeoutMs);
             client.setSoTimeout(ioTimeout);
@@ -1989,8 +2062,7 @@ public final class ColgramDohResolver {
 
             int cTimeout = Math.max(2500, connectTimeoutMs);
             if (sysVpn != null && !isLoopbackProxy(upstreamProxy) && !sysVpn.protect(upstream)) {
-                cOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-                return;
+                Log.w(TAG, "HTTP bridge protect(upstream) returned false on self-excluded app; continuing unprotected");
             }
             upstream.setTcpNoDelay(true);
 
@@ -2022,15 +2094,22 @@ public final class ColgramDohResolver {
                     return;
                 }
                 upstream.setSoTimeout(ioTimeout);
-                OutputStream uOut = upstream.getOutputStream();
+                java.io.ByteArrayOutputStream reqHead = new java.io.ByteArrayOutputStream(512);
                 if (upstreamProxy != null && upstreamProxy.type() == java.net.Proxy.Type.HTTP) {
-                    uOut.write((firstLine + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    reqHead.write((firstLine + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                 } else {
                     String file = targetUrl.getFile();
                     if (file == null || file.isEmpty()) file = "/";
-                    uOut.write((parts[0] + " " + file + " " + parts[2] + "\r\n")
+                    reqHead.write((parts[0] + " " + file + " " + parts[2] + "\r\n")
                             .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                 }
+                String reqHdr;
+                while ((reqHdr = readBridgeHeaderLine(cIn)) != null) {
+                    reqHead.write((reqHdr + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    if (reqHdr.isEmpty()) break;
+                }
+                OutputStream uOut = upstream.getOutputStream();
+                uOut.write(reqHead.toByteArray());
                 uOut.flush();
                 spliceBridge(client, upstream);
             } else {
@@ -2139,7 +2218,7 @@ public final class ColgramDohResolver {
             }
         };
         try {
-            DOH_RACE_POOL.execute(copyBtoA);
+            FEED_BRIDGE_POOL.execute(copyBtoA);
         } catch (Throwable rejected) {
             Thread t = new Thread(copyBtoA, "colgram-vpn-bridge-dn");
             t.setDaemon(true);
@@ -2175,7 +2254,8 @@ public final class ColgramDohResolver {
                                     ColgramNativeDesync.FdProtector fdProtector,
                                     long deadlineAt,
                                     List<java.net.Socket> activeSockets) throws Exception {
-        if (protector == null && fdProtector == null) {
+        final boolean selfExcludedSoftFallback = (protector == null && fdProtector == null);
+        if (selfExcludedSoftFallback) {
             android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
             if (sysVpn != null) {
                 protector = sysVpn::protect;
@@ -2194,11 +2274,15 @@ public final class ColgramDohResolver {
             String primarySni = pickRotatingSpoofSni(null);
             try {
                 byte[] res = querySingleAttempt(endpoint, request, protector, fdProtector,
-                        primarySni, canNative, deadlineAt, activeSockets);
+                        primarySni, canNative, deadlineAt, activeSockets, selfExcludedSoftFallback);
                 if (res != null && res.length >= 12) return res;
             } catch (TcpConnectException tcpFail) {
-                // Fail fast: never retry TLS modes against a TCP-unreachable IP!
-                throw tcpFail;
+                if (!(selfExcludedSoftFallback && canNative && System.currentTimeMillis() + 500L < deadlineAt)) {
+                    // Fail fast: never retry TLS modes against a TCP-unreachable IP!
+                    throw tcpFail;
+                }
+                Log.w(TAG, "DoH native connect failed on self-excluded app for "
+                        + endpoint.key() + "; falling back to Java socket");
             } catch (Throwable tlsOrHttpErr) {
                 // Fall back once to real SNI (or secondary spoofed SNI for AliDNS) if time remains
                 if (System.currentTimeMillis() + 500L >= deadlineAt) {
@@ -2210,17 +2294,21 @@ public final class ColgramDohResolver {
                     ? pickRotatingSpoofSni(primarySni)
                     : endpoint.sni;
             return querySingleAttempt(endpoint, request, protector, fdProtector,
-                    fallbackSni, false, deadlineAt, activeSockets);
+                    fallbackSni, false, deadlineAt, activeSockets, selfExcludedSoftFallback);
         }
 
         // Real-SNI-only endpoints (AdGuard, ControlD): carrier-safe MODE_MULTI_SPLIT_SNI first, then Java SNI split
         if (canNative) {
             try {
                 byte[] res = querySingleAttempt(endpoint, request, protector, fdProtector,
-                        endpoint.sni, true, deadlineAt, activeSockets);
+                        endpoint.sni, true, deadlineAt, activeSockets, selfExcludedSoftFallback);
                 if (res != null && res.length >= 12) return res;
             } catch (TcpConnectException tcpFail) {
-                throw tcpFail;
+                if (!(selfExcludedSoftFallback && System.currentTimeMillis() + 500L < deadlineAt)) {
+                    throw tcpFail;
+                }
+                Log.w(TAG, "DoH native connect failed on self-excluded app for "
+                        + endpoint.key() + "; falling back to Java socket");
             } catch (Throwable tlsOrHttpErr) {
                 if (System.currentTimeMillis() + 500L >= deadlineAt) {
                     throw tlsOrHttpErr instanceof Exception ? (Exception) tlsOrHttpErr
@@ -2229,7 +2317,7 @@ public final class ColgramDohResolver {
             }
         }
         return querySingleAttempt(endpoint, request, protector, fdProtector,
-                endpoint.sni, false, deadlineAt, activeSockets);
+                endpoint.sni, false, deadlineAt, activeSockets, selfExcludedSoftFallback);
     }
 
     private static byte[] tryPooledQuery(Endpoint endpoint, String poolKey, byte[] request,
@@ -2317,7 +2405,8 @@ public final class ColgramDohResolver {
                                              ColgramNativeDesync.FdProtector fdProtector,
                                              String tlsSni, boolean useNativeMultiSplit,
                                              long deadlineAt,
-                                             List<java.net.Socket> activeSockets) throws Exception {
+                                             List<java.net.Socket> activeSockets,
+                                             boolean softProtectFallback) throws Exception {
         long remaining = deadlineAt - System.currentTimeMillis();
         if (remaining < 350L) {
             throw new TcpConnectException("DoH/DoT deadline exceeded for " + endpoint.key());
@@ -2336,7 +2425,20 @@ public final class ColgramDohResolver {
                     nativeSock = ColgramNativeDesync.connect(
                             endpoint.ip, endpoint.port, connectTimeout, 0, 0, fdProtector);
                 } catch (Throwable connectErr) {
-                    throw new TcpConnectException("Native TCP connect failed to " + endpoint.key(), connectErr);
+                    if (softProtectFallback && fdProtector != null) {
+                        Log.w(TAG, "DoH protected native connect failed on self-excluded app for "
+                                + endpoint.key() + "; retrying unprotected native");
+                        try {
+                            long remRetry = deadlineAt - System.currentTimeMillis();
+                            int retryMs = (int) Math.max(400L, Math.min(connectTimeout, remRetry));
+                            nativeSock = ColgramNativeDesync.connect(
+                                    endpoint.ip, endpoint.port, retryMs, 0, 0, null);
+                        } catch (Throwable retryErr) {
+                            throw new TcpConnectException("Native TCP connect failed to " + endpoint.key(), retryErr);
+                        }
+                    } else {
+                        throw new TcpConnectException("Native TCP connect failed to " + endpoint.key(), connectErr);
+                    }
                 }
                 raw = nativeSock;
                 if (activeSockets != null) {
@@ -2350,7 +2452,11 @@ public final class ColgramDohResolver {
                 raw = new java.net.Socket(java.net.Proxy.NO_PROXY);
                 raw.setTcpNoDelay(true);
                 if (protector != null && !protector.protect(raw)) {
-                    throw new TcpConnectException("DoH/DoT socket protection failed for " + endpoint.key());
+                    if (!softProtectFallback) {
+                        throw new TcpConnectException("DoH/DoT socket protection failed for " + endpoint.key());
+                    }
+                    Log.w(TAG, "DoH Java socket protect returned false on self-excluded app for "
+                            + endpoint.key() + "; continuing unprotected");
                 }
                 try {
                     ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(endpoint.ip, endpoint.port), connectTimeout);

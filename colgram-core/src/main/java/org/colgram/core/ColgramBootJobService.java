@@ -221,33 +221,42 @@ public class ColgramBootJobService extends JobService {
                                 && !ColgramDpiBypass.isStrictL3WhitelistDetected();
                     }
                     boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(app);
-                    boolean needBgBypassRecovery = !localHealthy && !telegramConnected
-                            && !ColgramPowerGuard.shouldThrottle(app);
-                    boolean needCatalogDiscovery = ColgramProxyManager.catalogDiscoveryNeeded()
-                            && !ColgramPowerGuard.shouldThrottle(app);
-                    boolean canSkipInBackground = !ColgramUiBridge.isAppInForeground()
-                            && !ColgramForegroundService.hasConfiguredBotTokens()
-                            && !needBgBypassRecovery
-                            && !needCatalogDiscovery
-                            && (!screenInteractive
-                                || ColgramDpiBypass.hasRecentRxWithin(180_000L)
-                                || telegramConnected
-                                || localHealthy);
+                    boolean throttled = ColgramPowerGuard.shouldThrottle(app);
+                    boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+                    boolean hasBots = ColgramForegroundService.hasConfiguredBotTokens();
+                    boolean needCatalogDiscovery = ColgramProxyManager.catalogDiscoveryNeeded() && !throttled;
+                    boolean recentRx = ColgramDpiBypass.hasRecentRxWithin(180_000L);
+                    boolean canSkipInBackground = shouldSkipBackgroundJob(
+                            ColgramUiBridge.isAppInForeground(),
+                            hasBots,
+                            alwaysBg,
+                            localHealthy,
+                            telegramConnected,
+                            throttled,
+                            needCatalogDiscovery,
+                            screenInteractive,
+                            recentRx);
                     if (canSkipInBackground) {
                         maybeRunBackgroundDefenderHeal(app, "periodic-idle-bg");
                         return;
+                    }
+                    if (!telegramConnected && alwaysBg && !throttled) {
+                        ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
+                        ColgramForegroundService.kickActiveHumanAccounts(false, false);
+                        ColgramProxyManager.tgnetSoftResume("boot-job-bg-recovery");
                     }
                     Log.i(TAG, "persistent proxy refresh job running");
                     asyncCallbackOwned = true;
                     ColgramProxyManager.refreshProxySourcesInBackground(app, () -> {
                         try {
-                            if (ColgramConfig.isAlwaysBackgroundEnabled()
-                                    && ColgramForegroundService.hasConfiguredBotTokens()) {
+                            if (ColgramConfig.isAlwaysBackgroundEnabled()) {
                                 if (!ColgramForegroundService.isServiceRunning()
                                         && canStartForegroundServiceFromJob(app)) {
                                     ColgramForegroundService.start(app);
                                 }
-                                ColgramBotSync.ensureAllAccountsSynced(app, "periodic-job");
+                                if (ColgramForegroundService.hasConfiguredBotTokens()) {
+                                    ColgramBotSync.ensureAllAccountsSynced(app, "periodic-job");
+                                }
                             }
                             if (ColgramConfig.isDefenderEnabled()) {
                                 if (ColgramUiBridge.isAppInForeground()) {
@@ -300,6 +309,22 @@ public class ColgramBootJobService extends JobService {
             }
         });
         return true;
+    }
+
+    static boolean shouldSkipBackgroundJob(boolean inForeground,
+                                           boolean hasBots,
+                                           boolean alwaysBackground,
+                                           boolean localHealthy,
+                                           boolean telegramConnected,
+                                           boolean throttled,
+                                           boolean needCatalogDiscovery,
+                                           boolean screenInteractive,
+                                           boolean hasRecentRx) {
+        if (inForeground || hasBots || needCatalogDiscovery) return false;
+        if (!telegramConnected && !throttled && (alwaysBackground || !localHealthy)) {
+            return false;
+        }
+        return !screenInteractive || hasRecentRx || telegramConnected || localHealthy;
     }
 
     private static void maybeRunBackgroundDefenderHeal(Context app, String trigger) {

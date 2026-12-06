@@ -174,7 +174,7 @@ public class ColgramForegroundService extends Service {
         }
         serviceRunning = true;
         ensurePollers();
-        if (ColgramUiBridge.isAppInForeground() || hasAnyBotTokens()) {
+        if (ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive()) {
             startHeartbeat();
         } else {
             stopHeartbeat();
@@ -407,7 +407,7 @@ public class ColgramForegroundService extends Service {
                     Log.w(TAG, "poller ensure failed for account " + account + ": " + t.getMessage());
                 }
             }
-            if (anyBotToken) {
+            if (anyBotToken || ColgramConfig.isAlwaysBackgroundEnabled()) {
                 ensureHumanAccountBackgroundSync();
             } else if (!ColgramUiBridge.isAppInForeground()) {
                 return;
@@ -494,7 +494,7 @@ public class ColgramForegroundService extends Service {
         }
     }
 
-    private static void kickActiveHumanAccounts(boolean triggerCheckConnection, boolean triggerGetDifference) {
+    static void kickActiveHumanAccounts(boolean triggerCheckConnection, boolean triggerGetDifference) {
         try {
             ensureReflectionHandles();
             if (!cachedUcGetInstanceMethodAvailable() || cachedCmGetInstance == null) {
@@ -548,10 +548,17 @@ public class ColgramForegroundService extends Service {
         }
     }
 
+    static boolean shouldKeepBackgroundAlive(boolean alwaysBackgroundEnabled, boolean hasBots) {
+        return alwaysBackgroundEnabled || hasBots;
+    }
+
+    private boolean shouldKeepBackgroundAlive() {
+        return shouldKeepBackgroundAlive(ColgramConfig.isAlwaysBackgroundEnabled(), hasAnyBotTokens());
+    }
+
     private void ensureHumanAccountBackgroundSync() {
         if (ColgramUiBridge.isAppInForeground()
                 || !ColgramConfig.isAlwaysBackgroundEnabled()
-                || !hasAnyBotTokens()
                 || ColgramPowerGuard.shouldThrottle(this)) {
             return;
         }
@@ -615,8 +622,8 @@ public class ColgramForegroundService extends Service {
             @Override
             public void run() {
                 final boolean fg = ColgramUiBridge.isAppInForeground();
-                if (!fg && !hasAnyBotTokens()) {
-                    // Zero-drain background policy: stop periodic wake timer once backgrounded with no bots.
+                if (!fg && !shouldKeepBackgroundAlive()) {
+                    // Stop periodic wake timer only when backgrounded with always-background OFF and no bots.
                     stopHeartbeat();
                     return;
                 }
@@ -687,13 +694,13 @@ public class ColgramForegroundService extends Service {
         inst.handler.post(() -> {
             if (ColgramUiBridge.isAppInForeground()) return;
             ColgramTelegramWsBridge.onBackgroundPause();
-            if (inst.hasAnyBotTokens()) {
+            if (inst.shouldKeepBackgroundAlive()) {
                 inst.startHeartbeat();
                 if (ColgramConfig.isAlwaysBackgroundEnabled()) {
                     scheduleDozeKeepalive(inst.getApplicationContext());
                 }
             } else {
-                // Zero-drain sleep when there are no active bot pollers: stop periodic wake loops.
+                // Stop periodic wake loops only when always-background is OFF and no bot pollers exist.
                 inst.stopHeartbeat();
             }
             try {
@@ -707,7 +714,6 @@ public class ColgramForegroundService extends Service {
         if (context == null || !ColgramConfig.isAlwaysBackgroundEnabled()) return;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         cachedAppContext = app;
-        if (!hasConfiguredBotTokens(app) && !ColgramDpiBypass.isStrictL3WhitelistDetected()) return;
         try {
             android.app.AlarmManager am = (android.app.AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
@@ -757,17 +763,16 @@ public class ColgramForegroundService extends Service {
         ColgramConfig.init(app);
         if (!ColgramConfig.isAlwaysBackgroundEnabled()) return;
         final boolean hasBots = hasConfiguredBotTokens(app);
-        if (hasBots) {
-            scheduleDozeKeepalive(app);
-        }
+        scheduleDozeKeepalive(app);
         if (!hasBots && ColgramProxyManager.isTelegramConnected() && ColgramDpiBypass.isBound()) {
             return;
         }
         if (!dozePulseInFlight.compareAndSet(false, true)) return;
         final android.content.BroadcastReceiver.PendingResult claimedPending = PENDING_DOZE_RESULT.get();
         PENDING_DOZE_RESULT.remove();
+        final boolean needWakeRecovery = hasBots || !ColgramProxyManager.isTelegramConnected();
         PowerManager.WakeLock wl = null;
-        if (hasBots && !ColgramPowerGuard.shouldThrottle(app)) {
+        if (needWakeRecovery && !ColgramPowerGuard.shouldThrottle(app)) {
             try {
                 PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
                 if (pm != null) {
@@ -781,13 +786,14 @@ public class ColgramForegroundService extends Service {
         Thread t = new Thread(() -> {
             boolean scheduledAsyncRelease = false;
             try {
-                if (!ColgramProxyManager.isTelegramConnected()) {
+                boolean disconnected = !ColgramProxyManager.isTelegramConnected();
+                if (disconnected) {
                     ColgramDpiBypass.reapStaleSessions(10_000L, 0L);
                 }
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.restartIfDeadAndWait(2000L);
                 }
-                if (hasBots) {
+                if (hasBots || disconnected) {
                     kickActiveHumanAccounts(false, false);
                 }
                 if (wakeLock != null) {

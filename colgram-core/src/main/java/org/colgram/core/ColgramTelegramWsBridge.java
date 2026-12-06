@@ -693,28 +693,63 @@ public final class ColgramTelegramWsBridge {
         }
 
         WsSession take(int normDc, boolean media, boolean wantProtected, long nowMs) {
+            return take(normDc, media, wantProtected, false, nowMs);
+        }
+
+        WsSession take(int normDc, boolean media, boolean wantProtected,
+                       boolean allowUnprotectedFallback, long nowMs) {
             int bucket = bucketFor(normDc, media);
             java.util.concurrent.ConcurrentLinkedDeque<PrewarmedEntry> q = buckets[bucket];
-            PrewarmedEntry entry;
-            while ((entry = q.pollFirst()) != null) {
-                if (!isPrewarmUsable(entry, nowMs) || entry.protectedSocket != wantProtected) {
-                    entry.session.close();
+            if (!allowUnprotectedFallback) {
+                PrewarmedEntry entry;
+                while ((entry = q.pollFirst()) != null) {
+                    if (!isPrewarmUsable(entry, nowMs) || entry.protectedSocket != wantProtected) {
+                        entry.session.close();
+                        continue;
+                    }
+                    pruneTail(q, nowMs);
+                    return entry.session;
+                }
+                return null;
+            }
+            for (PrewarmedEntry entry : q) {
+                if (!isPrewarmUsable(entry, nowMs)) {
+                    if (q.remove(entry)) entry.session.close();
                     continue;
                 }
-                pruneTail(q, nowMs);
-                return entry.session;
+                if (entry.protectedSocket == wantProtected && q.remove(entry)) {
+                    pruneTail(q, nowMs);
+                    return entry.session;
+                }
+            }
+            for (PrewarmedEntry entry : q) {
+                if (!isPrewarmUsable(entry, nowMs)) {
+                    if (q.remove(entry)) entry.session.close();
+                    continue;
+                }
+                if (!entry.protectedSocket && q.remove(entry)) {
+                    pruneTail(q, nowMs);
+                    return entry.session;
+                }
             }
             return null;
         }
 
         boolean hasUsable(int normDc, boolean media, boolean wantProtected, long nowMs) {
+            return hasUsable(normDc, media, wantProtected, false, nowMs);
+        }
+
+        boolean hasUsable(int normDc, boolean media, boolean wantProtected,
+                          boolean allowUnprotectedFallback, long nowMs) {
             int bucket = bucketFor(normDc, media);
             java.util.concurrent.ConcurrentLinkedDeque<PrewarmedEntry> q = buckets[bucket];
             for (PrewarmedEntry entry : q) {
-                if (isPrewarmUsable(entry, nowMs) && entry.protectedSocket == wantProtected) {
+                boolean usable = isPrewarmUsable(entry, nowMs);
+                if (usable && (entry.protectedSocket == wantProtected
+                        || (allowUnprotectedFallback && !entry.protectedSocket))) {
                     return true;
                 }
-                if (!isPrewarmUsable(entry, nowMs) && q.remove(entry)) {
+                if (!usable && q.remove(entry)) {
                     entry.session.close();
                 }
             }
@@ -963,9 +998,15 @@ public final class ColgramTelegramWsBridge {
     }
 
     static boolean hasPrewarmed(int dcId, boolean media, boolean wantProtected) {
+        return hasPrewarmed(dcId, media, wantProtected, false);
+    }
+
+    static boolean hasPrewarmed(int dcId, boolean media, boolean wantProtected,
+                                boolean allowUnprotectedFallback) {
         int norm = Obfuscated2FrameSplitter.normalizeDcId(dcId);
         if (norm < 1 || norm > 5) return false;
-        return PREWARMED_POOL.hasUsable(norm, media, wantProtected, System.currentTimeMillis());
+        return PREWARMED_POOL.hasUsable(norm, media, wantProtected, allowUnprotectedFallback,
+                System.currentTimeMillis());
     }
 
     public static WsSession takePrewarmed(int normDc, boolean media) {
@@ -974,19 +1015,26 @@ public final class ColgramTelegramWsBridge {
     }
 
     static WsSession takePrewarmed(int normDc, boolean media, boolean wantProtected) {
+        WsSession hit = takePrewarmed(normDc, media, wantProtected, false);
+        if (hit != null) {
+            hit.fromPrewarm = true;
+        }
+        return hit;
+    }
+
+    static WsSession takePrewarmed(int normDc, boolean media, boolean wantProtected,
+                                   boolean allowUnprotectedFallback) {
         int norm = Obfuscated2FrameSplitter.normalizeDcId(normDc);
         if (norm < 1 || norm > 5) return null;
         long now = System.currentTimeMillis();
-        WsSession hit = PREWARMED_POOL.take(norm, media, wantProtected, now);
+        WsSession hit = PREWARMED_POOL.take(norm, media, wantProtected, allowUnprotectedFallback, now);
         if (hit != null) {
             hit.fromPrewarm = true;
-            if (cellularNetwork) {
-                if (hit.rawSocket instanceof ColgramNativeDesync.NativeSocket) {
-                    applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.rawSocket);
-                }
-                if (hit.socket instanceof ColgramNativeDesync.NativeSocket) {
-                    applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.socket);
-                }
+            if (hit.rawSocket instanceof ColgramNativeDesync.NativeSocket) {
+                applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.rawSocket);
+            }
+            if (hit.socket instanceof ColgramNativeDesync.NativeSocket) {
+                applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.socket);
             }
             if (effectivePrewarmCapFor(norm, media) > 0
                     && (!cellularNetwork || ColgramDpiBypass.isActiveCellularKeepaliveMode())) {
@@ -1054,7 +1102,7 @@ public final class ColgramTelegramWsBridge {
                         }
                         try {
                             long deadlineMs = System.currentTimeMillis() + Math.min(2000L, maxDialWallMs());
-                            session = dialFreshInternal(normDc, media, protector, fdProtector, deadlineMs, true);
+                            session = dialFreshInternal(normDc, media, protector, fdProtector, deadlineMs, true, wantProtected);
                         } finally {
                             dialSlotsByDc[bucket].release();
                         }
@@ -1181,12 +1229,20 @@ public final class ColgramTelegramWsBridge {
                                           ColgramDohResolver.SocketProtector protector,
                                           ColgramNativeDesync.FdProtector fdProtector,
                                           boolean preferMediaEdge) {
+        return dialProtected(destHost, destPort, protector, fdProtector, preferMediaEdge, false);
+    }
+
+    public static WsSession dialProtected(String destHost, int destPort,
+                                          ColgramDohResolver.SocketProtector protector,
+                                          ColgramNativeDesync.FdProtector fdProtector,
+                                          boolean preferMediaEdge,
+                                          boolean selfExcludedSoftFallback) {
         if (destPort != 443 && destPort != 80 && destPort != 5222) return null;
         int signedDc = ColgramTelegramDcAddresses.signedDcIdFor(destHost);
         if (signedDc == 0) return null;
         int normDc = Math.abs(signedDc);
         boolean media = preferMediaEdge || signedDc < 0;
-        return dialDcInternal(normDc, media, protector, fdProtector, true);
+        return dialDcInternal(normDc, media, protector, fdProtector, true, selfExcludedSoftFallback);
     }
 
     @FunctionalInterface
@@ -1201,6 +1257,13 @@ public final class ColgramTelegramWsBridge {
     public static WsSession dialFreshForDc(int signedDc,
                                            ColgramDohResolver.SocketProtector protector,
                                            ColgramNativeDesync.FdProtector fdProtector) {
+        return dialFreshForDc(signedDc, protector, fdProtector, false);
+    }
+
+    public static WsSession dialFreshForDc(int signedDc,
+                                           ColgramDohResolver.SocketProtector protector,
+                                           ColgramNativeDesync.FdProtector fdProtector,
+                                           boolean selfExcludedSoftFallback) {
         FreshDcDialer override = dialFreshOverrideForTest;
         if (override != null) {
             return override.dial(signedDc, protector, fdProtector);
@@ -1208,13 +1271,21 @@ public final class ColgramTelegramWsBridge {
         int normDc = Obfuscated2FrameSplitter.normalizeDcId(signedDc);
         if (normDc < 1 || normDc > 5) return null;
         boolean media = Obfuscated2FrameSplitter.isMediaDcId(signedDc);
-        return dialDcInternal(normDc, media, protector, fdProtector, false);
+        return dialDcInternal(normDc, media, protector, fdProtector, false, selfExcludedSoftFallback);
     }
 
     private static WsSession dialDcInternal(int normDc, boolean media,
                                             ColgramDohResolver.SocketProtector protector,
                                             ColgramNativeDesync.FdProtector fdProtector,
                                             boolean allowPrewarm) {
+        return dialDcInternal(normDc, media, protector, fdProtector, allowPrewarm, false);
+    }
+
+    private static WsSession dialDcInternal(int normDc, boolean media,
+                                            ColgramDohResolver.SocketProtector protector,
+                                            ColgramNativeDesync.FdProtector fdProtector,
+                                            boolean allowPrewarm,
+                                            boolean selfExcludedSoftFallback) {
         int bucket = bucketFor(normDc, media);
         long now = System.currentTimeMillis();
         if (now < cooldownUntilByDc.get(bucket)) return null;
@@ -1231,7 +1302,7 @@ public final class ColgramTelegramWsBridge {
         if (allowPrewarm) {
             boolean wantProtected = (protector != null || fdProtector != null
                     || ColgramDpiBypass.activeSystemDpiVpn() != null);
-            WsSession prewarmed = takePrewarmed(normDc, media, wantProtected);
+            WsSession prewarmed = takePrewarmed(normDc, media, wantProtected, selfExcludedSoftFallback);
             if (prewarmed != null) {
                 workedOnNetwork = true;
                 lastWorkingEdgeLabel = prewarmed.sniHost + "@" + prewarmed.edgeIp;
@@ -1259,7 +1330,7 @@ public final class ColgramTelegramWsBridge {
             now = System.currentTimeMillis();
             if (now < cooldownUntilByDc.get(bucket)) return null;
             long deadlineMs = now + maxDialWallMs();
-            WsSession dialed = dialFreshInternal(normDc, media, protector, fdProtector, deadlineMs, false);
+            WsSession dialed = dialFreshInternal(normDc, media, protector, fdProtector, deadlineMs, false, selfExcludedSoftFallback);
             if (dialed != null) {
                 replenishPrewarmedAsync(normDc, media);
             }
@@ -1359,7 +1430,8 @@ public final class ColgramTelegramWsBridge {
     private static WsSession dialFreshInternal(int normDc, boolean media,
                                                ColgramDohResolver.SocketProtector protector,
                                                ColgramNativeDesync.FdProtector fdProtector,
-                                               long deadlineMs, boolean forPrewarm) {
+                                               long deadlineMs, boolean forPrewarm,
+                                               boolean softProtectFallback) {
         boolean canNative = ColgramNativeDesync.isAvailable() && (protector == null || fdProtector != null);
         int bucket = bucketFor(normDc, media);
 
@@ -1386,7 +1458,7 @@ public final class ColgramTelegramWsBridge {
             long dc135Budget = Math.min(cellularNetwork ? 2200L : 1700L, remDc135);
             WsSession dc135Winner = raceHandshakeModes(
                     topCands, normDc, media, dc135Modes, dc135DelaysMs,
-                    protector, fdProtector, dc135Budget, forPrewarm);
+                    protector, fdProtector, dc135Budget, forPrewarm, softProtectFallback);
             if (dc135Winner != null) {
                 dc135DeadUntil.set(bucket, 0L);
                 dc135DeadStreak.set(bucket, 0);
@@ -1414,7 +1486,7 @@ public final class ColgramTelegramWsBridge {
                 long coldBudget = Math.min(cellularNetwork ? 2600L : 2000L, remBudget);
                 WsSession coldWinner = raceHandshakeModes(
                         coldCandidates, normDc, media, coldModes, coldDelaysMs,
-                        protector, fdProtector, coldBudget, forPrewarm);
+                        protector, fdProtector, coldBudget, forPrewarm, softProtectFallback);
                 if (coldWinner != null) {
                     return coldWinner;
                 }
@@ -1432,7 +1504,7 @@ public final class ColgramTelegramWsBridge {
             if (!canNative && isNativeFragMode(primaryMode)) {
                 primaryMode = FRAG_TLS_RECORD_SNI;
             }
-            DialedTcp tcp = connectEdgeRace(candidates, protector, fdProtector, primaryMode);
+            DialedTcp tcp = connectEdgeRace(candidates, protector, fdProtector, primaryMode, softProtectFallback);
             if (tcp == null) break;
             triedIps.add(tcp.endpoint.ip);
 
@@ -1454,7 +1526,7 @@ public final class ColgramTelegramWsBridge {
                             || System.currentTimeMillis() + 800L >= deadlineMs) break;
                     altTried++;
                     DialedTcp altTcp = connectEdgeRace(
-                            Collections.singletonList(tcp.endpoint), protector, fdProtector, altMode);
+                            Collections.singletonList(tcp.endpoint), protector, fdProtector, altMode, softProtectFallback);
                     if (altTcp == null) break;
                     HandshakeResult altRes = tryHandshake(altTcp, normDc, media, altMode, forPrewarm);
                     if (altRes.session != null) {
@@ -1511,7 +1583,8 @@ public final class ColgramTelegramWsBridge {
                                                 final ColgramDohResolver.SocketProtector protector,
                                                 final ColgramNativeDesync.FdProtector fdProtector,
                                                 final long budgetMs,
-                                                final boolean forPrewarm) {
+                                                final boolean forPrewarm,
+                                                final boolean softProtectFallback) {
         final Object winnerLock = new Object();
         final AtomicReference<WsSession> winner = new AtomicReference<>();
         final boolean[] timedOut = new boolean[]{false};
@@ -1531,7 +1604,7 @@ public final class ColgramTelegramWsBridge {
                     try {
                         if (delay > 0L) Thread.sleep(delay);
                         if (done.get()) return;
-                        DialedTcp tcp = connectEdgeRace(candidates, protector, fdProtector, mode);
+                        DialedTcp tcp = connectEdgeRace(candidates, protector, fdProtector, mode, softProtectFallback);
                         if (tcp == null) {
                             return;
                         }
@@ -2324,20 +2397,24 @@ public final class ColgramTelegramWsBridge {
         if (s == null) return;
         try { s.setTcpNoDelay(true); } catch (Throwable ignored) {}
         try { s.setKeepAlive(true); } catch (Throwable ignored) {}
-        if (applyCellularKeepalive && cellularNetwork && s instanceof ColgramNativeDesync.NativeSocket) {
+        if (applyCellularKeepalive && s instanceof ColgramNativeDesync.NativeSocket) {
             applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) s);
         }
     }
 
     static void applyAdaptiveWsKeepalive(ColgramNativeDesync.NativeSocket ns) {
-        if (ns == null || !cellularNetwork) return;
+        if (ns == null) return;
+        if (!cellularNetwork) {
+            ns.setKeepalive(45, 15, 3, 45_000);
+            return;
+        }
         int mode = ColgramDpiBypass.cellularKeepaliveMode(false);
         if (mode == ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE) {
-            ns.setKeepalive(60, 15, 4, 60_000);
+            ns.setKeepalive(45, 15, 4, 60_000);
         } else if (mode == ColgramDpiBypass.KEEPALIVE_MODE_DOZE) {
-            ns.setKeepalive(150, 30, 3, 45_000);
+            ns.setKeepalive(55, 15, 3, 45_000);
         } else {
-            ns.setKeepalive(120, 30, 3, 45_000);
+            ns.setKeepalive(40, 10, 3, 35_000);
         }
     }
 
@@ -2986,7 +3063,8 @@ public final class ColgramTelegramWsBridge {
                                              final ColgramDohResolver.SocketProtector protector,
                                              final ColgramNativeDesync.FdProtector fdProtector,
                                              final int fragMode,
-                                             final int attemptTimeoutMs) {
+                                             final int attemptTimeoutMs,
+                                             final boolean softProtectFallback) {
         if (candidates.isEmpty()) return null;
         boolean isProtected = (protector != null || fdProtector != null
                 || ColgramDpiBypass.activeSystemDpiVpn() != null);
@@ -3033,13 +3111,40 @@ public final class ColgramTelegramWsBridge {
                         if (delay > 0L) Thread.sleep(delay);
                         if (done.get()) return;
                         if (useNativeSocket) {
-                            sock = ColgramNativeDesync.connect(
-                                    ep.ip, 443, attemptTimeoutMs, mssClamp, windowClamp, fdProtector);
+                            try {
+                                sock = ColgramNativeDesync.connect(
+                                        ep.ip, 443, attemptTimeoutMs, mssClamp, windowClamp, fdProtector);
+                            } catch (Throwable nativeErr) {
+                                if (softProtectFallback && fdProtector != null && !done.get()) {
+                                    Log.w(TAG, "WS protected native connect failed on self-excluded app for "
+                                            + ep.ip + " (" + nativeErr.getClass().getSimpleName()
+                                            + "); retrying unprotected native/Java socket");
+                                    try {
+                                        sock = ColgramNativeDesync.connect(
+                                                ep.ip, 443, attemptTimeoutMs, mssClamp, windowClamp, null);
+                                    } catch (Throwable unprotErr) {
+                                        if (done.get()) return;
+                                        Socket j = new Socket();
+                                        j.setTcpNoDelay(true);
+                                        if (protector != null && !protector.protect(j)) {
+                                            Log.w(TAG, "WS Java socket protect returned false on self-excluded app; continuing unprotected");
+                                        }
+                                        ColgramDpiBypass.connectTracked(
+                                                j, new InetSocketAddress(ep.ip, 443), attemptTimeoutMs);
+                                        sock = j;
+                                    }
+                                } else {
+                                    throw nativeErr;
+                                }
+                            }
                         } else {
                             sock = new Socket();
                             sock.setTcpNoDelay(true);
                             if (protector != null && !protector.protect(sock)) {
-                                return;
+                                if (!softProtectFallback) {
+                                    return;
+                                }
+                                Log.w(TAG, "WS Java socket protect returned false on self-excluded app; continuing unprotected");
                             }
                             ColgramDpiBypass.connectTracked(sock, new InetSocketAddress(ep.ip, 443), attemptTimeoutMs);
                         }
@@ -3095,7 +3200,16 @@ public final class ColgramTelegramWsBridge {
                                              final ColgramDohResolver.SocketProtector protector,
                                              final ColgramNativeDesync.FdProtector fdProtector,
                                              final int fragMode) {
-        return connectEdgeRace(candidates, protector, fdProtector, fragMode, connectAttemptTimeoutMs());
+        return connectEdgeRace(candidates, protector, fdProtector, fragMode, connectAttemptTimeoutMs(), false);
+    }
+
+    private static DialedTcp connectEdgeRace(List<EdgeEndpoint> candidates,
+                                             final ColgramDohResolver.SocketProtector protector,
+                                             final ColgramNativeDesync.FdProtector fdProtector,
+                                             final int fragMode,
+                                             final boolean softProtectFallback) {
+        return connectEdgeRace(candidates, protector, fdProtector, fragMode,
+                connectAttemptTimeoutMs(), softProtectFallback);
     }
 
     private static boolean upgradeWebSocket(InputStream in, OutputStream out, String host)

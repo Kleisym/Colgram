@@ -1120,16 +1120,16 @@ public class ColgramPluginsActivity extends BaseFragment {
                         s.setTextAndValue("Новый плагин", "код вручную", divider);
                     } else if (row.kind == Row.KIND_INSTALL_URL) {
                         ColgramMenuChrome.applySettingIcon(s, R.drawable.msg_link, ColgramMenuChrome.COLOR_BLUE);
-                        s.setTextAndValue("Установить по ссылке", "URL .py / .plugin", divider);
+                        s.setTextAndValue("Установить по ссылке", ".py / URL", divider);
                     } else if (row.kind == Row.KIND_INSTALL_FILE) {
                         ColgramMenuChrome.applySettingIcon(s, R.drawable.msg_folders, ColgramMenuChrome.COLOR_AMBER);
-                        s.setTextAndValue("Установить из файла", "выбрать .py", divider);
+                        s.setTextAndValue("Установить из файла", ".py", divider);
                     } else if (row.kind == Row.KIND_OPEN_BROADCASTER) {
                         ColgramMenuChrome.applySettingIcon(s, R.drawable.msg_send, ColgramMenuChrome.COLOR_BLUE);
-                        s.setTextAndValue("Рассыльщик по папкам", "папки, фильтры, !инструкция", divider);
+                        s.setTextAndValue("Рассыльщик по папкам", "Открыть", divider);
                     } else if (row.kind == Row.KIND_REFRESH_CATALOG) {
                         ColgramMenuChrome.applySettingIcon(s, R.drawable.msg_retry, ColgramMenuChrome.COLOR_VIOLET);
-                        s.setTextAndValue("Обновить каталог", catalogLoading ? "загрузка…" : "проверить GitHub", false);
+                        s.setTextAndValue("Обновить каталог", catalogLoading ? "…" : "GitHub", false);
                     }
                     break;
                 }

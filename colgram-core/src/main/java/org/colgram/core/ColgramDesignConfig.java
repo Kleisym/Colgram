@@ -68,6 +68,7 @@ public final class ColgramDesignConfig {
     private static final String KEY_KOLITI_AVATAR_PATH = "koliti_avatar_path";
     private static final String KEY_KOLITI_CUSTOM_NAME = "koliti_custom_name";
     private static final String KEY_HIDE_DIVIDERS = "hide_dividers";
+    private static final String KEY_MENU_EFFECTS_ENABLED = "menu_effects_enabled";
     private static final String KEY_SMART_COLOR_CONTRAST = "smart_color_contrast";
     private static final String KEY_DOWNLOAD_SPEED_BOOST = "download_speed_boost";
 
@@ -90,6 +91,7 @@ public final class ColgramDesignConfig {
     private static volatile String kolitiAvatarPath = "";
     private static volatile String kolitiCustomName = "";
     private static volatile boolean hideDividers = false;
+    private static volatile boolean menuEffectsEnabled = true;
     private static volatile boolean smartColorContrastEnabled = true;
     private static volatile boolean downloadSpeedBoostEnabled = true;
     private static volatile long revision = 1L;
@@ -118,6 +120,7 @@ public final class ColgramDesignConfig {
         if (kolitiAvatarPath == null) kolitiAvatarPath = "";
         kolitiCustomName = safeTrim(p.getString(KEY_KOLITI_CUSTOM_NAME, ""), 24);
         hideDividers = p.getBoolean(KEY_HIDE_DIVIDERS, false);
+        menuEffectsEnabled = p.getBoolean(KEY_MENU_EFFECTS_ENABLED, true);
         smartColorContrastEnabled = p.getBoolean(KEY_SMART_COLOR_CONTRAST, true);
         downloadSpeedBoostEnabled = p.getBoolean(KEY_DOWNLOAD_SPEED_BOOST, true);
         revision++;
@@ -250,6 +253,37 @@ public final class ColgramDesignConfig {
         revision++;
         SharedPreferences p = prefs;
         if (p != null) p.edit().putBoolean(KEY_HIDE_DIVIDERS, hideDividers).apply();
+    }
+
+    public static boolean isMenuEffectsEnabled() {
+        return menuEffectsEnabled;
+    }
+
+    public static void setMenuEffectsEnabled(boolean enabled) {
+        menuEffectsEnabled = enabled;
+        revision++;
+        SharedPreferences p = prefs;
+        if (p != null) p.edit().putBoolean(KEY_MENU_EFFECTS_ENABLED, menuEffectsEnabled).apply();
+    }
+
+    /** Applies a clean, flat Telegram look with menu waves, glow, sheen, ripple, and accents disabled. */
+    public static void applyCleanTelegramPreset() {
+        menuEffectsEnabled = false;
+        neonIntensity = 0;
+        cardStyle = CARD_STYLE_CLASSIC_FLAT;
+        accentColor = 0;
+        surfacePreset = SURFACE_AUTO;
+        revision++;
+        SharedPreferences p = prefs;
+        if (p != null) {
+            p.edit()
+                    .putBoolean(KEY_MENU_EFFECTS_ENABLED, false)
+                    .putInt(KEY_NEON_INTENSITY, 0)
+                    .putInt(KEY_CARD_STYLE, CARD_STYLE_CLASSIC_FLAT)
+                    .putInt(KEY_ACCENT_COLOR, 0)
+                    .putInt(KEY_SURFACE_PRESET, SURFACE_AUTO)
+                    .apply();
+        }
     }
 
     public static boolean isSmartColorContrastEnabled() {
@@ -412,6 +446,7 @@ public final class ColgramDesignConfig {
         sb.append("  \"neonIntensity\": ").append(neonIntensity).append(",\n");
         sb.append("  \"chatDensity\": ").append(chatDensity).append(",\n");
         sb.append("  \"hideDividers\": ").append(hideDividers).append(",\n");
+        sb.append("  \"menuEffectsEnabled\": ").append(menuEffectsEnabled).append(",\n");
         sb.append("  \"quickBarPlacement\": ").append(quickBarPlacement).append(",\n");
         sb.append("  \"showHeaderShield\": ").append(showHeaderShield).append(",\n");
         sb.append("  \"headerTitle\": \"").append(escapeJson(customHeaderTitle)).append("\",\n");
@@ -444,6 +479,7 @@ public final class ColgramDesignConfig {
             if (kv.containsKey("neonIntensity")) setNeonIntensity(parseIntSafe(kv.get("neonIntensity"), 2));
             if (kv.containsKey("chatDensity")) setChatDensity(parseIntSafe(kv.get("chatDensity"), DENSITY_NORMAL));
             if (kv.containsKey("hideDividers")) setHideDividers("true".equalsIgnoreCase(kv.get("hideDividers")));
+            if (kv.containsKey("menuEffectsEnabled")) setMenuEffectsEnabled(!"false".equalsIgnoreCase(kv.get("menuEffectsEnabled")));
             if (kv.containsKey("quickBarPlacement")) setQuickBarPlacement(parseIntSafe(kv.get("quickBarPlacement"), QUICK_BAR_UNDER_SEARCH));
             if (kv.containsKey("showHeaderShield")) setShowHeaderShield(!"false".equalsIgnoreCase(kv.get("showHeaderShield")));
             if (kv.containsKey("headerTitle")) setCustomHeaderTitle(kv.get("headerTitle"));
@@ -545,6 +581,7 @@ public final class ColgramDesignConfig {
         kolitiAvatarPath = "";
         kolitiCustomName = "";
         hideDividers = false;
+        menuEffectsEnabled = true;
         smartColorContrastEnabled = true;
         downloadSpeedBoostEnabled = true;
         ColgramConfig.setQuickBarEnabled(true);

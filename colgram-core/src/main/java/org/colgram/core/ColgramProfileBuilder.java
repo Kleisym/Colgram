@@ -710,7 +710,9 @@ public final class ColgramProfileBuilder {
                     // Force instant QUIC HTTP/3 -> TCP TLS fallback (crucial for YouTube/Instagram/Discord on TSPU)
                     .put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
                     // Keep private/LAN traffic working cleanly even on Android < 13 where Builder.excludeRoute is unavailable.
-                    .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"));
+                    .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"))
+                    // Route remaining non-53/non-443 generic UDP directly so idle app UDP never pins CallListener SOCKS5 slots.
+                    .put(new JSONObject().put("network", "udp").put("outbound", "direct"));
             JSONArray tunAddrs = new JSONArray().put("172.19.0.1/30");
             JSONArray routeAddrs = new JSONArray().put("0.0.0.0/0");
             if (enableIpv6) {

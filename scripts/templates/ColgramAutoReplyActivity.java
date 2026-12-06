@@ -498,7 +498,7 @@ public class ColgramAutoReplyActivity extends BaseFragment {
                     cell.setTextAndValue("Текст для «Нет на месте»", away, true);
                 } else if (position == previewRow) {
                     ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_search, ColgramMenuChrome.COLOR_TEAL);
-                    cell.setTextAndValue("Проверить шаблон сейчас", "показать превью", false);
+                    cell.setTextAndValue("Проверить шаблон сейчас", "Превью", false);
                 }
             }
         }

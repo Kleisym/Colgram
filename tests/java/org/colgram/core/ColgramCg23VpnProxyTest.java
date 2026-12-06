@@ -220,15 +220,15 @@ public final class ColgramCg23VpnProxyTest {
         Method dpiBudgetMethod = ColgramProxyManager.class.getDeclaredMethod("dpiBypassFeedBudgetMs");
         dpiBudgetMethod.setAccessible(true);
         ColgramDpiBypass.setCellularNetwork(false);
-        check(((Integer) dpiBudgetMethod.invoke(null)) == 5_000,
-                "Wi-Fi DPI bypass feed budget must be capped at 5000ms for fallback headroom");
+        check(((Integer) dpiBudgetMethod.invoke(null)) == 8_500,
+                "Wi-Fi DPI bypass feed budget must be 8500ms so TLS replay ladder finishes cleanly");
         ColgramDpiBypass.setCellularNetwork(true);
-        check(((Integer) dpiBudgetMethod.invoke(null)) == 5_500,
-                "4G DPI bypass feed budget must be capped at 5500ms for fallback headroom");
+        check(((Integer) dpiBudgetMethod.invoke(null)) == 10_000,
+                "4G DPI bypass feed budget must be 10000ms so cellular TLS replay ladder finishes cleanly");
         ColgramDpiBypass.setCellularNetwork(false);
 
-        check(ColgramGuestProxyProbe.DIRECT_FIRST_PROBE_TIMEOUT_MS == 2_500L,
-                "Guest direct first-probe timeout must be tightened to 2500ms before bypass retry");
+        check(ColgramGuestProxyProbe.DIRECT_FIRST_PROBE_TIMEOUT_MS == 3_500L,
+                "Guest direct first-probe timeout must be 3500ms for cold TL_help_getConfig + DH");
 
         ColgramProxyManager.ProxyItem mt = new ColgramProxyManager.ProxyItem("1.2.3.4", 443, "ee00112233", 1);
         mt.reachability = ColgramProxyManager.ProxyItem.Reachability.DIRECT;
@@ -236,24 +236,21 @@ public final class ColgramCg23VpnProxyTest {
         check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
                 "Fresh network epoch should not immediately prefer bypass for DIRECT MTProto");
         ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, false, false);
-        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
-                "Single direct failure should not trigger bypass-first yet");
-        ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, false, false);
         check(ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
-                "2 consecutive direct MTProto DPI resets must switch subsequent probes to bypass-first");
+                "CG26: >= 1 direct MTProto DPI reset must switch subsequent probes to bypass-first immediately");
         check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch + 1L),
                 "Network epoch change must reset bypass-first preference");
         ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, true, false);
         check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
                 "Direct MTProto success must clear bypass-first preference");
 
-        // CG25 Wave 3: passive background catalog discovery stays active without tunneling via 127.0.0.1:9876
-        check(!ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false),
-                "Passive catalog scan without strict-L3 must skip 127.0.0.1:9876 bypass tunneling");
+        // CG26: both automatic and manual catalog discovery route through dedicated bounded CATALOG_BYPASS_SLOTS lane
+        check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false),
+                "Auto catalog scan must allow local bypass through dedicated bounded lane");
         check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(true, false),
-                "Manual catalog scan must still allow local bypass tunneling");
+                "Manual catalog scan must allow local bypass tunneling");
         check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, true),
-                "Strict-L3 rescue must still allow local bypass tunneling");
+                "Strict-L3 rescue must allow local bypass tunneling");
     }
 
     private static void testVoipCallStatusSeparationFromSystemDpi() {

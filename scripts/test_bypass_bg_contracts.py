@@ -101,7 +101,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("speculativeWsByRawSocket", dpi)
         self.assertIn("public static boolean hasLiveEstablishedMainDcSession()", dpi)
         self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 60_000;", dpi)
-        self.assertIn("wsSession.forcePatchDc = (call == null && !wsEdgeHost && signedDc != 0);", dpi)
+        self.assertIn("wsSession.forcePatchDc = ((call == null || call.systemWide) && !wsEdgeHost && signedDc != 0);", dpi)
 
         close_all = extract_method(dpi, "public static int closeAllActiveSessions()")
         self.assertIn("ColgramTelegramWsBridge.drainPrewarmedPool()", close_all)
@@ -161,7 +161,10 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("PREWARM_TARGET_DCS = {2, -2, 4, -4};", ws)
         self.assertIn("DNS_REFRESH_POOL", ws)
         self.assertIn("buildUniqueEdgeRacePlan(picked)", ws)
-        self.assertIn("ns.setKeepalive(60, 15, 4, 60_000);", ws)
+        self.assertIn("ns.setKeepalive(45, 15, 4, 60_000);", ws)
+        self.assertIn("ns.setKeepalive(40, 10, 3, 35_000);", ws)
+        self.assertIn("ns.setKeepalive(55, 15, 3, 45_000);", ws)
+        self.assertIn("ns.setKeepalive(45, 15, 3, 45_000);", ws)
         self.assertIn("public static Obfuscated2FrameSplitter create(byte[] initBuf, int initLen, int dcId,\n"
                       "                                                      boolean forcePatchDc)", ws)
         self.assertIn("PREWARM_TTL_MS = 75_000L;", ws)
@@ -268,7 +271,8 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("healthCheckTask", stop_bg)
 
         lwatch = extract_method(pm, "private static void ensureLocalWatchSchedulerRunning()")
-        self.assertIn("foreground ? 30L : 900L", lwatch)
+        self.assertIn("computeLocalWatchPeriodSec(foreground, screenOn)", lwatch)
+        self.assertIn('tgnetSoftResume("bg-local-watch")', lwatch)
         self.assertIn("onBackgroundPause()", extract_method(pm, "public static void onAppBackgrounded()"))
         self.assertNotIn("awayMs >= 20_000L", extract_method(pm, "public static void onAppForegrounded()"))
 
