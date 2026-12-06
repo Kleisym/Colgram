@@ -118,6 +118,7 @@ public final class ColgramUiBridge {
                 @Override
                 public void onActivityStarted(Activity activity) {
                     currentActivity = new WeakReference<>(activity);
+                    isForeground = true;
                 }
 
                 @Override
@@ -144,6 +145,7 @@ public final class ColgramUiBridge {
                 @Override
                 public void onActivityStopped(Activity activity) {
                     if (isCurrent(activity)) {
+                        isForeground = false;
                         currentActivity = new WeakReference<>(null);
                     }
                 }

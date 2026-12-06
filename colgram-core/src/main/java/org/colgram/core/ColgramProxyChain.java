@@ -814,12 +814,18 @@ public final class ColgramProxyChain {
     }
 
     private static InetSocketAddress resolveEndpoint(String host, int port) {
-        if (ColgramConfig.isDohEnabled() && !ColgramDohResolver.isIpLiteral(host)) {
-            InetAddress resolved = ColgramDohResolver.resolveOrNull(host);
+        if (ColgramDohResolver.isIpLiteral(host)) {
+            return new InetSocketAddress(host, port);
+        }
+        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+        if (sysVpn != null || ColgramConfig.isDohEnabled()) {
+            InetAddress resolved = (sysVpn != null)
+                    ? ColgramDohResolver.resolveProtected(host, sysVpn::protect, sysVpn::protect)
+                    : ColgramDohResolver.resolveOrNull(host);
             if (resolved != null) {
                 return new InetSocketAddress(resolved, port);
             }
-            if (ColgramConfig.isStrictProxySecurityEnabled()) {
+            if (sysVpn != null || ColgramConfig.isStrictProxySecurityEnabled()) {
                 return InetSocketAddress.createUnresolved(host, port);
             }
         }

@@ -56,9 +56,9 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
             r"CONNECT_FAILURE_BASE_DELAY_MS\s*=\s*1200L\b",
             r"CONNECT_FAILURE_MAX_DELAY_MS\s*=\s*15000L\b",
             r"FIRST_REPLY_TIMEOUT_MS\s*=\s*750\b",
-            r"CELLULAR_FIRST_REPLY_TIMEOUT_MS\s*=\s*950\b",
+            r"CELLULAR_FIRST_REPLY_TIMEOUT_MS\s*=\s*1800\b",
             r"TELEGRAM_DIAL_BUDGET_MS\s*=\s*1100\b",
-            r"CELLULAR_TELEGRAM_DIAL_BUDGET_MS\s*=\s*1400\b",
+            r"CELLULAR_TELEGRAM_DIAL_BUDGET_MS\s*=\s*2400\b",
             r"FAILS_BEFORE_SWITCH\s*=\s*1\b",
             r"STRATEGY_BACKOFF_MS\s*=\s*3000L\b",
             r"MAX_BACKOFF_SLEEP_MS\s*=\s*300L\b",
@@ -100,7 +100,7 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         self.assertIn("splitter.feedInitAndTailToSession(", ws_pipe)
         self.assertIn("splitter.feedToSession(", ws_pipe)
         self.assertIn("splitter.feedToSession(", ws_after_init)
-        self.assertIn("long wsHeadStartMs = cellularNetwork ? 0L : 25L;", dpi)
+        self.assertIn("long wsHeadStartMs = (rawFailed < 3) ? 150L : (cellularNetwork ? 0L : 25L);", dpi)
         self.assertIn("ColgramSocks5Codec.readFully(in, 2)", dpi)
         self.assertNotIn("WS_C2S_CHUNK", dpi)
 

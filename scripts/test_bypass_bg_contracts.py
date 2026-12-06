@@ -117,7 +117,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("lastTxAtMs", dpi)
         self.assertIn("void setUpstream(", dpi)
         self.assertIn("probeClientClosedQuick(", dpi)
-        self.assertIn("long wsHeadStartMs = cellularNetwork ? 0L : 25L;", dpi)
+        self.assertIn("long wsHeadStartMs = (rawFailed < 3) ? 150L : (cellularNetwork ? 0L : 25L);", dpi)
         self.assertIn("ColgramSocks5Codec.readFully(in, 2)", dpi)
         self.assertIn("RELAY_BUF_POOL_MAX = 24;", dpi)
         self.assertIn("UDP_BUF_POOL_MAX = 4;", dpi)

@@ -1512,5 +1512,54 @@ class Cg21FixLocksTest(unittest.TestCase):
             self.assertNotIn("|| radialProgressView.getAlpha() > 0.05f", la_helper)
 
 
+class Cg22FixLocksTest(unittest.TestCase):
+    """CG22 permanent locks: cellular multi-lane ByeDPI race, system-wide VPN leak plugs, unified UX, zero-nag lifecycle."""
+
+    def test_cg22_unified_bypass_and_zero_nag_locks(self):
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "CELLULAR_FIRST_REPLY_TIMEOUT_MS = 1800;",
+            "CELLULAR_TELEGRAM_DIAL_BUDGET_MS = 2400;",
+            "int minRawFailures = cellularNetwork ? 3 : 1;",
+            "public static String unifiedUserStatus(",
+            "private static final java.util.concurrent.atomic.AtomicBoolean l3AwaitInFlight",
+            "private static volatile long l3AwaitTimedOutEpoch = -1L;",
+            "replayRawMtprotoMultiLane(",
+            "winningRawStrategy = rawOutcome.winningStrategy;",
+            "return systemWide && dualStack;",
+            "buildL3ProbeDcIps(includeIpv6)",
+            "isL3RelayEligibleForRequest(",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "public static void invalidateSystemVpnCache()",
+            "public static void onSystemDpiTransition(final boolean active)",
+            "boolean loopback = isLoopbackHost(host);",
+            "if (!loopback && sysVpn != null && !sysVpn.protect(socket)) return -1;",
+            "if (targetAddr == null && sysVpn == null && !ColgramConfig.isStrictProxySecurityEnabled()) {",
+        ):
+            self.assertIn(sym, pm, sym)
+        self.assertNotIn("private static boolean hasSystemVpn(Context context) {\n        return true;", pm)
+
+        pb = _read(CORE / "ColgramProfileBuilder.java")
+        self.assertIn("computeComplementaryIpv4Routes(String[] excludeCidrs)", pb)
+
+        pg = _read(CORE / "ColgramPowerGuard.java")
+        self.assertIn("public static void offerBatteryExemptionOnce(Context context)", pg)
+
+        bgp = _read(SCRIPTS / "bypass_bg_patches.py")
+        for sym in (
+            "createSniFragmentingFactory(pinnedIp, host, protector)",
+            "DialogsActivity.java suppress MIUI lockscreen prompt on resume",
+            "DialogsActivity.java suppress Android 14 FSI lockscreen prompt on resume",
+            "LaunchActivity.java remove post-launch battery prompt and guard ColgramForegroundService start",
+            '"Универсальный обход Colgram"',
+            "unifiedUserStatus(",
+        ):
+            self.assertIn(sym, bgp, sym)
+
+
 if __name__ == "__main__":
     unittest.main()

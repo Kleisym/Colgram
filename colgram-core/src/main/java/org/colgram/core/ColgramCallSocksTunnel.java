@@ -63,12 +63,14 @@ public final class ColgramCallSocksTunnel {
      */
     public static long startSystemDpi(Context context) throws IOException {
         Context app = requireAvailable(context);
+        ColgramProxyManager.invalidateSystemVpnCache();
         long route = ColgramRouteEpoch.snapshot();
         ColgramDpiBypass.CallListener local = new ColgramDpiBypass.CallListener(true);
         try {
             return launchIfCurrent(route, app, SYSTEM_DPI, local.config(), local::attach, local::close);
         } catch (IOException | RuntimeException failure) {
             local.close();
+            ColgramProxyManager.invalidateSystemVpnCache();
             throw failure;
         }
     }
@@ -93,6 +95,7 @@ public final class ColgramCallSocksTunnel {
 
     public static void stopSystemDpi(Context context) {
         if (context == null) return;
+        ColgramProxyManager.invalidateSystemVpnCache();
         try {
             service(context).getMethod("stopProfile", Context.class, String.class)
                     .invoke(null, context.getApplicationContext(), SYSTEM_DPI);
@@ -207,11 +210,16 @@ public final class ColgramCallSocksTunnel {
         if (context == null) throw new IOException("Нет контекста приложения");
         Context app = context.getApplicationContext();
         if (VpnService.prepare(app) != null) throw new IOException("Нужно разрешение Android на VPN");
-        ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
-        Network network = manager == null ? null : manager.getActiveNetwork();
-        NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
-        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-            throw new IOException("Уже работает другой Android VPN");
+        boolean ownSystemDpi = ColgramDpiBypass.activeSystemDpiVpn() != null
+                || isSystemDpiStartingOrRunning(app)
+                || "stopping".equals(systemDpiStatus(app));
+        if (!ownSystemDpi) {
+            ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
+            Network network = manager == null ? null : manager.getActiveNetwork();
+            NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                throw new IOException("Уже работает другой Android VPN");
+            }
         }
         return app;
     }

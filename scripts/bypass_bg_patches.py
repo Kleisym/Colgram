@@ -1270,11 +1270,50 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         conn_mgr,
         [
+            """                    java.net.InetAddress pinned = org.colgram.core.ColgramDohResolver.resolveOrNull(host);
+                    if (pinned != null) {
+                        String pinnedIp = pinned.getHostAddress();
+                        String file = (url.getFile() == null || url.getFile().isEmpty()) ? "/" : url.getFile();
+                        URL pinnedUrl = new URL("https", pinnedIp, url.getPort() > 0 ? url.getPort() : 443, file);
+                        javax.net.ssl.HttpsURLConnection conn =
+                                (javax.net.ssl.HttpsURLConnection) pinnedUrl.openConnection(java.net.Proxy.NO_PROXY);
+                        conn.setRequestProperty("Host", host);
+                        conn.setSSLSocketFactory(
+                                org.colgram.core.ColgramDohResolver.createSniFragmentingFactory(pinnedIp, host, null));"""
+        ],
+        """                    android.net.VpnService sysVpn = org.colgram.core.ColgramDpiBypass.activeSystemDpiVpn();
+                    org.colgram.core.ColgramDohResolver.SocketProtector protector =
+                            sysVpn != null ? sysVpn::protect : null;
+                    java.net.InetAddress pinned = sysVpn != null
+                            ? org.colgram.core.ColgramDohResolver.resolveProtected(host, protector, sysVpn::protect)
+                            : org.colgram.core.ColgramDohResolver.resolveOrNull(host);
+                    if (pinned != null) {
+                        String pinnedIp = pinned.getHostAddress();
+                        String file = (url.getFile() == null || url.getFile().isEmpty()) ? "/" : url.getFile();
+                        URL pinnedUrl = new URL("https", pinnedIp, url.getPort() > 0 ? url.getPort() : 443, file);
+                        javax.net.ssl.HttpsURLConnection conn =
+                                (javax.net.ssl.HttpsURLConnection) pinnedUrl.openConnection(java.net.Proxy.NO_PROXY);
+                        conn.setRequestProperty("Host", host);
+                        conn.setSSLSocketFactory(
+                                org.colgram.core.ColgramDohResolver.createSniFragmentingFactory(pinnedIp, host, protector));""",
+        "ConnectionsManager.java protect openColgramBypassDnsConnection sockets when system VPN active",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        conn_mgr,
+        [
             """            URLConnection conn = url.openConnection();
-            conn.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");"""
+            conn.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");""",
+            """            if (org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
+                    || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+                throw new java.io.IOException("Direct DNS endpoint blocked under strict privacy policy");
+            }
+            URLConnection conn = url.openConnection();
+            conn.addRequestProperty("User-Agent", org.colgram.core.ColgramPolymorphicStealth.pickBrowserUserAgent());""",
         ],
         """            if (org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
-                    || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+                    || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()
+                    || org.colgram.core.ColgramDpiBypass.activeSystemDpiVpn() != null) {
                 throw new java.io.IOException("Direct DNS endpoint blocked under strict privacy policy");
             }
             URLConnection conn = url.openConnection();
@@ -3762,21 +3801,67 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         launch_act,
         [
             """        if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
+            try {
+                org.colgram.core.ColgramForegroundService.start(this);
+                org.colgram.core.ColgramForegroundService.scheduleDozeKeepalive(this);
+            } catch (Throwable ignored) {}
+            AndroidUtilities.runOnUIThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    org.colgram.core.ColgramPowerGuard.offerBatteryExemptionOnce(LaunchActivity.this);
+                }
+            }, 3000L);
+        }""",
+            """        if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
             org.colgram.core.ColgramForegroundService.start(this);
-            org.colgram.core.ColgramForegroundService.scheduleDozeKeepalive(this);""",
+            org.colgram.core.ColgramForegroundService.scheduleDozeKeepalive(this);
+            AndroidUtilities.runOnUIThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    org.colgram.core.ColgramPowerGuard.offerBatteryExemptionOnce(LaunchActivity.this);
+                }
+            }, 3000L);
+        }""",
+            """        if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
+            org.colgram.core.ColgramForegroundService.start(this);
+            org.colgram.core.ColgramForegroundService.scheduleDozeKeepalive(this);
+        }""",
             """        if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
             try {
                 org.colgram.core.ColgramForegroundService.start(this);
                 org.colgram.core.ColgramForegroundService.scheduleDozeKeepalive(this);
-            } catch (Throwable ignored) {}""",
+            } catch (Throwable ignored) {}
+        }""",
         ],
         """        if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
             try {
                 org.colgram.core.ColgramForegroundService.start(this);
                 org.colgram.core.ColgramForegroundService.scheduleDozeKeepalive(this);
-            } catch (Throwable ignored) {}""",
-        "LaunchActivity.java guard onResume ColgramForegroundService start",
+            } catch (Throwable ignored) {}
+        }""",
+        "LaunchActivity.java remove post-launch battery prompt and guard ColgramForegroundService start",
     )
+
+    dialogs_act = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "DialogsActivity.java"
+    )
+    if os.path.exists(dialogs_act):
+        _patch_eol_variants(
+            eol_patch_fn,
+            dialogs_act,
+            [
+                "        } else if (!onlySelect && folderId == 0 && communityId == 0 && XiaomiUtilities.isMIUI() && !XiaomiUtilities.isCustomPermissionGranted(XiaomiUtilities.OP_SHOW_WHEN_LOCKED)) {"
+            ],
+            "        } else if (false && !onlySelect && folderId == 0 && communityId == 0 && XiaomiUtilities.isMIUI() && !XiaomiUtilities.isCustomPermissionGranted(XiaomiUtilities.OP_SHOW_WHEN_LOCKED)) {",
+            "DialogsActivity.java suppress MIUI lockscreen prompt on resume",
+        )
+        _patch_eol_variants(
+            eol_patch_fn,
+            dialogs_act,
+            [
+                "        } else if (folderId == 0 && communityId == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !notificationManager.canUseFullScreenIntent()) {"
+            ],
+            "        } else if (false && folderId == 0 && communityId == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !notificationManager.canUseFullScreenIntent()) {",
+            "DialogsActivity.java suppress Android 14 FSI lockscreen prompt on resume",
+        )
 
     # 19. ProxyListActivity: await prior VPN teardown before System DPI start, surface redacted failures in status/HUD, and wire colgramDpiRow tap.
     proxy_act = os.path.join(
@@ -3930,19 +4015,199 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         proxy_act,
         [
-            """                    } else if (l3StrictDetected) {
-                        accent = ColgramMenuChrome.COLOR_AMBER;
-                        badgeIcon = R.drawable.outline_shield_plain_24;
-                        pill = "L3 · ПОИСК";
-                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();"""
-        ],
-        """                    } else if (l3StrictDetected) {
+            """                case VIEW_TYPE_COLGRAM_HERO: {
+                    ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
+                    boolean warpUp = org.colgram.core.ColgramConfig.isWarpEnabled()
+                            && org.colgram.core.ColgramWarpTunnel.isConnected();
+                    boolean l3CascadeActive = org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive();
+                    boolean l3StrictDetected = org.colgram.core.ColgramDpiBypass.isStrictL3WhitelistDetected();
+                    boolean wsReady = !l3StrictDetected
+                            && (org.colgram.core.ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork()
+                                    || org.colgram.core.ColgramDpiBypass.bytesFromTarget() > 0);
+                    boolean subUp = colgramSubscription.canDisconnect();
+                    int accent;
+                    int badgeIcon;
+                    String pill;
+                    String subtitle;
+                    if (warpUp) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "WARP";
+                        subtitle = "Cloudflare WARP активен поверх локального слоя";
+                    } else if (subUp) {
+                        accent = ColgramMenuChrome.COLOR_CYAN;
+                        badgeIcon = R.drawable.settings_data;
+                        pill = "VPN";
+                        subtitle = colgramSubscription.statusLine();
+                    } else if (useProxySettings && SharedConfig.currentProxy != null) {
+                        accent = ColgramMenuChrome.COLOR_BLUE;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "ПРОКСИ";
+                        String st = org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+                        subtitle = android.text.TextUtils.isEmpty(st)
+                                ? SharedConfig.currentProxy.settings.getAddress() + ":"
+                                        + SharedConfig.currentProxy.settings.getPort()
+                                : st;
+                    } else if (l3CascadeActive) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "L3 · АКТИВ";
+                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();
+                    } else if (l3StrictDetected) {
                         boolean l3Exhausted = org.colgram.core.ColgramDpiBypass.isL3SearchExhausted();
                         accent = l3Exhausted ? ColgramMenuChrome.COLOR_CRIMSON : ColgramMenuChrome.COLOR_AMBER;
                         badgeIcon = R.drawable.outline_shield_plain_24;
                         pill = l3Exhausted ? "L3 · WARP/VPN" : "L3 · ПОИСК";
-                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();""",
-        "ProxyListActivity.java distinguish exhausted L3 hero pill from searching",
+                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();
+                    } else if (wsReady) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "WSS · ОК";
+                        subtitle = "Локальный обход без сторонних серверов";
+                    } else {
+                        accent = ColgramMenuChrome.COLOR_CRIMSON;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        pill = org.colgram.core.ColgramDpiBypass.isBound() ? "ЛОКАЛЬНЫЙ" : "ОЖИДАНИЕ";
+                        subtitle = colgramDpiStatus();
+                    }
+                    String portChip = org.colgram.core.ColgramDpiBypass.isBound()
+                            ? "127.0.0.1:" + org.colgram.core.ColgramDpiBypass.activePort() : "Сокет выключен";
+                    String dohChip = org.colgram.core.ColgramConfig.isDohEnabled() ? "DoH: ВКЛ" : "DoH: ВЫКЛ";
+                    String secChip = org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
+                            ? "Шифрование: MAX" : "Обычный режим";
+                    hero.bind(badgeIcon, accent, "Colgram • Сеть и обход", subtitle, pill, portChip, dohChip, secChip);
+                    break;
+                }""",
+            """                case VIEW_TYPE_COLGRAM_HERO: {
+                    ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
+                    boolean warpUp = org.colgram.core.ColgramConfig.isWarpEnabled()
+                            && org.colgram.core.ColgramWarpTunnel.isConnected();
+                    boolean l3CascadeActive = org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive();
+                    boolean l3StrictDetected = org.colgram.core.ColgramDpiBypass.isStrictL3WhitelistDetected();
+                    boolean wsReady = !l3StrictDetected
+                            && (org.colgram.core.ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork()
+                                    || org.colgram.core.ColgramDpiBypass.bytesFromTarget() > 0);
+                    boolean subUp = colgramSubscription.canDisconnect();
+                    int accent;
+                    int badgeIcon;
+                    String pill;
+                    String subtitle;
+                    if (warpUp) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "WARP";
+                        subtitle = "Cloudflare WARP активен поверх локального слоя";
+                    } else if (subUp) {
+                        accent = ColgramMenuChrome.COLOR_CYAN;
+                        badgeIcon = R.drawable.settings_data;
+                        pill = "VPN";
+                        subtitle = colgramSubscription.statusLine();
+                    } else if (useProxySettings && SharedConfig.currentProxy != null) {
+                        accent = ColgramMenuChrome.COLOR_BLUE;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "ПРОКСИ";
+                        String st = org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+                        subtitle = android.text.TextUtils.isEmpty(st)
+                                ? SharedConfig.currentProxy.settings.getAddress() + ":"
+                                        + SharedConfig.currentProxy.settings.getPort()
+                                : st;
+                    } else if (l3CascadeActive) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "L3 · АКТИВ";
+                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();
+                    } else if (l3StrictDetected) {
+                        accent = ColgramMenuChrome.COLOR_AMBER;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        pill = "L3 · ПОИСК";
+                        subtitle = org.colgram.core.ColgramDpiBypass.upstreamStatus();
+                    } else if (wsReady) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        pill = "WSS · ОК";
+                        subtitle = "Локальный обход без сторонних серверов";
+                    } else {
+                        accent = ColgramMenuChrome.COLOR_CRIMSON;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        pill = org.colgram.core.ColgramDpiBypass.isBound() ? "ЛОКАЛЬНЫЙ" : "ОЖИДАНИЕ";
+                        subtitle = colgramDpiStatus();
+                    }
+                    String portChip = org.colgram.core.ColgramDpiBypass.isBound()
+                            ? "127.0.0.1:" + org.colgram.core.ColgramDpiBypass.activePort() : "Сокет выключен";
+                    String dohChip = org.colgram.core.ColgramConfig.isDohEnabled() ? "DoH: ВКЛ" : "DoH: ВЫКЛ";
+                    String secChip = org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
+                            ? "Шифрование: MAX" : "Обычный режим";
+                    hero.bind(badgeIcon, accent, "Colgram • Сеть и обход", subtitle, pill, portChip, dohChip, secChip);
+                    break;
+                }""",
+        ],
+        """                case VIEW_TYPE_COLGRAM_HERO: {
+                    ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
+                    boolean warpUp = org.colgram.core.ColgramConfig.isWarpEnabled()
+                            && org.colgram.core.ColgramWarpTunnel.isConnected();
+                    boolean sysWideUp = colgramSystemDpiPending
+                            || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(getContext());
+                    boolean l3CascadeActive = org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive();
+                    boolean l3StrictDetected = org.colgram.core.ColgramDpiBypass.isStrictL3WhitelistDetected();
+                    boolean l3Exhausted = l3StrictDetected && org.colgram.core.ColgramDpiBypass.isL3SearchExhausted();
+                    boolean subUp = colgramSubscription.canDisconnect();
+                    boolean userProxyUp = useProxySettings && SharedConfig.currentProxy != null;
+                    String pill = org.colgram.core.ColgramDpiBypass.unifiedUserStatus(
+                            sysWideUp, subUp, warpUp, userProxyUp);
+                    int accent;
+                    int badgeIcon;
+                    String subtitle;
+                    if (warpUp) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = "Cloudflare WARP активен поверх локального слоя";
+                    } else if (subUp) {
+                        accent = ColgramMenuChrome.COLOR_CYAN;
+                        badgeIcon = R.drawable.settings_data;
+                        subtitle = colgramSubscription.statusLine();
+                    } else if (userProxyUp) {
+                        accent = ColgramMenuChrome.COLOR_BLUE;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        String st = org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+                        subtitle = android.text.TextUtils.isEmpty(st)
+                                ? SharedConfig.currentProxy.settings.getAddress() + ":"
+                                        + SharedConfig.currentProxy.settings.getPort()
+                                : st;
+                    } else if (sysWideUp) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = colgramSystemDpiStatus();
+                    } else if (l3CascadeActive) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = "Резервный канал обхода активен";
+                    } else if (l3Exhausted) {
+                        accent = ColgramMenuChrome.COLOR_CRIMSON;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        subtitle = "Оператор блокирует прямое подключение · включите WARP или VPN";
+                    } else if (l3StrictDetected) {
+                        accent = ColgramMenuChrome.COLOR_AMBER;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        subtitle = "Подбираем резервный маршрут подключения…";
+                    } else if ("АКТИВЕН".equals(pill)) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = "Локальный обход без сторонних серверов";
+                    } else {
+                        accent = org.colgram.core.ColgramDpiBypass.isBound()
+                                ? ColgramMenuChrome.COLOR_AMBER : ColgramMenuChrome.COLOR_CRIMSON;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        subtitle = colgramDpiStatus();
+                    }
+                    String portChip = org.colgram.core.ColgramDpiBypass.isBound()
+                            ? "127.0.0.1:" + org.colgram.core.ColgramDpiBypass.activePort() : "Сокет выключен";
+                    String dohChip = org.colgram.core.ColgramConfig.isDohEnabled() ? "DoH: ВКЛ" : "DoH: ВЫКЛ";
+                    String secChip = org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
+                            ? "Шифрование: MAX" : "Обычный режим";
+                    hero.bind(badgeIcon, accent, "Универсальный обход Colgram", subtitle, pill, portChip, dohChip, secChip);
+                    break;
+                }""",
+        "ProxyListActivity.java unify hero card with plain Russian status",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -4149,7 +4414,92 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         }
         listAdapter.notifyItemChanged(position);
-    }"""
+    }""",
+            """    private boolean colgramRemoteProxyEnabled() {
+        if (org.colgram.core.ColgramProxyManager.isDcRemapActive()) return false;
+        org.colgram.core.ColgramProxyManager.ProxyItem active = org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
+        return active == null ? org.colgram.core.ColgramProxyManager.isProxyEnabled(getContext()) : !active.isLocalDpi();
+    }
+
+    private String colgramUseProxySubtitle() {
+        boolean remoteOn = colgramRemoteProxyEnabled();
+        boolean pending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        if (!remoteOn && !pending) {
+            if (org.colgram.core.ColgramConfig.isWarpEnabled()) {
+                return ColgramSubscriptionControls.label(
+                        "Выключен · трафик через Cloudflare WARP",
+                        "Off · routed via Cloudflare WARP");
+            }
+            if (colgramSystemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())) {
+                return ColgramSubscriptionControls.label(
+                        "Выключен · активен системный DPI-обход",
+                        "Off · System DPI bypass active");
+            }
+        }
+        return org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
+    }
+
+    private void colgramSeedLastRouteState() {
+        colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+        colgramLastProxyStatus = colgramUseProxySubtitle();
+        colgramLastWarpStatus = warpStatusForProxyScreen();
+        colgramLastBackgroundProxyStatus = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
+        colgramLastDpiStatus = colgramDpiStatus();
+        colgramLastSystemDpiStatus = colgramSystemDpiStatus();
+        colgramLastSubscriptionStatus = colgramSubscription.statusLine();
+        colgramLastSubscriptionActive = colgramSubscription.canDisconnect();
+        colgramLastSubscriptionNode = colgramSubscription.nodeLabel();
+    }
+
+    private void colgramRefreshBoundRow(int position) {
+        if (position < 0 || listAdapter == null) return;
+        if (listAdapter.getItemViewType(position) == 8) return;
+        if (listView != null) {
+            RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);
+            if (holder != null) {
+                if (holder.itemView instanceof ColgramUiKit.LiveTelemetryCardView) {
+                    return;
+                }
+                if (holder.itemView instanceof TextCheckCell) {
+                    TextCheckCell checkCell = (TextCheckCell) holder.itemView;
+                    if (useProxyRow == position) {
+                        boolean wantChecked = useProxySettings || org.colgram.core.ColgramProxyManager.isProxySelectionPending();
+                        checkCell.setTextAndValueAndCheck(getString(R.string.UseProxySettings),
+                                colgramUseProxySubtitle(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                    if (warpRow == position) {
+                        boolean wantChecked = org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending;
+                        checkCell.setTextAndValueAndCheck("Использовать Cloudflare WARP",
+                                warpStatusForProxyScreen(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != wantChecked) {
+                            checkCell.setChecked(wantChecked);
+                        }
+                        return;
+                    }
+                    if (colgramSystemDpiRow == position) {
+                        boolean sysActive = colgramSystemDpiPending
+                                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())
+                                || "starting".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(getContext()));
+                        checkCell.setTextAndValueAndCheck("Обход для всех приложений",
+                                colgramSystemDpiStatus(), checkCell.isChecked(), true, false);
+                        if (checkCell.isChecked() != sysActive) {
+                            checkCell.setChecked(sysActive);
+                        }
+                        return;
+                    }
+                }
+                listAdapter.onBindViewHolder(holder, position);
+                holder.itemView.requestLayout();
+                return;
+            }
+        }
+        listAdapter.notifyItemChanged(position);
+    }""",
         ],
         """    private boolean colgramRemoteProxyEnabled() {
         if (org.colgram.core.ColgramProxyManager.isDcRemapActive()) return false;
@@ -4166,7 +4516,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         "Выключен · трафик через Cloudflare WARP",
                         "Off · routed via Cloudflare WARP");
             }
-            if (colgramSystemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiRunning(getContext())) {
+            if (colgramSystemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(getContext())) {
                 return ColgramSubscriptionControls.label(
                         "Выключен · активен системный DPI-обход",
                         "Off · System DPI bypass active");
@@ -4258,9 +4608,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         });
         details.setPositiveButton(ColgramSubscriptionControls.label("Закрыть", "Close"), null);
         showDialog(details.create());
-    }"""
-        ],
-        """    private void colgramShowSourceDiagnostics() {
+    }""",
+            """    private void colgramShowSourceDiagnostics() {
         if (getParentActivity() == null) return;
         ColgramUiKit.showInfoSheet(
                 getParentActivity(),
@@ -4282,6 +4631,43 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 null,
                 true
         );
+    }""",
+        ],
+        """    private void colgramShowSourceDiagnostics() {
+        if (getParentActivity() == null) return;
+        ColgramUiKit.showInfoSheet(
+                getParentActivity(),
+                getResourceProvider(),
+                org.telegram.messenger.R.drawable.msg_online,
+                ColgramSubscriptionControls.label("Источники прокси", "Proxy Sources"),
+                org.colgram.core.ColgramProxyManager.getSourceDiagnostics()
+                        + "\\n\\nТранспорт: " + colgramDiagnosticPill()
+                        + " · " + org.colgram.core.ColgramDpiBypass.upstreamStatus(),
+                ColgramSubscriptionControls.label("Найти ещё прокси", "Find more proxies"),
+                () -> {
+                    org.colgram.core.ColgramProxyManager.checkPoolNow();
+                    ColgramUiKit.showNotice(
+                            this,
+                            org.telegram.messenger.R.drawable.msg_search,
+                            ColgramSubscriptionControls.label("Ищем и проверяем рабочие прокси...", "Scanning for working proxies..."),
+                            false
+                    );
+                },
+                ColgramSubscriptionControls.label("Закрыть", "Close"),
+                null,
+                true
+        );
+    }
+
+    private String colgramDiagnosticPill() {
+        if (org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive()) {
+            return "L3 · АКТИВ";
+        }
+        if (org.colgram.core.ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+            boolean l3Exhausted = org.colgram.core.ColgramDpiBypass.isL3SearchExhausted();
+            return l3Exhausted ? "L3 · WARP/VPN" : "L3 · ПОИСК";
+        }
+        return org.colgram.core.ColgramDpiBypass.isBound() ? "ЛОКАЛЬНЫЙ" : "ОЖИДАНИЕ";
     }""",
         "ProxyListActivity.java migrate colgramShowSourceDiagnostics to ColgramUiKit.showInfoSheet",
     )

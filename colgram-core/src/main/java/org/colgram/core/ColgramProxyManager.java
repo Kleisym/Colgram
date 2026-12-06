@@ -692,7 +692,7 @@ public class ColgramProxyManager {
             return true;
         }
         String st = ColgramCallSocksTunnel.systemDpiStatus(appContext);
-        return "starting".equals(st) || "running".equals(st);
+        return "starting".equals(st) || "running".equals(st) || "stopping".equals(st);
     }
 
     private static boolean isMeteredWifiHotspot(android.net.NetworkCapabilities caps) {
@@ -1811,6 +1811,43 @@ public class ColgramProxyManager {
         switchToNextProxy(true);
     }
 
+    /** Invalidates cached own-vs-third-party VPN classification across lifecycle transitions. */
+    public static void invalidateSystemVpnCache() {
+        lastSystemVpnCheckedAtMs = 0L;
+        lastSystemVpnResult = false;
+        ColgramDpiBypass.invalidateOverlayVpnCache();
+    }
+
+    /**
+     * Atomically flushes pre-TUN / stale sockets and nudges tgnet reconnect when System-DPI
+     * attaches or detaches so pre-existing loopback connections never stall on blackholed sockets.
+     */
+    public static void onSystemDpiTransition(final boolean active) {
+        invalidateSystemVpnCache();
+        ColgramDpiBypass.closeAllActiveSessions();
+        ColgramTelegramWsBridge.drainPrewarmedPool();
+        ColgramDohResolver.clearConnectionPool();
+        ColgramCallUdpRelay.onNetworkChanged();
+        ColgramDpiBypass.invalidateOverlayVpnCache();
+        ColgramDpiBypass.resetL3WhitelistCache();
+        ColgramDpiBypass.clearTransientCooldowns();
+        executor.execute(() -> {
+            tgnetSoftResume("system-dpi-transition");
+            if (active) {
+                try {
+                    Thread.sleep(1_500L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (!isTelegramConnected()) {
+                    lastForceReconnectAtMs = 0L;
+                    tgnetForceReconnect("system-dpi-transition");
+                }
+            }
+        });
+    }
+
     public static boolean hasExternalSystemVpn(Context context) {
         return hasSystemVpn(context);
     }
@@ -1825,11 +1862,13 @@ public class ColgramProxyManager {
     private static boolean hasSystemVpn(Context context) {
         if (context == null) return false;
         try {
-            // Exclude Colgram's own whole-device local DPI TUN (colgram-system-dpi) so watchdog
-            // and listener health checks remain active while whole-device DPI bypass is ON.
+            // Exclude Colgram's own whole-device local DPI TUN (colgram-system-dpi) across
+            // starting/running/stopping states so watchdog and listener checks stay active.
             if (ColgramDpiBypass.activeSystemDpiVpn() != null
-                    || ColgramCallSocksTunnel.isSystemDpiRunning(context)) {
+                    || ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(context)
+                    || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(context))) {
                 lastSystemVpnResult = false;
+                lastSystemVpnCheckedAtMs = 0L;
                 return false;
             }
             long nowMs = safeClockMs();
@@ -5377,10 +5416,12 @@ public static void reportProxyFailure() {
             if (sysVpn != null && !sysVpn.protect(socket)) return -1;
             java.net.InetAddress targetAddr = ColgramDohResolver.isIpLiteral(relay.host)
                     ? java.net.InetAddress.getByName(relay.host)
-                    : (ColgramConfig.isDohEnabled()
-                        ? ColgramDohResolver.resolveOrNull(relay.host)
-                        : java.net.InetAddress.getByName(relay.host));
-            if (targetAddr == null && !ColgramConfig.isStrictProxySecurityEnabled()) {
+                    : (sysVpn != null
+                        ? ColgramDohResolver.resolveProtected(relay.host, sysVpn::protect, sysVpn::protect)
+                        : (ColgramConfig.isDohEnabled()
+                            ? ColgramDohResolver.resolveOrNull(relay.host)
+                            : java.net.InetAddress.getByName(relay.host)));
+            if (targetAddr == null && sysVpn == null && !ColgramConfig.isStrictProxySecurityEnabled()) {
                 targetAddr = java.net.InetAddress.getByName(relay.host);
             }
             if (targetAddr == null) return -1;
@@ -5444,12 +5485,26 @@ public static void reportProxyFailure() {
     }
 
     private static int testProxy(String host, int port, int timeoutMs) {
+        if (host == null || host.isEmpty() || port <= 0) return -1;
         long start = System.currentTimeMillis();
         try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
             socket.setTcpNoDelay(true);
+            boolean loopback = isLoopbackHost(host);
             android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-            if (sysVpn != null && !sysVpn.protect(socket)) return -1;
-            socket.connect(new InetSocketAddress(host, port), timeoutMs);
+            if (!loopback && sysVpn != null && !sysVpn.protect(socket)) return -1;
+            java.net.InetAddress targetAddr = null;
+            if (loopback || ColgramDohResolver.isIpLiteral(host)) {
+                targetAddr = java.net.InetAddress.getByName(host);
+            } else if (sysVpn != null) {
+                targetAddr = ColgramDohResolver.resolveProtected(host, sysVpn::protect, sysVpn::protect);
+            } else if (ColgramConfig.isDohEnabled()) {
+                targetAddr = ColgramDohResolver.resolveOrNull(host);
+            }
+            if (targetAddr == null && sysVpn == null && !ColgramConfig.isStrictProxySecurityEnabled()) {
+                targetAddr = java.net.InetAddress.getByName(host);
+            }
+            if (targetAddr == null) return -1;
+            socket.connect(new InetSocketAddress(targetAddr, port), timeoutMs);
             return (int) (System.currentTimeMillis() - start);
         } catch (Exception e) {
             return -1;
@@ -6671,9 +6726,14 @@ public static void reportProxyFailure() {
         SelectionTcpResult reachable = null;
         java.net.InetAddress firstPublic = null;
         try {
+            android.net.VpnService candidateSysVpn = ColgramDpiBypass.activeSystemDpiVpn();
             java.net.InetAddress[] resolved = ColgramDohResolver.isIpLiteral(candidate.address)
                     ? java.net.InetAddress.getAllByName(candidate.address)
-                    : ColgramDohResolver.resolveOrSystem(candidate.address);
+                    : (candidateSysVpn != null
+                        ? ColgramDohResolver.resolveProtectedAll(
+                            candidate.address, candidateSysVpn::protect, candidateSysVpn::protect,
+                            ColgramDohResolver.hasGlobalRoutableIpv6())
+                        : ColgramDohResolver.resolveOrSystem(candidate.address));
             if (resolved == null) return null;
             int directConnectBudget = ColgramDpiBypass.isCellularNetwork() ? 1_600 : 1_200;
             for (java.net.InetAddress address : resolved) {

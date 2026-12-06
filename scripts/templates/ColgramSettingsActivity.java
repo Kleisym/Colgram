@@ -58,6 +58,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private static final int REQ_WARP_VPN = 9181;
     /** Android's consent for the subscription tunnel, which routes the whole phone. */
     private static final int REQ_SUBSCRIPTION_VPN = 9183;
+    private static final int REQ_SYSTEM_DPI_VPN = 9184;
 
     private RecyclerListView listView;
     private ListAdapter listAdapter;
@@ -112,6 +113,8 @@ public class ColgramSettingsActivity extends BaseFragment {
             new ColgramSubscriptionControls(this, REQ_SUBSCRIPTION_VPN, this::refreshSettings);
     private long waitingWarpConsent = -1L;
     private long warpRouteEpoch = -1L;
+    private boolean waitingSystemDpiConsent;
+    private boolean systemDpiPending;
     private boolean screenVisible;
     private long lastNavTapMs;
     private final Runnable proxyCheckRefreshRunnable = new Runnable() {
@@ -131,6 +134,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             if (!screenVisible) return;
             String state = warpStatusLine() + "|" + ColgramProxyDoctor.getStatusSummary()
                     + "|" + ColgramConfig.isWarpEnabled() + "|" + dpiStatusLine()
+                    + "|" + systemDpiStatusLine() + "|" + systemDpiPending
                     + "|" + ColgramProxyManager.hasActiveRouteForUi()
                     + "|" + ColgramProxyManager.getProxySelectionStatus() + "|" + subscriptionStatusLine()
                     + "|" + isAndroidVpnActive();
@@ -140,7 +144,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     int[] rowsToUpdate = {
                             heroBannerRow, directConnectionRow, publicProxyRow, cloudflareWarpRow,
                             subscriptionRow, subscriptionNodeRow, currentProxyRow,
-                            proxyStatusRow, dpiBypassRow, callsRow, browserRow
+                            proxyStatusRow, dpiBypassRow, systemDpiRow, callsRow, browserRow
                     };
                     if (listView != null) {
                         for (int c = 0; c < listView.getChildCount(); c++) {
@@ -177,6 +181,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int malwareShieldRow;
     private int resourceSectionRow;
     private int dpiBypassRow;
+    private int systemDpiRow;
     private int dohRow;
     private int builtinProxyRow;
     private int proxyBrowserRow;
@@ -238,6 +243,18 @@ public class ColgramSettingsActivity extends BaseFragment {
             }
             return;
         }
+        if (requestCode == REQ_SYSTEM_DPI_VPN) {
+            if (!waitingSystemDpiConsent) return;
+            waitingSystemDpiConsent = false;
+            Context context = getContext();
+            if (resultCode == android.app.Activity.RESULT_OK && context != null) {
+                startSystemDpiFromSettings(context.getApplicationContext());
+            } else {
+                systemDpiPending = false;
+                refreshSettings();
+            }
+            return;
+        }
         if (subscription.onActivityResult(requestCode, resultCode)) return;
         super.onActivityResultFragment(requestCode, resultCode, data);
     }
@@ -291,6 +308,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         callsRow = rowCount++;
         browserRow = rowCount++;
         dpiBypassRow = rowCount++;
+        systemDpiRow = rowCount++;
         dohRow = rowCount++;
         builtinProxyRow = rowCount++;
         proxyBrowserRow = rowCount++;
@@ -747,6 +765,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
+            } else if (position == systemDpiRow) {
+                toggleSystemDpiFromSettings();
             } else if (position == dpiBypassRow) {
                 ColgramProxyManager.recheckBypassListener();
                 if (ColgramDpiBypass.isStrictL3WhitelistDetected()
@@ -1120,7 +1140,11 @@ public class ColgramSettingsActivity extends BaseFragment {
     private void openBatteryAndAutostartSettings() {
         Context ctx = getParentActivity();
         if (ctx == null) return;
-        org.colgram.core.ColgramForegroundService.requestBatteryExemption(ctx);
+        if (android.os.Build.VERSION.SDK_INT >= 23
+                && !org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(ctx)) {
+            org.colgram.core.ColgramForegroundService.requestBatteryExemption(ctx);
+            return;
+        }
         String pkg = ctx.getPackageName();
         android.content.ComponentName[] oemAutostarts = {
                 new android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
@@ -1618,9 +1642,122 @@ public class ColgramSettingsActivity extends BaseFragment {
         return context == null ? "stopped" : subscription.rawStatus();
     }
 
+    private String systemDpiStatusLine() {
+        Context ctx = getContext();
+        String st = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(ctx);
+        if ("running".equals(st)) {
+            return "Активен для всего телефона (SNI-разрез + DoH + QUIC-блок)";
+        }
+        if ("starting".equals(st) || systemDpiPending) {
+            return "Запуск системного локального обхода…";
+        }
+        if ("stopping".equals(st)) {
+            return "Остановка системного локального обхода…";
+        }
+        if ("failed".equals(st)) {
+            String err = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(ctx);
+            return (err != null && !err.isEmpty())
+                    ? ("Ошибка запуска (" + err + ") · нажмите для повтора")
+                    : "Не удалось запустить · нажмите для повтора";
+        }
+        return "YouTube, Discord, браузеры и звонки · без внешнего VPN";
+    }
+
+    private void toggleSystemDpiFromSettings() {
+        Context ctx = getContext();
+        Activity act = getParentActivity();
+        if (ctx == null || act == null) return;
+        Context app = ctx.getApplicationContext();
+        String st = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(app);
+        if ("running".equals(st) || "starting".equals(st) || systemDpiPending) {
+            waitingSystemDpiConsent = false;
+            systemDpiPending = false;
+            ColgramRouteEpoch.next();
+            warpOperations.execute(() -> {
+                org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(app);
+                uiHandler.post(this::refreshSettings);
+            });
+            refreshSettings();
+            return;
+        }
+        if (ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {
+            cancelWarp(app);
+        }
+        stopSubscriptionTunnel(app);
+        ColgramProxyManager.cancelProxySelection();
+        try {
+            Intent prepare = android.net.VpnService.prepare(act);
+            if (prepare != null) {
+                waitingSystemDpiConsent = true;
+                systemDpiPending = true;
+                startActivityForResult(prepare, REQ_SYSTEM_DPI_VPN);
+                refreshSettings();
+            } else {
+                startSystemDpiFromSettings(app);
+            }
+        } catch (Throwable failure) {
+            waitingSystemDpiConsent = false;
+            systemDpiPending = false;
+            ColgramUiKit.showNotice(this, R.drawable.msg_info, "Нет разрешения Android VPN", false);
+            refreshSettings();
+        }
+    }
+
+    private void startSystemDpiFromSettings(Context app) {
+        systemDpiPending = true;
+        ColgramRouteEpoch.next();
+        refreshSettings();
+        warpOperations.execute(() -> {
+            String err = null;
+            try {
+                if (!org.colgram.core.ColgramCallSocksTunnel.awaitStopped(app, 3000L)) {
+                    err = "VPN_TEARDOWN_TIMEOUT";
+                } else {
+                    org.colgram.core.ColgramCallSocksTunnel.startSystemDpi(app);
+                    for (int i = 0; i < 40; i++) {
+                        String curSt = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(app);
+                        if (!"starting".equals(curSt)) {
+                            if ("failed".equals(curSt) || !"running".equals(curSt)) {
+                                String last = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(app);
+                                err = (last != null && !last.isEmpty()) ? last : ("VPN_" + curSt);
+                            }
+                            break;
+                        }
+                        try { Thread.sleep(75L); } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    if (err == null && "starting".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(app))) {
+                        String last = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(app);
+                        if (last != null && !last.isEmpty()) {
+                            err = last;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                String last = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(app);
+                err = (last != null && !last.isEmpty()) ? last : t.getClass().getSimpleName();
+            }
+            final String finalErr = err;
+            uiHandler.post(() -> {
+                systemDpiPending = false;
+                if (finalErr != null && getContext() != null) {
+                    ColgramUiKit.showNotice(ColgramSettingsActivity.this, R.drawable.msg_info, "Локальный обход: " + finalErr, true);
+                }
+                refreshSettings();
+            });
+        });
+    }
+
     private boolean isAndroidVpnActive() {
         Context context = getContext();
         if (context == null) return false;
+        if (ColgramDpiBypass.activeSystemDpiVpn() != null
+                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(context)
+                || "stopping".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(context))) {
+            return false;
+        }
         android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
         android.net.Network active = manager == null ? null : manager.getActiveNetwork();
         android.net.NetworkCapabilities caps = active == null ? null : manager.getNetworkCapabilities(active);
@@ -1760,7 +1897,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    || position == infiniteStorageRow || position == storageCapRow
                    || position == lazyShadowVaultRow || position == malwareShieldRow
                    || position == antiPingBigGroupsRow || position == collapseSpamPingsRow
-                   || position == autoClearMentionsRow || position == dpiBypassRow;
+                   || position == autoClearMentionsRow || position == systemDpiRow || position == dpiBypassRow;
         }
 
         @Override
@@ -1843,11 +1980,19 @@ public class ColgramSettingsActivity extends BaseFragment {
                     org.colgram.core.ColgramSecurityDefender.AuditReport dr =
                             org.colgram.core.ColgramSecurityDefender.getLatestReport();
                     boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
-                    boolean bypassUp = ColgramDpiBypass.isBound();
+                    Context heroCtx = getContext();
+                    boolean sysWideHero = heroCtx != null
+                            && (systemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(heroCtx));
+                    boolean warpHero = ColgramConfig.isWarpEnabled() && org.colgram.core.ColgramWarpTunnel.isConnected();
+                    boolean extVpnHero = isAndroidVpnActive() || "running".equals(subscriptionTunnelStatus(heroCtx));
+                    ColgramProxyManager.ProxyItem activeRoute = ColgramProxyManager.getCurrentActiveProxy();
+                    boolean userProxyHero = heroCtx != null && ColgramProxyManager.isProxyEnabled(heroCtx)
+                            && activeRoute != null && !activeRoute.isLocalDpi();
+                    String unifiedStatus = ColgramDpiBypass.unifiedUserStatus(
+                            sysWideHero, extVpnHero, warpHero, userProxyHero);
                     int accent = maxAnon ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_CRIMSON;
-                    String pill = dr != null ? (dr.scorePercent + "%") : (bypassUp ? "Обход активен" : "");
-                    String sub = "Анти-ТСПУ: " + (org.colgram.core.ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork()
-                            ? "WSS активен" : (bypassUp ? "локальный слой" : "ожидание"))
+                    String pill = dr != null ? (dr.scorePercent + "%") : unifiedStatus;
+                    String sub = "Обход: " + unifiedStatus
                             + " · Сейф: " + (ColgramConfig.isAntiDeleteEnabled() ? "ВКЛ" : "ВЫКЛ");
                     hero.bind(R.drawable.outline_shield_check, accent,
                             "Настройки Colgram", sub, pill,
@@ -2018,6 +2163,13 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndCheck(
                                 "Обход без прокси: звонить на доступный адрес Telegram",
                                 ColgramConfig.isDcRemapEnabled(), false);
+                    } else if (position == systemDpiRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.outline_shield_check);
+                        Context ctx = getContext();
+                        boolean sysActive = systemDpiPending
+                                || (ctx != null && org.colgram.core.ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx));
+                        checkCell.setTextAndValueAndCheck("Обход для всех приложений",
+                                systemDpiStatusLine(), sysActive, true, true);
                     } else if (position == ipv6BypassRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_SLATE, R.drawable.msg_link);
                         checkCell.setTextAndCheck("Обход по IPv6 без прокси",

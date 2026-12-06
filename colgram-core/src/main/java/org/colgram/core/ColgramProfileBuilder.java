@@ -327,6 +327,140 @@ public final class ColgramProfileBuilder {
     }
 
     /**
+     * Computes minimal complementary IPv4 CIDRs covering {@code 0.0.0.0/0} minus the supplied
+     * IPv4 exclusion CIDRs (for Android API &lt; 33 where {@code VpnService.Builder.excludeRoute}
+     * is unavailable).
+     */
+    public static java.util.List<String> computeComplementaryIpv4Routes(String[] excludeCidrs) {
+        return computeComplementaryIpv4Routes(excludeCidrs, null);
+    }
+
+    /**
+     * Computes minimal complementary IPv4 CIDRs covering {@code 0.0.0.0/0} minus {@code excludeCidrs},
+     * while preserving any {@code includeCidrs} (such as the TUN DNS server {@code 172.19.0.2/32} and
+     * TUN subnet {@code 172.19.0.0/30} that fall inside RFC1918 {@code 172.16.0.0/12}).
+     */
+    public static java.util.List<String> computeComplementaryIpv4Routes(
+            String[] excludeCidrs, String[] includeCidrs) {
+        java.util.List<long[]> excluded = new java.util.ArrayList<>();
+        if (excludeCidrs != null) {
+            for (String raw : excludeCidrs) {
+                long[] interval = parseIpv4CidrInterval(raw);
+                if (interval != null) excluded.add(interval);
+            }
+        }
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (excluded.isEmpty()) {
+            out.add("0.0.0.0/0");
+            return out;
+        }
+        excluded.sort((a, b) -> {
+            int cmp = Long.compare(a[0], b[0]);
+            return cmp != 0 ? cmp : Long.compare(a[1], b[1]);
+        });
+        java.util.List<long[]> merged = new java.util.ArrayList<>();
+        for (long[] cur : excluded) {
+            if (merged.isEmpty()) {
+                merged.add(new long[]{cur[0], cur[1]});
+            } else {
+                long[] prev = merged.get(merged.size() - 1);
+                if (cur[0] <= prev[1] + 1L) {
+                    if (cur[1] > prev[1]) prev[1] = cur[1];
+                } else {
+                    merged.add(new long[]{cur[0], cur[1]});
+                }
+            }
+        }
+        if (includeCidrs != null && includeCidrs.length > 0) {
+            for (String rawInc : includeCidrs) {
+                long[] inc = parseIpv4CidrInterval(rawInc);
+                if (inc == null) continue;
+                java.util.List<long[]> nextMerged = new java.util.ArrayList<>(merged.size() + 2);
+                for (long[] blk : merged) {
+                    if (inc[1] < blk[0] || inc[0] > blk[1]) {
+                        nextMerged.add(blk);
+                    } else {
+                        if (inc[0] > blk[0]) {
+                            nextMerged.add(new long[]{blk[0], inc[0] - 1L});
+                        }
+                        if (inc[1] < blk[1]) {
+                            nextMerged.add(new long[]{inc[1] + 1L, blk[1]});
+                        }
+                    }
+                }
+                merged = nextMerged;
+            }
+        }
+        long cursor = 0L;
+        final long maxIp = 0xFFFFFFFFL;
+        for (long[] blk : merged) {
+            if (cursor < blk[0]) {
+                appendIpv4RangeAsCidrs(cursor, blk[0] - 1L, out);
+            }
+            if (blk[1] >= maxIp) {
+                cursor = maxIp + 1L;
+                break;
+            }
+            if (blk[1] + 1L > cursor) {
+                cursor = blk[1] + 1L;
+            }
+        }
+        if (cursor <= maxIp) {
+            appendIpv4RangeAsCidrs(cursor, maxIp, out);
+        }
+        return out;
+    }
+
+    private static long[] parseIpv4CidrInterval(String cidr) {
+        if (cidr == null) return null;
+        String trimmed = cidr.trim();
+        if (trimmed.isEmpty() || trimmed.indexOf(':') >= 0) return null;
+        int slash = trimmed.indexOf('/');
+        String ipPart = slash >= 0 ? trimmed.substring(0, slash).trim() : trimmed;
+        int prefix = 32;
+        if (slash >= 0) {
+            try {
+                prefix = Integer.parseInt(trimmed.substring(slash + 1).trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        if (prefix < 0 || prefix > 32) return null;
+        String[] parts = ipPart.split("\\.", -1);
+        if (parts.length != 4) return null;
+        long ip = 0L;
+        for (String p : parts) {
+            int octet;
+            try {
+                octet = Integer.parseInt(p);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+            if (octet < 0 || octet > 255) return null;
+            ip = (ip << 8) | octet;
+        }
+        long mask = prefix == 0 ? 0L : (0xFFFFFFFFL << (32 - prefix)) & 0xFFFFFFFFL;
+        long start = ip & mask;
+        long end = start | (~mask & 0xFFFFFFFFL);
+        return new long[]{start, end};
+    }
+
+    private static void appendIpv4RangeAsCidrs(long lo, long hi, java.util.List<String> out) {
+        while (lo <= hi) {
+            int maxAlign = (lo == 0L) ? 32 : Long.numberOfTrailingZeros(lo);
+            long span = hi - lo + 1L;
+            int maxSpan = 63 - Long.numberOfLeadingZeros(span);
+            int k = Math.min(maxAlign, maxSpan);
+            int prefix = 32 - k;
+            out.add(((lo >>> 24) & 0xFF) + "." + ((lo >>> 16) & 0xFF) + "."
+                    + ((lo >>> 8) & 0xFF) + "." + (lo & 0xFF) + "/" + prefix);
+            long step = 1L << k;
+            if (lo > 0xFFFFFFFFL - step + 1L) break;
+            lo += step;
+        }
+    }
+
+    /**
      * Whole-device Local DPI Bypass TUN profile with optional local multi-provider DoH DNS proxy
      * and automatic Dual-Stack IPv6 support when the carrier provides globally routable IPv6
      * (punching through IPv4-only mobile whitelists while avoiding dead IPv6 routes on IPv4-only Wi-Fi).

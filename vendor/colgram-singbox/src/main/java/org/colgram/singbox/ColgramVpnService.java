@@ -49,6 +49,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private AutoCloseable localBaseUplink;
     private long generation = -1L;
     private volatile boolean tunEstablished;
+    private volatile boolean tunHasIpv6;
+    private final java.util.concurrent.atomic.AtomicBoolean systemDpiTransitionEnded =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
     private volatile boolean physicalNetworkObserved;
     private volatile long lastPhysicalNetworkHandle = -1L;
     private volatile boolean lastPhysicalCellular;
@@ -283,6 +286,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 throw new FgsStartException();
             }
             publishState("running");
+            if ("colgram-system-dpi".equals(profilePath)) {
+                notifySystemDpiTransitionViaCore(true);
+            }
         } catch (Throwable t) {
             // Engine errors may contain profile configuration (provider secrets).
             String code = classifyStartError(t);
@@ -455,8 +461,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     private void releaseResources() {
+        boolean wasSystemDpi;
         synchronized (resourceLock) {
+            wasSystemDpi = tunEstablished && "colgram-system-dpi".equals(profilePath);
             tunEstablished = false;
+            tunHasIpv6 = false;
             physicalNetworkObserved = false;
             lastPhysicalNetworkHandle = -1L;
             lastPhysicalCellular = false;
@@ -468,22 +477,10 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 try {
                     server.closeService();
                 } catch (Throwable ignored) {
-                    // The engine is already gone; closing again would only throw again.
                 }
-                // closeService() stops the tunnel but does NOT release the Go object behind this
-                // CommandServer. The gomobile binding tracks it with a phantom reference, and the
-                // GoRefQueue finalizer thread calls Seq.destroyRef on it once Java collects it -
-                // by which point the native side has already been torn down, and destroyRef walks
-                // freed memory. That is a segfault with no tombstone and no Java stack: measured on
-                // the device, the next Libbox.checkConfig() call after a start/stop cycle died with
-                // signal 11 in ~24ms where a healthy call takes 1.4s. So the server is closed
-                // explicitly here and the field nulled, and the close is ordered after
-                // closeService() because the service owns the running tunnel first.
                 try {
                     server.close();
                 } catch (Throwable ignored) {
-                    // Already closed, or the engine went away with the process. Either way there is
-                    // nothing left to release.
                 }
                 server = null;
             }
@@ -497,6 +494,10 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 appProfile = null;
             }
             stopForeground(true);
+        }
+        invalidateSystemVpnCachesViaCore();
+        if (wasSystemDpi && systemDpiTransitionEnded.compareAndSet(false, true)) {
+            notifySystemDpiTransitionViaCore(false);
         }
     }
 
@@ -523,6 +524,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     .getMethod("setActiveSystemDpiVpn", android.net.VpnService.class)
                     .invoke(null, (android.net.VpnService) null);
         } catch (Throwable ignored) {}
+        invalidateSystemVpnCachesViaCore();
+        if ("colgram-system-dpi".equals(profilePath)
+                && systemDpiTransitionEnded.compareAndSet(false, true)) {
+            notifySystemDpiTransitionViaCore(false);
+        }
         // The user revoked consent in system settings. Leaving a tunnel running after that would
         // be routing traffic the user has just said no to.
         Log.i(TAG, "consent revoked; taking the tunnel down");
@@ -592,6 +598,61 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             pm.getMethod("onVpnPhysicalNetworkChanged", boolean.class, boolean.class)
                     .invoke(null, cellular, hasNetwork);
         } catch (Throwable ignored) {}
+        if ("colgram-system-dpi".equals(profilePath) && hasNetwork) {
+            syncSystemDpiIpv6State();
+        }
+    }
+
+    private void syncSystemDpiIpv6State() {
+        try {
+            vpnExecutor.execute(() -> {
+                if (server == null || !ownsControl() || !"colgram-system-dpi".equals(profilePath)) return;
+                try {
+                    boolean hasIpv6 = (Boolean) Class.forName("org.colgram.core.ColgramDohResolver")
+                            .getMethod("hasGlobalRoutableIpv6")
+                            .invoke(null);
+                    if (hasIpv6 == tunHasIpv6) {
+                        Class.forName("org.colgram.core.ColgramDpiBypass")
+                                .getMethod("updateSystemDpiIpv6", boolean.class)
+                                .invoke(null, hasIpv6);
+                        return;
+                    }
+                    final String updatedConfig = (String) Class.forName("org.colgram.core.ColgramDpiBypass")
+                            .getMethod("currentSystemDpiConfig", boolean.class)
+                            .invoke(null, hasIpv6);
+                    if (updatedConfig != null && !updatedConfig.isEmpty()) {
+                        server.startOrReloadService(updatedConfig, new io.nekohasekai.libbox.OverrideOptions());
+                        tunHasIpv6 = hasIpv6;
+                        Class.forName("org.colgram.core.ColgramDpiBypass")
+                                .getMethod("updateSystemDpiIpv6", boolean.class)
+                                .invoke(null, hasIpv6);
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "system-dpi IPv6 reload failed: " + t.getClass().getSimpleName());
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static void invalidateSystemVpnCachesViaCore() {
+        try {
+            Class.forName("org.colgram.core.ColgramDpiBypass")
+                    .getMethod("invalidateOverlayVpnCache")
+                    .invoke(null);
+        } catch (Throwable ignored) {}
+        try {
+            Class.forName("org.colgram.core.ColgramProxyManager")
+                    .getMethod("invalidateSystemVpnCache")
+                    .invoke(null);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void notifySystemDpiTransitionViaCore(boolean active) {
+        try {
+            Class.forName("org.colgram.core.ColgramProxyManager")
+                    .getMethod("onSystemDpiTransition", boolean.class)
+                    .invoke(null, active);
+        } catch (Throwable ignored) {}
     }
 
     private static android.net.Network findBestPhysicalNetwork(android.net.ConnectivityManager cm) {
@@ -633,6 +694,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     @Override
     public ParcelFileDescriptor open(TunOptions options) {
         if (options == null || !ownsControl()) return null;
+        invalidateSystemVpnCachesViaCore();
         final boolean systemDpi = "colgram-system-dpi".equals(profilePath);
         final boolean appOnly = appProfile != null && !systemDpi;
         android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
@@ -647,6 +709,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             builder.setMetered(isPhysicalNetworkMetered(cm, physical));
         }
 
+        final java.util.List<String> v4ForceIncludeCidrs = new java.util.ArrayList<>();
         for (RoutePrefix prefix : drain(options.getInet4Address())) {
             if (prefix == null || prefix.address() == null || prefix.prefix() < 0) continue;
             java.net.InetAddress address;
@@ -659,7 +722,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             }
             int mask = prefix.prefix();
             if (address instanceof java.net.Inet4Address) {
-                builder.addAddress(address.getHostAddress(), mask);
+                String hostIp = address.getHostAddress();
+                builder.addAddress(hostIp, mask);
+                if (mask >= 0 && mask <= 32) {
+                    v4ForceIncludeCidrs.add(hostIp + "/" + mask);
+                }
             }
         }
         for (RoutePrefix prefix : drain(options.getInet6Address())) {
@@ -675,39 +742,75 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 builder.addAddress(address.getHostAddress(), prefix.prefix());
             }
         }
-        for (RoutePrefix prefix : drain(options.getInet4RouteAddress())) {
+        List<RoutePrefix> v4Routes = drain(options.getInet4RouteAddress());
+        List<RoutePrefix> v6Routes = drain(options.getInet6RouteAddress());
+        List<RoutePrefix> v4Excludes = drain(options.getInet4RouteExcludeAddress());
+        List<RoutePrefix> v6Excludes = drain(options.getInet6RouteExcludeAddress());
+        List<String> dnsServers = drainStrings(options.getDNSServerAddress());
+        java.util.List<String> v4DnsIps = new java.util.ArrayList<>();
+        for (String dns : dnsServers) {
+            if (isIpv4Literal(dns)) {
+                v4DnsIps.add(dns.trim());
+                v4ForceIncludeCidrs.add(dns.trim() + "/32");
+            }
+        }
+        final boolean hasIpv6Routes = !v6Routes.isEmpty();
+        if (Build.VERSION.SDK_INT < 33 && !v4Excludes.isEmpty() && containsFullIpv4Route(v4Routes)) {
+            List<String> exclCidrs = new java.util.ArrayList<>(v4Excludes.size() + 1);
+            boolean hasLoopbackExcl = false;
+            for (RoutePrefix ex : v4Excludes) {
+                if (ex == null || ex.address() == null || ex.prefix() < 0 || ex.prefix() > 32) continue;
+                String cidr = ex.address() + "/" + ex.prefix();
+                if ("127.0.0.0/8".equals(cidr)) hasLoopbackExcl = true;
+                exclCidrs.add(cidr);
+            }
+            if (!hasLoopbackExcl) exclCidrs.add("127.0.0.0/8");
+            List<String> complementary = computeComplementaryIpv4RoutesViaCore(
+                    exclCidrs.toArray(new String[0]),
+                    v4ForceIncludeCidrs.toArray(new String[0]));
+            if (complementary != null && !complementary.isEmpty()) {
+                for (String cidr : complementary) {
+                    int slash = cidr.indexOf('/');
+                    if (slash > 0) {
+                        builder.addRoute(cidr.substring(0, slash), Integer.parseInt(cidr.substring(slash + 1)));
+                    }
+                }
+                for (String dnsIp : v4DnsIps) {
+                    builder.addRoute(dnsIp, 32);
+                }
+                for (RoutePrefix prefix : v4Routes) {
+                    if (prefix == null || prefix.address() == null || isFullIpv4Route(prefix)) continue;
+                    builder.addRoute(prefix.address(), prefix.prefix());
+                }
+            } else {
+                for (RoutePrefix prefix : v4Routes) {
+                    if (prefix == null || prefix.address() == null) continue;
+                    builder.addRoute(prefix.address(), prefix.prefix());
+                }
+            }
+        } else {
+            for (RoutePrefix prefix : v4Routes) {
+                if (prefix == null || prefix.address() == null) continue;
+                builder.addRoute(prefix.address(), prefix.prefix());
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                for (RoutePrefix prefix : v4Excludes) {
+                    if (prefix == null || prefix.address() == null) continue;
+                    excludeRoute(builder, prefix);
+                }
+            }
+        }
+        for (RoutePrefix prefix : v6Routes) {
             if (prefix == null || prefix.address() == null) continue;
             builder.addRoute(prefix.address(), prefix.prefix());
         }
-        for (RoutePrefix prefix : drain(options.getInet6RouteAddress())) {
-            if (prefix == null || prefix.address() == null) continue;
-            builder.addRoute(prefix.address(), prefix.prefix());
+        if (Build.VERSION.SDK_INT >= 33) {
+            for (RoutePrefix prefix : v6Excludes) {
+                if (prefix == null || prefix.address() == null) continue;
+                excludeRoute(builder, prefix);
+            }
         }
-        // The routes the tunnel must NOT capture, handed to the operating system rather than kept
-        // inside the engine.
-        //
-        // This is what keeps a tunnel from swallowing its own handshake. route_exclude_address on
-        // the inbound tells the engine which traffic it should not expect from the interface, but on
-        // Android the routing table is built here, from TunOptions - and these two iterators were
-        // never read. So the exclusion existed in the profile, was accepted by the engine, and then
-        // did nothing: the OS still handed every packet, including the engine's own WireGuard
-        // packets to its endpoint, to the interface it was trying to build.
-        //
-        // Measured on the device: the tunnel started cleanly and the relay was reached by a bare
-        // datagram while it was up, and became unreachable again the moment traffic existed to carry
-        // (SocketTimeoutException: the device does not reach the relay). The endpoint has to leave
-        // by the physical interface, and on Android that is Builder.excludeRoute(IpPrefix) - read
-        // off the platform stub, because there is no addDisallowedRoute on VpnService.Builder and
-        // compiling against one fails the build rather than misbehaving quietly at runtime.
-        for (RoutePrefix prefix : drain(options.getInet4RouteExcludeAddress())) {
-            if (prefix == null || prefix.address() == null) continue;
-            excludeRoute(builder, prefix);
-        }
-        for (RoutePrefix prefix : drain(options.getInet6RouteExcludeAddress())) {
-            if (prefix == null || prefix.address() == null) continue;
-            excludeRoute(builder, prefix);
-        }
-        for (String server : drainStrings(options.getDNSServerAddress())) {
+        for (String server : dnsServers) {
             if (server != null && !server.isEmpty()) builder.addDnsServer(server);
         }
         try {
@@ -731,12 +834,17 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     return null;
                 }
                 tunEstablished = true;
+                tunHasIpv6 = hasIpv6Routes;
+                if (systemDpi) {
+                    systemDpiTransitionEnded.set(false);
+                }
                 if (physical != null) {
                     physicalNetworkObserved = true;
                     lastPhysicalNetworkHandle = networkHandleOf(physical);
                     lastPhysicalCellular = isPhysicalNetworkCellular(physical);
                 }
                 updateUnderlyingNetwork(physical);
+                invalidateSystemVpnCachesViaCore();
                 // The descriptor existing and the interface existing are different facts, and only
                 // the second one is a tunnel. Measured on the device: the tunnel started with no
                 // error, and no tun interface existed afterwards - not colgram0, not tun0, nothing.
@@ -776,6 +884,49 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
      * refuses to start costs the user everything. Either way it is said out loud, because the
      * alternative is a tunnel that looks up and carries nothing.
      */
+    private static boolean isFullIpv4Route(RoutePrefix prefix) {
+        return prefix != null && "0.0.0.0".equals(prefix.address()) && prefix.prefix() == 0;
+    }
+
+    private static boolean containsFullIpv4Route(List<RoutePrefix> routes) {
+        if (routes == null) return false;
+        for (RoutePrefix p : routes) {
+            if (isFullIpv4Route(p)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isIpv4Literal(String host) {
+        if (host == null) return false;
+        String trimmed = host.trim();
+        if (trimmed.isEmpty()) return false;
+        String[] parts = trimmed.split("\\.", -1);
+        if (parts.length != 4) return false;
+        for (String p : parts) {
+            if (p.isEmpty() || p.length() > 3) return false;
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (c < '0' || c > '9') return false;
+            }
+            if (Integer.parseInt(p) > 255) return false;
+        }
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> computeComplementaryIpv4RoutesViaCore(
+            String[] excludeCidrs, String[] includeCidrs) {
+        try {
+            Object res = Class.forName("org.colgram.core.ColgramProfileBuilder")
+                    .getMethod("computeComplementaryIpv4Routes", String[].class, String[].class)
+                    .invoke(null, (Object) excludeCidrs, (Object) includeCidrs);
+            if (res instanceof List<?>) {
+                return (List<String>) res;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private static void excludeRoute(Builder builder, RoutePrefix prefix) {
         try {
             java.net.InetAddress address = java.net.InetAddress.getByName(prefix.address());

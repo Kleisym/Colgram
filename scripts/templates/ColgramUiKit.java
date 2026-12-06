@@ -2221,12 +2221,12 @@ public final class ColgramUiKit {
                     Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
             titleView = new TextView(context);
-            titleView.setText(isRu() ? "Телеметрия сети и транспорта" : "Network & Transport Telemetry");
+            titleView.setText(isRu() ? "Универсальный обход Colgram" : "Colgram Universal Bypass");
             titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
             titleView.setTypeface(AndroidUtilities.bold());
             header.addView(titleView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
-            modePill = makePillChip(context, "DPI", withAlpha(pal.semanticEmerald, 0x22),
+            modePill = makePillChip(context, isRu() ? "АКТИВЕН" : "ACTIVE", withAlpha(pal.semanticEmerald, 0x22),
                     pal.semanticEmerald, withAlpha(pal.semanticEmerald, 0x44));
             header.addView(modePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                     Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
@@ -2308,7 +2308,7 @@ public final class ColgramUiKit {
             } catch (Throwable ignored) {
             }
 
-            String wsSummary = isRu() ? "WS Bridge готов" : "WS Bridge ready";
+            String wsSummary = isRu() ? "Универсальный обход" : "Universal bypass";
             int rttMs = -1;
             int prewarmed = 0;
             try {
@@ -2318,8 +2318,35 @@ public final class ColgramUiKit {
             } catch (Throwable ignored) {
             }
 
-            int pillColor = bound ? pal.semanticEmerald : pal.semanticAmber;
-            modePill.setText(TextUtils.isEmpty(modeLabel) ? (bound ? "LOCAL" : "WAIT") : modeLabel);
+            boolean sysWideActive = false;
+            boolean externalVpn = false;
+            boolean warpActive = false;
+            boolean userProxyActive = false;
+            try {
+                Context ctx = getContext();
+                sysWideActive = ctx != null && org.colgram.core.ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx);
+                externalVpn = ctx != null && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(ctx);
+                warpActive = ColgramConfig.isWarpEnabled() && org.colgram.core.ColgramWarpTunnel.isConnected();
+                org.colgram.core.ColgramProxyManager.ProxyItem route =
+                        org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
+                userProxyActive = ctx != null
+                        && org.colgram.core.ColgramProxyManager.isProxyEnabled(ctx)
+                        && route != null && !route.isLocalDpi();
+            } catch (Throwable ignored) {
+            }
+
+            String unifiedStatus = ColgramDpiBypass.unifiedUserStatus(
+                    sysWideActive, externalVpn, warpActive, userProxyActive);
+            int pillColor = ("WARP".equals(unifiedStatus)
+                    || "АКТИВЕН".equals(unifiedStatus)
+                    || "ВСЕ ПРИЛОЖЕНИЯ".equals(unifiedStatus)
+                    || "VPN".equals(unifiedStatus)
+                    || "ПРОКСИ".equals(unifiedStatus))
+                    ? pal.semanticEmerald
+                    : (bound ? pal.semanticAmber : pal.semanticCrimson);
+            modePill.setText(!TextUtils.isEmpty(unifiedStatus)
+                    ? unifiedStatus
+                    : (TextUtils.isEmpty(modeLabel) ? (bound ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ") : modeLabel));
             modePill.setTextColor(pillColor);
             modePill.setBackground(makeRoundedBg(withAlpha(pillColor, pal.dark ? 0x26 : 0x16),
                     PILL_RADIUS_DP, withAlpha(pillColor, 0x48), 1f));
@@ -2329,11 +2356,29 @@ public final class ColgramUiKit {
             chipSessions.setText((isRu() ? "Конн " : "Conn ") + activeSessions + (prewarmed > 0 ? ("+" + prewarmed) : ""));
 
             String flags = (ColgramConfig.isDohEnabled() ? "DoH" : "DNS")
-                    + " · " + (ColgramConfig.isWarpEnabled() ? "WARP ON" : "DIRECT")
+                    + " · " + (warpActive ? "WARP" : (sysWideActive ? (isRu() ? "Все приложения" : "All apps") : "Telegram"))
                     + (ColgramConfig.isAntiDeleteEnabled() ? " · AntiDel" : "");
             lineStealth.setText(stealthSummary + " · " + flags);
-            lineBridge.setText(wsSummary + (bound && port > 0 ? (" · :" + port) : "")
-                    + (!TextUtils.isEmpty(upstream) ? (" · " + upstream) : ""));
+
+            String plainRoute;
+            if (warpActive) {
+                plainRoute = isRu() ? "Cloudflare WARP · шифрование трафика" : "Cloudflare WARP · encrypted traffic";
+            } else if (externalVpn) {
+                plainRoute = isRu() ? "Внешний VPN · трафик через туннель" : "External VPN · tunneled traffic";
+            } else if (userProxyActive) {
+                plainRoute = isRu() ? "Пользовательский прокси активен" : "Custom proxy active";
+            } else if (sysWideActive) {
+                plainRoute = isRu() ? "Все приложения · локальный фильтр" : "All apps · local filter";
+            } else if ("АКТИВЕН".equals(unifiedStatus)) {
+                plainRoute = isRu() ? "Универсальный обход работает" : "Universal bypass active";
+            } else if (!bound) {
+                plainRoute = isRu() ? "Запуск локального транспорта…" : "Starting local transport…";
+            } else if (!TextUtils.isEmpty(modeLabel) && "OFF".equalsIgnoreCase(modeLabel)) {
+                plainRoute = !TextUtils.isEmpty(upstream) ? upstream : wsSummary;
+            } else {
+                plainRoute = isRu() ? "Подключение к Telegram…" : "Connecting to Telegram…";
+            }
+            lineBridge.setText(plainRoute + (bound && port > 0 ? (" · 127.0.0.1:" + port) : ""));
         }
 
         private boolean isVisibleOnScreen() {

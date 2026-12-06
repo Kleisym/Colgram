@@ -144,12 +144,22 @@ public class ColgramBootJobService extends JobService {
             ColgramConfig.init(app);
             boolean localHealthy = ColgramDpiBypass.isBound()
                     && !ColgramDpiBypass.isStrictL3WhitelistDetected();
+            boolean telegramConnected = ColgramProxyManager.isTelegramConnected();
+            if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()
+                    && !ColgramPowerGuard.shouldThrottle(app)) {
+                ColgramDpiBypass.restartIfDeadAndWait(1500L);
+                localHealthy = ColgramDpiBypass.isBound()
+                        && !ColgramDpiBypass.isStrictL3WhitelistDetected();
+            }
             boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(app);
+            boolean needBgBypassRecovery = !localHealthy && !telegramConnected
+                    && !ColgramPowerGuard.shouldThrottle(app);
             boolean canSkipInBackground = !ColgramUiBridge.isAppInForeground()
                     && !ColgramForegroundService.hasConfiguredBotTokens()
+                    && !needBgBypassRecovery
                     && (!screenInteractive
                         || ColgramDpiBypass.hasRecentRxWithin(180_000L)
-                        || ColgramProxyManager.isTelegramConnected()
+                        || telegramConnected
                         || localHealthy);
             if (canSkipInBackground) {
                 jobFinished(params, false);
@@ -179,10 +189,18 @@ public class ColgramBootJobService extends JobService {
         }
         Log.i(TAG, "boot bridge job running");
         final android.content.Context app = getApplicationContext();
+        ColgramConfig.init(app);
         if (canStartForegroundServiceFromJob(app)) {
             ColgramForegroundService.start(app);
+        } else if (ColgramConfig.isAlwaysBackgroundEnabled()
+                && !ColgramDpiBypass.wasExplicitlyStopped()
+                && !ColgramDpiBypass.isBound()) {
+            ColgramDpiBypass.restartIfDeadAndWait(1500L);
         }
         ColgramBotSync.ensureAllAccountsSynced(app, "boot-job");
+        if (ColgramConfig.isAlwaysBackgroundEnabled()) {
+            ColgramForegroundService.scheduleDozeKeepalive(app);
+        }
         if (ColgramConfig.isDefenderEnabled()) {
             ColgramSecurityDefender.runStartupAutoHeal(app);
         }

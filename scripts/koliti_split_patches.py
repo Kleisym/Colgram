@@ -958,21 +958,6 @@ def _configure_proxy_list_telemetry(repo_path: str, eol_patch_fn) -> None:
             "            VIEW_TYPE_COLGRAM_HERO = 7,\n            VIEW_TYPE_COLGRAM_TELEMETRY = 8;",
         ),
         (
-            "ProxyListActivity VIEW_TYPE_COLGRAM_TELEMETRY bind",
-            "                    hero.bind(badgeIcon, accent, \"Colgram • Сеть и обход\", subtitle, pill, portChip, dohChip, secChip);\n                    break;\n                }",
-            (
-                "                    hero.bind(badgeIcon, accent, \"Colgram • Сеть и обход\", subtitle, pill, portChip, dohChip, secChip);\n"
-                "                    break;\n"
-                "                }\n"
-                "                case VIEW_TYPE_COLGRAM_TELEMETRY: {\n"
-                "                    ColgramUiKit.LiveTelemetryCardView telemetry = (ColgramUiKit.LiveTelemetryCardView) holder.itemView;\n"
-                "                    telemetry.bindTheme();\n"
-                "                    telemetry.refreshTelemetry();\n"
-                "                    break;\n"
-                "                }"
-            ),
-        ),
-        (
             "ProxyListActivity colgramTelemetryRow itemId",
             "            if (position == colgramHeroRow) {\n                return -24;",
             "            if (position == colgramHeroRow) {\n                return -24;\n            } else if (position == colgramTelemetryRow) {\n                return -26;",
@@ -982,6 +967,32 @@ def _configure_proxy_list_telemetry(repo_path: str, eol_patch_fn) -> None:
             "            if (position == colgramHeroRow) {\n                return VIEW_TYPE_COLGRAM_HERO;",
             "            if (position == colgramHeroRow) {\n                return VIEW_TYPE_COLGRAM_HERO;\n            } else if (position == colgramTelemetryRow) {\n                return VIEW_TYPE_COLGRAM_TELEMETRY;",
         ),
+    )
+    telemetry_case = (
+        "                case VIEW_TYPE_COLGRAM_TELEMETRY: {\n"
+        "                    ColgramUiKit.LiveTelemetryCardView telemetry = (ColgramUiKit.LiveTelemetryCardView) holder.itemView;\n"
+        "                    telemetry.bindTheme();\n"
+        "                    telemetry.refreshTelemetry();\n"
+        "                    break;\n"
+        "                }"
+    )
+    unified_bind = (
+        "                    hero.bind(badgeIcon, accent, \"Универсальный обход Colgram\", subtitle, pill, portChip, dohChip, secChip);\n"
+        "                    break;\n"
+        "                }"
+    )
+    legacy_bind = (
+        "                    hero.bind(badgeIcon, accent, \"Colgram • Сеть и обход\", subtitle, pill, portChip, dohChip, secChip);\n"
+        "                    break;\n"
+        "                }"
+    )
+    _apply_first_matching_eol(
+        proxy_path,
+        (unified_bind, legacy_bind),
+        (unified_bind if unified_bind in norm else legacy_bind) + "\n" + telemetry_case,
+        "ProxyListActivity VIEW_TYPE_COLGRAM_TELEMETRY bind",
+        "hero.bind(",
+        eol_patch_fn,
     )
     _apply_first_matching_eol(
         proxy_path,

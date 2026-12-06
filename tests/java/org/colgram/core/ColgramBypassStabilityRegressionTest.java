@@ -890,8 +890,12 @@ public final class ColgramBypassStabilityRegressionTest {
                 "DC1/3/5 after rawFailed>0 on working WS network must switch to WSS fast-path");
         check(ColgramDpiBypass.shouldSkipDcBackoffSleep(true, true, false, false, false, 1, 0, true),
                 "DC1/3/5 after rawFailed>0 on cellular must skip DC backoff sleep");
-        check(ColgramDpiBypass.shouldSkipRawForWs(false, true, true, false, false, false, false, 1, 0, true),
-                "DC1/3/5 after rawFailed>0 on cellular must switch to WSS fast-path");
+        check(!ColgramDpiBypass.shouldSkipRawForWs(false, true, true, false, false, false, false, 1, 0, true),
+                "DC1/3/5 on cellular with rawFailed=1 must keep cycling ByeDPI before WSS fast-path");
+        check(!ColgramDpiBypass.shouldSkipRawForWs(false, true, true, false, false, false, false, 2, 0, true),
+                "DC1/3/5 on cellular with rawFailed=2 must keep cycling ByeDPI before WSS fast-path");
+        check(ColgramDpiBypass.shouldSkipRawForWs(false, true, true, false, false, false, false, 3, 0, true),
+                "DC1/3/5 on cellular with rawFailed=3 must switch to WSS fast-path");
         // Wi-Fi media DCs (DC2/DC4) fast-path onto WSS once network WSS has worked & 0 raw replies
         check(ColgramDpiBypass.shouldSkipDcBackoffSleep(true, false, true, false, false, 0, 0, false),
                 "Wi-Fi media DC must skip DC backoff sleep once WSS has worked");
