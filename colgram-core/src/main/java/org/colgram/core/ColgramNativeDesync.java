@@ -463,6 +463,45 @@ public final class ColgramNativeDesync {
             }
         }
 
+        /**
+         * Sends an initial proxy-hop payload using byte-preserving kernel TCP desync
+         * (never TLS record splitting or HTTP header rewriting).
+         */
+        public void sendProxyHopDesync(byte[] payload, int off, int len,
+                                       int split1, int nativeMode, int fakeTtl,
+                                       boolean cellular) throws IOException {
+            if (closed.get()) throw new IOException("NativeSocket closed");
+            if (payload == null || len <= 0) return;
+            if (off < 0 || len > payload.length - off) {
+                throw new IllegalArgumentException("Invalid proxy-hop payload slice");
+            }
+            int cut = (split1 > 0 && split1 < len) ? split1 : Math.max(1, len / 2);
+            boolean isTls = len > 5 && (payload[off] & 0xFF) == 0x16 && payload[off + 1] == 0x03;
+            int effectiveMode = nativeMode;
+            int safeTtl = fakeTtl;
+            byte[] fakePayload = null;
+            if (effectiveMode == MODE_FAKE_TTL) {
+                safeTtl = Math.max(1, Math.min(MAX_SAFE_FAKE_TTL, fakeTtl > 0 ? fakeTtl : 3));
+                if (isTls && cut >= 16) {
+                    fakePayload = ColgramTlsMimic.buildFakeWhitelistedClientHello(cut, 0);
+                    if (fakePayload != null && fakePayload.length > cut) {
+                        byte[] trimmed = new byte[cut];
+                        System.arraycopy(fakePayload, 0, trimmed, 0, cut);
+                        fakePayload = trimmed;
+                    }
+                } else {
+                    effectiveMode = MODE_MULTI_SPLIT_SNI;
+                }
+            } else if (effectiveMode != MODE_DISORDER && effectiveMode != MODE_MULTI_SPLIT_SNI) {
+                effectiveMode = MODE_MULTI_SPLIT_SNI;
+            }
+            int rc = nativeSendDesync(handle, payload, off, len,
+                    cut, effectiveMode, safeTtl, cellular, fakePayload, tempDirPath);
+            if (rc != 0) {
+                throw new IOException("nativeSendDesync proxy-hop failed rc=" + rc + " mode=" + effectiveMode);
+            }
+        }
+
         /** Reads first response bytes with an explicit timeout without mutating long-lived soTimeout. */
         public int readWithTimeout(byte[] buf, int off, int len, int timeoutMs) throws IOException {
             if (closed.get()) throw new IOException("NativeSocket closed");

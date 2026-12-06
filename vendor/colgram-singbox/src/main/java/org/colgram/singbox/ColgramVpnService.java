@@ -710,6 +710,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
 
         final java.util.List<String> v4ForceIncludeCidrs = new java.util.ArrayList<>();
+        final java.util.List<String> v4TunCidrs = new java.util.ArrayList<>();
         for (RoutePrefix prefix : drain(options.getInet4Address())) {
             if (prefix == null || prefix.address() == null || prefix.prefix() < 0) continue;
             java.net.InetAddress address;
@@ -726,9 +727,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 builder.addAddress(hostIp, mask);
                 if (mask >= 0 && mask <= 32) {
                     v4ForceIncludeCidrs.add(hostIp + "/" + mask);
+                    String masked = maskSubnetAddress(address, mask);
+                    if (masked != null) {
+                        v4TunCidrs.add(masked + "/" + mask);
+                    }
                 }
             }
         }
+        final java.util.List<String> v6TunCidrs = new java.util.ArrayList<>();
         for (RoutePrefix prefix : drain(options.getInet6Address())) {
             if (prefix == null || prefix.address() == null || prefix.prefix() < 0) continue;
             java.net.InetAddress address;
@@ -738,8 +744,15 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 Log.i(TAG, "skipping unparseable address " + prefix.address());
                 continue;
             }
+            int mask = prefix.prefix();
             if (address instanceof java.net.Inet6Address) {
-                builder.addAddress(address.getHostAddress(), prefix.prefix());
+                builder.addAddress(address.getHostAddress(), mask);
+                if (mask >= 0 && mask <= 128) {
+                    String masked = maskSubnetAddress(address, mask);
+                    if (masked != null) {
+                        v6TunCidrs.add(masked + "/" + mask);
+                    }
+                }
             }
         }
         List<RoutePrefix> v4Routes = drain(options.getInet4RouteAddress());
@@ -748,14 +761,26 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         List<RoutePrefix> v6Excludes = drain(options.getInet6RouteExcludeAddress());
         List<String> dnsServers = drainStrings(options.getDNSServerAddress());
         java.util.List<String> v4DnsIps = new java.util.ArrayList<>();
+        java.util.List<String> v6DnsIps = new java.util.ArrayList<>();
         for (String dns : dnsServers) {
-            if (isIpv4Literal(dns)) {
-                v4DnsIps.add(dns.trim());
-                v4ForceIncludeCidrs.add(dns.trim() + "/32");
+            if (dns == null) continue;
+            String trimmed = dns.trim();
+            if (trimmed.isEmpty()) continue;
+            if (isIpv4Literal(trimmed)) {
+                v4DnsIps.add(trimmed);
+                v4ForceIncludeCidrs.add(trimmed + "/32");
+            } else if (trimmed.indexOf(':') >= 0) {
+                try {
+                    java.net.InetAddress v6 = java.net.InetAddress.getByName(trimmed);
+                    if (v6 instanceof java.net.Inet6Address) {
+                        v6DnsIps.add(v6.getHostAddress());
+                    }
+                } catch (Exception ignored) {}
             }
         }
         final boolean hasIpv6Routes = !v6Routes.isEmpty();
-        if (Build.VERSION.SDK_INT < 33 && !v4Excludes.isEmpty() && containsFullIpv4Route(v4Routes)) {
+        boolean v4ComplementaryApplied = false;
+        if (!v4Excludes.isEmpty() && containsFullIpv4Route(v4Routes)) {
             List<String> exclCidrs = new java.util.ArrayList<>(v4Excludes.size() + 1);
             boolean hasLoopbackExcl = false;
             for (RoutePrefix ex : v4Excludes) {
@@ -769,11 +794,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     exclCidrs.toArray(new String[0]),
                     v4ForceIncludeCidrs.toArray(new String[0]));
             if (complementary != null && !complementary.isEmpty()) {
+                v4ComplementaryApplied = true;
                 for (String cidr : complementary) {
-                    int slash = cidr.indexOf('/');
-                    if (slash > 0) {
-                        builder.addRoute(cidr.substring(0, slash), Integer.parseInt(cidr.substring(slash + 1)));
-                    }
+                    addCidrRoute(builder, cidr);
                 }
                 for (String dnsIp : v4DnsIps) {
                     builder.addRoute(dnsIp, 32);
@@ -782,21 +805,29 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     if (prefix == null || prefix.address() == null || isFullIpv4Route(prefix)) continue;
                     builder.addRoute(prefix.address(), prefix.prefix());
                 }
-            } else {
-                for (RoutePrefix prefix : v4Routes) {
-                    if (prefix == null || prefix.address() == null) continue;
-                    builder.addRoute(prefix.address(), prefix.prefix());
-                }
             }
-        } else {
+        }
+        if (!v4ComplementaryApplied) {
             for (RoutePrefix prefix : v4Routes) {
                 if (prefix == null || prefix.address() == null) continue;
                 builder.addRoute(prefix.address(), prefix.prefix());
             }
-            if (Build.VERSION.SDK_INT >= 33) {
+            if (Build.VERSION.SDK_INT < 33) {
+                if (!v4Excludes.isEmpty()) {
+                    Log.w(TAG, "API < 33 complementary IPv4 routes unavailable; skipping excludeRoute");
+                }
+            } else {
                 for (RoutePrefix prefix : v4Excludes) {
                     if (prefix == null || prefix.address() == null) continue;
                     excludeRoute(builder, prefix);
+                }
+                if (!v4Routes.isEmpty() && !v4Excludes.isEmpty()) {
+                    for (String tunCidr : v4TunCidrs) {
+                        addCidrRoute(builder, tunCidr);
+                    }
+                    for (String dnsIp : v4DnsIps) {
+                        builder.addRoute(dnsIp, 32);
+                    }
                 }
             }
         }
@@ -809,6 +840,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 if (prefix == null || prefix.address() == null) continue;
                 excludeRoute(builder, prefix);
             }
+            if (hasIpv6Routes && !v6Excludes.isEmpty()) {
+                for (String tunCidr : v6TunCidrs) {
+                    addCidrRoute(builder, tunCidr);
+                }
+                for (String dnsIp : v6DnsIps) {
+                    builder.addRoute(dnsIp, 128);
+                }
+            }
         }
         for (String server : dnsServers) {
             if (server != null && !server.isEmpty()) builder.addDnsServer(server);
@@ -819,6 +858,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 // into a whole-device VPN or trust includes from the JSON.
                 builder.addAllowedApplication(getPackageName());
             } else {
+                if (systemDpi) {
+                    applyPackage(builder, getPackageName(), false);
+                }
                 for (String name : drainStrings(options.getExcludePackage())) applyPackage(builder, name, false);
                 for (String name : drainStrings(options.getIncludePackage())) applyPackage(builder, name, true);
             }
@@ -884,6 +926,39 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
      * refuses to start costs the user everything. Either way it is said out loud, because the
      * alternative is a tunnel that looks up and carries nothing.
      */
+    private static void addCidrRoute(Builder builder, String cidr) {
+        if (builder == null || cidr == null) return;
+        int slash = cidr.indexOf('/');
+        if (slash <= 0 || slash + 1 >= cidr.length()) return;
+        try {
+            builder.addRoute(cidr.substring(0, slash), Integer.parseInt(cidr.substring(slash + 1)));
+        } catch (Throwable ignored) {}
+    }
+
+    private static String maskSubnetAddress(java.net.InetAddress address, int prefix) {
+        if (address == null || prefix < 0) return null;
+        byte[] bytes = address.getAddress();
+        if (prefix > bytes.length * 8) return null;
+        byte[] masked = bytes.clone();
+        int fullBytes = prefix / 8;
+        int remBits = prefix % 8;
+        if (fullBytes < masked.length) {
+            if (remBits > 0) {
+                int maskByte = (0xFF << (8 - remBits)) & 0xFF;
+                masked[fullBytes] = (byte) (masked[fullBytes] & maskByte);
+                fullBytes++;
+            }
+            for (int i = fullBytes; i < masked.length; i++) {
+                masked[i] = 0;
+            }
+        }
+        try {
+            return java.net.InetAddress.getByAddress(masked).getHostAddress();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static boolean isFullIpv4Route(RoutePrefix prefix) {
         return prefix != null && "0.0.0.0".equals(prefix.address()) && prefix.prefix() == 0;
     }

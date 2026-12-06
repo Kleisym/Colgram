@@ -1561,5 +1561,69 @@ class Cg22FixLocksTest(unittest.TestCase):
             self.assertIn(sym, bgp, sym)
 
 
+class Cg23FixLocksTest(unittest.TestCase):
+    """CG23 permanent locks: API 33+ TUN DNS, system-DPI package exclusion + VoIP handoff,
+    1500ms initial-packet timeout, ATYP=3 feed fetching, independent bypass budgets, byte-preserving hop desync.
+    """
+
+    def test_cg23_vpn_dns_and_proxy_discovery_locks(self):
+        vpn = _read(ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java")
+        open_fn = _extract_method(vpn, "public ParcelFileDescriptor open(TunOptions options)")
+        self.assertNotIn("Build.VERSION.SDK_INT < 33 && !v4Excludes.isEmpty()", open_fn)
+        for sym in ("computeComplementaryIpv4RoutesViaCore(", "v6TunCidrs", "v6DnsIps", "builder.addRoute(dnsIp, 128);", "applyPackage(builder, getPackageName(), false);"):
+            self.assertIn(sym, open_fn, sym)
+
+        pb = _read(CORE / "ColgramProfileBuilder.java")
+        self.assertNotIn(
+            '.put("log", new JSONObject().put("disabled", true))',
+            _extract_method(
+                pb,
+                "public static String forSystemDpiSocks(String host, int port, String username, String password,\n"
+                "                                           int localDnsPort, boolean enableIpv6)",
+            ),
+        )
+
+        tun = _read(CORE / "ColgramCallSocksTunnel.java")
+        self.assertNotIn("systemDpiStatus", _extract_method(tun, "public static String status(Context context, boolean localDpi)"))
+        self.assertIn("stopSystemDpi(app);", _extract_method(tun, "public static long startLocalDpi(Context context)"))
+
+        routes = _read(TEMPLATES / "ColgramCallRoutes.java")
+        for sym in ("wasSystemDpiRunning", "ColgramCallSocksTunnel.stopSystemDpi(work.app);", "ColgramCallSocksTunnel.startSystemDpi(work.app);"):
+            self.assertIn(sym, routes, sym)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "initialPacketWaitMs(destPort)",
+            "extractLateInitialDesyncPayload(",
+            "selectProxyHopNativeMode(",
+            "((ColgramNativeDesync.NativeSocket) dest).sendProxyHopDesync(",
+        ):
+            self.assertIn(sym, dpi, sym)
+        self.assertNotIn(
+            ", 80, 220)",
+            _extract_method(
+                dpi,
+                "private static void pipeWithAdvancedDesync(final Socket client, final Socket dest, final CallListener call,\n"
+                "                                               final long generation, final boolean telegram,\n"
+                "                                               final String destHost, final int destPort,\n"
+                "                                               final boolean isMedia, final long startEpoch,\n"
+                "                                               final boolean proxyHop)",
+            ),
+        )
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "newBgPool(12, \"colgram-feed\")",
+            "SOURCE_BATCH_TIMEOUT_MS = 18_000L;",
+            "BYPASS_SELECTION_TCP_TIMEOUT_MS = 2_800;",
+            "CELLULAR_BYPASS_SELECTION_TCP_TIMEOUT_MS = 3_500;",
+            "DIRECT_BYPASS_RETRY_DELAY_MS = 5_000L;",
+            "httpGetViaDpiBypassBridge(",
+            "ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx)",
+        ):
+            self.assertIn(sym, pm, sym)
+        self.assertNotIn('"vk.com"', _extract_method(pm, "private static String httpGetViaNativeMultiSplit("))
+
+
 if __name__ == "__main__":
     unittest.main()

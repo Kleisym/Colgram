@@ -1969,7 +1969,7 @@ public final class ColgramDohResolver {
             int readTimeoutMs) {
         try (java.net.ServerSocket server = ss;
              java.net.Socket client = server.accept();
-             java.net.Socket upstream = new java.net.Socket()) {
+             java.net.Socket upstream = new java.net.Socket(java.net.Proxy.NO_PROXY)) {
             int ioTimeout = Math.max(5000, readTimeoutMs);
             client.setSoTimeout(ioTimeout);
             InputStream cIn = client.getInputStream();

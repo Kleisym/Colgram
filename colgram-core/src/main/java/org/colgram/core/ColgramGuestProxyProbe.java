@@ -76,7 +76,9 @@ public final class ColgramGuestProxyProbe {
         final ColgramLocalTcpFront directFront;
         try { directFront = new ColgramLocalTcpFront(host, port, false); }
         catch (java.io.IOException | IllegalArgumentException unavailable) { return false; }
+        long directTimeoutMs = bypassEligible ? 5_000L : CHECK_TIMEOUT_MS;
         boolean started = check(context, "127.0.0.1", directFront.port(), user, pass, secret, false,
+                directTimeoutMs,
                 (time, reason) -> {
                     directFront.close();
                     boolean retryBypass = time <= 0
@@ -111,6 +113,12 @@ public final class ColgramGuestProxyProbe {
     public static synchronized boolean check(Context context, String host, int port,
                                              String user, String pass, String secret, boolean publicOnly,
                                              Result result) {
+        return check(context, host, port, user, pass, secret, publicOnly, CHECK_TIMEOUT_MS, result);
+    }
+
+    private static synchronized boolean check(Context context, String host, int port,
+                                              String user, String pass, String secret, boolean publicOnly,
+                                              long timeoutMs, Result result) {
         if (context == null || result == null || host == null || host.isEmpty()
                 || host.length() > 255 || port < 1 || port > 65535) return false;
         ColgramProbeLanes.Ticket ticket = LANES.acquire();
@@ -124,7 +132,8 @@ public final class ColgramGuestProxyProbe {
         target.putString("pass", pass);
         target.putString("secret", secret);
         target.putBoolean("publicOnly", publicOnly);
-        Attempt attempt = new Attempt(context.getApplicationContext(), target, result, ticket);
+        long boundedTimeout = timeoutMs > 0 ? Math.min(CHECK_TIMEOUT_MS, timeoutMs) : CHECK_TIMEOUT_MS;
+        Attempt attempt = new Attempt(context.getApplicationContext(), target, boundedTimeout, result, ticket);
         MAIN.post(attempt::bind);
         return true;
     }
@@ -132,6 +141,7 @@ public final class ColgramGuestProxyProbe {
     private static final class Attempt implements ServiceConnection {
         final Context app;
         final Bundle target;
+        final long checkTimeoutMs;
         final Result result;
         final ColgramProbeLanes.Ticket ticket;
         final Runnable timeout = () -> finish(-1, TIMEOUT, true);
@@ -201,9 +211,10 @@ public final class ColgramGuestProxyProbe {
             }
         };
 
-        Attempt(Context app, Bundle target, Result result, ColgramProbeLanes.Ticket ticket) {
+        Attempt(Context app, Bundle target, long checkTimeoutMs, Result result, ColgramProbeLanes.Ticket ticket) {
             this.app = app;
             this.target = target;
+            this.checkTimeoutMs = checkTimeoutMs;
             this.result = result;
             this.ticket = ticket;
         }
@@ -254,7 +265,7 @@ public final class ColgramGuestProxyProbe {
         void dispatchTo(Messenger m) {
             if (finished) return;
             MAIN.removeCallbacks(timeout);
-            MAIN.postDelayed(timeout, CHECK_TIMEOUT_MS);
+            MAIN.postDelayed(timeout, checkTimeoutMs);
             Message request = Message.obtain(null, CHECK);
             request.setData(target);
             request.replyTo = replies;

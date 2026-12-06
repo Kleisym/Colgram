@@ -71,18 +71,21 @@ class Cg20ProxyVpnContractsTest(unittest.TestCase):
 
     def test_deliverable1_bypass_routed_feed_fetching_and_doh_atyp3(self):
         pm = _read(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramProxyManager.java")
-        self.assertIn("SOURCE_BATCH_TIMEOUT_MS = 10_000L;", pm)
+        self.assertIn("SOURCE_BATCH_TIMEOUT_MS = 18_000L;", pm)
+
+        http_bridge = _extract_method(pm, "private static String httpGetViaDpiBypassBridge(")
+        self.assertIn("ColgramDpiBypass.activePort()", http_bridge)
+        self.assertIn("ColgramDohResolver.createProtectedConnectProxy(", http_bridge)
 
         http_get = _extract_method(pm, "private static String httpGet(String sourceUrl)")
         self.assertIn("ColgramDpiBypass.isBound() && !hasSystemVpn(appContext)", http_get)
-        self.assertIn("ColgramDpiBypass.activePort()", http_get)
-        self.assertLess(http_get.index("httpGetOnce(url, localDpi, false, 3_500)"),
-                        http_get.index("httpGetViaNativeMultiSplit(url, 5_000)"))
+        self.assertLess(http_get.index("httpGetViaDpiBypassBridge(url, dpiBypassFeedBudgetMs())"),
+                        http_get.index("httpGetViaNativeMultiSplit(url,"))
         self.assertIn("httpGetOnce(url, java.net.Proxy.NO_PROXY", http_get)
 
         http_l3 = _extract_method(pm, "private static String httpGetL3Fast(String sourceUrl, int budgetMs)")
         self.assertIn("ColgramDpiBypass.isBound() && !hasSystemVpn(appContext)", http_l3)
-        self.assertLess(http_l3.index("httpGetOnce(url, localDpi, false, Math.min(bounded, 3_500))"),
+        self.assertLess(http_l3.index("httpGetViaDpiBypassBridge(url, dpiBypassFeedBudgetMs())"),
                         http_l3.index("httpGetViaNativeMultiSplit(url, bounded)"))
 
         http_once = _extract_method(pm, "private static String httpGetOnce(")

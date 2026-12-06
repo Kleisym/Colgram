@@ -531,7 +531,7 @@ public final class ColgramProfileBuilder {
                     .put("route_exclude_address", routeExcludeAddrs)
                     .put("strict_route", true);
             return new JSONObject()
-                    .put("log", new JSONObject().put("disabled", true))
+                    .put("log", new JSONObject().put("level", "warn").put("timestamp", true))
                     .put("dns", new JSONObject()
                             .put("servers", dnsServers)
                             .put("final", finalDnsTag)

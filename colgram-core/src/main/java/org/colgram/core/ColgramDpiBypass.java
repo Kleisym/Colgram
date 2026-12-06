@@ -5416,6 +5416,19 @@ public class ColgramDpiBypass {
      * When running on desktop JVM or without native library, falls back cleanly to RFC-valid
      * 2/3-record TLS SNI splits and TCP SNI segmentation with 0ms inter-segment stall.
      */
+    private static final java.util.concurrent.atomic.AtomicInteger proxyHopModeSeq =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    static int selectProxyHopNativeMode(boolean isTls, boolean cellular, int seq) {
+        if (!isTls || !cellular) {
+            return ColgramNativeDesync.MODE_MULTI_SPLIT_SNI;
+        }
+        int slot = Math.floorMod(seq, 3);
+        if (slot == 1) return ColgramNativeDesync.MODE_DISORDER;
+        if (slot == 2) return ColgramNativeDesync.MODE_FAKE_TTL;
+        return ColgramNativeDesync.MODE_MULTI_SPLIT_SNI;
+    }
+
     /**
      * TCP-only byte-preserving segmentation for third-party proxy hops (SOCKS5, HTTP CONNECT, MTProto
      * FakeTLS). Never alters TLS records (no 2-record split) and never spawns duplicate ClientHello waves.
@@ -5437,6 +5450,16 @@ public class ColgramDpiBypass {
         }
         if (split <= 1 || split >= len) {
             split = Math.min(Math.max(2, len / 2), 16);
+        }
+        if (dest instanceof ColgramNativeDesync.NativeSocket && len > 2) {
+            int mode = selectProxyHopNativeMode(isTls, cellularNetwork, proxyHopModeSeq.getAndIncrement());
+            try {
+                ((ColgramNativeDesync.NativeSocket) dest).sendProxyHopDesync(
+                        buf, 0, len, split, mode, 3, cellularNetwork);
+                return;
+            } catch (Throwable ignored) {
+                // Fall back cleanly to byte-preserving 3-chunk Java write.
+            }
         }
         out.write(buf, 0, 1);
         out.flush();
@@ -6660,6 +6683,59 @@ public class ColgramDpiBypass {
         pipeWithAdvancedDesync(client, dest, call, generation, telegram, destHost, destPort, isMedia, startEpoch, false);
     }
 
+    static boolean isClientSpeaksFirstPort(int destPort) {
+        return destPort == 443 || destPort == 80 || destPort == 8443 || destPort == 8080;
+    }
+
+    static int initialPacketWaitMs(int destPort) {
+        return isClientSpeaksFirstPort(destPort) ? 1500 : 80;
+    }
+
+    private static byte[] extractLateInitialDesyncPayload(Socket client, InputStream cin,
+                                                          byte[] firstBuf, int firstLen, int destPort) {
+        if (firstBuf == null || firstLen <= 1) return null;
+        boolean startsTls = (firstBuf[0] & 0xFF) == 0x16 && firstBuf[1] == 0x03;
+        boolean looksHttp = !startsTls && findHttpHostSplit(firstBuf, firstLen) > 0;
+        if (!startsTls && !looksHttp && !isClientSpeaksFirstPort(destPort)) {
+            return null;
+        }
+        if (!startsTls) {
+            return java.util.Arrays.copyOf(firstBuf, firstLen);
+        }
+        int expected = firstLen >= 11
+                ? ColgramTlsMimic.expectedClientHelloLength(firstBuf, firstLen)
+                : (firstLen >= 5 ? 5 + (((firstBuf[3] & 0xFF) << 8) | (firstBuf[4] & 0xFF)) : -1);
+        if (expected <= firstLen || expected > 8192) {
+            return java.util.Arrays.copyOf(firstBuf, firstLen);
+        }
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(expected);
+        out.write(firstBuf, 0, firstLen);
+        int prevTimeout = 0;
+        boolean timeoutChanged = false;
+        try {
+            prevTimeout = client.getSoTimeout();
+            long deadlineNanos = System.nanoTime() + 220_000_000L;
+            byte[] tmp = new byte[Math.min(2048, expected - firstLen)];
+            while (out.size() < expected) {
+                long remNs = deadlineNanos - System.nanoTime();
+                if (remNs <= 0L) break;
+                int remMs = (int) Math.max(1L, Math.min(220L, (remNs + 999_999L) / 1_000_000L));
+                client.setSoTimeout(remMs);
+                timeoutChanged = true;
+                int n = cin.read(tmp, 0, Math.min(tmp.length, expected - out.size()));
+                if (n <= 0) break;
+                out.write(tmp, 0, n);
+            }
+        } catch (Throwable ignored) {
+            // Forward bytes received within the coalescing window.
+        } finally {
+            if (timeoutChanged) {
+                try { client.setSoTimeout(prevTimeout); } catch (Throwable ignored) {}
+            }
+        }
+        return out.toByteArray();
+    }
+
     private static void pipeWithAdvancedDesync(final Socket client, final Socket dest, final CallListener call,
                                                final long generation, final boolean telegram,
                                                final String destHost, final int destPort,
@@ -6676,7 +6752,8 @@ public class ColgramDpiBypass {
             byte[] firstPayload;
             try {
                 // Read full TLS ClientHello (including ~1800-2100B Chrome/YouTube/Discord Post-Quantum X25519MLKEM768!)
-                firstPayload = ColgramInitialPacketReader.readInitialPacket(client, 2048, 8192, 80, 220);
+                firstPayload = ColgramInitialPacketReader.readInitialPacket(
+                        client, 2048, 8192, initialPacketWaitMs(destPort), 220);
             } catch (Throwable err) {
                 closeQuietly(dest);
                 closeQuietly(client);
@@ -7057,6 +7134,7 @@ public class ColgramDpiBypass {
                 }
 
                 byte[] buffer = borrowRelayBuffer();
+                boolean pendingLateInitial = (firstPayload == null || firstPayload.length == 0);
                 try {
                     int len;
                     while (true) {
@@ -7072,6 +7150,10 @@ public class ColgramDpiBypass {
                         cleanClientEof = true;
                         clientSideClosed.set(true);
                         break;
+                    }
+                    final boolean isLateInitialChunk = pendingLateInitial;
+                    if (pendingLateInitial) {
+                        pendingLateInitial = false;
                     }
                     boolean appendedToReplay = false;
                     ColgramTelegramWsBridge.WsSession activeWs;
@@ -7144,13 +7226,47 @@ public class ColgramDpiBypass {
                             if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(len);
                         }
                     } else {
+                        byte[] lateInitPayload = (isLateInitialChunk && !overlayActive && len > 1)
+                                ? extractLateInitialDesyncPayload(client, cin, buffer, len, destPort)
+                                : null;
+                        int txLen = lateInitPayload != null ? lateInitPayload.length : len;
+                        if (lateInitPayload != null && allowL3Handoff && wsReplayBuf != null) {
+                            synchronized (handoffLock) {
+                                if (wsSessionRef.get() == null && rawWinnerSocketRef.get() == null
+                                        && l3RelaySocketRef.get() == null && !wsHandoffStarted.get()
+                                        && wsReplayBuf.size() + lateInitPayload.length <= 65536) {
+                                    wsReplayBuf.write(lateInitPayload, 0, lateInitPayload.length);
+                                    replayActive[0] = true;
+                                    appendedToReplay = true;
+                                }
+                            }
+                        }
                         try {
-                            dout.write(buffer, 0, len);
-                            flushIfDrained(cin, dout);
+                            if (lateInitPayload != null && lateInitPayload.length > 1) {
+                                if (proxyHop) {
+                                    sendProxyHopDesynced(dest, dout, lateInitPayload, lateInitPayload.length);
+                                } else {
+                                    boolean lateTls = ColgramTlsMimic.looksLikeClientHello(lateInitPayload);
+                                    String lateSni = lateTls
+                                            ? ColgramTlsMimic.extractSniHostname(lateInitPayload, lateInitPayload.length)
+                                            : null;
+                                    int lateStrat = (lateSni != null && !lateSni.isEmpty())
+                                            ? pickStrategyForHost(baseDomainKey(lateSni))
+                                            : chosenStrategyVal;
+                                    sendDesynced(dest, dout, lateInitPayload, lateInitPayload.length, lateStrat);
+                                }
+                            } else {
+                                dout.write(buffer, 0, len);
+                                flushIfDrained(cin, dout);
+                            }
                             ActiveSession t = trackedRef.get();
-                            if (t != null) t.onClientTx(safeElapsedRealtime(), len);
-                            if (isCurrentListener(generation)) toTargetBytes.addAndGet(len);
-                        } catch (java.io.IOException writeErr) {
+                            if (t != null) t.onClientTx(safeElapsedRealtime(), txLen);
+                            if (isCurrentListener(generation)) toTargetBytes.addAndGet(txLen);
+                        } catch (Exception desyncOrWriteErr) {
+                            if (!(desyncOrWriteErr instanceof java.io.IOException)) {
+                                throw new java.io.IOException(desyncOrWriteErr);
+                            }
+                            java.io.IOException writeErr = (java.io.IOException) desyncOrWriteErr;
                             if ((!wsCapable && !allowL3Handoff && !rawMtprotoReplayCapable) || firstReplySeen.get()) throw writeErr;
                             try {
                                 wsDialDone.await(wsAwaitMs + L3_RELAY_CONNECT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
@@ -7163,30 +7279,32 @@ public class ColgramDpiBypass {
                             if (activeWs == null && activeRaw == null && activeL3 == null) throw writeErr;
                             c2sAttachedHandoff = true;
                             if (!appendedToReplay) {
+                                byte[] forwardBuf = lateInitPayload != null ? lateInitPayload : buffer;
+                                int forwardLen = lateInitPayload != null ? lateInitPayload.length : len;
                                 if (activeWs != null) {
                                     ActiveSession t = trackedRef.get();
                                     if (t != null) {
-                                        t.onClientTx(safeElapsedRealtime(), len);
+                                        t.onClientTx(safeElapsedRealtime(), forwardLen);
                                         t.writingUpstream = true;
                                     }
                                     try {
                                         ColgramTelegramWsBridge.Obfuscated2FrameSplitter splitter = wsSplitterRef.get();
                                         if (splitter != null) {
-                                            splitter.feedToSession(buffer, 0, len, activeWs);
+                                            splitter.feedToSession(forwardBuf, 0, forwardLen, activeWs);
                                         } else {
-                                            activeWs.sendBinary(buffer, 0, len);
+                                            activeWs.sendBinary(forwardBuf, 0, forwardLen);
                                         }
                                     } finally {
                                         if (t != null) t.writingUpstream = false;
                                     }
                                     if (t != null) t.onClientTx(safeElapsedRealtime(), 0);
-                                    if (isCurrentListener(generation)) toTargetBytes.addAndGet(len);
+                                    if (isCurrentListener(generation)) toTargetBytes.addAndGet(forwardLen);
                                 } else {
                                     Socket targetHandoff = activeRaw != null ? activeRaw : activeL3;
                                     OutputStream l3Out = targetHandoff.getOutputStream();
-                                    l3Out.write(buffer, 0, len);
+                                    l3Out.write(forwardBuf, 0, forwardLen);
                                     l3Out.flush();
-                                    if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(len);
+                                    if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(forwardLen);
                                 }
                             }
                         }

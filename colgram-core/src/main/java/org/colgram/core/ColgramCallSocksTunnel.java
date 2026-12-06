@@ -47,6 +47,12 @@ public final class ColgramCallSocksTunnel {
     /** A separate authenticated loopback listener owned by this exact call tunnel. */
     public static long startLocalDpi(Context context) throws IOException {
         Context app = requireAvailable(context);
+        if (isSystemDpiStartingOrRunning(app) || "stopping".equals(systemDpiStatus(app))) {
+            stopSystemDpi(app);
+            if (!awaitStopped(app, 3_500L)) {
+                throw new IOException("Системный DPI-туннель не освободился перед звонком");
+            }
+        }
         long route = ColgramRouteEpoch.snapshot();
         ColgramDpiBypass.CallListener local = new ColgramDpiBypass.CallListener(false);
         try {
@@ -164,11 +170,7 @@ public final class ColgramCallSocksTunnel {
     }
 
     public static String status(Context context, boolean localDpi) {
-        String st = status(context, localDpi, -1L);
-        if (localDpi && !"running".equals(st) && "running".equals(systemDpiStatus(context))) {
-            return "running";
-        }
-        return st;
+        return status(context, localDpi, -1L);
     }
 
     public static String status(Context context, boolean localDpi, long generation) {

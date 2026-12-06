@@ -227,6 +227,7 @@ public final class ColgramCallRoutes {
         final ProxySettings socks;
         final String subscription;
         final boolean oldWarp;
+        final boolean wasSystemDpiRunning;
         volatile boolean started;
         volatile long engineGeneration = -1L;
 
@@ -239,6 +240,8 @@ public final class ColgramCallRoutes {
             this.socks = socks;
             this.subscription = subscription;
             oldWarp = ColgramConfig.isWarpEnabled();
+            wasSystemDpiRunning = ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(app)
+                    || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(app));
             epoch = ColgramRouteEpoch.next();
         }
     }
@@ -326,8 +329,14 @@ public final class ColgramCallRoutes {
             try {
                 if (pending != work || !ColgramRouteEpoch.isCurrent(work.epoch))
                     throw new IllegalStateException("Запуск отменён.");
-                if (hasVpn(work.app)) throw new IllegalStateException("Активен другой Android VPN.");
                 work.started = true;
+                if (work.wasSystemDpiRunning) {
+                    ColgramCallSocksTunnel.stopSystemDpi(work.app);
+                    if (!ColgramCallSocksTunnel.awaitStopped(work.app, 3_500L)) {
+                        throw new IllegalStateException("Не удалось переключить локальный обход для звонка.");
+                    }
+                }
+                if (hasVpn(work.app)) throw new IllegalStateException("Активен другой Android VPN.");
                 switch (work.mode) {
                     case WARP:
                         ColgramConfig.setWarpEnabled(true);
@@ -428,6 +437,14 @@ public final class ColgramCallRoutes {
                     break;
                 default:
                     break;
+            }
+            if (work.wasSystemDpiRunning && ColgramRouteEpoch.isCurrent(work.epoch)) {
+                if (ColgramCallSocksTunnel.awaitStopped(work.app, 3_500L)
+                        && ColgramRouteEpoch.isCurrent(work.epoch)) {
+                    try {
+                        ColgramCallSocksTunnel.startSystemDpi(work.app);
+                    } catch (Throwable ignored) {}
+                }
             }
         });
     }
