@@ -167,7 +167,7 @@ class CoreCacheAndDbSyncContractsTest(unittest.TestCase):
 
     def test_colgram_database_blocked_cache_and_batched_mark_messages_deleted(self):
         db = read_text(CORE / "ColgramDatabase.java")
-        self.assertIn("DATABASE_VERSION = 7", db)
+        self.assertIn("DATABASE_VERSION = 8", db)
         self.assertIn("blockedUsersCache", db)
         blocked_fn = extract_method(db, "public boolean isNotificationsBlockedFrom(long userId)")
         self.assertIn("blockedUsersCache.contains(userId)", blocked_fn)

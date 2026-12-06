@@ -33,6 +33,7 @@ import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.CubicBezierInterpolator;
 import org.telegram.ui.Components.LayoutHelper;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 
 /**
@@ -66,6 +67,7 @@ public class ColgramFloatWindowManager {
         WindowManager windowManager;
         FrameLayout.LayoutParams inAppParams;
         FrameLayout inAppHost;
+        WeakReference<Activity> hostActivityRef;
         boolean inAppOverlay;
         boolean attached;
         boolean collapsed;
@@ -144,7 +146,8 @@ public class ColgramFloatWindowManager {
         }
         final Context appContext = context.getApplicationContext();
         final boolean useSystemOverlay = hasSystemOverlayPermission(appContext);
-        final Activity hostActivity = useSystemOverlay ? null : AndroidUtilities.findActivity(context);
+        final Activity originActivity = AndroidUtilities.findActivity(context);
+        final Activity hostActivity = useSystemOverlay ? null : originActivity;
         if (!useSystemOverlay && hostActivity == null) {
             return null;
         }
@@ -239,6 +242,7 @@ public class ColgramFloatWindowManager {
                     nextId++, appKey, content, root, column, bodyWrapper, resizeGrip, titleView, title, callbacks);
             window.windowManager = windowManager;
             window.inAppHost = inAppHost;
+            window.hostActivityRef = originActivity != null ? new WeakReference<>(originActivity) : null;
             window.inAppOverlay = !useSystemOverlay;
 
             // Header action controls: Shrink (-), Enlarge (+), Restore full (<->), Close (X)
@@ -739,10 +743,12 @@ public class ColgramFloatWindowManager {
 
         CornerResizeGripView(Context ctx, int ink) {
             super(ctx);
-            linePaint.setColor((ink & 0x00FFFFFF) | 0xCC000000);
+            int bgColor = 0x55000000;
+            int gripInk = ColgramThemePolicy.contrastInkOn(bgColor);
+            linePaint.setColor((gripInk & 0x00FFFFFF) | 0xCC000000);
             linePaint.setStrokeWidth(Math.max(1.5f, AndroidUtilities.dp(1.6f)));
             linePaint.setStrokeCap(Paint.Cap.ROUND);
-            bgPaint.setColor(0x55000000);
+            bgPaint.setColor(bgColor);
         }
 
         @Override
@@ -811,6 +817,7 @@ public class ColgramFloatWindowManager {
                         && window.inAppHost.getParent() instanceof ViewGroup) {
                     ((ViewGroup) window.inAppHost.getParent()).removeView(window.inAppHost);
                 }
+                window.inAppHost = null;
             } else {
                 WindowManager wm = window.windowManager != null
                         ? window.windowManager
@@ -831,15 +838,62 @@ public class ColgramFloatWindowManager {
         }
     }
 
-    public static void closeAll() {
+    public static void bringInAppHostToFront(Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed() || windows.isEmpty()) {
+            return;
+        }
+        try {
+            ViewGroup parent = activity.findViewById(android.R.id.content);
+            if (parent != null) {
+                View existing = parent.findViewWithTag(IN_APP_HOST_TAG);
+                if (existing != null) {
+                    existing.bringToFront();
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static void closeForActivity(Activity activity) {
+        if (activity == null || windows.isEmpty()) {
+            return;
+        }
+        View contentRoot = null;
+        try {
+            contentRoot = activity.findViewById(android.R.id.content);
+        } catch (Throwable ignored) {}
+        ArrayList<FloatWindow> toClose = new ArrayList<>();
         for (int i = windows.size() - 1; i >= 0; i--) {
-            FloatWindow w = windows.remove(i);
+            FloatWindow w = windows.get(i);
+            if (w == null) {
+                windows.remove(i);
+                continue;
+            }
+            Activity bound = w.hostActivityRef != null ? w.hostActivityRef.get() : null;
+            boolean sameHost = (bound == activity)
+                    || (bound == null && w.hostActivityRef != null)
+                    || (w.inAppOverlay && w.inAppHost != null && (contentRoot == null || w.inAppHost.getParent() == contentRoot));
+            if (sameHost) {
+                windows.remove(i);
+                toClose.add(w);
+            }
+        }
+        for (int i = 0; i < toClose.size(); i++) {
+            FloatWindow w = toClose.get(i);
+            w.attached = false;
+            detachWindowImmediate(w, true);
+        }
+    }
+
+    public static void closeAll() {
+        ArrayList<FloatWindow> snapshot = new ArrayList<>(windows);
+        windows.clear();
+        for (int i = snapshot.size() - 1; i >= 0; i--) {
+            FloatWindow w = snapshot.get(i);
             if (w != null) {
                 w.attached = false;
                 detachWindowImmediate(w, true);
             }
         }
-        windows.clear();
     }
 
     public static boolean requestOverlayPermission(Activity activity) {

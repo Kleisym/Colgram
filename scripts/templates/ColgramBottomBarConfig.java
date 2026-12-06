@@ -25,6 +25,7 @@ import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -235,6 +236,45 @@ public final class ColgramBottomBarConfig {
         notifyListeners();
     }
 
+    /** Atomically persists both disabled native tabs and extra dock buttons, firing listeners once. */
+    public static void applyConfig(Set<String> disabledNativeKeys, List<String> enabledExtraIds) {
+        Set<String> cleanDisabled = new LinkedHashSet<>();
+        if (disabledNativeKeys != null) {
+            for (String k : disabledNativeKeys) {
+                if (k == null) continue;
+                String norm = k.trim().toLowerCase(java.util.Locale.ROOT);
+                if (!norm.isEmpty() && !ColgramBottomBarPolicy.isToggleLocked(norm)) {
+                    cleanDisabled.add(norm);
+                }
+            }
+        }
+        Set<String> normalizedDisabled = Collections.unmodifiableSet(cleanDisabled);
+
+        LinkedHashSet<String> uniqueIds = new LinkedHashSet<>();
+        if (enabledExtraIds != null) {
+            for (String id : enabledExtraIds) {
+                if (id != null) {
+                    String clean = id.trim();
+                    if (findDef(clean) != null) {
+                        uniqueIds.add(clean);
+                    }
+                }
+            }
+        }
+        List<String> normalizedIds = Collections.unmodifiableList(new ArrayList<>(uniqueIds));
+
+        cachedDisabledNativeKeys = normalizedDisabled;
+        cachedEnabledIds = normalizedIds;
+        SharedPreferences prefs = getPrefs();
+        if (prefs != null) {
+            prefs.edit()
+                    .putString(KEY_DISABLED_NATIVE_TABS, ColgramBottomBarPolicy.serializeDisabledKeys(normalizedDisabled))
+                    .putString(KEY_EXTRA_BUTTONS, TextUtils.join(",", normalizedIds))
+                    .apply();
+        }
+        notifyListeners();
+    }
+
     private static List<String> parseOrderedValidIds(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
             return Collections.emptyList();
@@ -334,8 +374,8 @@ public final class ColgramBottomBarConfig {
                     target = currentlyDark ? Theme.getTheme("Day") : Theme.getCurrentNightTheme();
                 }
                 if (target != null) {
-                    Theme.applyTheme(target, !currentlyDark);
-                    LaunchActivity.colgramSyncAllPanesAfterTheme(target, !currentlyDark);
+                    Theme.applyTheme(target, false);
+                    LaunchActivity.colgramSyncAllPanesAfterTheme(target, false);
                 }
                 if (onUiChanged != null) onUiChanged.run();
                 ColgramUiKit.showNotice(hostFragment, R.drawable.msg_theme,
@@ -697,8 +737,22 @@ public final class ColgramBottomBarConfig {
             for (int i = 0; i < ALL_BUTTONS.length; i++) {
                 if (checked[i] && isButtonAvailable(ALL_BUTTONS[i])) selected.add(ALL_BUTTONS[i].id);
             }
-            setDisabledNativeKeys(disabledNative);
-            setEnabledIds(selected);
+            applyConfig(disabledNative, selected);
+            try {
+                int acc = hostFragment.getCurrentAccount();
+                UserConfig uc = UserConfig.getInstance(acc);
+                boolean callsOn = !disabledNative.contains(ColgramBottomBarPolicy.KEY_CALLS);
+                boolean settingsOn = !disabledNative.contains(ColgramBottomBarPolicy.KEY_SETTINGS);
+                if (callsOn && !settingsOn && !uc.showCallsTab) {
+                    uc.showCallsTab = true;
+                    uc.saveConfig(false);
+                    NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+                } else if (settingsOn && !callsOn && uc.showCallsTab) {
+                    uc.showCallsTab = false;
+                    uc.saveConfig(false);
+                    NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+                }
+            } catch (Throwable ignored) {}
             if (onApplied != null) onApplied.run();
             sheet.dismiss();
             ColgramUiKit.showNotice(act, R.drawable.msg_check_s,

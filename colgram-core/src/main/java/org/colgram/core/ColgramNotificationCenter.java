@@ -1,0 +1,725 @@
+package org.colgram.core;
+
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationChannelGroup;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
+
+import java.util.Calendar;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * ColgramNotificationCenter — Pure-local Android notification engine for Colgram events.
+ *
+ * Manages 3 base Android 8+ NotificationChannels ({@code colgram_smart_high},
+ * {@code colgram_smart_default}, {@code colgram_smart_silent}) plus on-demand sound/vibration
+ * profile channels under one channel group so style, sound, and vibration changes take effect
+ * immediately on Android 8–16 without hitting channel immutability limits.
+ *
+ * Every public dispatch entrypoint is fail-safe and never throws (graceful no-op on JVM or
+ * before {@link #init(Context)}).
+ */
+public final class ColgramNotificationCenter {
+
+    public static final String CHANNEL_GROUP_ID = "colgram_smart_group";
+    public static final String CHANNEL_HIGH = "colgram_smart_high";
+    public static final String CHANNEL_DEFAULT = "colgram_smart_default";
+    public static final String CHANNEL_SILENT = "colgram_smart_silent";
+    public static final String GROUP_KEY = "org.colgram.SMART_EVENTS";
+
+    private static final int SUMMARY_NOTIFICATION_ID = 77200;
+    private static final int EVENT_NOTIFICATION_ID_BASE = 77201;
+    private static final int EVENT_NOTIFICATION_ID_SPAN = 64;
+    private static final int TEST_NOTIFICATION_ID = 77299;
+
+    private static volatile Context appContext;
+    private static volatile long activeDialogId = 0L;
+
+    private static final ConcurrentHashMap<Integer, Long> LAST_POST_MS_BY_CATEGORY = new ConcurrentHashMap<>();
+    private static final AtomicInteger NEXT_ID_SEQ = new AtomicInteger(0);
+
+    private ColgramNotificationCenter() {
+    }
+
+    public static void init(Context context) {
+        if (context == null) return;
+        try {
+            Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            appContext = app;
+            ColgramNotificationPrefs.init(app);
+            ensureBaseChannels(app);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void setActiveDialogId(long dialogId) {
+        activeDialogId = dialogId;
+    }
+
+    public static long getActiveDialogId() {
+        return activeDialogId;
+    }
+
+    public static boolean areAndroidNotificationsEnabled(Context context) {
+        Context ctx = resolveContext(context);
+        if (ctx == null) return false;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return false;
+            if (Build.VERSION.SDK_INT >= 24) {
+                return nm.areNotificationsEnabled();
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean hasPostNotificationsPermission(Context context) {
+        if (Build.VERSION.SDK_INT < 33) {
+            return true;
+        }
+        Context ctx = resolveContext(context);
+        if (ctx == null) return false;
+        try {
+            return ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean openSystemNotificationSettings(Context context) {
+        Context ctx = resolveContext(context);
+        if (ctx == null) return false;
+        try {
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= 26) {
+                intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName());
+            } else {
+                intent = new Intent("android.settings.APP_NOTIFICATION_SETTINGS")
+                        .putExtra("app_package", ctx.getPackageName())
+                        .putExtra("app_uid", ctx.getApplicationInfo().uid);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return true;
+        } catch (Throwable firstErr) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + ctx.getPackageName()));
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Pure-JVM helper resolving the exact Android 8+ NotificationChannel ID for a delivery profile.
+     * Base defaults map directly to the 3 primary channels; customized sound/vibration combos map
+     * to deterministic profile channel IDs to bypass Android 8+ channel immutability.
+     */
+    public static String resolveChannelId(int effectiveStyle, boolean effectiveSound, int effectiveVibrationMode) {
+        if (effectiveStyle == ColgramNotificationPrefs.STYLE_SILENT) {
+            return CHANNEL_SILENT;
+        }
+        String base = effectiveStyle == ColgramNotificationPrefs.STYLE_HEADS_UP
+                ? CHANNEL_HIGH
+                : CHANNEL_DEFAULT;
+        if (effectiveSound && effectiveVibrationMode == ColgramNotificationPrefs.VIBRATION_SHORT) {
+            return base;
+        }
+        return base + "_s" + (effectiveSound ? "1" : "0") + "_v" + effectiveVibrationMode;
+    }
+
+    public static void notifyDeletedMessage(
+            long dialogId,
+            int count,
+            boolean isMuted,
+            boolean isChannel,
+            boolean isSelfAction,
+            String chatTitle,
+            String preview) {
+        try {
+            int safeCount = Math.max(1, count);
+            String cleanChat = cleanText(chatTitle);
+            String title;
+            if (!cleanChat.isEmpty()) {
+                title = safeCount > 1
+                        ? ("Удалено " + safeCount + " сообщ. · " + cleanChat)
+                        : ("Удалено в " + cleanChat);
+            } else {
+                title = safeCount > 1
+                        ? ("Удалены сообщения (" + safeCount + ")")
+                        : "Удалённое сообщение";
+            }
+            String cleanPreview = cleanText(preview);
+            String rawBody;
+            if (!cleanPreview.isEmpty()) {
+                rawBody = safeCount > 1
+                        ? ("Сохранено " + safeCount + " сообщ.: " + cleanPreview)
+                        : cleanPreview;
+            } else {
+                rawBody = safeCount > 1
+                        ? ("Сохранено в анти-удалении Colgram: " + safeCount + " сообщ.")
+                        : "Сообщение сохранено в анти-удалении Colgram";
+            }
+            dispatchInternal(
+                    ColgramNotificationPrefs.CAT_DELETED,
+                    false,
+                    dialogId,
+                    isMuted,
+                    isChannel,
+                    isSelfAction,
+                    title,
+                    rawBody);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void notifyEditedMessage(
+            long dialogId,
+            boolean isMuted,
+            boolean isChannel,
+            boolean isSelfAction,
+            String chatTitle,
+            String oldPreview,
+            String newPreview) {
+        try {
+            String cleanChat = cleanText(chatTitle);
+            String title = !cleanChat.isEmpty()
+                    ? ("Изменено в " + cleanChat)
+                    : "Сообщение изменено";
+            String oldText = clipSingleLine(oldPreview, 110);
+            String newText = clipSingleLine(newPreview, 110);
+            String rawBody;
+            if (!oldText.isEmpty() && !newText.isEmpty()) {
+                rawBody = "Было: " + oldText + "\nСтало: " + newText;
+            } else if (!oldText.isEmpty()) {
+                rawBody = "Было: " + oldText;
+            } else if (!newText.isEmpty()) {
+                rawBody = "Стало: " + newText;
+            } else {
+                rawBody = "История правок сохранена в Colgram";
+            }
+            dispatchInternal(
+                    ColgramNotificationPrefs.CAT_EDITED,
+                    false,
+                    dialogId,
+                    isMuted,
+                    isChannel,
+                    isSelfAction,
+                    title,
+                    rawBody);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void notifyDefenderEvent(String title, String details, boolean critical) {
+        try {
+            String safeTitle = cleanText(title);
+            if (safeTitle.isEmpty()) safeTitle = "Бот-защитник Colgram";
+            String safeDetails = cleanText(details);
+            if (safeDetails.isEmpty()) {
+                safeDetails = critical ? "Обнаружена критичная проблема безопасности" : "Аудит безопасности завершён";
+            }
+            dispatchInternal(
+                    ColgramNotificationPrefs.CAT_DEFENDER,
+                    critical,
+                    0L,
+                    false,
+                    false,
+                    false,
+                    safeTitle,
+                    safeDetails);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void notifyBypassEvent(String title, String details, boolean critical) {
+        try {
+            String safeTitle = cleanText(title);
+            if (safeTitle.isEmpty()) safeTitle = "Обход сети Colgram";
+            String safeDetails = cleanText(details);
+            if (safeDetails.isEmpty()) {
+                safeDetails = "Изменение состояния сетевого маршрута Colgram";
+            }
+            dispatchInternal(
+                    ColgramNotificationPrefs.CAT_BYPASS,
+                    critical,
+                    0L,
+                    false,
+                    false,
+                    false,
+                    safeTitle,
+                    safeDetails);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void notifyColemailerEvent(String title, String details, boolean critical) {
+        try {
+            String safeTitle = cleanText(title);
+            if (safeTitle.isEmpty()) safeTitle = "Рассыльщик Colgram";
+            String safeDetails = cleanText(details);
+            if (safeDetails.isEmpty()) {
+                safeDetails = critical ? "Кампания приостановлена из-за ограничения" : "Событие рассыльщика Colemailer";
+            }
+            dispatchInternal(
+                    ColgramNotificationPrefs.CAT_COLEMAILER,
+                    critical,
+                    0L,
+                    false,
+                    false,
+                    false,
+                    safeTitle,
+                    safeDetails);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void notifyStorageEvent(String title, String details) {
+        try {
+            String safeTitle = cleanText(title);
+            if (safeTitle.isEmpty()) safeTitle = "Хранилище Colgram";
+            String safeDetails = cleanText(details);
+            if (safeDetails.isEmpty()) {
+                safeDetails = "Автоочистка кэша Colgram выполнена";
+            }
+            dispatchInternal(
+                    ColgramNotificationPrefs.CAT_STORAGE,
+                    false,
+                    0L,
+                    false,
+                    false,
+                    false,
+                    safeTitle,
+                    safeDetails);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void notifyOtaEvent(String title, String details) {
+        try {
+            String safeTitle = cleanText(title);
+            if (safeTitle.isEmpty()) safeTitle = "Обновление Colgram";
+            String safeDetails = cleanText(details);
+            if (safeDetails.isEmpty()) {
+                safeDetails = "Проверьте раздел обновлений в настройках Colgram";
+            }
+            dispatchInternal(
+                    ColgramNotificationPrefs.CAT_OTA,
+                    false,
+                    0L,
+                    false,
+                    false,
+                    false,
+                    safeTitle,
+                    safeDetails);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Immediately posts a preview notification using the user's current style, sound, vibration,
+     * lockscreen privacy, preview, and grouping settings (bypassing master, quiet hours, and cooldown).
+     * Returns {@code true} if delivered to Android's NotificationManager.
+     */
+    public static boolean sendTestNotification(Context context) {
+        try {
+            if (context != null) {
+                init(context);
+            }
+            Context ctx = resolveContext(context);
+            if (ctx == null) return false;
+            if (!areAndroidNotificationsEnabled(ctx) || !hasPostNotificationsPermission(ctx)) {
+                return false;
+            }
+            int style = ColgramNotificationPrefs.getDisplayStyle();
+            boolean sound = style != ColgramNotificationPrefs.STYLE_SILENT
+                    && ColgramNotificationPrefs.isSoundEnabled();
+            int vib = style != ColgramNotificationPrefs.STYLE_SILENT
+                    ? ColgramNotificationPrefs.getVibrationMode()
+                    : ColgramNotificationPrefs.VIBRATION_OFF;
+            String rawBody = "Стиль: " + ColgramNotificationPrefs.getDisplayStyleLabel(style)
+                    + " · Звук: " + (sound ? "вкл" : "выкл")
+                    + " · Вибрация: " + ColgramNotificationPrefs.getVibrationLabel(vib)
+                    + " · Блокировка: " + ColgramNotificationPrefs.getLockscreenLabel(
+                            ColgramNotificationPrefs.getLockscreenMode());
+            String body = ColgramNotificationPrefs.redactBodyForPreview(
+                    ColgramNotificationPrefs.CAT_DEFENDER,
+                    rawBody,
+                    ColgramNotificationPrefs.isShowContentPreview());
+            return postNotification(
+                    ctx,
+                    TEST_NOTIFICATION_ID,
+                    0L,
+                    "Тестовое уведомление Colgram",
+                    body,
+                    style,
+                    sound,
+                    vib);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void dispatchInternal(
+            int category,
+            boolean critical,
+            long dialogId,
+            boolean isMuted,
+            boolean isChannel,
+            boolean isSelfAction,
+            String title,
+            String rawBody) {
+        Context ctx = appContext;
+        if (ctx == null) {
+            return;
+        }
+        if (!areAndroidNotificationsEnabled(ctx) || !hasPostNotificationsPermission(ctx)) {
+            return;
+        }
+        final long nowMs = System.currentTimeMillis();
+        final int hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        final long currentActive = activeDialogId;
+
+        final ColgramNotificationPrefs.Decision[] holder = new ColgramNotificationPrefs.Decision[1];
+        LAST_POST_MS_BY_CATEGORY.compute(category, (k, prevMs) -> {
+            long lastMs = prevMs == null ? 0L : prevMs;
+            ColgramNotificationPrefs.Decision d = ColgramNotificationPrefs.evaluate(
+                    category,
+                    critical,
+                    dialogId,
+                    isMuted,
+                    isChannel,
+                    isSelfAction,
+                    currentActive,
+                    hourOfDay,
+                    nowMs,
+                    lastMs);
+            holder[0] = d;
+            return d.allowed ? nowMs : prevMs;
+        });
+
+        ColgramNotificationPrefs.Decision decision = holder[0];
+        if (decision == null || !decision.allowed) {
+            return;
+        }
+
+        String finalBody = ColgramNotificationPrefs.redactBodyForPreview(
+                category, rawBody, ColgramNotificationPrefs.isShowContentPreview());
+        int notificationId = EVENT_NOTIFICATION_ID_BASE
+                + Math.floorMod(NEXT_ID_SEQ.getAndIncrement(), EVENT_NOTIFICATION_ID_SPAN);
+        postNotification(
+                ctx,
+                notificationId,
+                dialogId,
+                title,
+                finalBody,
+                decision.effectiveStyle,
+                decision.effectiveSound,
+                decision.effectiveVibrationMode);
+    }
+
+    private static boolean postNotification(
+            Context ctx,
+            int notificationId,
+            long dialogId,
+            String title,
+            String body,
+            int effectiveStyle,
+            boolean effectiveSound,
+            int effectiveVibrationMode) {
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return false;
+
+        String channelId = resolveChannelId(effectiveStyle, effectiveSound, effectiveVibrationMode);
+        if (Build.VERSION.SDK_INT >= 26) {
+            ensureBaseChannels(ctx);
+            ensureChannelForProfile(nm, channelId, effectiveStyle, effectiveSound, effectiveVibrationMode);
+        }
+
+        int smallIcon = resolveSmallIcon(ctx);
+        PendingIntent contentIntent = buildLaunchPendingIntent(ctx, notificationId, dialogId);
+        int lockscreenMode = ColgramNotificationPrefs.getLockscreenMode();
+        boolean groupEnabled = ColgramNotificationPrefs.isGroupNotifications();
+
+        Notification.Builder builder = createBuilder(ctx, channelId);
+        builder.setSmallIcon(smallIcon)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setAutoCancel(true)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setCategory(Notification.CATEGORY_STATUS);
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent);
+        }
+        if (body != null && (body.length() > 44 || body.indexOf('\n') >= 0)) {
+            builder.setStyle(new Notification.BigTextStyle().bigText(body));
+        }
+
+        applyLegacyAlerting(builder, effectiveStyle, effectiveSound, effectiveVibrationMode);
+        applyLockscreenPrivacy(ctx, builder, channelId, smallIcon, title, body, lockscreenMode);
+
+        if (Build.VERSION.SDK_INT >= 20 && groupEnabled) {
+            builder.setGroup(GROUP_KEY);
+            if (Build.VERSION.SDK_INT >= 26) {
+                builder.setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN);
+            }
+        }
+
+        nm.notify(notificationId, builder.build());
+
+        if (Build.VERSION.SDK_INT >= 20) {
+            if (groupEnabled) {
+                postGroupSummary(ctx, nm, smallIcon, contentIntent);
+            } else {
+                nm.cancel(SUMMARY_NOTIFICATION_ID);
+            }
+        }
+        return true;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Notification.Builder createBuilder(Context ctx, String channelId) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            return new Notification.Builder(ctx, channelId);
+        }
+        return new Notification.Builder(ctx);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void applyLegacyAlerting(
+            Notification.Builder builder,
+            int effectiveStyle,
+            boolean effectiveSound,
+            int effectiveVibrationMode) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            return;
+        }
+        if (effectiveStyle == ColgramNotificationPrefs.STYLE_HEADS_UP) {
+            builder.setPriority(Notification.PRIORITY_HIGH);
+        } else if (effectiveStyle == ColgramNotificationPrefs.STYLE_SILENT) {
+            builder.setPriority(Notification.PRIORITY_LOW);
+        } else {
+            builder.setPriority(Notification.PRIORITY_DEFAULT);
+        }
+        if (effectiveStyle == ColgramNotificationPrefs.STYLE_SILENT) {
+            builder.setSound(null);
+            builder.setVibrate(new long[0]);
+            return;
+        }
+        if (effectiveSound) {
+            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            builder.setSound(soundUri);
+        } else {
+            builder.setSound(null);
+        }
+        long[] pattern = ColgramNotificationPrefs.getVibrationPattern(effectiveVibrationMode);
+        builder.setVibrate(pattern);
+    }
+
+    private static void applyLockscreenPrivacy(
+            Context ctx,
+            Notification.Builder builder,
+            String channelId,
+            int smallIcon,
+            String title,
+            String body,
+            int lockscreenMode) {
+        if (Build.VERSION.SDK_INT < 21) {
+            return;
+        }
+        if (lockscreenMode == ColgramNotificationPrefs.LOCKSCREEN_FULL) {
+            builder.setVisibility(Notification.VISIBILITY_PUBLIC);
+        } else if (lockscreenMode == ColgramNotificationPrefs.LOCKSCREEN_HIDDEN) {
+            builder.setVisibility(Notification.VISIBILITY_SECRET);
+        } else {
+            builder.setVisibility(Notification.VISIBILITY_PRIVATE);
+            Notification.Builder pub = createBuilder(ctx, channelId);
+            pub.setSmallIcon(smallIcon)
+                    .setContentTitle(title)
+                    .setContentText(ColgramNotificationPrefs.resolvePublicLockscreenText(lockscreenMode, body))
+                    .setAutoCancel(true);
+            builder.setPublicVersion(pub.build());
+        }
+    }
+
+    private static void postGroupSummary(
+            Context ctx,
+            NotificationManager nm,
+            int smallIcon,
+            PendingIntent contentIntent) {
+        if (Build.VERSION.SDK_INT < 20) return;
+        Notification.Builder summary = createBuilder(ctx, CHANNEL_SILENT);
+        summary.setSmallIcon(smallIcon)
+                .setContentTitle("События Colgram")
+                .setContentText("Локальные уведомления Colgram")
+                .setAutoCancel(true)
+                .setGroup(GROUP_KEY)
+                .setGroupSummary(true);
+        if (Build.VERSION.SDK_INT >= 26) {
+            summary.setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN);
+        }
+        if (contentIntent != null) {
+            summary.setContentIntent(contentIntent);
+        }
+        nm.notify(SUMMARY_NOTIFICATION_ID, summary.build());
+    }
+
+    private static void ensureBaseChannels(Context ctx) {
+        if (Build.VERSION.SDK_INT < 26 || ctx == null) return;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannelGroup group = new NotificationChannelGroup(CHANNEL_GROUP_ID, "Уведомления Colgram");
+            nm.createNotificationChannelGroup(group);
+
+            ensureChannelForProfile(nm, CHANNEL_HIGH,
+                    ColgramNotificationPrefs.STYLE_HEADS_UP, true, ColgramNotificationPrefs.VIBRATION_SHORT);
+            ensureChannelForProfile(nm, CHANNEL_DEFAULT,
+                    ColgramNotificationPrefs.STYLE_DEFAULT, true, ColgramNotificationPrefs.VIBRATION_SHORT);
+            ensureChannelForProfile(nm, CHANNEL_SILENT,
+                    ColgramNotificationPrefs.STYLE_SILENT, false, ColgramNotificationPrefs.VIBRATION_OFF);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void ensureChannelForProfile(
+            NotificationManager nm,
+            String channelId,
+            int effectiveStyle,
+            boolean effectiveSound,
+            int effectiveVibrationMode) {
+        if (Build.VERSION.SDK_INT < 26 || nm == null) return;
+        if (nm.getNotificationChannel(channelId) != null) {
+            return;
+        }
+        int importance;
+        String name;
+        if (effectiveStyle == ColgramNotificationPrefs.STYLE_HEADS_UP) {
+            importance = NotificationManager.IMPORTANCE_HIGH;
+            name = CHANNEL_HIGH.equals(channelId)
+                    ? "Colgram — Всплывающие"
+                    : ("Colgram — Всплывающие (" + (effectiveSound ? "звук" : "без звука")
+                            + ", " + ColgramNotificationPrefs.getVibrationLabel(effectiveVibrationMode) + ")");
+        } else if (effectiveStyle == ColgramNotificationPrefs.STYLE_SILENT) {
+            importance = NotificationManager.IMPORTANCE_LOW;
+            name = "Colgram — Тихие";
+        } else {
+            importance = NotificationManager.IMPORTANCE_DEFAULT;
+            name = CHANNEL_DEFAULT.equals(channelId)
+                    ? "Colgram — Обычные"
+                    : ("Colgram — Обычные (" + (effectiveSound ? "звук" : "без звука")
+                            + ", " + ColgramNotificationPrefs.getVibrationLabel(effectiveVibrationMode) + ")");
+        }
+
+        NotificationChannel ch = new NotificationChannel(channelId, name, importance);
+        ch.setGroup(CHANNEL_GROUP_ID);
+        ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+
+        if (effectiveStyle == ColgramNotificationPrefs.STYLE_SILENT || !effectiveSound) {
+            ch.setSound(null, null);
+        } else {
+            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+            ch.setSound(soundUri, attrs);
+        }
+
+        long[] pattern = effectiveStyle == ColgramNotificationPrefs.STYLE_SILENT
+                ? new long[0]
+                : ColgramNotificationPrefs.getVibrationPattern(effectiveVibrationMode);
+        if (pattern != null && pattern.length > 0) {
+            ch.enableVibration(true);
+            ch.setVibrationPattern(pattern);
+        } else {
+            ch.enableVibration(false);
+        }
+        nm.createNotificationChannel(ch);
+    }
+
+    static int resolveSelectedAccount() {
+        try {
+            Class<?> uc = Class.forName("org.telegram.messenger.UserConfig");
+            int acc = uc.getField("selectedAccount").getInt(null);
+            if (acc >= 0 && acc < 16) {
+                return acc;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static PendingIntent buildLaunchPendingIntent(Context ctx, int requestCode, long dialogId) {
+        try {
+            Intent open = new Intent();
+            open.setClassName(ctx.getPackageName(), "org.telegram.ui.LaunchActivity");
+            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (dialogId != 0L) {
+                open.putExtra("colgram_dialog_id", dialogId);
+                open.putExtra("currentAccount", resolveSelectedAccount());
+            }
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            return PendingIntent.getActivity(ctx, requestCode, open, flags);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int resolveSmallIcon(Context ctx) {
+        try {
+            int res = ctx.getResources().getIdentifier("notification", "drawable", ctx.getPackageName());
+            if (res != 0) return res;
+        } catch (Throwable ignored) {
+        }
+        return android.R.drawable.ic_dialog_info;
+    }
+
+    private static Context resolveContext(Context explicit) {
+        if (explicit != null) {
+            return explicit.getApplicationContext() != null ? explicit.getApplicationContext() : explicit;
+        }
+        return appContext;
+    }
+
+    private static String cleanText(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String clipSingleLine(String s, int maxLen) {
+        if (s == null) return "";
+        String cleaned = s.replace('\r', ' ').replace('\n', ' ').trim();
+        if (cleaned.length() <= maxLen) return cleaned;
+        return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
+    }
+
+    /** Test-only helper to clear active dialog & cooldown timestamps cleanly. */
+    static void resetForTest() {
+        appContext = null;
+        activeDialogId = 0L;
+        LAST_POST_MS_BY_CATEGORY.clear();
+    }
+}

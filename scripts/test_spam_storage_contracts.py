@@ -75,14 +75,14 @@ class SpamStorageContractsTest(unittest.TestCase):
 
     def test_database_v7_and_performance_test_sync(self):
         db_src = _read(os.path.join(CORE_DIR, "ColgramDatabase.java"))
-        self.assertIn("DATABASE_VERSION = 7;", db_src)
+        self.assertIn("DATABASE_VERSION = 8;", db_src)
         self.assertIn("collapsed_spam_messages", db_src)
         self.assertIn("shadow_messages", db_src)
 
         perf_test = _read(os.path.join(
             REPO_ROOT, "tests", "java", "org", "colgram", "core", "ColgramPerformanceRegressionTest.java"
         ))
-        self.assertIn("dbVerF.getInt(null) == 7", perf_test)
+        self.assertIn("dbVerF.getInt(null) == 8", perf_test)
 
     def test_templates_no_alert_dialog_and_icon_ordering(self):
         for fname in (

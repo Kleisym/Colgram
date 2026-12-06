@@ -8,6 +8,29 @@ public final class ColgramAccountVaultPolicy {
 
     public static final String BADGE_HUMAN = "\uD83D\uDC64";
     public static final String BADGE_BOT = "\uD83E\uDD16 \u0411\u043E\u0442";
+    public static final String EXPORT_FILE_EXTENSION = ".colgram-acc";
+
+    public static final String SANDBOX_ISOLATION_NOTICE_RU =
+            "Без root Android (UID/SELinux) изолирует приватную папку официального Telegram "
+                    + "(/data/data/org.telegram.messenger). Перенос без root выполняется через зашифрованный "
+                    + "файл .colgram-acc, Telethon StringSession или вход по QR/коду.";
+
+    public static final String DUPLICATE_AUTH_KEY_WARNING_RU =
+            "Не запускайте один и тот же экспортированный auth_key одновременно на двух устройствах с разных IP — "
+                    + "Telegram сбросит сессию (AUTH_KEY_DUPLICATED).";
+
+    public static String buildExportFileName(String username, long userId) {
+        String cleanUser = username == null ? "" : username.trim().replaceAll("[^a-zA-Z0-9_]", "");
+        String stem;
+        if (!cleanUser.isEmpty()) {
+            stem = "colgram_" + cleanUser;
+        } else if (userId > 0L) {
+            stem = "colgram_uid_" + userId;
+        } else {
+            stem = "colgram_account";
+        }
+        return stem + EXPORT_FILE_EXTENSION;
+    }
 
     public static String badge(boolean isBot) {
         return isBot ? BADGE_BOT : BADGE_HUMAN;

@@ -733,6 +733,7 @@ public final class ColgramAiVisionProcessor {
 
     private static PreparedMedia buildVideoStoryboard(File cacheDir, File src) {
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        Bitmap grid = null;
         try {
             mmr.setDataSource(src.getAbsolutePath());
             String durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
@@ -742,7 +743,7 @@ public final class ColgramAiVisionProcessor {
             }
             final int cellW = 288;
             final int cellH = 216;
-            Bitmap grid = Bitmap.createBitmap(cellW * 2, cellH * 2, Bitmap.Config.ARGB_8888);
+            grid = Bitmap.createBitmap(cellW * 2, cellH * 2, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(grid);
             canvas.drawColor(Color.BLACK);
 
@@ -777,19 +778,22 @@ public final class ColgramAiVisionProcessor {
                 }
             }
             if (extracted == 0) {
-                grid.recycle();
                 return null;
             }
             File out = new File(cacheDir, "vid_grid_" + System.currentTimeMillis() + ".jpg");
             try (FileOutputStream fos = new FileOutputStream(out)) {
                 grid.compress(Bitmap.CompressFormat.JPEG, 86, fos);
             }
-            grid.recycle();
             long totalSec = Math.max(1L, durMs / 1000L);
             return new PreparedMedia(out, true, "Видео (" + totalSec + " сек, 4 ключевых кадра)");
         } catch (Throwable ignored) {
             return null;
         } finally {
+            if (grid != null && !grid.isRecycled()) {
+                try {
+                    grid.recycle();
+                } catch (Throwable ignored) {}
+            }
             try {
                 mmr.release();
             } catch (Throwable ignored) {}

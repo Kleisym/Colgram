@@ -43,6 +43,7 @@ public final class ColgramHttp {
     private static final int FAST_CONNECT_TIMEOUT_MS = 1800;
     private static final int FAST_READ_TIMEOUT_MS = 2800;
     private static final int MAX_FAST_RELAY_ATTEMPTS = 2;
+    private static final int MAX_CONNECT_BODY_BYTES = 8 * 1024 * 1024;
     private static final int MAX_FEED_BYTES = 1024 * 1024;
     /** How many relay candidates one request is allowed to walk before giving up. */
     private static final int MAX_RELAY_ATTEMPTS = 4;
@@ -291,11 +292,12 @@ public final class ColgramHttp {
         if (!ColgramSessionHygiene.allowUntrustedRelayForUrl(urlStr)) return null;
         String relay = ColgramConfig.getRelayUrl();
         if (relay == null || relay.trim().isEmpty()) return null;
+        HttpURLConnection conn = null;
         try {
             String target = URLEncoder.encode(urlStr, "UTF-8");
             String sep = relay.contains("?") ? "&" : "?";
             String via = relay + sep + "url=" + target;
-            HttpURLConnection conn = ColgramDohResolver.openProtectedHttpConnection(
+            conn = ColgramDohResolver.openProtectedHttpConnection(
                     new URL(via), Proxy.NO_PROXY, null, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
@@ -309,31 +311,35 @@ public final class ColgramHttp {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
                 conn.setRequestProperty("X-Colgram-Method", "POST");
-                java.io.OutputStream os = conn.getOutputStream();
-                os.write(jsonBody.getBytes("UTF-8"));
-                os.close();
+                try (java.io.OutputStream os = conn.getOutputStream()) {
+                    os.write(jsonBody.getBytes("UTF-8"));
+                }
             }
             int code = conn.getResponseCode();
+            String relayHeader = conn.getHeaderField("X-Colgram-Relay");
             InputStream stream = (code >= 200 && code < 300)
                     ? conn.getInputStream() : conn.getErrorStream();
             StringBuilder sb = new StringBuilder();
             if (stream != null) {
-                BufferedReader reader = new BufferedReader(new InputStreamReader(stream, Charset.forName("UTF-8")));
-                String line;
-                while ((line = reader.readLine()) != null) sb.append(line).append('\n');
-                reader.close();
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, Charset.forName("UTF-8")))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) sb.append(line).append('\n');
+                }
             }
-            conn.disconnect();
             if (code >= 200 && code < 300) {
                 Log.i(TAG, "fetched " + hostOf(urlStr) + " through the configured relay");
                 return new Response(code, sb.toString());
             }
-            if (code >= 400 && code < 500 && "1".equals(conn.getHeaderField("X-Colgram-Relay"))) {
+            if (code >= 400 && code < 500 && "1".equals(relayHeader)) {
                 return new Response(code, sb.toString());
             }
             attempts.add("реле-адрес: HTTP " + code);
         } catch (Throwable t) {
             attempts.add("реле-адрес: " + reason(t));
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
         }
         return null;
     }
@@ -790,15 +796,80 @@ public final class ColgramHttp {
             String statusLine = readLine(in);
             if (statusLine == null) throw new IOException("пустой ответ из туннеля");
             int code = parseCode(statusLine);
-            drainHeaders(in);
-            StringBuilder body = new StringBuilder();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) body.append(new String(buf, 0, n, "UTF-8"));
-            return new Response(code, body.toString());
+            boolean chunked = readHeadersDetectChunked(in);
+            byte[] rawBody = readHttpBody(in, chunked, MAX_CONNECT_BODY_BYTES);
+            return new Response(code, new String(rawBody, Charset.forName("UTF-8")));
         } finally {
             try { tunnel.close(); } catch (Throwable ignored) {}
         }
+    }
+
+    private static boolean readHeadersDetectChunked(InputStream in) throws IOException {
+        boolean chunked = false;
+        String line;
+        while ((line = readLine(in)) != null && !line.isEmpty()) {
+            int colon = line.indexOf(':');
+            if (colon > 0) {
+                String k = line.substring(0, colon).trim();
+                if ("Transfer-Encoding".equalsIgnoreCase(k)) {
+                    String v = line.substring(colon + 1).toLowerCase(java.util.Locale.US);
+                    if (v.contains("chunked")) {
+                        chunked = true;
+                    }
+                }
+            }
+        }
+        return chunked;
+    }
+
+    static byte[] readHttpBody(InputStream in, boolean chunked, int maxBytes) throws IOException {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(4096);
+        int cap = Math.max(1024, maxBytes);
+        byte[] buf = new byte[8192];
+        int total = 0;
+        if (chunked) {
+            while (true) {
+                String sizeLine = readLine(in);
+                if (sizeLine == null) break;
+                int semi = sizeLine.indexOf(';');
+                String hex = (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim();
+                if (hex.isEmpty()) continue;
+                int chunkSize;
+                try {
+                    chunkSize = Integer.parseInt(hex, 16);
+                } catch (NumberFormatException nfe) {
+                    throw new IOException("некорректный chunked размер: " + hex);
+                }
+                if (chunkSize < 0) throw new IOException("отрицательный chunked размер");
+                if (chunkSize == 0) {
+                    drainHeaders(in);
+                    break;
+                }
+                if (total + chunkSize > cap) {
+                    throw new IOException("тело ответа превысило лимит " + cap + " байт");
+                }
+                int remaining = chunkSize;
+                while (remaining > 0) {
+                    int n = in.read(buf, 0, Math.min(buf.length, remaining));
+                    if (n < 0) throw new IOException("неожиданный конец chunked потока");
+                    bos.write(buf, 0, n);
+                    remaining -= n;
+                    total += n;
+                }
+                // Consume chunk-terminating CRLF
+                readLine(in);
+            }
+        } else {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (total + n > cap) {
+                    throw new IOException("тело ответа превысило лимит " + cap + " байт");
+                }
+                bos.write(buf, 0, n);
+                total += n;
+            }
+        }
+        return bos.toByteArray();
     }
 
     private static String readLine(InputStream in) throws IOException {

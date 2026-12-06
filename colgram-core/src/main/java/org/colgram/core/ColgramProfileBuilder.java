@@ -315,15 +315,215 @@ public final class ColgramProfileBuilder {
     static String[] systemDpiRouteExcludeCidrs(boolean enableIpv6) {
         if (enableIpv6) {
             return new String[]{
-                    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-                    "169.254.0.0/16", "224.0.0.0/4",
-                    "fe80::/10", "fc00::/7"
+                    "0.0.0.0/8",
+                    "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
+                    "172.16.0.0/12", "192.168.0.0/16",
+                    "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
+                    "fe80::/10", "fc00::/7", "ff00::/8"
             };
         }
         return new String[]{
-                "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-                "169.254.0.0/16", "224.0.0.0/4"
+                "0.0.0.0/8",
+                "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
+                "172.16.0.0/12", "192.168.0.0/16",
+                "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32"
         };
+    }
+
+    /**
+     * Subtracts {@code keeps} IPv4 CIDRs (such as TUN subnet {@code 172.19.0.0/30} and TUN DNS
+     * {@code 172.19.0.2/32}) from {@code excludes} IPv4 CIDRs, returning minimal strictly disjoint
+     * IPv4 exclude CIDRs safe to pass to Android 13+ {@code VpnService.Builder.excludeRoute}
+     * alongside {@code addRoute("0.0.0.0", 0)}.
+     */
+    public static java.util.List<String> subtractIpv4Cidrs(
+            java.util.List<String> excludes, java.util.List<String> keeps) {
+        java.util.List<long[]> excluded = new java.util.ArrayList<>();
+        if (excludes != null) {
+            for (String raw : excludes) {
+                long[] interval = parseIpv4CidrInterval(raw);
+                if (interval != null) excluded.add(interval);
+            }
+        }
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (excluded.isEmpty()) return out;
+        excluded.sort((a, b) -> {
+            int cmp = Long.compare(a[0], b[0]);
+            return cmp != 0 ? cmp : Long.compare(a[1], b[1]);
+        });
+        java.util.List<long[]> merged = new java.util.ArrayList<>();
+        for (long[] cur : excluded) {
+            if (merged.isEmpty()) {
+                merged.add(new long[]{cur[0], cur[1]});
+            } else {
+                long[] prev = merged.get(merged.size() - 1);
+                if (cur[0] <= prev[1] + 1L) {
+                    if (cur[1] > prev[1]) prev[1] = cur[1];
+                } else {
+                    merged.add(new long[]{cur[0], cur[1]});
+                }
+            }
+        }
+        if (keeps != null && !keeps.isEmpty()) {
+            for (String rawKeep : keeps) {
+                long[] keep = parseIpv4CidrInterval(rawKeep);
+                if (keep == null) continue;
+                java.util.List<long[]> nextMerged = new java.util.ArrayList<>(merged.size() + 2);
+                for (long[] blk : merged) {
+                    if (keep[1] < blk[0] || keep[0] > blk[1]) {
+                        nextMerged.add(blk);
+                    } else {
+                        if (keep[0] > blk[0]) {
+                            nextMerged.add(new long[]{blk[0], keep[0] - 1L});
+                        }
+                        if (keep[1] < blk[1]) {
+                            nextMerged.add(new long[]{keep[1] + 1L, blk[1]});
+                        }
+                    }
+                }
+                merged = nextMerged;
+            }
+        }
+        for (long[] blk : merged) {
+            appendIpv4RangeAsCidrs(blk[0], blk[1], out);
+        }
+        return out;
+    }
+
+    /**
+     * Subtracts {@code keeps} IPv6 CIDRs (such as TUN subnet {@code fdfe:dcba:9876::/126} and TUN
+     * DNS {@code fdfe:dcba:9876::2/128}) from {@code excludes} IPv6 CIDRs, returning minimal
+     * strictly disjoint IPv6 exclude CIDRs safe to pass to Android 13+
+     * {@code VpnService.Builder.excludeRoute} alongside {@code addRoute("::", 0)}.
+     */
+    public static java.util.List<String> subtractIpv6Cidrs(
+            java.util.List<String> excludes, java.util.List<String> keeps) {
+        java.util.List<java.math.BigInteger[]> excluded = new java.util.ArrayList<>();
+        if (excludes != null) {
+            for (String raw : excludes) {
+                java.math.BigInteger[] interval = parseIpv6CidrInterval(raw);
+                if (interval != null) excluded.add(interval);
+            }
+        }
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (excluded.isEmpty()) return out;
+        excluded.sort((a, b) -> {
+            int cmp = a[0].compareTo(b[0]);
+            return cmp != 0 ? cmp : a[1].compareTo(b[1]);
+        });
+        java.util.List<java.math.BigInteger[]> merged = new java.util.ArrayList<>();
+        for (java.math.BigInteger[] cur : excluded) {
+            if (merged.isEmpty()) {
+                merged.add(new java.math.BigInteger[]{cur[0], cur[1]});
+            } else {
+                java.math.BigInteger[] prev = merged.get(merged.size() - 1);
+                if (cur[0].compareTo(prev[1].add(java.math.BigInteger.ONE)) <= 0) {
+                    if (cur[1].compareTo(prev[1]) > 0) prev[1] = cur[1];
+                } else {
+                    merged.add(new java.math.BigInteger[]{cur[0], cur[1]});
+                }
+            }
+        }
+        if (keeps != null && !keeps.isEmpty()) {
+            for (String rawKeep : keeps) {
+                java.math.BigInteger[] keep = parseIpv6CidrInterval(rawKeep);
+                if (keep == null) continue;
+                java.util.List<java.math.BigInteger[]> nextMerged = new java.util.ArrayList<>(merged.size() + 2);
+                for (java.math.BigInteger[] blk : merged) {
+                    if (keep[1].compareTo(blk[0]) < 0 || keep[0].compareTo(blk[1]) > 0) {
+                        nextMerged.add(blk);
+                    } else {
+                        if (keep[0].compareTo(blk[0]) > 0) {
+                            nextMerged.add(new java.math.BigInteger[]{
+                                    blk[0], keep[0].subtract(java.math.BigInteger.ONE)});
+                        }
+                        if (keep[1].compareTo(blk[1]) < 0) {
+                            nextMerged.add(new java.math.BigInteger[]{
+                                    keep[1].add(java.math.BigInteger.ONE), blk[1]});
+                        }
+                    }
+                }
+                merged = nextMerged;
+            }
+        }
+        for (java.math.BigInteger[] blk : merged) {
+            appendIpv6RangeAsCidrs(blk[0], blk[1], out);
+        }
+        return out;
+    }
+
+    private static final java.math.BigInteger MAX_IPV6 =
+            java.math.BigInteger.ONE.shiftLeft(128).subtract(java.math.BigInteger.ONE);
+
+    private static java.math.BigInteger[] parseIpv6CidrInterval(String cidr) {
+        if (cidr == null) return null;
+        String trimmed = cidr.trim();
+        if (trimmed.isEmpty() || trimmed.indexOf(':') < 0) return null;
+        int slash = trimmed.indexOf('/');
+        String ipPart = slash >= 0 ? trimmed.substring(0, slash).trim() : trimmed;
+        if (ipPart.startsWith("[") && ipPart.endsWith("]") && ipPart.length() > 2) {
+            ipPart = ipPart.substring(1, ipPart.length() - 1);
+        }
+        int prefix = 128;
+        if (slash >= 0) {
+            try {
+                prefix = Integer.parseInt(trimmed.substring(slash + 1).trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        if (prefix < 0 || prefix > 128) return null;
+        for (int i = 0; i < ipPart.length(); i++) {
+            char c = ipPart.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex && c != ':' && c != '.') return null;
+        }
+        try {
+            java.net.InetAddress addr = java.net.InetAddress.getByName(ipPart);
+            if (!(addr instanceof java.net.Inet6Address)) return null;
+            byte[] bytes = addr.getAddress();
+            if (bytes == null || bytes.length != 16) return null;
+            java.math.BigInteger ip = new java.math.BigInteger(1, bytes);
+            int hostBits = 128 - prefix;
+            if (hostBits == 128) {
+                return new java.math.BigInteger[]{java.math.BigInteger.ZERO, MAX_IPV6};
+            }
+            java.math.BigInteger start = ip.shiftRight(hostBits).shiftLeft(hostBits);
+            java.math.BigInteger end = start.add(
+                    java.math.BigInteger.ONE.shiftLeft(hostBits).subtract(java.math.BigInteger.ONE));
+            return new java.math.BigInteger[]{start, end};
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static void appendIpv6RangeAsCidrs(
+            java.math.BigInteger lo, java.math.BigInteger hi, java.util.List<String> out) {
+        while (lo.compareTo(hi) <= 0) {
+            int maxAlign = (lo.signum() == 0) ? 128 : Math.min(128, lo.getLowestSetBit());
+            java.math.BigInteger span = hi.subtract(lo).add(java.math.BigInteger.ONE);
+            int maxSpan = span.bitLength() - 1;
+            int k = Math.min(maxAlign, maxSpan);
+            int prefix = 128 - k;
+            String formatted = formatIpv6Address(lo);
+            if (formatted == null) break;
+            out.add(formatted + "/" + prefix);
+            lo = lo.add(java.math.BigInteger.ONE.shiftLeft(k));
+        }
+    }
+
+    private static String formatIpv6Address(java.math.BigInteger value) {
+        if (value == null || value.signum() < 0 || value.compareTo(MAX_IPV6) > 0) return null;
+        byte[] raw = value.toByteArray();
+        byte[] bytes16 = new byte[16];
+        int srcPos = Math.max(0, raw.length - 16);
+        int len = Math.min(raw.length, 16);
+        System.arraycopy(raw, srcPos, bytes16, 16 - len, len);
+        try {
+            return java.net.InetAddress.getByAddress(bytes16).getHostAddress();
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     /**
@@ -508,7 +708,9 @@ public final class ColgramProfileBuilder {
             JSONArray rules = new JSONArray()
                     .put(new JSONObject().put("port", 53).put("action", "hijack-dns"))
                     // Force instant QUIC HTTP/3 -> TCP TLS fallback (crucial for YouTube/Instagram/Discord on TSPU)
-                    .put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"));
+                    .put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
+                    // Keep private/LAN traffic working cleanly even on Android < 13 where Builder.excludeRoute is unavailable.
+                    .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"));
             JSONArray tunAddrs = new JSONArray().put("172.19.0.1/30");
             JSONArray routeAddrs = new JSONArray().put("0.0.0.0/0");
             if (enableIpv6) {
@@ -520,10 +722,13 @@ public final class ColgramProfileBuilder {
                 routeExcludeAddrs.put(cidr);
             }
             // MTU 1280 satisfies IPv6 minimum MTU AND avoids Russian 4G/LTE/464XLAT PMTU blackholes.
+            // stack="gvisor" terminates TCP & UDP 100% in userspace inside the TUN fd so excluding
+            // org.colgram.messenger via addDisallowedApplication() never blackholes kernel TCP SYN-ACKs.
             JSONObject sysTun = new JSONObject()
                     .put("type", "tun")
                     .put("tag", "tun-in")
                     .put("interface_name", "colgram0")
+                    .put("stack", "gvisor")
                     .put("address", tunAddrs)
                     .put("mtu", 1280)
                     .put("auto_route", true)
@@ -537,7 +742,7 @@ public final class ColgramProfileBuilder {
                             .put("final", finalDnsTag)
                             .put("strategy", enableIpv6 ? "prefer_ipv4" : "ipv4_only"))
                     .put("inbounds", new JSONArray().put(sysTun))
-                    .put("outbounds", new JSONArray().put(outbound))
+                    .put("outbounds", new JSONArray().put(outbound).put(directOutbound()))
                     .put("route", new JSONObject()
                             .put("final", "call-socks")
                             .put("auto_detect_interface", true)
@@ -649,6 +854,10 @@ public final class ColgramProfileBuilder {
                         ))
                 .put("final", "dns-out")
                 .put("strategy", "prefer_ipv4");
+    }
+
+    private static JSONObject directOutbound() throws org.json.JSONException {
+        return new JSONObject().put("type", "direct").put("tag", "direct");
     }
 
     private static String orEmpty(String value) {

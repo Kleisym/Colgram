@@ -60,6 +60,7 @@ public class ColgramAccountManager {
     private static volatile byte[] cachedMasterKey = null;
     private static final Object MASTER_LOCK = new Object();
     private static final Object VAULT_CACHE_LOCK = new Object();
+    private static final Object VAULT_INDEX_LOCK = new Object();
     private static volatile List<VaultEntry> cachedVaultedAccounts = null;
 
     public static void invalidateVaultCache() {
@@ -153,6 +154,7 @@ public class ColgramAccountManager {
         int cur = prefs.getInt(key, 0);
         if (cur > 0) {
             prefs.edit().remove(key).apply();
+            invalidateVaultCache();
             ColgramPersistentBackup.scheduleAutoBackup(context);
             return false;
         }
@@ -171,6 +173,7 @@ public class ColgramAccountManager {
         int cur = prefs.getInt(key, 0);
         if (cur > 0) {
             prefs.edit().remove(key).apply();
+            invalidateVaultCache();
             ColgramPersistentBackup.scheduleAutoBackup(context);
             return false;
         }
@@ -278,6 +281,12 @@ public class ColgramAccountManager {
                             tgnetFiles.put(f.getName(), readFileBytes(f));
                         }
                     }
+                    // Recover tgnet.dat from tgnet.dat.bak if primary file was truncated mid-write
+                    byte[] mainDat = tgnetFiles.get("tgnet.dat");
+                    File bakFile = new File(tgDir, "tgnet.dat.bak");
+                    if ((mainDat == null || mainDat.length <= 32) && bakFile.isFile() && bakFile.length() > 32) {
+                        tgnetFiles.put("tgnet.dat", readFileBytes(bakFile));
+                    }
                 }
             }
             if (xmlBytes.length == 0 && tgnetFiles.isEmpty()) {
@@ -338,12 +347,14 @@ public class ColgramAccountManager {
 
             File dir = slotFilesDir(app, targetSlot);
             if (!dir.exists()) dir.mkdirs();
-            // Clear stale SQLite/tgnet files for the target slot before writing restored session.
+            // Clear stale SQLite/tgnet files (including .dat.bak so Config.cpp never promotes stale backup!)
             File[] existing = dir.listFiles();
             if (existing != null) {
                 for (File f : existing) {
-                    if (f.isFile() && (f.getName().endsWith(".dat")
-                            || f.getName().startsWith("cache4.db"))) {
+                    String fn = f.getName();
+                    if (f.isFile() && (fn.endsWith(".dat")
+                            || fn.endsWith(".dat.bak")
+                            || fn.startsWith("cache4.db"))) {
                         f.delete();
                     }
                 }
@@ -448,18 +459,20 @@ public class ColgramAccountManager {
         File file = new File(vaultDir(app), safeKey + ".cgv");
         boolean deleted = !file.exists() || file.delete();
         SharedPreferences prefs = app.getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
-        try {
-            JSONArray src = new JSONArray(prefs.getString(KEY_VAULT_INDEX, "[]"));
-            JSONArray dst = new JSONArray();
-            for (int i = 0; i < src.length(); i++) {
-                JSONObject o = src.optJSONObject(i);
-                if (o != null && !safeKey.equals(sanitizeKey(o.optString("vaultKey", "")))) {
-                    dst.put(o);
+        synchronized (VAULT_INDEX_LOCK) {
+            try {
+                JSONArray src = new JSONArray(prefs.getString(KEY_VAULT_INDEX, "[]"));
+                JSONArray dst = new JSONArray();
+                for (int i = 0; i < src.length(); i++) {
+                    JSONObject o = src.optJSONObject(i);
+                    if (o != null && !safeKey.equals(sanitizeKey(o.optString("vaultKey", "")))) {
+                        dst.put(o);
+                    }
                 }
-            }
-            prefs.edit().putString(KEY_VAULT_INDEX, dst.toString()).apply();
-        } catch (Throwable ignored) {}
-        invalidateVaultCache();
+                prefs.edit().putString(KEY_VAULT_INDEX, dst.toString()).apply();
+            } catch (Throwable ignored) {}
+            invalidateVaultCache();
+        }
         return deleted;
     }
 
@@ -546,6 +559,179 @@ public class ColgramAccountManager {
             }
         }
         return list;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Portable Single-Account Encrypted Export & Import (.colgram-acc + StringSession)
+    // -----------------------------------------------------------------------------------------
+
+    public static byte[] exportNativeSlotToEncryptedArchive(
+            Context context,
+            int accountIndex,
+            long userId,
+            String name,
+            String username,
+            String phone,
+            boolean isBot,
+            char[] passphrase) throws Exception {
+        if (context == null || accountIndex < 0) {
+            throw new IllegalArgumentException("Invalid context or slot");
+        }
+        Context app = context.getApplicationContext();
+        File xmlFile = sharedPrefsXmlFile(app, configPrefsName(accountIndex));
+        byte[] xmlBytes = xmlFile.isFile() ? readFileBytes(xmlFile) : new byte[0];
+        File tgDir = slotFilesDir(app, accountIndex);
+        Map<String, byte[]> tgnetFiles = new java.util.LinkedHashMap<>();
+        if (tgDir.isDirectory()) {
+            File[] files = tgDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isFile() && f.getName().endsWith(".dat")) {
+                        tgnetFiles.put(f.getName(), readFileBytes(f));
+                    }
+                }
+                byte[] mainDat = tgnetFiles.get("tgnet.dat");
+                File bakFile = new File(tgDir, "tgnet.dat.bak");
+                if ((mainDat == null || mainDat.length <= 32) && bakFile.isFile() && bakFile.length() > 32) {
+                    tgnetFiles.put("tgnet.dat", readFileBytes(bakFile));
+                }
+            }
+        }
+        String botToken = ColgramBotSync.getBotToken(app, accountIndex);
+        ColgramBackupCodec.TgnetSessionInfo sessionInfo =
+                ColgramBackupCodec.parseTgnetDat(tgnetFiles.get("tgnet.dat"));
+        int dcId = sessionInfo != null ? sessionInfo.dcId : 0;
+        return ColgramBackupCodec.encodeSingleAccountArchive(
+                userId, name, username, phone, isBot, botToken, dcId, xmlBytes, tgnetFiles, passphrase);
+    }
+
+    public static byte[] exportVaultEntryToEncryptedArchive(
+            Context context,
+            String vaultKey,
+            char[] passphrase) throws Exception {
+        VaultBundle bundle = readVaultBundle(context, vaultKey);
+        if (bundle == null || bundle.entry == null) {
+            throw new IllegalStateException("Не удалось прочитать аккаунт из сейфа");
+        }
+        ColgramBackupCodec.TgnetSessionInfo sessionInfo = bundle.tgnetFiles != null
+                ? ColgramBackupCodec.parseTgnetDat(bundle.tgnetFiles.get("tgnet.dat"))
+                : null;
+        int dcId = sessionInfo != null ? sessionInfo.dcId : 0;
+        return ColgramBackupCodec.encodeSingleAccountArchive(
+                bundle.entry.userId,
+                bundle.entry.name,
+                bundle.entry.username,
+                bundle.entry.phone,
+                bundle.entry.isBot,
+                bundle.botToken,
+                dcId,
+                bundle.userConfigXml,
+                bundle.tgnetFiles,
+                passphrase);
+    }
+
+    public static ColgramBackupCodec.TgnetSessionInfo inspectNativeSlotSession(Context context, int accountIndex) {
+        if (context == null || accountIndex < 0) return null;
+        try {
+            Context app = context.getApplicationContext();
+            File tgDir = slotFilesDir(app, accountIndex);
+            File mainDat = new File(tgDir, "tgnet.dat");
+            if (!mainDat.isFile() || mainDat.length() <= 32) {
+                File bak = new File(tgDir, "tgnet.dat.bak");
+                if (bak.isFile() && bak.length() > 32) {
+                    mainDat = bak;
+                } else {
+                    return null;
+                }
+            }
+            return ColgramBackupCodec.parseTgnetDat(readFileBytes(mainDat));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static String exportNativeSlotStringSession(Context context, int accountIndex) {
+        ColgramBackupCodec.TgnetSessionInfo info = inspectNativeSlotSession(context, accountIndex);
+        return ColgramBackupCodec.toTelethonStringSession(info);
+    }
+
+    /**
+     * Imports a decrypted {@link ColgramBackupCodec.SingleAccountArchive} into the local
+     * KeyStore-sealed account vault AND optionally writes it directly into {@code targetSlot}
+     * when {@code targetSlot >= 0}.
+     */
+    public static VaultEntry importSingleAccountArchive(
+            Context context,
+            ColgramBackupCodec.SingleAccountArchive archive,
+            int targetSlot) throws Exception {
+        if (context == null || archive == null) {
+            throw new IllegalArgumentException("Empty account archive");
+        }
+        Context app = context.getApplicationContext();
+        String vk = sanitizeKey(ColgramAccountVaultPolicy.stableAccountKey(
+                archive.userId, targetSlot >= 0 ? targetSlot : 0));
+        if (archive.userId <= 0L) {
+            vk = sanitizeKey("imp_" + System.currentTimeMillis());
+        }
+        VaultEntry entry = new VaultEntry(
+                vk,
+                archive.userId,
+                archive.name,
+                archive.username,
+                archive.phone,
+                archive.isBot,
+                System.currentTimeMillis());
+        VaultBundle bundle = new VaultBundle(
+                entry,
+                archive.userConfigXml,
+                archive.tgnetFiles,
+                archive.botToken.isEmpty() ? null : archive.botToken);
+
+        // Seal into local KeyStore vault first so unlimited switcher always tracks it
+        byte[] plainBundle = serializeBundle(
+                entry, archive.userConfigXml, archive.tgnetFiles, archive.botToken);
+        byte[] key = getOrCreateMasterKey(app);
+        byte[] encrypted = ColgramCryptoVault.encryptWithAad(
+                key, plainBundle, vk.getBytes(StandardCharsets.UTF_8));
+        ColgramCryptoVault.zeroize(plainBundle);
+        writeAtomic(new File(vaultDir(app), vk + ".cgv"), encrypted);
+        upsertIndexEntry(app, entry);
+
+        if (targetSlot >= 0) {
+            if (!writeVaultBundleToSlot(app, bundle, targetSlot)) {
+                throw new IllegalStateException("Не удалось записать сессию в слот " + (targetSlot + 1));
+            }
+        }
+        ColgramPersistentBackup.scheduleAutoBackup(app);
+        return entry;
+    }
+
+    /**
+     * Imports a Telethon v1 StringSession (or raw {@code tgnet.dat} bytes) by synthesizing a
+     * valid {@code tgnet.dat} + {@code userconfing.xml} and writing it into the vault / target slot.
+     */
+    public static VaultEntry importTelethonStringSession(
+            Context context,
+            String sessionString,
+            long userIdHint,
+            String displayName,
+            int targetSlot) throws Exception {
+        ColgramBackupCodec.TgnetSessionInfo info = ColgramBackupCodec.parseTelethonStringSession(sessionString);
+        if (info == null) {
+            throw new IllegalArgumentException("Неверный формат Telethon StringSession (ожидается v1)");
+        }
+        byte[] tgnetDat = ColgramBackupCodec.buildTgnetDat(info);
+        long safeUid = userIdHint > 0L ? userIdHint : (Math.abs(info.authKeyPermId) % 900_000_000L + 100_000_000L);
+        String safeName = (displayName == null || displayName.trim().isEmpty())
+                ? ("DC" + info.dcId + " Session")
+                : displayName.trim();
+        byte[] xml = ColgramBackupCodec.buildMinimalUserConfigXml(
+                safeUid, safeName, "", "", false, Math.max(0, targetSlot));
+        Map<String, byte[]> files = new java.util.LinkedHashMap<>();
+        files.put("tgnet.dat", tgnetDat);
+        ColgramBackupCodec.SingleAccountArchive archive = new ColgramBackupCodec.SingleAccountArchive(
+                safeUid, safeName, "", "", false, "", info.dcId, System.currentTimeMillis(), xml, files);
+        return importSingleAccountArchive(context, archive, targetSlot);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -648,32 +834,34 @@ public class ColgramAccountManager {
 
     private static void upsertIndexEntry(Context context, VaultEntry entry) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
-        try {
-            JSONArray src = new JSONArray(prefs.getString(KEY_VAULT_INDEX, "[]"));
-            JSONArray dst = new JSONArray();
-            for (int i = 0; i < src.length(); i++) {
-                JSONObject o = src.optJSONObject(i);
-                if (o == null) continue;
-                String vk = o.optString("vaultKey", "");
-                long uid = o.optLong("userId", 0L);
-                if (entry.vaultKey.equals(vk) || (entry.userId > 0 && uid == entry.userId)) {
-                    continue;
+        synchronized (VAULT_INDEX_LOCK) {
+            try {
+                JSONArray src = new JSONArray(prefs.getString(KEY_VAULT_INDEX, "[]"));
+                JSONArray dst = new JSONArray();
+                for (int i = 0; i < src.length(); i++) {
+                    JSONObject o = src.optJSONObject(i);
+                    if (o == null) continue;
+                    String vk = o.optString("vaultKey", "");
+                    long uid = o.optLong("userId", 0L);
+                    if (entry.vaultKey.equals(vk) || (entry.userId > 0 && uid == entry.userId)) {
+                        continue;
+                    }
+                    dst.put(o);
                 }
-                dst.put(o);
+                JSONObject obj = new JSONObject();
+                obj.put("vaultKey", entry.vaultKey);
+                obj.put("userId", entry.userId);
+                obj.put("name", entry.name);
+                obj.put("username", entry.username);
+                obj.put("phone", entry.phone);
+                obj.put("isBot", entry.isBot);
+                obj.put("savedAt", entry.savedAt);
+                dst.put(obj);
+                prefs.edit().putString(KEY_VAULT_INDEX, dst.toString()).apply();
+                invalidateVaultCache();
+            } catch (Throwable t) {
+                Log.w(TAG, "upsertIndexEntry failed", t);
             }
-            JSONObject obj = new JSONObject();
-            obj.put("vaultKey", entry.vaultKey);
-            obj.put("userId", entry.userId);
-            obj.put("name", entry.name);
-            obj.put("username", entry.username);
-            obj.put("phone", entry.phone);
-            obj.put("isBot", entry.isBot);
-            obj.put("savedAt", entry.savedAt);
-            dst.put(obj);
-            prefs.edit().putString(KEY_VAULT_INDEX, dst.toString()).apply();
-            invalidateVaultCache();
-        } catch (Throwable t) {
-            Log.w(TAG, "upsertIndexEntry failed", t);
         }
     }
 

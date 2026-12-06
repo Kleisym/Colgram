@@ -1472,49 +1472,50 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "SendMessagesHelper.java re-entrancy guard and send_state clear in cancelSendingMessage",
     )
 
-    eol_patch_fn(
-        send_helper,
-        "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"
-        "            int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
-        "            long colgramReplySender = 0L;\n"
-        "            if (sendMessageParams.replyToMsg != null) {\n"
-        "                colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
-        "                if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
-        "                        && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
-        "                    colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
-        "                }\n"
-        "            }\n"
-        "            if (sendMessageParams.message.trim().startsWith(\".\")) {\n"
-        "                ColgramNativeColemailerBridge.rememberPendingReply(currentAccount, sendMessageParams.peer, sendMessageParams.replyToMsg);\n"
-        "            } else {\n"
-        "                ColgramNativeColemailerBridge.rememberPendingReply(currentAccount, sendMessageParams.peer, null);\n"
-        "            }\n"
-        "            if (org.colgram.core.ColgramHookHandler.hookOnSendMessage(currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
-        "                return;\n"
-        "            }\n"
-        "        }",
-        "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"
-        "            if (org.colgram.core.ColgramHookHandler.startsWithCommandPrefix(sendMessageParams.message)) {\n"
-        "                int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
-        "                long colgramReplySender = 0L;\n"
-        "                if (sendMessageParams.replyToMsg != null) {\n"
-        "                    colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
-        "                    if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
-        "                            && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
-        "                        colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
-        "                    }\n"
-        "                }\n"
-        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, sendMessageParams.replyToMsg,\n"
-        "                        org.colgram.core.ColgramHookHandler.startsWithDotCommand(sendMessageParams.message));\n"
-        "                if (org.colgram.core.ColgramHookHandler.hookOnSendMessage(currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
-        "                    return;\n"
-        "                }\n"
-        "            } else if (colgramHasAnyPendingReply) {\n"
-        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, null, false);\n"
-        "            }\n"
-        "        }",
-        "SendMessagesHelper.java zero-alloc command check and skip redundant rememberPendingReply null",
-    )
+    if not os.path.isfile(send_helper) or "tryHandleSelfSavedCommand(" not in open(send_helper, "r", encoding="utf-8", errors="ignore").read():
+        eol_patch_fn(
+            send_helper,
+            "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"
+            "            int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
+            "            long colgramReplySender = 0L;\n"
+            "            if (sendMessageParams.replyToMsg != null) {\n"
+            "                colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
+            "                if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
+            "                        && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
+            "                    colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
+            "                }\n"
+            "            }\n"
+            "            if (sendMessageParams.message.trim().startsWith(\".\")) {\n"
+            "                ColgramNativeColemailerBridge.rememberPendingReply(currentAccount, sendMessageParams.peer, sendMessageParams.replyToMsg);\n"
+            "            } else {\n"
+            "                ColgramNativeColemailerBridge.rememberPendingReply(currentAccount, sendMessageParams.peer, null);\n"
+            "            }\n"
+            "            if (org.colgram.core.ColgramHookHandler.hookOnSendMessage(currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
+            "                return;\n"
+            "            }\n"
+            "        }",
+            "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"
+            "            if (org.colgram.core.ColgramHookHandler.startsWithCommandPrefix(sendMessageParams.message)) {\n"
+            "                int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
+            "                long colgramReplySender = 0L;\n"
+            "                if (sendMessageParams.replyToMsg != null) {\n"
+            "                    colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
+            "                    if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
+            "                            && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
+            "                        colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
+            "                    }\n"
+            "                }\n"
+            "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, sendMessageParams.replyToMsg,\n"
+            "                        org.colgram.core.ColgramHookHandler.startsWithDotCommand(sendMessageParams.message));\n"
+            "                if (org.colgram.core.ColgramHookHandler.hookOnSendMessage(currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
+            "                    return;\n"
+            "                }\n"
+            "            } else if (colgramHasAnyPendingReply) {\n"
+            "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, null, false);\n"
+            "            }\n"
+            "        }",
+            "SendMessagesHelper.java zero-alloc command check and skip redundant rememberPendingReply null",
+        )
 
     def patch_send_helper_prep(content: str) -> str:
         norm = content.replace("\r\n", "\n")
@@ -1942,38 +1943,39 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "MessagesStorage.java apply keepClauseFull to messages_topics in deleteDialog",
     )
 
-    eol_patch_fn(
-        msgs_storage,
-        "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
-        "                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, \"\");\n"
-        "                    SQLiteCursor antidelCur = null;\n"
-        "                    try {\n"
-        "                        antidelCur = database.queryFinalized(\"SELECT mid FROM messages_v2 WHERE uid = \" + did);\n"
-        "                        java.util.ArrayList<Integer> antidelBatch = new java.util.ArrayList<>(256);\n"
-        "                        while (antidelCur.next()) {\n"
-        "                            antidelBatch.add(antidelCur.intValue(0));\n"
-        "                            if (antidelBatch.size() >= 2000) {\n"
-        "                                org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(did, antidelBatch);\n"
-        "                                antidelBatch.clear();\n"
-        "                            }\n"
-        "                        }\n"
-        "                        if (!antidelBatch.isEmpty()) {\n"
-        "                            org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(did, antidelBatch);\n"
-        "                        }\n"
-        "                    } catch (Exception ignored) {\n"
-        "                    } finally {\n"
-        "                        if (antidelCur != null) antidelCur.dispose();\n"
-        "                    }\n"
-        "                    database.executeFast(\"UPDATE dialogs SET unread_count = 0, unread_count_i = 0 WHERE did = \" + did).stepThis().dispose();\n"
-        "                    return;\n"
-        "                }",
-        "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
-        "                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, \"\");\n"
-        "                    database.executeFast(\"UPDATE dialogs SET unread_count = 0, unread_count_i = 0 WHERE did = \" + did).stepThis().dispose();\n"
-        "                    return;\n"
-        "                }",
-        "MessagesStorage.java O(1) deleteDialog(messagesOnly==1) via TABLE_DELETED_DIALOGS",
-    )
+    if not os.path.isfile(msgs_storage) or 'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);' not in open(msgs_storage, "r", encoding="utf-8", errors="ignore").read():
+        eol_patch_fn(
+            msgs_storage,
+            "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+            "                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, \"\");\n"
+            "                    SQLiteCursor antidelCur = null;\n"
+            "                    try {\n"
+            "                        antidelCur = database.queryFinalized(\"SELECT mid FROM messages_v2 WHERE uid = \" + did);\n"
+            "                        java.util.ArrayList<Integer> antidelBatch = new java.util.ArrayList<>(256);\n"
+            "                        while (antidelCur.next()) {\n"
+            "                            antidelBatch.add(antidelCur.intValue(0));\n"
+            "                            if (antidelBatch.size() >= 2000) {\n"
+            "                                org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(did, antidelBatch);\n"
+            "                                antidelBatch.clear();\n"
+            "                            }\n"
+            "                        }\n"
+            "                        if (!antidelBatch.isEmpty()) {\n"
+            "                            org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(did, antidelBatch);\n"
+            "                        }\n"
+            "                    } catch (Exception ignored) {\n"
+            "                    } finally {\n"
+            "                        if (antidelCur != null) antidelCur.dispose();\n"
+            "                    }\n"
+            "                    database.executeFast(\"UPDATE dialogs SET unread_count = 0, unread_count_i = 0 WHERE did = \" + did).stepThis().dispose();\n"
+            "                    return;\n"
+            "                }",
+            "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+            "                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, \"\");\n"
+            "                    database.executeFast(\"UPDATE dialogs SET unread_count = 0, unread_count_i = 0 WHERE did = \" + did).stepThis().dispose();\n"
+            "                    return;\n"
+            "                }",
+            "MessagesStorage.java O(1) deleteDialog(messagesOnly==1) via TABLE_DELETED_DIALOGS",
+        )
 
     eol_patch_fn(
         msgs_storage,
@@ -3100,7 +3102,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "        }\n",
         "Theme.java ResourcesProvider colgramDelegatesToGlobalTheme & colgramReturnsGuardedColor defaults",
     )
-    eol_patch_fn(
+    _theme_has_needs_guard = False
+    if os.path.isfile(theme_java):
+        with open(theme_java, "r", encoding="utf-8", errors="ignore") as _tf:
+            _theme_has_needs_guard = "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();" in _tf.read()
+    ((lambda *_: print(" [=] Already patched: Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard")) if _theme_has_needs_guard else eol_patch_fn)(
         theme_java,
         "    public static int getColor(int key, ResourcesProvider provider) {\n"
         "        if (provider == null) {\n"

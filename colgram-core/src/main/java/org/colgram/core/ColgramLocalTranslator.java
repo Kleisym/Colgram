@@ -58,6 +58,7 @@ public final class ColgramLocalTranslator {
             };
     private static volatile File diskCacheFile;
     private static volatile boolean diskLoaded = false;
+    private static int dirtyWriteCount = 0;
 
     private static final ExecutorService EXEC = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(() -> {
@@ -402,12 +403,12 @@ public final class ColgramLocalTranslator {
 
     private static void putCache(Context ctx, String key, String value) {
         ensureDiskLoaded(ctx);
-        int sizeSnapshot;
+        int writes;
         synchronized (CACHE_LOCK) {
             MEM_CACHE.put(key, value);
-            sizeSnapshot = MEM_CACHE.size();
+            writes = ++dirtyWriteCount;
         }
-        if (diskCacheFile != null && (sizeSnapshot % 10 == 0 || sizeSnapshot <= 5)) {
+        if (diskCacheFile != null && (writes % 10 == 0 || writes <= 5)) {
             persistDiskCacheAsync();
         }
     }

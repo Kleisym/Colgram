@@ -2373,7 +2373,36 @@ def inject_hooks(repo_path):
         "                || key == key_chat_msgIvButtonPrimaryOutPressed\n"
         "                || key == key_botKeyboard_button_primary\n"
         "                || key == key_botKeyboard_button_danger\n"
-        "                || key == key_botKeyboard_button_success) {\n"
+        "                || key == key_botKeyboard_button_success\n"
+        "                || key == key_chat_mediaTimeBackground\n"
+        "                || key == key_undo_background\n"
+        "                || key == key_chat_mediaLoaderPhoto\n"
+        "                || key == key_chat_mediaLoaderPhotoSelected\n"
+        "                || key == key_chat_gifSaveHintBackground\n"
+        "                || key == key_chat_BlurAlpha\n"
+        "                || key == key_chat_BlurAlphaSlow\n"
+        "                || key == key_chat_messagePanelShadow\n"
+        "                || key == key_chat_messagePanelVoiceLockShadow\n"
+        "                || key == key_groupcreate_sectionShadow\n"
+        "                || key == key_windowBackgroundGrayShadow\n"
+        "                || key == key_chat_reactionServiceButtonTextSelected\n"
+        "                || key == key_chat_reactionServiceButtonBackgroundSelected\n"
+        "                || key == key_chat_serviceBackgroundSelector\n"
+        "                || key == key_statisticChartActiveLine\n"
+        "                || key == key_actionBarDefaultSelector\n"
+        "                || key == key_actionBarWhiteSelector\n"
+        "                || key == key_listSelector\n"
+        "                || key == key_dialogButtonSelector\n"
+        "                || key == key_voipgroup_actionBar\n"
+        "                || key == key_voipgroup_actionBarUnscrolled\n"
+        "                || key == key_voipgroup_dialogBackground\n"
+        "                || key == key_voipgroup_disabledButton\n"
+        "                || key == key_voipgroup_disabledButtonActive\n"
+        "                || key == key_voipgroup_inviteMembersBackground\n"
+        "                || key == key_voipgroup_listViewBackground\n"
+        "                || key == key_voipgroup_listViewBackgroundUnscrolled\n"
+        "                || key == key_voipgroup_searchBackground\n"
+        "                || key == key_voipgroup_soundButton) {\n"
         "            return true;\n"
         "        }\n"
         "        return false;\n"
@@ -2841,8 +2870,7 @@ def inject_hooks(repo_path):
         "                || key == key_chats_actionMessage\n"
         "                || key == key_actionBarDefaultIcon\n"
         "                || key == key_actionBarDefaultTitle\n"
-        "                || key == key_actionBarDefaultSubtitle\n"
-        "                || key == key_actionBarDefaultSelector;\n"
+        "                || key == key_actionBarDefaultSubtitle;\n"
         "    }\n"
         "\n"
         "    private static int colgramGetColorInternal(int key, boolean[] isDefault, boolean ignoreAnimation) {"
@@ -2968,7 +2996,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -5130,6 +5158,9 @@ def inject_hooks(repo_path):
                                         colgramRestorePipMiniAppView();
                                         if (!dismissed) {
                                             show();
+                                            if (windowView != null) {
+                                                windowView.requestLayout();
+                                            }
                                             webViewContainer.invalidateViewPortHeight(true, true);
                                         }
                                     });
@@ -5148,6 +5179,7 @@ def inject_hooks(repo_path):
             if (floatWindow != null) {
                 colgramFloatingWindow = floatWindow;
                 hide();
+                activeSheets.remove(this);
                 android.widget.Toast.makeText(activity,
                         "Мини-приложение закреплено как плавающее окно ("
                                 + org.telegram.ui.ColgramFloatWindowManager.getWindowCount()
@@ -5236,6 +5268,11 @@ def inject_hooks(repo_path):
         colgramPipOriginalLayoutParams = null;
     }
 
+    public boolean isColgramFloatingPinned() {
+        return colgramFloatingWindow != null;
+    }
+
+    private org.telegram.ui.ColgramFloatWindowManager.FloatWindow colgramFloatingWindow;
     private org.telegram.messenger.pip.PipSource colgramPipSource;
     private android.view.ViewGroup colgramPipOriginalParent;
     private android.view.ViewGroup.LayoutParams colgramPipOriginalLayoutParams;
@@ -6256,27 +6293,25 @@ def inject_hooks(repo_path):
                'A bot account has no phone at all',
                "SettingsActivity Bot Account Has No Phone")
 
-    # 67b. AndroidManifest.xml -> the blocked-notice button needs somewhere to land.
-    #
-    # ColgramBypassNotice posts a notification whose action broadcasts
-    # org.colgram.action.ENABLE_BYPASS. The app already declares ColgramBootReceiver with an
-    # intent-filter, so the action goes there instead of adding a second component.
+    # 67b. AndroidManifest.xml -> keep exported ColgramBootReceiver restricted to boot/update actions
+    # (never expose private org.colgram.action.ENABLE_BYPASS to untrusted third-party apps).
     bypass_manifest = os.path.join(repo_path, "TMessagesProj", "src", "main", "AndroidManifest.xml")
 
-    def bypass_action_injector(content):
-        marker = 'org.colgram.action.ENABLE_BYPASS'
-        if marker in content:
-            return content
-        anchor = ('                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n')
-        if anchor not in content:
-            return content
-        return content.replace(
-            anchor,
-            anchor + '                <action android:name="org.colgram.action.ENABLE_BYPASS" />\n', 1)
+    def bypass_action_stripper(content):
+        return re.sub(
+            r'^[ \t]*<action\s+android:name="org\.colgram\.action\.ENABLE_BYPASS"\s*/>\r?\n',
+            '',
+            content,
+            flags=re.MULTILINE,
+        )
 
-    patch_file(bypass_manifest, bypass_action_injector,
-               'org.colgram.action.ENABLE_BYPASS',
-               'AndroidManifest Colgram Bypass Notice Action')
+    if os.path.isfile(bypass_manifest):
+        with open(bypass_manifest, "r", encoding="utf-8", errors="ignore", newline="") as _bf:
+            _b_orig = _bf.read()
+        _b_fixed = bypass_action_stripper(_b_orig)
+        if _b_fixed != _b_orig:
+            write_text_if_changed(bypass_manifest, _b_fixed)
+            print(" [+] Stripped exported ENABLE_BYPASS action from ColgramBootReceiver in AndroidManifest.xml")
 
     # 67c. AndroidManifest.xml -> the subscription tunnel, which has to route the whole phone.
     #
@@ -6328,6 +6363,7 @@ def inject_hooks(repo_path):
             return content
         activity = (
             '\n        <activity android:name="org.colgram.core.ColgramSubscriptionShareActivity"'
+            ' android:label="Import proxy (Colgram)"'
             ' android:exported="true"'
             ' android:excludeFromRecents="true"'
             ' android:noHistory="true"'
@@ -6652,6 +6688,11 @@ def sync_llama_module(repo_path, root_dir):
     jni_dst = os.path.join(target_dir, "src")
     if os.path.isdir(jni_src):
         sync_tree_if_changed(jni_src, jni_dst, ignore_suffixes=())
+
+    cpp_src = os.path.join(source_dir, "cpp")
+    cpp_dst = os.path.join(target_dir, "cpp")
+    if os.path.isdir(cpp_src):
+        sync_tree_if_changed(cpp_src, cpp_dst, ignore_suffixes=())
 
     libs_src = os.path.join(source_dir, "libs")
     libs_dst = os.path.join(target_dir, "libs")
@@ -7113,6 +7154,7 @@ def inject_core(repo_path, core_source_dir, koliti_enabled=True):
         rel_root = os.path.relpath(root, core_source_dir)
         if rel_root == ".":
             rel_root = ""
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
         for d in dirs:
             src_dirs.add(os.path.join(rel_root, d) if rel_root else d)
         for f in files:
@@ -7780,13 +7822,21 @@ def configure_package_and_branding(repo_path):
                 else:
                     print(" [!] FATAL: </application> not found - boot bridge NOT registered")
 
-        # Location permissions are stripped for privacy, so LocationSharingService must not declare location FGS type.
+        # Keep location|dataSync on LocationSharingService so Android 14-16 live-location FGS matches location perms.
         loc_fgs = re.compile(
-            r'(<service\b[^>]*android:name="\.LocationSharingService"[^>]*\bandroid:foregroundServiceType=")location\|dataSync(")'
+            r'(<service\b[^>]*android:name="\.LocationSharingService"[^>]*\bandroid:foregroundServiceType=")(?:dataSync|location\|dataSync)(")'
         )
-        m_content, loc_fixed = loc_fgs.subn(r'\1dataSync\2', m_content)
-        if loc_fixed:
-            print(" [+] Stripped location FGS type from LocationSharingService in AndroidManifest.xml")
+        m_content, loc_fixed = loc_fgs.subn(r'\1location|dataSync\2', m_content)
+        if loc_fixed and 'android:name=".LocationSharingService"' in m_content:
+            print(" [+] Ensured location|dataSync FGS type on LocationSharingService in AndroidManifest.xml")
+
+        # Never expose private ENABLE_BYPASS action on exported ColgramBootReceiver.
+        m_content = re.sub(
+            r'^[ \t]*<action\s+android:name="org\.colgram\.action\.ENABLE_BYPASS"\s*/>\r?\n',
+            '',
+            m_content,
+            flags=re.MULTILINE,
+        )
 
         # Firebase Installations is still in the build. Analytics and Crashlytics were removed,
         # but FirebaseInitProvider is contributed by the com.google.gms.google-services plugin
@@ -8034,16 +8084,20 @@ def inject_masque_process_isolation(repo_path):
 
 
 def remove_measurement_components(content):
+    eol = "\r\n" if "\r\n" in content else "\n"
     if 'xmlns:tools=' not in content:
         content = content.replace('<manifest', '<manifest xmlns:tools="http://schemas.android.com/tools"', 1)
     for tag, name in (("receiver", "com.google.android.gms.measurement.AppMeasurementReceiver"),
                       ("service", "com.google.android.gms.measurement.AppMeasurementService"),
-                      ("service", "com.google.android.gms.measurement.AppMeasurementJobService")):
+                      ("service", "com.google.android.gms.measurement.AppMeasurementJobService"),
+                      ("receiver", "com.google.firebase.iid.FirebaseInstanceIdReceiver"),
+                      ("service", "com.google.firebase.messaging.FirebaseMessagingService"),
+                      ("provider", "com.google.mlkit.common.internal.MlKitInitProvider")):
         pattern = r'<' + tag + r'\b(?=[^>]*android:name="' + re.escape(name) + r'")[^>]*(?:/\s*>|>[\s\S]*?</' + tag + r'\s*>)'
         node = '<' + tag + ' android:name="' + name + '" tools:node="remove" />'
         content, count = re.subn(pattern, node, content)
         if count == 0 and '</application>' in content:
-            content = content.replace('</application>', '    ' + node + '\n    </application>', 1)
+            content = content.replace('</application>', '    ' + node + eol + '    </application>', 1)
     return content
 
 
@@ -8053,6 +8107,36 @@ def normalize_variant_application_label(content):
     return re.sub(r'<application\b[^>]*>', normalize, content)
 
 
+def strip_variant_manifest_privacy_leaks(content):
+    """Remove invasive permissions, hardcoded Google Maps key, and FCM push service from variant manifests."""
+    for perm in (
+        "android.permission.READ_PHONE_STATE",
+        "android.permission.READ_PHONE_NUMBERS",
+        "android.permission.SEND_SMS",
+        "android.permission.READ_CALL_LOG",
+        "android.permission.CALL_PHONE",
+    ):
+        content = re.sub(
+            r'^[ \t]*<uses-permission\b[^>]*android:name="' + re.escape(perm) + r'"[^>]*/>\r?\n?',
+            '',
+            content,
+            flags=re.MULTILINE,
+        )
+    content = re.sub(
+        r'^[ \t]*<meta-data\b[^>]*android:name="com\.google\.android\.maps\.v2\.API_KEY"[^>]*/>\r?\n?',
+        '',
+        content,
+        flags=re.MULTILINE,
+    )
+    content = re.sub(
+        r'^[ \t]*<service\b(?=[^>]*android:name="org\.telegram\.messenger\.GcmPushListenerService")[^>]*(?:/\s*>|>[\s\S]*?</service\s*>)\r?\n?',
+        '',
+        content,
+        flags=re.MULTILINE,
+    )
+    return content
+
+
 def normalize_variant_manifests(repo_path):
     config = os.path.join(repo_path, "TMessagesProj", "config")
     for root, _, files in os.walk(config):
@@ -8060,13 +8144,14 @@ def normalize_variant_manifests(repo_path):
             if not name.startswith("AndroidManifest") or not name.endswith(".xml"):
                 continue
             path = os.path.join(root, name)
-            with open(path, "r", encoding="utf-8") as source:
+            with open(path, "r", encoding="utf-8", newline="") as source:
                 text = source.read()
-            fixed = remove_measurement_components(normalize_variant_application_label(text))
+            fixed = strip_variant_manifest_privacy_leaks(
+                remove_measurement_components(normalize_variant_application_label(text))
+            )
             fixed = fixed.replace("android.app.PROPERTY_SPECIAL_USE_FGS_SUBJECT", "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE")
             if fixed != text:
-                with open(path, "w", encoding="utf-8") as target:
-                    target.write(fixed)
+                write_text_if_changed(path, fixed)
 
 
 def inject_bypass_boot_and_manifest_hotfixes(repo_path):
@@ -8085,7 +8170,7 @@ def inject_bypass_boot_and_manifest_hotfixes(repo_path):
     for idx, mpath in enumerate(manifest_paths):
         if not os.path.isfile(mpath):
             continue
-        with open(mpath, "r", encoding="utf-8", errors="ignore") as mf:
+        with open(mpath, "r", encoding="utf-8", errors="ignore", newline="") as mf:
             orig = mf.read()
         eol = "\r\n" if "\r\n" in orig else "\n"
         updated = orig.replace(
@@ -8113,6 +8198,32 @@ def inject_bypass_boot_and_manifest_hotfixes(repo_path):
                 _ensure_vpn_filter,
                 updated,
                 count=1,
+            )
+        if idx == 0:
+            # #878 #14: distinct share-sheet label for ColgramSubscriptionShareActivity
+            if (
+                'android:name="org.colgram.core.ColgramSubscriptionShareActivity"' in updated
+                and 'android:label="Import proxy (Colgram)"' not in updated
+            ):
+                updated = re.sub(
+                    r'(<activity\b[^>]*android:name="org\.colgram\.core\.ColgramSubscriptionShareActivity")',
+                    r'\1 android:label="Import proxy (Colgram)"',
+                    updated,
+                    count=1,
+                )
+            # #878 #14: declare colgram:// scheme on LaunchActivity's ACTION_VIEW intent-filter
+            if 'android:scheme="colgram"' not in updated and '<data android:scheme="tg" />' in updated:
+                updated = updated.replace(
+                    '<data android:scheme="tg" />',
+                    f'<data android:scheme="tg" />{eol}                <data android:scheme="colgram" />',
+                    1,
+                )
+            # #878 #8: remove private ENABLE_BYPASS action from exported ColgramBootReceiver
+            updated = re.sub(
+                r'^[ \t]*<action\s+android:name="org\.colgram\.action\.ENABLE_BYPASS"\s*/>\r?\n',
+                '',
+                updated,
+                flags=re.MULTILINE,
             )
         if updated != orig:
             with open(mpath, "w", encoding="utf-8", newline="") as mf:
@@ -8232,6 +8343,9 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramSubscriptionControls.java",
         "ColgramBottomBarConfig.java",
         "ColgramBottomBarController.java",
+        "ColgramNewsFeedActivity.java",
+        "ColgramBroadcastActivity.java",
+        "ColgramNotificationsActivity.java",
         "ColgramPremiumActivity.java",
         "ColgramNativeTagsBridge.java",
         "ColgramReadReceiptsHelper.java",
@@ -14385,13 +14499,13 @@ _PRE_BYPASS_BG_SPECS = [
 
 
 _SUPERSEDED_PERF_MARKERS = {
-    "MessagesStorage.java perf #1": (
-        "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
-        '                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "");\n'
-        '                    database.executeFast("UPDATE dialogs SET unread_count = 0, unread_count_i = 0 WHERE did = " + did).stepThis().dispose();\n'
-        "                    return;\n"
-        "                }"
-    ),
+    "MessagesController.java perf #2": "hookShouldPreventDeleteBatch(targetDid, freshKeep",
+    "MessagesController.java perf #4": "// Colgram S2: overflow-only local pin order",
+    "MessagesController.java perf #5": "// Colgram S2: overflow-only folder pins",
+    "MessagesController.java perf #6": "// Colgram S2: overflow-only apply folder pins",
+    "MessagesController.java perf #7": "// Colgram S2: clear local pin on server success",
+    "MessagesController.java perf #9": "colgramTriggerHotMediaPrefetch(",
+    "MessagesStorage.java perf #1": 'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);',
     "MessagesStorage.java perf #3": "colgramPositive",
     "ChatMessageCell.java perf #1": "colgramConsumePendingDeleteAnim(",
     "ChatMessageCell.java perf #2": "colgramHasPendingDeleteAnim(",
@@ -14400,8 +14514,16 @@ _SUPERSEDED_PERF_MARKERS = {
     "ImageLoader.java perf #12": "if (memoryClass >= 512)",
     "ImageLoader.java perf #14": "boolean isCustomEmojiRequest =",
     "ImageLoader.java perf #15": "boolean isCustomEmojiLoad =",
+    "Theme.java perf #1": "colgramPaintCacheThemeRevision",
+    "Theme.java perf #8": "chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
     "Theme.java perf #11": "if (provider == null || provider.colgramDelegatesToGlobalTheme())",
     "Theme.java perf #12": "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();",
+    "Theme.java perf #13": "colgramIsScrimOrOverlayBgKey(key)",
+    "Theme.java perf #14": "final int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n        final boolean colgramCyber =",
+    "Theme.java perf #21": "if (colgramCyber || serviceBitmapShader != null) return 0xffffffff;",
+    "Theme.java perf #22": "colgramIsWhiteForegroundKey(key)",
+    "Theme.java perf #26": "private static long colgramGetColorInternalPacked(int key, boolean ignoreAnimation)",
+    "Theme.java perf #29": "currentColors.put(key, color);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
     "FileLoaderPriorityQueue.java perf #1": "PRIORITY_VALUE_NORMAL_UP",
 }
 
@@ -18021,6 +18143,1045 @@ def inject_attach_spoof_delete_patches(repo_path):
 
 
 
+_CG24_THEME_CONTRAST_PATCH_SPECS = [
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #1 paint cache themeRev/shader invalidation fields',
+        (
+            '    private static final java.util.concurrent.ConcurrentHashMap<String, Paint> colgramPaintCache =\n'
+            '            new java.util.concurrent.ConcurrentHashMap<>();\n'
+            '    private static volatile long colgramPaintCacheRevision = -1L;\n'
+            '    private static volatile long colgramDrawableSyncRevision = -1L;\n'
+            '    private static volatile boolean colgramDrawableSyncCyber = false;\n'
+            '\n'
+            '    private static volatile long colgramThemeRevision = 1L;\n'
+            '    private static volatile Thread colgramMainThread;\n'
+            '    private static boolean colgramUiInGuard;\n'
+            '    private static boolean colgramInDrawableSync;\n'
+            '    private static volatile ColgramColorCache colgramColorCache;\n'
+            '    private static volatile byte[] colgramRoleFlags;\n'
+            '    private static final int COLGRAM_POLICY_MEMO_SIZE = 512;\n'
+            '    private static final java.util.concurrent.atomic.AtomicReferenceArray<ColgramPolicyMemo> colgramPolicyMemo =\n'
+            '            new java.util.concurrent.atomic.AtomicReferenceArray<>(COLGRAM_POLICY_MEMO_SIZE);\n'
+            '\n'
+            '    public static long colgramGetThemeRevision() {\n'
+            '        return colgramThemeRevision;\n'
+            '    }\n'
+            '\n'
+            '    private static void colgramBumpThemeRevision() {\n'
+            '        colgramThemeRevision++;\n'
+            '        colgramColorCache = null;\n'
+            '        colgramRoleFlags = null;\n'
+            '    }\n'
+        ),
+        (
+            '    private static final java.util.concurrent.ConcurrentHashMap<String, Paint> colgramPaintCache =\n'
+            '            new java.util.concurrent.ConcurrentHashMap<>();\n'
+            '    private static volatile long colgramPaintCacheRevision = -1L;\n'
+            '    private static volatile long colgramPaintCacheThemeRevision = -1L;\n'
+            '    private static volatile BitmapShader colgramPaintCacheServiceShader = null;\n'
+            '    private static volatile long colgramDrawableSyncRevision = -1L;\n'
+            '    private static volatile boolean colgramDrawableSyncCyber = false;\n'
+            '\n'
+            '    private static volatile long colgramThemeRevision = 1L;\n'
+            '    private static volatile Thread colgramMainThread;\n'
+            '    private static boolean colgramUiInGuard;\n'
+            '    private static boolean colgramInDrawableSync;\n'
+            '    private static volatile ColgramColorCache colgramColorCache;\n'
+            '    private static volatile byte[] colgramRoleFlags;\n'
+            '    private static final int COLGRAM_POLICY_MEMO_SIZE = 512;\n'
+            '    private static final java.util.concurrent.atomic.AtomicReferenceArray<ColgramPolicyMemo> colgramPolicyMemo =\n'
+            '            new java.util.concurrent.atomic.AtomicReferenceArray<>(COLGRAM_POLICY_MEMO_SIZE);\n'
+            '\n'
+            '    public static long colgramGetThemeRevision() {\n'
+            '        return colgramThemeRevision;\n'
+            '    }\n'
+            '\n'
+            '    private static void colgramBumpThemeRevision() {\n'
+            '        colgramThemeRevision++;\n'
+            '        colgramColorCache = null;\n'
+            '        colgramRoleFlags = null;\n'
+            '        colgramPaintCache.clear();\n'
+            '    }\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #2 clear colgramPaintCache in applyChatServiceMessageColor',
+        (
+            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n'
+            '        }\n'
+            '        colgramBumpThemeRevision();\n'
+            '    }\n'
+            '\n'
+            '    private static WeakReference<Drawable> lastDrawableToBlur;\n'
+        ),
+        (
+            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n'
+            '        }\n'
+            '        colgramPaintCache.clear();\n'
+            '        colgramBumpThemeRevision();\n'
+            '    }\n'
+            '\n'
+            '    private static WeakReference<Drawable> lastDrawableToBlur;\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #3 clear colgramPaintCache in setColor',
+        (
+            '        if (useDefault) {\n'
+            '            currentColors.delete(key);\n'
+            '        } else {\n'
+            '            currentColors.put(key, color);\n'
+            '        }\n'
+            '        colgramBumpThemeRevision();\n'
+            '\n'
+            '        if (key == key_chat_selectedBackground) {\n'
+        ),
+        (
+            '        if (useDefault) {\n'
+            '            currentColors.delete(key);\n'
+            '        } else {\n'
+            '            currentColors.put(key, color);\n'
+            '        }\n'
+            '        colgramPaintCache.clear();\n'
+            '        colgramBumpThemeRevision();\n'
+            '\n'
+            '        if (key == key_chat_selectedBackground) {\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #4 key colgramPaintCache on themeRev/designRev/serviceShader and skip clone when shader active',
+        (
+            '    public static Paint getThemePaint(String paintKey) {\n'
+            '        if (Objects.equals(paintKey, Theme.key_paint_divider)) {\n'
+            '            return dividerPaint;\n'
+            '        }\n'
+            '        if ((org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                || org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled())\n'
+            '                && !Objects.equals(paintKey, Theme.key_paint_chatActionBackgroundDarken)) {\n'
+            '            long rev = org.colgram.core.ColgramDesignConfig.getRevision();\n'
+            '            if (colgramPaintCacheRevision != rev) {\n'
+            '                colgramPaintCache.clear();\n'
+            '                colgramPaintCacheRevision = rev;\n'
+            '            }\n'
+            '            Paint colgramCached = colgramPaintCache.get(paintKey);\n'
+            '            if (colgramCached != null) {\n'
+            '                return colgramCached;\n'
+            '            }\n'
+            '            Paint colgramBase = defaultChatPaints.get(paintKey);\n'
+            '            if (colgramBase != null) {\n'
+            '                Paint colgramPaint = colgramBase instanceof TextPaint\n'
+            '                        ? new TextPaint(colgramBase)\n'
+            '                        : new Paint(colgramBase);\n'
+            '                int colorKey = getThemePaintColorKey(paintKey);\n'
+            '                if (colorKey >= 0) {\n'
+            '                    colgramPaint.setColor(getColor(colorKey));\n'
+            '                }\n'
+            '                colgramPaintCache.put(paintKey, colgramPaint);\n'
+            '                return colgramPaint;\n'
+            '            }\n'
+            '        }\n'
+            '        return defaultChatPaints.get(paintKey);\n'
+            '    }\n'
+        ),
+        (
+            '    public static Paint getThemePaint(String paintKey) {\n'
+            '        if (Objects.equals(paintKey, Theme.key_paint_divider)) {\n'
+            '            return dividerPaint;\n'
+            '        }\n'
+            '        BitmapShader curShader = serviceBitmapShader;\n'
+            '        if (curShader != null && (Objects.equals(paintKey, Theme.key_paint_chatActionBackground)\n'
+            '                || Objects.equals(paintKey, Theme.key_paint_chatActionBackgroundSelected))) {\n'
+            '            return defaultChatPaints.get(paintKey);\n'
+            '        }\n'
+            '        if ((org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                || org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled())\n'
+            '                && !Objects.equals(paintKey, Theme.key_paint_chatActionBackgroundDarken)) {\n'
+            '            long rev = org.colgram.core.ColgramDesignConfig.getRevision();\n'
+            '            long themeRev = colgramThemeRevision;\n'
+            '            if (colgramPaintCacheRevision != rev\n'
+            '                    || colgramPaintCacheThemeRevision != themeRev\n'
+            '                    || colgramPaintCacheServiceShader != curShader) {\n'
+            '                colgramPaintCache.clear();\n'
+            '                colgramPaintCacheRevision = rev;\n'
+            '                colgramPaintCacheThemeRevision = themeRev;\n'
+            '                colgramPaintCacheServiceShader = curShader;\n'
+            '            }\n'
+            '            Paint colgramCached = colgramPaintCache.get(paintKey);\n'
+            '            if (colgramCached != null) {\n'
+            '                return colgramCached;\n'
+            '            }\n'
+            '            Paint colgramBase = defaultChatPaints.get(paintKey);\n'
+            '            if (colgramBase != null) {\n'
+            '                Paint colgramPaint = colgramBase instanceof TextPaint\n'
+            '                        ? new TextPaint(colgramBase)\n'
+            '                        : new Paint(colgramBase);\n'
+            '                int colorKey = getThemePaintColorKey(paintKey);\n'
+            '                if (colorKey >= 0) {\n'
+            '                    colgramPaint.setColor(getColor(colorKey));\n'
+            '                }\n'
+            '                colgramPaintCache.put(paintKey, colgramPaint);\n'
+            '                return colgramPaint;\n'
+            '            }\n'
+            '        }\n'
+            '        return defaultChatPaints.get(paintKey);\n'
+            '    }\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #5 skip dark-foreground rewrite on Cyber scrims and unify customSurface polarity in getColor/getCurrentColor',
+        (
+            '    public static int getColor(int key, ResourcesProvider provider) {\n'
+            '        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n'
+            '            return getColor(key);\n'
+            '        }\n'
+            '        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n'
+            '            // Delegate to the shared palette so this path and the\n'
+            '            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n'
+            '            int colgramCyberColor = colgramCyberOverride(key);\n'
+            '            if (colgramCyberColor != 0) {\n'
+            '                return colgramGuard(key, colgramCyberColor, provider);\n'
+            '            }\n'
+            '        }\n'
+            '        int resolved = provider.getColor(key);\n'
+            '        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n'
+            '        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n'
+            '            if (colgramNightHasKey(key)) {\n'
+            '                resolved = colgramNightColor(key);\n'
+            '                colgramNeedsGuard = true;\n'
+            '            } else if (colgramIsReadableKey(key)) {\n'
+            '                resolved = 0xffffffff;\n'
+            '                colgramNeedsGuard = true;\n'
+            '            } else if (colgramLooksLikeBackground(key)) {\n'
+            '                resolved = colgramNightColor(key_windowBackgroundWhite);\n'
+            '                colgramNeedsGuard = true;\n'
+            '            }\n'
+            '        }\n'
+            '        return colgramNeedsGuard ? colgramGuard(key, resolved, provider) : resolved;\n'
+            '    }\n'
+            '\n'
+            '    public static int getCurrentColor(int key) {\n'
+            '        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n'
+            '            int cyberColor = colgramCyberOverride(key);\n'
+            '            if (cyberColor != 0) {\n'
+            '                return cyberColor;\n'
+            '            }\n'
+            '        }\n'
+        ),
+        (
+            '    public static int getColor(int key, ResourcesProvider provider) {\n'
+            '        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n'
+            '            return getColor(key);\n'
+            '        }\n'
+            '        int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        boolean colgramCyberActive = org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                && (customSurf == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf));\n'
+            '        if (colgramCyberActive) {\n'
+            '            // Delegate to the shared palette so this path and the\n'
+            '            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n'
+            '            int colgramCyberColor = colgramCyberOverride(key);\n'
+            '            if (colgramCyberColor != 0) {\n'
+            '                if (colgramIsScrimOrOverlayBgKey(key)) {\n'
+            '                    return colgramCyberColor;\n'
+            '                }\n'
+            '                return colgramGuard(key, colgramCyberColor, provider);\n'
+            '            }\n'
+            '        }\n'
+            '        int resolved = provider.getColor(key);\n'
+            '        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n'
+            '        boolean effectiveDark = customSurf != 0\n'
+            '                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n'
+            '                : (provider.isDark() || colgramHasDarkSurface());\n'
+            '        if (resolved == 0 && effectiveDark) {\n'
+            '            if (colgramNightHasKey(key)) {\n'
+            '                resolved = colgramNightColor(key);\n'
+            '                colgramNeedsGuard = true;\n'
+            '            } else if (colgramIsReadableKey(key)) {\n'
+            '                resolved = 0xffffffff;\n'
+            '                colgramNeedsGuard = true;\n'
+            '            } else if (colgramLooksLikeBackground(key)) {\n'
+            '                resolved = colgramNightColor(key_windowBackgroundWhite);\n'
+            '                colgramNeedsGuard = true;\n'
+            '            }\n'
+            '        }\n'
+            '        return colgramNeedsGuard ? colgramGuard(key, resolved, provider) : resolved;\n'
+            '    }\n'
+            '\n'
+            '    public static int getCurrentColor(int key) {\n'
+            '        int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        boolean colgramCyberActive = org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                && (customSurf == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf));\n'
+            '        if (colgramCyberActive) {\n'
+            '            int cyberColor = colgramCyberOverride(key);\n'
+            '            if (cyberColor != 0) {\n'
+            '                return cyberColor;\n'
+            '            }\n'
+            '        }\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #6 Cyber scrim bypass, hole fallback guard, and customSurface polarity in default theme cache',
+        (
+            '        final long themeRev = colgramThemeRevision;\n'
+            '        final long designRev = org.colgram.core.ColgramDesignConfig.getRevision();\n'
+            '        final boolean cyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled();\n'
+            '        final ThemeInfo themeRef = currentTheme;\n'
+            '        if (themeRef == null) {\n'
+            '            return null;\n'
+            '        }\n'
+            '        final boolean dark = themeRef.isDark();\n'
+            '        final boolean serviceGrad = serviceBitmapShader != null;\n'
+            '        final SparseIntArray colorsRef = currentColors;\n'
+            '        final int[] nightRef = colgramNightColors;\n'
+            '\n'
+            '        ColgramColorCache c = colgramColorCache;\n'
+            '        if (c != null\n'
+            '                && c.themeRev == themeRev\n'
+            '                && c.designRev == designRev\n'
+            '                && c.cyber == cyber\n'
+            '                && c.dark == dark\n'
+            '                && c.serviceGradient == serviceGrad\n'
+            '                && c.currentThemeRef == themeRef\n'
+            '                && c.currentColorsRef == colorsRef\n'
+            '                && c.nightColorsRef == nightRef) {\n'
+            '            return c;\n'
+            '        }\n'
+            '        final boolean darkSurface = cyber || colgramHasDarkSurface();\n'
+            '        final int size = Math.max(colorsCount, defaultColors != null ? defaultColors.length : 0);\n'
+            '        if (size <= 0) {\n'
+            '            return null;\n'
+            '        }\n'
+            '        ColgramColorCache next = new ColgramColorCache(\n'
+            '                themeRev, designRev, cyber, dark, darkSurface, serviceGrad,\n'
+            '                themeRef, colorsRef, nightRef, size);\n'
+            '        if (colgramThemeRevision == themeRev\n'
+            '                && org.colgram.core.ColgramDesignConfig.getRevision() == designRev\n'
+            '                && currentTheme == themeRef\n'
+            '                && currentColors == colorsRef\n'
+            '                && colgramNightColors == nightRef) {\n'
+            '            colgramColorCache = next;\n'
+            '        }\n'
+            '        return next;\n'
+            '    }\n'
+            '\n'
+            '    private static int colgramComputeDefaultThemeColor(int key, int colgramResolved, boolean colgramIsDefault,\n'
+            '                                                       boolean colgramCyber, boolean colgramDarkSurface) {\n'
+            '        if (colgramCyber) {\n'
+            '            int colgramCyberColor = colgramCyberOverride(key);\n'
+            '            if (colgramCyberColor != 0) {\n'
+            '                return colgramGuard(key, colgramCyberColor, null);\n'
+            '            }\n'
+            '        }\n'
+            '        if (colgramDarkSurface && colgramReadableSelectedTextKey(key)) {\n'
+            '            return colgramGuard(key, colgramReadableSelectedTextColor(colgramCyber), null);\n'
+            '        }\n'
+            '        if (colgramDarkSurface && colgramReadableGrayTextKey(key)) {\n'
+            '            return colgramGuard(key, colgramReadableGrayTextColor(colgramCyber), null);\n'
+            '        }\n'
+            '        final boolean colgramHole = colgramIsDefault || colgramResolved == 0;\n'
+            '        if (colgramHole && colgramDarkSurface && colgramNightHasKey(key)) {\n'
+            '            return colgramGuard(key, colgramNightColor(key), null);\n'
+            '        }\n'
+            '        if (colgramHole && colgramDarkSurface && colgramIsReadableKey(key)) {\n'
+            '            return colgramGuard(key, 0xffffffff, null);\n'
+            '        }\n'
+            '        if (colgramHole && colgramDarkSurface && colgramLooksLikeBackground(key)) {\n'
+            '            return colgramCyber ? COLGRAM_CYBER_BG : colgramNightColor(key_windowBackgroundWhite);\n'
+            '        }\n'
+            '        if (colgramDarkSurface && (key == key_actionBarTabUnactiveText || key == key_profile_tabText)) {\n'
+            '            return colgramGuard(key, 0xffc5cbd6, null);\n'
+            '        }\n'
+            '        return colgramGuard(key, colgramResolved, null);\n'
+            '    }\n'
+        ),
+        (
+            '        final long themeRev = colgramThemeRevision;\n'
+            '        final long designRev = org.colgram.core.ColgramDesignConfig.getRevision();\n'
+            '        final int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        final boolean cyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                && (customSurf == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf));\n'
+            '        final ThemeInfo themeRef = currentTheme;\n'
+            '        if (themeRef == null) {\n'
+            '            return null;\n'
+            '        }\n'
+            '        final boolean dark = themeRef.isDark();\n'
+            '        final boolean serviceGrad = serviceBitmapShader != null;\n'
+            '        final SparseIntArray colorsRef = currentColors;\n'
+            '        final int[] nightRef = colgramNightColors;\n'
+            '\n'
+            '        ColgramColorCache c = colgramColorCache;\n'
+            '        if (c != null\n'
+            '                && c.themeRev == themeRev\n'
+            '                && c.designRev == designRev\n'
+            '                && c.cyber == cyber\n'
+            '                && c.dark == dark\n'
+            '                && c.serviceGradient == serviceGrad\n'
+            '                && c.currentThemeRef == themeRef\n'
+            '                && c.currentColorsRef == colorsRef\n'
+            '                && c.nightColorsRef == nightRef) {\n'
+            '            return c;\n'
+            '        }\n'
+            '        final boolean darkSurface = customSurf != 0\n'
+            '                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n'
+            '                : (cyber || colgramHasDarkSurface());\n'
+            '        final int size = Math.max(colorsCount, defaultColors != null ? defaultColors.length : 0);\n'
+            '        if (size <= 0) {\n'
+            '            return null;\n'
+            '        }\n'
+            '        ColgramColorCache next = new ColgramColorCache(\n'
+            '                themeRev, designRev, cyber, dark, darkSurface, serviceGrad,\n'
+            '                themeRef, colorsRef, nightRef, size);\n'
+            '        if (colgramThemeRevision == themeRev\n'
+            '                && org.colgram.core.ColgramDesignConfig.getRevision() == designRev\n'
+            '                && currentTheme == themeRef\n'
+            '                && currentColors == colorsRef\n'
+            '                && colgramNightColors == nightRef) {\n'
+            '            colgramColorCache = next;\n'
+            '        }\n'
+            '        return next;\n'
+            '    }\n'
+            '\n'
+            '    private static int colgramComputeDefaultThemeColor(int key, int colgramResolved, boolean colgramIsDefault,\n'
+            '                                                       boolean colgramCyber, boolean colgramDarkSurface) {\n'
+            '        if (colgramCyber) {\n'
+            '            int colgramCyberColor = colgramCyberOverride(key);\n'
+            '            if (colgramCyberColor != 0) {\n'
+            '                if (colgramIsScrimOrOverlayBgKey(key)) {\n'
+            '                    return colgramCyberColor;\n'
+            '                }\n'
+            '                return colgramGuard(key, colgramCyberColor, null);\n'
+            '            }\n'
+            '        }\n'
+            '        if (colgramDarkSurface && colgramReadableSelectedTextKey(key)) {\n'
+            '            return colgramGuard(key, colgramReadableSelectedTextColor(colgramCyber), null);\n'
+            '        }\n'
+            '        if (colgramDarkSurface && colgramReadableGrayTextKey(key)) {\n'
+            '            return colgramGuard(key, colgramReadableGrayTextColor(colgramCyber), null);\n'
+            '        }\n'
+            '        final boolean colgramHole = colgramIsDefault || colgramResolved == 0;\n'
+            '        if (colgramHole && colgramDarkSurface && colgramNightHasKey(key)) {\n'
+            '            return colgramGuard(key, colgramNightColor(key), null);\n'
+            '        }\n'
+            '        if (colgramHole && colgramDarkSurface && colgramIsReadableKey(key)) {\n'
+            '            return colgramGuard(key, 0xffffffff, null);\n'
+            '        }\n'
+            '        if (colgramHole && colgramDarkSurface && colgramLooksLikeBackground(key)) {\n'
+            '            int bgFallback = colgramCyber ? COLGRAM_CYBER_BG : colgramNightColor(key_windowBackgroundWhite);\n'
+            '            return colgramGuard(key, bgFallback, null);\n'
+            '        }\n'
+            '        if (colgramDarkSurface && (key == key_actionBarTabUnactiveText || key == key_profile_tabText)) {\n'
+            '            return colgramGuard(key, 0xffc5cbd6, null);\n'
+            '        }\n'
+            '        return colgramGuard(key, colgramResolved, null);\n'
+            '    }\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #7 customSurface polarity in uncached getColor fallback',
+        (
+            '        final boolean colgramCyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled();\n'
+            '        final boolean colgramDarkSurface = colgramCyber || colgramHasDarkSurface();\n'
+            '        return colgramComputeDefaultThemeColor(key, colgramResolved, colgramIsDefault, colgramCyber, colgramDarkSurface);\n'
+        ),
+        (
+            '        final int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        final boolean colgramCyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                && (customSurf == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf));\n'
+            '        final boolean colgramDarkSurface = customSurf != 0\n'
+            '                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n'
+            '                : (colgramCyber || colgramHasDarkSurface());\n'
+            '        return colgramComputeDefaultThemeColor(key, colgramResolved, colgramIsDefault, colgramCyber, colgramDarkSurface);\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #8 unify light/dark customSurface polarity in colgramGuardImpl',
+        (
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        if (customSurface != 0) {\n'
+            '            boolean customDark = org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface);\n'
+            '            if (customDark) {\n'
+            '                int r = (customSurface >> 16) & 0xFF;\n'
+            '                int g = (customSurface >> 8) & 0xFF;\n'
+            '                int b = customSurface & 0xFF;\n'
+            '                int elevated = 0xFF000000 | (Math.min(255, r + 10) << 16) | (Math.min(255, g + 10) << 8) | Math.min(255, b + 12);\n'
+            '                if (key == key_windowBackgroundWhite || key == key_dialogBackground\n'
+            '                        || key == key_actionBarDefault || key == key_chats_menuBackground) {\n'
+            '                    color = customSurface;\n'
+            '                } else if (key == key_windowBackgroundGray || key == key_chat_messagePanelBackground\n'
+            '                        || key == key_chat_topPanelBackground || key == key_dialogBackgroundGray) {\n'
+            '                    color = elevated;\n'
+            '                }\n'
+            '            }\n'
+            '        }\n'
+            '        boolean colgramCyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled();\n'
+            '        boolean colgramDarkSurface = colgramCyber\n'
+            '                || (provider != null ? provider.isDark() : colgramHasDarkSurface())\n'
+            '                || (customSurface != 0 && org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface));\n'
+        ),
+        (
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        if (customSurface != 0) {\n'
+            '            int surfOv = colgramCustomSurfaceOverride(key, customSurface);\n'
+            '            if (surfOv != 0) {\n'
+            '                color = surfOv;\n'
+            '            }\n'
+            '        }\n'
+            '        boolean colgramCyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                && (customSurface == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface));\n'
+            '        boolean colgramDarkSurface = customSurface != 0\n'
+            '                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)\n'
+            '                : (colgramCyber || (provider != null ? provider.isDark() : colgramHasDarkSurface()));\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #9 resolve service/stickerReply ink from actual serviceBackground',
+        (
+            '        if (key == key_chat_serviceText || key == key_chat_serviceLink || key == key_chat_serviceIcon\n'
+            '                || key == key_chat_stickerReplyLine || key == key_chat_stickerReplyNameText\n'
+            '                || key == key_chat_stickerReplyMessageText) {\n'
+            '            if (colgramCyber || colgramDarkSurface) return 0xffffffff;\n'
+            '            int svcBg = colgramEffectiveColor(key_chat_serviceBackground, false, provider);\n'
+            '            return colgramMemoPolicy(COLGRAM_OP_SERVICE_INK, svcBg, 0, 0, 0, 0, 0);\n'
+            '        }\n'
+        ),
+        (
+            '        if (key == key_chat_serviceText || key == key_chat_serviceLink || key == key_chat_serviceIcon\n'
+            '                || key == key_chat_stickerReplyLine || key == key_chat_stickerReplyNameText\n'
+            '                || key == key_chat_stickerReplyMessageText) {\n'
+            '            if (colgramCyber || serviceBitmapShader != null) return 0xffffffff;\n'
+            '            int svcBg = colgramEffectiveColor(key_chat_serviceBackground, false, provider);\n'
+            '            return colgramMemoPolicy(COLGRAM_OP_SERVICE_INK, svcBg, 0, 0, 0, 0, 0);\n'
+            '        }\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #10 colgramCustomSurfaceOverride helper and colgramEffectiveColor light/dark support',
+        (
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        if (customSurface != 0 && org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)) {\n'
+            '            int r = (customSurface >> 16) & 0xFF;\n'
+            '            int g = (customSurface >> 8) & 0xFF;\n'
+            '            int b = customSurface & 0xFF;\n'
+            '            int elevated = 0xFF000000 | (Math.min(255, r + 10) << 16) | (Math.min(255, g + 10) << 8) | Math.min(255, b + 12);\n'
+            '            if (key == key_windowBackgroundWhite || key == key_dialogBackground\n'
+            '                    || key == key_actionBarDefault || key == key_chats_menuBackground) {\n'
+            '                return customSurface;\n'
+            '            }\n'
+            '            if (key == key_windowBackgroundGray || key == key_chat_messagePanelBackground\n'
+            '                    || key == key_chat_topPanelBackground || key == key_dialogBackgroundGray) {\n'
+            '                return elevated;\n'
+            '            }\n'
+            '        }\n'
+            '        return base;\n'
+            '    }\n'
+        ),
+        (
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        if (customSurface != 0) {\n'
+            '            int surfOv = colgramCustomSurfaceOverride(key, customSurface);\n'
+            '            if (surfOv != 0) {\n'
+            '                return surfOv;\n'
+            '            }\n'
+            '        }\n'
+            '        return base;\n'
+            '    }\n'
+            '\n'
+            '    private static int colgramCustomSurfaceOverride(int key, int customSurface) {\n'
+            '        if (customSurface == 0) {\n'
+            '            return 0;\n'
+            '        }\n'
+            '        boolean customDark = org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface);\n'
+            '        int r = (customSurface >> 16) & 0xFF;\n'
+            '        int g = (customSurface >> 8) & 0xFF;\n'
+            '        int b = customSurface & 0xFF;\n'
+            '        if (customDark) {\n'
+            '            int elevated = 0xFF000000 | (Math.min(255, r + 10) << 16) | (Math.min(255, g + 10) << 8) | Math.min(255, b + 12);\n'
+            '            if (key == key_windowBackgroundWhite || key == key_dialogBackground\n'
+            '                    || key == key_actionBarDefault || key == key_actionBarDefaultArchived\n'
+            '                    || key == key_chats_menuBackground) {\n'
+            '                return customSurface;\n'
+            '            }\n'
+            '            if (key == key_windowBackgroundGray || key == key_graySection\n'
+            '                    || key == key_chat_messagePanelBackground || key == key_chat_topPanelBackground\n'
+            '                    || key == key_dialogBackgroundGray || key == key_actionBarDefaultSubmenuBackground\n'
+            '                    || key == key_chat_emojiPanelBackground || key == key_glass_targetMainTabs\n'
+            '                    || key == key_glass_targetMainTopPanel || key == key_chat_unreadMessagesStartBackground\n'
+            '                    || key == key_chat_goDownButton) {\n'
+            '                return elevated;\n'
+            '            }\n'
+            '            if (!isCurrentThemeDark()) {\n'
+            '                if (key == key_chat_inBubble) {\n'
+            '                    return 0xFF000000 | (Math.min(255, r + 18) << 16) | (Math.min(255, g + 20) << 8) | Math.min(255, b + 24);\n'
+            '                }\n'
+            '                if (key == key_chat_inBubbleSelected) {\n'
+            '                    return 0xFF000000 | (Math.min(255, r + 30) << 16) | (Math.min(255, g + 34) << 8) | Math.min(255, b + 42);\n'
+            '                }\n'
+            '                if (key == key_chat_serviceBackground) {\n'
+            '                    return 0xA8000000 | (Math.min(255, r + 12) << 16) | (Math.min(255, g + 14) << 8) | Math.min(255, b + 18);\n'
+            '                }\n'
+            '                if (key == key_chat_serviceBackgroundSelected) {\n'
+            '                    return 0xCC000000 | (Math.min(255, r + 18) << 16) | (Math.min(255, g + 22) << 8) | Math.min(255, b + 28);\n'
+            '                }\n'
+            '            }\n'
+            '            return 0;\n'
+            '        }\n'
+            '        int secondary = 0xFF000000 | (Math.max(0, r - 10) << 16) | (Math.max(0, g - 9) << 8) | Math.max(0, b - 7);\n'
+            '        if (key == key_windowBackgroundWhite || key == key_dialogBackground\n'
+            '                || key == key_actionBarDefault || key == key_actionBarDefaultArchived\n'
+            '                || key == key_chats_menuBackground || key == key_actionBarDefaultSubmenuBackground\n'
+            '                || key == key_glass_targetMainTabs || key == key_glass_targetMainTopPanel\n'
+            '                || key == key_chat_unreadMessagesStartBackground || key == key_chat_goDownButton) {\n'
+            '            return customSurface;\n'
+            '        }\n'
+            '        if (key == key_windowBackgroundGray || key == key_graySection\n'
+            '                || key == key_chat_messagePanelBackground || key == key_chat_topPanelBackground\n'
+            '                || key == key_dialogBackgroundGray || key == key_chat_emojiPanelBackground) {\n'
+            '            return secondary;\n'
+            '        }\n'
+            '        if (isCurrentThemeDark()) {\n'
+            '            if (key == key_chat_inBubble) {\n'
+            '                return 0xFFFFFFFF;\n'
+            '            }\n'
+            '            if (key == key_chat_inBubbleSelected) {\n'
+            '                return 0xFFECF4FD;\n'
+            '            }\n'
+            '            if (key == key_chat_serviceBackground) {\n'
+            '                return 0x9926323D;\n'
+            '            }\n'
+            '            if (key == key_chat_serviceBackgroundSelected) {\n'
+            '                return 0xB826323D;\n'
+            '            }\n'
+            '        }\n'
+            '        return 0;\n'
+            '    }\n'
+            '\n'
+            '    private static int colgramMapSurfaceColor(SparseIntArray colors, int key, int customSurface) {\n'
+            '        if (customSurface != 0) {\n'
+            '            int ov = colgramCustomSurfaceOverride(key, customSurface);\n'
+            '            if (ov != 0) {\n'
+            '                return ov;\n'
+            '            }\n'
+            '        }\n'
+            '        return colgramMapColor(colors, key);\n'
+            '    }\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #11 colgramEnforceSmartContrast customSurface polarity and svcOverlayInk for stickerReply',
+        (
+            '        boolean cyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled();\n'
+            '        if (!org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled() && !cyber) {\n'
+            '            return;\n'
+            '        }\n'
+            '        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();\n'
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        int winBg = customSurface != 0 ? customSurface : colgramMapColor(colors, key_windowBackgroundWhite);\n'
+            '        int winGrayBg = colgramMapColor(colors, key_windowBackgroundGray);\n'
+            '        int graySecBg = colgramMapColor(colors, key_graySection);\n'
+            '        int dlgBg = customSurface != 0 ? customSurface : colgramMapColor(colors, key_dialogBackground);\n'
+            '        int dlgGrayBg = colgramMapColor(colors, key_dialogBackgroundGray);\n'
+            '        int abBg = customSurface != 0 ? customSurface : colgramMapColor(colors, key_actionBarDefault);\n'
+            '        int abActionModeBg = colgramMapColor(colors, key_actionBarActionModeDefault);\n'
+            '        int submenuBg = colgramMapColor(colors, key_actionBarDefaultSubmenuBackground);\n'
+            '        int menuBg = customSurface != 0 ? customSurface : colgramMapColor(colors, key_chats_menuBackground);\n'
+            '        int panelBg = colgramMapColor(colors, key_chat_messagePanelBackground);\n'
+            '        int topPanelBg = colgramMapColor(colors, key_chat_topPanelBackground);\n'
+            '        int glassTopBg = colgramMapColor(colors, key_glass_targetMainTopPanel);\n'
+            '        int glassTabsBg = colgramMapColor(colors, key_glass_targetMainTabs);\n'
+            '        int emojiBg = colgramMapColor(colors, key_chat_emojiPanelBackground);\n'
+            '        boolean darkSurface = isDark || cyber || org.colgram.core.ColgramThemePolicy.isDarkColor(winBg);\n'
+        ),
+        (
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        boolean cyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                && (customSurface == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface));\n'
+            '        if (!org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled() && !cyber) {\n'
+            '            return;\n'
+            '        }\n'
+            '        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();\n'
+            '        int winBg = colgramMapSurfaceColor(colors, key_windowBackgroundWhite, customSurface);\n'
+            '        int winGrayBg = colgramMapSurfaceColor(colors, key_windowBackgroundGray, customSurface);\n'
+            '        int graySecBg = colgramMapSurfaceColor(colors, key_graySection, customSurface);\n'
+            '        int dlgBg = colgramMapSurfaceColor(colors, key_dialogBackground, customSurface);\n'
+            '        int dlgGrayBg = colgramMapSurfaceColor(colors, key_dialogBackgroundGray, customSurface);\n'
+            '        int abBg = colgramMapSurfaceColor(colors, key_actionBarDefault, customSurface);\n'
+            '        int abActionModeBg = colgramMapColor(colors, key_actionBarActionModeDefault);\n'
+            '        int submenuBg = colgramMapSurfaceColor(colors, key_actionBarDefaultSubmenuBackground, customSurface);\n'
+            '        int menuBg = colgramMapSurfaceColor(colors, key_chats_menuBackground, customSurface);\n'
+            '        int panelBg = colgramMapSurfaceColor(colors, key_chat_messagePanelBackground, customSurface);\n'
+            '        int topPanelBg = colgramMapSurfaceColor(colors, key_chat_topPanelBackground, customSurface);\n'
+            '        int glassTopBg = colgramMapSurfaceColor(colors, key_glass_targetMainTopPanel, customSurface);\n'
+            '        int glassTabsBg = colgramMapSurfaceColor(colors, key_glass_targetMainTabs, customSurface);\n'
+            '        int emojiBg = colgramMapSurfaceColor(colors, key_chat_emojiPanelBackground, customSurface);\n'
+            '        boolean darkSurface = customSurface != 0\n'
+            '                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)\n'
+            '                : (isDark || cyber || org.colgram.core.ColgramThemePolicy.isDarkColor(winBg));\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #12 stickerReply uses svcOverlayInk and incoming bubble uses colgramMapSurfaceColor',
+        (
+            '        int svcBg = colgramMapColor(colors, key_chat_serviceBackground);\n'
+            '        int svcOverlayInk = (cyber || darkSurface)\n'
+            '                ? 0xffffffff\n'
+            '                : org.colgram.core.ColgramThemePolicy.resolveServiceOverlayInk(svcBg);\n'
+            '        colors.put(key_chat_serviceText, svcOverlayInk);\n'
+            '        colors.put(key_chat_serviceLink, svcOverlayInk);\n'
+            '        colors.put(key_chat_serviceIcon, svcOverlayInk);\n'
+            '        colors.put(key_chat_stickerReplyLine, 0xffffffff);\n'
+            '        colors.put(key_chat_stickerReplyNameText, 0xffffffff);\n'
+            '        colors.put(key_chat_stickerReplyMessageText, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaTimeText, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaSentCheck, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaSentClock, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaViews, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaMenu, 0xffffffff);\n'
+            '\n'
+            '        // 2. Incoming bubble contrast\n'
+            '        int inBg = colgramMapColor(colors, key_chat_inBubble);\n'
+            '        int inSelBg = colgramMapColor(colors, key_chat_inBubbleSelected);\n'
+        ),
+        (
+            '        int svcBg = colgramMapSurfaceColor(colors, key_chat_serviceBackground, customSurface);\n'
+            '        int svcOverlayInk = cyber\n'
+            '                ? 0xffffffff\n'
+            '                : org.colgram.core.ColgramThemePolicy.resolveServiceOverlayInk(svcBg);\n'
+            '        colors.put(key_chat_serviceText, svcOverlayInk);\n'
+            '        colors.put(key_chat_serviceLink, svcOverlayInk);\n'
+            '        colors.put(key_chat_serviceIcon, svcOverlayInk);\n'
+            '        colors.put(key_chat_stickerReplyLine, svcOverlayInk);\n'
+            '        colors.put(key_chat_stickerReplyNameText, svcOverlayInk);\n'
+            '        colors.put(key_chat_stickerReplyMessageText, svcOverlayInk);\n'
+            '        colors.put(key_chat_mediaTimeText, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaSentCheck, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaSentClock, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaViews, 0xffffffff);\n'
+            '        colors.put(key_chat_mediaMenu, 0xffffffff);\n'
+            '\n'
+            '        // 2. Incoming bubble contrast\n'
+            '        int inBg = colgramMapSurfaceColor(colors, key_chat_inBubble, customSurface);\n'
+            '        int inSelBg = colgramMapSurfaceColor(colors, key_chat_inBubbleSelected, customSurface);\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #13 colgramHasDarkSurface respects light customSurface polarity',
+        (
+            '    private static boolean colgramHasDarkSurface() {\n'
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        if (customSurface != 0 && org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)) {\n'
+            '            return true;\n'
+            '        }\n'
+            '        if (isCurrentThemeDark()) return true;\n'
+            '        return colgramLuma(colgramGetColorInternal(key_windowBackgroundWhite, null, true)) < 128;\n'
+            '    }\n'
+        ),
+        (
+            '    private static boolean colgramHasDarkSurface() {\n'
+            '        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
+            '        if (customSurface != 0) {\n'
+            '            return org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface);\n'
+            '        }\n'
+            '        if (isCurrentThemeDark()) return true;\n'
+            '        return colgramLuma(colgramGetColorInternal(key_windowBackgroundWhite, null, true)) < 128;\n'
+            '    }\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #14 role flags exclude white foregrounds and scrim/overlay/voipgroup fills',
+        (
+            '            if (key >= len) {\n'
+            '                boolean fgKey = colgramIsForegroundKey(key);\n'
+            '                boolean fillKey = colgramIsFillOrAccentKey(key);\n'
+            '                int defCol = getDefaultColor(key);\n'
+            '                int f = 1;\n'
+            '                if (org.colgram.core.ColgramThemePolicy.shouldTreatAsLightSurface(defCol, fgKey, fillKey)) f |= 2;\n'
+            '                if (org.colgram.core.ColgramThemePolicy.shouldTreatAsDarkForeground(defCol, fgKey, fillKey)) f |= 4;\n'
+            '                return f;\n'
+            '            }\n'
+            '            if (flags == null) {\n'
+            '                flags = new byte[len];\n'
+            '                if (colgramThemeRevision == rev) {\n'
+            '                    colgramRoleFlags = flags;\n'
+            '                }\n'
+            '            }\n'
+            '        }\n'
+            '        byte cached = flags[key];\n'
+            '        if ((cached & 1) != 0) {\n'
+            '            return cached;\n'
+            '        }\n'
+            '        boolean fgKey = colgramIsForegroundKey(key);\n'
+            '        boolean fillKey = colgramIsFillOrAccentKey(key);\n'
+            '        int defCol = getDefaultColor(key);\n'
+            '        int f = 1;\n'
+            '        if (org.colgram.core.ColgramThemePolicy.shouldTreatAsLightSurface(defCol, fgKey, fillKey)) {\n'
+            '            f |= 2;\n'
+            '        }\n'
+            '        if (org.colgram.core.ColgramThemePolicy.shouldTreatAsDarkForeground(defCol, fgKey, fillKey)) {\n'
+            '            f |= 4;\n'
+            '        }\n'
+            '        flags[key] = (byte) f;\n'
+            '        return f;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean colgramLooksLikeBackground(int key) {\n'
+            '        return (colgramGetRoleFlags(key) & 2) != 0;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean colgramIsFillOrAccentKey(int key) {\n'
+            '        if (key == key_chats_onlineCircle\n'
+        ),
+        (
+            '            if (key >= len) {\n'
+            '                boolean fgKey = colgramIsForegroundKey(key);\n'
+            '                boolean whiteFgKey = colgramIsWhiteForegroundKey(key);\n'
+            '                boolean fillKey = colgramIsFillOrAccentKey(key);\n'
+            '                int defCol = getDefaultColor(key);\n'
+            '                int f = 1;\n'
+            '                if (org.colgram.core.ColgramThemePolicy.shouldTreatAsLightSurface(defCol, fgKey || whiteFgKey, fillKey)) f |= 2;\n'
+            '                if (org.colgram.core.ColgramThemePolicy.shouldTreatAsDarkForeground(defCol, fgKey, fillKey)) f |= 4;\n'
+            '                return f;\n'
+            '            }\n'
+            '            if (flags == null) {\n'
+            '                flags = new byte[len];\n'
+            '                if (colgramThemeRevision == rev) {\n'
+            '                    colgramRoleFlags = flags;\n'
+            '                }\n'
+            '            }\n'
+            '        }\n'
+            '        byte cached = flags[key];\n'
+            '        if ((cached & 1) != 0) {\n'
+            '            return cached;\n'
+            '        }\n'
+            '        boolean fgKey = colgramIsForegroundKey(key);\n'
+            '        boolean whiteFgKey = colgramIsWhiteForegroundKey(key);\n'
+            '        boolean fillKey = colgramIsFillOrAccentKey(key);\n'
+            '        int defCol = getDefaultColor(key);\n'
+            '        int f = 1;\n'
+            '        if (org.colgram.core.ColgramThemePolicy.shouldTreatAsLightSurface(defCol, fgKey || whiteFgKey, fillKey)) {\n'
+            '            f |= 2;\n'
+            '        }\n'
+            '        if (org.colgram.core.ColgramThemePolicy.shouldTreatAsDarkForeground(defCol, fgKey, fillKey)) {\n'
+            '            f |= 4;\n'
+            '        }\n'
+            '        flags[key] = (byte) f;\n'
+            '        return f;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean colgramLooksLikeBackground(int key) {\n'
+            '        return (colgramGetRoleFlags(key) & 2) != 0;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean colgramIsScrimOrOverlayBgKey(int key) {\n'
+            '        return key == key_chat_mediaTimeBackground\n'
+            '                || key == key_undo_background\n'
+            '                || key == key_chat_mediaLoaderPhoto\n'
+            '                || key == key_chat_mediaLoaderPhotoSelected\n'
+            '                || key == key_chat_gifSaveHintBackground\n'
+            '                || key == key_chat_BlurAlpha\n'
+            '                || key == key_chat_BlurAlphaSlow\n'
+            '                || key == key_chat_messagePanelShadow\n'
+            '                || key == key_chat_messagePanelVoiceLockShadow\n'
+            '                || key == key_groupcreate_sectionShadow\n'
+            '                || key == key_windowBackgroundGrayShadow\n'
+            '                || key == key_chat_reactionServiceButtonTextSelected\n'
+            '                || key == key_chat_reactionServiceButtonBackgroundSelected\n'
+            '                || key == key_chat_serviceBackgroundSelector\n'
+            '                || key == key_statisticChartActiveLine\n'
+            '                || key == key_actionBarDefaultSelector\n'
+            '                || key == key_actionBarWhiteSelector\n'
+            '                || key == key_listSelector\n'
+            '                || key == key_dialogButtonSelector\n'
+            '                || key == key_voipgroup_actionBar\n'
+            '                || key == key_voipgroup_actionBarUnscrolled\n'
+            '                || key == key_voipgroup_dialogBackground\n'
+            '                || key == key_voipgroup_disabledButton\n'
+            '                || key == key_voipgroup_disabledButtonActive\n'
+            '                || key == key_voipgroup_inviteMembersBackground\n'
+            '                || key == key_voipgroup_listViewBackground\n'
+            '                || key == key_voipgroup_listViewBackgroundUnscrolled\n'
+            '                || key == key_voipgroup_searchBackground\n'
+            '                || key == key_voipgroup_soundButton;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean colgramIsWhiteForegroundKey(int key) {\n'
+            '        return key == key_avatar_text\n'
+            '                || key == key_bot_loadingIcon\n'
+            '                || key == key_chat_attachCheckBoxCheck\n'
+            '                || key == key_chat_attachEmptyImage\n'
+            '                || key == key_chat_attachIcon\n'
+            '                || key == key_chat_botButtonText\n'
+            '                || key == key_chat_gifSaveHintText\n'
+            '                || key == key_chat_goDownButtonCounter\n'
+            '                || key == key_chat_inAdminText\n'
+            '                || key == key_chat_inAudioProgress\n'
+            '                || key == key_chat_inAudioSelectedProgress\n'
+            '                || key == key_chat_inContactIcon\n'
+            '                || key == key_chat_inMediaIcon\n'
+            '                || key == key_chat_inMediaIconSelected\n'
+            '                || key == key_chat_inReactionButtonTextSelected\n'
+            '                || key == key_chat_mediaInfoText\n'
+            '                || key == key_chat_mediaLoaderPhotoIcon\n'
+            '                || key == key_chat_mediaLoaderPhotoIconSelected\n'
+            '                || key == key_chat_mediaMenu\n'
+            '                || key == key_chat_mediaProgress\n'
+            '                || key == key_chat_mediaSentCheck\n'
+            '                || key == key_chat_mediaSentClock\n'
+            '                || key == key_chat_mediaTimeText\n'
+            '                || key == key_chat_mediaViews\n'
+            '                || key == key_chat_messagePanelVoiceDuration\n'
+            '                || key == key_chat_msgIvButtonPrimaryInText\n'
+            '                || key == key_chat_msgIvButtonPrimaryOutText\n'
+            '                || key == key_chat_outReactionButtonTextSelected\n'
+            '                || key == key_chat_previewDurationText\n'
+            '                || key == key_chat_previewGameText\n'
+            '                || key == key_chat_recordedVoicePlayPause\n'
+            '                || key == key_chat_recordedVoiceProgressInner\n'
+            '                || key == key_chat_secretTimeText\n'
+            '                || key == key_chat_sentErrorIcon\n'
+            '                || key == key_chat_serviceIcon\n'
+            '                || key == key_chat_serviceLink\n'
+            '                || key == key_chat_serviceText\n'
+            '                || key == key_chat_stickerNameText\n'
+            '                || key == key_chat_stickerReplyLine\n'
+            '                || key == key_chat_stickerReplyMessageText\n'
+            '                || key == key_chat_stickerReplyNameText\n'
+            '                || key == key_chat_stickerViaBotNameText\n'
+            '                || key == key_chats_actionIcon\n'
+            '                || key == key_chats_archiveIcon\n'
+            '                || key == key_chats_archiveText\n'
+            '                || key == key_chats_mentionIcon\n'
+            '                || key == key_chats_menuName\n'
+            '                || key == key_chats_menuPhone\n'
+            '                || key == key_chats_sentErrorIcon\n'
+            '                || key == key_chats_unreadCounterText\n'
+            '                || key == key_chats_verifiedCheck\n'
+            '                || key == key_checkboxCheck\n'
+            '                || key == key_checkboxSquareCheck\n'
+            '                || key == key_contacts_inviteText\n'
+            '                || key == key_contextProgressInner4\n'
+            '                || key == key_contextProgressOuter2\n'
+            '                || key == key_contextProgressOuter3\n'
+            '                || key == key_dialogCheckboxSquareCheck\n'
+            '                || key == key_dialogFloatingIcon\n'
+            '                || key == key_dialogRoundCheckBoxCheck\n'
+            '                || key == key_fastScrollText\n'
+            '                || key == key_featuredStickers_buttonProgress\n'
+            '                || key == key_featuredStickers_buttonText\n'
+            '                || key == key_files_folderIcon\n'
+            '                || key == key_files_iconText\n'
+            '                || key == key_groupcreate_spanDelete\n'
+            '                || key == key_location_sendLiveLocationIcon\n'
+            '                || key == key_location_sendLocationIcon\n'
+            '                || key == key_passport_authorizeText\n'
+            '                || key == key_picker_badgeText\n'
+            '                || key == key_premiumStarGradient1\n'
+            '                || key == key_premiumStarGradient2\n'
+            '                || key == key_profile_verifiedCheck\n'
+            '                || key == key_returnToCallText\n'
+            '                || key == key_switchTrackBlueThumb\n'
+            '                || key == key_switchTrackBlueThumbChecked\n'
+            '                || key == key_undo_infoColor\n'
+            '                || key == key_voipgroup_actionBarItems\n'
+            '                || key == key_voipgroup_nameText\n'
+            '                || key == key_voipgroup_searchText\n'
+            '                || key == key_windowBackgroundCheckText;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean colgramIsFillOrAccentKey(int key) {\n'
+            '        if (colgramIsScrimOrOverlayBgKey(key)) {\n'
+            '            return true;\n'
+            '        }\n'
+            '        if (key == key_chats_onlineCircle\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
+        'Theme.java CG24 #15 remove key_actionBarDefaultSelector from colgramIsForegroundKey',
+        (
+            '                || key == key_actionBarDefaultIcon\n'
+            '                || key == key_actionBarDefaultTitle\n'
+            '                || key == key_actionBarDefaultSubtitle\n'
+            '                || key == key_actionBarDefaultSelector;\n'
+            '    }\n'
+            '\n'
+            '    private static long colgramGetColorInternalPacked(int key, boolean ignoreAnimation) {\n'
+        ),
+        (
+            '                || key == key_actionBarDefaultIcon\n'
+            '                || key == key_actionBarDefaultTitle\n'
+            '                || key == key_actionBarDefaultSubtitle;\n'
+            '    }\n'
+            '\n'
+            '    private static long colgramGetColorInternalPacked(int key, boolean ignoreAnimation) {\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java',
+        'ChatMessageCell.java CG24 #16 sticker check uses key_chat_serviceText instead of hardcoded white',
+        (
+            '                if (currentMessageObject.shouldDrawWithoutBackground()) {\n'
+            '                    drawable = getThemedDrawable(Theme.key_drawable_msgStickerCheck);\n'
+            '                    colgramSyncCheckDrawableColor(drawable, 0xffffffff);\n'
+        ),
+        (
+            '                if (currentMessageObject.shouldDrawWithoutBackground()) {\n'
+            '                    drawable = getThemedDrawable(Theme.key_drawable_msgStickerCheck);\n'
+            '                    colgramSyncCheckDrawableColor(drawable, getThemedColor(Theme.key_chat_serviceText));\n'
+        ),
+    ),
+    (
+        'TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java',
+        'ChatMessageCell.java CG24 #17 sticker half-check uses key_chat_serviceText instead of hardcoded white',
+        (
+            '            if (shouldDrawTimeOnMedia()) {\n'
+            '                Drawable drawable = currentMessageObject.shouldDrawWithoutBackground() ? getThemedDrawable(Theme.key_drawable_msgStickerHalfCheck) : Theme.chat_msgMediaHalfCheckDrawable;\n'
+            '                colgramSyncCheckDrawableColor(drawable, 0xffffffff);\n'
+        ),
+        (
+            '            if (shouldDrawTimeOnMedia()) {\n'
+            '                Drawable drawable = currentMessageObject.shouldDrawWithoutBackground() ? getThemedDrawable(Theme.key_drawable_msgStickerHalfCheck) : Theme.chat_msgMediaHalfCheckDrawable;\n'
+            '                colgramSyncCheckDrawableColor(drawable, currentMessageObject.shouldDrawWithoutBackground() ? getThemedColor(Theme.key_chat_serviceText) : 0xffffffff);\n'
+        ),
+    ),
+]
+
+
+def inject_cg24_theme_contrast_patches(repo_path):
+    """Apply CG24 theme scrim, white-foreground, paint-cache, service-ink, and custom-surface polarity fixes."""
+    for rel_path, label, target, replacement in _CG24_THEME_CONTRAST_PATCH_SPECS:
+        full_path = os.path.join(repo_path, *rel_path.split("/"))
+        _patch_file_eol(full_path, target, replacement, label)
+
+
+def ensure_buildvars_proguard_keep(repo_path):
+    """Ensure R8 keeps BuildVars.BUILD_VERSION_STRING for reflective plugin version lookup."""
+    rules_path = os.path.join(repo_path, "TMessagesProj", "proguard-rules.pro")
+    if not os.path.isfile(rules_path):
+        return
+    with open(rules_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        raw = fh.read()
+    keep_rule = "-keep class org.telegram.messenger.BuildVars { public static java.lang.String BUILD_VERSION_STRING; }"
+    if keep_rule in raw:
+        return
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    updated = raw.rstrip("\r\n") + eol + keep_rule + eol
+    if write_text_if_changed(rules_path, updated, encoding="utf-8", newline=""):
+        print(" [+] Added BuildVars.BUILD_VERSION_STRING R8 keep rule to TMessagesProj/proguard-rules.pro")
+
+
 def resolve_koliti_enabled(argv=None, environ=None):
     """Resolve whether Koliti AI edition is enabled via CLI (--no-koliti/--koliti) or COLGRAM_KOLITI env."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -18125,7 +19286,18 @@ def main():
     inject_koliti_split_patches(target_repo, patch_file, _patch_file_eol, koliti_enabled)
     from updater_patches import apply as inject_updater_patches
     inject_updater_patches(target_repo, patch_file, _patch_file_eol)
+    from cg24_sync_auth_patches import apply as inject_cg24_sync_auth_patches
+    inject_cg24_sync_auth_patches(target_repo, patch_file, _patch_file_eol)
+    from cg24_miniapp_traffic_patches import apply as inject_cg24_miniapp_traffic_patches
+    inject_cg24_miniapp_traffic_patches(target_repo, patch_file, _patch_file_eol)
+    from cg24_def_mail_patches import apply as inject_cg24_def_mail_patches
+    inject_cg24_def_mail_patches(target_repo, patch_file, _patch_file_eol)
+    from cg24_notifications_patches import apply as inject_cg24_notifications_patches
+    inject_cg24_notifications_patches(target_repo, patch_file, _patch_file_eol)
+    inject_cg24_theme_contrast_patches(target_repo)
+    ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)
+    inject_warp_device_test_support(target_repo, root_dir)
 
     unexpected = [m for m in PATCH_MISSES if m not in ALLOWED_MISSES]
     stale = [] if consolidated_applied else [m for m in ALLOWED_MISSES if m not in PATCH_MISSES]

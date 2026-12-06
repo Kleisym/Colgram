@@ -15,6 +15,7 @@ import android.os.RemoteException;
 /** Account-free pre-login verification; never changes the main application's proxy. */
 public final class ColgramGuestProxyProbe {
     public static final long CHECK_TIMEOUT_MS = 11_000L;
+    public static final long DIRECT_FIRST_PROBE_TIMEOUT_MS = 2_500L;
     public static final long COLD_BIND_TIMEOUT_MS = 25_000L;
     public static final int CHECK = 1;
     public static final int RESULT = 2;
@@ -76,7 +77,7 @@ public final class ColgramGuestProxyProbe {
         final ColgramLocalTcpFront directFront;
         try { directFront = new ColgramLocalTcpFront(host, port, false); }
         catch (java.io.IOException | IllegalArgumentException unavailable) { return false; }
-        long directTimeoutMs = bypassEligible ? 5_000L : CHECK_TIMEOUT_MS;
+        long directTimeoutMs = bypassEligible ? DIRECT_FIRST_PROBE_TIMEOUT_MS : CHECK_TIMEOUT_MS;
         boolean started = check(context, "127.0.0.1", directFront.port(), user, pass, secret, false,
                 directTimeoutMs,
                 (time, reason) -> {

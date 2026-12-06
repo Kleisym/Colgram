@@ -361,11 +361,13 @@ public final class ColgramAiModelManager {
     /** Deletes legacy ~1.45 GB extracted core/vision copies and voice `.onnx` copies once direct APK load works. */
     public static void cleanupLegacyExtractedEmbeddedModels(Context ctx) {
         if (ctx == null) return;
-        ColgramAiModels.ModelSpec spec = ColgramAiModels.primary();
-        if (spec != null && spec.hasBundledAssets() && canLoadEmbeddedCoreFromApk(ctx)) {
-            File legacyDir = new File(new File(ctx.getFilesDir(), "colgram_ai_models"), spec.id);
-            if (legacyDir.exists()) {
-                deleteRecursive(legacyDir);
+        synchronized (EXTRACT_LOCK) {
+            ColgramAiModels.ModelSpec spec = ColgramAiModels.primary();
+            if (spec != null && spec.hasBundledAssets() && canLoadEmbeddedCoreFromApk(ctx)) {
+                File legacyDir = new File(new File(ctx.getFilesDir(), "colgram_ai_models"), spec.id);
+                if (legacyDir.exists()) {
+                    deleteRecursive(legacyDir);
+                }
             }
         }
         try {
@@ -381,6 +383,11 @@ public final class ColgramAiModelManager {
                 if (legacyAsr.exists()) deleteRecursive(legacyAsr);
             }
         } catch (Throwable ignored) {}
+    }
+
+    /** Called by ColgramAiEngine only after nativeInitFromFd has verified zero-copy APK load works. */
+    public static void onDirectApkFdInitSucceeded(Context ctx) {
+        cleanupLegacyEmbeddedOnceAsync(ctx);
     }
 
     private static void cleanupLegacyEmbeddedOnceAsync(Context ctx) {
@@ -514,7 +521,6 @@ public final class ColgramAiModelManager {
         if (canLoadEmbeddedCoreFromApk(ctx)) {
             ColgramAiConfig.setActiveModelId(ctx, spec.id);
             ColgramAiConfig.setEmbeddedCoreRevision(ctx, EMBEDDED_CORE_REVISION);
-            cleanupLegacyEmbeddedOnceAsync(ctx);
             publishState(DownloadState.IDLE);
             if (progressListener != null) {
                 progressListener.onComplete(true, "Встроенное ядро " + spec.title + " готово!");
@@ -584,7 +590,6 @@ public final class ColgramAiModelManager {
         }
         final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         if (canLoadEmbeddedCoreFromApk(appCtx)) {
-            cleanupLegacyEmbeddedOnceAsync(appCtx);
             if (listener != null) {
                 listener.onComplete(true, "Встроенное ядро " + ColgramAiModels.primary().title + " готово!");
             }
@@ -684,7 +689,6 @@ public final class ColgramAiModelManager {
         String activeId = ColgramAiConfig.getActiveModelId(ctx);
         ColgramAiModels.ModelSpec spec = ColgramAiModels.findById(activeId);
         if (spec.hasBundledAssets() && canLoadEmbeddedCoreFromApk(ctx)) {
-            cleanupLegacyEmbeddedOnceAsync(ctx);
             File lazyVis = lazyVisionTempFile(ctx);
             String vPath = (lazyVis != null && isValidGgufFile(lazyVis)) ? lazyVis.getAbsolutePath() : "";
             return new ResolvedModelPaths("asset://" + spec.bundledModelAsset, vPath, spec.title, false, true);
@@ -1277,8 +1281,17 @@ public final class ColgramAiModelManager {
             // Host JVM unit tests without full native/Android stack stay direct
         }
         boolean preferExternalProxy = active != null && active.type == 0 && !active.isLocalDpi();
+        boolean maxAnon = false;
+        try {
+            maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+        } catch (Throwable ignored) {}
         int[] order;
-        if (preferExternalProxy) {
+        if (maxAnon) {
+            if (!preferExternalProxy && !bypassBound) {
+                throw new IOException("Прямая загрузка заблокирована режимом максимальной анонимности");
+            }
+            order = new int[]{ROUTE_SOCKS5_DOMAIN};
+        } else if (preferExternalProxy) {
             order = new int[]{ROUTE_SOCKS5_DOMAIN, ROUTE_DIRECT_PLAIN, ROUTE_DIRECT_DOH};
         } else {
             int start = preferredRouteIndex;

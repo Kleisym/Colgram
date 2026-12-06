@@ -373,12 +373,14 @@ public class ColgramQuickBarView extends FrameLayout {
                 ColgramConfig.setQuickGhostMode(next);
                 if (next) {
                     triggerGhostOfflineAllAccounts();
+                } else {
+                    flushPendingLocalReadsAllAccounts();
                 }
                 rebuild();
                 ColgramBottomBarConfig.notifyStateRefreshed();
                 ColgramUiKit.showNotice(hostFragment, R.drawable.msg_secret,
                         next ? "Невидимка ВКЛ: оффлайн, чтение и набор скрыты"
-                                : "Невидимка ВЫКЛ: обычный онлайн статус",
+                                : "Невидимка ВЫКЛ: обычный онлайн и отчёты о прочтении",
                         false);
                 break;
             }
@@ -475,6 +477,26 @@ public class ColgramQuickBarView extends FrameLayout {
         }
     }
 
+    public static void flushPendingLocalReadsAllAccounts() {
+        for (int acc = 0; acc < UserConfig.MAX_ACCOUNT_COUNT; acc++) {
+            try {
+                if (UserConfig.getInstance(acc).isClientActivated()) {
+                    MessagesController.getInstance(acc).colgramFlushPendingLocalReadsIfGhostOff();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void triggerAlwaysOnlineAllAccounts() {
+        for (int acc = 0; acc < UserConfig.MAX_ACCOUNT_COUNT; acc++) {
+            try {
+                if (UserConfig.getInstance(acc).isClientActivated()) {
+                    MessagesController.getInstance(acc).colgramEnsureAlwaysOnlineTick();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void toggleQuickTheme(Context ctx) {
         try {
             boolean currentlyDark = Theme.isCurrentThemeDark();
@@ -485,7 +507,7 @@ public class ColgramQuickBarView extends FrameLayout {
                 target = currentlyDark ? Theme.getTheme("Day") : Theme.getCurrentNightTheme();
             }
             if (target != null) {
-                Theme.applyTheme(target, !currentlyDark);
+                Theme.applyTheme(target, false);
                 LaunchActivity.colgramSyncAllPanesAfterTheme(target, !currentlyDark);
             }
             ColgramUiKit.showNotice(ctx, R.drawable.msg_theme,

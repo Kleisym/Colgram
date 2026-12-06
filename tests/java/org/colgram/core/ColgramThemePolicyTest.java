@@ -8,7 +8,19 @@ public final class ColgramThemePolicyTest {
     public static void main(String[] args) {
         int blueFill = 0xff229af0;
         int ink = ColgramThemePolicy.contrastInkOn(blueFill);
-        check(ColgramThemePolicy.contrast(ink, blueFill) >= 3.0, "ink must be readable on blue accent fill");
+        check(ink == 0xff101418, "blue accent fill must choose stronger dark ink (>6:1 vs 3.05:1 white)");
+        check(ColgramThemePolicy.contrast(ink, blueFill) >= 4.5, "ink must hit WCAG AA on blue accent fill");
+        for (int sample : new int[]{0xff229af0, 0xff22c55e, 0xfff59e0b, 0xff7c3aed, 0xffef4444, 0xff38bdf8}) {
+            int chosen = ColgramThemePolicy.contrastInkOn(sample);
+            double cWhite = ColgramThemePolicy.contrast(0xffffffff, sample);
+            double cDark = ColgramThemePolicy.contrast(0xff101418, sample);
+            check(chosen == (cWhite >= cDark ? 0xffffffff : 0xff101418),
+                    "contrastInkOn must always select stronger contrast ink for " + String.format("#%08x", sample));
+            check(ColgramThemePolicy.contrast(chosen, sample) >= 4.5,
+                    "contrastInkOn must achieve >= 4.5 on " + String.format("#%08x", sample));
+        }
+        check(ColgramThemePolicy.contrastInkOn(0x55000000) == 0xffffffff,
+                "dark translucent grip scrim (0x55000000) must pick white ink");
         int white = 0xffffffff;
         int inkOnWhite = ColgramThemePolicy.contrastInkOn(white);
         check(ColgramThemePolicy.contrast(inkOnWhite, white) >= 4.5, "ink must be readable on white");
@@ -21,6 +33,12 @@ public final class ColgramThemePolicyTest {
         check(ColgramThemePolicy.contrast(fixed2, black) >= 4.5, "black-on-black must be repaired");
         check(!ColgramThemePolicy.shouldTreatAsDarkForeground(blueFill, false, false),
                 "saturated blue fill must not be treated as dark foreground ink");
+        check(!ColgramThemePolicy.shouldTreatAsDarkForeground(0x66000000, false, false),
+                "translucent dark media-time scrim (0x66000000) must never be flipped to white");
+        check(!ColgramThemePolicy.shouldTreatAsDarkForeground(0xea272f38, false, false),
+                "translucent dark undo toast scrim (0xea272f38) must never be flipped to white");
+        check(ColgramThemePolicy.shouldTreatAsDarkForeground(0x991b2227, true, false),
+                "explicit foreground translucent dark ink must still be treated as dark foreground");
         check(ColgramThemePolicy.shouldTreatAsDarkForeground(0xff181818, true, false),
                 "neutral dark ink foreground key must be treated as dark foreground");
         // Green online circle (#4ecc5e, luma=154, chroma=126) MUST NEVER be misclassified as a light background!
@@ -58,6 +76,8 @@ public final class ColgramThemePolicyTest {
         }
         check(ColgramThemePolicy.resolveServiceOverlayInk(0x9926323d) == 0xffffffff,
                 "dark translucent chat_serviceBackground (#9926323D) must force WHITE");
+        check(ColgramThemePolicy.resolveServiceOverlayInk(0xf4ffffff) == 0xff0a0d12,
+                "light day.attheme chat_serviceBackground (#F4FFFFFF) must force dark ink");
         System.out.println("ColgramThemePolicyTest: PASS");
     }
 }

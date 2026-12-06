@@ -1615,7 +1615,7 @@ public final class ColgramUiKit {
         private HudCardView activeBanner;
         private HudCardView activeProgress;
         private BottomSheet activeActionSheet;
-        private BottomSheet dismissingSheet;
+        private java.lang.ref.WeakReference<BottomSheet> dismissingSheetRef;
         private PendingBanner pendingBanner;
         private final Runnable autoDismissBanner = () -> {
             if (activeBanner != null) {
@@ -1635,7 +1635,25 @@ public final class ColgramUiKit {
 
         void markSheetDismissing(BottomSheet sheet) {
             if (sheet != null) {
-                dismissingSheet = sheet;
+                dismissingSheetRef = new java.lang.ref.WeakReference<>(sheet);
+                final java.lang.ref.WeakReference<BottomSheet> ref = dismissingSheetRef;
+                UI_HANDLER.postDelayed(() -> {
+                    if (dismissingSheetRef == ref) {
+                        BottomSheet cur = ref.get();
+                        if (cur == null || !cur.isShowing() || cur.isDismissed()) {
+                            dismissingSheetRef = null;
+                        }
+                    }
+                }, 600L);
+            }
+        }
+
+        void clearDismissingSheet(BottomSheet sheet) {
+            if (dismissingSheetRef != null) {
+                BottomSheet cur = dismissingSheetRef.get();
+                if (cur == null || cur == sheet) {
+                    dismissingSheetRef = null;
+                }
             }
         }
 
@@ -1770,7 +1788,9 @@ public final class ColgramUiKit {
             if (!isValidActivity(act)) return null;
             try {
                 BaseFragment last = LaunchActivity.getSafeLastFragment();
-                if (last == null || last.getVisibleDialog() != dismissingSheet) {
+                BottomSheet dismissingSheet = dismissingSheetRef != null ? dismissingSheetRef.get() : null;
+                if (dismissingSheet == null || last == null || last.getVisibleDialog() != dismissingSheet) {
+                    dismissingSheetRef = null;
                     dismissingSheet = null;
                 }
                 if (last != null && last.getVisibleDialog() instanceof BottomSheet) {

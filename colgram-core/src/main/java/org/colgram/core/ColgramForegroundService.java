@@ -56,6 +56,7 @@ public class ColgramForegroundService extends Service {
     /** Eco-cold Doze keepalive (15m interval, bounded <=1.5s wake only when bots/recovery truly need it). */
     private static final long DOZE_KEEPALIVE_INTERVAL_MS = 900_000L;
     private static final long DOZE_WAKELOCK_MS = 1_500L;
+    private static final long DOZE_WAKELOCK_EFFECTIVE_MS = Math.max(DOZE_WAKELOCK_MS, 3_500L);
     private static final long DOZE_PULSE_HOLD_MS = 250L;
 
     /** Lightweight passive 30-second bypass/poller check interval. */
@@ -66,6 +67,9 @@ public class ColgramForegroundService extends Service {
     private boolean foregroundStarted = false;
     private static volatile boolean serviceRunning = false;
     private static volatile ColgramForegroundService activeInstance;
+    private static volatile Context cachedAppContext;
+    private static final ThreadLocal<android.content.BroadcastReceiver.PendingResult> PENDING_DOZE_RESULT =
+            new ThreadLocal<>();
     private static volatile long lastDefenderSweepAtMs = 0L;
     private static volatile long screenOffSinceMs = 0L;
     private static volatile long fgsCooldownUntilMs = 0L;
@@ -110,6 +114,7 @@ public class ColgramForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        cachedAppContext = getApplicationContext() != null ? getApplicationContext() : this;
         startInFlightUntilMs = 0L;
         handler = new Handler(Looper.getMainLooper());
         activeInstance = this;
@@ -640,9 +645,40 @@ public class ColgramForegroundService extends Service {
     }
 
     /** Stops periodic CPU wake timers immediately when backgrounded without active bots. */
+    static boolean hasConfiguredBotTokens(Context ctx) {
+        Context resolved = ctx != null ? (ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx) : null;
+        if (resolved == null) {
+            ColgramForegroundService inst = activeInstance;
+            if (inst != null) {
+                resolved = inst.getApplicationContext() != null ? inst.getApplicationContext() : inst;
+            }
+        }
+        if (resolved == null) {
+            resolved = cachedAppContext;
+        }
+        if (resolved == null) {
+            try {
+                Class<?> al = Class.forName("org.telegram.messenger.ApplicationLoader");
+                Object c = al.getField("applicationContext").get(null);
+                if (c instanceof Context) {
+                    resolved = (Context) c;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (resolved == null) return false;
+        for (int account = 0; account < 5; account++) {
+            try {
+                String token = ColgramBotSync.getBotToken(resolved, account);
+                if (token != null && !token.isEmpty()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
     static boolean hasConfiguredBotTokens() {
-        ColgramForegroundService inst = activeInstance;
-        return inst != null && inst.hasAnyBotTokens();
+        return hasConfiguredBotTokens(cachedAppContext);
     }
 
     public static void onAppBackgrounded() {
@@ -669,8 +705,9 @@ public class ColgramForegroundService extends Service {
     /** Schedules a lightweight Doze-proof 3-minute AlarmManager keepalive pulse via ColgramBootReceiver. */
     public static void scheduleDozeKeepalive(Context context) {
         if (context == null || !ColgramConfig.isAlwaysBackgroundEnabled()) return;
-        if (!hasConfiguredBotTokens() && !ColgramDpiBypass.isStrictL3WhitelistDetected()) return;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        cachedAppContext = app;
+        if (!hasConfiguredBotTokens(app) && !ColgramDpiBypass.isStrictL3WhitelistDetected()) return;
         try {
             android.app.AlarmManager am = (android.app.AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
@@ -697,11 +734,18 @@ public class ColgramForegroundService extends Service {
      * the pulse, confirms fixed loopback 127.0.0.1:9876 is bound, ensures push connections stay ON,
      * and wakes tgnet via resumeNetworkMaybe() so messages & Anti-Delete save even with screen OFF.
      */
-    private static void finishDozeKeepalivePulse(PowerManager.WakeLock wakeLock) {
+    private static void finishDozeKeepalivePulse(
+            PowerManager.WakeLock wakeLock,
+            android.content.BroadcastReceiver.PendingResult pendingResult) {
         dozePulseInFlight.set(false);
         if (wakeLock != null) {
             try {
                 if (wakeLock.isHeld()) wakeLock.release();
+            } catch (Throwable ignored) {}
+        }
+        if (pendingResult != null) {
+            try {
+                pendingResult.finish();
             } catch (Throwable ignored) {}
         }
     }
@@ -709,9 +753,10 @@ public class ColgramForegroundService extends Service {
     public static void handleDozeKeepalivePulse(Context context) {
         if (context == null) return;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        cachedAppContext = app;
         ColgramConfig.init(app);
         if (!ColgramConfig.isAlwaysBackgroundEnabled()) return;
-        final boolean hasBots = hasConfiguredBotTokens();
+        final boolean hasBots = hasConfiguredBotTokens(app);
         if (hasBots) {
             scheduleDozeKeepalive(app);
         }
@@ -719,6 +764,8 @@ public class ColgramForegroundService extends Service {
             return;
         }
         if (!dozePulseInFlight.compareAndSet(false, true)) return;
+        final android.content.BroadcastReceiver.PendingResult claimedPending = PENDING_DOZE_RESULT.get();
+        PENDING_DOZE_RESULT.remove();
         PowerManager.WakeLock wl = null;
         if (hasBots && !ColgramPowerGuard.shouldThrottle(app)) {
             try {
@@ -726,7 +773,7 @@ public class ColgramForegroundService extends Service {
                 if (pm != null) {
                     wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "colgram:doze_keepalive");
                     wl.setReferenceCounted(false);
-                    wl.acquire(DOZE_WAKELOCK_MS);
+                    wl.acquire(DOZE_WAKELOCK_EFFECTIVE_MS);
                 }
             } catch (Throwable ignored) {}
         }
@@ -748,7 +795,7 @@ public class ColgramForegroundService extends Service {
                         Looper mainLooper = Looper.getMainLooper();
                         if (mainLooper != null) {
                             new Handler(mainLooper).postDelayed(
-                                    () -> finishDozeKeepalivePulse(wakeLock), DOZE_PULSE_HOLD_MS);
+                                    () -> finishDozeKeepalivePulse(wakeLock, claimedPending), DOZE_PULSE_HOLD_MS);
                             scheduledAsyncRelease = true;
                         }
                     } catch (Throwable ignored) {}
@@ -759,7 +806,7 @@ public class ColgramForegroundService extends Service {
                             } catch (InterruptedException ignored) {
                                 Thread.currentThread().interrupt();
                             } finally {
-                                finishDozeKeepalivePulse(wakeLock);
+                                finishDozeKeepalivePulse(wakeLock, claimedPending);
                             }
                         }, "colgram-doze-release");
                         releaser.setDaemon(true);
@@ -771,13 +818,38 @@ public class ColgramForegroundService extends Service {
                 Log.w(TAG, "doze keepalive tick failed: " + err.getMessage());
             } finally {
                 if (!scheduledAsyncRelease) {
-                    finishDozeKeepalivePulse(wakeLock);
+                    finishDozeKeepalivePulse(wakeLock, claimedPending);
                 }
             }
         }, "colgram-doze-pulse");
         t.setDaemon(true);
         t.setPriority(Thread.MIN_PRIORITY + 1);
-        t.start();
+        try {
+            t.start();
+        } catch (Throwable startErr) {
+            finishDozeKeepalivePulse(wakeLock, claimedPending);
+        }
+    }
+
+    public static void handleDozeKeepalivePulse(
+            Context context,
+            android.content.BroadcastReceiver.PendingResult pendingResult) {
+        if (pendingResult == null) {
+            handleDozeKeepalivePulse(context);
+            return;
+        }
+        PENDING_DOZE_RESULT.set(pendingResult);
+        try {
+            handleDozeKeepalivePulse(context);
+        } finally {
+            android.content.BroadcastReceiver.PendingResult leftover = PENDING_DOZE_RESULT.get();
+            PENDING_DOZE_RESULT.remove();
+            if (leftover != null) {
+                try {
+                    leftover.finish();
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private static boolean cachedUcGetInstanceMethodAvailable() {
@@ -837,6 +909,7 @@ public class ColgramForegroundService extends Service {
         }
         startInFlightUntilMs = now + START_DEBOUNCE_MS;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        cachedAppContext = app;
         try {
             Intent i = new Intent(app, ColgramForegroundService.class);
             if (Build.VERSION.SDK_INT >= 31

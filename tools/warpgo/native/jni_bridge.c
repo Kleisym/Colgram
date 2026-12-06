@@ -367,9 +367,13 @@ Java_org_colgram_core_ColgramMasqueNative_colgram_1masque_1set_1vpn(JNIEnv *env,
         (*env)->ExceptionClear(env);
         vpn_service = NULL;
     }
-    (*env)->GetJavaVM(env, &vpn_vm);
+    if (vpn_service != NULL) {
+        (*env)->GetJavaVM(env, &vpn_vm);
+    } else {
+        vpn_vm = NULL;
+    }
     vpn_protect = NULL;
-    if (service != NULL) {
+    if (vpn_service != NULL) {
         jclass type = (*env)->GetObjectClass(env, service);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
@@ -390,8 +394,9 @@ Java_org_colgram_core_ColgramMasqueNative_colgram_1masque_1set_1vpn(JNIEnv *env,
 int colgram_masque_protect_fd(int fd) {
     pthread_mutex_lock(&vpn_lock);
     JavaVM *vm = vpn_vm;
+    jobject active_service = vpn_service;
     pthread_mutex_unlock(&vpn_lock);
-    if (vm == NULL) return 1; /* Standalone diagnostic, no installed VPN. */
+    if (vm == NULL || active_service == NULL) return 1; /* Standalone or VPN cleared, no active VPN. */
     JNIEnv *env = NULL;
     int attached = 0;
     jint state = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
@@ -403,10 +408,14 @@ int colgram_masque_protect_fd(int fd) {
     jobject service = vpn_service == NULL ? NULL : (*env)->NewLocalRef(env, vpn_service);
     jmethodID method = vpn_protect;
     pthread_mutex_unlock(&vpn_lock);
-    int result = 0;
-    if (service != NULL && method != NULL) {
-        result = (*env)->CallBooleanMethod(env, service, method, (jint)fd) == JNI_TRUE;
-        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); result = 0; }
+    int result = 1;
+    if (service != NULL) {
+        if (method != NULL) {
+            result = (*env)->CallBooleanMethod(env, service, method, (jint)fd) == JNI_TRUE;
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); result = 0; }
+        } else {
+            result = 0;
+        }
         (*env)->DeleteLocalRef(env, service);
     }
     if (attached) (*vm)->DetachCurrentThread(vm);

@@ -135,10 +135,10 @@ public final class ColgramThemePolicy {
         int solid = solidSurfaceOver(bgArgb, 0xff202b36);
         double whiteContrast = contrast(WHITE, solid);
         double darkContrast = contrast(0xff101418, solid);
-        return (whiteContrast >= 3.0 || whiteContrast >= darkContrast) ? WHITE : 0xff101418;
+        return whiteContrast >= darkContrast ? WHITE : 0xff101418;
     }
 
-    /** Repairs dark foregrounds on dark surfaces without corrupting saturated accent/button/badge fills. */
+    /** Repairs dark foregrounds on dark surfaces without corrupting saturated accent/button/badge fills or dark scrims. */
     public static boolean shouldTreatAsDarkForeground(int lightDefaultColor,
                                                       boolean explicitForegroundKey,
                                                       boolean explicitFillOrAccentKey) {
@@ -148,7 +148,7 @@ public final class ColgramThemePolicy {
         if (explicitForegroundKey) {
             return true;
         }
-        if ((lightDefaultColor >>> 24) < 0x20) {
+        if ((lightDefaultColor >>> 24) < 0xee) {
             return false;
         }
         return perceivedLuma(lightDefaultColor) < 128 && chroma(lightDefaultColor) < 40;

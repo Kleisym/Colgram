@@ -25,11 +25,16 @@ COMPAT_PATH = os.path.abspath(
 
 
 def _load_compat():
-    spec = importlib.util.spec_from_file_location("exteraPlugins", COMPAT_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["exteraPlugins"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("exteraPlugins", COMPAT_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["exteraPlugins"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
 
 
 class ExteraCompatTest(unittest.TestCase):

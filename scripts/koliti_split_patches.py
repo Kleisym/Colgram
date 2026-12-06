@@ -467,16 +467,19 @@ def _configure_proguard_rules(repo_path: str) -> None:
         return
     with open(rules_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         raw = fh.read()
-    if "# COLGRAM_R8_KEEP_RULES = 4" in raw:
+    if "# COLGRAM_R8_KEEP_RULES = 4" in raw and "org.telegram.messenger.BuildVars" in raw:
         return
     eol = "\r\n" if "\r\n" in raw else "\n"
     text = raw.replace("\r\n", "\n")
-    text = re.sub(r"\n*# COLGRAM_R8_KEEP_RULES = (?:1|2|3)[\s\S]*$", "", text).rstrip("\n")
+    text = re.sub(r"\n*# COLGRAM_R8_KEEP_RULES = (?:1|2|3|4)[\s\S]*$", "", text).rstrip("\n")
     block = (
         "\n\n# COLGRAM_R8_KEEP_RULES = 4\n"
         "-dontobfuscate\n"
         "-keepclasseswithmembernames,includedescriptorclasses class * {\n"
         "    native <methods>;\n"
+        "}\n"
+        "-keep class org.telegram.messenger.BuildVars {\n"
+        "    public static java.lang.String BUILD_VERSION_STRING;\n"
         "}\n"
         "-keep class org.colgram.** { *; }\n"
         "-keep class org.colgram.core.ColgramKolitiVoice { *; }\n"
@@ -693,8 +696,7 @@ def _patch_text_replace_eol(full_path: str, target: str, replacement: str, label
         norm = fh.read().replace("\r\n", "\n")
     if replacement.replace("\r\n", "\n") in norm:
         return
-    if target.replace("\r\n", "\n") in norm:
-        eol_patch_fn(full_path, target, replacement, label)
+    eol_patch_fn(full_path, target, replacement, label)
 
 
 def _upgrade_launch_ota_sheet(repo_path: str, eol_patch_fn) -> None:
@@ -705,7 +707,7 @@ def _upgrade_launch_ota_sheet(repo_path: str, eol_patch_fn) -> None:
         return
     with open(launch_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if "ColgramUiKit.showCustomViewSheet(" in norm and "showColgramPendingUpdateDialog" in norm:
+    if "showColgramPendingUpdateDialog" not in norm or "ColgramUiKit.showCustomViewSheet(" in norm:
         return
     old_body = (
         "            AlertDialog.Builder builder = new AlertDialog.Builder(this);\n"
@@ -790,6 +792,12 @@ def _upgrade_alerts_creator_subtitle(repo_path: str, eol_patch_fn) -> None:
     alerts_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "AlertsCreator.java"
     )
+    if not os.path.isfile(alerts_path):
+        return
+    with open(alerts_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        norm = fh.read().replace("\r\n", "\n")
+    if "Удалить полностью у себя" not in norm:
+        return
     _patch_text_replace_eol(
         alerts_path,
         '                purgeCell.allowMultiline();\n                purgeCell.setMinimumHeight(dp(48));\n                purgeCell.setText("Удалить полностью у себя", "", false, false);',
@@ -869,6 +877,8 @@ def _harmonize_dialogs_overflow_menu(repo_path: str, eol_patch_fn) -> None:
         return
     with open(dialogs_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
+    if "ColgramSettingsActivity" not in norm:
+        return
     if "ColgramDesignStudioActivity" not in norm:
         old_settings_anchor = (
             '        io.add(R.drawable.msg_settings, "Настройки Colgram", () -> {\n'

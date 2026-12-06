@@ -325,9 +325,10 @@ public final class ColgramAiEngine {
                                 flash
                         );
                         if (rc == 0) {
+                            ColgramAiModelManager.onDirectApkFdInitSucceeded(ctx);
                             return 0;
                         }
-                        if (rc != -1 && rc != -4) {
+                        if (rc != -1 && rc != -2 && rc != -4) {
                             return rc;
                         }
                     } catch (UnsatisfiedLinkError ignored) {
@@ -537,7 +538,12 @@ public final class ColgramAiEngine {
         if (!rawMedia.isEmpty()) {
             postFor(reqId, () -> listener.onStage("Подготавливаю вложения…"));
             for (String rawPath : rawMedia) {
-                if (cancelled.get() || requestSeq.get() != reqId) return;
+                if (cancelled.get() || requestSeq.get() != reqId) {
+                    if (requestSeq.get() == reqId) {
+                        postFor(reqId, () -> listener.onError("Отменено"));
+                    }
+                    return;
+                }
                 ColgramAiVisionProcessor.PreparedAttachment pa = ColgramAiVisionProcessor.prepareAttachment(ctx, rawPath);
                 if (pa == null) continue;
                 if (pa.kind == ColgramAiVisionProcessor.AttachmentKind.UNSUPPORTED) {

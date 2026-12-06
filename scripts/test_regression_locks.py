@@ -1570,17 +1570,27 @@ class Cg23FixLocksTest(unittest.TestCase):
         vpn = _read(ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java")
         open_fn = _extract_method(vpn, "public ParcelFileDescriptor open(TunOptions options)")
         self.assertNotIn("Build.VERSION.SDK_INT < 33 && !v4Excludes.isEmpty()", open_fn)
-        for sym in ("computeComplementaryIpv4RoutesViaCore(", "v6TunCidrs", "v6DnsIps", "builder.addRoute(dnsIp, 128);", "applyPackage(builder, getPackageName(), false);"):
+        for sym in (
+            'builder.addRoute("0.0.0.0", 0);',
+            "subtractIpv4CidrsViaCore(",
+            "subtractIpv6CidrsViaCore(",
+            "v6TunCidrs",
+            "v6DnsIps",
+            "builder.addRoute(dnsIp, 128);",
+            "applyPackage(builder, getPackageName(), false);",
+        ):
             self.assertIn(sym, open_fn, sym)
 
         pb = _read(CORE / "ColgramProfileBuilder.java")
+        sys_dpi_profile = _extract_method(
+            pb,
+            "public static String forSystemDpiSocks(String host, int port, String username, String password,\n"
+            "                                           int localDnsPort, boolean enableIpv6)",
+        )
+        self.assertIn('"stack", "gvisor"', sys_dpi_profile)
         self.assertNotIn(
             '.put("log", new JSONObject().put("disabled", true))',
-            _extract_method(
-                pb,
-                "public static String forSystemDpiSocks(String host, int port, String username, String password,\n"
-                "                                           int localDnsPort, boolean enableIpv6)",
-            ),
+            sys_dpi_profile,
         )
 
         tun = _read(CORE / "ColgramCallSocksTunnel.java")
@@ -1623,6 +1633,297 @@ class Cg23FixLocksTest(unittest.TestCase):
         ):
             self.assertIn(sym, pm, sym)
         self.assertNotIn('"vk.com"', _extract_method(pm, "private static String httpGetViaNativeMultiSplit("))
+
+
+class Cg24FixLocksTest(unittest.TestCase):
+    """Locks CG24 invariants across WS-1 (Sync/Auth/Export/Deleted-Reply), WS-2 (MiniApp/News/Storage),
+    WS-3 (Zero-Placebo Defender & Folder Broadcaster), and WS-4 (Flexible Notification Center)."""
+
+    def test_ws1_sync_presence_contact_export_deleted_reply_and_muted_dm_locks(self):
+        cfg = _read(CORE / "ColgramConfig.java")
+        for sym in (
+            "public static boolean isAlwaysOnlineEnabled()",
+            "public static void setAlwaysOnlineEnabled(boolean enabled)",
+            "public static boolean isContactSyncOptInEnabled()",
+            "public static void setContactSyncOptInEnabled(boolean enabled)",
+            "public static boolean isKeepDeletedForMutedDm(long dialogId)",
+            "public static void setKeepDeletedForMutedDm(long dialogId, boolean keep)",
+            "public static boolean isColemailerCommandsEnabled()",
+            "public static boolean isDefenderBackgroundHealEnabled()",
+            "isGhostOnlineEnabled() || isGhostReadEnabled()",
+        ):
+            self.assertIn(sym, cfg, sym)
+
+        hh = _read(CORE / "ColgramHookHandler.java")
+        self.assertEqual(3, hh.count("THREAD_PRIORITY_BACKGROUND"))
+        self.assertIn("shouldPreserveDeletedForDialog(long dialogId, boolean isDialogMuted)", hh)
+        self.assertIn("shouldStayAlwaysOnline()", hh)
+        self.assertIn('"/scan".equalsIgnoreCase(cmdToken)', hh)
+        self.assertIn("ColgramNotificationCenter.notifyDeletedMessage(", hh)
+        self.assertIn("ColgramNotificationCenter.notifyEditedMessage(", hh)
+
+        drp = _read(CORE / "ColgramDeletedReplyPolicy.java")
+        self.assertNotIn("import android.", drp)
+        self.assertNotIn("import org.telegram.", drp)
+        self.assertIn("composeDeletedReply(", drp)
+
+        bc = _read(CORE / "ColgramBackupCodec.java")
+        self.assertIn("encodeSingleAccountArchive(", bc)
+        self.assertIn("decodeSingleAccountArchive(", bc)
+        self.assertIn("parseTgnetDat(", bc)
+        self.assertIn("toTelethonStringSession(", bc)
+
+        ash = _read(TEMPLATES / "ColgramAccountSwitcherHelper.java")
+        self.assertIn("public static void showAccountExportImportSheet(BaseFragment fragment)", ash)
+        self.assertNotIn("backupNow(ctx, null)", ash)
+
+        rsp = _read(SCRIPTS / "read_symbiosis_patches.py")
+        self.assertIn("colgramFlushPendingLocalReadsIfGhostOff()", rsp)
+        self.assertIn("ColgramConfig.isGhostReadEnabled()", rsp)
+
+        cg24_sync = _read(SCRIPTS / "cg24_sync_auth_patches.py")
+        for sym in (
+            "TLRPC.TL_messages_readEncryptedHistory",
+            "COLGRAM_ALWAYS_ONLINE_INTERVAL_MS = 240_000L",
+            "ColgramConfig.isContactSyncOptInEnabled()",
+            "colgramBuildDeletedReplyPayload(",
+            "Сохранять удалённые (в муте)",
+        ):
+            self.assertIn(sym, cg24_sync, sym)
+
+    def test_ws2_miniapp_archive_news_tab_and_storage_traffic_locks(self):
+        cg24_mt = _read(SCRIPTS / "cg24_miniapp_traffic_patches.py")
+        self.assertIn("isColgramFloatingPinned()", cg24_mt)
+        self.assertIn("activeSheets.remove(this);", cg24_mt)
+        self.assertNotIn("Math.min(600,", cg24_mt)
+
+        news = _read(TEMPLATES / "ColgramNewsFeedActivity.java")
+        self.assertIn("class ColgramNewsFeedActivity extends BaseFragment", news)
+        self.assertNotIn("Toast.makeText", news)
+        self.assertNotIn("AlertDialog.Builder", news)
+
+        bbp = _read(SCRIPTS / "bottom_bar_patches.py")
+        self.assertIn("POSITION_NEWS = 1", bbp)
+        self.assertIn("ColgramNewsFeedActivity", bbp)
+
+        upd = _read(SCRIPTS / "update_upstream.py")
+        self.assertIn("/commits?per_page=", upd)
+
+        shield = _read(CORE / "ColgramShieldConfig.java")
+        self.assertIn("isDataSaverModeEnabled()", shield)
+
+    def test_ws3_defender_zero_placebo_and_broadcaster_locks(self):
+        sec_def = _read(CORE / "ColgramSecurityDefender.java")
+        self.assertIn("public static synchronized AuditReport runFullAuditAndHeal(", sec_def)
+        self.assertNotIn("ColgramConfig.setAutoUpdateEnabled(true)", sec_def)
+        self.assertNotIn("ColgramConfig.setCloakEnabled(true)", sec_def)
+        self.assertIn("ColgramNotificationCenter.notifyDefenderEvent(", sec_def)
+
+        bjs = _read(CORE / "ColgramBootJobService.java")
+        self.assertIn("DEFENDER_HEAL_JOB_ID = 8804", bjs)
+        self.assertIn("ColgramDpiBypass.restartIfDeadAndWait(1500L)", bjs)
+
+        bcast = _read(TEMPLATES / "ColgramBroadcastActivity.java")
+        self.assertIn("public ColgramBroadcastActivity()", bcast)
+        self.assertNotIn("Toast.makeText", bcast)
+        self.assertNotIn("AlertDialog.Builder", bcast)
+
+        cme = _read(CORE / "ColgramColemailerEngine.java")
+        self.assertIn("parseBangCommand(", cme)
+        self.assertIn("ColgramNotificationCenter.notifyColemailerEvent(", cme)
+
+        bridge = _read(TEMPLATES / "ColgramNativeColemailerBridge.java")
+        self.assertIn("tryHandleSelfSavedCommand(", bridge)
+
+    def test_ws4_flexible_colgram_notification_center_locks(self):
+        np = _read(CORE / "ColgramNotificationPrefs.java")
+        for sym in (
+            "CAT_DELETED = 1",
+            "CAT_OTA = 7",
+            "isMasterEnabled()",
+            "isInQuietHours(",
+            "evaluate(",
+            "formatSummary()",
+        ):
+            self.assertIn(sym, np, sym)
+
+        nc = _read(CORE / "ColgramNotificationCenter.java")
+        for sym in (
+            "notifyDeletedMessage(",
+            "notifyEditedMessage(",
+            "notifyDefenderEvent(",
+            "notifyBypassEvent(",
+            "notifyColemailerEvent(",
+            "notifyStorageEvent(",
+            "notifyOtaEvent(",
+        ):
+            self.assertIn(sym, nc, sym)
+
+        na = _read(TEMPLATES / "ColgramNotificationsActivity.java")
+        self.assertIn("public ColgramNotificationsActivity()", na)
+        self.assertNotIn("Toast.makeText", na)
+        self.assertNotIn("AlertDialog.Builder", na)
+
+        if os.name == "nt":
+            for tpl_name in (
+                "ColgramReadReceiptsHelper.java",
+                "ColgramAccountSwitcherHelper.java",
+                "ColgramNewsFeedActivity.java",
+                "ColgramBroadcastActivity.java",
+                "ColgramNotificationsActivity.java",
+            ):
+                raw = (TEMPLATES / tpl_name).read_bytes()
+                crlf = raw.count(b"\r\n")
+                self.assertGreater(crlf, 0, tpl_name)
+                self.assertEqual(0, raw.count(b"\n") - crlf, tpl_name)
+
+        bbp = _read(SCRIPTS / "bypass_bg_patches.py")
+        self.assertIn('"CHAT_ADMIN_REQUIRED".equals(error.text)', bbp)
+        self.assertIn("TLRPC.TL_messages_getScheduledHistory && chatMode != MODE_SCHEDULED", bbp)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            ap = _read(SCRIPTS / "apply-patches.py")
+            for mod in (
+                "cg24_sync_auth_patches",
+                "cg24_miniapp_traffic_patches",
+                "cg24_def_mail_patches",
+                "cg24_notifications_patches",
+            ):
+                self.assertIn(mod, ap, mod)
+            mc_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
+            ca_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
+            self.assertIn('"CHAT_ADMIN_REQUIRED".equals(error.text)', mc_src)
+            self.assertIn("TLRPC.TL_messages_getScheduledHistory && chatMode != MODE_SCHEDULED", ca_src)
+
+    def test_phase26_mega_fix_streams_mf1_mf2_mf3_mf4_locks(self):
+        # MF-1a & MF-1b: Observed Presence Store, DB v8 media_tl, M1..M6 & S1..S7, 16-flag MaxAnon restore
+        obs = _read(CORE / "ColgramObservedPresenceStore.java")
+        for sym in (
+            'PREFS_NAME = "colgram_observed_presence_v1"',
+            "MAX_ENTRIES = 2000",
+            "isHiddenStatus(int expires)",
+            "recordObservedActivity(Context ctx, long userId, int unixSec, int nowSec)",
+            "getObservedLastSeenSec(Context ctx, long userId)",
+            "formatObservedSuffix(",
+        ):
+            self.assertIn(sym, obs, sym)
+        self.assertNotIn("import org.telegram.", obs)
+
+        cfg = _read(CORE / "ColgramConfig.java")
+        self.assertIn("public static boolean isObservedLastSeenEnabled()", cfg)
+        self.assertIn("KEY_MAX_ANON_PREV_BYPASS_FLAG_SECURE", cfg)
+        self.assertIn("KEY_MAX_ANON_PREV_CONFIRM_LINKS", cfg)
+
+        db = _read(CORE / "ColgramDatabase.java")
+        self.assertIn("DATABASE_VERSION = 8;", db)
+        self.assertIn('COL_MEDIA_TL = "media_tl";', db)
+        self.assertIn("updateMediaRevisionLocalPath(", db)
+
+        hh = _read(CORE / "ColgramHookHandler.java")
+        self.assertIn("peekLiveMediaSnapshot(", hh)
+        self.assertIn("backfillMediaRevisionFileAsync(", hh)
+        self.assertIn("pruneAutoReplyCooldownMapLocked(", hh)
+        self.assertNotIn("colgramAutoReplyAt.clear()", hh)
+
+        sheet = _read(TEMPLATES / "ColgramEditHistorySheet.java")
+        self.assertIn("Скачать из Telegram", sheet)
+        self.assertIn("MediaController.saveFile(", sheet)
+        self.assertIn("ColgramThemePolicy.contrastInkOn(accentColor)", sheet)
+        self.assertNotIn("Toast.makeText", sheet)
+
+        rsp = _read(SCRIPTS / "read_symbiosis_patches.py")
+        self.assertIn("// Colgram S4: durable retry queue across >1.5s reconnect gaps", rsp)
+        self.assertNotIn("if _raw_mc_read in _mc_norm:", rsp)
+
+        cg24_sync = _read(SCRIPTS / "cg24_sync_auth_patches.py")
+        for sym in (
+            "// Colgram S2: overflow-only folder pins",
+            "// Colgram S2: clear local pin on server success",
+            "ColgramObservedPresenceStore.recordObservedActivity(",
+            "ColgramObservedPresenceStore.formatObservedSuffix(",
+        ):
+            self.assertIn(sym, cg24_sync, sym)
+
+        # MF-2: gVisor stack, 0.0.0.0/0 + disjoint CIDR subtraction, passive catalog discovery, EDNS0 & UDP splice
+        pb = _read(CORE / "ColgramProfileBuilder.java")
+        self.assertIn('"stack", "gvisor"', pb)
+        self.assertIn("subtractIpv4Cidrs(", pb)
+        self.assertIn("subtractIpv6Cidrs(", pb)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        self.assertIn("catalogDiscoveryNeeded()", pm)
+
+        dns = _read(CORE / "ColgramLocalDnsProxy.java")
+        self.assertIn("questionSectionEndOffset(", dns)
+
+        udp = _read(CORE / "ColgramUdpTunnel.java")
+        self.assertIn("copyStream(", udp)
+        self.assertNotIn(".transferTo(", udp)
+
+        # MF-3: Translucent scrim exemption + WCAG-AA contrastInkOn, Theme/Manifest/Notification deep-link patches
+        tp = _read(CORE / "ColgramThemePolicy.java")
+        self.assertIn("(lightDefaultColor >>> 24) < 0xee", tp)
+        self.assertIn("contrastInkOn(", tp)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        for sym in (
+            "inject_cg24_theme_contrast_patches",
+            "colgramIsScrimOrOverlayBgKey",
+            "colgramIsWhiteForegroundKey",
+            "strip_variant_manifest_privacy_leaks",
+            "ensure_buildvars_proguard_keep",
+        ):
+            self.assertIn(sym, ap, sym)
+
+        notif_p = _read(SCRIPTS / "cg24_notifications_patches.py")
+        self.assertIn("colgram_dialog_id", notif_p)
+
+        # MF-4: NotificationFilter API<34, EXTRA_MESSAGES, BotSync GET/Vector/getMessage, PythonEngine, Defender, UiBridge, AiEngine
+        nf = _read(CORE / "ColgramNotificationFilter.java")
+        self.assertIn("collapseSpaced(", nf)
+        self.assertIn('"org.colgram.messenger.beta"', nf)
+        self.assertNotIn(".replaceAll(m ->", nf)
+
+        nls = _read(TEMPLATES / "ColgramNotificationListenerService.java")
+        self.assertIn("EXTRA_MESSAGES", nls)
+
+        bs = _read(CORE / "ColgramBotSync.java")
+        self.assertIn('Class.forName("org.telegram.tgnet.Vector")', bs)
+        self.assertIn('getMethod("getMessage", long.class, long.class)', bs)
+
+        pye = _read(CORE / "ColgramPythonEngine.java")
+        self.assertIn("PY_EXEC_LOCK", pye)
+
+        sec_def = _read(CORE / "ColgramSecurityDefender.java")
+        self.assertIn("colgramFlushPendingLocalReadsIfGhostOff", sec_def)
+        self.assertIn("DIRECTORY_DOWNLOADS", sec_def)
+        self.assertIn("colgram_ota", sec_def)
+
+        uib = _read(CORE / "ColgramUiBridge.java")
+        self.assertIn("startedActivityCount", uib)
+
+        aie = _read(CORE / "ColgramAiEngine.java")
+        self.assertIn("rc != -2", aie)
+
+        if os.name == "nt":
+            for tpl_name in (
+                "ColgramEditHistorySheet.java",
+                "ColgramQuickBarView.java",
+                "ColgramSettingsActivity.java",
+                "ColgramNotificationListenerService.java",
+            ):
+                raw = (TEMPLATES / tpl_name).read_bytes()
+                crlf = raw.count(b"\r\n")
+                self.assertGreater(crlf, 0, tpl_name)
+                self.assertEqual(0, raw.count(b"\n") - crlf, tpl_name)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            lc_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java")
+            la_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java")
+            th_src = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java")
+            self.assertIn("ColgramObservedPresenceStore.formatObservedSuffix(", lc_src)
+            self.assertIn("colgram_dialog_id", la_src)
+            self.assertIn("colgramIsScrimOrOverlayBgKey", th_src)
 
 
 if __name__ == "__main__":

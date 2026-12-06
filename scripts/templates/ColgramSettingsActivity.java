@@ -91,12 +91,16 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int ghostHeaderRow;
     private int quickBarRow;
     private int bottomBarRow;
+    private int colgramNotificationsRow;
     private int maxAnonymityRow;
     private int ghostReadRow;
     private int ghostTypingRow;
     private int ghostOnlineRow;
+    private int alwaysOnlineRow;
+    private int observedLastSeenRow = -1;
     private int stealthStoriesRow;
     private int hidePhoneLocalRow;
+    private int contactSyncOptInRow;
     private int bypassFlagSecureRow;
     private int confirmCallsRow;
     private int confirmStickersRow;
@@ -173,6 +177,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int browserRow;
     private int resourceHeaderRow;
     private int dataSettingsRow;
+    private int dataSaverModeRow;
     private int cacheSettingsRow;
     private int filesHubRow;
     private int infiniteStorageRow;
@@ -198,6 +203,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int sandboxStorageRow;
     private int sandboxFilesRow;
     private int accountVaultRow;
+    private int accountExportImportRow;
     private int liveWallpaperRow;
     private int alwaysBackgroundRow;
     private int batteryAutostartRow;
@@ -212,6 +218,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private String lastBotTestReport;
     private int pluginsRow;
     private int antiSpamRow;
+    private int colemailerBroadcastRow;
     private int antiPingBigGroupsRow;
     private int collapseSpamPingsRow;
     private int autoClearMentionsRow;
@@ -226,6 +233,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         ColgramConfig.init(getParentActivity());
         ColgramShieldConfig.init(getParentActivity());
         ColgramPremiumConfig.init(getParentActivity());
+        org.colgram.core.ColgramNotificationPrefs.init(getParentActivity());
         updateRows();
         return true;
     }
@@ -288,12 +296,16 @@ public class ColgramSettingsActivity extends BaseFragment {
         ghostHeaderRow = rowCount++;
         quickBarRow = rowCount++;
         bottomBarRow = rowCount++;
+        colgramNotificationsRow = rowCount++;
         maxAnonymityRow = rowCount++;
         ghostReadRow = rowCount++;
         ghostTypingRow = rowCount++;
         ghostOnlineRow = rowCount++;
+        alwaysOnlineRow = rowCount++;
+        observedLastSeenRow = rowCount++;
         stealthStoriesRow = rowCount++;
         hidePhoneLocalRow = rowCount++;
+        contactSyncOptInRow = rowCount++;
         bypassFlagSecureRow = rowCount++;
         confirmCallsRow = rowCount++;
         confirmStickersRow = rowCount++;
@@ -323,6 +335,7 @@ public class ColgramSettingsActivity extends BaseFragment {
 
         resourceHeaderRow = rowCount++;
         dataSettingsRow = rowCount++;
+        dataSaverModeRow = rowCount++;
         cacheSettingsRow = rowCount++;
         filesHubRow = rowCount++;
         infiniteStorageRow = rowCount++;
@@ -335,6 +348,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         sandboxStorageRow = rowCount++;
         sandboxFilesRow = rowCount++;
         accountVaultRow = rowCount++;
+        accountExportImportRow = rowCount++;
         liveWallpaperRow = rowCount++;
         alwaysBackgroundRow = rowCount++;
         batteryAutostartRow = rowCount++;
@@ -348,6 +362,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         postButtonsRow = rowCount++;
         pluginsRow = rowCount++;
         antiSpamRow = rowCount++;
+        colemailerBroadcastRow = rowCount++;
         antiPingBigGroupsRow = rowCount++;
         collapseSpamPingsRow = rowCount++;
         autoClearMentionsRow = rowCount++;
@@ -391,12 +406,12 @@ public class ColgramSettingsActivity extends BaseFragment {
 
         listView.setOnItemClickListener((view, position) -> {
             if (isFinishing()) return;
-            if (position == defenderRow || position == antiSpamRow || position == autoReplyRow
+            if (position == defenderRow || position == antiSpamRow || position == colemailerBroadcastRow || position == autoReplyRow
                     || position == tempMailRow || position == versionsRow
                     || position == dataSettingsRow || position == cacheSettingsRow
                     || position == ownProxyRow || position == sandboxFilesRow
-                    || position == pluginsRow || position == accountVaultRow
-                    || position == premiumRow || position == filesHubRow) {
+                    || position == pluginsRow || position == accountVaultRow || position == accountExportImportRow
+                    || position == premiumRow || position == filesHubRow || position == colgramNotificationsRow) {
                 long now = android.os.SystemClock.uptimeMillis();
                 if (now - lastNavTapMs < 360L) return;
                 lastNavTapMs = now;
@@ -427,6 +442,15 @@ public class ColgramSettingsActivity extends BaseFragment {
                 ColgramShieldConfig.setLazyShadowVaultEnabled(val);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
                 return;
+            } else if (position == dataSaverModeRow) {
+                boolean val = !ColgramShieldConfig.isDataSaverModeEnabled();
+                ColgramShieldConfig.setDataSaverModeEnabled(val);
+                if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
+                ColgramUiKit.showNotice(this, R.drawable.settings_data,
+                        val ? "Экономия трафика ВКЛ: истории и тяжёлый буст на мобильной сети ограничены"
+                                : "Экономия трафика ВЫКЛ",
+                        false);
+                return;
             } else if (position == malwareShieldRow) {
                 boolean val = !ColgramShieldConfig.isMalwareDownloadShieldEnabled();
                 ColgramShieldConfig.setMalwareDownloadShieldEnabled(val);
@@ -452,6 +476,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 return;
             } else if (position == antiSpamRow) {
                 presentFragment(new ColgramAntiSpamActivity());
+                return;
+            } else if (position == colemailerBroadcastRow) {
+                presentFragment(new ColgramBroadcastActivity());
                 return;
             } else if (position == autoReplyRow) {
                 presentFragment(new ColgramAutoReplyActivity());
@@ -617,23 +644,34 @@ public class ColgramSettingsActivity extends BaseFragment {
                         listAdapter.notifyItemChanged(bottomBarRow);
                     }
                 });
+            } else if (position == colgramNotificationsRow) {
+                presentFragment(new ColgramNotificationsActivity());
             } else if (position == maxAnonymityRow) {
                 boolean val = !ColgramConfig.isMaxAnonymityEnabled();
                 ColgramConfig.setMaxAnonymityEnabled(val);
                 boolean live = ConnectionsManager.colgramReloadDeviceIdentity();
                 if (val) {
                     ColgramQuickBarView.triggerGhostOfflineAllAccounts();
+                } else if (!ColgramConfig.isGhostReadEnabled()) {
+                    ColgramQuickBarView.flushPendingLocalReadsAllAccounts();
                 }
                 refreshSettings();
+                ColgramQuickBarView.notifyExternalStateChanged();
+                ColgramBottomBarConfig.notifyStateRefreshed();
                 if (!live) {
                     promptRestartForCloakChange("Режим максимальной анонимности сохранён. Перезапустите Colgram, чтобы tgnet обновил параметры сессии.");
                 }
             } else if (position == ghostReadRow) {
                 boolean val = !ColgramConfig.isGhostReadEnabled();
                 ColgramConfig.setGhostReadEnabled(val);
+                if (!val) {
+                    ColgramQuickBarView.flushPendingLocalReadsAllAccounts();
+                }
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
+                ColgramQuickBarView.notifyExternalStateChanged();
+                ColgramBottomBarConfig.notifyStateRefreshed();
             } else if (position == ghostTypingRow) {
                 boolean val = !ColgramConfig.isGhostTypingEnabled();
                 ColgramConfig.setGhostTypingEnabled(val);
@@ -645,10 +683,44 @@ public class ColgramSettingsActivity extends BaseFragment {
                 ColgramConfig.setGhostOnlineEnabled(val);
                 if (val) {
                     ColgramQuickBarView.triggerGhostOfflineAllAccounts();
+                } else if (!ColgramConfig.isGhostReadEnabled()) {
+                    ColgramQuickBarView.flushPendingLocalReadsAllAccounts();
                 }
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
+                if (listAdapter != null && alwaysOnlineRow >= 0) {
+                    listAdapter.notifyItemChanged(alwaysOnlineRow);
+                }
+                ColgramQuickBarView.notifyExternalStateChanged();
+                ColgramBottomBarConfig.notifyStateRefreshed();
+            } else if (position == alwaysOnlineRow) {
+                boolean val = !ColgramConfig.isAlwaysOnlineEnabled();
+                ColgramConfig.setAlwaysOnlineEnabled(val);
+                if (val) {
+                    ColgramQuickBarView.triggerAlwaysOnlineAllAccounts();
+                }
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(val);
+                }
+                if (listAdapter != null && ghostOnlineRow >= 0) {
+                    listAdapter.notifyItemChanged(ghostOnlineRow);
+                }
+                ColgramQuickBarView.notifyExternalStateChanged();
+                ColgramBottomBarConfig.notifyStateRefreshed();
+                ColgramUiKit.showNotice(this, R.drawable.msg_online,
+                        val ? "Вечно в сети ВКЛ (режим «Скрывать онлайн» отключён)"
+                                : "Вечно в сети ВЫКЛ",
+                        false);
+            } else if (position == observedLastSeenRow) {
+                boolean val = !ColgramConfig.isObservedLastSeenEnabled();
+                ColgramConfig.setObservedLastSeenEnabled(val);
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(val);
+                }
+                org.telegram.messenger.NotificationCenter.getInstance(currentAccount).postNotificationName(
+                        org.telegram.messenger.NotificationCenter.updateInterfaces,
+                        org.telegram.messenger.MessagesController.UPDATE_MASK_STATUS);
             } else if (position == stealthStoriesRow) {
                 boolean val = !ColgramConfig.isStealthStoriesEnabled();
                 ColgramConfig.setStealthStoriesEnabled(val);
@@ -661,6 +733,16 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
+            } else if (position == contactSyncOptInRow) {
+                boolean val = !ColgramConfig.isContactSyncOptInEnabled();
+                ColgramConfig.setContactSyncOptInEnabled(val);
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(val);
+                }
+                ColgramUiKit.showNotice(this, R.drawable.msg_contacts,
+                        val ? "Синхронизация контактов разрешена"
+                                : "Синхронизация контактов отключена (телефонная книга не отправляется)",
+                        false);
             } else if (position == bypassFlagSecureRow) {
                 boolean val = !ColgramConfig.isBypassFlagSecureEnabled();
                 ColgramConfig.setBypassFlagSecureEnabled(val);
@@ -785,6 +867,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 presentFragment(new ColgramFilesActivity());
             } else if (position == accountVaultRow) {
                 ColgramAccountSwitcherHelper.showAccountVaultSheet(this, currentAccount);
+            } else if (position == accountExportImportRow) {
+                ColgramAccountSwitcherHelper.showAccountExportImportSheet(this);
             } else if (position == liveWallpaperRow) {
                 showLiveWallpaperPicker();
             } else if (position == alwaysBackgroundRow) {
@@ -1710,11 +1794,11 @@ public class ColgramSettingsActivity extends BaseFragment {
         warpOperations.execute(() -> {
             String err = null;
             try {
-                if (!org.colgram.core.ColgramCallSocksTunnel.awaitStopped(app, 3000L)) {
+                if (!org.colgram.core.ColgramCallSocksTunnel.awaitStopped(app, 6000L)) {
                     err = "VPN_TEARDOWN_TIMEOUT";
                 } else {
                     org.colgram.core.ColgramCallSocksTunnel.startSystemDpi(app);
-                    for (int i = 0; i < 40; i++) {
+                    for (int i = 0; i < 80; i++) {
                         String curSt = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(app);
                         if (!"starting".equals(curSt)) {
                             if ("failed".equals(curSt) || !"running".equals(curSt)) {
@@ -1884,15 +1968,15 @@ public class ColgramSettingsActivity extends BaseFragment {
             int position = holder.getAdapterPosition();
             return position == cloakEnabledRow || position == cloakModelRow || position == sessionHygieneRow ||
                    position == antiDeleteRow || position == antiDeleteSelfRow || position == antiDeleteHighlightRow || position == antiDeleteWipeRow || position == preserveMediaRow || position == editHistoryRow || position == autoHidePhoneRow || position == saveOneTimeMediaRow || position == hideScreenshotNotifyRow || position == forwardNoQuoteRow || position == showMessageSecondsRow || position == showMessageIdRow ||
-                   position == quickBarRow || position == bottomBarRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
+                   position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
-                   position == sandboxStorageRow || position == sandboxFilesRow || position == accountVaultRow || position == liveWallpaperRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
+                   position == sandboxStorageRow || position == sandboxFilesRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
                    position == defenderRow || position == botRealtimeRow || position == botTestRow || position == postButtonsRow || position == pluginsRow ||
-                   position == antiSpamRow || position == autoReplyRow || position == tempMailRow || position == versionsRow ||
+                   position == antiSpamRow || position == colemailerBroadcastRow || position == autoReplyRow || position == tempMailRow || position == versionsRow ||
                    position == cloudflareWarpRow || position == subscriptionRow || position == directConnectionRow
                    || position == publicProxyRow || position == subscriptionNodeRow || position == callsRow || position == browserRow
-                   || position == dataSettingsRow || position == cacheSettingsRow
+                   || position == dataSettingsRow || position == dataSaverModeRow || position == cacheSettingsRow
                    || position == premiumRow || position == filesHubRow
                    || position == infiniteStorageRow || position == storageCapRow
                    || position == lazyShadowVaultRow || position == malwareShieldRow
@@ -1915,12 +1999,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == directConnectionRow || position == publicProxyRow || position == cloudflareWarpRow
                     || position == subscriptionRow || position == subscriptionNodeRow
                     || position == callsRow || position == browserRow
-                    || position == bottomBarRow || position == premiumRow || position == filesHubRow || position == storageCapRow) {
+                    || position == bottomBarRow || position == colgramNotificationsRow || position == premiumRow || position == filesHubRow || position == storageCapRow) {
                 return 7; // TextDetailSettingsCell (two-line wrap-safe layout)
-            } else if (position == accountVaultRow || position == liveWallpaperRow
+            } else if (position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow
                     || position == batteryAutostartRow || position == settingsBackupRow
                     || position == pluginsRow || position == botTestRow || position == postButtonsRow
-                    || position == antiSpamRow || position == autoReplyRow || position == tempMailRow || position == versionsRow
+                    || position == antiSpamRow || position == colemailerBroadcastRow || position == autoReplyRow || position == tempMailRow || position == versionsRow
                     || position == dataSettingsRow) {
                 return 2; // TextSettingsCell
             } else if (position == cloakingSectionRow || position == vaultSectionRow || position == ghostSectionRow ||
@@ -2043,6 +2127,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndValueAndCheck("Ленивый сейф анти-удаления (Shadow Vault)",
                                 "Не скачивает тяжелые медиа заранее при получении сообщений",
                                 ColgramShieldConfig.isLazyShadowVaultEnabled(), true, true);
+                    } else if (position == dataSaverModeRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_TEAL, R.drawable.settings_data);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Экономия трафика",
+                                "Отключает предзагрузку историй, буст в роуминге и мобильную автозагрузку",
+                                ColgramShieldConfig.isDataSaverModeEnabled(), true, true);
                     } else if (position == malwareShieldRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.outline_shield_check);
                         checkCell.setColgramWrapTitle(true);
@@ -2121,12 +2211,30 @@ public class ColgramSettingsActivity extends BaseFragment {
                     } else if (position == ghostOnlineRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_TEAL, R.drawable.msg_online);
                         checkCell.setTextAndCheck("Скрывать онлайн статус", ColgramConfig.isGhostOnlineEnabled(), true);
+                    } else if (position == alwaysOnlineRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_online);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Вечно в сети",
+                                "Поддерживает онлайн-статус (взаимоисключающе с «Скрывать онлайн»)",
+                                ColgramConfig.isAlwaysOnlineEnabled(), true, true);
+                    } else if (position == observedLastSeenRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_recent);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Замеченный онлайн при «недавно»",
+                                "Показывать время последней замеченной активности, если точный статус скрыт",
+                                ColgramConfig.isObservedLastSeenEnabled(), true, true);
                     } else if (position == stealthStoriesRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_viewchats);
                         checkCell.setTextAndCheck("Анонимный просмотр историй", ColgramConfig.isStealthStoriesEnabled(), true);
                     } else if (position == hidePhoneLocalRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CYAN, R.drawable.settings_calls);
                         checkCell.setTextAndCheck("Скрывать свой номер в интерфейсе", ColgramConfig.isHidePhoneLocalEnabled(), true);
+                    } else if (position == contactSyncOptInRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_contacts);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Синхронизация контактов",
+                                "Выключено по умолчанию: не загружает контакты телефона в Telegram",
+                                ColgramConfig.isContactSyncOptInEnabled(), true, true);
                     } else if (position == bypassFlagSecureRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_photos);
                         checkCell.setTextAndCheck("Разрешить скриншоты везде (FLAG_SECURE)", ColgramConfig.isBypassFlagSecureEnabled(), true);
@@ -2187,6 +2295,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.settings_account, ColgramMenuChrome.COLOR_INDIGO);
                         settingsCell.setTextAndValue("Сейф аккаунтов (без лимита)",
                                 "управление и пины", true);
+                    } else if (position == accountExportImportRow) {
+                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_archive, ColgramMenuChrome.COLOR_TEAL);
+                        settingsCell.setTextAndValue("Экспорт / импорт аккаунтов",
+                                "AES-256 (.colgram-acc)", true);
                     } else if (position == liveWallpaperRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_theme, ColgramMenuChrome.COLOR_ROSE);
                         settingsCell.setTextAndValue("Живые обои и волны чатов",
@@ -2208,6 +2320,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_block, ColgramMenuChrome.COLOR_CRIMSON);
                         settingsCell.setTextAndValue("Антиспам и Colemailer",
                                 "открыть", true);
+                    } else if (position == colemailerBroadcastRow) {
+                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_send, ColgramMenuChrome.COLOR_INDIGO);
+                        settingsCell.setTextAndValue("Рассыльщик (Colemailer)",
+                                "папки и шаблоны", true);
                     } else if (position == autoReplyRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_reply_small, ColgramMenuChrome.COLOR_BLUE);
                         settingsCell.setTextAndValue("Автоответчик и ключевые слова",
@@ -2247,6 +2363,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Нижняя панель и вкладки",
                                 ColgramBottomBarConfig.getSummaryText(),
                                 R.drawable.msg_list, ColgramMenuChrome.COLOR_INDIGO, true);
+                    } else if (position == colgramNotificationsRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Уведомления Colgram",
+                                org.colgram.core.ColgramNotificationPrefs.formatSummary(),
+                                R.drawable.msg_notifications, ColgramMenuChrome.COLOR_BLUE, true);
                     } else if (position == premiumRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Colgram Premium+",
                                 "Теги в Избранном, 0 рекламы, локальный STT и переводчик",

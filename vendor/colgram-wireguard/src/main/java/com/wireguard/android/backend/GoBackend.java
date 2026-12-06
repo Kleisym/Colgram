@@ -247,7 +247,14 @@ public final class GoBackend implements Backend {
             final VpnService service;
             if (!vpnService.isDone()) {
                 Log.d(TAG, "Requesting to start VpnService");
-                context.startService(new Intent(context, VpnService.class));
+                try {
+                    context.startService(new Intent(context, VpnService.class));
+                } catch (final IllegalStateException e) {
+                    Log.w(TAG, "Background startService blocked for VpnService: " + e.getMessage());
+                    final Exception be = new BackendException(Reason.UNABLE_TO_START_VPN);
+                    be.initCause(e);
+                    throw be;
+                }
             }
 
             try {

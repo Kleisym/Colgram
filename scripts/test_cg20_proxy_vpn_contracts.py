@@ -85,7 +85,7 @@ class Cg20ProxyVpnContractsTest(unittest.TestCase):
 
         http_l3 = _extract_method(pm, "private static String httpGetL3Fast(String sourceUrl, int budgetMs)")
         self.assertIn("ColgramDpiBypass.isBound() && !hasSystemVpn(appContext)", http_l3)
-        self.assertLess(http_l3.index("httpGetViaDpiBypassBridge(url, dpiBypassFeedBudgetMs())"),
+        self.assertLess(http_l3.index("httpGetViaDpiBypassBridge(url, Math.min(bounded, dpiBypassFeedBudgetMs()))"),
                         http_l3.index("httpGetViaNativeMultiSplit(url, bounded)"))
 
         http_once = _extract_method(pm, "private static String httpGetOnce(")

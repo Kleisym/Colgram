@@ -41,6 +41,9 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
     def test_pillar2_all_apps_vpn_and_dns_leak_plugs(self):
         pb = _read(CORE / "ColgramProfileBuilder.java")
         self.assertIn("public static java.util.List<String> computeComplementaryIpv4Routes(String[] excludeCidrs)", pb)
+        self.assertIn("public static java.util.List<String> subtractIpv4Cidrs(", pb)
+        self.assertIn("public static java.util.List<String> subtractIpv6Cidrs(", pb)
+        self.assertIn('.put("stack", "gvisor")', pb)
 
         chain = _read(CORE / "ColgramProxyChain.java")
         self.assertIn("android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();", chain)
@@ -62,10 +65,13 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
 
         vpn = _read(VENDOR / "ColgramVpnService.java")
         for sym in (
-            "computeComplementaryIpv4Routes",
+            "subtractIpv4CidrsViaCore(",
+            "subtractIpv6CidrsViaCore(",
+            'builder.addRoute("0.0.0.0", 0);',
             "Build.VERSION.SDK_INT < 33",
             "notifySystemDpiTransitionViaCore(",
             "syncSystemDpiIpv6State(",
+            "SYSTEM_DPI_IPV6_DEBOUNCE_MS",
             "invalidateSystemVpnCachesViaCore()",
             "systemDpiTransitionEnded",
             "builder.addRoute(dnsIp, 32);",

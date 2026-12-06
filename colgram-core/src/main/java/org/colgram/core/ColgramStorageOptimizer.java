@@ -947,11 +947,8 @@ public final class ColgramStorageOptimizer {
             }
             return true;
         }
-        if (backup.exists() && !target.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            backup.renameTo(target);
-        }
-        // Final stream copy fallback (e.g. Windows file-lock quirk)
+        // Keep backup intact during stream-copy fallback so an I/O error (e.g. ENOSPC)
+        // never truncates or destroys the original file.
         try (FileInputStream in = new FileInputStream(tmpSource);
              FileOutputStream out = new FileOutputStream(target)) {
             byte[] buf = new byte[64 * 1024];
@@ -960,16 +957,27 @@ public final class ColgramStorageOptimizer {
                 out.write(buf, 0, n);
             }
             out.flush();
-            if (backup.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                backup.delete();
-            }
-            //noinspection ResultOfMethodCallIgnored
-            tmpSource.delete();
-            return true;
+            try {
+                out.getFD().sync();
+            } catch (Throwable ignored) {}
         } catch (Throwable ignored) {
+            if (backup.exists()) {
+                if (target.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
+                //noinspection ResultOfMethodCallIgnored
+                backup.renameTo(target);
+            }
             return false;
         }
+        if (backup.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            backup.delete();
+        }
+        //noinspection ResultOfMethodCallIgnored
+        tmpSource.delete();
+        return true;
     }
 
     /** Queries active file locks from AutoDeleteMediaTask.usingFilePaths via reflection when available. */

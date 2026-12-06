@@ -45,21 +45,25 @@ public final class ColgramCrashGuard {
     private static final String FILE_NAME = "colgram_crash.log";
     /** Enough history to see a pattern, small enough to append to without thinking about it. */
     private static final int MAX_BYTES = 256 * 1024;
+    /** Hard upper bound when reading crash logs into RAM for redaction or diagnostics. */
+    private static final int MAX_REDACT_BYTES = 512 * 1024;
 
     private static volatile boolean installed;
+    private static volatile Context storedAppContext;
     private static Thread.UncaughtExceptionHandler previousHandler;
 
     private ColgramCrashGuard() {}
 
     /** Installs the handlers. Safe to call more than once; only the first call does anything. */
     public static synchronized void install(Context context) {
-        if (installed || context == null) {
+        if (context != null) {
+            Context candidate = context.getApplicationContext();
+            storedAppContext = candidate != null ? candidate : context;
+        }
+        if (installed || storedAppContext == null) {
             return;
         }
-        Context app = context.getApplicationContext();
-        if (app == null) {
-            app = context;
-        }
+        Context app = storedAppContext;
         final File file = new File(app.getFilesDir(), FILE_NAME);
 
         previousHandler = Thread.getDefaultUncaughtExceptionHandler();
@@ -109,13 +113,15 @@ public final class ColgramCrashGuard {
     private static synchronized void write(File file, String body) {
         FileOutputStream out = null;
         try {
-            // Truncated first so a full disk cannot turn a crash report into a second crash.
+            // Rotate once into .prev (keeping 1 backup) so prior crash history is preserved.
             if (file.length() > MAX_BYTES) {
                 File keep = new File(file.getParentFile(), file.getName() + ".prev");
+                if (keep.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    keep.delete();
+                }
                 //noinspection ResultOfMethodCallIgnored
                 file.renameTo(keep);
-                //noinspection ResultOfMethodCallIgnored
-                keep.delete();
             }
             out = new FileOutputStream(file, true);
             out.write(body.getBytes(StandardCharsets.UTF_8));
@@ -145,25 +151,68 @@ public final class ColgramCrashGuard {
         return installed;
     }
 
-    /** Redacts any sensitive tokens/phones that may have been written by native signals or earlier logs. */
-    public static synchronized int redactExistingLog(Context context) {
-        if (context == null) return 0;
-        Context app = context.getApplicationContext();
-        if (app == null) app = context;
-        File file = new File(app.getFilesDir(), FILE_NAME);
-        if (!file.isFile() || file.length() == 0) return 0;
+    /** True if the native crash signal handler library loaded and registered successfully. */
+    public static boolean isNativeSignalInstalled() {
+        return NativeCrashSignal.isInstalled();
+    }
+
+    private static Context resolveContext(Context explicit) {
+        if (explicit != null) {
+            Context app = explicit.getApplicationContext();
+            return app != null ? app : explicit;
+        }
+        if (storedAppContext != null) {
+            return storedAppContext;
+        }
         try {
-            byte[] data;
-            try (java.io.FileInputStream fis = new java.io.FileInputStream(file);
-                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
-                byte[] buf = new byte[4096];
-                int r;
-                while ((r = fis.read(buf)) > 0) bos.write(buf, 0, r);
-                data = bos.toByteArray();
+            Context pyCtx = ColgramPythonEngine.appContext();
+            if (pyCtx != null) {
+                storedAppContext = pyCtx;
+                return pyCtx;
             }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> loader = Class.forName("org.telegram.messenger.ApplicationLoader");
+            Object val = loader.getField("applicationContext").get(null);
+            if (val instanceof Context) {
+                storedAppContext = (Context) val;
+                return (Context) val;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static byte[] readBoundedTail(File file, int maxBytes) throws java.io.IOException {
+        long len = file.length();
+        int cap = Math.max(1024, Math.min(maxBytes, MAX_REDACT_BYTES));
+        int toRead = (int) Math.min(len, (long) cap);
+        long skip = Math.max(0L, len - toRead);
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+            if (skip > 0L) {
+                raf.seek(skip);
+            }
+            byte[] buf = new byte[toRead];
+            int offset = 0;
+            while (offset < toRead) {
+                int r = raf.read(buf, offset, toRead - offset);
+                if (r <= 0) break;
+                offset += r;
+            }
+            if (offset == toRead) return buf;
+            byte[] trimmed = new byte[offset];
+            System.arraycopy(buf, 0, trimmed, 0, offset);
+            return trimmed;
+        }
+    }
+
+    private static int redactFileBounded(File file) {
+        if (file == null || !file.isFile() || file.length() == 0L) return 0;
+        try {
+            boolean oversized = file.length() > MAX_REDACT_BYTES;
+            byte[] data = readBoundedTail(file, MAX_REDACT_BYTES);
             String orig = new String(data, StandardCharsets.UTF_8);
             String cleaned = ColgramSecurityPolicy.redactSensitiveLogs(orig);
-            if (!cleaned.equals(orig)) {
+            if (oversized || !cleaned.equals(orig)) {
                 try (FileOutputStream fos = new FileOutputStream(file, false)) {
                     fos.write(cleaned.getBytes(StandardCharsets.UTF_8));
                     fos.flush();
@@ -174,9 +223,38 @@ public final class ColgramCrashGuard {
         return 0;
     }
 
+    /** Redacts any sensitive tokens/phones/secrets in crash logs (bounded to 512 KB max RAM). */
+    public static synchronized int redactExistingLog(Context context) {
+        Context app = resolveContext(context);
+        if (app == null) return 0;
+        File current = new File(app.getFilesDir(), FILE_NAME);
+        File prev = new File(app.getFilesDir(), FILE_NAME + ".prev");
+        return redactFileBounded(current) + redactFileBounded(prev);
+    }
+
+    /** Returns up to {@code maxBytes} (capped at 512 KB) of redacted tail from the crash log. */
+    public static synchronized String readTailRedacted(Context context, int maxBytes) {
+        Context app = resolveContext(context);
+        if (app == null) return "";
+        File file = new File(app.getFilesDir(), FILE_NAME);
+        if (!file.isFile() || file.length() == 0L) return "";
+        try {
+            byte[] data = readBoundedTail(file, maxBytes);
+            return ColgramSecurityPolicy.redactSensitiveLogs(new String(data, StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** Classifies crashes recorded within {@code windowMs} (Java exceptions, OOMs, native signals). */
+    public static ColgramSecurityPolicy.CrashSummary summarizeRecentCrashes(Context context, long windowMs) {
+        String tail = readTailRedacted(context, 128 * 1024);
+        return ColgramSecurityPolicy.analyzeCrashLog(tail, System.currentTimeMillis(), windowMs);
+    }
+
     /** Appends a line by hand, for the failures that are not crashes at all. */
     public static void note(String message) {
-        Context ctx = ColgramPythonEngine.appContext();
+        Context ctx = resolveContext(null);
         if (ctx == null) {
             return;
         }

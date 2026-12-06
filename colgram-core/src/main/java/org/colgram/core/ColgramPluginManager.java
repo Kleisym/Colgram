@@ -244,15 +244,17 @@ public class ColgramPluginManager {
         for (File src : files) {
             try {
                 String base = src.getName().substring(0, src.getName().length() - ".plugin".length());
-                File twin = new File(targetDir, base + ".py");
+                String pyName = moduleName(base) + ".py";
+                if (isBundledFeature(pyName) || "extera_compat.py".equals(pyName)) continue;
+                File twin = new File(targetDir, pyName);
                 if (twin.exists() && twin.lastModified() >= src.lastModified()) continue;
-                java.io.InputStream in = new java.io.FileInputStream(src);
-                java.io.OutputStream out = new java.io.FileOutputStream(twin, false);
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                out.close();
-                in.close();
+                try (java.io.InputStream in = new java.io.FileInputStream(src);
+                     java.io.OutputStream out = new java.io.FileOutputStream(twin, false)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                }
                 Log.i(TAG, "installed plugin " + src.getName() + " as " + twin.getName());
             } catch (Throwable t) {
                 Log.w(TAG, "cannot expand " + src.getName(), t);
@@ -285,20 +287,20 @@ public class ColgramPluginManager {
                 String version = "1.0";
                 String command = "";
 
-                BufferedReader r = new BufferedReader(new FileReader(f));
-                String line;
                 StringBuilder head = new StringBuilder();
-                int headLines = 0;
-                while ((line = r.readLine()) != null) {
-                    line = line.trim();
-                    if (headLines++ < 120) head.append(line).append('\n');
-                    if (line.startsWith("# name:")) description = line.substring(7).trim();
-                    else if (line.startsWith("# title:")) name = line.substring(8).trim();
-                    else if (line.startsWith("# author:")) author = line.substring(9).trim();
-                    else if (line.startsWith("# version:")) version = line.substring(10).trim();
-                    else if (line.startsWith("# command:")) command = line.substring(10).trim().toLowerCase();
+                try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                    String line;
+                    int headLines = 0;
+                    while ((line = r.readLine()) != null) {
+                        line = line.trim();
+                        if (headLines++ < 120) head.append(line).append('\n');
+                        if (line.startsWith("# name:")) description = line.substring(7).trim();
+                        else if (line.startsWith("# title:")) name = line.substring(8).trim();
+                        else if (line.startsWith("# author:")) author = line.substring(9).trim();
+                        else if (line.startsWith("# version:")) version = line.substring(10).trim();
+                        else if (line.startsWith("# command:")) command = line.substring(10).trim().toLowerCase();
+                    }
                 }
-                r.close();
 
                 // exteraGram plugin metadata (https://plugins.exteragram.app): Python string
                 // constants such as __name__ = "Weather" declared at module top level.
@@ -444,11 +446,15 @@ public class ColgramPluginManager {
     }
 
     public static String getLoadedPluginsSummary() {
-        if (loadedPlugins.isEmpty()) {
-            return "🧩 **Плагины Colgram**\nНет установленных плагинов.\nОткрой Настройки -> Плагины для установки из Маркетплейса.";
+        List<PluginInfo> snapshot;
+        synchronized (loadedPlugins) {
+            if (loadedPlugins.isEmpty()) {
+                return "🧩 **Плагины Colgram**\nНет установленных плагинов.\nОткрой Настройки -> Плагины для установки из Маркетплейса.";
+            }
+            snapshot = new ArrayList<>(loadedPlugins);
         }
-        StringBuilder sb = new StringBuilder("🧩 **Установленные плагины Colgram (" + loadedPlugins.size() + "):**\n\n");
-        for (PluginInfo p : loadedPlugins) {
+        StringBuilder sb = new StringBuilder("🧩 **Установленные плагины Colgram (" + snapshot.size() + "):**\n\n");
+        for (PluginInfo p : snapshot) {
             sb.append(p.isEnabled ? "✅ " : "⏸️ ").append("**").append(p.name).append("** (v").append(p.version).append(")\n");
             if (p.command != null && !p.command.isEmpty()) {
                 sb.append("   • Команда: `.").append(p.command).append("`\n");
@@ -685,15 +691,25 @@ public class ColgramPluginManager {
      * Looks in assets/plugins/ for the given name.
      */
     public static boolean installBundledPlugin(String fileName) {
-        if (appContext == null || internalPluginsDir == null) return false;
+        if (internalPluginsDir == null || fileName == null || fileName.trim().isEmpty()) return false;
+        String storedName = canonicalName(fileName);
+        if (storedName == null) return false;
+        // 1. Offline starter scripts embedded directly in ColgramPluginManager (never collide with built-in features).
+        String offlineCode = BUILTIN_OFFLINE_PLUGINS.get(storedName);
+        if (offlineCode != null && !offlineCode.trim().isEmpty()) {
+            return installPluginInternal(false, storedName, offlineCode);
+        }
+        // 2. Fallback to APK assets/plugins/ for any packaged non-rejected plugin asset.
+        if (appContext == null) return false;
         try {
-            InputStream in = appContext.getAssets().open("plugins/" + fileName);
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
-            in.close();
-            String code = new String(bos.toByteArray(), "UTF-8");
+            String code;
+            try (InputStream in = appContext.getAssets().open("plugins/" + fileName);
+                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+                code = new String(bos.toByteArray(), "UTF-8");
+            }
             if (code.trim().isEmpty()) return false;
             return installPluginInternal(true, fileName, code);
         } catch (Throwable t) {
@@ -828,14 +844,16 @@ public class ColgramPluginManager {
                     .apply();
         }
         boolean updated = false;
-        for (PluginInfo p : loadedPlugins) {
-            if (p.fileName.equals(stored)) {
-                p.isEnabled = enabled;
-                if (!p.command.isEmpty()) {
-                    if (enabled) activeCommands.put(p.command, p);
-                    else activeCommands.remove(p.command);
+        synchronized (loadedPlugins) {
+            for (PluginInfo p : loadedPlugins) {
+                if (p.fileName.equals(stored)) {
+                    p.isEnabled = enabled;
+                    if (!p.command.isEmpty()) {
+                        if (enabled) activeCommands.put(p.command, p);
+                        else activeCommands.remove(p.command);
+                    }
+                    updated = true;
                 }
-                updated = true;
             }
         }
         if (updated) {
@@ -858,13 +876,13 @@ public class ColgramPluginManager {
             // the file on disk is the sanitized .py twin.
             File f = findPluginFile(fileName);
             if (f != null && f.exists()) {
-                BufferedReader reader = new BufferedReader(new FileReader(f));
                 StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line).append("\n");
+                try (BufferedReader reader = new BufferedReader(new FileReader(f))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line).append("\n");
+                    }
                 }
-                reader.close();
                 return sb.toString();
             }
         } catch (Throwable t) {
@@ -904,7 +922,9 @@ public class ColgramPluginManager {
     }
 
     public static List<PluginInfo> getLoadedPlugins() {
-        return new ArrayList<>(loadedPlugins);
+        synchronized (loadedPlugins) {
+            return new ArrayList<>(loadedPlugins);
+        }
     }
 
     /**
@@ -923,17 +943,16 @@ public class ColgramPluginManager {
             // Export the plugins dir for the Python bootstrap.
             System.setProperty("COLGRAM_PLUGINS_DIR", dir.getAbsolutePath());
 
-            java.io.InputStream in = appContext.getAssets().open("plugins/extera_compat.py");
             File out = new File(dir, "extera_compat.py");
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(out, false);
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                fos.write(buf, 0, n);
+            try (java.io.InputStream in = appContext.getAssets().open("plugins/extera_compat.py");
+                 java.io.FileOutputStream fos = new java.io.FileOutputStream(out, false)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
             }
-            fos.flush();
-            fos.close();
-            in.close();
             Log.i(TAG, "exteraGram compat shim installed at " + out.getAbsolutePath());
         } catch (Throwable t) {
             // Missing asset is not fatal: plugins simply will not have the shim.
@@ -1038,27 +1057,101 @@ public class ColgramPluginManager {
      */
     private static final String BUILTIN_CATALOG_JSON =
             "[" +
-            "{\"name\":\"Message Logger\"," +
+            "{\"name\":\"Quick Notes\"," +
             " \"author\":\"Colgram\"," +
-            " \"description\":\"Saves incoming and outgoing messages to a local JSONL file, including edits and deletions.\"," +
+            " \"description\":\"Save and recall quick local notes right from any chat via .note.\"," +
             " \"version\":\"1.0\"," +
-            " \"url\":\"https://raw.githubusercontent.com/Kleisym/Colgram/main/plugins/message_logger.py\"}," +
-            "{\"name\":\"Auto Reply\"," +
+            " \"url\":\"\"}," +
+            "{\"name\":\"Text Formatter\"," +
             " \"author\":\"Colgram\"," +
-            " \"description\":\"Replies to private messages with a canned response while you are away.\"," +
+            " \"description\":\"Transform text case, reverse or sponge-mock text via .fmt.\"," +
             " \"version\":\"1.0\"," +
-            " \"url\":\"https://raw.githubusercontent.com/Kleisym/Colgram/main/plugins/auto_reply.py\"}," +
-            "{\"name\":\"Chat Exporter\"," +
+            " \"url\":\"\"}," +
+            "{\"name\":\"AFK Status\"," +
             " \"author\":\"Colgram\"," +
-            " \"description\":\"Exports chat history to a portable HTML file.\"," +
+            " \"description\":\"Toggle a quick AFK status indicator via .afk <reason>.\"," +
             " \"version\":\"1.0\"," +
-            " \"url\":\"https://raw.githubusercontent.com/Kleisym/Colgram/main/plugins/chat_exporter.py\"}," +
-            "{\"name\":\"Keyword Alerts\"," +
+            " \"url\":\"\"}," +
+            "{\"name\":\"Dice & Random\"," +
             " \"author\":\"Colgram\"," +
-            " \"description\":\"Watches chats for keywords and reports matches.\"," +
+            " \"description\":\"Roll dice, flip coins, or pick random options via .roll.\"," +
             " \"version\":\"1.0\"," +
-            " \"url\":\"https://raw.githubusercontent.com/Kleisym/Colgram/main/plugins/keyword_alerts.py\"}" +
+            " \"url\":\"\"}" +
             "]";
+
+    private static final Map<String, String> BUILTIN_OFFLINE_PLUGINS;
+    static {
+        Map<String, String> m = new HashMap<>();
+        m.put("quick_notes.py",
+                "# title: Quick Notes\n" +
+                "# name: Save and recall local notes via .note\n" +
+                "# author: Colgram\n" +
+                "# version: 1.0\n" +
+                "# command: note\n\n" +
+                "_notes = []\n\n" +
+                "def on_command(cmd, args):\n" +
+                "    text = (args or '').strip()\n" +
+                "    if not text:\n" +
+                "        if not _notes:\n" +
+                "            return 'No notes saved. Use: .note <text>'\n" +
+                "        return '\\n'.join(f'{i+1}. {n}' for i, n in enumerate(_notes[-10:]))\n" +
+                "    if text.lower() == 'clear':\n" +
+                "        _notes.clear()\n" +
+                "        return 'Notes cleared.'\n" +
+                "    _notes.append(text)\n" +
+                "    return f'Saved note #{len(_notes)}: {text}'\n");
+        m.put("text_formatter.py",
+                "# title: Text Formatter\n" +
+                "# name: Format text via .fmt <upper|lower|mock|rev> <text>\n" +
+                "# author: Colgram\n" +
+                "# version: 1.0\n" +
+                "# command: fmt\n\n" +
+                "def on_command(cmd, args):\n" +
+                "    parts = (args or '').strip().split(' ', 1)\n" +
+                "    if len(parts) < 2:\n" +
+                "        return 'Usage: .fmt <upper|lower|mock|rev> <text>'\n" +
+                "    mode, text = parts[0].lower(), parts[1]\n" +
+                "    if mode == 'upper': return text.upper()\n" +
+                "    if mode == 'lower': return text.lower()\n" +
+                "    if mode == 'rev': return text[::-1]\n" +
+                "    if mode == 'mock': return ''.join(c.upper() if i % 2 else c.lower() for i, c in enumerate(text))\n" +
+                "    return text\n");
+        m.put("afk_status.py",
+                "# title: AFK Status\n" +
+                "# name: Toggle AFK status indicator via .afk\n" +
+                "# author: Colgram\n" +
+                "# version: 1.0\n" +
+                "# command: afk\n\n" +
+                "_afk = False\n" +
+                "_reason = ''\n\n" +
+                "def on_command(cmd, args):\n" +
+                "    global _afk, _reason\n" +
+                "    _afk = not _afk\n" +
+                "    _reason = (args or '').strip() if _afk else ''\n" +
+                "    if _afk:\n" +
+                "        return ('AFK ON: ' + _reason) if _reason else 'AFK ON'\n" +
+                "    return 'AFK OFF'\n");
+        m.put("dice_random.py",
+                "# title: Dice & Random\n" +
+                "# name: Roll dice or choose random options via .roll\n" +
+                "# author: Colgram\n" +
+                "# version: 1.0\n" +
+                "# command: roll\n\n" +
+                "import random\n\n" +
+                "def on_command(cmd, args):\n" +
+                "    s = (args or '').strip()\n" +
+                "    if not s:\n" +
+                "        return f'🎲 {random.randint(1, 6)}'\n" +
+                "    if ',' in s:\n" +
+                "        opts = [o.strip() for o in s.split(',') if o.strip()]\n" +
+                "        return f'🎯 {random.choice(opts)}' if opts else '🎲 1'\n" +
+                "    try:\n" +
+                "        n = max(2, min(1000000, int(s)))\n" +
+                "        return f'🎲 {random.randint(1, n)} (1..{n})'\n" +
+                "    except Exception:\n" +
+                "        return f'🪙 {random.choice([\"Heads\", \"Tails\"])}'\n");
+        BUILTIN_OFFLINE_PLUGINS = Collections.unmodifiableMap(m);
+    }
 
     /**
      * Fetch and parse the remote catalog.
@@ -1140,12 +1233,16 @@ public class ColgramPluginManager {
                 // A name is the minimum for a usable row. An empty url is allowed and
                 // means "this entry ships with the app" — see BUILTIN_CATALOG_JSON.
                 if (name != null && !name.isEmpty()) {
-                    out.add(new CatalogEntry(
+                    CatalogEntry entry = new CatalogEntry(
                             name,
                             orEmpty(jsonField(obj, "author")),
                             orEmpty(jsonField(obj, "description")),
                             orEmpty(jsonField(obj, "version")),
-                            orEmpty(jsonField(obj, "url"))));
+                            orEmpty(jsonField(obj, "url")));
+                    String derived = canonicalName(fileNameFor(entry));
+                    if (derived == null || (!isBundledFeature(derived) && !"extera_compat.py".equals(derived))) {
+                        out.add(entry);
+                    }
                 }
                 i = objEnd + 1;
             }

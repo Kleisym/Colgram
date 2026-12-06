@@ -67,13 +67,32 @@ jobs:
 
       - name: Dry-Run Colgram Patches Against Newer Upstream Tag
         id: dryrun
-        if: steps.check.outputs.update_available == 'true' && steps.check.outputs.remote_tag != ''
+        if: steps.check.outputs.update_available == 'true' && (steps.check.outputs.remote_tag != '' || steps.check.outputs.remote_sha != '')
         run: |
           set -uo pipefail
           TAG="${{ steps.check.outputs.remote_tag }}"
+          REMOTE_SHA="${{ steps.check.outputs.remote_sha }}"
           DRY_DIR="/tmp/upstream-dry-run"
           rm -rf "$DRY_DIR"
-          git clone --depth 1 --branch "$TAG" https://github.com/DrKLO/Telegram.git "$DRY_DIR"
+          CLONED=0
+          if [ -n "$TAG" ] && git clone --depth 1 --branch "$TAG" https://github.com/DrKLO/Telegram.git "$DRY_DIR"; then
+            CLONED=1
+          elif [ -n "$REMOTE_SHA" ]; then
+            echo "Upstream tag '${TAG}' not found; falling back to default branch and checkout ${REMOTE_SHA}..."
+            rm -rf "$DRY_DIR"
+            if git clone --depth 50 https://github.com/DrKLO/Telegram.git "$DRY_DIR"; then
+              if git -C "$DRY_DIR" checkout --detach "$REMOTE_SHA" 2>/dev/null \
+                || (git -C "$DRY_DIR" fetch --depth 1 origin "$REMOTE_SHA" && git -C "$DRY_DIR" checkout --detach FETCH_HEAD); then
+                CLONED=1
+              fi
+            fi
+          fi
+          if [ "$CLONED" -ne 1 ]; then
+            echo "::warning::Failed to clone upstream DrKLO/Telegram ref (tag='${TAG}', sha='${REMOTE_SHA}')"
+            echo "dry_run_ok=false" >> "$GITHUB_OUTPUT"
+            echo "Dry-run patch status: CLONE FAILED (tag='${TAG}', sha='${REMOTE_SHA}')" >> /tmp/upstream_report.md
+            exit 0
+          fi
           DRY_SHA=$(git -C "$DRY_DIR" rev-parse HEAD)
           echo "resolved_sha=${DRY_SHA}" >> "$GITHUB_OUTPUT"
           set +e
@@ -140,19 +159,33 @@ jobs:
           TAG="${{ steps.check.outputs.remote_tag }}"
           SHA="${{ steps.dryrun.outputs.resolved_sha }}"
           BRANCH="chore/upstream-${TAG}"
-          python3 - "$TAG" "$SHA" <<'PY'
+          NATIVE_SYNC_OK=$(python3 - "$TAG" "$SHA" <<'PY'
           import json, re, sys
           tag, sha = sys.argv[1], sys.argv[2]
           m = re.search(r"(\d+(?:\.\d+)+)", tag)
           ver = m.group(1) if m else tag
           cfg_path = "config/telegram-native.json"
           data = json.load(open(cfg_path, encoding="utf-8"))
+          current_ver = str(data.get("telegram_version") or "")
+          apk_url = str(data.get("apk_url") or "")
+          entries = data.get("entries") or {}
+          # Never overwrite telegram_version/telegram_commit while apk_url/apk_sha256/entries
+          # still pin native libtmessages.*.so hashes from a different upstream version.
+          if current_ver != ver and (ver not in apk_url or not entries):
+              print("false")
+              sys.exit(0)
           data["telegram_version"] = ver
           data["telegram_commit"] = sha
           with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
               json.dump(data, f, indent=2)
               f.write("\n")
+          print("true")
           PY
+          )
+          if [ "$NATIVE_SYNC_OK" != "true" ]; then
+            echo "::notice::Skipped overwriting config/telegram-native.json for ${TAG} (${SHA}) because pinned apk_url/apk_sha256/entries hashes have not been regenerated for this version."
+            exit 0
+          fi
           if git diff --quiet config/telegram-native.json; then
             echo "config/telegram-native.json already matches ${TAG}"
             exit 0

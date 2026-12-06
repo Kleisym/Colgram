@@ -193,11 +193,34 @@ public final class ColgramPersistentBackup {
             String wrappedB64 = prefs.getString(KEY_LOCAL_WRAPPED, null);
             String ivB64 = prefs.getString(KEY_LOCAL_IV, null);
             if (wrappedB64 != null && ivB64 != null) {
-                byte[] iv = android.util.Base64.decode(ivB64, android.util.Base64.NO_WRAP);
-                byte[] wrapped = android.util.Base64.decode(wrappedB64, android.util.Base64.NO_WRAP);
-                javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
-                c.init(javax.crypto.Cipher.DECRYPT_MODE, ksKey, new javax.crypto.spec.GCMParameterSpec(128, iv));
-                return c.doFinal(wrapped);
+                try {
+                    byte[] iv = android.util.Base64.decode(ivB64, android.util.Base64.NO_WRAP);
+                    byte[] wrapped = android.util.Base64.decode(wrappedB64, android.util.Base64.NO_WRAP);
+                    javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                    c.init(javax.crypto.Cipher.DECRYPT_MODE, ksKey, new javax.crypto.spec.GCMParameterSpec(128, iv));
+                    return c.doFinal(wrapped);
+                } catch (javax.crypto.BadPaddingException
+                        | java.security.InvalidKeyException | IllegalArgumentException staleErr) {
+                    Log.w(TAG, "Stale local backup keystore wrapper detected: " + staleErr.getMessage());
+                    if (!createIfMissing) {
+                        return null;
+                    }
+                    prefs.edit().remove(KEY_LOCAL_WRAPPED).remove(KEY_LOCAL_IV).apply();
+                    // If the KeyStore key itself was invalidated, recreate the alias cleanly.
+                    try {
+                        ks.deleteEntry(KEYSTORE_LOCAL_ALIAS);
+                        javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore");
+                        kg.init(new android.security.keystore.KeyGenParameterSpec.Builder(
+                                KEYSTORE_LOCAL_ALIAS,
+                                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                                        | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                                .setKeySize(256)
+                                .build());
+                        ksKey = kg.generateKey();
+                    } catch (Throwable ignored) {}
+                }
             }
             if (!createIfMissing) {
                 return null;
@@ -580,6 +603,15 @@ public final class ColgramPersistentBackup {
                     if (rel.startsWith("shared_prefs/")) {
                         String name = rel.substring("shared_prefs/".length());
                         if (name.contains("/") || name.contains("\\") || "..".equals(name)) continue;
+                        // Never overwrite device-bound AndroidKeyStore keys in colgram_account_vault.xml:
+                        // restore only non-KeyStore pin preferences through SharedPreferences.Editor so
+                        // live SharedPreferencesImpl and local KeyStore master key remain valid for
+                        // importDecryptedVaultBundles().
+                        if ("colgram_account_vault.xml".equals(name)) {
+                            restoreSafeAccountVaultPrefs(app, data);
+                            restoredFiles++;
+                            continue;
+                        }
                         target = new File(prefsDir, name);
                     } else if (rel.startsWith("files/")) {
                         String sub = rel.substring("files/".length());
@@ -588,6 +620,9 @@ public final class ColgramPersistentBackup {
                     } else if (rel.startsWith("databases/")) {
                         String name = rel.substring("databases/".length());
                         if (name.contains("/") || name.contains("\\") || "..".equals(name)) continue;
+                        if ("colgram_vault.db".equals(name)) {
+                            closeAndResetColgramDatabase();
+                        }
                         target = new File(dbDir, name);
                         // Remove stale WAL/SHM journals before replacing SQLite database file.
                         new File(dbDir, name + "-wal").delete();
@@ -691,9 +726,21 @@ public final class ColgramPersistentBackup {
         File prefsDir = new File(dataDir, "shared_prefs");
         File filesDir = app.getFilesDir();
 
-        // 1. Account configs, bot tokens, Colgram secure config, proxies, vault metadata
+        // 1. Account configs, bot tokens, Colgram secure config, proxies, vault pin metadata
         for (String name : SNAPSHOT_PREF_FILES) {
-            addFileIfPresent(entries, "shared_prefs/" + name, new File(prefsDir, name), MAX_ENTRY_BYTES);
+            File prefFile = new File(prefsDir, name);
+            if ("colgram_account_vault.xml".equals(name)) {
+                if (prefFile.isFile() && prefFile.length() > 0L && prefFile.length() <= MAX_ENTRY_BYTES) {
+                    try {
+                        byte[] sanitized = stripKeyStoreVaultKeysFromXml(readFileBytes(prefFile));
+                        if (sanitized != null && sanitized.length > 0) {
+                            entries.put("shared_prefs/" + name, sanitized);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            } else {
+                addFileIfPresent(entries, "shared_prefs/" + name, prefFile, MAX_ENTRY_BYTES);
+            }
         }
 
         // 2. Native MTProto session auth keys & DC configs (slots 0..4)
@@ -739,6 +786,94 @@ public final class ColgramPersistentBackup {
             if ((n.startsWith("tgnet") || n.startsWith("dc")) && n.endsWith(".dat")) {
                 addFileIfPresent(entries, prefix + n, f, 2 * 1024 * 1024);
             }
+        }
+    }
+
+    private static final java.util.regex.Pattern KEYSTORE_VAULT_XML_ELEMENT =
+            java.util.regex.Pattern.compile(
+                    "(?s)<[a-zA-Z0-9_-]+\\s+[^>]*name\\s*=\\s*[\"'](?:wrapped_master_v1|wrapped_iv_v1|fallback_salt_v1|vault_index_v1)[\"'][^>]*(?:/>|>.*?</[a-zA-Z0-9_-]+>)\\s*");
+
+    private static final java.util.regex.Pattern PREF_PRIMITIVE_ELEMENT =
+            java.util.regex.Pattern.compile(
+                    "<(int|long|boolean)\\s+name\\s*=\\s*[\"']([^\"']+)[\"']\\s+value\\s*=\\s*[\"']([^\"']+)[\"']\\s*/?>");
+
+    private static final java.util.regex.Pattern PREF_STRING_ELEMENT =
+            java.util.regex.Pattern.compile(
+                    "(?s)<string\\s+name\\s*=\\s*[\"']([^\"']+)[\"']\\s*>(.*?)</string>");
+
+    static boolean isKeyStoreBoundVaultPrefKey(String key) {
+        return "wrapped_master_v1".equals(key)
+                || "wrapped_iv_v1".equals(key)
+                || "fallback_salt_v1".equals(key)
+                || "vault_index_v1".equals(key);
+    }
+
+    /** Strips device-bound AndroidKeyStore/vault keys from colgram_account_vault.xml safely. */
+    static byte[] stripKeyStoreVaultKeysFromXml(byte[] xmlBytes) {
+        if (xmlBytes == null || xmlBytes.length == 0) return xmlBytes;
+        String xml = new String(xmlBytes, StandardCharsets.UTF_8);
+        String cleaned = KEYSTORE_VAULT_XML_ELEMENT.matcher(xml).replaceAll("");
+        return cleaned.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void restoreSafeAccountVaultPrefs(Context app, byte[] xmlBytes) {
+        if (app == null || xmlBytes == null || xmlBytes.length == 0) return;
+        try {
+            byte[] sanitized = stripKeyStoreVaultKeysFromXml(xmlBytes);
+            String xml = new String(sanitized, StandardCharsets.UTF_8);
+            android.content.SharedPreferences prefs = app.getSharedPreferences("colgram_account_vault", Context.MODE_PRIVATE);
+            android.content.SharedPreferences.Editor ed = prefs.edit();
+            boolean any = false;
+            java.util.regex.Matcher pm = PREF_PRIMITIVE_ELEMENT.matcher(xml);
+            while (pm.find()) {
+                String type = pm.group(1);
+                String key = pm.group(2);
+                String val = pm.group(3);
+                if (key == null || isKeyStoreBoundVaultPrefKey(key)) continue;
+                try {
+                    if ("int".equals(type)) {
+                        ed.putInt(key, Integer.parseInt(val));
+                        any = true;
+                    } else if ("long".equals(type)) {
+                        ed.putLong(key, Long.parseLong(val));
+                        any = true;
+                    } else if ("boolean".equals(type)) {
+                        ed.putBoolean(key, Boolean.parseBoolean(val));
+                        any = true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            java.util.regex.Matcher sm = PREF_STRING_ELEMENT.matcher(xml);
+            while (sm.find()) {
+                String key = sm.group(1);
+                String val = sm.group(2);
+                if (key == null || isKeyStoreBoundVaultPrefKey(key)) continue;
+                ed.putString(key, val != null ? val : "");
+                any = true;
+            }
+            if (any) {
+                ed.commit();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "restoreSafeAccountVaultPrefs failed: " + t.getMessage());
+        }
+    }
+
+    private static void closeAndResetColgramDatabase() {
+        try {
+            synchronized (ColgramDatabase.class) {
+                java.lang.reflect.Field f = ColgramDatabase.class.getDeclaredField("instance");
+                f.setAccessible(true);
+                Object cur = f.get(null);
+                if (cur instanceof ColgramDatabase) {
+                    try {
+                        ((ColgramDatabase) cur).close();
+                    } catch (Throwable ignored) {}
+                    f.set(null, null);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "closeAndResetColgramDatabase failed: " + t.getMessage());
         }
     }
 

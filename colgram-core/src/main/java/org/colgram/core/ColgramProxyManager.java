@@ -1281,7 +1281,8 @@ public class ColgramProxyManager {
                     tgnetCheckConnection();
                 }
                 if (backgroundProxySelection != null) backgroundProxyTick(backgroundProxySelection);
-                else if (manual || (!connected && backgroundRelayOrProxyWorkNeeded(false))) {
+                else if (manual || catalogDiscoveryNeeded()
+                        || (!connected && backgroundRelayOrProxyWorkNeeded(false))) {
                     scheduleBackgroundProxyCheck(manual ? 0L : 8_000L);
                 }
             });
@@ -1377,7 +1378,8 @@ public class ColgramProxyManager {
         // scraping/probing altogether once direct Layer-1 bypass or an active route is connected.
         ColgramOptimizer.scheduleAfterStartup(() -> {
             try {
-                if (ColgramConfig.isBuiltinProxyEnabled() && backgroundRelayOrProxyWorkNeeded(false)) {
+                if (ColgramConfig.isBuiltinProxyEnabled()
+                        && (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false))) {
                     fetchAndVerifyAllSources();
                 }
             } catch (Throwable t) {
@@ -1431,7 +1433,7 @@ public class ColgramProxyManager {
                     try {
                         if (!ColgramUiBridge.isAppInForeground()
                                 || ColgramPowerGuard.shouldThrottle(appContext)
-                                || !backgroundRelayOrProxyWorkNeeded(false)) {
+                                || (!catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false))) {
                             return;
                         }
                         if (ColgramConfig.isBuiltinProxyEnabled()) sweepFast(null);
@@ -1474,7 +1476,7 @@ public class ColgramProxyManager {
                     try {
                         if (!ColgramUiBridge.isAppInForeground()
                                 || ColgramPowerGuard.shouldThrottle(appContext)
-                                || !backgroundRelayOrProxyWorkNeeded(false)) {
+                                || (!catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false))) {
                             return;
                         }
                         fetchAndVerifyAllSources();
@@ -2406,7 +2408,8 @@ public class ColgramProxyManager {
         for (final ProxyItem item : snapshot) {
             if (item.type == 2 || item.isLocalDpi()
                     || (isBackgroundCatalogCandidate(item) && item != currentActiveProxy
-                        && (!ColgramConfig.isAutoProxyEnabled() || isFreshProtocolVerified(item)))) {
+                        && ((!catalogDiscoveryNeeded() && !ColgramConfig.isAutoProxyEnabled())
+                            || isFreshProtocolVerified(item)))) {
                 if (remaining.decrementAndGet() == 0) finishSweep(onDone);
                 continue;
             }
@@ -2560,6 +2563,7 @@ public class ColgramProxyManager {
         @Override
         public void run() {
             if (appContext == null || isProxySelectionPending() || (isTelegramConnected()
+                    && !catalogDiscoveryNeeded()
                     && (currentActiveProxy == null || currentActiveProxy.nativeFailures < 2))) {
                 fastNativeRunning.set(false);
                 return;
@@ -2943,7 +2947,8 @@ public class ColgramProxyManager {
             }
             if (!manualCatalogScanRequested && scheduledCatalogCheck == null && !isProxySelectionPending()) {
                 if (isInAutoCatalogCooldown()
-                        || (isTelegramConnected() && (currentActiveProxy == null || currentActiveProxy.isLocalDpi())
+                        || (!catalogDiscoveryNeeded()
+                            && isTelegramConnected() && (currentActiveProxy == null || currentActiveProxy.isLocalDpi())
                             && (!ColgramDpiBypass.isStrictL3WhitelistDetected() || getReachableRelays().size() >= 2))
                         || hasMetCatalogStopTarget(getSelectableProxies(), AUTO_CATALOG_STOP_TARGET)) {
                     proberRunning.set(false);
@@ -4297,7 +4302,7 @@ public static void reportProxyFailure() {
     }
 
     private static void fetchAndVerifyAllSources(boolean foreground) {
-        if (!foreground && !backgroundRelayOrProxyWorkNeeded(false)) return;
+        if (!foreground && !catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false)) return;
         if (!fetchingSources.compareAndSet(false, true)) return;
         try {
             long now = SystemClock.elapsedRealtime();
@@ -4946,7 +4951,7 @@ public static void reportProxyFailure() {
      * with an automatic retry through our own in-process loopback DPI listener (127.0.0.1) if needed.
      */
     private static int dpiBypassFeedBudgetMs() {
-        return ColgramDpiBypass.isCellularNetwork() ? 10_000 : 7_500;
+        return ColgramDpiBypass.isCellularNetwork() ? 5_500 : 5_000;
     }
 
     private static String httpGetViaDpiBypassBridge(java.net.URL url, int budgetMs) throws IOException {
@@ -4954,7 +4959,7 @@ public static void reportProxyFailure() {
         if (port <= 0) throw new IOException("Local DPI bypass port unavailable");
         java.net.Proxy localDpi = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
                 new InetSocketAddress("127.0.0.1", port));
-        int bounded = Math.max(7_500, Math.min(10_000, budgetMs));
+        int bounded = Math.max(1_200, Math.min(5_500, budgetMs));
         java.net.Proxy domainBridge = ColgramDohResolver.createProtectedConnectProxy(
                 ColgramDpiBypass.activeSystemDpiVpn(), localDpi, null, bounded, bounded);
         return httpGetOnce(url, domainBridge, false, bounded);
@@ -4965,7 +4970,7 @@ public static void reportProxyFailure() {
         if (!"https".equals(url.getProtocol()) || url.getUserInfo() != null) {
             throw new IOException("expected an HTTPS source");
         }
-        final long feedDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10_500L);
+        final long feedDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(12_000L);
         boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected();
         IOException firstFailure = null;
         if (ColgramDpiBypass.isBound() && !hasSystemVpn(appContext) && !ColgramDpiBypass.isOverlayVpnActive()) {
@@ -5041,7 +5046,7 @@ public static void reportProxyFailure() {
         int bounded = Math.max(1_200, budgetMs);
         if (ColgramDpiBypass.isBound() && !hasSystemVpn(appContext) && !ColgramDpiBypass.isOverlayVpnActive()) {
             try {
-                return httpGetViaDpiBypassBridge(url, dpiBypassFeedBudgetMs());
+                return httpGetViaDpiBypassBridge(url, Math.min(bounded, dpiBypassFeedBudgetMs()));
             } catch (IOException ignoredLocal) {}
         }
         try {
@@ -5948,17 +5953,29 @@ public static void reportProxyFailure() {
                 && getReachableRelays().size() < 2;
     }
 
+    static boolean catalogDiscoveryNeeded() {
+        return ColgramConfig.isBuiltinProxyEnabled()
+                && !isInAutoCatalogCooldown()
+                && !hasMetCatalogStopTarget(getSelectableProxies(), AUTO_CATALOG_STOP_TARGET);
+    }
+
     private static boolean backgroundRelayOrProxyWorkNeeded(boolean manual) {
         if (manual || manualCatalogScanRequested) return true;
         boolean l3RescueNeeded = isL3RelayRescueWorkNeeded();
-        // Gate unprompted background :guest_proxy scraping/probing behind explicit opt-in,
-        // except when strict L3 SYN blocking triggers bounded internal L3-relay discovery.
-        if (!ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) return false;
-        if (scheduledCatalogCheck != null) return true;
+        boolean catalogNeeded = catalogDiscoveryNeeded();
+        // Passive catalog auto-discovery runs whenever built-in catalog needs verified nodes
+        // (even while always-on local DPI works and system-wide VPN is OFF). Auto-switching
+        // stays strictly gated behind ColgramConfig.isAutoProxyEnabled().
+        if (!catalogNeeded && !ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) return false;
+        if (scheduledCatalogCheck != null) {
+            return catalogNeeded || l3RescueNeeded || ColgramConfig.isAutoProxyEnabled();
+        }
         if (!ColgramUiBridge.isAppInForeground()) return false;
         // Hard thermal/battery cooldown after ANY automatic cycle (10m Wi-Fi / 20m cellular),
         // even if fewer than 5 proxies passed — never spin the LTE modem & CPU endlessly!
-        if (isInAutoCatalogCooldown()) return false;
+        if (isInAutoCatalogCooldown() && !l3RescueNeeded) return false;
+        if (catalogNeeded) return true;
+        if (l3RescueNeeded) return true;
         if (hasMetCatalogStopTarget(getSelectableProxies(), AUTO_CATALOG_STOP_TARGET)) {
             boolean l3Blocked = ColgramDpiBypass.isStrictL3WhitelistDetected();
             if (!l3Blocked || getReachableRelays().size() >= 2) return false;
@@ -5972,18 +5989,21 @@ public static void reportProxyFailure() {
 
     private static boolean catalogChecksAllowed() {
         boolean l3RescueNeeded = isL3RelayRescueWorkNeeded();
-        if (!manualCatalogScanRequested && !ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) {
+        boolean catalogNeeded = catalogDiscoveryNeeded();
+        if (!manualCatalogScanRequested && !catalogNeeded
+                && !ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) {
             return false;
         }
         if (!ColgramUiBridge.isAppInForeground() && !manualCatalogScanRequested) {
             if (scheduledCatalogCheck == null) return false;
-            if (ColgramDpiBypass.isBound() && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+            if (!catalogNeeded && ColgramDpiBypass.isBound()
+                    && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
                 return false;
             }
         }
         if (scheduledCatalogCheck != null || manualCatalogScanRequested) return true;
         if (!ColgramUiBridge.isAppInForeground()) return false;
-        if (isInAutoCatalogCooldown()) return false;
+        if (isInAutoCatalogCooldown() && !l3RescueNeeded) return false;
         if (!backgroundRelayOrProxyWorkNeeded(false)) return false;
         if (backgroundProxySelection != null) {
             return !hasMetCatalogStopTarget(getSelectableProxies(), AUTO_CATALOG_STOP_TARGET);
@@ -6151,7 +6171,7 @@ public static void reportProxyFailure() {
             if (curState != TG_STATE_CONNECTED && !curUpdatingHealthy) {
                 mainHandler.postDelayed(postWakeVerifyRunner, 6_500L);
             }
-            if (backgroundRelayOrProxyWorkNeeded(false)) {
+            if (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false)) {
                 startProber();
                 scheduleBackgroundProxyCheck(1_500L);
             }
@@ -6513,9 +6533,39 @@ public static void reportProxyFailure() {
         });
     }
 
+    private static final int DIRECT_MTPROTO_BYPASS_PREFER_THRESHOLD = 2;
+    private static volatile long directMtprotoBypassEpoch = -1L;
+    private static volatile int consecutiveDirectMtprotoDpiResets = 0;
+
+    static boolean shouldPreferBypassForBackgroundProbe(ProxyItem candidate, long probeNetworkEpoch) {
+        if (candidate == null) return false;
+        if (candidate.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS) return true;
+        return candidate.type == 1
+                && directMtprotoBypassEpoch == probeNetworkEpoch
+                && consecutiveDirectMtprotoDpiResets >= DIRECT_MTPROTO_BYPASS_PREFER_THRESHOLD;
+    }
+
+    static void recordDirectMtprotoProbeOutcome(long probeNetworkEpoch, boolean hadDirectTcp,
+                                                boolean preferBypass, boolean alive, boolean viaLocalBypass) {
+        if (preferBypass) return;
+        if (directMtprotoBypassEpoch != probeNetworkEpoch) {
+            directMtprotoBypassEpoch = probeNetworkEpoch;
+            consecutiveDirectMtprotoDpiResets = 0;
+        }
+        if (alive && !viaLocalBypass) {
+            consecutiveDirectMtprotoDpiResets = 0;
+        } else if (alive && viaLocalBypass) {
+            // Direct attempt failed and local DPI bypass rescued it -> immediately prefer bypass on this network.
+            consecutiveDirectMtprotoDpiResets = DIRECT_MTPROTO_BYPASS_PREFER_THRESHOLD;
+        } else if (!alive && hadDirectTcp) {
+            consecutiveDirectMtprotoDpiResets = Math.min(10, consecutiveDirectMtprotoDpiResets + 1);
+        }
+    }
+
     private static boolean startBackgroundGuestProbe(ProxySelection selection, ProxyItem source, ProxyItem candidate) {
         final String endpoint = probeEndpoint(candidate);
-        boolean preferBypass = candidate.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS;
+        final boolean hadDirectTcp = candidate.reachability == ProxyItem.Reachability.DIRECT;
+        final boolean preferBypass = shouldPreferBypassForBackgroundProbe(candidate, selection.network);
         boolean started = ColgramGuestProxyProbe.checkThroughBase(appContext, candidate.address, candidate.port,
                 candidate.user, candidate.password, candidate.secret, true, preferBypass,
                 (time, reason, viaLocalBypass) -> {
@@ -6525,6 +6575,9 @@ public static void reportProxyFailure() {
                     if (preflightIsCurrent(selection) && selection.network == networkProbeEpoch.get()
                             && source != currentActiveProxy && endpoint.equals(probeEndpoint(candidate))) {
                         boolean alive = time >= 0;
+                        if (candidate.type == 1) {
+                            recordDirectMtprotoProbeOutcome(selection.network, hadDirectTcp, preferBypass, alive, viaLocalBypass);
+                        }
                         ProxyItem measured = source;
                         selection.guestResult = alive ? "verified" : reason;
                         if (alive) {
@@ -8273,6 +8326,7 @@ public static void reportProxyFailure() {
 
     /** Emergency Layer-2 fallback when strict L3 whitelist blocks both Layer-1 and L3 cascade relays. */
     private static void applyEmergencyVerifiedProxyIfL3Blocked() {
+        if (!ColgramConfig.isAutoProxyEnabled()) return;
         if (appContext == null || ColgramConfig.isWarpEnabled() || isUserProxyDisabled()) return;
         if (!ColgramDpiBypass.isStrictL3WhitelistDetected() || ColgramDpiBypass.isL3RelayCascadeActive()
                 || isTelegramConnected()) {

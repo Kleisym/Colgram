@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.database.Cursor;
 import android.os.Bundle;
 import android.text.TextUtils;
-import android.widget.Toast;
 
 import org.colgram.core.ColgramAiAgentTools;
 import org.colgram.core.ColgramAiContextEngine;
@@ -19,6 +18,7 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.R;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
@@ -30,6 +30,7 @@ import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -43,7 +44,45 @@ import java.util.List;
  */
 public final class ColgramAiChatBridge {
 
+    private static volatile Runnable pendingDelayedSend;
+    private static volatile Runnable pendingDelayedDraft;
+    private static volatile Runnable pendingDelayedDraftRetry;
+
     private ColgramAiChatBridge() {}
+
+    public static void cancelPendingUiRunnables() {
+        Runnable send = pendingDelayedSend;
+        pendingDelayedSend = null;
+        if (send != null) {
+            AndroidUtilities.cancelRunOnUIThread(send);
+        }
+        Runnable draft = pendingDelayedDraft;
+        pendingDelayedDraft = null;
+        if (draft != null) {
+            AndroidUtilities.cancelRunOnUIThread(draft);
+        }
+        Runnable retry = pendingDelayedDraftRetry;
+        pendingDelayedDraftRetry = null;
+        if (retry != null) {
+            AndroidUtilities.cancelRunOnUIThread(retry);
+        }
+    }
+
+    private static void showSafeNotice(WeakReference<Activity> actRef, int iconRes, String msg, boolean error) {
+        if (actRef == null || TextUtils.isEmpty(msg)) return;
+        Runnable show = () -> {
+            Activity act = actRef.get();
+            if (act == null || act.isFinishing() || act.isDestroyed()) return;
+            try {
+                ColgramUiKit.showNotice(act, iconRes, msg, error);
+            } catch (Throwable ignored) {}
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            show.run();
+        } else {
+            AndroidUtilities.runOnUIThread(show);
+        }
+    }
 
     public static BaseFragment resolveTopFragment(LaunchActivity activity) {
         if (activity == null) return null;
@@ -355,10 +394,9 @@ public final class ColgramAiChatBridge {
             };
             if (Thread.currentThread() == storage.getStorageQueue()) {
                 dbTask.run();
-            } else {
+            } else if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
                 storage.getStorageQueue().postRunnable(dbTask);
-                long timeoutMs = (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) ? 350L : 1500L;
-                latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                latch.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
         } catch (Throwable ignored) {}
     }
@@ -743,9 +781,8 @@ public final class ColgramAiChatBridge {
                 String resolvedTitle = resolveDialogTitle(MessagesController.getInstance(account), targetDid);
                 SendMessagesHelper.getInstance(account).sendMessage(
                         SendMessagesHelper.SendMessageParams.of(cleanText, targetDid));
-                if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-                    Toast.makeText(activity, "✓ Отправлено в «" + resolvedTitle + "»", Toast.LENGTH_SHORT).show();
-                }
+                showSafeNotice(new WeakReference<>(activity), R.drawable.msg_check_s,
+                        "Отправлено в «" + resolvedTitle + "»", false);
                 return new ColgramAiEngine.ToolResult(
                         true, false, false, "SEND_TO_CHAT", resolvedTitle,
                         "Отправлено в чат «" + resolvedTitle + "»: «" + cleanText + "»");
@@ -897,11 +934,13 @@ public final class ColgramAiChatBridge {
                     ChatActivity active = resolveActiveChat(presenter);
                     if (active != null && activity != null) {
                         final long did = active.getDialogId();
+                        final WeakReference<Activity> actRef = new WeakReference<>(activity);
                         new Thread(() -> {
                             File out = org.colgram.core.ColgramChatExport.exportDialog(did);
-                            AndroidUtilities.runOnUIThread(() -> Toast.makeText(activity,
+                            showSafeNotice(actRef,
+                                    out != null ? R.drawable.msg_download : R.drawable.msg_info,
                                     out != null ? ("Экспорт готов: " + out.getName()) : "В кэше нет сообщений для экспорта",
-                                    Toast.LENGTH_LONG).show());
+                                    out == null);
                         }).start();
                         return true;
                     }
@@ -919,11 +958,11 @@ public final class ColgramAiChatBridge {
                             || ("TOGGLE_THEME".equals(actionId) && !Theme.isCurrentThemeDark());
                     Theme.ThemeInfo ti = Theme.getTheme(toDark ? "Night" : "Day");
                     if (ti != null) {
-                        Theme.applyTheme(ti, toDark);
+                        Theme.applyTheme(ti, false);
                         if (LaunchActivity.instance != null) {
-                            LaunchActivity.colgramSyncAllPanesAfterTheme(ti, toDark);
+                            LaunchActivity.colgramSyncAllPanesAfterTheme(ti, false);
                         } else {
-                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetNewTheme, toDark, true, false);
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetNewTheme, false, true, false);
                         }
                     }
                     return true;
@@ -945,20 +984,19 @@ public final class ColgramAiChatBridge {
                     return false;
             }
         } catch (Throwable t) {
-            if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-                Toast.makeText(activity, "Не удалось выполнить действие", Toast.LENGTH_SHORT).show();
-            }
+            showSafeNotice(new WeakReference<>(activity), R.drawable.msg_info,
+                    "Не удалось выполнить действие", true);
             return false;
         }
     }
 
     private static boolean openChatAndSend(BaseFragment presenter, Activity activity, int account, String targetQuery, String rawText) {
         if (TextUtils.isEmpty(targetQuery) || TextUtils.isEmpty(rawText)) return false;
+        final WeakReference<Activity> actRef = new WeakReference<>(activity);
         long targetDid = resolveTargetDialogId(account, targetQuery, true);
         if (targetDid == 0) {
-            if (activity != null) {
-                Toast.makeText(activity, "Чат «" + targetQuery + "» не найден однозначно", Toast.LENGTH_SHORT).show();
-            }
+            showSafeNotice(actRef, R.drawable.msg_info,
+                    "Чат «" + targetQuery + "» не найден однозначно", true);
             return false;
         }
         final String cleanText = org.colgram.core.ColgramAiAgentTools.cleanMessagePayload(
@@ -974,20 +1012,29 @@ public final class ColgramAiChatBridge {
             switched = true;
         }
         final String resolvedTitle = resolveDialogTitle(MessagesController.getInstance(account), targetDid);
+        Runnable prevSend = pendingDelayedSend;
+        if (prevSend != null) {
+            AndroidUtilities.cancelRunOnUIThread(prevSend);
+            pendingDelayedSend = null;
+        }
         Runnable doSend = () -> {
+            pendingDelayedSend = null;
+            Activity act = actRef.get();
+            if (act != null && (act.isFinishing() || act.isDestroyed())) {
+                return;
+            }
             try {
                 SendMessagesHelper.getInstance(account).sendMessage(
                         SendMessagesHelper.SendMessageParams.of(cleanText, targetDid));
-                if (activity != null) {
-                    Toast.makeText(activity, "Отправлено в «" + resolvedTitle + "»", Toast.LENGTH_SHORT).show();
-                }
+                showSafeNotice(actRef, R.drawable.msg_check_s,
+                        "Отправлено в «" + resolvedTitle + "»", false);
             } catch (Throwable err) {
-                if (activity != null) {
-                    Toast.makeText(activity, "Не удалось отправить в «" + resolvedTitle + "»", Toast.LENGTH_SHORT).show();
-                }
+                showSafeNotice(actRef, R.drawable.msg_info,
+                        "Не удалось отправить в «" + resolvedTitle + "»", true);
             }
         };
         if (switched) {
+            pendingDelayedSend = doSend;
             AndroidUtilities.runOnUIThread(doSend, 200L);
         } else {
             doSend.run();
@@ -997,13 +1044,13 @@ public final class ColgramAiChatBridge {
 
     private static boolean openChatAndDraft(BaseFragment presenter, Activity activity, int account, String targetQuery, String draftText) {
         if (presenter == null || TextUtils.isEmpty(targetQuery) || TextUtils.isEmpty(draftText)) return false;
+        final WeakReference<Activity> actRef = new WeakReference<>(activity);
         final String cleanDraft = org.colgram.core.ColgramAiAgentTools.cleanMessagePayload(draftText);
         if (cleanDraft.isEmpty()) return false;
         long targetDid = resolveTargetDialogId(account, targetQuery);
         if (targetDid == 0) {
-            if (activity != null) {
-                Toast.makeText(activity, "Чат «" + targetQuery + "» не найден", Toast.LENGTH_SHORT).show();
-            }
+            showSafeNotice(actRef, R.drawable.msg_info,
+                    "Чат «" + targetQuery + "» не найден", true);
             return false;
         }
         ChatActivity active = resolveActiveChat(presenter);
@@ -1016,13 +1063,47 @@ public final class ColgramAiChatBridge {
         else args.putLong("chat_id", -targetDid);
         final ChatActivity nextChat = new ChatActivity(args);
         presenter.presentFragment(nextChat);
-        AndroidUtilities.runOnUIThread(() -> {
-            if (nextChat.chatActivityEnterView != null) {
-                insertDraftIntoChat(nextChat, cleanDraft, false);
-            } else {
-                AndroidUtilities.runOnUIThread(() -> insertDraftIntoChat(nextChat, cleanDraft, false), 420L);
+        final WeakReference<ChatActivity> chatRef = new WeakReference<>(nextChat);
+        Runnable prevDraft = pendingDelayedDraft;
+        if (prevDraft != null) {
+            AndroidUtilities.cancelRunOnUIThread(prevDraft);
+            pendingDelayedDraft = null;
+        }
+        Runnable prevRetry = pendingDelayedDraftRetry;
+        if (prevRetry != null) {
+            AndroidUtilities.cancelRunOnUIThread(prevRetry);
+            pendingDelayedDraftRetry = null;
+        }
+        Runnable draftTask = () -> {
+            pendingDelayedDraft = null;
+            Activity act = actRef.get();
+            if (act != null && (act.isFinishing() || act.isDestroyed())) {
+                return;
             }
-        }, 240L);
+            ChatActivity c = chatRef.get();
+            if (c == null || c.isFinished) {
+                return;
+            }
+            if (c.chatActivityEnterView != null) {
+                insertDraftIntoChat(c, cleanDraft, false);
+            } else {
+                Runnable retryTask = () -> {
+                    pendingDelayedDraftRetry = null;
+                    Activity retryAct = actRef.get();
+                    if (retryAct != null && (retryAct.isFinishing() || retryAct.isDestroyed())) {
+                        return;
+                    }
+                    ChatActivity retryChat = chatRef.get();
+                    if (retryChat != null && !retryChat.isFinished) {
+                        insertDraftIntoChat(retryChat, cleanDraft, false);
+                    }
+                };
+                pendingDelayedDraftRetry = retryTask;
+                AndroidUtilities.runOnUIThread(retryTask, 420L);
+            }
+        };
+        pendingDelayedDraft = draftTask;
+        AndroidUtilities.runOnUIThread(draftTask, 240L);
         return true;
     }
 

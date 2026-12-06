@@ -44,9 +44,11 @@ public final class ColgramCg23VpnProxyTest {
     public static void main(String[] args) throws Exception {
         try {
             testComplementaryIpv4AndIpv6TunDnsPreservation();
+            testLocalDnsProxyEdns0QuestionTruncation();
             testVoipCallStatusSeparationFromSystemDpi();
             testInitialPacketWaitTimeoutAndDelayedClientHello();
             testIndependentBypassBudgetAndSocks5Atyp3Bridge();
+            testAlwaysOnCatalogDiscoveryWithoutAutoSwitch();
             testBytePreservingProxyHopDesyncModesAndWireBytes();
             System.out.println("ColgramCg23VpnProxyTest PASSED (" + checks + " checks)");
         } finally {
@@ -89,33 +91,161 @@ public final class ColgramCg23VpnProxyTest {
         return true;
     }
 
+    private static boolean cidrsContainIpv6(List<String> cidrs, String targetIp) throws Exception {
+        for (String cidr : cidrs) {
+            int slash = cidr.indexOf('/');
+            String netIp = cidr.substring(0, slash);
+            int prefixLen = Integer.parseInt(cidr.substring(slash + 1));
+            if (ipv6PrefixContains(netIp, prefixLen, targetIp)) return true;
+        }
+        return false;
+    }
+
     private static void testComplementaryIpv4AndIpv6TunDnsPreservation() throws Exception {
         String[] baseExcl = ColgramProfileBuilder.systemDpiRouteExcludeCidrs(true);
-        String[] withLoopback = Arrays.copyOf(baseExcl, baseExcl.length + 1);
-        withLoopback[baseExcl.length] = "127.0.0.0/8";
+        List<String> exclList = Arrays.asList(baseExcl);
+        for (String required : new String[]{
+                "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
+                "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+                "255.255.255.255/32", "fe80::/10", "fc00::/7", "ff00::/8"}) {
+            check(exclList.contains(required), "systemDpiRouteExcludeCidrs(true) missing " + required);
+        }
 
-        List<String> v4Routes = ColgramProfileBuilder.computeComplementaryIpv4Routes(
-                withLoopback, new String[]{"172.19.0.1/30", "172.19.0.2/32"});
-        check(cidrsContainIp(v4Routes, "172.19.0.1"), "API 33+ complementary IPv4 must route TUN addr 172.19.0.1");
-        check(cidrsContainIp(v4Routes, "172.19.0.2"), "API 33+ complementary IPv4 must route TUN DNS 172.19.0.2");
-        check(!cidrsContainIp(v4Routes, "172.16.0.1"), "Rest of 172.16.0.0/12 must stay excluded");
-        check(!cidrsContainIp(v4Routes, "172.19.0.4"), "172.19.0.4 outside /30 must stay excluded");
-        check(!cidrsContainIp(v4Routes, "10.0.0.1"), "10.0.0.0/8 must stay excluded");
-        check(!cidrsContainIp(v4Routes, "192.168.1.1"), "192.168.0.0/16 must stay excluded");
-        check(!cidrsContainIp(v4Routes, "127.0.0.1"), "127.0.0.0/8 must stay excluded");
-        check(cidrsContainIp(v4Routes, "1.1.1.1"), "Public IPv4 1.1.1.1 must be routed");
-        check(cidrsContainIp(v4Routes, "149.154.167.51"), "Telegram DC IPv4 must be routed");
+        // Disjoint IPv4 exclude subtraction: subtracting TUN subnet 172.19.0.0/30 + TUN DNS 172.19.0.2/32
+        // from excludes allows ALWAYS installing 0.0.0.0/0 (preserving NET_CAPABILITY_INTERNET) while
+        // excluding LAN/CGNAT/reserved CIDRs with zero overlap on TUN/DNS.
+        List<String> v4Disjoint = ColgramProfileBuilder.subtractIpv4Cidrs(
+                exclList, Arrays.asList("172.19.0.0/30", "172.19.0.2/32"));
+        check(!v4Disjoint.isEmpty(), "subtractIpv4Cidrs must return non-empty disjoint exclude list");
+        check(!cidrsContainIp(v4Disjoint, "172.19.0.0"), "TUN network 172.19.0.0 must NOT be excluded");
+        check(!cidrsContainIp(v4Disjoint, "172.19.0.1"), "TUN addr 172.19.0.1 must NOT be excluded");
+        check(!cidrsContainIp(v4Disjoint, "172.19.0.2"), "TUN DNS 172.19.0.2 must NOT be excluded");
+        check(!cidrsContainIp(v4Disjoint, "172.19.0.3"), "TUN broadcast 172.19.0.3 must NOT be excluded");
+        check(cidrsContainIp(v4Disjoint, "172.16.0.1"), "Rest of 172.16.0.0/12 must stay excluded");
+        check(cidrsContainIp(v4Disjoint, "172.19.0.4"), "172.19.0.4 outside /30 must stay excluded");
+        check(cidrsContainIp(v4Disjoint, "10.0.0.1"), "10.0.0.0/8 must stay excluded");
+        check(cidrsContainIp(v4Disjoint, "100.64.0.1"), "100.64.0.0/10 LTE CGNAT/IMS must stay excluded");
+        check(cidrsContainIp(v4Disjoint, "192.168.1.1"), "192.168.0.0/16 must stay excluded");
+        check(cidrsContainIp(v4Disjoint, "0.0.0.1"), "0.0.0.0/8 must stay excluded");
+        check(cidrsContainIp(v4Disjoint, "240.0.0.1"), "240.0.0.0/4 must stay excluded");
+        check(cidrsContainIp(v4Disjoint, "255.255.255.255"), "255.255.255.255/32 must stay excluded");
+        check(!cidrsContainIp(v4Disjoint, "1.1.1.1"), "Public IPv4 1.1.1.1 must NOT be excluded");
+        check(!cidrsContainIp(v4Disjoint, "149.154.167.51"), "Telegram DC IPv4 must NOT be excluded");
+        // Verify strict pairwise disjointness of emitted IPv4 CIDRs.
+        long prevEnd = -1L;
+        for (String cidr : v4Disjoint) {
+            String[] sp = cidr.split("/");
+            long start = ipv4ToLong(sp[0]);
+            int prefix = Integer.parseInt(sp[1]);
+            long mask = prefix == 0 ? 0L : (0xFFFFFFFFL << (32 - prefix)) & 0xFFFFFFFFL;
+            check((start & ~mask & 0xFFFFFFFFL) == 0L, "Unaligned IPv4 CIDR: " + cidr);
+            long end = start | (~mask & 0xFFFFFFFFL);
+            check(start > prevEnd, "Overlapping or unsorted IPv4 exclude CIDR: " + cidr);
+            prevEnd = end;
+        }
 
-        // IPv6 TUN DNS preservation: fc00::/7 contains fdfe:dcba:9876::/126 and ::2/128;
-        // explicit /126 & /128 routes added after excludeRoute(fc00::/7) win via Longest Prefix Match.
-        check(ipv6PrefixContains("fc00::", 7, "fdfe:dcba:9876::2"),
-                "Verify fc00::/7 covers TUN IPv6 DNS fdfe:dcba:9876::2");
-        check(ipv6PrefixContains("fdfe:dcba:9876::", 126, "fdfe:dcba:9876::1"),
-                "fdfe:dcba:9876::/126 covers TUN interface address ::1");
-        check(ipv6PrefixContains("fdfe:dcba:9876::", 126, "fdfe:dcba:9876::2"),
-                "fdfe:dcba:9876::/126 covers TUN DNS ::2");
-        check(ipv6PrefixContains("fdfe:dcba:9876::2", 128, "fdfe:dcba:9876::2"),
-                "fdfe:dcba:9876::2/128 matches TUN DNS exactly (128 > 7)");
+        // Disjoint IPv6 exclude subtraction: subtracting fdfe:dcba:9876::/126 + fdfe:dcba:9876::2/128
+        // from fc00::/7 + fe80::/10 + ff00::/8 leaves zero overlap with TUN/DNS while excluding ULA/link-local/multicast.
+        List<String> v6Disjoint = ColgramProfileBuilder.subtractIpv6Cidrs(
+                exclList, Arrays.asList("fdfe:dcba:9876::/126", "fdfe:dcba:9876::2/128"));
+        check(!v6Disjoint.isEmpty(), "subtractIpv6Cidrs must return non-empty disjoint exclude list");
+        check(!cidrsContainIpv6(v6Disjoint, "fdfe:dcba:9876::0"), "TUN IPv6 ::0 must NOT be excluded");
+        check(!cidrsContainIpv6(v6Disjoint, "fdfe:dcba:9876::1"), "TUN IPv6 addr ::1 must NOT be excluded");
+        check(!cidrsContainIpv6(v6Disjoint, "fdfe:dcba:9876::2"), "TUN IPv6 DNS ::2 must NOT be excluded");
+        check(!cidrsContainIpv6(v6Disjoint, "fdfe:dcba:9876::3"), "TUN IPv6 ::3 must NOT be excluded");
+        check(cidrsContainIpv6(v6Disjoint, "fc00::1"), "fc00::/7 ULA must stay excluded");
+        check(cidrsContainIpv6(v6Disjoint, "fdfe:dcba:9876::4"), "fdfe:dcba:9876::4 outside /126 must stay excluded");
+        check(cidrsContainIpv6(v6Disjoint, "fe80::1"), "fe80::/10 link-local must stay excluded");
+        check(cidrsContainIpv6(v6Disjoint, "ff02::1"), "ff00::/8 multicast must stay excluded");
+        check(!cidrsContainIpv6(v6Disjoint, "2606:4700:4700::1111"), "Public IPv6 must NOT be excluded");
+    }
+
+    private static void testLocalDnsProxyEdns0QuestionTruncation() throws Exception {
+        // Also verify systemDpiRouteExcludeCidrs(false) omits IPv6 CIDRs while keeping expanded IPv4 excludes.
+        List<String> v4OnlyExcl = Arrays.asList(ColgramProfileBuilder.systemDpiRouteExcludeCidrs(false));
+        check(v4OnlyExcl.contains("100.64.0.0/10") && v4OnlyExcl.contains("0.0.0.0/8")
+                        && v4OnlyExcl.contains("240.0.0.0/4") && v4OnlyExcl.contains("255.255.255.255/32"),
+                "IPv4-only systemDpiRouteExcludeCidrs must include RFC6598/reserved ranges");
+        check(!v4OnlyExcl.contains("fc00::/7") && !v4OnlyExcl.contains("ff00::/8"),
+                "IPv4-only systemDpiRouteExcludeCidrs must not include IPv6 ranges");
+
+        // Build a synthetic DNS query for www.youtube.com (QTYPE=65 HTTPS) WITH an 11-byte EDNS0 OPT RR (ARCOUNT=1).
+        ByteArrayOutputStream qOut = new ByteArrayOutputStream();
+        qOut.write(new byte[]{0x12, 0x34}); // ID
+        qOut.write(new byte[]{0x01, 0x00}); // RD=1
+        qOut.write(new byte[]{0x00, 0x01}); // QDCOUNT=1
+        qOut.write(new byte[]{0x00, 0x00}); // ANCOUNT=0
+        qOut.write(new byte[]{0x00, 0x00}); // NSCOUNT=0
+        qOut.write(new byte[]{0x00, 0x01}); // ARCOUNT=1 (EDNS0 OPT)
+        qOut.write(new byte[]{3, 'w', 'w', 'w', 7, 'y', 'o', 'u', 't', 'u', 'b', 'e', 3, 'c', 'o', 'm', 0});
+        qOut.write(new byte[]{0x00, 65, 0x00, 0x01}); // QTYPE=65 (HTTPS), QCLASS=IN
+        int expectedQuestionEnd = qOut.size();
+        // Append 11-byte EDNS0 OPT RR (NAME=0, TYPE=41, UDP=4096, RCODE=0, RDLEN=0)
+        qOut.write(new byte[]{0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+        byte[] queryWithEdns0 = qOut.toByteArray();
+        check(queryWithEdns0.length == expectedQuestionEnd + 11, "Sanity check query length with EDNS0");
+
+        byte[] noError = ColgramLocalDnsProxy.buildEmptyNoErrorReply(queryWithEdns0);
+        check(noError != null && noError.length == expectedQuestionEnd,
+                "buildEmptyNoErrorReply must truncate trailing EDNS0 OPT bytes, got len="
+                        + (noError == null ? -1 : noError.length) + " expected=" + expectedQuestionEnd);
+        check(noError[0] == 0x12 && noError[1] == 0x34, "NOERROR reply must preserve DNS ID");
+        check((noError[2] & 0x80) != 0 && (noError[3] & 0x0F) == 0, "NOERROR reply must have QR=1 and RCODE=0");
+        check(noError[10] == 0 && noError[11] == 0, "NOERROR reply must have ARCOUNT=0");
+
+        byte[] servFail = ColgramLocalDnsProxy.buildServFailReply(queryWithEdns0);
+        check(servFail != null && servFail.length == expectedQuestionEnd,
+                "buildServFailReply must truncate trailing EDNS0 OPT bytes, got len="
+                        + (servFail == null ? -1 : servFail.length) + " expected=" + expectedQuestionEnd);
+        check(servFail[0] == 0x12 && servFail[1] == 0x34, "SERVFAIL reply must preserve DNS ID");
+        check((servFail[2] & 0x80) != 0 && (servFail[3] & 0x0F) == 2, "SERVFAIL reply must have QR=1 and RCODE=2");
+        check(servFail[10] == 0 && servFail[11] == 0, "SERVFAIL reply must have ARCOUNT=0");
+
+        // Also test plain query without EDNS0 (length stays unchanged).
+        byte[] plainQuery = Arrays.copyOf(queryWithEdns0, expectedQuestionEnd);
+        plainQuery[11] = 0; // ARCOUNT=0
+        byte[] plainReply = ColgramLocalDnsProxy.buildEmptyNoErrorReply(plainQuery);
+        check(plainReply != null && plainReply.length == expectedQuestionEnd,
+                "Plain query without EDNS0 must keep exact Question length");
+    }
+
+    private static void testAlwaysOnCatalogDiscoveryWithoutAutoSwitch() throws Exception {
+        ColgramConfig.resetForTest();
+        check(ColgramConfig.isBuiltinProxyEnabled(), "Builtin proxy catalog must default enabled");
+        check(!ColgramConfig.isAutoProxyEnabled(), "Auto-switching must remain opt-in (false by default)");
+        check(ColgramProxyManager.catalogDiscoveryNeeded(),
+                "Passive catalog discovery must be enabled even when autoProxyEnabled=false and system VPN is OFF");
+        check(!ColgramConfig.isAutoProxyEnabled(), "catalogDiscoveryNeeded() must NEVER flip autoProxyEnabled");
+
+        Method dpiBudgetMethod = ColgramProxyManager.class.getDeclaredMethod("dpiBypassFeedBudgetMs");
+        dpiBudgetMethod.setAccessible(true);
+        ColgramDpiBypass.setCellularNetwork(false);
+        check(((Integer) dpiBudgetMethod.invoke(null)) == 5_000,
+                "Wi-Fi DPI bypass feed budget must be capped at 5000ms for fallback headroom");
+        ColgramDpiBypass.setCellularNetwork(true);
+        check(((Integer) dpiBudgetMethod.invoke(null)) == 5_500,
+                "4G DPI bypass feed budget must be capped at 5500ms for fallback headroom");
+        ColgramDpiBypass.setCellularNetwork(false);
+
+        check(ColgramGuestProxyProbe.DIRECT_FIRST_PROBE_TIMEOUT_MS == 2_500L,
+                "Guest direct first-probe timeout must be tightened to 2500ms before bypass retry");
+
+        ColgramProxyManager.ProxyItem mt = new ColgramProxyManager.ProxyItem("1.2.3.4", 443, "ee00112233", 1);
+        mt.reachability = ColgramProxyManager.ProxyItem.Reachability.DIRECT;
+        long testEpoch = 999_001L;
+        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
+                "Fresh network epoch should not immediately prefer bypass for DIRECT MTProto");
+        ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, false, false);
+        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
+                "Single direct failure should not trigger bypass-first yet");
+        ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, false, false);
+        check(ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
+                "2 consecutive direct MTProto DPI resets must switch subsequent probes to bypass-first");
+        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch + 1L),
+                "Network epoch change must reset bypass-first preference");
+        ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, true, false);
+        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
+                "Direct MTProto success must clear bypass-first preference");
     }
 
     private static void testVoipCallStatusSeparationFromSystemDpi() {
@@ -349,6 +479,14 @@ public final class ColgramCg23VpnProxyTest {
             check(cellRaw == ColgramNativeDesync.MODE_MULTI_SPLIT_SNI,
                     "Non-TLS proxy-hop must use MODE_MULTI_SPLIT_SNI, got " + cellRaw);
         }
+
+        int[] tlsFallback = ColgramDpiBypass.buildProxyHopFallbackModes(true, true);
+        check(tlsFallback.length == 3, "TLS proxy-hop fallback must have 3 bounded byte-preserving modes");
+        for (int m : tlsFallback) {
+            check(allowedModes.contains(m), "Fallback proxy-hop mode must be byte-preserving: " + m);
+        }
+        int[] rawFallback = ColgramDpiBypass.buildProxyHopFallbackModes(false, false);
+        check(rawFallback.length == 2, "Non-TLS proxy-hop fallback must have 2 bounded modes");
 
         byte[] hello = buildSyntheticTlsClientHello("mtproto.example.org");
         byte[] wireTls = roundtripProxyHopDesynced(hello);

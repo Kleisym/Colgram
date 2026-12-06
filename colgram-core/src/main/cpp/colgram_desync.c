@@ -625,8 +625,15 @@ static int parse_ip_sockaddr(const char *ip_str, int port,
 static int invoke_fd_protector(JNIEnv *env, jobject protector, int fd) {
     if (protector == NULL) return 1;
     jclass pcls = (*env)->GetObjectClass(env, protector);
-    if (pcls == NULL) return 0;
+    if (pcls == NULL) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return 0;
+    }
     jmethodID mid = (*env)->GetMethodID(env, pcls, "protectFd", "(I)Z");
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        mid = NULL;
+    }
     (*env)->DeleteLocalRef(env, pcls);
     if (mid == NULL) return 0;
     jboolean ok = (*env)->CallBooleanMethod(env, protector, mid, (jint)fd);

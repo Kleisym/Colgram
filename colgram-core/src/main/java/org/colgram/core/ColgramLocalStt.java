@@ -57,6 +57,18 @@ public final class ColgramLocalStt {
         return t;
     });
 
+    /** Dedicated bounded pool for blocking PCM pipe writes so a stalled recognizer never blocks STT_EXEC. */
+    private static final ExecutorService PIPE_EXEC = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "colgram-stt-pipe");
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        return t;
+    });
+
+    private static final long MAX_DECODE_WALL_MS = 15_000L;
+    private static final int MAX_DECODE_ITERATIONS = 8_000;
+    private static final int MAX_CONSECUTIVE_STALLS = 150;
+
     private ColgramLocalStt() {}
 
     public static boolean isKolitiOfflineAsrPresent() {
@@ -188,6 +200,7 @@ public final class ColgramLocalStt {
                 if (finished.compareAndSet(false, true)) {
                     try { recognizer.cancel(); } catch (Throwable ignored) {}
                     try { recognizer.destroy(); } catch (Throwable ignored) {}
+                    closeQuietly(finalWrite);
                     closeQuietly(finalRead);
                     callback.onResult(false, "", "timeout");
                 }
@@ -208,6 +221,7 @@ public final class ColgramLocalStt {
                     if (finished.compareAndSet(false, true)) {
                         handler.removeCallbacks(timeoutTask);
                         try { recognizer.destroy(); } catch (Throwable ignored) {}
+                        closeQuietly(finalWrite);
                         closeQuietly(finalRead);
                         String msg = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
                                 ? "Нет разрешения микрофона (RECORD_AUDIO) для офлайн STT Android"
@@ -221,6 +235,7 @@ public final class ColgramLocalStt {
                     if (finished.compareAndSet(false, true)) {
                         handler.removeCallbacks(timeoutTask);
                         try { recognizer.destroy(); } catch (Throwable ignored) {}
+                        closeQuietly(finalWrite);
                         closeQuietly(finalRead);
                         ArrayList<String> list = results != null
                                 ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
@@ -244,7 +259,7 @@ public final class ColgramLocalStt {
             intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT);
             intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, TARGET_SAMPLE_RATE);
 
-            STT_EXEC.execute(() -> {
+            PIPE_EXEC.execute(() -> {
                 try (OutputStream os = new ParcelFileDescriptor.AutoCloseOutputStream(finalWrite)) {
                     int off = 0;
                     int chunk = 4096;
@@ -264,6 +279,7 @@ public final class ColgramLocalStt {
                 if (finished.compareAndSet(false, true)) {
                     handler.removeCallbacks(timeoutTask);
                     try { recognizer.destroy(); } catch (Throwable ignored) {}
+                    closeQuietly(finalWrite);
                     closeQuietly(finalRead);
                     callback.onResult(false, "", "start_failed");
                 }
@@ -307,10 +323,18 @@ public final class ColgramLocalStt {
             int maxMonoSamples = Math.max(TARGET_SAMPLE_RATE, srcRate * maxSec);
             int collectedSamples = 0;
 
-            while (!outputDone && collectedSamples < maxMonoSamples) {
+            final long decodeDeadlineMs = System.currentTimeMillis() + MAX_DECODE_WALL_MS;
+            int iterations = 0;
+            int consecutiveStalls = 0;
+
+            while (!outputDone && collectedSamples < maxMonoSamples
+                    && iterations++ < MAX_DECODE_ITERATIONS
+                    && System.currentTimeMillis() < decodeDeadlineMs) {
+                boolean progressed = false;
                 if (!inputDone) {
                     int inIdx = codec.dequeueInputBuffer(10_000L);
                     if (inIdx >= 0) {
+                        progressed = true;
                         ByteBuffer inBuf = codec.getInputBuffer(inIdx);
                         int sampleSize = inBuf != null ? extractor.readSampleData(inBuf, 0) : -1;
                         if (sampleSize < 0) {
@@ -326,6 +350,7 @@ public final class ColgramLocalStt {
 
                 int outIdx = codec.dequeueOutputBuffer(info, 10_000L);
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    progressed = true;
                     MediaFormat outFmt = codec.getOutputFormat();
                     if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                         srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
@@ -334,6 +359,7 @@ public final class ColgramLocalStt {
                         channels = Math.max(1, outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
                     }
                 } else if (outIdx >= 0) {
+                    progressed = true;
                     ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
                     if (outBuf != null && info.size > 0) {
                         outBuf.position(info.offset);
@@ -357,6 +383,12 @@ public final class ColgramLocalStt {
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         outputDone = true;
                     }
+                }
+
+                if (progressed) {
+                    consecutiveStalls = 0;
+                } else if (++consecutiveStalls >= MAX_CONSECUTIVE_STALLS) {
+                    break;
                 }
             }
 

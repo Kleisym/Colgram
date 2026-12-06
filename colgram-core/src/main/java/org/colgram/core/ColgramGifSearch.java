@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -397,11 +398,15 @@ public final class ColgramGifSearch {
         return results;
     }
 
+    private static final AtomicInteger TMP_SEQ = new AtomicInteger(0);
+
     /**
      * Downloads a remote GIF URL into cacheDir so it can be sent cleanly into any chat (even on bot accounts).
      */
     public static File downloadToCache(String urlStr, File cacheDir) {
         if (urlStr == null || urlStr.isEmpty() || cacheDir == null) return null;
+        HttpURLConnection conn = null;
+        File tmp = null;
         try {
             if (!cacheDir.exists()) {
                 cacheDir.mkdirs();
@@ -417,15 +422,14 @@ public final class ColgramGifSearch {
             if (target.exists() && target.length() > 512) {
                 return target;
             }
-            HttpURLConnection conn = ColgramHttp.openBinaryStream(urlStr, 4000, 6000);
+            conn = ColgramHttp.openBinaryStream(urlStr, 4000, 6000);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
-                conn.disconnect();
                 return null;
             }
-            File tmp = new File(cacheDir, target.getName() + ".tmp");
+            tmp = new File(cacheDir, target.getName() + "." + TMP_SEQ.incrementAndGet() + ".tmp");
             try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[16384];
                 int n;
@@ -437,20 +441,37 @@ public final class ColgramGifSearch {
                         break;
                     }
                 }
-            } finally {
-                conn.disconnect();
             }
             if (tmp.length() > 256) {
-                if (target.exists()) target.delete();
-                if (!tmp.renameTo(target)) {
-                    return tmp;
+                if (target.exists() && target.length() > 512) {
+                    // Another pool thread already finished caching this GIF cleanly.
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    return target;
                 }
+                if (target.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
+                if (!tmp.renameTo(target)) {
+                    File res = tmp;
+                    tmp = null;
+                    return res;
+                }
+                tmp = null;
                 return target;
             }
-            tmp.delete();
             return null;
         } catch (Throwable ignored) {
             return null;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+            if (tmp != null && tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
         }
     }
 

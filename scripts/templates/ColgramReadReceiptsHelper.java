@@ -80,11 +80,53 @@ public final class ColgramReadReceiptsHelper {
         }
     }
 
+    private static final int MAX_CACHE_ENTRIES = 256;
     private static final ConcurrentHashMap<String, GroupSeenResult> GROUP_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, PrivateSeenResult> PRIVATE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Runnable> PENDING_PACED_RETRIES = new ConcurrentHashMap<>();
     private static final Set<Integer> OBSERVED_ACCOUNTS = ConcurrentHashMap.newKeySet();
 
     private ColgramReadReceiptsHelper() {}
+
+    private static void pruneGroupCacheIfNeeded(long nowMs) {
+        if (GROUP_CACHE.size() < MAX_CACHE_ENTRIES) {
+            return;
+        }
+        String oldestKey = null;
+        long oldestAt = Long.MAX_VALUE;
+        for (Map.Entry<String, GroupSeenResult> e : GROUP_CACHE.entrySet()) {
+            GroupSeenResult val = e.getValue();
+            if (val == null || (nowMs - val.fetchedAtMs) >= CACHE_TTL_MS) {
+                GROUP_CACHE.remove(e.getKey());
+            } else if (val.fetchedAtMs < oldestAt) {
+                oldestAt = val.fetchedAtMs;
+                oldestKey = e.getKey();
+            }
+        }
+        if (GROUP_CACHE.size() >= MAX_CACHE_ENTRIES && oldestKey != null) {
+            GROUP_CACHE.remove(oldestKey);
+        }
+    }
+
+    private static void prunePrivateCacheIfNeeded(long nowMs) {
+        if (PRIVATE_CACHE.size() < MAX_CACHE_ENTRIES) {
+            return;
+        }
+        String oldestKey = null;
+        long oldestAt = Long.MAX_VALUE;
+        for (Map.Entry<String, PrivateSeenResult> e : PRIVATE_CACHE.entrySet()) {
+            PrivateSeenResult val = e.getValue();
+            if (val == null || (nowMs - val.fetchedAtMs) >= CACHE_TTL_MS) {
+                PRIVATE_CACHE.remove(e.getKey());
+            } else if (val.fetchedAtMs < oldestAt) {
+                oldestAt = val.fetchedAtMs;
+                oldestKey = e.getKey();
+            }
+        }
+        if (PRIVATE_CACHE.size() >= MAX_CACHE_ENTRIES && oldestKey != null) {
+            PRIVATE_CACHE.remove(oldestKey);
+        }
+    }
 
     private static String cacheKey(int account, long dialogId, int msgId) {
         return account + ":" + dialogId + ":" + msgId;
@@ -271,10 +313,12 @@ public final class ColgramReadReceiptsHelper {
                 return 0;
             }
             if (!org.colgram.core.ColgramSessionHygiene.allowReadReceiptRpc(currentAccount)) {
-                final GroupSeenResult fallback = cached != null ? cached : new GroupSeenResult(null, null, 0L);
-                if (callback != null) {
-                    AndroidUtilities.runOnUIThread(() -> callback.run(fallback));
+                if (cached != null) {
+                    if (callback != null) {
+                        AndroidUtilities.runOnUIThread(() -> callback.run(cached));
+                    }
                 }
+                schedulePacedGroupRetry(currentAccount, message, chat, key, callback);
                 return 0;
             }
         }
@@ -414,7 +458,9 @@ public final class ColgramReadReceiptsHelper {
                 }
                 entries.add(new ViewerEntry(peerId, obj, orderedDates.get(i)));
             }
-            GroupSeenResult result = new GroupSeenResult(entries, null, SystemClock.elapsedRealtime());
+            long nowMs = SystemClock.elapsedRealtime();
+            pruneGroupCacheIfNeeded(nowMs);
+            GroupSeenResult result = new GroupSeenResult(entries, null, nowMs);
             GROUP_CACHE.put(cacheKey, result);
             if (callback != null) {
                 AndroidUtilities.runOnUIThread(() -> callback.run(result));
@@ -495,12 +541,12 @@ public final class ColgramReadReceiptsHelper {
                 return 0;
             }
             if (!org.colgram.core.ColgramSessionHygiene.allowReadReceiptRpc(currentAccount)) {
-                final PrivateSeenResult fallback = cached != null
-                        ? cached
-                        : new PrivateSeenResult(PrivateSeenResult.STATUS_MESSAGE_NOT_READ, 0, null, 0L);
-                if (callback != null) {
-                    AndroidUtilities.runOnUIThread(() -> callback.run(fallback));
+                if (cached != null) {
+                    if (callback != null) {
+                        AndroidUtilities.runOnUIThread(() -> callback.run(cached));
+                    }
                 }
+                schedulePacedPrivateRetry(currentAccount, dialogId, msgId, key, callback);
                 return 0;
             }
         }
@@ -517,6 +563,7 @@ public final class ColgramReadReceiptsHelper {
                     out = new PrivateSeenResult(PrivateSeenResult.STATUS_MESSAGE_NOT_READ, 0, err, now);
                 } else if ("USER_PRIVACY_RESTRICTED".equals(txt)) {
                     out = new PrivateSeenResult(PrivateSeenResult.STATUS_USER_PRIVACY_RESTRICTED, 0, err, now);
+                    prunePrivateCacheIfNeeded(now);
                     PRIVATE_CACHE.put(key, out);
                 } else if ("YOUR_PRIVACY_RESTRICTED".equals(txt)) {
                     out = new PrivateSeenResult(PrivateSeenResult.STATUS_YOUR_PRIVACY_RESTRICTED, 0, err, now);
@@ -526,6 +573,7 @@ public final class ColgramReadReceiptsHelper {
             } else if (res instanceof TLRPC.TL_outboxReadDate) {
                 TLRPC.TL_outboxReadDate r = (TLRPC.TL_outboxReadDate) res;
                 out = new PrivateSeenResult(PrivateSeenResult.STATUS_OK, r.date, null, now);
+                prunePrivateCacheIfNeeded(now);
                 PRIVATE_CACHE.put(key, out);
             } else {
                 out = new PrivateSeenResult(PrivateSeenResult.STATUS_ERROR, 0, null, now);
@@ -534,6 +582,58 @@ public final class ColgramReadReceiptsHelper {
                 callback.run(out);
             }
         }));
+    }
+
+    private static void schedulePacedGroupRetry(
+            int currentAccount,
+            MessageObject message,
+            TLRPC.Chat chat,
+            String key,
+            Utilities.Callback<GroupSeenResult> callback) {
+        String retryKey = "G:" + key;
+        Runnable prev = PENDING_PACED_RETRIES.remove(retryKey);
+        if (prev != null) {
+            AndroidUtilities.cancelRunOnUIThread(prev);
+        }
+        long delayMs = org.colgram.core.ColgramSessionHygiene.getReadReceiptRetryDelayMs(currentAccount);
+        if (delayMs <= 0L) {
+            delayMs = 250L;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                PENDING_PACED_RETRIES.remove(retryKey, this);
+                loadGroupReadParticipants(currentAccount, message, chat, false, callback);
+            }
+        };
+        PENDING_PACED_RETRIES.put(retryKey, task);
+        AndroidUtilities.runOnUIThread(task, delayMs);
+    }
+
+    private static void schedulePacedPrivateRetry(
+            int currentAccount,
+            long dialogId,
+            int msgId,
+            String key,
+            Utilities.Callback<PrivateSeenResult> callback) {
+        String retryKey = "P:" + key;
+        Runnable prev = PENDING_PACED_RETRIES.remove(retryKey);
+        if (prev != null) {
+            AndroidUtilities.cancelRunOnUIThread(prev);
+        }
+        long delayMs = org.colgram.core.ColgramSessionHygiene.getReadReceiptRetryDelayMs(currentAccount);
+        if (delayMs <= 0L) {
+            delayMs = 250L;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                PENDING_PACED_RETRIES.remove(retryKey, this);
+                loadPrivateReadDate(currentAccount, dialogId, msgId, false, callback);
+            }
+        };
+        PENDING_PACED_RETRIES.put(retryKey, task);
+        AndroidUtilities.runOnUIThread(task, delayMs);
     }
 
     public static String formatPrivateStatusText(PrivateSeenResult res) {

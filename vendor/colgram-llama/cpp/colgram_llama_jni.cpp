@@ -1052,7 +1052,13 @@ static jint generate_internal(
         jclass cbClass = env->GetObjectClass(jCallback);
         if (cbClass != nullptr) {
             onTokenMethod = env->GetMethodID(cbClass, "onToken", "(Ljava/lang/String;)Z");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                onTokenMethod = nullptr;
+            }
             env->DeleteLocalRef(cbClass);
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
         }
     }
 
@@ -1093,6 +1099,24 @@ static jint generate_internal(
 
     std::vector<mtmd_bitmap *> rawBitmaps;
     std::vector<mtmd_helper_video *> rawVideos;
+    struct MediaCleanupGuard {
+        std::vector<mtmd_bitmap *> & bitmaps;
+        std::vector<mtmd_helper_video *> & videos;
+        void clear() {
+            for (mtmd_bitmap * b : bitmaps) {
+                if (b) mtmd_bitmap_free(b);
+            }
+            bitmaps.clear();
+            for (mtmd_helper_video * v : videos) {
+                if (v) mtmd_helper_video_free(v);
+            }
+            videos.clear();
+        }
+        ~MediaCleanupGuard() {
+            clear();
+        }
+    };
+    MediaCleanupGuard mediaGuard{rawBitmaps, rawVideos};
     if (useVision) {
         mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
         std::string markerPrefix;
@@ -1111,17 +1135,6 @@ static jint generate_internal(
             userPrompt = markerPrefix + userPrompt;
         }
     }
-
-    auto cleanupMedia = [&]() {
-        for (mtmd_bitmap * b : rawBitmaps) {
-            if (b) mtmd_bitmap_free(b);
-        }
-        rawBitmaps.clear();
-        for (mtmd_helper_video * v : rawVideos) {
-            if (v) mtmd_helper_video_free(v);
-        }
-        rawVideos.clear();
-    };
 
     const bool thinkingOn = enableThinking ? true : false;
     const std::string formattedPrompt = format_messages_prompt(systemPrompt, historyTurns, userPrompt, thinkingOn);
@@ -1166,7 +1179,7 @@ static jint generate_internal(
 
         mtmd_input_chunks * chunks = mtmd_input_chunks_init();
         const int32_t tokRc = mtmd_tokenize_from_parts(g_mtmd, chunks, partPtrs.data(), partPtrs.size(), true);
-        cleanupMedia();
+        mediaGuard.clear();
         if (tokRc != 0) {
             mtmd_input_chunks_free(chunks);
             set_last_error("mtmd_tokenize_from_parts failed rc=" + std::to_string(tokRc));
@@ -1180,7 +1193,7 @@ static jint generate_internal(
         }
         evaluatedDeltaTokens = static_cast<size_t>(std::max<llama_pos>(0, n_past));
     } else {
-        cleanupMedia();
+        mediaGuard.clear();
         llama_tokens promptTokens = common_tokenize(g_ctx, formattedPrompt, true, true);
         const int maxPromptTokens = std::max(128, g_n_ctx - std::min(static_cast<int>(maxTokens), g_n_ctx / 2) - 16);
         bool promptTrimmed = false;
@@ -1448,6 +1461,8 @@ static jint generate_internal(
                 llama_tokens closeToks = common_tokenize(g_ctx, closeTag, false, true);
                 if (!closeToks.empty() && n_past + static_cast<llama_pos>(closeToks.size()) < g_n_ctx - 4) {
                     if (!decode_tokens(g_ctx, genBatch, closeToks, 0, closeToks.size(), n_past, g_n_batch, true)) {
+                        g_cached_tokens.clear();
+                        llama_memory_clear(mem, true);
                         break;
                     }
                     for (llama_token ct : closeToks) {

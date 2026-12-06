@@ -4,11 +4,13 @@ from __future__ import annotations
 import os
 
 
-def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str) -> None:
+def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str, superseded_marker: str = "") -> None:
     """Apply an idempotent EOL-normalized patch matching whichever anchor state the target file holds."""
     if os.path.exists(filepath):
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             norm = f.read().replace("\r\n", "\n")
+        if superseded_marker and superseded_marker in norm:
+            return
         if replacement.replace("\r\n", "\n").strip() in norm:
             eol_patch_fn(filepath, replacement, replacement, desc)
             return
@@ -568,6 +570,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             return false;
         }""",
         "DownloadController.java harden canDownloadMedia(MessageObject) and canDownloadMedia(int, long)",
+        superseded_marker="private boolean isColgramAutoDownloadBlocked(MessageObject messageObject, long overrideSize)",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -651,6 +654,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         return canDownloadMediaInternal(messageObject, overrideSize);
     }""",
         "DownloadController.java harden canDownloadMediaType overloads",
+        superseded_marker="if (isColgramAutoDownloadBlocked(messageObject, overrideSize))",
     )
     _patch_eol_variants(
         eol_patch_fn,

@@ -344,19 +344,29 @@ public final class ColgramUdpTunnel {
     private static void splice(Socket client, Socket up) throws Exception {
         java.io.InputStream cin = client.getInputStream();
         java.io.InputStream uin = up.getInputStream();
-        java.io.OutputStream cout = up.getOutputStream();
-        Thread a = new Thread(() -> {
-            try { cin.transferTo(cout); } catch (Throwable ignored) {}
-        }, "colgram-connect-out");
-        Thread b = new Thread(() -> {
-            try { uin.transferTo(client.getOutputStream()); } catch (Throwable ignored) {}
-        }, "colgram-connect-in");
+        java.io.OutputStream uout = up.getOutputStream();
+        java.io.OutputStream cout = client.getOutputStream();
+        Thread a = new Thread(() -> copyStream(cin, uout), "colgram-connect-out");
+        Thread b = new Thread(() -> copyStream(uin, cout), "colgram-connect-in");
         a.setDaemon(true);
         b.setDaemon(true);
         a.start();
         b.start();
         a.join();
         b.join();
+    }
+
+    private static void copyStream(java.io.InputStream in, java.io.OutputStream out) {
+        try {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                    out.flush();
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static byte[] readFully(InputStream in, int n) throws IOException {

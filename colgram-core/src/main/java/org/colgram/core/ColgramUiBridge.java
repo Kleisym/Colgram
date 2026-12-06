@@ -36,9 +36,11 @@ public final class ColgramUiBridge {
 
     private static final String TAG = "ColgramUiBridge";
 
-    private static WeakReference<Activity> currentActivity = new WeakReference<>(null);
+    private static volatile WeakReference<Activity> currentActivity = new WeakReference<>(null);
     private static volatile boolean registered = false;
     private static volatile boolean isForeground = false;
+    private static final java.util.concurrent.atomic.AtomicInteger startedActivityCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private static volatile NoticeDispatcher noticeDispatcher;
 
     public interface NoticeDispatcher {
@@ -118,34 +120,48 @@ public final class ColgramUiBridge {
                 @Override
                 public void onActivityStarted(Activity activity) {
                     currentActivity = new WeakReference<>(activity);
+                    int prev = startedActivityCount.getAndIncrement();
                     isForeground = true;
+                    if (prev <= 0) {
+                        try { ColgramProxyManager.onAppForegrounded(); } catch (Throwable ignored) {}
+                        try { ColgramForegroundService.onAppForegrounded(); } catch (Throwable ignored) {}
+                    }
                 }
 
                 @Override
                 public void onActivityResumed(Activity activity) {
                     currentActivity = new WeakReference<>(activity);
+                    boolean wasBg = !isForeground;
                     isForeground = true;
-                    try { ColgramProxyManager.onAppForegrounded(); } catch (Throwable ignored) {}
-                    try { ColgramForegroundService.onAppForegrounded(); } catch (Throwable ignored) {}
+                    if (wasBg) {
+                        try { ColgramProxyManager.onAppForegrounded(); } catch (Throwable ignored) {}
+                        try { ColgramForegroundService.onAppForegrounded(); } catch (Throwable ignored) {}
+                    }
                 }
 
                 @Override
                 public void onActivityPaused(Activity activity) {
-                    // Preserve currentActivity for overlay-dismissed edits, but mark backgrounded and
-                    // quiesce idle proxy scrapes / periodic timers immediately.
-                    if (isCurrent(activity)) {
-                        isForeground = false;
-                        try { ColgramProxyManager.onAppBackgrounded(); } catch (Throwable ignored) {}
-                        try { ColgramForegroundService.onAppBackgrounded(); } catch (Throwable ignored) {}
-                        try { ColgramPersistentBackup.scheduleAutoBackup(activity); } catch (Throwable ignored) {}
+                    // Preserve foreground state across transient dialogs, VPN consent prompts, and
+                    // child Activities. Actual app backgrounding triggers in onActivityStopped when
+                    // startedActivityCount reaches 0.
+                    if (startedActivityCount.get() <= 0 && !isForeground && isCurrent(activity)) {
                         try { ColgramStorageCapEnforcer.onAppBackgrounded(activity); } catch (Throwable ignored) {}
                     }
                 }
 
                 @Override
                 public void onActivityStopped(Activity activity) {
-                    if (isCurrent(activity)) {
+                    int remaining = startedActivityCount.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                    if (remaining == 0) {
                         isForeground = false;
+                        if (isCurrent(activity)) {
+                            currentActivity = new WeakReference<>(null);
+                        }
+                        try { ColgramProxyManager.onAppBackgrounded(); } catch (Throwable ignored) {}
+                        try { ColgramForegroundService.onAppBackgrounded(); } catch (Throwable ignored) {}
+                        try { ColgramPersistentBackup.scheduleAutoBackup(activity); } catch (Throwable ignored) {}
+                        try { ColgramStorageCapEnforcer.onAppBackgrounded(activity); } catch (Throwable ignored) {}
+                    } else if (isCurrent(activity)) {
                         currentActivity = new WeakReference<>(null);
                     }
                 }

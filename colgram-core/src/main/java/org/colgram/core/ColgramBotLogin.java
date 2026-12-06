@@ -130,58 +130,64 @@ public class ColgramBotLogin {
                     rdClass.getClassLoader(),
                     new Class[]{rdClass},
                     (proxy, method, args) -> {
-                        if ("run".equals(method.getName()) && args.length >= 2) {
-                            Object response = args[0];
-                            Object error = args[1];
+                        if ("run".equals(method.getName()) && args != null && args.length >= 2) {
+                            try {
+                                Object response = args[0];
+                                Object error = args[1];
 
-                            Class<?> authClass = Class.forName("org.telegram.tgnet.TLRPC$TL_auth_authorization");
+                                Class<?> authClass = Class.forName("org.telegram.tgnet.TLRPC$TL_auth_authorization");
 
-                            if (response != null && authClass.isInstance(response)) {
-                                Object user = authClass.getField("user").get(response);
+                                if (response != null && authClass.isInstance(response)) {
+                                    Object user = authClass.getField("user").get(response);
 
-                                Class<?> ucClass = Class.forName("org.telegram.messenger.UserConfig");
-                                Object uc = ucClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
-                                ucClass.getMethod("setCurrentUser", Class.forName("org.telegram.tgnet.TLRPC$User")).invoke(uc, user);
-                                ucClass.getMethod("saveConfig", boolean.class).invoke(uc, true);
+                                    Class<?> ucClass = Class.forName("org.telegram.messenger.UserConfig");
+                                    Object uc = ucClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
+                                    ucClass.getMethod("setCurrentUser", Class.forName("org.telegram.tgnet.TLRPC$User")).invoke(uc, user);
+                                    ucClass.getMethod("saveConfig", boolean.class).invoke(uc, true);
 
-                                Class<?> mcClass = Class.forName("org.telegram.messenger.MessagesController");
-                                Object mc = mcClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
-                                mcClass.getMethod("putUser", Class.forName("org.telegram.tgnet.TLRPC$User"), boolean.class).invoke(mc, user, false);
+                                    Class<?> mcClass = Class.forName("org.telegram.messenger.MessagesController");
+                                    Object mc = mcClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
+                                    mcClass.getMethod("putUser", Class.forName("org.telegram.tgnet.TLRPC$User"), boolean.class).invoke(mc, user, false);
 
-                                Class<?> msClass = Class.forName("org.telegram.messenger.MessagesStorage");
-                                Object ms = msClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
-                                ArrayList users = new ArrayList();
-                                users.add(user);
-                                // getMethod matches DECLARED parameter types exactly: an
-                                // ArrayList argument says nothing about the signature, and
-                                // MessagesStorage declares List,List. Asking for ArrayList.class
-                                // threw NoSuchMethodException here, which — because it sits
-                                // mid-block in one big try — silently skipped everything after
-                                // it: the token was never saved, the dialog sync never ran, and
-                                // the progress dialog was never dismissed. Login looked like it
-                                // worked because setCurrentUser had already happened.
-                                msClass.getMethod("putUsersAndChats", java.util.List.class, java.util.List.class, boolean.class, boolean.class)
-                                        .invoke(ms, users, null, true, true);
+                                    Class<?> msClass = Class.forName("org.telegram.messenger.MessagesStorage");
+                                    Object ms = msClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
+                                    ArrayList users = new ArrayList();
+                                    users.add(user);
+                                    msClass.getMethod("putUsersAndChats", java.util.List.class, java.util.List.class, boolean.class, boolean.class)
+                                            .invoke(ms, users, null, true, true);
 
-                                ColgramBotSync.saveBotToken(context, currentAccount, token);
-                                ColgramConfig.setBotTokenPrefill(token);
-                                Class<?> auClass = Class.forName("org.telegram.messenger.AndroidUtilities");
-                                Method runOnUI = auClass.getMethod("runOnUIThread", Runnable.class);
-                                runOnUI.invoke(null, (Runnable) () -> {
+                                    ColgramBotSync.saveBotToken(context, currentAccount, token);
+                                    ColgramConfig.setBotTokenPrefill(token);
+                                    runOnUiThread(() -> {
+                                        dismissProgress(finalProgress);
+                                        Toast.makeText(context, "Успешный вход в аккаунт бота!", Toast.LENGTH_SHORT).show();
+                                        ColgramBotSync.syncBotDialogs(context, currentAccount);
+                                        if (onLoggedIn != null) {
+                                            onLoggedIn.run();
+                                        }
+                                    });
+                                } else if (error != null) {
+                                    String errText = null;
+                                    try {
+                                        Object rawText = error.getClass().getField("text").get(error);
+                                        errText = rawText != null ? String.valueOf(rawText) : null;
+                                    } catch (Throwable ignored) {}
+                                    final String finalErrText = (errText != null && !errText.isEmpty()) ? errText : "UNKNOWN_ERROR";
+                                    runOnUiThread(() -> {
+                                        dismissProgress(finalProgress);
+                                        Toast.makeText(context, "Ошибка входа: " + finalErrText, Toast.LENGTH_LONG).show();
+                                    });
+                                } else {
+                                    runOnUiThread(() -> {
+                                        dismissProgress(finalProgress);
+                                        Toast.makeText(context, "Ошибка входа: неожиданный ответ сервера", Toast.LENGTH_LONG).show();
+                                    });
+                                }
+                            } catch (Throwable cbErr) {
+                                final String msg = cbErr.getMessage() != null ? cbErr.getMessage() : cbErr.getClass().getSimpleName();
+                                runOnUiThread(() -> {
                                     dismissProgress(finalProgress);
-                                    Toast.makeText(context, "Успешный вход в аккаунт бота!", Toast.LENGTH_SHORT).show();
-                                    ColgramBotSync.syncBotDialogs(context, currentAccount);
-                                    if (onLoggedIn != null) {
-                                        onLoggedIn.run();
-                                    }
-                                });
-                            } else if (error != null) {
-                                String text = (String) error.getClass().getField("text").get(error);
-                                Class<?> auClass = Class.forName("org.telegram.messenger.AndroidUtilities");
-                                Method runOnUI = auClass.getMethod("runOnUIThread", Runnable.class);
-                                runOnUI.invoke(null, (Runnable) () -> {
-                                    dismissProgress(finalProgress);
-                                    Toast.makeText(context, "Ошибка входа: " + text, Toast.LENGTH_LONG).show();
+                                    Toast.makeText(context, "Ошибка входа: " + msg, Toast.LENGTH_LONG).show();
                                 });
                             }
                         }
@@ -200,12 +206,35 @@ public class ColgramBotLogin {
             int reqFlags = 1 | 2 | 8 | 16; // RequestFlagEnableUnauthorized | RequestFlagFailOnServerErrors | RequestFlagWithoutLogin | RequestFlagTryDifferentDc
             if (sendReq != null) {
                 sendReq.invoke(cm, req, delegate, reqFlags);
+            } else {
+                runOnUiThread(() -> {
+                    dismissProgress(finalProgress);
+                    Toast.makeText(context, "Ошибка входа: метод отправки недоступен", Toast.LENGTH_LONG).show();
+                });
             }
 
         } catch (Throwable t) {
             t.printStackTrace();
-            dismissProgress(finalProgress);
-            Toast.makeText(context, "Ошибка: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            final String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            runOnUiThread(() -> {
+                dismissProgress(finalProgress);
+                Toast.makeText(context, "Ошибка: " + msg, Toast.LENGTH_LONG).show();
+            });
+        }
+    }
+
+    private static void runOnUiThread(Runnable action) {
+        if (action == null) return;
+        try {
+            Class<?> auClass = Class.forName("org.telegram.messenger.AndroidUtilities");
+            Method runOnUI = auClass.getMethod("runOnUIThread", Runnable.class);
+            runOnUI.invoke(null, action);
+            return;
+        } catch (Throwable ignored) {}
+        try {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(action);
+        } catch (Throwable ignored) {
+            action.run();
         }
     }
 

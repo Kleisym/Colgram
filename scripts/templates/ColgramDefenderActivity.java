@@ -11,6 +11,7 @@ import android.widget.FrameLayout;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import org.colgram.core.ColgramBootJobService;
 import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramSecurityDefender;
 import org.colgram.core.ColgramSecurityPolicy;
@@ -66,6 +67,9 @@ public class ColgramDefenderActivity extends BaseFragment {
     private static final int ACT_TOGGLE_STRIP_TRACKERS = 8;
     private static final int ACT_TOGGLE_WEBVIEW_HARDEN = 9;
     private static final int ACT_FINDING_DETAIL = 10;
+    private static final int ACT_SCAN_READONLY = 11;
+    private static final int ACT_EXPORT_REPORT = 12;
+    private static final int ACT_TOGGLE_BG_HEAL = 13;
 
     private static final class Row {
         final int viewType;
@@ -102,6 +106,9 @@ public class ColgramDefenderActivity extends BaseFragment {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean destroyed;
     private boolean scanning;
+    private String pendingTrigger;
+    private boolean pendingSilentStart;
+    private boolean pendingAllowAutoFix;
 
     @Override
     public View createView(Context context) {
@@ -147,7 +154,13 @@ public class ColgramDefenderActivity extends BaseFragment {
             Row row = rows.get(position);
             switch (row.actionId) {
                 case ACT_SCAN_NOW:
-                    runScanAsync("manual-button");
+                    runScanAsync("manual-heal", false, true);
+                    break;
+                case ACT_SCAN_READONLY:
+                    runScanAsync("manual-check", false, false);
+                    break;
+                case ACT_EXPORT_REPORT:
+                    runExportReportAsync();
                     break;
                 case ACT_CLEAN_TRACES:
                     runCleanTracesAsync();
@@ -159,42 +172,53 @@ public class ColgramDefenderActivity extends BaseFragment {
                     boolean next = !ColgramConfig.isDefenderEnabled();
                     ColgramConfig.setDefenderEnabled(next);
                     if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
-                    runScanAsync("toggle-defender", true);
+                    Context appCtx = getParentActivity() != null ? getParentActivity().getApplicationContext() : getContext();
+                    if (appCtx != null) ColgramBootJobService.scheduleDefenderHeal(appCtx);
+                    runScanAsync("toggle-defender", true, false);
                     break;
                 }
                 case ACT_TOGGLE_AUTO_CLOSE: {
                     boolean next = !ColgramConfig.isDefenderAutoCloseEnabled();
                     ColgramConfig.setDefenderAutoCloseEnabled(next);
                     if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
-                    runScanAsync("toggle-auto-close", true);
+                    runScanAsync("toggle-auto-close", true, false);
+                    break;
+                }
+                case ACT_TOGGLE_BG_HEAL: {
+                    boolean next = !ColgramConfig.isDefenderBackgroundHealEnabled();
+                    ColgramConfig.setDefenderBackgroundHealEnabled(next);
+                    if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+                    Context appCtx = getParentActivity() != null ? getParentActivity().getApplicationContext() : getContext();
+                    if (appCtx != null) ColgramBootJobService.scheduleDefenderHeal(appCtx);
+                    runScanAsync("toggle-bg-heal", true, false);
                     break;
                 }
                 case ACT_TOGGLE_VOIP_P2P: {
                     boolean next = !ColgramConfig.isDefenderBlockVoipP2pEnabled();
                     ColgramConfig.setDefenderBlockVoipP2pEnabled(next);
                     if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
-                    runScanAsync("toggle-voip-p2p", true);
+                    runScanAsync("toggle-voip-p2p", true, false);
                     break;
                 }
                 case ACT_TOGGLE_BOT_LOCATION: {
                     boolean next = !ColgramConfig.isDefenderBlockBotLocationEnabled();
                     ColgramConfig.setDefenderBlockBotLocationEnabled(next);
                     if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
-                    runScanAsync("toggle-bot-location", true);
+                    runScanAsync("toggle-bot-location", true, false);
                     break;
                 }
                 case ACT_TOGGLE_STRIP_TRACKERS: {
                     boolean next = !ColgramConfig.isDefenderStripTrackersEnabled();
                     ColgramConfig.setDefenderStripTrackersEnabled(next);
                     if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
-                    runScanAsync("toggle-trackers", true);
+                    runScanAsync("toggle-trackers", true, false);
                     break;
                 }
                 case ACT_TOGGLE_WEBVIEW_HARDEN: {
                     boolean next = !ColgramConfig.isDefenderWebViewHardeningEnabled();
                     ColgramConfig.setDefenderWebViewHardeningEnabled(next);
                     if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
-                    runScanAsync("toggle-webview", true);
+                    runScanAsync("toggle-webview", true, false);
                     break;
                 }
                 case ACT_FINDING_DETAIL:
@@ -233,11 +257,18 @@ public class ColgramDefenderActivity extends BaseFragment {
     }
 
     private void runScanAsync(String trigger) {
-        runScanAsync(trigger, false);
+        boolean allowFix = trigger == null || !trigger.startsWith("toggle-");
+        runScanAsync(trigger, false, allowFix && ColgramConfig.isDefenderEnabled() && ColgramConfig.isDefenderAutoCloseEnabled());
     }
 
-    private void runScanAsync(String trigger, boolean silentStart) {
-        if (destroyed || scanning) return;
+    private void runScanAsync(String trigger, boolean silentStart, boolean allowAutoFix) {
+        if (destroyed) return;
+        if (scanning) {
+            pendingTrigger = trigger;
+            pendingSilentStart = silentStart;
+            pendingAllowAutoFix = allowAutoFix;
+            return;
+        }
         scanning = true;
         if (!silentStart) {
             rebuildRows();
@@ -248,7 +279,7 @@ public class ColgramDefenderActivity extends BaseFragment {
         if (!safeExecute(() -> {
             ColgramSecurityDefender.AuditReport report = null;
             try {
-                report = ColgramSecurityDefender.runFullAuditAndHeal(ctx, trigger);
+                report = ColgramSecurityDefender.runFullAuditAndHeal(ctx, trigger, allowAutoFix);
             } catch (Throwable ignored) {
             } finally {
                 final ColgramSecurityDefender.AuditReport finalReport = report;
@@ -258,15 +289,50 @@ public class ColgramDefenderActivity extends BaseFragment {
                     rebuildRows();
                     if (finalReport != null && getParentActivity() != null && trigger != null && trigger.startsWith("manual")) {
                         ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
-                                "Защита: " + finalReport.scorePercent + "% · закрыто " + finalReport.closedCount + "/" + finalReport.findings.size()
+                                "Защита: " + finalReport.scorePercent + "% · OK/испр.: "
+                                        + finalReport.closedCount + "/" + finalReport.findings.size()
                                         + (finalReport.autoFixedNow > 0 ? " (исправлено: " + finalReport.autoFixedNow + ")" : ""),
                                 false);
+                    }
+                    if (pendingTrigger != null) {
+                        String nextTrig = pendingTrigger;
+                        boolean nextSilent = pendingSilentStart;
+                        boolean nextFix = pendingAllowAutoFix;
+                        pendingTrigger = null;
+                        runScanAsync(nextTrig, nextSilent, nextFix);
                     }
                 });
             }
         })) {
             scanning = false;
         }
+    }
+
+    private void runExportReportAsync() {
+        final Context ctx = getParentActivity() != null ? getParentActivity().getApplicationContext() : getContext();
+        safeExecute(() -> {
+            final String reportText = ColgramSecurityDefender.exportRedactedReport(ctx);
+            mainHandler.post(() -> {
+                Activity act = getParentActivity();
+                if (destroyed || act == null || act.isFinishing() || act.isDestroyed()) return;
+                ColgramUiKit.showInfoSheet(
+                        act,
+                        resourceProvider,
+                        R.drawable.msg_info,
+                        "Отчёт диагностики (без секретов)",
+                        reportText,
+                        "Копировать",
+                        () -> {
+                            AndroidUtilities.addToClipboard(reportText);
+                            ColgramUiKit.showNotice(this, R.drawable.msg_copy,
+                                    "Редактированный отчёт скопирован (секреты скрыты)", false);
+                        },
+                        "Закрыть",
+                        null,
+                        true
+                );
+            });
+        });
     }
 
     private void runCleanTracesAsync() {
@@ -293,8 +359,8 @@ public class ColgramDefenderActivity extends BaseFragment {
                 resourceProvider,
                 R.drawable.msg_bots,
                 "Команда Боту-защитнику",
-                "Доступно также прямо в любом чате (сообщение не отправляется собеседнику): .defender, .защита, .clean",
-                ".defender / .clean / /scan",
+                "Доступно также прямо в чате (сообщение не отправляется собеседнику): .defender, .защита, .audit, .clean, .report",
+                ".defender / .audit / .clean / .report",
                 ".defender",
                 android.text.InputType.TYPE_CLASS_TEXT,
                 false,
@@ -349,7 +415,7 @@ public class ColgramDefenderActivity extends BaseFragment {
                     () -> {
                         ColgramConfig.setDefenderEnabled(true);
                         ColgramConfig.setDefenderAutoCloseEnabled(true);
-                        runScanAsync("manual-heal-item");
+                        runScanAsync("manual-heal-item", false, true);
                     },
                     LocaleController.getString(R.string.Cancel),
                     null
@@ -394,14 +460,20 @@ public class ColgramDefenderActivity extends BaseFragment {
         rows.add(new Row(ROW_HEADER, "Состояние Бота-защитника", null, false, ACT_NONE, null));
         rows.add(new Row(ROW_ACTION, "Индекс безопасности", statusHeadline, false, ACT_SCAN_NOW, null,
                 R.drawable.outline_shield_check, ColgramMenuChrome.COLOR_EMERALD));
-        rows.add(new Row(ROW_ACTION, "Запустить сканирование и авто-лечение",
-                scanning ? "идёт проверка…" : "проверить и закрыть все утечки", false, ACT_SCAN_NOW, null,
+        rows.add(new Row(ROW_ACTION, "Полная диагностика и автоисправление",
+                scanning ? "идёт проверка…" : "проверить и закрыть утечки", false, ACT_SCAN_NOW, null,
                 R.drawable.msg_search, ColgramMenuChrome.COLOR_BLUE));
+        rows.add(new Row(ROW_ACTION, "Только проверка (без правок)",
+                "честный аудит без изменения настроек", false, ACT_SCAN_READONLY, null,
+                R.drawable.msg_info, ColgramMenuChrome.COLOR_CYAN));
+        rows.add(new Row(ROW_ACTION, "Экспорт отчёта (без секретов)",
+                "копировать диагностику (токены и IP скрыты)", false, ACT_EXPORT_REPORT, null,
+                R.drawable.msg_copy, ColgramMenuChrome.COLOR_INDIGO));
         rows.add(new Row(ROW_ACTION, "Очистить следы слежки WebView и логов",
-                "удалить cookies/кеш WebView, скрыть токены в логах", false, ACT_CLEAN_TRACES, null,
+                "удалить cookies/БД WebView, .part OTA и скрыть секреты", false, ACT_CLEAN_TRACES, null,
                 R.drawable.msg_clearcache, ColgramMenuChrome.COLOR_AMBER));
         rows.add(new Row(ROW_ACTION, "Выполнить команду бота (.defender / .clean)",
-                "работает в том числе из любого чата", false, ACT_BOT_COMMAND, null,
+                "работает в том числе из чата", false, ACT_BOT_COMMAND, null,
                 R.drawable.msg_bots, ColgramMenuChrome.COLOR_VIOLET));
         rows.add(new Row(ROW_INFO,
                 "Авто-исправлений: " + ColgramConfig.getDefenderFixedTotal()
@@ -416,6 +488,9 @@ public class ColgramDefenderActivity extends BaseFragment {
         rows.add(new Row(ROW_CHECK, "Закрывать найденные дыры автоматически", null,
                 ColgramConfig.isDefenderAutoCloseEnabled(), ACT_TOGGLE_AUTO_CLOSE, null,
                 R.drawable.msg_retry, ColgramMenuChrome.COLOR_EMERALD));
+        rows.add(new Row(ROW_CHECK, "Фоновое самоисцеление по расписанию (6ч)", null,
+                ColgramConfig.isDefenderBackgroundHealEnabled(), ACT_TOGGLE_BG_HEAL, null,
+                R.drawable.msg_settings, ColgramMenuChrome.COLOR_INDIGO));
         rows.add(new Row(ROW_CHECK, "Блокировать WebRTC P2P утечку IP в звонках", null,
                 ColgramConfig.isDefenderBlockVoipP2pEnabled(), ACT_TOGGLE_VOIP_P2P, null,
                 R.drawable.settings_calls, ColgramMenuChrome.COLOR_BLUE));
@@ -430,7 +505,7 @@ public class ColgramDefenderActivity extends BaseFragment {
                 R.drawable.settings_privacy, ColgramMenuChrome.COLOR_TEAL));
         rows.add(new Row(ROW_SHADOW, null, null, false, ACT_NONE, null));
 
-        rows.add(new Row(ROW_HEADER, "Закрытые дыры и аудит систем ("
+        rows.add(new Row(ROW_HEADER, "Аудит систем и закрытые дыры ("
                 + (report != null ? report.findings.size() : 0) + ")", null, false, ACT_NONE, null));
         if (report != null) {
             for (ColgramSecurityPolicy.AuditFinding f : report.findings) {
@@ -438,7 +513,9 @@ public class ColgramDefenderActivity extends BaseFragment {
                         ? ColgramMenuChrome.COLOR_EMERALD
                         : f.status == ColgramSecurityPolicy.STATUS_AUTO_FIXED
                                 ? ColgramMenuChrome.COLOR_BLUE
-                                : ColgramMenuChrome.COLOR_AMBER;
+                                : f.status == ColgramSecurityPolicy.STATUS_NEEDS_USER_ACTION
+                                        ? ColgramMenuChrome.COLOR_ROSE
+                                        : ColgramMenuChrome.COLOR_AMBER;
                 int fIcon = f.status == ColgramSecurityPolicy.STATUS_SEALED
                         ? R.drawable.outline_shield_check
                         : f.status == ColgramSecurityPolicy.STATUS_AUTO_FIXED

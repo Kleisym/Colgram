@@ -36,7 +36,11 @@ public class ColgramBootReceiver extends BroadcastReceiver {
         }
         String action = intent.getAction();
         if (ColgramForegroundService.ACTION_DOZE_KEEPALIVE.equals(action)) {
-            ColgramForegroundService.handleDozeKeepalivePulse(context.getApplicationContext());
+            BroadcastReceiver.PendingResult pending = null;
+            try {
+                pending = goAsync();
+            } catch (Throwable ignored) {}
+            ColgramForegroundService.handleDozeKeepalivePulse(context.getApplicationContext(), pending);
             return;
         }
         if (ColgramBypassNotice.ACTION_ENABLE_BYPASS.equals(action)) {

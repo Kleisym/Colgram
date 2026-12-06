@@ -18,6 +18,7 @@ import android.text.TextUtils;
 import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StrikethroughSpan;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -28,15 +29,20 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import org.colgram.core.ColgramBuildFlags;
 import org.json.JSONArray;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.Emoji;
+import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.ImageLocation;
 import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.MediaController;
 import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.UserConfig;
+import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
@@ -252,7 +258,8 @@ public class ColgramEditHistorySheet {
             return;
         }
 
-        THUMB_EXEC.execute(() -> {
+        final Runnable[] reloadTimeline = new Runnable[1];
+        reloadTimeline[0] = () -> THUMB_EXEC.execute(() -> {
             final List<org.colgram.core.ColgramDatabase.MessageEditEntry> history =
                     org.colgram.core.ColgramHookHandler.getEditHistory(dialogId, messageId);
             final List<org.colgram.core.ColgramDatabase.MediaRevision> mediaRevisions =
@@ -333,8 +340,8 @@ public class ColgramEditHistorySheet {
                         TimelineItem item = timeline.get(i);
                         View card;
                         if (item.isMedia) {
-                            card = buildMediaCard(act, isRu, pal, item.mediaEntry, item.seqNumber,
-                                    cardBg, cardStroke, textPrimary, textSecondary, accentColor);
+                            card = buildMediaCard(act, dialogId, messageId, isRu, pal, item.mediaEntry, item.seqNumber,
+                                    cardBg, cardStroke, textPrimary, textSecondary, accentColor, reloadTimeline[0]);
                         } else {
                             String label = item.seqNumber == 1
                                     ? (isRu ? "Оригинал #1" : "Original #1")
@@ -351,6 +358,7 @@ public class ColgramEditHistorySheet {
                 }
             });
         });
+        reloadTimeline[0].run();
     }
 
     private static View wrapWithTimelineRail(Context ctx, View card, boolean isLast, int dotColor, boolean dark) {
@@ -564,7 +572,7 @@ public class ColgramEditHistorySheet {
                 try {
                     ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("colgram_edit", rawText));
-                    Toast.makeText(context, isRu ? "Скопировано" : "Copied", Toast.LENGTH_SHORT).show();
+                    ColgramUiKit.showNotice(context, isRu ? "Скопировано" : "Copied", false);
                 } catch (Throwable ignored) {}
             });
             topRow.addView(copyBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
@@ -668,6 +676,8 @@ public class ColgramEditHistorySheet {
 
     private static View buildMediaCard(
             final Context context,
+            final long dialogId,
+            final int messageId,
             final boolean isRu,
             final ColgramAeroStyler.Palette pal,
             final org.colgram.core.ColgramDatabase.MediaRevision rev,
@@ -676,7 +686,8 @@ public class ColgramEditHistorySheet {
             int cardStroke,
             int textPrimary,
             int textSecondary,
-            int accentColor
+            int accentColor,
+            final Runnable reloadTimeline
     ) {
         final boolean dark = pal.dark;
         final LinearLayout card = new LinearLayout(context);
@@ -763,21 +774,46 @@ public class ColgramEditHistorySheet {
             card.addView(meta, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
         }
 
+        final int onAccentInk = org.colgram.core.ColgramThemePolicy.contrastInkOn(accentColor);
         if (rev.isRetrievable()) {
             LinearLayout btnRow = new LinearLayout(context);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
             card.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             if (rev.isPhoto()) {
-                TextView previewBtn = makePillButton(context, isRu ? "Открыть фото" : "View photo", accentColor, Color.WHITE);
+                TextView previewBtn = makePillButton(context, isRu ? "Открыть фото" : "View photo", accentColor, onAccentInk);
                 previewBtn.setOnClickListener(v -> showFullScreenImageDialog(context, rev.localPath, rev.fileName));
                 btnRow.addView(previewBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 8, 0));
             }
+
+            TextView saveBtn = makePillButton(context, isRu ? "Сохранить" : "Save",
+                    dark ? 0xFF1E3A2F : 0xFFDCFCE7, pal.semanticEmerald);
+            saveBtn.setOnClickListener(v -> saveRevisionToDevice(context, rev, isRu));
+            btnRow.addView(saveBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 8, 0));
 
             TextView openBtn = makePillButton(context, isRu ? "Открыть файл" : "Open file",
                     dark ? 0xFF23293A : 0xFFE5EAF2, textPrimary);
             openBtn.setOnClickListener(v -> openExternalFile(context, rev.localPath, rev.mimeType, isRu));
             btnRow.addView(openBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+
+            if (rev.isPreviewThumbOnly() && rev.canDownloadFromTelegram()) {
+                final TextView hdBtn = makePillButton(context, isRu ? "Скачать оригинал" : "Download HD", accentColor, onAccentInk);
+                hdBtn.setOnClickListener(v -> downloadRevisionFromTelegram(
+                        context, dialogId, messageId, rev, hdBtn, isRu, reloadTimeline));
+                card.addView(hdBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
+            }
+        } else if (rev.canDownloadFromTelegram()) {
+            TextView hint = new TextView(context);
+            hint.setText(isRu ? "Локальная копия не была в кэше — доступно скачивание из Telegram"
+                    : "Not cached locally yet — available to download from Telegram");
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+            hint.setTextColor(textSecondary);
+            card.addView(hint, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+            final TextView dlBtn = makePillButton(context, isRu ? "Скачать из Telegram" : "Download from Telegram", accentColor, onAccentInk);
+            dlBtn.setOnClickListener(v -> downloadRevisionFromTelegram(
+                    context, dialogId, messageId, rev, dlBtn, isRu, reloadTimeline));
+            card.addView(dlBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         } else {
             TextView gone = new TextView(context);
             gone.setText(isRu ? "Файл не успел загрузиться в кэш до замены" : "File was not cached before replacement");
@@ -788,11 +824,188 @@ public class ColgramEditHistorySheet {
         return card;
     }
 
+    private static void saveRevisionToDevice(final Context context,
+                                             final org.colgram.core.ColgramDatabase.MediaRevision rev,
+                                             final boolean isRu) {
+        if (context == null || rev == null || TextUtils.isEmpty(rev.localPath)) return;
+        File f = new File(rev.localPath);
+        if (!f.isFile()) {
+            ColgramUiKit.showNotice(context, isRu ? "Файл больше недоступен" : "File no longer exists", true);
+            return;
+        }
+        int saveType = rev.isVideo() ? 1 : (rev.isPhoto() ? 0 : 2);
+        String name = !TextUtils.isEmpty(rev.fileName) ? rev.fileName : f.getName();
+        String mime = !TextUtils.isEmpty(rev.mimeType) ? rev.mimeType : (rev.isPhoto() ? "image/jpeg" : (rev.isVideo() ? "video/mp4" : "application/octet-stream"));
+        MediaController.saveFile(rev.localPath, context, saveType, name, mime, uri -> {
+            if (uri != null) {
+                ColgramUiKit.showNotice(context, isRu ? "Сохранено в галерею / Загрузки" : "Saved to Gallery / Downloads", false);
+            } else {
+                ColgramUiKit.showNotice(context, isRu ? "Не удалось сохранить файл" : "Failed to save file", true);
+            }
+        }, false);
+    }
+
+    private static void downloadRevisionFromTelegram(
+            final Context context,
+            final long dialogId,
+            final int messageId,
+            final org.colgram.core.ColgramDatabase.MediaRevision rev,
+            final TextView actionBtn,
+            final boolean isRu,
+            final Runnable reloadTimeline
+    ) {
+        if (context == null || rev == null || TextUtils.isEmpty(rev.mediaTlB64)) return;
+        SerializedData sd = null;
+        TLRPC.MessageMedia parsedMedia = null;
+        try {
+            byte[] raw = Base64.decode(rev.mediaTlB64, Base64.DEFAULT);
+            sd = new SerializedData(raw);
+            parsedMedia = TLRPC.MessageMedia.TLdeserialize(sd, sd.readInt32(false), false);
+        } catch (Throwable t) {
+            FileLog.e(t);
+        } finally {
+            if (sd != null) {
+                try { sd.cleanup(); } catch (Throwable ignored) {}
+            }
+        }
+        if (parsedMedia == null) {
+            ColgramUiKit.showNotice(context, isRu ? "Не удалось прочитать метаданные медиа" : "Invalid media metadata", true);
+            return;
+        }
+        final int account = UserConfig.selectedAccount;
+        final FileLoader fl = FileLoader.getInstance(account);
+        final TLRPC.MessageMedia media = parsedMedia;
+
+        TLRPC.PhotoSize bestPhotoSize = null;
+        String attachFileName = null;
+        File existing = null;
+        if (media.photo != null && media.photo.sizes != null) {
+            bestPhotoSize = FileLoader.getClosestPhotoSizeWithSize(media.photo.sizes, AndroidUtilities.getPhotoSize(), false, null, true);
+            if (bestPhotoSize == null && !media.photo.sizes.isEmpty()) {
+                for (int i = media.photo.sizes.size() - 1; i >= 0; i--) {
+                    TLRPC.PhotoSize ps = media.photo.sizes.get(i);
+                    if (ps != null && !(ps instanceof TLRPC.TL_photoStrippedSize) && !(ps instanceof TLRPC.TL_photoPathSize)) {
+                        bestPhotoSize = ps;
+                        break;
+                    }
+                }
+            }
+            if (bestPhotoSize != null) {
+                attachFileName = FileLoader.getAttachFileName(bestPhotoSize);
+                File f1 = fl.getPathToAttach(bestPhotoSize, false);
+                File f2 = fl.getPathToAttach(bestPhotoSize, true);
+                if (f1 != null && f1.isFile() && f1.length() > 0) existing = f1;
+                else if (f2 != null && f2.isFile() && f2.length() > 0) existing = f2;
+            }
+        } else if (media.document != null) {
+            attachFileName = FileLoader.getAttachFileName(media.document);
+            File f1 = fl.getPathToAttach(media.document, false);
+            File f2 = fl.getPathToAttach(media.document, true);
+            if (f1 != null && f1.isFile() && f1.length() > 0) existing = f1;
+            else if (f2 != null && f2.isFile() && f2.length() > 0) existing = f2;
+        }
+
+        if (existing != null) {
+            final String foundPath = existing.getAbsolutePath();
+            final long foundLen = existing.length();
+            THUMB_EXEC.execute(() -> {
+                String sandbox = org.colgram.core.ColgramHookHandler.colgramCopyRevisionFile(foundPath, rev.fileName);
+                if (sandbox != null) {
+                    org.colgram.core.ColgramDatabase.getInstance(context.getApplicationContext())
+                            .updateMediaRevisionLocalPath(dialogId, messageId, rev.remoteId, sandbox, foundLen);
+                }
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (reloadTimeline != null) reloadTimeline.run();
+                });
+            });
+            return;
+        }
+
+        if (TextUtils.isEmpty(attachFileName)) {
+            ColgramUiKit.showNotice(context, isRu ? " Telegram больше не отдаёт этот файл" : "File reference expired on Telegram", true);
+            return;
+        }
+
+        if (actionBtn != null) {
+            actionBtn.setEnabled(false);
+            actionBtn.setText(isRu ? "Загрузка…" : "Downloading…");
+        }
+
+        final String expectedName = attachFileName;
+        final TLRPC.PhotoSize targetPhotoSize = bestPhotoSize;
+        final NotificationCenter nc = NotificationCenter.getInstance(account);
+        final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final NotificationCenter.NotificationCenterDelegate[] holder = new NotificationCenter.NotificationCenterDelegate[1];
+        final Runnable cleanupObserver = () -> {
+            if (holder[0] != null) {
+                nc.removeObserver(holder[0], NotificationCenter.fileLoaded);
+                nc.removeObserver(holder[0], NotificationCenter.fileLoadFailed);
+            }
+        };
+        holder[0] = (id, acc, args) -> {
+            if (args == null || args.length == 0 || !(args[0] instanceof String)) return;
+            String loadedName = (String) args[0];
+            if (!expectedName.equals(loadedName)) return;
+            if (!done.compareAndSet(false, true)) return;
+            cleanupObserver.run();
+            if (id == NotificationCenter.fileLoaded) {
+                File f = null;
+                if (targetPhotoSize != null) {
+                    File f1 = fl.getPathToAttach(targetPhotoSize, false);
+                    File f2 = fl.getPathToAttach(targetPhotoSize, true);
+                    f = (f1 != null && f1.isFile() && f1.length() > 0) ? f1 : f2;
+                } else if (media.document != null) {
+                    File f1 = fl.getPathToAttach(media.document, false);
+                    File f2 = fl.getPathToAttach(media.document, true);
+                    f = (f1 != null && f1.isFile() && f1.length() > 0) ? f1 : f2;
+                }
+                final File resolved = f;
+                if (resolved != null && resolved.isFile() && resolved.length() > 0) {
+                    THUMB_EXEC.execute(() -> {
+                        String sandbox = org.colgram.core.ColgramHookHandler.colgramCopyRevisionFile(
+                                resolved.getAbsolutePath(), rev.fileName);
+                        if (sandbox != null) {
+                            org.colgram.core.ColgramDatabase.getInstance(context.getApplicationContext())
+                                    .updateMediaRevisionLocalPath(dialogId, messageId, rev.remoteId, sandbox, resolved.length());
+                        }
+                        AndroidUtilities.runOnUIThread(() -> {
+                            ColgramUiKit.showNotice(context, isRu ? "Медиа восстановлено из Telegram" : "Media restored from Telegram", false);
+                            if (reloadTimeline != null) reloadTimeline.run();
+                        });
+                    });
+                    return;
+                }
+            }
+            if (actionBtn != null) {
+                actionBtn.setEnabled(true);
+                actionBtn.setText(isRu ? "Скачать из Telegram" : "Download from Telegram");
+            }
+            ColgramUiKit.showNotice(context, isRu ? "Не удалось скачать: ссылка устарела на сервере" : "Download failed: server file reference expired", true);
+        };
+        nc.addObserver(holder[0], NotificationCenter.fileLoaded);
+        nc.addObserver(holder[0], NotificationCenter.fileLoadFailed);
+        AndroidUtilities.runOnUIThread(() -> {
+            if (done.compareAndSet(false, true)) {
+                cleanupObserver.run();
+                if (actionBtn != null) {
+                    actionBtn.setEnabled(true);
+                    actionBtn.setText(isRu ? "Скачать из Telegram" : "Download from Telegram");
+                }
+            }
+        }, 25000L);
+
+        if (targetPhotoSize != null && media.photo != null) {
+            fl.loadFile(ImageLocation.getForPhoto(targetPhotoSize, media.photo), "colgram_hist", "jpg", FileLoader.PRIORITY_HIGH, 1);
+        } else if (media.document != null) {
+            fl.loadFile(media.document, "colgram_hist", FileLoader.PRIORITY_HIGH, 0);
+        }
+    }
+
     private static void openExternalFile(Context context, String localPath, String mimeType, boolean isRu) {
         try {
             File f = new File(localPath);
             if (!f.exists()) {
-                Toast.makeText(context, isRu ? "Файл больше недоступен" : "File no longer exists", Toast.LENGTH_SHORT).show();
+                ColgramUiKit.showNotice(context, isRu ? "Файл больше недоступен" : "File no longer exists", true);
                 return;
             }
             Uri uri = androidx.core.content.FileProvider.getUriForFile(context,
@@ -803,7 +1016,7 @@ public class ColgramEditHistorySheet {
             context.startActivity(view);
         } catch (Throwable t) {
             FileLog.e(t);
-            Toast.makeText(context.getApplicationContext(), isRu ? "Нет приложения для этого файла" : "No viewer found", Toast.LENGTH_SHORT).show();
+            ColgramUiKit.showNotice(context, isRu ? "Нет приложения для этого файла" : "No viewer found", true);
         }
     }
 

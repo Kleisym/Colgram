@@ -108,8 +108,10 @@ public final class ColgramKolitiVoice {
     private static MediaPlayer activePlayer;
     private static String activeKey = "";
     private static PlaybackListener activeListener;
-    private static Handler mainHandler;
+    private static volatile Handler mainHandler;
     private static Runnable progressTicker;
+    private static final java.util.Set<String> ACTIVE_QUEUED_TTS_PATHS =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
 
     private static final Object TTS_LOCK = new Object();
     private static TextToSpeech ttsEngine;
@@ -354,10 +356,17 @@ public final class ColgramKolitiVoice {
     // =========================================================================
 
     private static Handler handler() {
-        if (mainHandler == null) {
-            mainHandler = new Handler(Looper.getMainLooper());
+        Handler h = mainHandler;
+        if (h == null) {
+            synchronized (PLAYER_LOCK) {
+                h = mainHandler;
+                if (h == null) {
+                    h = new Handler(Looper.getMainLooper());
+                    mainHandler = h;
+                }
+            }
         }
-        return mainHandler;
+        return h;
     }
 
     public static boolean isPlaying(String key) {
@@ -495,7 +504,12 @@ public final class ColgramKolitiVoice {
     }
 
     public static void playAudioFile(String key, String filePath, PlaybackListener listener) {
-        if (filePath == null || !new File(filePath).isFile()) return;
+        if (filePath == null || !new File(filePath).isFile()) {
+            if (listener != null) {
+                handler().post(() -> listener.onStateChanged(key, false, 0, 0));
+            }
+            return;
+        }
         if (key == null || !key.startsWith("tts_")) {
             stopSpeaking();
         }
@@ -625,6 +639,7 @@ public final class ColgramKolitiVoice {
 
     public static void stopSpeaking() {
         SPEAK_GEN_SEQ.incrementAndGet();
+        ACTIVE_QUEUED_TTS_PATHS.clear();
         synchronized (PLAYER_LOCK) {
             if (activeKey != null && activeKey.startsWith("tts_")) {
                 stopPlayback();
@@ -865,40 +880,73 @@ public final class ColgramKolitiVoice {
             final String label,
             final VoiceSynthesisCallback callback
     ) {
-        final java.util.concurrent.LinkedBlockingQueue<File> readyQueue = new java.util.concurrent.LinkedBlockingQueue<>();
-        final java.util.concurrent.atomic.AtomicBoolean producerDone = new java.util.concurrent.atomic.AtomicBoolean(false);
-        final java.util.concurrent.atomic.AtomicBoolean waitingForNext = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Object queueLock = new Object();
+        final java.util.ArrayDeque<File> readyQueue = new java.util.ArrayDeque<>();
+        final boolean[] producerDone = new boolean[]{false};
+        final boolean[] waitingForNext = new boolean[]{false};
+
+        final String firstPath = firstWav.getAbsolutePath();
+        ACTIVE_QUEUED_TTS_PATHS.add(firstPath);
 
         final Runnable[] playNextRef = new Runnable[1];
         playNextRef[0] = () -> {
-            if (SPEAK_GEN_SEQ.get() != expectedSeq) return;
-            File next = readyQueue.poll();
+            if (SPEAK_GEN_SEQ.get() != expectedSeq) {
+                synchronized (queueLock) {
+                    for (File f : readyQueue) {
+                        ACTIVE_QUEUED_TTS_PATHS.remove(f.getAbsolutePath());
+                    }
+                    readyQueue.clear();
+                }
+                return;
+            }
+            final File next;
+            final boolean finishedAll;
+            synchronized (queueLock) {
+                next = readyQueue.poll();
+                if (next != null) {
+                    waitingForNext[0] = false;
+                    finishedAll = false;
+                } else if (producerDone[0]) {
+                    waitingForNext[0] = false;
+                    finishedAll = true;
+                } else {
+                    waitingForNext[0] = true;
+                    finishedAll = false;
+                }
+            }
             if (next != null) {
-                waitingForNext.set(false);
+                final String nextPath = next.getAbsolutePath();
                 String key = "tts_" + next.getName();
-                playAudioFile(key, next.getAbsolutePath(), (k, playing, posMs, durMs) -> {
-                    if (!playing && SPEAK_GEN_SEQ.get() == expectedSeq) {
-                        playNextRef[0].run();
+                playAudioFile(key, nextPath, (k, playing, posMs, durMs) -> {
+                    if (!playing) {
+                        ACTIVE_QUEUED_TTS_PATHS.remove(nextPath);
+                        if (SPEAK_GEN_SEQ.get() == expectedSeq) {
+                            playNextRef[0].run();
+                        }
                     }
                 });
-            } else if (producerDone.get()) {
+            } else if (finishedAll) {
                 notifySpeakingState(false, "");
-            } else {
-                waitingForNext.set(true);
             }
         };
 
         // Start playing sentence #1 IMMEDIATELY while IO_EXEC synthesizes sentence #2+ in background!
         handler().post(() -> {
-            if (SPEAK_GEN_SEQ.get() != expectedSeq) return;
+            if (SPEAK_GEN_SEQ.get() != expectedSeq) {
+                ACTIVE_QUEUED_TTS_PATHS.remove(firstPath);
+                return;
+            }
             notifySpeakingState(true, label);
             if (callback != null) {
                 callback.onReady(true, firstWav, label);
             }
             String key = "tts_" + firstWav.getName();
-            playAudioFile(key, firstWav.getAbsolutePath(), (k, playing, posMs, durMs) -> {
-                if (!playing && SPEAK_GEN_SEQ.get() == expectedSeq) {
-                    playNextRef[0].run();
+            playAudioFile(key, firstPath, (k, playing, posMs, durMs) -> {
+                if (!playing) {
+                    ACTIVE_QUEUED_TTS_PATHS.remove(firstPath);
+                    if (SPEAK_GEN_SEQ.get() == expectedSeq) {
+                        playNextRef[0].run();
+                    }
                 }
             });
         });
@@ -908,14 +956,25 @@ public final class ColgramKolitiVoice {
             File wav = synthesizeViaLocalSherpaNeural(app, chunks.get(idx), lang, refFile);
             if (SPEAK_GEN_SEQ.get() != expectedSeq) break;
             if (wav != null && wav.isFile() && wav.length() > 256) {
-                readyQueue.offer(wav);
-                if (waitingForNext.compareAndSet(true, false)) {
+                ACTIVE_QUEUED_TTS_PATHS.add(wav.getAbsolutePath());
+                boolean wake;
+                synchronized (queueLock) {
+                    readyQueue.offer(wav);
+                    wake = waitingForNext[0];
+                    if (wake) waitingForNext[0] = false;
+                }
+                if (wake) {
                     handler().post(playNextRef[0]);
                 }
             }
         }
-        producerDone.set(true);
-        if (waitingForNext.compareAndSet(true, false)) {
+        boolean wakeDone;
+        synchronized (queueLock) {
+            producerDone[0] = true;
+            wakeDone = waitingForNext[0];
+            if (wakeDone) waitingForNext[0] = false;
+        }
+        if (wakeDone) {
             handler().post(playNextRef[0]);
         }
     }
@@ -1090,7 +1149,7 @@ public final class ColgramKolitiVoice {
 
             File outDir = new File(app.getFilesDir(), "koliti_tts");
             if (!outDir.exists()) outDir.mkdirs();
-            pruneOldFiles(outDir, 16);
+            pruneOldFiles(outDir, 32);
             File wavOut = new File(outDir, "tts_" + System.currentTimeMillis() + ".wav");
             ColgramVoiceTimbreDsp.writeWav16Bit(morphed, sampleRate, wavOut);
             Log.i(TAG, "Voice-matched WAV ready: " + wavOut.getName() + " (" + wavOut.length() + " B, voice=" + voiceKey
@@ -1347,6 +1406,13 @@ public final class ColgramKolitiVoice {
                                 }
                             } else {
                                 ttsReady = false;
+                                pendingTtsText = null;
+                                pendingTtsLang = null;
+                                pendingTtsCtx = null;
+                                if (ttsEngine != null) {
+                                    try { ttsEngine.shutdown(); } catch (Throwable ignored) {}
+                                    ttsEngine = null;
+                                }
                                 notifySpeakingState(false, "");
                             }
                         }
@@ -1354,6 +1420,13 @@ public final class ColgramKolitiVoice {
                     return true;
                 } catch (Throwable err) {
                     ttsReady = false;
+                    pendingTtsText = null;
+                    pendingTtsLang = null;
+                    pendingTtsCtx = null;
+                    if (ttsEngine != null) {
+                        try { ttsEngine.shutdown(); } catch (Throwable ignored) {}
+                        ttsEngine = null;
+                    }
                     return false;
                 }
             }
@@ -1894,8 +1967,9 @@ public final class ColgramKolitiVoice {
         dirs.add(new File(ctx.getFilesDir(), "koliti_voice_ref"));
         dirs.add(ctx.getCacheDir());
 
+        java.util.HashSet<String> seenPaths = new java.util.HashSet<>();
         for (File d : dirs) {
-            scanAudioDir(d, found, 0);
+            scanAudioDir(d, found, seenPaths, 0);
         }
         Collections.sort(found, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
         if (found.size() > maxCount) {
@@ -1904,17 +1978,25 @@ public final class ColgramKolitiVoice {
         return found;
     }
 
-    private static void scanAudioDir(File dir, List<File> out, int depth) {
+    private static void scanAudioDir(File dir, List<File> out, java.util.Set<String> seenPaths, int depth) {
         if (dir == null || !dir.isDirectory() || depth > 2 || out.size() >= 60) return;
         File[] list = dir.listFiles();
         if (list == null) return;
         for (File f : list) {
             if (f.isDirectory()) {
-                scanAudioDir(f, out, depth + 1);
+                scanAudioDir(f, out, seenPaths, depth + 1);
             } else if (f.isFile() && f.length() >= 4096 && f.length() <= 15 * 1024 * 1024) {
                 String n = f.getName().toLowerCase(Locale.US);
                 if (n.endsWith(".ogg") || n.endsWith(".opus") || n.endsWith(".wav") || n.endsWith(".m4a")) {
-                    out.add(f);
+                    String canon;
+                    try {
+                        canon = f.getCanonicalPath();
+                    } catch (Throwable ignored) {
+                        canon = f.getAbsolutePath();
+                    }
+                    if (seenPaths.add(canon)) {
+                        out.add(f);
+                    }
                 }
             }
         }
@@ -1926,9 +2008,15 @@ public final class ColgramKolitiVoice {
             if (files == null || files.length <= maxFiles) return;
             Arrays.sort(files, Comparator.comparingLong(File::lastModified));
             int toDelete = files.length - maxFiles;
-            for (int i = 0; i < toDelete; i++) {
+            for (int i = 0; i < files.length && toDelete > 0; i++) {
+                File candidate = files[i];
+                if (candidate == null || ACTIVE_QUEUED_TTS_PATHS.contains(candidate.getAbsolutePath())) {
+                    continue;
+                }
                 //noinspection ResultOfMethodCallIgnored
-                files[i].delete();
+                if (candidate.delete()) {
+                    toDelete--;
+                }
             }
         } catch (Throwable ignored) {}
     }

@@ -5474,6 +5474,76 @@ public class ColgramDpiBypass {
         }
     }
 
+    static int[] buildProxyHopFallbackModes(boolean isTls, boolean cellular) {
+        if (isTls) {
+            int first = selectProxyHopNativeMode(true, cellular, proxyHopModeSeq.getAndIncrement());
+            if (first == ColgramNativeDesync.MODE_DISORDER) {
+                return new int[]{
+                        ColgramNativeDesync.MODE_DISORDER,
+                        ColgramNativeDesync.MODE_MULTI_SPLIT_SNI,
+                        ColgramNativeDesync.MODE_FAKE_TTL
+                };
+            }
+            if (first == ColgramNativeDesync.MODE_FAKE_TTL) {
+                return new int[]{
+                        ColgramNativeDesync.MODE_FAKE_TTL,
+                        ColgramNativeDesync.MODE_MULTI_SPLIT_SNI,
+                        ColgramNativeDesync.MODE_DISORDER
+                };
+            }
+            return new int[]{
+                    ColgramNativeDesync.MODE_MULTI_SPLIT_SNI,
+                    ColgramNativeDesync.MODE_DISORDER,
+                    ColgramNativeDesync.MODE_FAKE_TTL
+            };
+        }
+        return new int[]{
+                ColgramNativeDesync.MODE_MULTI_SPLIT_SNI,
+                ColgramNativeDesync.MODE_DISORDER
+        };
+    }
+
+    static void sendProxyHopDesyncedWithMode(Socket dest, OutputStream out, byte[] buf, int len,
+                                             int nativeMode) throws Exception {
+        if (buf == null || len <= 0) return;
+        if (len == 1) {
+            out.write(buf, 0, 1);
+            out.flush();
+            return;
+        }
+        boolean isTls = len > 5 && buf[0] == 0x16 && buf[1] == 0x03;
+        int[] sni = isTls ? findTlsSniSpan(buf, len) : null;
+        int split = -1;
+        if (sni != null) {
+            split = ColgramTlsMimic.findSldMidpoint(buf, sni[0], sni[1]);
+        } else if (!isTls) {
+            split = findHttpHostSplit(buf, len);
+        }
+        if (split <= 1 || split >= len) {
+            split = Math.min(Math.max(2, len / 2), 16);
+        }
+        if (dest instanceof ColgramNativeDesync.NativeSocket && len > 2) {
+            try {
+                ((ColgramNativeDesync.NativeSocket) dest).sendProxyHopDesync(
+                        buf, 0, len, split, nativeMode, 3, cellularNetwork);
+                return;
+            } catch (Throwable ignored) {
+                // Fall back cleanly to byte-preserving 3-chunk Java write.
+            }
+        }
+        out.write(buf, 0, 1);
+        out.flush();
+        if (split > 1 && split < len) {
+            out.write(buf, 1, split - 1);
+            out.flush();
+            out.write(buf, split, len - split);
+            out.flush();
+        } else {
+            out.write(buf, 1, len - 1);
+            out.flush();
+        }
+    }
+
     static void sendDesynced(Socket dest, OutputStream out, byte[] buf, int len, int strategy)
             throws Exception {
         if (dest instanceof ColgramNativeDesync.NativeSocket && len > 2) {
@@ -6779,6 +6849,11 @@ public class ColgramDpiBypass {
                         firstPayload, looksTls, sniHost, hostKey, startEpoch);
                 return;
             }
+            if (proxyHop && !overlayActive && firstPayload.length > 1) {
+                runReplayableProxyHopSession(client, dest, call, generation, destHost, destPort,
+                        firstPayload, looksTls, startEpoch);
+                return;
+            }
             pipeStandardOrWsSession(client, dest, call, generation, telegram, destHost, destPort,
                     overlayActive, firstPayload, looksTls, hostKey, isMedia, startEpoch, proxyHop);
         }, isSysWide)) {
@@ -7015,6 +7090,117 @@ public class ColgramDpiBypass {
         boolean replayMainDc = (call == null || !call.systemWide)
                 && (replaySignedDc > 0 || (replaySignedDc == 0 && isTelegramDcIp(destHost)));
         relayBidirectional(client, winner, call, generation, replayMainDc);
+    }
+
+    /**
+     * Bounded serial in-session fallback for third-party proxy hops (MTProto FakeTLS / SOCKS5 /
+     * HTTP CONNECT): preserves every client payload byte identically (no TLS record splitting and
+     * no parallel duplicate ClientHello waves) while trying up to 3 byte-preserving kernel modes
+     * when the ISP drops or resets the first attempt with zero reply bytes.
+     */
+    private static void runReplayableProxyHopSession(final Socket client, final Socket initialDest,
+                                                     final CallListener call, final long generation,
+                                                     final String destHost, final int destPort,
+                                                     final byte[] firstPayload, final boolean looksTls,
+                                                     final long startEpoch) {
+        final String resolvedIp = (initialDest instanceof ColgramNativeDesync.NativeSocket)
+                ? ((ColgramNativeDesync.NativeSocket) initialDest).getRemoteIp()
+                : (initialDest.getInetAddress() != null ? initialDest.getInetAddress().getHostAddress() : destHost);
+        final boolean cellular = cellularNetwork;
+        final int[] modes = buildProxyHopFallbackModes(looksTls, cellular);
+        final int maxAttempts = ColgramNativeDesync.isAvailable() ? modes.length : 1;
+        final long deadlineNs = System.nanoTime()
+                + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(cellular ? 5_200L : 4_200L);
+        final int perAttemptReadMs = cellular ? 1_600 : 1_300;
+        byte[] replyBuf = borrowRelayBuffer();
+        Socket winner = null;
+        int firstReplyLen = 0;
+        Socket current = initialDest;
+        try {
+            for (int i = 0; i < maxAttempts; i++) {
+                if (client.isClosed() || startEpoch != currentNetworkEpoch()) {
+                    closeQuietly(current);
+                    current = null;
+                    break;
+                }
+                if (i > 0) {
+                    long remMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
+                    if (remMs < 600L) break;
+                    current = (call != null)
+                            ? call.connectDirectIp(resolvedIp, destPort, 0, 0)
+                            : connectDirectIp(resolvedIp, destPort, 0, 0);
+                    if (current == null) continue;
+                    if (call != null && !call.track(current)) {
+                        closeQuietly(current);
+                        current = null;
+                        break;
+                    }
+                }
+                try {
+                    OutputStream dout = current.getOutputStream();
+                    sendProxyHopDesyncedWithMode(current, dout, firstPayload, firstPayload.length, modes[i]);
+                    long remMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
+                    int readTimeout = (int) Math.max(400L, Math.min(perAttemptReadMs, remMs));
+                    int n = (current instanceof ColgramNativeDesync.NativeSocket)
+                            ? ((ColgramNativeDesync.NativeSocket) current).readWithTimeout(
+                                    replyBuf, 0, replyBuf.length, readTimeout)
+                            : ColgramFirstResponseReader.readFirst(current, replyBuf, readTimeout);
+                    if (n > 0) {
+                        winner = current;
+                        current = null;
+                        firstReplyLen = n;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+                closeQuietly(current);
+                current = null;
+            }
+            if (winner == null) {
+                if ((call == null || !call.systemWide) && !client.isClosed()
+                        && isEligibleForL3RelayCascade(destHost, destPort, true)) {
+                    android.net.VpnService protVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
+                    ColgramDohResolver.SocketProtector l3Prot = protVpn != null ? protVpn::protect : null;
+                    Socket l3Sock = connectViaL3RelayCascade(destHost, destPort, l3RelayTimeoutMs(), l3Prot, true);
+                    if (l3Sock != null) {
+                        if (call == null || call.track(l3Sock)) {
+                            recycleRelayBuffer(replyBuf);
+                            replyBuf = null;
+                            pipeViaL3Relay(client, l3Sock, call, generation, firstPayload, firstPayload.length, false);
+                            return;
+                        }
+                        closeQuietly(l3Sock);
+                    }
+                }
+                closeQuietly(client);
+                if (call != null) call.done(client, null);
+                if (call == null && isCurrentListener(generation)) completedRelays.incrementAndGet();
+                return;
+            }
+            if (winner instanceof ColgramNativeDesync.NativeSocket) {
+                ((ColgramNativeDesync.NativeSocket) winner).unclampWindow();
+            }
+            if (call == null && isCurrentListener(generation)) {
+                toTargetBytes.addAndGet(firstPayload.length);
+                fromTargetBytes.addAndGet(firstReplyLen);
+            }
+            tuneSocketBuffers(client);
+            tuneSocketBuffers(winner);
+            OutputStream cout = client.getOutputStream();
+            cout.write(replyBuf, 0, firstReplyLen);
+            cout.flush();
+        } catch (Throwable writeErr) {
+            closeQuietly(winner);
+            closeQuietly(current);
+            closeQuietly(client);
+            if (call != null) call.done(client, winner);
+            if (call == null && isCurrentListener(generation)) completedRelays.incrementAndGet();
+            return;
+        } finally {
+            if (current != null) closeQuietly(current);
+            recycleRelayBuffer(replyBuf);
+        }
+        relayBidirectional(client, winner, call, generation, false);
     }
 
     private static void pipeStandardOrWsSession(final Socket client, final Socket dest, final CallListener call,

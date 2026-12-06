@@ -179,7 +179,45 @@ jobs:
           python3 scripts/verify-privacy.py --strict colgram-core
           python3 scripts/verify-privacy.py --strict scripts
           python3 scripts/colgram-check.py --syntax --core --all-templates
-          PYTHONPATH=scripts python3 -m unittest scripts/test_cg19_ci_speed.py scripts/test_update_upstream.py scripts/test_startup_resources.py scripts/test_ai_and_fx_patches.py scripts/test_custom_ui_contracts.py scripts/test_cg20_storage_updater_contracts.py
+          PYTHONPATH=scripts python3 -m unittest \
+            scripts/test_cg19_ci_speed.py \
+            scripts/test_update_upstream.py \
+            scripts/test_startup_resources.py \
+            scripts/test_ai_and_fx_patches.py \
+            scripts/test_custom_ui_contracts.py \
+            scripts/test_cg20_storage_updater_contracts.py \
+            scripts/test_always_on_base.py \
+            scripts/test_app_regressions.py \
+            scripts/test_bot_login_template.py \
+            scripts/test_build_packages.py \
+            scripts/test_call_socks_tunnel.py \
+            scripts/test_device_test_runner.py \
+            scripts/test_dpi_retry_budget.py \
+            scripts/test_dpi_stream_integrity.py \
+            scripts/test_extera_compat.py \
+            scripts/test_guest_proxy_probe.py \
+            scripts/test_intro_art_view.py \
+            scripts/test_mumu_contracts.py \
+            scripts/test_native_bootstrap.py \
+            scripts/test_proxy_catalog_background.py \
+            scripts/test_proxy_selection.py \
+            scripts/test_route_cancellation.py \
+            scripts/test_stability_and_overlay_contracts.py \
+            scripts/test_vpn_interface_inventory.py \
+            scripts/test_vpn_stop_lifecycle.py \
+            scripts/test_warp_regressions.py \
+            scripts/test_cg15_failover_contracts.py \
+            scripts/test_cg20_auth_qr_contracts.py \
+            scripts/test_cg20_bottombar_contracts.py \
+            scripts/test_cg20_proxy_vpn_contracts.py \
+            scripts/test_cg22_unified_contracts.py \
+            scripts/test_cg23_vpn_proxy_contracts.py \
+            scripts/test_cg24_def_mail_contracts.py \
+            scripts/test_cg24_notifications_contracts.py \
+            scripts/test_cg24_sync_auth_contracts.py \
+            scripts/test_cg24_ui_bar_contracts.py \
+            scripts/test_theme_repairs.py \
+            scripts/test_ui_premium_contracts.py
 
       - name: Run Host JVM Verification
         run: |

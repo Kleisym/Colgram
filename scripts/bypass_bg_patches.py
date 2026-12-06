@@ -5,11 +5,13 @@ import os
 import re
 
 
-def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str) -> None:
+def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str, superseded_marker: str = "") -> None:
     """Apply an idempotent EOL-normalized patch matching whichever anchor state the target file holds."""
     if os.path.exists(filepath):
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             norm = f.read().replace("\r\n", "\n")
+        if superseded_marker and superseded_marker in norm:
+            return
         if replacement.replace("\r\n", "\n").strip() in norm:
             eol_patch_fn(filepath, replacement, replacement, desc)
             return
@@ -745,6 +747,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 || object instanceof TLRPC.TL_messages_getBotCallbackAnswer;
     }""",
         "ConnectionsManager.java remove heavy media and upload RPCs from colgramIsInstantSendRequest",
+        superseded_marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory;",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1737,8 +1740,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         processLoadedMessages(new TLRPC.TL_messages_messages(), 0, dialogId, mergeDialogId, count, max_id, offset_date, false, classGuid, first_unread, last_message_id, unread_count, last_date, load_type, true, mode, threadMessageId, loadIndex, queryFromServer, mentionsCount, processMessages, isTopic, null);
                     }
                 });""",
-        ],
-        """            } else if (mode == ChatActivity.MODE_SCHEDULED) {
+            """            } else if (mode == ChatActivity.MODE_SCHEDULED) {
                 final TLRPC.TL_messages_getScheduledHistory req = new TLRPC.TL_messages_getScheduledHistory();
                 req.peer = getInputPeer(dialogId);
                 req.hash = hash;
@@ -1768,7 +1770,38 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         }
                     }
                 });""",
-        "MessagesController.java gate MODE_SCHEDULED empty isEnd on BOT_METHOD_INVALID",
+        ],
+        """            } else if (mode == ChatActivity.MODE_SCHEDULED) {
+                final TLRPC.TL_messages_getScheduledHistory req = new TLRPC.TL_messages_getScheduledHistory();
+                req.peer = getInputPeer(dialogId);
+                req.hash = hash;
+                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {
+                    if (response != null) {
+                        TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
+                        if (res instanceof TLRPC.TL_messages_messagesNotModified) {
+                            return;
+                        }
+                        int mid = max_id;
+                        if (offset_date != 0 && !res.messages.isEmpty()) {
+                            mid = res.messages.get(res.messages.size() - 1).id;
+                            for (int a = res.messages.size() - 1; a >= 0; a--) {
+                                TLRPC.Message message = res.messages.get(a);
+                                if (message.date > offset_date) {
+                                    mid = message.id;
+                                    break;
+                                }
+                            }
+                        }
+                        processLoadedMessages(res, res.messages.size(), dialogId, mergeDialogId, count, mid, offset_date, false, classGuid, first_unread, last_message_id, unread_count, last_date, load_type, false, mode, threadMessageId, loadIndex, queryFromServer, mentionsCount, processMessages, isTopic, null);
+                    } else if (error != null) {
+                        if ("BOT_METHOD_INVALID".equals(error.text) || "CHAT_ADMIN_REQUIRED".equals(error.text) || "CHANNEL_PRIVATE".equals(error.text) || "PEER_ID_INVALID".equals(error.text) || count == 1) {
+                            processLoadedMessages(new TLRPC.TL_messages_messages(), 0, dialogId, mergeDialogId, count, max_id, offset_date, false, classGuid, first_unread, last_message_id, unread_count, last_date, load_type, true, mode, threadMessageId, loadIndex, queryFromServer, mentionsCount, processMessages, isTopic, null);
+                        } else {
+                            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));
+                        }
+                    }
+                });""",
+        "MessagesController.java gate MODE_SCHEDULED empty isEnd on BOT_METHOD_INVALID and non-admin/probe errors",
     )
 
     # 5. MediaDataController.java: keep fallback reactions in-memory only, retry with bounded backoff, guard SQLite & preloads.
@@ -3040,6 +3073,79 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                             }, 350);
                         }""",
         "ChatActivity.java defer loadChannelParticipants by 350ms",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        chat_act,
+        [
+            """        } else if (id == NotificationCenter.loadingMessagesFailed) {
+            if ((Integer) args[0] == classGuid) {
+                if (args.length > 2 && args[2] instanceof TLRPC.TL_error) {
+                    TLRPC.TL_error e = (TLRPC.TL_error) args[2];
+                    if ("FROZEN_METHOD_INVALID".equals(e.text)) {
+                        finishFragment();
+                        AccountFrozenAlert.show(currentAccount);
+                        return;
+                    }
+                }
+                waitingForLoad.clear();
+                loading = false;
+                firstLoading = false;
+                endReached[0] = endReached[1] = true;
+                forwardEndReached[0] = forwardEndReached[1] = true;
+                showProgressView(false);
+                checkDispatchHideSkeletons(true);
+                if (chatListView != null) {
+                    createEmptyView(false);
+                    chatListView.setEmptyView(emptyViewContainer);
+                }
+                if (chatAdapter != null) {
+                    chatAdapter.notifyDataSetChanged(true);
+                }
+                resumeDelayedFragmentAnimation();
+            }"""
+        ],
+        """        } else if (id == NotificationCenter.loadingMessagesFailed) {
+            if ((Integer) args[0] == classGuid) {
+                if (args.length > 2 && args[2] instanceof TLRPC.TL_error) {
+                    TLRPC.TL_error e = (TLRPC.TL_error) args[2];
+                    if ("FROZEN_METHOD_INVALID".equals(e.text)) {
+                        finishFragment();
+                        AccountFrozenAlert.show(currentAccount);
+                        return;
+                    }
+                }
+                Object failedReq = args.length > 1 ? args[1] : null;
+                if ((failedReq instanceof TLRPC.TL_messages_getScheduledHistory && chatMode != MODE_SCHEDULED)
+                        || (failedReq instanceof TLRPC.TL_messages_getQuickReplyMessages && chatMode != MODE_QUICK_REPLIES)
+                        || (failedReq instanceof org.telegram.tgnet.tl.TL_ephemeral.TL_getWelcomeMessages && chatMode != MODE_WELCOME_MESSAGES)) {
+                    return;
+                }
+                if (!messages.isEmpty()) {
+                    loading = false;
+                    firstLoading = false;
+                    showProgressView(false);
+                    checkDispatchHideSkeletons(true);
+                    resumeDelayedFragmentAnimation();
+                    return;
+                }
+                waitingForLoad.clear();
+                loading = false;
+                firstLoading = false;
+                endReached[0] = endReached[1] = true;
+                forwardEndReached[0] = forwardEndReached[1] = true;
+                showProgressView(false);
+                checkDispatchHideSkeletons(true);
+                if (chatListView != null) {
+                    createEmptyView(false);
+                    chatListView.setEmptyView(emptyViewContainer);
+                }
+                if (chatAdapter != null) {
+                    chatAdapter.notifyDataSetChanged(true);
+                }
+                resumeDelayedFragmentAnimation();
+            }""",
+        "ChatActivity.java guard loadingMessagesFailed against secondary mode probes and non-empty chats",
     )
     _patch_eol_variants(
         eol_patch_fn,

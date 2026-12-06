@@ -870,14 +870,52 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                     }
                     ColgramColemailerEngine.ScheduleSpec spec = ColgramColemailerEngine.parseSchedule(schedEt.getText().toString());
                     ColgramColemailerEngine.ParsedPost parsed = ColgramColemailerEngine.extractButtonsFromPost(rawPayload);
-                    ColgramColemailerEngine.BroadcastCampaign camp = new ColgramColemailerEngine.BroadcastCampaign(
-                            name, parsed.body, spec.mode, spec.intervalSec, spec.counterThreshold, folderEt.getText().toString().trim());
-                    camp.ownerAccount = currentAccount;
-                    camp.disablePreview = noPreviewCb.isChecked();
-                    camp.buttons.addAll(parsed.buttons);
-                    if (existing != null) {
-                        camp.enabled = existing.enabled;
-                        camp.targetChats.addAll(existing.targetChats);
+                    String folderInput = folderEt.getText().toString().trim();
+                    ColgramColemailerEngine.BroadcastCampaign camp;
+                    if (existing != null && name.equals(existing.name)) {
+                        camp = existing;
+                        camp.text = parsed.body == null ? "" : parsed.body;
+                        camp.mode = spec.mode;
+                        camp.intervalSec = spec.intervalSec;
+                        camp.counterThreshold = spec.counterThreshold;
+                        camp.folderName = folderInput;
+                        if (!folderInput.isEmpty()) {
+                            camp.folderNames.add(folderInput);
+                        }
+                        camp.ownerAccount = currentAccount;
+                        camp.disablePreview = noPreviewCb.isChecked();
+                        camp.buttons.clear();
+                        camp.buttons.addAll(parsed.buttons);
+                    } else {
+                        camp = new ColgramColemailerEngine.BroadcastCampaign(
+                                name, parsed.body, spec.mode, spec.intervalSec, spec.counterThreshold, folderInput);
+                        camp.ownerAccount = currentAccount;
+                        camp.disablePreview = noPreviewCb.isChecked();
+                        camp.buttons.addAll(parsed.buttons);
+                        if (existing != null) {
+                            camp.enabled = existing.enabled;
+                            camp.targetChats.addAll(existing.targetChats);
+                            camp.chatCounters.putAll(existing.chatCounters);
+                            camp.chatCounterUpdatedAt.putAll(existing.chatCounterUpdatedAt);
+                            camp.chatLastSentAt.putAll(existing.chatLastSentAt);
+                            camp.sentCount = existing.sentCount;
+                            camp.failedCount = existing.failedCount;
+                            camp.lastError = existing.lastError;
+                            camp.folderIds.addAll(existing.folderIds);
+                            camp.folderNames.addAll(existing.folderNames);
+                            if (!folderInput.isEmpty()) {
+                                camp.folderNames.add(folderInput);
+                            }
+                            camp.includeChatIds.addAll(existing.includeChatIds);
+                            camp.excludeChatIds.addAll(existing.excludeChatIds);
+                            camp.filterFlags = existing.filterFlags;
+                            camp.minDelaySec = existing.minDelaySec;
+                            camp.maxDelaySec = existing.maxDelaySec;
+                            camp.batchSize = existing.batchSize;
+                            camp.batchPauseSec = existing.batchPauseSec;
+                            camp.repeatIntervalMin = existing.repeatIntervalMin;
+                            camp.mediaPath = existing.mediaPath;
+                        }
                     }
                     ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
                     engine.addOrUpdateCampaign(camp);

@@ -99,9 +99,16 @@ public class ColgramAiActivity extends BaseFragment {
     private int resetCustomRow;
     private int footerShadowRow;
 
+    private volatile boolean destroyed = false;
+    private final Runnable refreshCoreCardRunnable1 = () -> {
+        if (!destroyed) refreshRow(coreCardRow);
+    };
+    private final Runnable refreshCoreCardRunnable2 = () -> {
+        if (!destroyed) refreshRow(coreCardRow);
+    };
     private boolean lastObservedDownloading = false;
     private final ColgramAiModelManager.DownloadObserver downloadObserver = state -> AndroidUtilities.runOnUIThread(() -> {
-        if (listView == null || adapter == null) return;
+        if (destroyed || listView == null || adapter == null) return;
         boolean flippedToDone = lastObservedDownloading && !state.active;
         lastObservedDownloading = state.active;
         if (flippedToDone) {
@@ -113,6 +120,7 @@ public class ColgramAiActivity extends BaseFragment {
     @Override
     public boolean onFragmentCreate() {
         super.onFragmentCreate();
+        destroyed = false;
         updateRows();
         ColgramAiModelManager.addDownloadObserver(downloadObserver);
         return true;
@@ -120,6 +128,10 @@ public class ColgramAiActivity extends BaseFragment {
 
     @Override
     public void onFragmentDestroy() {
+        destroyed = true;
+        AndroidUtilities.cancelRunOnUIThread(refreshCoreCardRunnable1);
+        AndroidUtilities.cancelRunOnUIThread(refreshCoreCardRunnable2);
+        ColgramAiChatBridge.cancelPendingUiRunnables();
         ColgramAiModelManager.removeDownloadObserver(downloadObserver);
         super.onFragmentDestroy();
     }
@@ -922,9 +934,10 @@ public class ColgramAiActivity extends BaseFragment {
             tv.setSingleLine(true);
             tv.setEllipsize(TextUtils.TruncateAt.END);
             tv.setPadding(dp(12), 0, dp(12), 0);
-            tv.setTextColor(primary ? Color.WHITE : 0xFFE2E8F0);
+            ColgramAeroStyler.Palette initPal = ColgramAeroStyler.Palette.resolve();
+            tv.setTextColor(primary ? initPal.onAccentPrimary : 0xFFE2E8F0);
             if (primary) {
-                ColgramMenuChrome.attachTactileFeedback(tv, 12, ColgramMenuChrome.COLOR_CRIMSON, 0, 0x33FFFFFF);
+                ColgramMenuChrome.attachTactileFeedback(tv, 12, initPal.accentPrimary, 0, 0x33FFFFFF);
             } else {
                 ColgramMenuChrome.attachTactileFeedback(tv, 12, 0x1CE11D48, 0x44E11D48, 0x26E11D48);
             }
@@ -946,6 +959,7 @@ public class ColgramAiActivity extends BaseFragment {
 
             if (!hasStyledButtons || lastBtnDark != dark || lastBtnAccent != pal.accentPrimary || lastBtnCrimson != pal.semanticCrimson) {
                 ColgramMenuChrome.attachTactileFeedback(primaryBtn, 12, pal.accentPrimary, 0, 0x33FFFFFF);
+                primaryBtn.setTextColor(pal.onAccentPrimary);
                 ColgramMenuChrome.attachTactileFeedback(secondaryBtn, 12,
                         dark ? 0x26F43F5E : 0x14E11D48,
                         dark ? 0x55FB7185 : 0x44E11D48,
@@ -1013,8 +1027,10 @@ public class ColgramAiActivity extends BaseFragment {
                         ColgramAiEngine.getInstance().unloadModelAsync();
                         ColgramUiKit.showNotice(ctx, R.drawable.msg_bot, "Koliti переведена в сон — память освобождена", false);
                         refreshRow(coreCardRow);
-                        AndroidUtilities.runOnUIThread(() -> refreshRow(coreCardRow), 180L);
-                        AndroidUtilities.runOnUIThread(() -> refreshRow(coreCardRow), 450L);
+                        AndroidUtilities.cancelRunOnUIThread(refreshCoreCardRunnable1);
+                        AndroidUtilities.cancelRunOnUIThread(refreshCoreCardRunnable2);
+                        AndroidUtilities.runOnUIThread(refreshCoreCardRunnable1, 180L);
+                        AndroidUtilities.runOnUIThread(refreshCoreCardRunnable2, 450L);
                     } else {
                         ColgramAiSheet.show(ColgramAiActivity.this, null, null);
                     }

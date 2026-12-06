@@ -32,7 +32,32 @@ public class ColgramConfig {
     private static final String KEY_GHOST_READ = "ghost_read_receipts";
     private static final String KEY_GHOST_TYPING = "ghost_typing_indicator";
     private static final String KEY_GHOST_ONLINE = "ghost_offline_mode";
+    private static final String KEY_ALWAYS_ONLINE = "always_online_mode";
     private static final String KEY_BYPASS_FLAG_SECURE = "bypass_flag_secure";
+
+    // Contact Sync & Per-User Muted DM Anti-Delete
+    private static final String KEY_CONTACT_SYNC_OPT_IN = "contact_sync_opt_in";
+    private static final String KEY_KEEP_DELETED_MUTED_DM_PREFIX = "keep_del_muted_dm_";
+    private static final String KEY_COLEMAILER_COMMANDS = "colemailer_commands_enabled";
+    private static final String KEY_DEFENDER_BG_HEAL = "defender_bg_heal_enabled";
+    private static final String KEY_MAX_ANON_PREV_SAVED = "max_anon_prev_saved";
+    private static final String KEY_MAX_ANON_PREV_GHOST_READ = "max_anon_prev_ghost_read";
+    private static final String KEY_MAX_ANON_PREV_GHOST_TYPING = "max_anon_prev_ghost_typing";
+    private static final String KEY_MAX_ANON_PREV_GHOST_ONLINE = "max_anon_prev_ghost_online";
+    private static final String KEY_MAX_ANON_PREV_STEALTH_STORIES = "max_anon_prev_stealth_stories";
+    private static final String KEY_MAX_ANON_PREV_ALWAYS_ONLINE = "max_anon_prev_always_online";
+    private static final String KEY_MAX_ANON_PREV_BYPASS_FLAG_SECURE = "max_anon_prev_bypass_flag_secure";
+    private static final String KEY_MAX_ANON_PREV_HIDE_SCREENSHOT_NOTIFY = "max_anon_prev_hide_screenshot_notify";
+    private static final String KEY_MAX_ANON_PREV_CLOAK_ENABLED = "max_anon_prev_cloak_enabled";
+    private static final String KEY_MAX_ANON_PREV_AUTO_HIDE_PHONE = "max_anon_prev_auto_hide_phone";
+    private static final String KEY_MAX_ANON_PREV_HIDE_PHONE_LOCAL = "max_anon_prev_hide_phone_local";
+    private static final String KEY_MAX_ANON_PREV_STRICT_PROXY_SECURITY = "max_anon_prev_strict_proxy_security";
+    private static final String KEY_MAX_ANON_PREV_DOH_ENABLED = "max_anon_prev_doh_enabled";
+    private static final String KEY_MAX_ANON_PREV_AUTO_PROXY = "max_anon_prev_auto_proxy";
+    private static final String KEY_MAX_ANON_PREV_FORWARD_NO_QUOTE = "max_anon_prev_forward_no_quote";
+    private static final String KEY_MAX_ANON_PREV_CONFIRM_CALLS = "max_anon_prev_confirm_calls";
+    private static final String KEY_MAX_ANON_PREV_CONFIRM_LINKS = "max_anon_prev_confirm_links";
+    private static final String KEY_OBSERVED_LAST_SEEN = "observed_last_seen";
 
     // Storage Sandbox
     private static final String KEY_SANDBOX_STORAGE_ENABLED = "sandbox_storage_enabled";
@@ -96,7 +121,29 @@ public class ColgramConfig {
     private static volatile boolean ghostReadEnabled = false;
     private static volatile boolean ghostTypingEnabled = false;
     private static volatile boolean ghostOnlineEnabled = false;
+    private static volatile boolean alwaysOnlineEnabled = false;
+    private static volatile boolean observedLastSeenEnabled = true;
+    private static volatile boolean maxAnonPrevSavedMem = false;
+    private static volatile boolean maxAnonPrevGhostReadMem = false;
+    private static volatile boolean maxAnonPrevGhostTypingMem = false;
+    private static volatile boolean maxAnonPrevGhostOnlineMem = false;
+    private static volatile boolean maxAnonPrevAlwaysOnlineMem = false;
+    private static volatile boolean maxAnonPrevStealthStoriesMem = false;
+    private static volatile boolean maxAnonPrevBypassFlagSecureMem = true;
+    private static volatile boolean maxAnonPrevHideScreenshotNotifyMem = true;
+    private static volatile boolean maxAnonPrevCloakEnabledMem = true;
+    private static volatile boolean maxAnonPrevAutoHidePhoneMem = false;
+    private static volatile boolean maxAnonPrevHidePhoneLocalMem = false;
+    private static volatile boolean maxAnonPrevStrictProxySecurityMem = true;
+    private static volatile boolean maxAnonPrevDohEnabledMem = true;
+    private static volatile boolean maxAnonPrevAutoProxyMem = false;
+    private static volatile boolean maxAnonPrevForwardNoQuoteMem = false;
+    private static volatile boolean maxAnonPrevConfirmCallsMem = false;
+    private static volatile boolean maxAnonPrevConfirmLinksMem = false;
     private static volatile boolean bypassFlagSecureEnabled = true;
+    private static volatile boolean contactSyncOptInEnabled = false;
+    private static volatile boolean colemailerCommandsEnabled = false;
+    private static volatile boolean defenderBackgroundHealEnabled = true;
     private static volatile boolean autoHidePhoneEnabled = false;
     private static volatile boolean sandboxStorageEnabled = true;
     private static volatile String customStorageDir = DEFAULT_STORAGE_FOLDER;
@@ -186,6 +233,8 @@ public class ColgramConfig {
     private static final java.util.concurrent.ConcurrentHashMap<Long, String> chatVideoWallpapersCache =
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ConcurrentHashMap<Long, String> chatImageWallpapersCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Long, Boolean> keepDeletedMutedDmCache =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     private static volatile Object prefChangeListener;
@@ -401,6 +450,26 @@ public class ColgramConfig {
             autoHidePhoneEnabled = false;
             stealthStoriesEnabled = false;
             maxAnonymityEnabled = false;
+            antiDeleteEnabled = true;
+            ghostReadEnabled = false;
+            ghostTypingEnabled = false;
+            ghostOnlineEnabled = false;
+            alwaysOnlineEnabled = false;
+            observedLastSeenEnabled = true;
+            maxAnonPrevSavedMem = false;
+            bypassFlagSecureEnabled = true;
+            hideScreenshotNotifyEnabled = true;
+            hidePhoneLocalEnabled = false;
+            strictProxySecurityEnabled = true;
+            dohEnabled = true;
+            autoProxyEnabled = false;
+            forwardNoQuoteEnabled = false;
+            confirmCallsEnabled = false;
+            confirmLinksEnabled = false;
+            contactSyncOptInEnabled = false;
+            colemailerCommandsEnabled = false;
+            defenderBackgroundHealEnabled = true;
+            keepDeletedMutedDmCache.clear();
             botTokenPrefill = DEFAULT_BOT_TOKEN;
             helperBotToken = "";
             unlimitedMemoryConfigured = false;
@@ -431,7 +500,12 @@ public class ColgramConfig {
         ghostReadEnabled = p.getBoolean(KEY_GHOST_READ, false);
         ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false);
         ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false);
+        alwaysOnlineEnabled = !ghostOnlineEnabled && p.getBoolean(KEY_ALWAYS_ONLINE, false);
+        observedLastSeenEnabled = p.getBoolean(KEY_OBSERVED_LAST_SEEN, true);
         bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true);
+        contactSyncOptInEnabled = p.getBoolean(KEY_CONTACT_SYNC_OPT_IN, false);
+        colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, false);
+        defenderBackgroundHealEnabled = p.getBoolean(KEY_DEFENDER_BG_HEAL, true);
         autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false);
         sandboxStorageEnabled = p.getBoolean(KEY_SANDBOX_STORAGE_ENABLED, true);
         customStorageDir = p.getString(KEY_CUSTOM_STORAGE_DIR, DEFAULT_STORAGE_FOLDER);
@@ -514,6 +588,23 @@ public class ColgramConfig {
         miniAppPipPosCache.clear();
         chatVideoWallpapersCache.clear();
         chatImageWallpapersCache.clear();
+        keepDeletedMutedDmCache.clear();
+        try {
+            java.util.Map<String, ?> all = p.getAll();
+            if (all != null) {
+                for (java.util.Map.Entry<String, ?> entry : all.entrySet()) {
+                    String k = entry.getKey();
+                    if (k != null && k.startsWith(KEY_KEEP_DELETED_MUTED_DM_PREFIX) && entry.getValue() instanceof Boolean) {
+                        try {
+                            long did = Long.parseLong(k.substring(KEY_KEEP_DELETED_MUTED_DM_PREFIX.length()));
+                            if (did > 0L) {
+                                keepDeletedMutedDmCache.put(did, (Boolean) entry.getValue());
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void updateCachedKey(SharedPreferences p, String key) {
@@ -535,7 +626,19 @@ public class ColgramConfig {
             case KEY_PRESERVE_MEDIA: preserveMediaEnabled = p.getBoolean(KEY_PRESERVE_MEDIA, true); break;
             case KEY_GHOST_READ: ghostReadEnabled = p.getBoolean(KEY_GHOST_READ, false); break;
             case KEY_GHOST_TYPING: ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false); break;
-            case KEY_GHOST_ONLINE: ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false); break;
+            case KEY_GHOST_ONLINE:
+                ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false);
+                if (ghostOnlineEnabled) alwaysOnlineEnabled = false;
+                break;
+            case KEY_ALWAYS_ONLINE:
+                alwaysOnlineEnabled = !ghostOnlineEnabled && p.getBoolean(KEY_ALWAYS_ONLINE, false);
+                break;
+            case KEY_OBSERVED_LAST_SEEN:
+                observedLastSeenEnabled = p.getBoolean(KEY_OBSERVED_LAST_SEEN, true);
+                break;
+            case KEY_CONTACT_SYNC_OPT_IN: contactSyncOptInEnabled = p.getBoolean(KEY_CONTACT_SYNC_OPT_IN, false); break;
+            case KEY_COLEMAILER_COMMANDS: colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, false); break;
+            case KEY_DEFENDER_BG_HEAL: defenderBackgroundHealEnabled = p.getBoolean(KEY_DEFENDER_BG_HEAL, true); break;
             case KEY_BYPASS_FLAG_SECURE: bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true); break;
             case KEY_AUTO_HIDE_PHONE: autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false); break;
             case KEY_SANDBOX_STORAGE_ENABLED: sandboxStorageEnabled = p.getBoolean(KEY_SANDBOX_STORAGE_ENABLED, true); break;
@@ -645,6 +748,13 @@ public class ColgramConfig {
                     try {
                         long dialogId = Long.parseLong(key.substring("colgram_img_wp_".length()));
                         chatImageWallpapersCache.put(dialogId, p.getString(key, ""));
+                    } catch (NumberFormatException ignored) {}
+                } else if (key.startsWith(KEY_KEEP_DELETED_MUTED_DM_PREFIX)) {
+                    try {
+                        long dialogId = Long.parseLong(key.substring(KEY_KEEP_DELETED_MUTED_DM_PREFIX.length()));
+                        if (dialogId > 0L) {
+                            keepDeletedMutedDmCache.put(dialogId, p.getBoolean(key, true));
+                        }
                     } catch (NumberFormatException ignored) {}
                 }
                 break;
@@ -778,9 +888,36 @@ public class ColgramConfig {
     }
 
     public static void setAntiDeleteEnabled(boolean enabled) {
+        antiDeleteEnabled = enabled;
         if (prefs != null) {
-            antiDeleteEnabled = enabled;
             prefs.edit().putBoolean(KEY_ANTI_DELETE_ENABLED, enabled).apply();
+        }
+    }
+
+    public static boolean isKeepDeletedForMutedDm(long dialogId) {
+        if (dialogId <= 0L) {
+            return true;
+        }
+        Boolean cached = keepDeletedMutedDmCache.get(dialogId);
+        if (cached != null) {
+            return cached;
+        }
+        SharedPreferences p = prefs;
+        if (p == null) {
+            return true;
+        }
+        boolean val = p.getBoolean(KEY_KEEP_DELETED_MUTED_DM_PREFIX + dialogId, true);
+        keepDeletedMutedDmCache.put(dialogId, val);
+        return val;
+    }
+
+    public static void setKeepDeletedForMutedDm(long dialogId, boolean keep) {
+        if (dialogId <= 0L) {
+            return;
+        }
+        keepDeletedMutedDmCache.put(dialogId, keep);
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_KEEP_DELETED_MUTED_DM_PREFIX + dialogId, keep).apply();
         }
     }
 
@@ -853,14 +990,14 @@ public class ColgramConfig {
         }
     }
 
-    // --- Ghost Mode ---
+    // --- Ghost Mode & Presence ---
     public static boolean isGhostReadEnabled() {
         return ghostReadEnabled;
     }
 
     public static void setGhostReadEnabled(boolean enabled) {
+        ghostReadEnabled = enabled;
         if (prefs != null) {
-            ghostReadEnabled = enabled;
             prefs.edit().putBoolean(KEY_GHOST_READ, enabled).apply();
         }
     }
@@ -870,8 +1007,8 @@ public class ColgramConfig {
     }
 
     public static void setGhostTypingEnabled(boolean enabled) {
+        ghostTypingEnabled = enabled;
         if (prefs != null) {
-            ghostTypingEnabled = enabled;
             prefs.edit().putBoolean(KEY_GHOST_TYPING, enabled).apply();
         }
     }
@@ -881,9 +1018,67 @@ public class ColgramConfig {
     }
 
     public static void setGhostOnlineEnabled(boolean enabled) {
+        ghostOnlineEnabled = enabled;
+        if (enabled) {
+            alwaysOnlineEnabled = false;
+        }
         if (prefs != null) {
-            ghostOnlineEnabled = enabled;
-            prefs.edit().putBoolean(KEY_GHOST_ONLINE, enabled).apply();
+            SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_GHOST_ONLINE, enabled);
+            if (enabled) {
+                ed.putBoolean(KEY_ALWAYS_ONLINE, false);
+            }
+            ed.apply();
+        }
+    }
+
+    public static boolean isAlwaysOnlineEnabled() {
+        return alwaysOnlineEnabled && !ghostOnlineEnabled;
+    }
+
+    public static void setAlwaysOnlineEnabled(boolean enabled) {
+        alwaysOnlineEnabled = enabled;
+        if (enabled) {
+            ghostOnlineEnabled = false;
+        }
+        if (prefs != null) {
+            SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_ALWAYS_ONLINE, enabled);
+            if (enabled) {
+                ed.putBoolean(KEY_GHOST_ONLINE, false);
+            }
+            ed.apply();
+        }
+    }
+
+    public static boolean isContactSyncOptInEnabled() {
+        return contactSyncOptInEnabled;
+    }
+
+    public static void setContactSyncOptInEnabled(boolean enabled) {
+        contactSyncOptInEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_CONTACT_SYNC_OPT_IN, enabled).apply();
+        }
+    }
+
+    public static boolean isColemailerCommandsEnabled() {
+        return colemailerCommandsEnabled;
+    }
+
+    public static void setColemailerCommandsEnabled(boolean enabled) {
+        colemailerCommandsEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_COLEMAILER_COMMANDS, enabled).apply();
+        }
+    }
+
+    public static boolean isDefenderBackgroundHealEnabled() {
+        return defenderBackgroundHealEnabled;
+    }
+
+    public static void setDefenderBackgroundHealEnabled(boolean enabled) {
+        defenderBackgroundHealEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_DEFENDER_BG_HEAL, enabled).apply();
         }
     }
 
@@ -1486,14 +1681,49 @@ public class ColgramConfig {
 
     /** Apply or clear the one-tap maximum anonymity preset across ghost mode, stealth, cloaking, and proxy hardening. */
     public static void setMaxAnonymityEnabled(boolean enabled) {
-        if (prefs == null) return;
+        boolean prevMaxAnon = maxAnonymityEnabled;
         maxAnonymityEnabled = enabled;
-        SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_MAX_ANONYMITY, enabled);
         if (enabled) {
+            boolean prevRead = ghostReadEnabled;
+            boolean prevTyping = ghostTypingEnabled;
+            boolean prevOnline = ghostOnlineEnabled;
+            boolean prevStealth = stealthStoriesEnabled;
+            boolean prevAlwaysOnline = alwaysOnlineEnabled;
+            boolean prevBypassFlagSecure = bypassFlagSecureEnabled;
+            boolean prevHideScreenshotNotify = hideScreenshotNotifyEnabled;
+            boolean prevCloak = cloakEnabled;
+            boolean prevAutoHidePhone = autoHidePhoneEnabled;
+            boolean prevHidePhoneLocal = hidePhoneLocalEnabled;
+            boolean prevStrictProxy = strictProxySecurityEnabled;
+            boolean prevDoh = dohEnabled;
+            boolean prevAutoProxy = autoProxyEnabled;
+            boolean prevForwardNoQuote = forwardNoQuoteEnabled;
+            boolean prevConfirmCalls = confirmCallsEnabled;
+            boolean prevConfirmLinks = confirmLinksEnabled;
             boolean cloakChanged = !cloakEnabled;
+            if (!prevMaxAnon) {
+                maxAnonPrevSavedMem = true;
+                maxAnonPrevGhostReadMem = prevRead;
+                maxAnonPrevGhostTypingMem = prevTyping;
+                maxAnonPrevGhostOnlineMem = prevOnline;
+                maxAnonPrevAlwaysOnlineMem = prevAlwaysOnline;
+                maxAnonPrevStealthStoriesMem = prevStealth;
+                maxAnonPrevBypassFlagSecureMem = prevBypassFlagSecure;
+                maxAnonPrevHideScreenshotNotifyMem = prevHideScreenshotNotify;
+                maxAnonPrevCloakEnabledMem = prevCloak;
+                maxAnonPrevAutoHidePhoneMem = prevAutoHidePhone;
+                maxAnonPrevHidePhoneLocalMem = prevHidePhoneLocal;
+                maxAnonPrevStrictProxySecurityMem = prevStrictProxy;
+                maxAnonPrevDohEnabledMem = prevDoh;
+                maxAnonPrevAutoProxyMem = prevAutoProxy;
+                maxAnonPrevForwardNoQuoteMem = prevForwardNoQuote;
+                maxAnonPrevConfirmCallsMem = prevConfirmCalls;
+                maxAnonPrevConfirmLinksMem = prevConfirmLinks;
+            }
             ghostReadEnabled = true;
             ghostTypingEnabled = true;
             ghostOnlineEnabled = true;
+            alwaysOnlineEnabled = false;
             stealthStoriesEnabled = true;
             bypassFlagSecureEnabled = true;
             hideScreenshotNotifyEnabled = true;
@@ -1506,28 +1736,170 @@ public class ColgramConfig {
             forwardNoQuoteEnabled = true;
             confirmCallsEnabled = true;
             confirmLinksEnabled = true;
-            ed.putBoolean(KEY_GHOST_READ, true)
-                    .putBoolean(KEY_GHOST_TYPING, true)
-                    .putBoolean(KEY_GHOST_ONLINE, true)
-                    .putBoolean(KEY_STEALTH_STORIES, true)
-                    .putBoolean(KEY_BYPASS_FLAG_SECURE, true)
-                    .putBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, true)
-                    .putBoolean(KEY_CLOAK_ENABLED, true)
-                    .putBoolean(KEY_AUTO_HIDE_PHONE, true)
-                    .putBoolean(KEY_HIDE_PHONE_LOCAL, true)
-                    .putBoolean(KEY_STRICT_PROXY_SECURITY, true)
-                    .putBoolean(KEY_DOH_ENABLED, true)
-                    .putBoolean(KEY_AUTO_PROXY, false)
-                    .putBoolean(KEY_FORWARD_NO_QUOTE, true)
-                    .putBoolean(KEY_CONFIRM_CALLS, true)
-                    .putBoolean(KEY_CONFIRM_LINKS, true);
-            if (cloakChanged) {
-                int next = nextCloakInitVersionBump();
-                cloakInitVersionBump = next;
-                ed.putInt(KEY_CLOAK_INIT_BUMP, next);
+            if (cloakChanged && prefs == null) {
+                cloakInitVersionBump = nextCloakInitVersionBump();
+            }
+            if (prefs != null) {
+                SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_MAX_ANONYMITY, true);
+                if (!prevMaxAnon) {
+                    ed.putBoolean(KEY_MAX_ANON_PREV_SAVED, true)
+                            .putBoolean(KEY_MAX_ANON_PREV_GHOST_READ, prevRead)
+                            .putBoolean(KEY_MAX_ANON_PREV_GHOST_TYPING, prevTyping)
+                            .putBoolean(KEY_MAX_ANON_PREV_GHOST_ONLINE, prevOnline)
+                            .putBoolean(KEY_MAX_ANON_PREV_STEALTH_STORIES, prevStealth)
+                            .putBoolean(KEY_MAX_ANON_PREV_ALWAYS_ONLINE, prevAlwaysOnline)
+                            .putBoolean(KEY_MAX_ANON_PREV_BYPASS_FLAG_SECURE, prevBypassFlagSecure)
+                            .putBoolean(KEY_MAX_ANON_PREV_HIDE_SCREENSHOT_NOTIFY, prevHideScreenshotNotify)
+                            .putBoolean(KEY_MAX_ANON_PREV_CLOAK_ENABLED, prevCloak)
+                            .putBoolean(KEY_MAX_ANON_PREV_AUTO_HIDE_PHONE, prevAutoHidePhone)
+                            .putBoolean(KEY_MAX_ANON_PREV_HIDE_PHONE_LOCAL, prevHidePhoneLocal)
+                            .putBoolean(KEY_MAX_ANON_PREV_STRICT_PROXY_SECURITY, prevStrictProxy)
+                            .putBoolean(KEY_MAX_ANON_PREV_DOH_ENABLED, prevDoh)
+                            .putBoolean(KEY_MAX_ANON_PREV_AUTO_PROXY, prevAutoProxy)
+                            .putBoolean(KEY_MAX_ANON_PREV_FORWARD_NO_QUOTE, prevForwardNoQuote)
+                            .putBoolean(KEY_MAX_ANON_PREV_CONFIRM_CALLS, prevConfirmCalls)
+                            .putBoolean(KEY_MAX_ANON_PREV_CONFIRM_LINKS, prevConfirmLinks);
+                }
+                ed.putBoolean(KEY_GHOST_READ, true)
+                        .putBoolean(KEY_GHOST_TYPING, true)
+                        .putBoolean(KEY_GHOST_ONLINE, true)
+                        .putBoolean(KEY_ALWAYS_ONLINE, false)
+                        .putBoolean(KEY_STEALTH_STORIES, true)
+                        .putBoolean(KEY_BYPASS_FLAG_SECURE, true)
+                        .putBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, true)
+                        .putBoolean(KEY_CLOAK_ENABLED, true)
+                        .putBoolean(KEY_AUTO_HIDE_PHONE, true)
+                        .putBoolean(KEY_HIDE_PHONE_LOCAL, true)
+                        .putBoolean(KEY_STRICT_PROXY_SECURITY, true)
+                        .putBoolean(KEY_DOH_ENABLED, true)
+                        .putBoolean(KEY_AUTO_PROXY, false)
+                        .putBoolean(KEY_FORWARD_NO_QUOTE, true)
+                        .putBoolean(KEY_CONFIRM_CALLS, true)
+                        .putBoolean(KEY_CONFIRM_LINKS, true);
+                if (cloakChanged) {
+                    int next = nextCloakInitVersionBump();
+                    cloakInitVersionBump = next;
+                    ed.putInt(KEY_CLOAK_INIT_BUMP, next);
+                }
+                ed.commit();
+            }
+        } else {
+            boolean restoredRead = false;
+            boolean restoredTyping = false;
+            boolean restoredOnline = false;
+            boolean restoredStealth = false;
+            boolean restoredAlwaysOnline = false;
+            boolean restoredBypassFlagSecure = true;
+            boolean restoredHideScreenshotNotify = true;
+            boolean restoredCloak = true;
+            boolean restoredAutoHidePhone = false;
+            boolean restoredHidePhoneLocal = false;
+            boolean restoredStrictProxy = true;
+            boolean restoredDoh = true;
+            boolean restoredAutoProxy = false;
+            boolean restoredForwardNoQuote = false;
+            boolean restoredConfirmCalls = false;
+            boolean restoredConfirmLinks = false;
+            if (prefs != null && prefs.getBoolean(KEY_MAX_ANON_PREV_SAVED, false)) {
+                restoredRead = prefs.getBoolean(KEY_MAX_ANON_PREV_GHOST_READ, false);
+                restoredTyping = prefs.getBoolean(KEY_MAX_ANON_PREV_GHOST_TYPING, false);
+                restoredOnline = prefs.getBoolean(KEY_MAX_ANON_PREV_GHOST_ONLINE, false);
+                restoredStealth = prefs.getBoolean(KEY_MAX_ANON_PREV_STEALTH_STORIES, false);
+                restoredAlwaysOnline = !restoredOnline && prefs.getBoolean(KEY_MAX_ANON_PREV_ALWAYS_ONLINE, false);
+                restoredBypassFlagSecure = prefs.getBoolean(KEY_MAX_ANON_PREV_BYPASS_FLAG_SECURE, true);
+                restoredHideScreenshotNotify = prefs.getBoolean(KEY_MAX_ANON_PREV_HIDE_SCREENSHOT_NOTIFY, true);
+                restoredCloak = prefs.getBoolean(KEY_MAX_ANON_PREV_CLOAK_ENABLED, true);
+                restoredAutoHidePhone = prefs.getBoolean(KEY_MAX_ANON_PREV_AUTO_HIDE_PHONE, false);
+                restoredHidePhoneLocal = prefs.getBoolean(KEY_MAX_ANON_PREV_HIDE_PHONE_LOCAL, false);
+                restoredStrictProxy = prefs.getBoolean(KEY_MAX_ANON_PREV_STRICT_PROXY_SECURITY, true);
+                restoredDoh = prefs.getBoolean(KEY_MAX_ANON_PREV_DOH_ENABLED, true);
+                restoredAutoProxy = prefs.getBoolean(KEY_MAX_ANON_PREV_AUTO_PROXY, false);
+                restoredForwardNoQuote = prefs.getBoolean(KEY_MAX_ANON_PREV_FORWARD_NO_QUOTE, false);
+                restoredConfirmCalls = prefs.getBoolean(KEY_MAX_ANON_PREV_CONFIRM_CALLS, false);
+                restoredConfirmLinks = prefs.getBoolean(KEY_MAX_ANON_PREV_CONFIRM_LINKS, false);
+            } else if (maxAnonPrevSavedMem) {
+                restoredRead = maxAnonPrevGhostReadMem;
+                restoredTyping = maxAnonPrevGhostTypingMem;
+                restoredOnline = maxAnonPrevGhostOnlineMem;
+                restoredStealth = maxAnonPrevStealthStoriesMem;
+                restoredAlwaysOnline = !restoredOnline && maxAnonPrevAlwaysOnlineMem;
+                restoredBypassFlagSecure = maxAnonPrevBypassFlagSecureMem;
+                restoredHideScreenshotNotify = maxAnonPrevHideScreenshotNotifyMem;
+                restoredCloak = maxAnonPrevCloakEnabledMem;
+                restoredAutoHidePhone = maxAnonPrevAutoHidePhoneMem;
+                restoredHidePhoneLocal = maxAnonPrevHidePhoneLocalMem;
+                restoredStrictProxy = maxAnonPrevStrictProxySecurityMem;
+                restoredDoh = maxAnonPrevDohEnabledMem;
+                restoredAutoProxy = maxAnonPrevAutoProxyMem;
+                restoredForwardNoQuote = maxAnonPrevForwardNoQuoteMem;
+                restoredConfirmCalls = maxAnonPrevConfirmCallsMem;
+                restoredConfirmLinks = maxAnonPrevConfirmLinksMem;
+            }
+            maxAnonPrevSavedMem = false;
+            boolean cloakChanged = cloakEnabled != restoredCloak;
+            ghostReadEnabled = restoredRead;
+            ghostTypingEnabled = restoredTyping;
+            ghostOnlineEnabled = restoredOnline;
+            stealthStoriesEnabled = restoredStealth;
+            alwaysOnlineEnabled = restoredAlwaysOnline;
+            bypassFlagSecureEnabled = restoredBypassFlagSecure;
+            hideScreenshotNotifyEnabled = restoredHideScreenshotNotify;
+            cloakEnabled = restoredCloak;
+            autoHidePhoneEnabled = restoredAutoHidePhone;
+            hidePhoneLocalEnabled = restoredHidePhoneLocal;
+            strictProxySecurityEnabled = restoredStrictProxy;
+            dohEnabled = restoredDoh;
+            autoProxyEnabled = restoredAutoProxy;
+            forwardNoQuoteEnabled = restoredForwardNoQuote;
+            confirmCallsEnabled = restoredConfirmCalls;
+            confirmLinksEnabled = restoredConfirmLinks;
+            if (cloakChanged && prefs == null) {
+                cloakInitVersionBump = nextCloakInitVersionBump();
+            }
+            if (prefs != null) {
+                SharedPreferences.Editor ed = prefs.edit()
+                        .putBoolean(KEY_MAX_ANONYMITY, false)
+                        .putBoolean(KEY_GHOST_READ, restoredRead)
+                        .putBoolean(KEY_GHOST_TYPING, restoredTyping)
+                        .putBoolean(KEY_GHOST_ONLINE, restoredOnline)
+                        .putBoolean(KEY_STEALTH_STORIES, restoredStealth)
+                        .putBoolean(KEY_ALWAYS_ONLINE, restoredAlwaysOnline)
+                        .putBoolean(KEY_BYPASS_FLAG_SECURE, restoredBypassFlagSecure)
+                        .putBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, restoredHideScreenshotNotify)
+                        .putBoolean(KEY_CLOAK_ENABLED, restoredCloak)
+                        .putBoolean(KEY_AUTO_HIDE_PHONE, restoredAutoHidePhone)
+                        .putBoolean(KEY_HIDE_PHONE_LOCAL, restoredHidePhoneLocal)
+                        .putBoolean(KEY_STRICT_PROXY_SECURITY, restoredStrictProxy)
+                        .putBoolean(KEY_DOH_ENABLED, restoredDoh)
+                        .putBoolean(KEY_AUTO_PROXY, restoredAutoProxy)
+                        .putBoolean(KEY_FORWARD_NO_QUOTE, restoredForwardNoQuote)
+                        .putBoolean(KEY_CONFIRM_CALLS, restoredConfirmCalls)
+                        .putBoolean(KEY_CONFIRM_LINKS, restoredConfirmLinks)
+                        .remove(KEY_MAX_ANON_PREV_SAVED)
+                        .remove(KEY_MAX_ANON_PREV_GHOST_READ)
+                        .remove(KEY_MAX_ANON_PREV_GHOST_TYPING)
+                        .remove(KEY_MAX_ANON_PREV_GHOST_ONLINE)
+                        .remove(KEY_MAX_ANON_PREV_STEALTH_STORIES)
+                        .remove(KEY_MAX_ANON_PREV_ALWAYS_ONLINE)
+                        .remove(KEY_MAX_ANON_PREV_BYPASS_FLAG_SECURE)
+                        .remove(KEY_MAX_ANON_PREV_HIDE_SCREENSHOT_NOTIFY)
+                        .remove(KEY_MAX_ANON_PREV_CLOAK_ENABLED)
+                        .remove(KEY_MAX_ANON_PREV_AUTO_HIDE_PHONE)
+                        .remove(KEY_MAX_ANON_PREV_HIDE_PHONE_LOCAL)
+                        .remove(KEY_MAX_ANON_PREV_STRICT_PROXY_SECURITY)
+                        .remove(KEY_MAX_ANON_PREV_DOH_ENABLED)
+                        .remove(KEY_MAX_ANON_PREV_AUTO_PROXY)
+                        .remove(KEY_MAX_ANON_PREV_FORWARD_NO_QUOTE)
+                        .remove(KEY_MAX_ANON_PREV_CONFIRM_CALLS)
+                        .remove(KEY_MAX_ANON_PREV_CONFIRM_LINKS);
+                if (cloakChanged) {
+                    int next = nextCloakInitVersionBump();
+                    cloakInitVersionBump = next;
+                    ed.putInt(KEY_CLOAK_INIT_BUMP, next);
+                }
+                ed.commit();
             }
         }
-        ed.commit();
     }
 
     public static boolean isSaveOneTimeMediaEnabled() {
@@ -1557,8 +1929,8 @@ public class ColgramConfig {
     }
 
     public static void setStealthStoriesEnabled(boolean enabled) {
+        stealthStoriesEnabled = enabled;
         if (prefs != null) {
-            stealthStoriesEnabled = enabled;
             prefs.edit().putBoolean(KEY_STEALTH_STORIES, enabled).apply();
         }
     }
@@ -2271,21 +2643,39 @@ public class ColgramConfig {
         prefs.edit().putString(KEY_QUICK_BAR_ITEMS, raw).apply();
     }
 
+    public static boolean isObservedLastSeenEnabled() {
+        return observedLastSeenEnabled;
+    }
+
+    public static void setObservedLastSeenEnabled(boolean enabled) {
+        observedLastSeenEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_OBSERVED_LAST_SEEN, enabled).apply();
+        }
+    }
+
     public static boolean isQuickGhostActive() {
-        return isGhostOnlineEnabled() && isGhostReadEnabled();
+        return isGhostOnlineEnabled() || isGhostReadEnabled();
     }
 
     public static void setQuickGhostMode(boolean enabled) {
-        if (prefs == null) return;
         ghostReadEnabled = enabled;
         ghostOnlineEnabled = enabled;
         ghostTypingEnabled = enabled;
         stealthStoriesEnabled = enabled;
-        prefs.edit()
-                .putBoolean(KEY_GHOST_READ, enabled)
-                .putBoolean(KEY_GHOST_ONLINE, enabled)
-                .putBoolean(KEY_GHOST_TYPING, enabled)
-                .putBoolean(KEY_STEALTH_STORIES, enabled)
-                .apply();
+        if (enabled) {
+            alwaysOnlineEnabled = false;
+        }
+        if (prefs != null) {
+            SharedPreferences.Editor ed = prefs.edit()
+                    .putBoolean(KEY_GHOST_READ, enabled)
+                    .putBoolean(KEY_GHOST_ONLINE, enabled)
+                    .putBoolean(KEY_GHOST_TYPING, enabled)
+                    .putBoolean(KEY_STEALTH_STORIES, enabled);
+            if (enabled) {
+                ed.putBoolean(KEY_ALWAYS_ONLINE, false);
+            }
+            ed.apply();
+        }
     }
 }

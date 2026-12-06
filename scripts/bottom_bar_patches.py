@@ -48,12 +48,131 @@ def _patch_eol_variants(
     raise RuntimeError(f"bottom_bar_patches: anchor missing for {label} in {filepath}")
 
 
+def _patch_glass_tab_view(repo_path: str, eol_patch_fn=None) -> None:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj",
+        "src",
+        "main",
+        "java",
+        "org",
+        "telegram",
+        "ui",
+        "Components",
+        "glass",
+        "GlassTabView.java",
+    )
+    if not os.path.isfile(path):
+        return
+
+    _patch_eol_variants(
+        path,
+        [
+            """        LINK(TabAnimationType.STATIC, R.drawable.tabs_link_24),
+        COLGRAM_BUTTONS(TabAnimationType.STATIC, R.drawable.msg_customize),
+        ARTICLE(R.raw.tab_article, R.raw.tab_article_reverse),""",
+            """        LINK(TabAnimationType.STATIC, R.drawable.tabs_link_24),
+        ARTICLE(R.raw.tab_article, R.raw.tab_article_reverse),""",
+        ],
+        """        LINK(TabAnimationType.STATIC, R.drawable.tabs_link_24),
+        COLGRAM_BUTTONS(TabAnimationType.STATIC, R.drawable.msg_customize),
+        COLGRAM_NEWS(TabAnimationType.STATIC, R.drawable.msg_channel),
+        ARTICLE(R.raw.tab_article, R.raw.tab_article_reverse),""",
+        "GlassTabView.TabAnimation add COLGRAM_NEWS static channel icon",
+        eol_patch_fn=eol_patch_fn,
+        marker="COLGRAM_NEWS(TabAnimationType.STATIC, R.drawable.msg_channel),",
+    )
+
+
 def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
     path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "MainTabsActivity.java"
     )
     if not os.path.isfile(path):
         return
+
+    norm_init, _ = _read_norm(path)
+    # 0. Native "Новости" (Channel Feed) tab constants, GlassTabView creation, and view tagging
+    if "private static final int POSITION_CONTACTS = 1;" in norm_init:
+        _patch_eol_variants(
+            path,
+            [
+                """    public static final int TABS_COUNT = 4;
+    private static final int POSITION_CHATS = 0;
+    private static final int POSITION_CONTACTS = 1;
+    private static final int POSITION_CALLS_OR_SETTINGS = 2;
+    private static final int POSITION_PROFILE = 3;
+
+    private static final int INDEX_CHATS = 0;
+    private static final int INDEX_CONTACTS = 1;
+    private static final int INDEX_SETTINGS = 2;
+    private static final int INDEX_CALLS = 3;
+    private static final int INDEX_PROFILE = 4;
+
+    private static int indexToPosition(int index) {
+        return index > 2 ? index - 1 : index;
+    }"""
+            ],
+            """    public static final int TABS_COUNT = 5;
+    private static final int POSITION_CHATS = 0;
+    private static final int POSITION_NEWS = 1;
+    private static final int POSITION_CONTACTS = 2;
+    private static final int POSITION_CALLS_OR_SETTINGS = 3;
+    private static final int POSITION_PROFILE = 4;
+
+    private static final int INDEX_CHATS = 0;
+    private static final int INDEX_NEWS = 1;
+    private static final int INDEX_CONTACTS = 2;
+    private static final int INDEX_SETTINGS = 3;
+    private static final int INDEX_CALLS = 4;
+    private static final int INDEX_PROFILE = 5;
+
+    private static int indexToPosition(int index) {
+        return index > INDEX_SETTINGS ? index - 1 : index;
+    }""",
+            "MainTabsActivity add POSITION_NEWS and INDEX_NEWS constants",
+            eol_patch_fn=eol_patch_fn,
+            marker="private static final int POSITION_NEWS = 1;",
+        )
+
+    if "tabs = new GlassTabView[5];" in norm_init:
+        _patch_eol_variants(
+            path,
+            [
+                """        tabs = new GlassTabView[5];
+        tabs[INDEX_CHATS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CHATS, R.string.MainTabsChats);
+        tabs[INDEX_CONTACTS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CONTACTS, R.string.MainTabsContacts);
+        tabs[INDEX_SETTINGS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.SETTINGS, R.string.Settings);
+        tabs[INDEX_CALLS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CALLS, R.string.MainTabsCalls);
+        tabs[INDEX_PROFILE] = GlassTabView.createAvatar(context, resourceProvider, currentAccount, R.string.MainTabsProfile);"""
+            ],
+            """        tabs = new GlassTabView[6];
+        tabs[INDEX_CHATS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CHATS, R.string.MainTabsChats);
+        tabs[INDEX_NEWS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.COLGRAM_NEWS, R.string.FilterChannels);
+        tabs[INDEX_NEWS].setText("ru".equalsIgnoreCase(LocaleController.getInstance().getCurrentLocale().getLanguage()) ? "Новости" : "News");
+        tabs[INDEX_CONTACTS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CONTACTS, R.string.MainTabsContacts);
+        tabs[INDEX_SETTINGS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.SETTINGS, R.string.Settings);
+        tabs[INDEX_CALLS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CALLS, R.string.MainTabsCalls);
+        tabs[INDEX_PROFILE] = GlassTabView.createAvatar(context, resourceProvider, currentAccount, R.string.MainTabsProfile);""",
+            "MainTabsActivity create 6 GlassTabViews including native News tab",
+            eol_patch_fn=eol_patch_fn,
+            marker="GlassTabView.TabAnimation.COLGRAM_NEWS",
+        )
+
+    if "final GlassTabView view = tabs[index];" in norm_init:
+        _patch_eol_variants(
+            path,
+            [
+                """        for (int index = 0; index < tabs.length; index++) {
+            final GlassTabView view = tabs[index];"""
+            ],
+            """        for (int index = 0; index < tabs.length; index++) {
+            final GlassTabView view = tabs[index];
+            view.setTag(Integer.valueOf(index));""",
+            "MainTabsActivity tag each GlassTabView with its tab index",
+            eol_patch_fn=eol_patch_fn,
+            marker="view.setTag(Integer.valueOf(index));",
+        )
 
     # 1. Replace 010 inline dock fields or pristine fields with ColgramBottomBarController field
     _patch_eol_variants(
@@ -220,6 +339,23 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
             """        updateLayoutWrapper = new UpdateLayoutWrapper(context);
         contentView.addView(updateLayoutWrapper, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM));
 
+        colgramBarController.attach(
+                context,
+                contentView,
+                tabsViewWrapper,
+                tabsView,
+                tabsViewBackground,
+                colgramGlassFactory,
+                viewPager,
+                resourceProvider,
+                MainTabsActivity::indexToPosition,
+                () -> {
+                    checkUi_tabsPosition();
+                    checkUi_fadeView();
+                });""",
+            """        updateLayoutWrapper = new UpdateLayoutWrapper(context);
+        contentView.addView(updateLayoutWrapper, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM));
+
         rebuildColgramBottomDock();""",
             """        updateLayoutWrapper = new UpdateLayoutWrapper(context);
         contentView.addView(updateLayoutWrapper, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM));""",
@@ -240,10 +376,11 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
                 () -> {
                     checkUi_tabsPosition();
                     checkUi_fadeView();
-                });""",
-        "MainTabsActivity.createView attach colgramBarController",
+                });
+        checkUi_callTabVisible(getUserConfig().showCallsTab, false);""",
+        "MainTabsActivity.createView attach colgramBarController and sync call tab",
         eol_patch_fn=eol_patch_fn,
-        marker="colgramBarController.attach(",
+        marker="                });\n        checkUi_callTabVisible(getUserConfig().showCallsTab, false);",
     )
 
     # 6. openFolder() uses projected POSITION_CHATS
@@ -373,6 +510,30 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
         eol_patch_fn=eol_patch_fn,
         marker="final int origPosition = colgramBarController.toOriginalPagerPosition(position);",
     )
+    norm_after_proj, _ = _read_norm(path)
+    if "POSITION_NEWS" in norm_after_proj:
+        _patch_eol_variants(
+            path,
+            [
+                """    @Override
+    protected BaseFragment createBaseFragmentAt(int position) {
+        final int origPosition = colgramBarController.toOriginalPagerPosition(position);
+        position = origPosition >= 0 ? origPosition : position;
+        if (position == POSITION_CONTACTS) {"""
+            ],
+            """    @Override
+    protected BaseFragment createBaseFragmentAt(int position) {
+        final int origPosition = colgramBarController.toOriginalPagerPosition(position);
+        position = origPosition >= 0 ? origPosition : position;
+        if (position == POSITION_NEWS) {
+            Bundle args = new Bundle();
+            args.putBoolean("hasMainTabs", true);
+            return new ColgramNewsFeedActivity(args);
+        } else if (position == POSITION_CONTACTS) {""",
+            "MainTabsActivity.createBaseFragmentAt instantiate ColgramNewsFeedActivity for POSITION_NEWS",
+            eol_patch_fn=eol_patch_fn,
+            marker="return new ColgramNewsFeedActivity(args);",
+        )
 
     # 9. selectTab() and setGestureSelectedOverride()
     _patch_eol_variants(
@@ -487,6 +648,39 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
         eol_patch_fn=eol_patch_fn,
         marker="colgramBarController.registerListener();",
     )
+    norm_obs, _ = _read_norm(path)
+    if ".add(NotificationCenter.contactsPermissionBadgeCheck)" in norm_obs:
+        _patch_eol_variants(
+            path,
+            [
+                """            .add(NotificationCenter.contactsPermissionBadgeCheck)
+            .addGlobal(NotificationCenter.appUpdateAvailable)"""
+            ],
+            """            .add(NotificationCenter.contactsPermissionBadgeCheck)
+            .add(NotificationCenter.appConfigUpdated)
+            .add(NotificationCenter.currentUserPremiumStatusChanged)
+            .addGlobal(NotificationCenter.appUpdateAvailable)""",
+            "MainTabsActivity.onFragmentCreate observe appConfigUpdated and premium status",
+            eol_patch_fn=eol_patch_fn,
+            marker=".add(NotificationCenter.appConfigUpdated)",
+        )
+    if "id == NotificationCenter.contactsPermissionBadgeCheck" in norm_obs:
+        _patch_eol_variants(
+            path,
+            [
+                """        } else if (id == NotificationCenter.contactsPermissionBadgeCheck) {
+            checkContactsTabBadge();
+        }"""
+            ],
+            """        } else if (id == NotificationCenter.contactsPermissionBadgeCheck) {
+            checkContactsTabBadge();
+        } else if (id == NotificationCenter.appConfigUpdated || id == NotificationCenter.currentUserPremiumStatusChanged) {
+            colgramBarController.onDynamicTabsUpdated();
+        }""",
+            "MainTabsActivity.didReceivedNotification trigger dynamic tab rediscovery",
+            eol_patch_fn=eol_patch_fn,
+            marker="colgramBarController.onDynamicTabsUpdated();",
+        )
     _patch_eol_variants(
         path,
         [
@@ -838,6 +1032,7 @@ def _patch_dialogs_activity(repo_path: str, eol_patch_fn=None) -> None:
 
 def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:
     """Apply modular dynamic bottom-bar patches cleanly and 2-pass idempotently."""
+    _patch_glass_tab_view(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_main_tabs_activity(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_main_tabs_layout(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_dialogs_activity(repo_path, eol_patch_fn=eol_patch_fn)

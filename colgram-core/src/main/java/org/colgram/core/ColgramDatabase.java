@@ -26,7 +26,7 @@ import java.util.zip.Inflater;
  */
 public class ColgramDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "colgram_vault.db";
-    private static final int DATABASE_VERSION = 7;
+    private static final int DATABASE_VERSION = 8;
 
     public static final int MAX_COLLAPSED_SPAM_ROWS = 2000;
     public static final int MAX_SHADOW_MESSAGES_ROWS = 15000;
@@ -80,6 +80,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public static final String COL_MEDIA_SIZE = "file_size";
     public static final String COL_MEDIA_MIME = "mime_type";
     public static final String COL_MEDIA_REMOTE_ID = "remote_id";  // document/photo id, for the "original" hint
+    public static final String COL_MEDIA_TL = "media_tl";          // Base64 serialized TLRPC.MessageMedia for on-demand fetch
 
     // Table: Collapsed Spam Pings (bounded 2,000 rows LRU)
     public static final String TABLE_COLLAPSED_SPAM = "collapsed_spam_messages";
@@ -222,10 +223,18 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         }
         Thread t = new Thread(() -> {
             try {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-            } catch (Throwable ignored) {}
-            ensureBlockedUsersLoadedSync();
-            ensureDeletedCachesLoadedSync();
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
+                ensureBlockedUsersLoadedSync();
+                ensureDeletedCachesLoadedSync();
+            } finally {
+                synchronized (cacheLoadLock) {
+                    if (!(deletedCachesLoaded && blockedUsersLoaded)) {
+                        deletedCacheLoadStarted = false;
+                    }
+                }
+            }
         }, "colgram-vault-preload");
         t.setDaemon(true);
         t.start();
@@ -505,7 +514,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 + COL_MEDIA_FILE_NAME + " TEXT, "
                 + COL_MEDIA_SIZE + " INTEGER, "
                 + COL_MEDIA_MIME + " TEXT, "
-                + COL_MEDIA_REMOTE_ID + " INTEGER"
+                + COL_MEDIA_REMOTE_ID + " INTEGER, "
+                + COL_MEDIA_TL + " TEXT"
                 + ");");
 
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_lookup ON " + TABLE_MEDIA
@@ -603,6 +613,31 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         // v6 -> v7: collapsed_spam_messages + Lazy Shadow Vault shadow_messages
         if (oldVersion < 7) {
             createV7Tables(db);
+        }
+        // v7 -> v8: serialized TLRPC.MessageMedia (media_tl) on media_revisions for hot/on-demand recovery
+        if (oldVersion < 8) {
+            ensureColumnExists(db, TABLE_MEDIA, COL_MEDIA_TL, "TEXT");
+        }
+    }
+
+    private static void ensureColumnExists(SQLiteDatabase db, String table, String column, String sqlType) {
+        if (db == null) return;
+        boolean exists = false;
+        try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
+            if (c != null) {
+                int nameIdx = c.getColumnIndex("name");
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0 && column.equalsIgnoreCase(c.getString(nameIdx))) {
+                        exists = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!exists) {
+            try {
+                db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + column + " " + sqlType);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -813,6 +848,22 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                         String p = c.getString(0);
                         if (p != null && !p.isEmpty()) {
                             previewPathsToDelete.add(p);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                try (Cursor mc = db.query(TABLE_MEDIA,
+                        new String[]{COL_MEDIA_PATH},
+                        COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
+                        new String[]{String.valueOf(dialogId), String.valueOf(id)},
+                        null, null, null)) {
+                    if (mc != null) {
+                        while (mc.moveToNext()) {
+                            if (!mc.isNull(0)) {
+                                String mp = mc.getString(0);
+                                if (mp != null && !mp.isEmpty()) {
+                                    previewPathsToDelete.add(mp);
+                                }
+                            }
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -1027,20 +1078,40 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         public final String fileName;
         public final long fileSize;
         public final String mimeType;
+        public final long remoteId;
+        public final String mediaTlB64;
 
         public MediaRevision(long timestamp, int mediaType, String localPath,
                              String fileName, long fileSize, String mimeType) {
+            this(timestamp, mediaType, localPath, fileName, fileSize, mimeType, 0L, null);
+        }
+
+        public MediaRevision(long timestamp, int mediaType, String localPath,
+                             String fileName, long fileSize, String mimeType,
+                             long remoteId, String mediaTlB64) {
             this.timestamp = timestamp;
             this.mediaType = mediaType;
             this.localPath = localPath;
             this.fileName = fileName;
             this.fileSize = fileSize;
             this.mimeType = mimeType;
+            this.remoteId = remoteId;
+            this.mediaTlB64 = (mediaTlB64 != null && !mediaTlB64.isEmpty()) ? mediaTlB64 : null;
         }
 
         /** True when we actually hold a usable local copy the user can open or re-save. */
         public boolean isRetrievable() {
             return localPath != null && !localPath.isEmpty() && new java.io.File(localPath).exists();
+        }
+
+        /** True when localPath only holds an inline low-res stripped preview awaiting HD backfill. */
+        public boolean isPreviewThumbOnly() {
+            return localPath != null && localPath.contains("_thumb_");
+        }
+
+        /** True when serialized TLRPC.MessageMedia is available for on-demand Telegram download. */
+        public boolean canDownloadFromTelegram() {
+            return mediaTlB64 != null && !mediaTlB64.isEmpty();
         }
 
         public boolean isVideo() { return mediaType == TYPE_VIDEO; }
@@ -1056,27 +1127,60 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void saveMediaRevision(long dialogId, int messageId, int mediaType,
                                   String localPath, String fileName, long fileSize,
                                   String mimeType, long remoteId, long capturedAt) {
+        saveMediaRevision(dialogId, messageId, mediaType, localPath, fileName, fileSize,
+                mimeType, remoteId, capturedAt, null);
+    }
+
+    public void saveMediaRevision(long dialogId, int messageId, int mediaType,
+                                  String localPath, String fileName, long fileSize,
+                                  String mimeType, long remoteId, long capturedAt,
+                                  String mediaTlB64) {
         if (messageId == 0 || dialogId == 0) return;
 
         try {
             SQLiteDatabase db = getWritableDatabase();
             long tsMs = normalizeEpochMillis(capturedAt);
+            String cleanTl = (mediaTlB64 != null && !mediaTlB64.isEmpty()) ? mediaTlB64 : null;
 
-            // Dedupe against the newest inserted revision by _id DESC so rapid <1s media swaps preserve order.
+            // Dedupe against the newest inserted revision by _id DESC so rapid <1s media swaps preserve order,
+            // while allowing local_path / media_tl backfill when an earlier rapid capture had null or thumb-only path!
             try (Cursor last = db.query(TABLE_MEDIA,
-                    new String[]{COL_MEDIA_REMOTE_ID, COL_MEDIA_FILE_NAME, COL_MEDIA_TIMESTAMP},
+                    new String[]{COL_MEDIA_ID, COL_MEDIA_REMOTE_ID, COL_MEDIA_FILE_NAME,
+                            COL_MEDIA_TIMESTAMP, COL_MEDIA_PATH, COL_MEDIA_TL},
                     COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
                     new String[]{String.valueOf(dialogId), String.valueOf(messageId)},
                     null, null, COL_MEDIA_ID + " DESC", "1")) {
                 if (last != null && last.moveToFirst()) {
-                    long existingRemote = last.getLong(0);
-                    String existingName = last.isNull(1) ? null : last.getString(1);
-                    long lastTs = normalizeEpochMillis(last.getLong(2));
-                    // Same attachment id AND same name => nothing actually changed.
-                    if (remoteId != 0 && existingRemote == remoteId) {
-                        return;
-                    }
-                    if (remoteId == 0 && existingName != null && existingName.equals(fileName)) {
+                    long existingRowId = last.getLong(0);
+                    long existingRemote = last.getLong(1);
+                    String existingName = last.isNull(2) ? null : last.getString(2);
+                    long lastTs = normalizeEpochMillis(last.getLong(3));
+                    String existingPath = last.isNull(4) ? null : last.getString(4);
+                    String existingTl = last.isNull(5) ? null : last.getString(5);
+
+                    boolean sameRemote = (remoteId != 0 && existingRemote == remoteId)
+                            || (remoteId == 0 && existingName != null && existingName.equals(fileName));
+                    if (sameRemote) {
+                        ContentValues patch = new ContentValues();
+                        boolean existingValidFile = existingPath != null && !existingPath.isEmpty()
+                                && new java.io.File(existingPath).isFile();
+                        boolean existingThumbOnly = existingPath != null && existingPath.contains("_thumb_");
+                        boolean incomingValidFile = localPath != null && !localPath.isEmpty()
+                                && new java.io.File(localPath).isFile();
+                        boolean incomingFullFile = incomingValidFile && !localPath.contains("_thumb_");
+                        if ((!existingValidFile && incomingValidFile) || (existingThumbOnly && incomingFullFile)) {
+                            patch.put(COL_MEDIA_PATH, localPath);
+                            if (fileSize > 0) {
+                                patch.put(COL_MEDIA_SIZE, fileSize);
+                            }
+                        }
+                        if ((existingTl == null || existingTl.isEmpty()) && cleanTl != null) {
+                            patch.put(COL_MEDIA_TL, cleanTl);
+                        }
+                        if (patch.size() > 0) {
+                            db.update(TABLE_MEDIA, patch, COL_MEDIA_ID + "=?",
+                                    new String[]{String.valueOf(existingRowId)});
+                        }
                         return;
                     }
                     if (tsMs <= lastTs) {
@@ -1095,9 +1199,41 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             values.put(COL_MEDIA_SIZE, fileSize);
             values.put(COL_MEDIA_MIME, mimeType);
             values.put(COL_MEDIA_REMOTE_ID, remoteId);
+            if (cleanTl != null) {
+                values.put(COL_MEDIA_TL, cleanTl);
+            }
             db.insert(TABLE_MEDIA, null, values);
         } catch (Exception e) {
             // Silently handle — never break Telegram's update loop over history bookkeeping.
+        }
+    }
+
+    /** Backfills local_path (and file_size) once hot pre-fetch or on-demand download completes. */
+    public boolean updateMediaRevisionLocalPath(long dialogId, int messageId, long remoteId,
+                                                String localPath, long fileSize) {
+        if (dialogId == 0L || messageId == 0 || localPath == null || localPath.isEmpty()) {
+            return false;
+        }
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            ContentValues cv = new ContentValues();
+            cv.put(COL_MEDIA_PATH, localPath);
+            if (fileSize > 0L) {
+                cv.put(COL_MEDIA_SIZE, fileSize);
+            }
+            if (remoteId != 0L) {
+                int updated = db.update(TABLE_MEDIA, cv,
+                        COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=? AND " + COL_MEDIA_REMOTE_ID + "=?",
+                        new String[]{String.valueOf(dialogId), String.valueOf(messageId), String.valueOf(remoteId)});
+                return updated > 0;
+            } else {
+                int updated = db.update(TABLE_MEDIA, cv,
+                        COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=? AND (" + COL_MEDIA_PATH + " IS NULL OR " + COL_MEDIA_PATH + "='')",
+                        new String[]{String.valueOf(dialogId), String.valueOf(messageId)});
+                return updated > 0;
+            }
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -1107,7 +1243,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (dialogId == 0L || messageId == 0) return out;
         try (Cursor cursor = getReadableDatabase().query(TABLE_MEDIA,
                 new String[]{COL_MEDIA_TIMESTAMP, COL_MEDIA_TYPE, COL_MEDIA_PATH,
-                        COL_MEDIA_FILE_NAME, COL_MEDIA_SIZE, COL_MEDIA_MIME},
+                        COL_MEDIA_FILE_NAME, COL_MEDIA_SIZE, COL_MEDIA_MIME,
+                        COL_MEDIA_REMOTE_ID, COL_MEDIA_TL},
                 COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
                 new String[]{String.valueOf(dialogId), String.valueOf(messageId)},
                 null, null, COL_MEDIA_TIMESTAMP + " ASC, " + COL_MEDIA_ID + " ASC")) {
@@ -1119,7 +1256,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                             cursor.isNull(2) ? null : cursor.getString(2),
                             cursor.isNull(3) ? null : cursor.getString(3),
                             cursor.getLong(4),
-                            cursor.isNull(5) ? null : cursor.getString(5)));
+                            cursor.isNull(5) ? null : cursor.getString(5),
+                            cursor.isNull(6) ? 0L : cursor.getLong(6),
+                            cursor.isNull(7) ? null : cursor.getString(7)));
                 }
             }
         } catch (Exception e) {

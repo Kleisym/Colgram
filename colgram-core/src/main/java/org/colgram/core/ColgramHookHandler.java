@@ -223,14 +223,21 @@ public class ColgramHookHandler {
         if (first != '.' && first != '/') return false;
         String trimmed = text.trim();
         if (first == '/') {
-            if ("/defender".equalsIgnoreCase(trimmed) || "/audit".equalsIgnoreCase(trimmed)) {
+            String cmdToken = extractCommandToken(trimmed);
+            if ("/defender".equalsIgnoreCase(cmdToken)
+                    || "/audit".equalsIgnoreCase(cmdToken)
+                    || "/scan".equalsIgnoreCase(cmdToken)
+                    || "/fix".equalsIgnoreCase(cmdToken)
+                    || "/clean".equalsIgnoreCase(cmdToken)) {
                 dispatchDefenderCommand(trimmed);
                 return true;
             }
             return false;
         }
-        if (".defender".equalsIgnoreCase(trimmed) || ".защита".equalsIgnoreCase(trimmed)
-                || ".audit".equalsIgnoreCase(trimmed) || ".clean".equalsIgnoreCase(trimmed)) {
+        String dotToken = extractCommandToken(trimmed);
+        if (".defender".equalsIgnoreCase(dotToken) || ".защита".equalsIgnoreCase(dotToken)
+                || ".audit".equalsIgnoreCase(dotToken) || ".scan".equalsIgnoreCase(dotToken)
+                || ".fix".equalsIgnoreCase(dotToken) || ".clean".equalsIgnoreCase(dotToken)) {
             dispatchDefenderCommand(trimmed);
             return true;
         }
@@ -250,16 +257,51 @@ public class ColgramHookHandler {
         }
     }
 
+    private static String extractCommandToken(String trimmed) {
+        if (trimmed == null || trimmed.isEmpty()) return "";
+        int space = -1;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= ' ' || c == '@') {
+                space = i;
+                break;
+            }
+        }
+        return space > 0 ? trimmed.substring(0, space) : trimmed;
+    }
+
+    private static volatile java.lang.reflect.Method cachedUiKitShowNoticeMethod;
+    private static volatile boolean uiKitInitAttempted = false;
+
+    private static void showNoticeSafe(Context ctx, String text) {
+        if (ctx == null || text == null || text.isEmpty()) return;
+        try {
+            if (!uiKitInitAttempted) {
+                synchronized (REFLECTION_LOCK) {
+                    if (!uiKitInitAttempted) {
+                        try {
+                            Class<?> uiKit = Class.forName("org.telegram.ui.ColgramUiKit");
+                            cachedUiKitShowNoticeMethod = uiKit.getMethod(
+                                    "showNotice", Context.class, CharSequence.class, boolean.class);
+                        } catch (Throwable ignored) {
+                        } finally {
+                            uiKitInitAttempted = true;
+                        }
+                    }
+                }
+            }
+            if (cachedUiKitShowNoticeMethod != null) {
+                cachedUiKitShowNoticeMethod.invoke(null, ctx, text, Boolean.FALSE);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void dispatchDefenderCommand(String trimmed) {
         final Context ctx = appContext;
         hookIoExecutor.execute(() -> {
             String report = ColgramSecurityDefender.handleCommand(ctx, trimmed);
-            if (ctx != null) {
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                    try {
-                        android.widget.Toast.makeText(ctx, report, android.widget.Toast.LENGTH_LONG).show();
-                    } catch (Throwable ignored) {}
-                });
+            if (ctx != null && report != null && !report.isEmpty()) {
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> showNoticeSafe(ctx, report));
             }
         });
     }
@@ -491,8 +533,10 @@ public class ColgramHookHandler {
         colgramKeywordAlerts(resolvedAcc, dialogId, text, false);
     }
 
-    /** Per-(account, dialog) timestamp of the last automatic answer. */
-    private static final java.util.HashMap<String, Long> colgramAutoReplyAt = new java.util.HashMap<>();
+    /** Per-(account, dialog) bounded LRU timestamp map of the last automatic answer. */
+    private static final int MAX_AUTO_REPLY_ENTRIES = 256;
+    private static final java.util.LinkedHashMap<String, Long> colgramAutoReplyAt =
+            new java.util.LinkedHashMap<>(64, 0.75f, true);
     private static final java.util.concurrent.ScheduledExecutorService hookIoExecutor =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(() -> {
@@ -764,31 +808,6 @@ public class ColgramHookHandler {
             }
         } catch (Throwable ignored) {}
 
-        final String arKey = account + ":" + dialogId;
-        long last = 0L;
-        synchronized (colgramAutoReplyAt) {
-            Long prev = colgramAutoReplyAt.get(arKey);
-            if (prev != null) last = prev;
-        }
-
-        if (!ColgramAutoReplyPolicy.shouldReply(
-                ColgramConfig.isAutoReplyEnabled(),
-                dialogId,
-                selfUserId,
-                false,
-                isBotPeer,
-                ColgramConfig.isAutoReplyToBots(),
-                isChannel,
-                ColgramConfig.isAutoReplyInGroups(),
-                isContact,
-                ColgramConfig.getAutoReplyAudience(),
-                ColgramConfig.getAutoReplyBlacklist(),
-                now,
-                last,
-                ColgramConfig.getAutoReplyCooldownSec())) {
-            return;
-        }
-
         java.util.Calendar cal = java.util.Calendar.getInstance();
         int hour = cal.get(java.util.Calendar.HOUR_OF_DAY);
         int minute = cal.get(java.util.Calendar.MINUTE);
@@ -806,13 +825,59 @@ public class ColgramHookHandler {
             return;
         }
 
+        final String arKey = account + ":" + dialogId;
+        final int cooldownSec = ColgramConfig.getAutoReplyCooldownSec();
+        final long cooldownMs = Math.max(0L, (long) cooldownSec * 1000L);
         synchronized (colgramAutoReplyAt) {
+            long last = 0L;
+            Long prev = colgramAutoReplyAt.get(arKey);
+            if (prev != null) {
+                last = prev;
+            }
+            if (!ColgramAutoReplyPolicy.shouldReply(
+                    ColgramConfig.isAutoReplyEnabled(),
+                    dialogId,
+                    selfUserId,
+                    false,
+                    isBotPeer,
+                    ColgramConfig.isAutoReplyToBots(),
+                    isChannel,
+                    ColgramConfig.isAutoReplyInGroups(),
+                    isContact,
+                    ColgramConfig.getAutoReplyAudience(),
+                    ColgramConfig.getAutoReplyBlacklist(),
+                    now,
+                    last,
+                    cooldownSec)) {
+                return;
+            }
             colgramAutoReplyAt.put(arKey, now);
-            if (colgramAutoReplyAt.size() > 256) colgramAutoReplyAt.clear();
+            pruneAutoReplyCooldownMapLocked(now, cooldownMs);
         }
         final int targetAccount = account;
         final String finalText = ColgramAutoReplyPolicy.renderTemplate(rawTemplate, peerName, peerUsername, hour, minute);
         hookIoExecutor.execute(() -> ColgramPythonEngine.sendMessage(targetAccount, dialogId, finalText));
+    }
+
+    static void pruneAutoReplyCooldownMapLocked(long nowMs, long cooldownMs) {
+        if (colgramAutoReplyAt.size() <= MAX_AUTO_REPLY_ENTRIES) {
+            return;
+        }
+        if (cooldownMs > 0L) {
+            java.util.Iterator<java.util.Map.Entry<String, Long>> it = colgramAutoReplyAt.entrySet().iterator();
+            while (it.hasNext() && colgramAutoReplyAt.size() > MAX_AUTO_REPLY_ENTRIES) {
+                java.util.Map.Entry<String, Long> e = it.next();
+                Long ts = e.getValue();
+                if (ts == null || (nowMs - ts) >= cooldownMs) {
+                    it.remove();
+                }
+            }
+        }
+        java.util.Iterator<java.util.Map.Entry<String, Long>> eldestIt = colgramAutoReplyAt.entrySet().iterator();
+        while (eldestIt.hasNext() && colgramAutoReplyAt.size() > MAX_AUTO_REPLY_ENTRIES) {
+            eldestIt.next();
+            eldestIt.remove();
+        }
     }
 
     /** Bounded LRU of recently dispatched inbound messages; false means "already handled". */
@@ -861,12 +926,31 @@ public class ColgramHookHandler {
     }
 
     /**
+     * Determines whether deleted messages/history should be preserved locally for {@code dialogId}.
+     * For 1-on-1 user DMs ({@code dialogId > 0L}) that are currently muted, honors the per-user
+     * {@link ColgramConfig#isKeepDeletedForMutedDm(long)} toggle (default {@code true}).
+     */
+    public static boolean shouldPreserveDeletedForDialog(long dialogId, boolean isDialogMuted) {
+        if (dialogId == 0L || !ColgramConfig.isAntiDeleteEnabled()) {
+            return false;
+        }
+        if (dialogId > 0L && isDialogMuted && !ColgramConfig.isKeepDeletedForMutedDm(dialogId)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * HOOK: Called from MessagesController when UpdateDeleteMessages or
      * UpdateDeleteChannelMessages arrives.
      *
      * @return true if deletion should be BLOCKED (message preserved locally).
      */
     public static boolean hookShouldPreventDelete(long dialogId, int messageId) {
+        return hookShouldPreventDelete(dialogId, messageId, false);
+    }
+
+    public static boolean hookShouldPreventDelete(long dialogId, int messageId, boolean isDialogMuted) {
         if (dialogId == 0L || messageId <= 0) {
             return false;
         }
@@ -874,13 +958,17 @@ public class ColgramHookHandler {
             unmarkMessageDeleted(dialogId, messageId);
             return false;
         }
-        if (!ColgramConfig.isAntiDeleteEnabled()) {
+        if (!shouldPreserveDeletedForDialog(dialogId, isDialogMuted)) {
             return false;
         }
 
         if (appContext != null) {
             ColgramDatabase.getInstance(appContext).markMessageDeleted(dialogId, messageId);
         }
+        try {
+            ColgramNotificationCenter.notifyDeletedMessage(
+                    dialogId, 1, isDialogMuted, dialogId <= -1000000000000L, false, null, null);
+        } catch (Throwable ignored) {}
 
         // Return true to tell Telegram's storage layer NOT to delete the row
         return true;
@@ -893,10 +981,15 @@ public class ColgramHookHandler {
      */
     public static java.util.Set<Integer> hookShouldPreventDeleteBatch(
             long dialogId, java.util.Collection<Integer> messageIds) {
+        return hookShouldPreventDeleteBatch(dialogId, messageIds, false);
+    }
+
+    public static java.util.Set<Integer> hookShouldPreventDeleteBatch(
+            long dialogId, java.util.Collection<Integer> messageIds, boolean isDialogMuted) {
         if (dialogId == 0L || messageIds == null || messageIds.isEmpty()) {
             return java.util.Collections.emptySet();
         }
-        if (!ColgramConfig.isAntiDeleteEnabled()) {
+        if (!shouldPreserveDeletedForDialog(dialogId, isDialogMuted)) {
             return java.util.Collections.emptySet();
         }
         java.util.ArrayList<Integer> toPreserve = null;
@@ -917,8 +1010,14 @@ public class ColgramHookHandler {
                 toPreserve.add(mid);
             }
         }
-        if (toPreserve != null && !toPreserve.isEmpty() && appContext != null) {
-            ColgramDatabase.getInstance(appContext).markMessagesDeleted(dialogId, toPreserve);
+        if (toPreserve != null && !toPreserve.isEmpty()) {
+            if (appContext != null) {
+                ColgramDatabase.getInstance(appContext).markMessagesDeleted(dialogId, toPreserve);
+            }
+            try {
+                ColgramNotificationCenter.notifyDeletedMessage(
+                        dialogId, toPreserve.size(), isDialogMuted, dialogId <= -1000000000000L, false, null, null);
+            } catch (Throwable ignored) {}
         }
         return prevented != null ? prevented : java.util.Collections.emptySet();
     }
@@ -930,12 +1029,20 @@ public class ColgramHookHandler {
      * @return true if local dialog history should be preserved and badged.
      */
     public static boolean hookShouldPreventDialogDelete(long dialogId, String title) {
-        if (!ColgramConfig.isAntiDeleteEnabled() || dialogId == 0) {
+        return hookShouldPreventDialogDelete(dialogId, title, false);
+    }
+
+    public static boolean hookShouldPreventDialogDelete(long dialogId, String title, boolean isDialogMuted) {
+        if (!shouldPreserveDeletedForDialog(dialogId, isDialogMuted)) {
             return false;
         }
         if (appContext != null) {
             ColgramDatabase.getInstance(appContext).markDialogDeleted(dialogId, title);
         }
+        try {
+            ColgramNotificationCenter.notifyDeletedMessage(
+                    dialogId, 1, isDialogMuted, dialogId <= -1000000000000L, false, title, null);
+        } catch (Throwable ignored) {}
         return true;
     }
 
@@ -984,20 +1091,29 @@ public class ColgramHookHandler {
                 }
             });
 
-    private static final class LiveMediaSnapshot {
-        final int mediaType;
-        final String localPath;
-        final String fileName;
-        final long fileSize;
-        final String mimeType;
-        final long remoteId;
-        LiveMediaSnapshot(int mediaType, String localPath, String fileName, long fileSize, String mimeType, long remoteId) {
+    public static final class LiveMediaSnapshot {
+        public final int mediaType;
+        public final String localPath;
+        public final String fileName;
+        public final long fileSize;
+        public final String mimeType;
+        public final long remoteId;
+        public final String mediaTlB64;
+
+        public LiveMediaSnapshot(int mediaType, String localPath, String fileName,
+                                 long fileSize, String mimeType, long remoteId) {
+            this(mediaType, localPath, fileName, fileSize, mimeType, remoteId, null);
+        }
+
+        public LiveMediaSnapshot(int mediaType, String localPath, String fileName,
+                                 long fileSize, String mimeType, long remoteId, String mediaTlB64) {
             this.mediaType = mediaType;
             this.localPath = localPath;
             this.fileName = fileName;
             this.fileSize = fileSize;
             this.mimeType = mimeType;
             this.remoteId = remoteId;
+            this.mediaTlB64 = (mediaTlB64 != null && !mediaTlB64.isEmpty()) ? mediaTlB64 : null;
         }
     }
 
@@ -1040,9 +1156,34 @@ public class ColgramHookHandler {
     public static void recordLiveMediaSnapshot(long dialogId, int messageId, int mediaType,
                                                String localPath, String fileName, long fileSize,
                                                String mimeType, long remoteId) {
+        recordLiveMediaSnapshot(dialogId, messageId, mediaType, localPath, fileName, fileSize, mimeType, remoteId, null);
+    }
+
+    public static void recordLiveMediaSnapshot(long dialogId, int messageId, int mediaType,
+                                               String localPath, String fileName, long fileSize,
+                                               String mimeType, long remoteId, String mediaTlB64) {
         if (dialogId == 0 || messageId == 0 || remoteId == 0) return;
-        LIVE_MEDIA_SNAPSHOTS.put(dialogId + ":" + messageId,
-                new LiveMediaSnapshot(mediaType, localPath, fileName, fileSize, mimeType, remoteId));
+        String key = dialogId + ":" + messageId;
+        LiveMediaSnapshot prev = LIVE_MEDIA_SNAPSHOTS.get(key);
+        String mergedPath = localPath;
+        long mergedSize = fileSize;
+        String mergedTl = mediaTlB64;
+        if (prev != null && prev.remoteId == remoteId) {
+            if ((mergedPath == null || mergedPath.isEmpty()) && prev.localPath != null && !prev.localPath.isEmpty()) {
+                mergedPath = prev.localPath;
+                if (mergedSize <= 0) mergedSize = prev.fileSize;
+            }
+            if ((mergedTl == null || mergedTl.isEmpty()) && prev.mediaTlB64 != null) {
+                mergedTl = prev.mediaTlB64;
+            }
+        }
+        LIVE_MEDIA_SNAPSHOTS.put(key,
+                new LiveMediaSnapshot(mediaType, mergedPath, fileName, mergedSize, mimeType, remoteId, mergedTl));
+    }
+
+    public static LiveMediaSnapshot peekLiveMediaSnapshot(long dialogId, int messageId) {
+        if (dialogId == 0 || messageId == 0) return null;
+        return LIVE_MEDIA_SNAPSHOTS.get(dialogId + ":" + messageId);
     }
 
     public static boolean hasLiveMediaSnapshot(long dialogId, int messageId) {
@@ -1117,6 +1258,10 @@ public class ColgramHookHandler {
             } else {
                 ColgramDatabase.getInstance(ctx).saveMessageEdit(dialogId, messageId, prevText, prevEnt, ts);
             }
+            try {
+                ColgramNotificationCenter.notifyEditedMessage(
+                        dialogId, false, dialogId <= -1000000000000L, false, null, prevText, safeNew);
+            } catch (Throwable ignored) {}
         }
         if (!safeNew.isEmpty()) {
             LIVE_TEXT_SNAPSHOTS.put(key, safeNew);
@@ -1194,6 +1339,10 @@ public class ColgramHookHandler {
             return;
         }
         ColgramDatabase.getInstance(appContext).saveMessageEdit(dialogId, messageId, oldText, editDate);
+        try {
+            ColgramNotificationCenter.notifyEditedMessage(
+                    dialogId, false, dialogId <= -1000000000000L, false, null, oldText, null);
+        } catch (Throwable ignored) {}
     }
 
     private static final long FORCE_PURGE_TTL_MS = 30_000L;
@@ -1324,34 +1473,125 @@ public class ColgramHookHandler {
     public static void hookOnMediaReplaced(long dialogId, int messageId, int mediaType,
                                            String localPath, String fileName, long fileSize,
                                            String mimeType, long remoteId, long editDate) {
+        hookOnMediaReplaced(dialogId, messageId, mediaType, localPath, fileName, fileSize,
+                mimeType, remoteId, editDate, null);
+    }
+
+    public static void hookOnMediaReplaced(long dialogId, int messageId, int mediaType,
+                                           String localPath, String fileName, long fileSize,
+                                           String mimeType, long remoteId, long editDate,
+                                           String mediaTlB64) {
         if (!ColgramConfig.isEditHistoryEnabled() || appContext == null) return;
         if (dialogId == 0 || messageId == 0) return;
         ColgramDatabase.getInstance(appContext).saveMediaRevision(
                 dialogId, messageId, mediaType, localPath, fileName, fileSize,
-                mimeType, remoteId, editDate);
+                mimeType, remoteId, editDate, mediaTlB64);
     }
 
     /**
-     * Offloads sandbox file copy (SHA-256 + GZIP index flush) and SQLite media revision
-     * insert onto the serialized background edit-history executor so MTProto stageQueue stays unblocked.
+     * Copies bounded attachments (<= 32 MB) synchronously into the Colgram media_history sandbox
+     * BEFORE Telegram's volatile cache/temp file can be evicted, while offloading SQLite persistence
+     * (and >32 MB copies) onto editHistoryExecutor. Never falls back to raw volatile cache paths.
      */
     public static void hookOnMediaReplacedAsync(long dialogId, int messageId, int mediaType,
                                                 String sourcePath, String fileName, long fileSize,
                                                 String mimeType, long remoteId, long editDate) {
+        hookOnMediaReplacedAsync(dialogId, messageId, mediaType, sourcePath, fileName, fileSize,
+                mimeType, remoteId, editDate, null);
+    }
+
+    public static void hookOnMediaReplacedAsync(long dialogId, int messageId, int mediaType,
+                                                String sourcePath, String fileName, long fileSize,
+                                                String mimeType, long remoteId, long editDate,
+                                                String mediaTlB64) {
         if (!ColgramConfig.isEditHistoryEnabled() || appContext == null) return;
         if (dialogId == 0 || messageId == 0) return;
         final Context ctx = appContext;
-        editHistoryExecutor.execute(() -> {
-            String sandboxPath = null;
-            if (sourcePath != null) {
-                sandboxPath = colgramCopyRevisionFile(sourcePath, fileName);
-                if (sandboxPath == null) {
-                    sandboxPath = sourcePath;
+        String eagerSandboxPath = null;
+        boolean deferLargeCopy = false;
+        if (sourcePath != null && !sourcePath.isEmpty()) {
+            try {
+                File src = new File(sourcePath);
+                File histDir = new File(ctx.getFilesDir(), "media_history");
+                if (src.isFile() && src.length() > 0) {
+                    if (src.getAbsolutePath().startsWith(histDir.getAbsolutePath())) {
+                        eagerSandboxPath = src.getAbsolutePath();
+                    } else if (src.length() <= 32L * 1024L * 1024L) {
+                        eagerSandboxPath = colgramCopyRevisionFile(sourcePath, fileName);
+                    } else {
+                        deferLargeCopy = true;
+                    }
                 }
+            } catch (Throwable ignored) {}
+        }
+        final String capturedSandboxPath = eagerSandboxPath;
+        final boolean needDeferredCopy = deferLargeCopy;
+        editHistoryExecutor.execute(() -> {
+            String finalPath = capturedSandboxPath;
+            if (finalPath == null && needDeferredCopy) {
+                finalPath = colgramCopyRevisionFile(sourcePath, fileName);
+            }
+            long actualSize = fileSize;
+            if (finalPath != null && actualSize <= 0L) {
+                try {
+                    long len = new File(finalPath).length();
+                    if (len > 0L) actualSize = len;
+                } catch (Throwable ignored) {}
             }
             ColgramDatabase.getInstance(ctx).saveMediaRevision(
-                    dialogId, messageId, mediaType, sandboxPath, fileName, fileSize,
-                    mimeType, remoteId, editDate);
+                    dialogId, messageId, mediaType, finalPath, fileName, actualSize,
+                    mimeType, remoteId, editDate, mediaTlB64);
+        });
+    }
+
+    /** Persists inline stripped/cached JPEG bytes into media_history as an instant preview fallback. */
+    public static String colgramWriteRevisionBytes(byte[] bytes, String suggestedName) {
+        if (appContext == null || bytes == null || bytes.length == 0) return null;
+        try {
+            File dir = new File(appContext.getFilesDir(), "media_history");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            ColgramStorageSandbox.ensureDirWithNoMedia(dir);
+            String name = (suggestedName == null || suggestedName.trim().isEmpty())
+                    ? "preview.jpg" : suggestedName.trim();
+            name = name.replace('/', '_').replace('\\', '_').replace("..", "_");
+            File out = new File(dir, System.currentTimeMillis() + "_thumb_" + name);
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                fos.write(bytes);
+                fos.getFD().sync();
+            }
+            return out.isFile() && out.length() > 0 ? out.getAbsolutePath() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Copies a newly fetched FileLoader file into media_history and backfills TABLE_MEDIA.local_path. */
+    public static void backfillMediaRevisionFileAsync(long dialogId, int messageId, long remoteId,
+                                                      String downloadedSourcePath, String fileName, long fileSize) {
+        if (appContext == null || dialogId == 0L || messageId == 0
+                || downloadedSourcePath == null || downloadedSourcePath.isEmpty()) {
+            return;
+        }
+        final Context ctx = appContext;
+        String eagerCopy = null;
+        try {
+            File src = new File(downloadedSourcePath);
+            if (src.isFile() && src.length() > 0 && src.length() <= 32L * 1024L * 1024L) {
+                eagerCopy = colgramCopyRevisionFile(downloadedSourcePath, fileName);
+            }
+        } catch (Throwable ignored) {}
+        final String preCopied = eagerCopy;
+        editHistoryExecutor.execute(() -> {
+            String sandbox = preCopied != null ? preCopied : colgramCopyRevisionFile(downloadedSourcePath, fileName);
+            if (sandbox != null) {
+                long sz = fileSize;
+                try {
+                    long len = new File(sandbox).length();
+                    if (len > 0L) sz = len;
+                } catch (Throwable ignored) {}
+                ColgramDatabase.getInstance(ctx).updateMediaRevisionLocalPath(
+                        dialogId, messageId, remoteId, sandbox, sz);
+            }
         });
     }
 
@@ -1450,6 +1690,13 @@ public class ColgramHookHandler {
      */
     public static boolean shouldStayOffline() {
         return ColgramGhostMode.shouldStayOffline();
+    }
+
+    /**
+     * HOOK: Called from MessagesController / ConnectionsManager to keep account online periodically.
+     */
+    public static boolean shouldStayAlwaysOnline() {
+        return ColgramGhostMode.shouldStayAlwaysOnline();
     }
 
     /**

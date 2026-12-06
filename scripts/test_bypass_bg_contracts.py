@@ -427,6 +427,7 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("NotificationCenter.didUpdateConnectionState", mc)
             self.assertIn("if (false && collectDeviceStats && !loggedDeviceStats)", mc)
             self.assertGreaterEqual(mc.count('"BOT_METHOD_INVALID".equals(error.text)'), 3)
+            self.assertIn('"CHAT_ADMIN_REQUIRED".equals(error.text)', mc)
             self.assertGreaterEqual(mc.count("NotificationCenter.loadingMessagesFailed"), 6)
 
             mdc = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[4])
@@ -487,6 +488,7 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertNotIn("waitingForLoad.remove(scheduledLoadIndex)", chat_src)
             self.assertIn("colgramParticipantsChatId", chat_src)
             self.assertIn("350", chat_src)
+            self.assertIn("TLRPC.TL_messages_getScheduledHistory && chatMode != MODE_SCHEDULED", chat_src)
 
             va_src = read_text(tmp_path / "TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java")
             self.assertIn("ColgramPremiumConfig.isBlockSponsoredAdsEnabled()", va_src)

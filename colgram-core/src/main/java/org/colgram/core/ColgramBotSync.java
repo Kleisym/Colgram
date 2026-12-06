@@ -889,10 +889,12 @@ public class ColgramBotSync {
         java.net.Proxy front = ColgramEndpoints.frontProxy();
         int connectTimeoutMs = Math.min(COLGRAM_CONNECT_TIMEOUT_MS, 4000);
         for (java.net.Proxy rung : withBestRungRetry(rungs)) {
+            HttpURLConnection conn = null;
             try {
-                HttpURLConnection conn = rung == null || java.net.Proxy.NO_PROXY.equals(rung)
+                conn = rung == null || java.net.Proxy.NO_PROXY.equals(rung)
                         ? (HttpURLConnection) url.openConnection()
                         : (HttpURLConnection) url.openConnection(rung);
+                conn.setRequestMethod("GET");
                 conn.setConnectTimeout(connectTimeoutMs);
                 conn.setReadTimeout(readTimeoutMs);
                 conn.connect();
@@ -904,6 +906,9 @@ public class ColgramBotSync {
                 }
                 return conn;
             } catch (Throwable t) {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
                 last = t;
                 if (rung == null || java.net.Proxy.NO_PROXY.equals(rung)
                         || (front != null && front.equals(rung))) {
@@ -1268,16 +1273,16 @@ public class ColgramBotSync {
      */
     public static boolean hasActiveWebhook(String token) {
         if (token == null || token.isEmpty()) return false;
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = openConnection(
+            conn = openConnection(
                     "https://api.telegram.org/bot" + token + "/getWebhookInfo", 10000);
-            conn.setRequestMethod("GET");
             if (conn.getResponseCode() != 200) return false;
-            BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
             StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) sb.append(line);
-            reader.close();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+            }
             JSONObject root = new JSONObject(sb.toString());
             if (!root.optBoolean("ok", false)) return false;
             JSONObject result = root.optJSONObject("result");
@@ -1289,6 +1294,10 @@ public class ColgramBotSync {
         } catch (Throwable t) {
             Log.w(TAG, "getWebhookInfo failed: " + t.getMessage());
             return false;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -1476,18 +1485,26 @@ public class ColgramBotSync {
     public static long fetchAndRegisterBotSelf(Context context, int account, String token) {
         if (token == null || token.isEmpty()) return 0;
         try {
-            HttpURLConnection conn = openConnection(
-                    "https://api.telegram.org/bot" + token + "/getMe", 12000);
-            conn.setRequestMethod("GET");
-            if (conn.getResponseCode() != 200) return 0;
+            String bodyStr;
+            HttpURLConnection conn = null;
+            try {
+                conn = openConnection(
+                        "https://api.telegram.org/bot" + token + "/getMe", 12000);
+                if (conn.getResponseCode() != 200) return 0;
 
-            BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) sb.append(line);
-            reader.close();
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) sb.append(line);
+                }
+                bodyStr = sb.toString();
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
 
-            JSONObject root = new JSONObject(sb.toString());
+            JSONObject root = new JSONObject(bodyStr);
             if (!root.optBoolean("ok", false)) return 0;
             JSONObject me = root.optJSONObject("result");
             if (me == null) return 0;
@@ -1710,10 +1727,28 @@ public class ColgramBotSync {
                             urlStr = "https://api.telegram.org/bot" + token + "/getUpdates?limit=100&offset=" + currentOffset + "&timeout=" + pollTimeoutSec;
                         }
 
-                        HttpURLConnection conn = openConnection(urlStr, currentOffset == 0 ? 10000 : ((pollTimeoutSec + 8) * 1000));
-                        conn.setRequestMethod("GET");
+                        int responseCode;
+                        String pollBody = null;
+                        HttpURLConnection conn = null;
+                        try {
+                            conn = openConnection(urlStr, currentOffset == 0 ? 10000 : ((pollTimeoutSec + 8) * 1000));
+                            responseCode = conn.getResponseCode();
+                            if (responseCode == 200) {
+                                StringBuilder sb = new StringBuilder();
+                                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                                    String line;
+                                    while ((line = reader.readLine()) != null) {
+                                        sb.append(line);
+                                    }
+                                }
+                                pollBody = sb.toString();
+                            }
+                        } finally {
+                            if (conn != null) {
+                                try { conn.disconnect(); } catch (Throwable ignored) {}
+                            }
+                        }
 
-                        int responseCode = conn.getResponseCode();
                         if (responseCode == 401 || responseCode == 404) {
                             Log.w(TAG, "getUpdates rejected (HTTP " + responseCode + ") for account " + account
                                     + "; stopping poller cleanly.");
@@ -1730,22 +1765,14 @@ public class ColgramBotSync {
                             break;
                         }
 
-                        if (responseCode != 200) {
+                        if (responseCode != 200 || pollBody == null) {
                             consecutiveErrors++;
                             Thread.sleep(Math.min(consecutiveErrors * 2000, 15000));
                             continue;
                         }
                         consecutiveErrors = 0;
 
-                        BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-                        StringBuilder sb = new StringBuilder();
-                        String line;
-                        while ((line = reader.readLine()) != null) {
-                            sb.append(line);
-                        }
-                        reader.close();
-
-                        JSONObject root = new JSONObject(sb.toString());
+                        JSONObject root = new JSONObject(pollBody);
                         if (root.optBoolean("ok", false)) {
                             JSONArray updates = root.optJSONArray("result");
                             if (updates != null && updates.length() > 0) {
@@ -1980,10 +2007,28 @@ public class ColgramBotSync {
                 }
 
                 String urlStr = "https://api.telegram.org/bot" + token + "/getUpdates?limit=100&timeout=0";
-                HttpURLConnection conn = openConnection(urlStr, 12000);
-                conn.setRequestMethod("GET");
+                int responseCode;
+                String syncBody = null;
+                HttpURLConnection conn = null;
+                try {
+                    conn = openConnection(urlStr, 12000);
+                    responseCode = conn.getResponseCode();
+                    if (responseCode == 200) {
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                            String line;
+                            while ((line = reader.readLine()) != null) {
+                                sb.append(line);
+                            }
+                        }
+                        syncBody = sb.toString();
+                    }
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Throwable ignored) {}
+                    }
+                }
 
-                int responseCode = conn.getResponseCode();
                 if (responseCode == 409) {
                     // A webhook is registered on this token. Do not touch it — see
                     // deleteWebhook() for why. Report it so the empty chat list is not
@@ -1997,22 +2042,14 @@ public class ColgramBotSync {
                     }
                     Log.w(TAG, "syncBotDialogs: 409, webhook owned by another consumer");
                 }
-                if (responseCode != 200) {
+                if (responseCode != 200 || syncBody == null) {
                     if (userInitiated) {
                         mainHandler.post(() -> Toast.makeText(context, "Ошибка Telegram Bot API: HTTP " + responseCode, Toast.LENGTH_SHORT).show());
                     }
                     return;
                 }
 
-                BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
-                }
-                reader.close();
-
-                JSONObject root = new JSONObject(sb.toString());
+                JSONObject root = new JSONObject(syncBody);
                 if (!root.optBoolean("ok", false)) {
                     if (userInitiated) {
                         mainHandler.post(() -> Toast.makeText(context, "Bot API: " + root.optString("description"), Toast.LENGTH_SHORT).show());
@@ -2315,8 +2352,8 @@ public class ColgramBotSync {
                             Class<?> msStorageCls = Class.forName("org.telegram.messenger.MessagesStorage");
                             Object msInst = msStorageCls.getMethod("getInstance", int.class).invoke(null, account);
                             if (msInst != null) {
-                                Object storedMsg = msStorageCls.getMethod("getMessage", long.class, int.class)
-                                        .invoke(msInst, resolvedDialogId, msgId);
+                                Object storedMsg = msStorageCls.getMethod("getMessage", long.class, long.class)
+                                        .invoke(msInst, resolvedDialogId, (long) msgId);
                                 if (storedMsg != null) {
                                     Object rawPrev = storedMsg.getClass().getField("message").get(storedMsg);
                                     if (rawPrev instanceof String) fallbackStoredText = (String) rawPrev;
@@ -2594,68 +2631,17 @@ public class ColgramBotSync {
                         for (Object c : finalChatsList) putChat.invoke(mc, c, false);
                     }
 
-                    // Phantom dialog cleanup.
-                    //
-                    // Earlier builds wrote dialogs under peers that do not exist (a supergroup
-                    // id sent to TL_peerChat, a legacy group id misread as a channel, a raw
-                    // -100 value). putDialogs(..., check=1) never repairs an existing row, so
-                    // every such row loaded forever as a skeleton row with no resolvable peer.
-                    // On a bot account dialogs only ever come from our own Bot API sync, so a
-                    // dialog whose peer is unknown AFTER the users/chats above were registered
-                    // cannot render anything and is garbage. Drop it from the live cache and
-                    // from the dialogs table, once per process.
-                    try {
-                        if (!phantomCleanupDone.compareAndSet(false, true)) {
-                            // already ran in this process
-                        } else {
-                            Method sizeM = dict.getClass().getMethod("size");
-                            Method keyAtM = dict.getClass().getMethod("keyAt", int.class);
-                            Method removeM = dict.getClass().getMethod("remove", long.class);
-                            Method getUserM = mcClass.getMethod("getUser", Long.class);
-                            Method getChatM = mcClass.getMethod("getChat", Long.class);
-
-                            java.util.List<Long> doomed = new java.util.ArrayList<>();
-                            int n = (Integer) sizeM.invoke(dict);
-                            for (int i = 0; i < n; i++) {
-                                long did = (Long) keyAtM.invoke(dict, i);
-                                // Encrypted and folder dialogs use high-bit ids that are not
-                                // user/chat shaped; leave them alone no matter what.
-                                if ((did & 0x4000000000000000L) != 0 || (did & 0x2000000000000000L) != 0) {
-                                    continue;
-                                }
-                                boolean bogus;
-                                if (did > 0) {
-                                    // Private chat: the dialog id IS the user id.
-                                    bogus = getUserM.invoke(mc, did) == null;
-                                } else {
-                                    // DialogObject.getDialogId(Chat) = -chat.id, so the chat
-                                    // cache key for every negative dialog id is -did.
-                                    bogus = getChatM.invoke(mc, -did) == null;
-                                }
-                                if (bogus) doomed.add(did);
-                            }
-                            if (!doomed.isEmpty()) {
-                                Object dbObj = msClass.getMethod("getDatabase").invoke(ms);
-                                Method execFast = dbObj.getClass().getMethod("executeFast", String.class);
-                                for (long did : doomed) {
-                                    removeM.invoke(dict, did);
-                                    msgs.getClass().getMethod("remove", long.class).invoke(msgs, did);
-                                    try {
-                                        Object stmt = execFast.invoke(dbObj, "DELETE FROM dialogs WHERE uid=" + did);
-                                        stmt.getClass().getMethod("stepThis").invoke(stmt);
-                                        stmt.getClass().getMethod("dispose").invoke(stmt);
-                                    } catch (Throwable sqlIgnore) {}
-                                }
-                                Log.i(TAG, "removed " + doomed.size() + " phantom dialog row(s) from the bot account");
-                            }
-                        }
-                    } catch (Throwable cleanup) {
-                        Log.w(TAG, "phantom dialog cleanup skipped: " + cleanup);
-                    }
+                    // Build dialog -> newest MessageObject pairs on the worker thread so the UI
+                    // thread only executes fast LongSparseArray mutations (never touching UI-only
+                    // dialogs_dict / dialogMessage from a background thread).
+                    final java.util.List<Long> seededIds = new java.util.ArrayList<>(finalDialogsList.size());
+                    final java.util.List<Object> seededDialogs = new java.util.ArrayList<>(finalDialogsList.size());
+                    final java.util.Map<Long, java.util.ArrayList<Object>> seededMsgs = new java.util.HashMap<>();
 
                     for (Object d : finalDialogsList) {
                         long did = dialogClass.getField("id").getLong(d);
-                        putSparse.invoke(dict, did, d);
+                        seededIds.add(did);
+                        seededDialogs.add(d);
 
                         // Attach the newest message as a MessageObject so the row shows a
                         // preview line instead of an empty subtitle.
@@ -2673,22 +2659,6 @@ public class ColgramBotSync {
                             } catch (Throwable ignored) {}
                         }
                         if (best != null) {
-                            // The real upstream signature is
-                            //     MessageObject(int, TLRPC.Message, boolean generateLayout,
-                            //                   boolean checkMediaExists)
-                            // (MessageObject.java:1882). The previous call passed
-                            // (int, message, null, false) - a literal 4th arg where the 3rd
-                            // was meant to be a reply, which matches NEITHER overload:
-                            //   1882 (int, Message, boolean, boolean)          <- no reply slot
-                            //   1886 (int, Message, MessageObject, boolean, boolean)  <- 5 args
-                            // So getConstructor() threw NoSuchMethodException every time, the
-                            // catch below swallowed it, and the in-memory dialog cache never
-                            // seeded - which is what makes the bot's chat list render with no
-                            // previews / glitch. Resolve by parameter count and pass real
-                            // booleans.
-                            //
-                            // generateLayout=false: we are seeding storage, not laying out.
-                            // checkMediaExists=false: avoid a synchronous media probe here.
                             Object mo = null;
                             try {
                                 mo = msgObjCls.getConstructor(int.class, messageClass,
@@ -2704,13 +2674,86 @@ public class ColgramBotSync {
                             if (mo != null) {
                                 java.util.ArrayList<Object> list = new java.util.ArrayList<>();
                                 list.add(mo);
-                                // Resolve against `msgs` itself: the two maps are different
-                                // classes in general, and a Method is bound to its declaring class.
-                                msgs.getClass().getMethod("put", long.class, Object.class)
-                                        .invoke(msgs, did, list);
+                                seededMsgs.put(did, list);
                             }
                         }
                     }
+
+                    final Method putMsgSparse = msgs.getClass().getMethod("put", long.class, Object.class);
+                    mainHandler.post(() -> {
+                        try {
+                            // Phantom dialog cleanup runs on main thread where dialogs_dict &
+                            // dialogMessage live, while SQLite DELETEs run on MessagesStorage's
+                            // dedicated storageQueue.
+                            try {
+                                if (phantomCleanupDone.compareAndSet(false, true)) {
+                                    Method sizeM = dict.getClass().getMethod("size");
+                                    Method keyAtM = dict.getClass().getMethod("keyAt", int.class);
+                                    Method removeM = dict.getClass().getMethod("remove", long.class);
+                                    Method removeMsgM = msgs.getClass().getMethod("remove", long.class);
+                                    Method getUserM = mcClass.getMethod("getUser", Long.class);
+                                    Method getChatM = mcClass.getMethod("getChat", Long.class);
+
+                                    final java.util.List<Long> doomed = new java.util.ArrayList<>();
+                                    int n = (Integer) sizeM.invoke(dict);
+                                    for (int i = 0; i < n; i++) {
+                                        long did = (Long) keyAtM.invoke(dict, i);
+                                        if ((did & 0x4000000000000000L) != 0 || (did & 0x2000000000000000L) != 0) {
+                                            continue;
+                                        }
+                                        boolean bogus;
+                                        if (did > 0) {
+                                            bogus = getUserM.invoke(mc, did) == null;
+                                        } else {
+                                            bogus = getChatM.invoke(mc, -did) == null;
+                                        }
+                                        if (bogus) doomed.add(did);
+                                    }
+                                    if (!doomed.isEmpty()) {
+                                        for (long did : doomed) {
+                                            removeM.invoke(dict, did);
+                                            removeMsgM.invoke(msgs, did);
+                                        }
+                                        try {
+                                            Object storageQueue = msClass.getMethod("getStorageQueue").invoke(ms);
+                                            Method postRunnable = storageQueue.getClass().getMethod("postRunnable", Runnable.class);
+                                            postRunnable.invoke(storageQueue, (Runnable) () -> {
+                                                try {
+                                                    Object dbObj = msClass.getMethod("getDatabase").invoke(ms);
+                                                    Method execFast = dbObj.getClass().getMethod("executeFast", String.class);
+                                                    for (long did : doomed) {
+                                                        try {
+                                                            Object stmt = execFast.invoke(dbObj, "DELETE FROM dialogs WHERE uid=" + did);
+                                                            stmt.getClass().getMethod("stepThis").invoke(stmt);
+                                                            stmt.getClass().getMethod("dispose").invoke(stmt);
+                                                        } catch (Throwable sqlIgnore) {}
+                                                    }
+                                                } catch (Throwable sqlErr) {
+                                                    Log.w(TAG, "phantom dialog SQL cleanup skipped: " + sqlErr);
+                                                }
+                                            });
+                                        } catch (Throwable qErr) {
+                                            Log.w(TAG, "phantom dialog storageQueue dispatch skipped: " + qErr);
+                                        }
+                                        Log.i(TAG, "removed " + doomed.size() + " phantom dialog row(s) from the bot account");
+                                    }
+                                }
+                            } catch (Throwable cleanup) {
+                                Log.w(TAG, "phantom dialog cleanup skipped: " + cleanup);
+                            }
+
+                            for (int i = 0; i < seededIds.size(); i++) {
+                                long did = seededIds.get(i);
+                                putSparse.invoke(dict, did, seededDialogs.get(i));
+                                java.util.ArrayList<Object> list = seededMsgs.get(did);
+                                if (list != null) {
+                                    putMsgSparse.invoke(msgs, did, list);
+                                }
+                            }
+                        } catch (Throwable uiErr) {
+                            Log.w(TAG, "could not apply seeded dialog cache on UI thread: " + uiErr.getMessage());
+                        }
+                    });
                 } catch (Throwable t) {
                     Log.w(TAG, "could not seed in-memory dialog cache: " + t.getMessage());
                 }
@@ -3333,17 +3376,26 @@ public class ColgramBotSync {
         String token = getBotToken(context, account);
         if (token.isEmpty()) return null;
         try {
-            HttpURLConnection conn = openConnection("https://api.telegram.org/bot" + token + "/getMe", 12000);
-            conn.setRequestMethod("GET");
-            int code = conn.getResponseCode();
-            java.io.InputStream stream = (code >= 200 && code < 300)
-                    ? conn.getInputStream() : conn.getErrorStream();
-            BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) sb.append(line);
-            reader.close();
-            JSONObject root = new JSONObject(sb.toString());
+            String bodyStr;
+            HttpURLConnection conn = null;
+            try {
+                conn = openConnection("https://api.telegram.org/bot" + token + "/getMe", 12000);
+                int code = conn.getResponseCode();
+                java.io.InputStream stream = (code >= 200 && code < 300)
+                        ? conn.getInputStream() : conn.getErrorStream();
+                if (stream == null) return null;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) sb.append(line);
+                }
+                bodyStr = sb.toString();
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+            JSONObject root = new JSONObject(bodyStr);
             if (!root.optBoolean("ok", false)) return null;
             JSONObject result = root.optJSONObject("result");
             if (result == null) return null;
@@ -3373,23 +3425,28 @@ public class ColgramBotSync {
 
     /** A Bot API GET that returns the `result` object, or null on any failure. */
     private static JSONObject botApiGet(Context context, String token, String method) {
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = openConnection(
+            conn = openConnection(
                     "https://api.telegram.org/bot" + token + "/" + method, 12000);
-            conn.setRequestMethod("GET");
             int code = conn.getResponseCode();
             java.io.InputStream stream = (code >= 200 && code < 300)
                     ? conn.getInputStream() : conn.getErrorStream();
-            BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"));
+            if (stream == null) return null;
             StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) sb.append(line);
-            reader.close();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"))) {
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+            }
             JSONObject root = new JSONObject(sb.toString());
             return root.optBoolean("ok", false) ? root.optJSONObject("result") : null;
         } catch (Throwable t) {
             Log.w(TAG, method + " failed: " + t.getMessage());
             return null;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -4140,7 +4197,7 @@ public class ColgramBotSync {
             Class<?> ucClass = Class.forName("org.telegram.messenger.UserConfig");
             Class<?> cmClass = Class.forName("org.telegram.tgnet.ConnectionsManager");
             Class<?> reqClass = Class.forName("org.telegram.tgnet.TLRPC$TL_messages_getCustomEmojiDocuments");
-            Class<?> vecClass = Class.forName("org.telegram.tgnet.TLRPC$Vector");
+            Class<?> vecClass = Class.forName("org.telegram.tgnet.Vector");
             Class<?> delegateClass = Class.forName("org.telegram.tgnet.RequestDelegate");
             int maxAccounts = ucClass.getField("MAX_ACCOUNT_COUNT").getInt(null);
             for (int slot = 0; slot < maxAccounts; slot++) {
@@ -5987,10 +6044,12 @@ public class ColgramBotSync {
                                 }
                             }
                         }
+                        if (tmp.exists()) tmp.delete();
                     }
                 } catch (Throwable ignored) {
                     if (tmp.exists()) tmp.delete();
                 } finally {
+                    if (tmp.exists()) tmp.delete();
                     if (conn != null) {
                         try { conn.disconnect(); } catch (Throwable ignored) {}
                     }

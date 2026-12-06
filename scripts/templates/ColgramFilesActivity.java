@@ -76,10 +76,26 @@ public class ColgramFilesActivity extends BaseFragment {
         void onPicked(ArrayList<String> paths);
     }
 
-    private static PickListener pendingPickListener;
+    private static final class FileEntry {
+        final File file;
+        final String name;
+        final boolean isDir;
+        final long size;
 
-    public static void beginPick(PickListener listener) {
-        pendingPickListener = listener;
+        FileEntry(File file, String name, boolean isDir, long size) {
+            this.file = file;
+            this.name = name;
+            this.isDir = isDir;
+            this.size = size;
+        }
+    }
+
+    private PickListener pickListener;
+
+    public ColgramFilesActivity setPickListener(PickListener listener) {
+        this.pickListener = listener;
+        this.pickMode = listener != null;
+        return this;
     }
 
     private boolean pickMode;
@@ -88,8 +104,8 @@ public class ColgramFilesActivity extends BaseFragment {
 
     private RecyclerListView listView;
     private ListAdapter listAdapter;
-    private final List<File> allEntries = new ArrayList<>();
-    private final List<File> visibleEntries = new ArrayList<>();
+    private final List<FileEntry> allEntries = new ArrayList<>();
+    private final List<FileEntry> visibleEntries = new ArrayList<>();
     private File currentDir;
     private File sandboxRoot;
     private String searchQuery = "";
@@ -127,14 +143,14 @@ public class ColgramFilesActivity extends BaseFragment {
     private int bottomShadowRow = -1;
     private int rowCount = 0;
 
-    private final Comparator<File> nameComparator =
-            (a, b) -> a.getName().compareToIgnoreCase(b.getName());
+    private final Comparator<FileEntry> nameComparator =
+            (a, b) -> a.name.compareToIgnoreCase(b.name);
 
     @Override
     public boolean onFragmentCreate() {
         super.onFragmentCreate();
         destroyed = false;
-        pickMode = pendingPickListener != null;
+        pickMode = pickListener != null;
         Activity act = getParentActivity();
         if (act != null) ColgramShieldConfig.init(act);
         sandboxRoot = ColgramStorageSandbox.getSandboxRootDir(act);
@@ -146,9 +162,8 @@ public class ColgramFilesActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
-        if (pickMode) {
-            pendingPickListener = null;
-        }
+        pickListener = null;
+        pickMode = false;
         bgExecutor.shutdown();
         super.onFragmentDestroy();
     }
@@ -210,20 +225,23 @@ public class ColgramFilesActivity extends BaseFragment {
             return;
         }
         safeBgExecute(() -> {
-            final List<File> scannedAll = new ArrayList<>();
+            final List<FileEntry> scannedAll = new ArrayList<>();
             final List<File> dirSnapshot = new ArrayList<>();
             File[] children = dir.listFiles();
             if (children != null) {
-                List<File> folders = new ArrayList<>();
-                List<File> files = new ArrayList<>();
+                List<FileEntry> folders = new ArrayList<>();
+                List<FileEntry> files = new ArrayList<>();
                 for (File child : children) {
-                    if (child == null || child.getName().startsWith(".colgram-write-probe")
-                            || ".nomedia".equals(child.getName())) continue;
-                    if (child.isDirectory()) {
-                        folders.add(child);
+                    if (child == null) continue;
+                    String childName = child.getName();
+                    if (childName.startsWith(".colgram-write-probe")
+                            || ".nomedia".equals(childName)) continue;
+                    boolean isDir = child.isDirectory();
+                    if (isDir) {
+                        folders.add(new FileEntry(child, childName, true, 0L));
                         dirSnapshot.add(child);
                     } else {
-                        files.add(child);
+                        files.add(new FileEntry(child, childName, false, child.length()));
                     }
                 }
                 Collections.sort(folders, nameComparator);
@@ -243,12 +261,13 @@ public class ColgramFilesActivity extends BaseFragment {
                 folderChildCounts.put(sub.getAbsolutePath(), ch == null ? 0 : ch.length);
             }
             Context appCtx = ApplicationLoader.applicationContext;
-            final ColgramStorageCapEnforcer.VirtualStorageStats vs = appCtx != null
-                    ? ColgramStorageCapEnforcer.getVirtualStorageStats(appCtx)
-                    : new ColgramStorageCapEnforcer.VirtualStorageStats();
-            final ColgramStorageCapEnforcer.DiskBreakdown bd = appCtx != null
-                    ? ColgramStorageCapEnforcer.computeDiskBreakdown(appCtx)
-                    : new ColgramStorageCapEnforcer.DiskBreakdown();
+            final ColgramStorageCapEnforcer.StorageSnapshot snap = appCtx != null
+                    ? ColgramStorageCapEnforcer.captureStorageSnapshot(appCtx)
+                    : new ColgramStorageCapEnforcer.StorageSnapshot(
+                            new ColgramStorageCapEnforcer.VirtualStorageStats(),
+                            new ColgramStorageCapEnforcer.DiskBreakdown());
+            final ColgramStorageCapEnforcer.VirtualStorageStats vs = snap.virtualStats;
+            final ColgramStorageCapEnforcer.DiskBreakdown bd = snap.diskBreakdown;
             final String formatted = objects((int) st[0]) + " · " + AndroidUtilities.formatFileSize(st[1]);
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed || !sameDir(dir, currentDir)) return;
@@ -280,9 +299,9 @@ public class ColgramFilesActivity extends BaseFragment {
     private void applyFilter() {
         visibleEntries.clear();
         String q = searchQuery == null ? "" : searchQuery.trim().toLowerCase(Locale.ROOT);
-        for (File f : allEntries) {
-            if (q.isEmpty() || f.getName().toLowerCase(Locale.ROOT).contains(q)) {
-                visibleEntries.add(f);
+        for (FileEntry entry : allEntries) {
+            if (q.isEmpty() || entry.name.toLowerCase(Locale.ROOT).contains(q)) {
+                visibleEntries.add(entry);
             }
         }
         recalculateRows();
@@ -499,12 +518,12 @@ public class ColgramFilesActivity extends BaseFragment {
             }
             int index = position - entriesStartRow;
             if (index < 0 || index >= visibleEntries.size()) return;
-            File file = visibleEntries.get(index);
-            if (file.isDirectory()) {
-                currentDir = file;
+            FileEntry entry = visibleEntries.get(index);
+            if (entry.isDir) {
+                currentDir = entry.file;
                 reload();
             } else {
-                showFileActions(file, index, position);
+                showFileActions(entry.file, index, position);
             }
         });
 
@@ -698,8 +717,8 @@ public class ColgramFilesActivity extends BaseFragment {
                             ColgramUiKit.showNotice(this, R.drawable.msg_info, "Файл не найден", true);
                             return;
                         }
-                        PickListener listener = pendingPickListener;
-                        pendingPickListener = null;
+                        PickListener listener = pickListener;
+                        pickListener = null;
                         pickMode = false;
                         ArrayList<String> paths = new ArrayList<>();
                         paths.add(path);
@@ -841,8 +860,12 @@ public class ColgramFilesActivity extends BaseFragment {
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed) return;
                 if (ok) {
-                    allEntries.remove(file);
-                    visibleEntries.remove(file);
+                    for (int i = allEntries.size() - 1; i >= 0; i--) {
+                        if (allEntries.get(i).file.equals(file)) allEntries.remove(i);
+                    }
+                    for (int i = visibleEntries.size() - 1; i >= 0; i--) {
+                        if (visibleEntries.get(i).file.equals(file)) visibleEntries.remove(i);
+                    }
                     recalculateRows();
                     if (formattedStats != null) {
                         dirStatsSummary = formattedStats;
@@ -1198,15 +1221,15 @@ public class ColgramFilesActivity extends BaseFragment {
             }
             int index = position - entriesStartRow;
             if (index < 0 || index >= visibleEntries.size()) return;
-            File file = visibleEntries.get(index);
+            FileEntry entry = visibleEntries.get(index);
             boolean divider = index < visibleEntries.size() - 1;
-            if (file.isDirectory()) {
-                Integer cached = folderChildCounts.get(file.getAbsolutePath());
+            if (entry.isDir) {
+                Integer cached = folderChildCounts.get(entry.file.getAbsolutePath());
                 String countLabel = cached == null ? "…" : objects(cached);
                 ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_folders, ColgramMenuChrome.COLOR_AMBER);
-                cell.setTextAndValue(file.getName(), countLabel, divider);
+                cell.setTextAndValue(entry.name, countLabel, divider);
             } else {
-                String lower = file.getName().toLowerCase(Locale.US);
+                String lower = entry.name.toLowerCase(Locale.US);
                 int iconRes = R.drawable.msg_view_file;
                 int iconCol = ColgramMenuChrome.COLOR_BLUE;
                 if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
@@ -1224,7 +1247,7 @@ public class ColgramFilesActivity extends BaseFragment {
                     iconCol = ColgramMenuChrome.COLOR_AMBER;
                 }
                 ColgramMenuChrome.applySettingIcon(cell, iconRes, iconCol);
-                cell.setTextAndValue(file.getName(), AndroidUtilities.formatFileSize(file.length()), divider);
+                cell.setTextAndValue(entry.name, AndroidUtilities.formatFileSize(entry.size), divider);
             }
         }
     }

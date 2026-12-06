@@ -1,0 +1,523 @@
+"""Contract & isolated 2-pass patcher tests for CG24 WS-2 (Mini-App Float Fix, News Tab, Storage/Traffic 3A-3I)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+TEMPLATES = SCRIPTS / "templates"
+CORE = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
+TG_SRC = ROOT / "Telegram-Src"
+
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import bottom_bar_patches
+import cg24_miniapp_traffic_patches
+import update_upstream
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+
+
+def _make_eol_patcher(misses: list[str], rewrites: list[str]):
+    def _patch(filepath: str, target: str, replacement: str, description: str = "") -> bool:
+        raw = Path(filepath).read_bytes()
+        crlf = b"\r\n" in raw
+        norm = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+        t_norm = target.replace("\r\n", "\n")
+        r_norm = replacement.replace("\r\n", "\n")
+        if r_norm in norm:
+            return True
+        if t_norm not in norm:
+            misses.append(description or filepath)
+            return False
+        updated = norm.replace(t_norm, r_norm, 1)
+        if updated != norm:
+            out = updated.replace("\n", "\r\n") if crlf else updated
+            Path(filepath).write_bytes(out.encode("utf-8"))
+            rewrites.append(filepath)
+        return True
+
+    return _patch
+
+
+def _extract_method(src: str, signature_prefix: str) -> str:
+    idx = src.index(signature_prefix)
+    brace_open = src.index("{", idx)
+    depth = 0
+    for pos in range(brace_open, len(src)):
+        ch = src[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src[idx : pos + 1]
+    raise AssertionError(f"Unclosed brace for {signature_prefix}")
+
+
+class Cg24UiBarStorageContractsTest(unittest.TestCase):
+    def test_01_ws2_mirrors_byte_identical_and_crlf_pure(self):
+        core_files = [
+            "ColgramBottomBarPolicy.java",
+            "ColgramUnlimitedMemory.java",
+            "ColgramStorageCapEnforcer.java",
+            "ColgramShieldConfig.java",
+        ]
+        template_files = [
+            "ColgramNewsFeedActivity.java",
+            "ColgramBottomBarController.java",
+            "ColgramBottomBarConfig.java",
+            "ColgramFloatWindowManager.java",
+            "ColgramFilesActivity.java",
+            "ColgramQuickBarView.java",
+            "ColgramSettingsActivity.java",
+        ]
+        pairs = [
+            (CORE / name, TG_SRC / "colgram-core/src/main/java/org/colgram/core" / name)
+            for name in core_files
+        ] + [
+            (TEMPLATES / name, TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui" / name)
+            for name in template_files
+        ]
+
+        for src, dst in pairs:
+            self.assertTrue(src.is_file(), f"Missing source: {src}")
+            if (TG_SRC / "TMessagesProj").is_dir():
+                self.assertTrue(dst.is_file(), f"Missing mirror: {dst}")
+                self.assertEqual(src.read_bytes(), dst.read_bytes(), f"Mirror drift: {src} != {dst}")
+            raw = src.read_bytes()
+            crlf_c = raw.count(b"\r\n")
+            lf_only = raw.count(b"\n") - crlf_c
+            self.assertTrue(crlf_c == 0 or lf_only == 0, f"Mixed EOL in {src}")
+
+        for crlf_path in [TEMPLATES / n for n in template_files] + [SCRIPTS / "apply-patches.py"]:
+            raw = crlf_path.read_bytes()
+            crlf_c = raw.count(b"\r\n")
+            lf_only = raw.count(b"\n") - crlf_c
+            self.assertTrue(crlf_c == 0 or lf_only == 0, f"Mixed EOL in {crlf_path}")
+            if os.name == "nt":
+                self.assertGreater(crlf_c, 0, f"{crlf_path} must be CRLF pure")
+                self.assertEqual(0, lf_only, f"{crlf_path} contains bare LF")
+
+    def test_02_news_feed_and_bottom_bar_contracts(self):
+        news = _read(TEMPLATES / "ColgramNewsFeedActivity.java")
+        for sym in (
+            "extends BaseFragment",
+            "MainTabsActivity.TabFragmentDelegate",
+            "hasMainTabs",
+            "onParentScrollToTop()",
+            "ChatObject.isChannelAndNotMegaGroup",
+            "TL_messages_getHistory",
+            "safeExecute(",
+            "RejectedExecutionException",
+            "ThemeDescription.ThemeDescriptionDelegate",
+        ):
+            self.assertIn(sym, news, sym)
+        for forbidden in ("Toast.makeText", "AlertDialog.Builder", "ColgramAi", "ColgramKoliti"):
+            self.assertNotIn(forbidden, news, f"Forbidden token in ColgramNewsFeedActivity: {forbidden}")
+
+        ctrl = _read(TEMPLATES / "ColgramBottomBarController.java")
+        self.assertIn("resolveActiveSlotsForDuplicatePositions(", ctrl)
+        self.assertIn("onDynamicTabsUpdated()", ctrl)
+        self.assertIn("child.getTag()", ctrl)
+        self.assertNotIn("isSharedCallsSettingsLayout(", ctrl)
+
+        cfg = _read(TEMPLATES / "ColgramBottomBarConfig.java")
+        self.assertIn("applyConfig(", cfg)
+        self.assertIn("showCallsTab", cfg)
+
+    def test_03_storage_concurrency_and_settings_contracts(self):
+        # 3A & 3F
+        um = _read(CORE / "ColgramUnlimitedMemory.java")
+        self.assertIn("targetKeepTypes[t] = KEEP_MEDIA_FOREVER;", um)
+        self.assertIn("AtomicBoolean compressionRunning", um)
+        self.assertIn("compressionRunning.compareAndSet(false, true)", um)
+        self.assertNotIn("volatile boolean compressionRunning", um)
+
+        # 3G
+        sc = _read(CORE / "ColgramShieldConfig.java")
+        self.assertIn("isDataSaverModeEnabled()", sc)
+        self.assertIn("setDataSaverModeEnabled(boolean v)", sc)
+        init_body = _extract_method(sc, "public static void init(Context ctx)")
+        self.assertLess(init_body.index("loadAll(sp);"), init_body.index("prefs = sp;"))
+
+        # 3B, 3E, 3I + WS-4 storage notification hook
+        enf = _read(CORE / "ColgramStorageCapEnforcer.java")
+        self.assertIn("captureStorageSnapshot(", enf)
+        self.assertIn("acacheCleaned", enf)
+        self.assertIn("ColgramPowerGuard.isCharging(ctx)", enf)
+        self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", enf)
+        self.assertIn("ColgramNotificationCenter.notifyStorageEvent(", enf)
+        self.assertIn('"Очистка хранилища Colgram"', enf)
+        classify = _extract_method(enf, "private static void classifyFileIntoBreakdown(")
+        self.assertNotIn('pathLower.contains("/files/")', classify)
+        self.assertLess(classify.index('"/video/"'), classify.index('"/colgram/files/"'))
+
+        fa = _read(TEMPLATES / "ColgramFilesActivity.java")
+        self.assertIn("ColgramStorageCapEnforcer.captureStorageSnapshot(", fa)
+        self.assertEqual(fa.count("bgExecutor.execute("), 1)
+        self.assertEqual(fa.count("IMPORT_EXECUTOR.execute("), 1)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        for sym in (
+            "alwaysOnlineRow",
+            "ColgramConfig.isAlwaysOnlineEnabled()",
+            "contactSyncOptInRow",
+            "ColgramConfig.isContactSyncOptInEnabled()",
+            "accountExportImportRow",
+            "ColgramAccountSwitcherHelper.showAccountExportImportSheet(this)",
+            "dataSaverModeRow",
+            "ColgramShieldConfig.isDataSaverModeEnabled()",
+            "colemailerBroadcastRow",
+            "new ColgramBroadcastActivity()",
+            "colgramNotificationsRow",
+            "ColgramNotificationPrefs.formatSummary()",
+            "new ColgramNotificationsActivity()",
+        ):
+            self.assertIn(sym, csa, sym)
+        self.assertNotIn("Toast.makeText", csa)
+        self.assertNotIn("AlertDialog.Builder", csa)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        for sym in (
+            "COLGRAM_MINIFLOAT_PATCH = 4",
+            "isColgramFloatingPinned()",
+            "activeSheets.remove(this);",
+            "cg24_sync_auth_patches",
+            "cg24_miniapp_traffic_patches",
+            "cg24_def_mail_patches",
+            "cg24_notifications_patches",
+            "inject_ui_polish_patches(target_repo)",
+        ):
+            self.assertIn(sym, ap, sym)
+        self.assertGreaterEqual(ap.count('"ColgramNewsFeedActivity.java"'), 2)
+        self.assertGreaterEqual(ap.count('"ColgramBroadcastActivity.java"'), 2)
+        self.assertGreaterEqual(ap.count('"ColgramNotificationsActivity.java"'), 2)
+
+    def test_04_update_upstream_commits_fallback(self):
+        self.assertEqual(update_upstream.parse_commit_update_version("update to 13.4.4 (7407)"), "13.4.4")
+        self.assertIsNone(update_upstream.parse_commit_update_version("fix build typo"))
+
+        def fake_get(url: str, timeout: int = 12):
+            if "/tags?" in url:
+                return [{"name": "release-11.4.2-5469"}]
+            if "/commits?" in url:
+                return [
+                    {"sha": "7606ec2c47abcdef", "commit": {"message": "update to 13.4.4 (7407)\n"}},
+                    {"sha": "1111111111abcdef", "commit": {"message": "update to 13.3.1 (7300)"}},
+                ]
+            raise OSError("unexpected url")
+
+        with mock.patch.object(update_upstream, "_http_get_json", side_effect=fake_get):
+            latest = update_upstream.fetch_latest_upstream_tag("DrKLO/Telegram")
+            self.assertEqual(latest, "13.4.4")
+            self.assertTrue(update_upstream.is_upstream_newer("12.10.6", latest))
+            sha = update_upstream.fetch_tag_commit_sha("13.4.4", "DrKLO/Telegram")
+            self.assertEqual(sha, "7606ec2c47abcdef")
+
+    @unittest.skipUnless((TG_SRC / "TMessagesProj").is_dir(), "Telegram-Src required for isolated 2-pass patcher verification")
+    def test_05_isolated_two_pass_idempotency_miniapp_traffic_and_bottom_bar(self):
+        rel_files = [
+            "TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/Components/glass/GlassTabView.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/MainTabsLayout.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/bots/BotWebViewSheet.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/BottomSheetTabsOverlay.java",
+            "TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java",
+            "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in rel_files:
+                dst = Path(tmp) / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(TG_SRC / rel, dst)
+
+            misses1: list[str] = []
+            rewrites1: list[str] = []
+            p1 = _make_eol_patcher(misses1, rewrites1)
+            bottom_bar_patches.apply(tmp, p1, p1)
+            cg24_miniapp_traffic_patches.apply(tmp, p1, p1)
+            self.assertEqual(misses1, [], f"Pass 1 misses: {misses1}")
+
+            snap1 = {rel: (Path(tmp) / rel).read_bytes() for rel in rel_files}
+
+            misses2: list[str] = []
+            rewrites2: list[str] = []
+            p2 = _make_eol_patcher(misses2, rewrites2)
+            bottom_bar_patches.apply(tmp, p2, p2)
+            cg24_miniapp_traffic_patches.apply(tmp, p2, p2)
+            self.assertEqual(misses2, [], f"Pass 2 misses: {misses2}")
+            self.assertEqual(rewrites2, [], f"Pass 2 rewrote files: {rewrites2}")
+            for rel in rel_files:
+                self.assertEqual((Path(tmp) / rel).read_bytes(), snap1[rel], f"Pass 2 drift in {rel}")
+
+            # Verify News tab + GlassTabView + Mini-App + Traffic locks on patched output
+            mta = snap1[rel_files[0]].decode("utf-8").replace("\r\n", "\n")
+            self.assertIn("POSITION_NEWS = 1", mta)
+            self.assertIn("TABS_COUNT = 5", mta)
+            self.assertIn("new ColgramNewsFeedActivity(args)", mta)
+            self.assertIn("NotificationCenter.appConfigUpdated", mta)
+            self.assertIn("colgramBarController.onDynamicTabsUpdated()", mta)
+
+            gtv = snap1[rel_files[1]].decode("utf-8").replace("\r\n", "\n")
+            self.assertIn("COLGRAM_NEWS(TabAnimationType.STATIC, R.drawable.msg_channel)", gtv)
+
+            bws = snap1[rel_files[4]].decode("utf-8").replace("\r\n", "\n")
+            self.assertIn("public boolean isColgramFloatingPinned()", bws)
+            self.assertIn("activeSheets.remove(this);", bws)
+            self.assertIn("restoreAct == null || restoreAct.isFinishing() || restoreAct.isDestroyed()", bws)
+            self.assertIn("windowView.requestLayout();", bws)
+
+            la = snap1[rel_files[5]].decode("utf-8").replace("\r\n", "\n")
+            self.assertIn("!sheet.isColgramFloatingPinned()", la)
+            self.assertIn("ColgramFloatWindowManager.closeAll();", la)
+            self.assertIn("ColgramFloatWindowManager.closeForActivity(this);", la)
+
+            bst = snap1[rel_files[6]].decode("utf-8").replace("\r\n", "\n")
+            self.assertIn("boolean dismissedAny = false;", bst)
+            self.assertIn("!sheet.isColgramFloatingPinned()", bst)
+
+            dc = snap1[rel_files[7]].decode("utf-8").replace("\r\n", "\n")
+            self.assertNotIn("Math.min(600,", dc)
+            self.assertIn("isColgramStoryTrafficBlocked()", dc)
+            self.assertIn("ColgramPremiumConfig.isHideStoriesEnabled()", dc)
+            self.assertIn("ColgramPowerGuard.isPowerSaveMode(ctx)", dc)
+            self.assertIn("ColgramShieldConfig.isDataSaverModeEnabled()", dc)
+            self.assertIn("getRestrictBackgroundStatus()", dc)
+
+            sc = snap1[rel_files[8]].decode("utf-8").replace("\r\n", "\n")
+            self.assertIn("loadFile(storyItem.media.getDocument(), storyItem, FileLoader.PRIORITY_LOW, 1, true);", sc)
+
+            flo = snap1[rel_files[9]].decode("utf-8").replace("\r\n", "\n")
+            upd = _extract_method(flo, "private void updateParams()")
+            for locked in (
+                "TLRPC.TL_inputPeerPhotoFileLocation",
+                "TLRPC.TL_inputStickerSetThumb",
+                "TLRPC.TL_inputPhotoFileLocation",
+                "!allowDisordererFileSave",
+                "totalBytesCount < 256 * 1024",
+                "downloadChunkSize = isSmallOrThumbOrAvatar ? (totalBytesCount >= 1024 * 128 ? 1024 * 64 : 1024 * 32) : 1024 * 128;",
+                "downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;",
+                "maxDownloadRequests = 4;",
+                "maxDownloadRequestsBig = 4;",
+                "maxDownloadRequestsAnimation = 4;",
+                "!isPreloadVideoOperation",
+                "StatsController.TYPE_ROAMING",
+                "isDataSaverModeEnabled()",
+            ):
+                self.assertIn(locked, upd, locked)
+
+    def test_06_mf3_theme_ui_manifest_and_ci_contracts(self):
+        # 1. ColgramThemePolicy translucent scrim exemption + WCAG strongest-contrast contrastInkOn
+        tp = _read(CORE / "ColgramThemePolicy.java")
+        self.assertIn("whiteContrast >= darkContrast ? WHITE : 0xff101418", tp)
+        self.assertIn("if ((lightDefaultColor >>> 24) < 0xee)", tp)
+
+        # 2. NewsFeed UI-thread marshaling & unconditional pull-to-refresh reset
+        news = _read(TEMPLATES / "ColgramNewsFeedActivity.java")
+        fin_fn = _extract_method(news, "private void finishNetworkRefresh(")
+        self.assertIn("AndroidUtilities.runOnUIThread(", fin_fn)
+        self.assertIn("if (pullingDown && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL))", news)
+
+        # 3. FloatWindowManager per-activity detach + grip contrast
+        fwm = _read(TEMPLATES / "ColgramFloatWindowManager.java")
+        self.assertIn("public static void closeForActivity(Activity activity)", fwm)
+        self.assertIn("WeakReference<Activity>", fwm)
+        self.assertIn("int bgColor = 0x55000000;", fwm)
+        self.assertIn("int gripInk = ColgramThemePolicy.contrastInkOn(bgColor);", fwm)
+
+        # 4. BottomBarConfig persistent manual Dark toggle + BottomBarController VelocityTracker recycle
+        cfg = _read(TEMPLATES / "ColgramBottomBarConfig.java")
+        self.assertIn("Theme.applyTheme(target, false);", cfg)
+        self.assertIn("LaunchActivity.colgramSyncAllPanesAfterTheme(target, false);", cfg)
+        ctrl = _read(TEMPLATES / "ColgramBottomBarController.java")
+        self.assertIn("protected void onDetachedFromWindow()", ctrl)
+        self.assertIn("velocityTracker.recycle();", ctrl)
+
+        # 5. BroadcastActivity + AntiSpamActivity campaign preservation, folder dual removal, RESULT_OK, defensive copies
+        bc = _read(TEMPLATES / "ColgramBroadcastActivity.java")
+        self.assertIn("if (resultCode != Activity.RESULT_OK", bc)
+        self.assertIn("draftInclude", bc)
+        self.assertIn("draftExclude", bc)
+        self.assertIn("camp.folderIds.remove(row.folderId);", bc)
+        self.assertIn("camp.folderNames.remove(row.folderName);", bc)
+
+        anti = _read(TEMPLATES / "ColgramAntiSpamActivity.java")
+        self.assertIn("if (existing != null && name.equals(existing.name))", anti)
+        self.assertIn("camp.folderIds.addAll(existing.folderIds);", anti)
+        self.assertIn("camp.mediaPath = existing.mediaPath;", anti)
+
+        # 6. PluginsActivity + FilesActivity + UiKit + NotificationsActivity hygiene & main-thread I/O removal
+        plug = _read(TEMPLATES / "ColgramPluginsActivity.java")
+        self.assertIn("if (resultCode != Activity.RESULT_OK", plug)
+        self.assertIn("installedFileNamesCache", plug)
+        self.assertIn("snapshotLoadedPlugins()", plug)
+        self.assertEqual(plug.count("executor.execute("), 1)
+
+        fa = _read(TEMPLATES / "ColgramFilesActivity.java")
+        self.assertNotIn("pendingPickListener", fa)
+        self.assertIn("setPickListener(", fa)
+        self.assertIn("static final class FileEntry", fa)
+        self.assertEqual(fa.count("bgExecutor.execute("), 1)
+        self.assertEqual(fa.count("IMPORT_EXECUTOR.execute("), 1)
+
+        uikit = _read(TEMPLATES / "ColgramUiKit.java")
+        self.assertIn("WeakReference<BottomSheet> dismissingSheetRef", uikit)
+        self.assertIn("clearDismissingSheet(", uikit)
+
+        notif_ui = _read(TEMPLATES / "ColgramNotificationsActivity.java")
+        bind_fn = _extract_method(notif_ui, "public void onBindViewHolder(")
+        # Binder IPC must NOT run unconditionally at the top of onBindViewHolder before holder.getItemViewType()
+        self.assertLess(
+            bind_fn.index("holder.getItemViewType()"),
+            bind_fn.index("hasPostNotificationsPermission("),
+        )
+
+        # 7. GlobalSearchView + AiActivity + AiChatBridge contrast, theme, no Toast, no main-thread latch
+        gsv = _read(TEMPLATES / "ColgramGlobalSearchView.java")
+        self.assertIn("pal.onAccentPrimary", gsv)
+
+        ai_act = _read(TEMPLATES / "ColgramAiActivity.java")
+        self.assertIn("pal.onAccentPrimary", ai_act)
+        self.assertIn("ColgramAiChatBridge.cancelPendingUiRunnables();", ai_act)
+        self.assertNotIn("Toast.makeText", ai_act)
+
+        ai_br = _read(TEMPLATES / "ColgramAiChatBridge.java")
+        self.assertNotIn("Toast.makeText", ai_br)
+        self.assertIn("Theme.applyTheme(ti, false);", ai_br)
+        self.assertIn("LaunchActivity.colgramSyncAllPanesAfterTheme(ti, false);", ai_br)
+        self.assertIn("Looper.myLooper() != android.os.Looper.getMainLooper()", ai_br)
+        self.assertNotIn("? 350L : 1500L", ai_br)
+        self.assertIn("cancelPendingUiRunnables()", ai_br)
+
+        # 8. apply-patches.py theme/manifest/BuildVars + koliti_split_patches miss reporting
+        ap = _read(SCRIPTS / "apply-patches.py")
+        for tok in (
+            "def inject_cg24_theme_contrast_patches(",
+            "def ensure_buildvars_proguard_keep(",
+            "def strip_variant_manifest_privacy_leaks(",
+            "colgramIsScrimOrOverlayBgKey",
+            "colgramIsWhiteForegroundKey",
+            'android:label="Import proxy (Colgram)"',
+            'android:scheme="colgram"',
+            "org.telegram.messenger.BuildVars",
+            "org.colgram.action.ENABLE_BYPASS",
+        ):
+            self.assertIn(tok, ap, tok)
+
+        import koliti_split_patches as ksp
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy = Path(tmp) / "Dummy.java"
+            dummy.write_text("class Dummy {}\n", encoding="utf-8")
+            reported: list[str] = []
+            ksp._patch_text_replace_eol(
+                str(dummy),
+                "MISSING_TARGET_SENTINEL",
+                "REPLACEMENT_SENTINEL",
+                "synthetic-miss-check",
+                lambda p, t, r, lbl: reported.append(lbl) or False,
+            )
+            self.assertEqual(reported, ["synthetic-miss-check"])
+
+        # 9. CI workflows & stray pyc cleanup
+        build_yml = _read(ROOT / ".github/workflows/build-colgram.yml")
+        self.assertIn("scripts/test_cg24_ui_bar_contracts.py", build_yml)
+        self.assertIn("scripts/test_cg24_notifications_contracts.py", build_yml)
+        self.assertIn("scripts/test_theme_repairs.py", build_yml)
+
+        upstream_yml = _read(ROOT / ".github/workflows/upstream-check.yml")
+        self.assertIn("REMOTE_SHA=", upstream_yml)
+        self.assertIn("NATIVE_SYNC_OK=", upstream_yml)
+
+        self.assertFalse(
+            (ROOT / "colgram-core/src/main/assets/plugins/__pycache__/extera_compat.cpython-311.pyc").exists(),
+            "Stray compiled bytecode must be deleted from plugins assets",
+        )
+
+    @unittest.skipUnless((TG_SRC / "TMessagesProj").is_dir(), "Telegram-Src required for isolated theme/manifest 2-pass test")
+    def test_07_isolated_two_pass_theme_contrast_and_manifest_patches(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("apply_patches_mod", SCRIPTS / "apply-patches.py")
+        ap_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ap_mod)
+
+        rel_files = [
+            "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java",
+            "TMessagesProj/proguard-rules.pro",
+            "TMessagesProj/src/main/AndroidManifest.xml",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in rel_files:
+                dst = Path(tmp) / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(TG_SRC / rel, dst)
+            cfg_src = TG_SRC / "TMessagesProj/config"
+            if cfg_src.is_dir():
+                shutil.copytree(cfg_src, Path(tmp) / "TMessagesProj/config")
+
+            ap_mod.PATCH_MISSES.clear()
+            ap_mod.inject_cg24_theme_contrast_patches(tmp)
+            ap_mod.ensure_buildvars_proguard_keep(tmp)
+            ap_mod.inject_bypass_boot_and_manifest_hotfixes(tmp)
+            ap_mod.normalize_variant_manifests(tmp)
+            self.assertEqual(ap_mod.PATCH_MISSES, [], f"Pass 1 misses: {ap_mod.PATCH_MISSES}")
+
+            snap1 = {rel: (Path(tmp) / rel).read_bytes() for rel in rel_files}
+            theme_txt = snap1[rel_files[0]].decode("utf-8").replace("\r\n", "\n")
+            cmc_txt = snap1[rel_files[1]].decode("utf-8").replace("\r\n", "\n")
+            pg_txt = snap1[rel_files[2]].decode("utf-8").replace("\r\n", "\n")
+            man_txt = snap1[rel_files[3]].decode("utf-8").replace("\r\n", "\n")
+
+            self.assertIn("colgramIsScrimOrOverlayBgKey", theme_txt)
+            self.assertIn("colgramIsWhiteForegroundKey", theme_txt)
+            self.assertIn("colgramPaintCache.clear();", theme_txt)
+            self.assertIn("colgramCustomSurfaceOverride(", theme_txt)
+            self.assertIn("getThemedColor(Theme.key_chat_serviceText)", cmc_txt)
+            self.assertIn("public static java.lang.String BUILD_VERSION_STRING;", pg_txt)
+            self.assertIn('android:label="Import proxy (Colgram)"', man_txt)
+            self.assertIn('android:scheme="colgram"', man_txt)
+            self.assertNotIn("org.colgram.action.ENABLE_BYPASS", man_txt)
+
+            # Verify variant manifests under TMessagesProj/config have privacy leaks stripped
+            cfg_tmp = Path(tmp) / "TMessagesProj/config"
+            if cfg_tmp.is_dir():
+                for mf in cfg_tmp.rglob("AndroidManifest*.xml"):
+                    m_txt = mf.read_text(encoding="utf-8", errors="ignore")
+                    for leaked in (
+                        "READ_PHONE_STATE",
+                        "READ_PHONE_NUMBERS",
+                        "SEND_SMS",
+                        "READ_CALL_LOG",
+                        "CALL_PHONE",
+                        "com.google.android.maps.v2.API_KEY",
+                        "GcmPushListenerService",
+                    ):
+                        self.assertNotIn(leaked, m_txt, f"{leaked} leaked in {mf}")
+
+            # Pass 2 convergence (zero misses, zero byte drift)
+            ap_mod.PATCH_MISSES.clear()
+            ap_mod.inject_cg24_theme_contrast_patches(tmp)
+            ap_mod.ensure_buildvars_proguard_keep(tmp)
+            ap_mod.inject_bypass_boot_and_manifest_hotfixes(tmp)
+            ap_mod.normalize_variant_manifests(tmp)
+            self.assertEqual(ap_mod.PATCH_MISSES, [], f"Pass 2 misses: {ap_mod.PATCH_MISSES}")
+            for rel in rel_files:
+                self.assertEqual((Path(tmp) / rel).read_bytes(), snap1[rel], f"Pass 2 drift in {rel}")
+
+
+if __name__ == "__main__":
+    unittest.main()

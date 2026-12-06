@@ -114,18 +114,34 @@ class Cg15FailoverContractsTest(unittest.TestCase):
         self.assertIn("ColgramDpiBypass.isInternalL3RelayRescueAllowed()", rescue_needed)
         self.assertIn("getReachableRelays().size() < 2", rescue_needed)
 
+        cat_needed = _extract_method(pm, "static boolean catalogDiscoveryNeeded()")
+        self.assertIn("ColgramConfig.isBuiltinProxyEnabled()", cat_needed)
+        self.assertIn("!isInAutoCatalogCooldown()", cat_needed)
+        self.assertIn("!hasMetCatalogStopTarget(getSelectableProxies(), AUTO_CATALOG_STOP_TARGET)", cat_needed)
+        self.assertNotIn("isAutoProxyEnabled()", cat_needed)
+        self.assertNotIn("isTelegramConnected()", cat_needed)
+        self.assertNotIn("bytesFromTarget()", cat_needed)
+
         bg_needed = _extract_method(pm, "private static boolean backgroundRelayOrProxyWorkNeeded(boolean manual)")
         self.assertIn("boolean l3RescueNeeded = isL3RelayRescueWorkNeeded();", bg_needed)
-        self.assertIn("if (!ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) return false;", bg_needed)
+        self.assertIn("boolean catalogNeeded = catalogDiscoveryNeeded();", bg_needed)
+        self.assertIn("if (!catalogNeeded && !ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded) return false;", bg_needed)
+        self.assertIn("if (catalogNeeded) return true;", bg_needed)
 
         cat_allowed = _extract_method(pm, "private static boolean catalogChecksAllowed()")
         self.assertIn("boolean l3RescueNeeded = isL3RelayRescueWorkNeeded();", cat_allowed)
-        self.assertIn("if (!manualCatalogScanRequested && !ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded)", cat_allowed)
-        self.assertIn("&& !l3RescueNeeded", cat_allowed)
+        self.assertIn("boolean catalogNeeded = catalogDiscoveryNeeded();", cat_allowed)
+        self.assertIn("if (!manualCatalogScanRequested && !catalogNeeded", cat_allowed)
+        self.assertIn("&& !ColgramConfig.isAutoProxyEnabled() && !l3RescueNeeded)", cat_allowed)
+        self.assertIn("if (!catalogNeeded && ColgramDpiBypass.isBound()", cat_allowed)
 
         fetch_all = _extract_method(pm, "private static void fetchAndVerifyAllSources(boolean foreground)")
+        self.assertIn("if (!foreground && !catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false)) return;", fetch_all)
         self.assertIn("!foreground && (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())", fetch_all)
         self.assertIn("if (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())", fetch_all)
+
+        boot_job = _read(CORE / "ColgramBootJobService.java")
+        self.assertIn("ColgramProxyManager.catalogDiscoveryNeeded()", boot_job)
 
         trigger = _extract_method(pm, "public static void triggerImmediateL3RelayRefresh()")
         self.assertIn("if (!ColgramConfig.isAutoProxyEnabled() && !ColgramDpiBypass.isInternalL3RelayRescueAllowed()) return;", trigger)
@@ -135,6 +151,8 @@ class Cg15FailoverContractsTest(unittest.TestCase):
         # Explicit auto-proxy switching stays strictly opt-in.
         auto_conn = _extract_method(pm, "private static void autoConnectIfBlocked()")
         self.assertIn("if (!ColgramConfig.isAutoProxyEnabled()) return;", auto_conn)
+        em_apply = _extract_method(pm, "private static void applyEmergencyVerifiedProxyIfL3Blocked()")
+        self.assertIn("if (!ColgramConfig.isAutoProxyEnabled()) return;", em_apply)
         guest_probe = _extract_method(pm, "private static boolean startBackgroundGuestProbe(")
         self.assertIn("&& ColgramConfig.isAutoProxyEnabled()) {\n                                applyEmergencyVerifiedProxyIfL3Blocked();", guest_probe.replace("\r\n", "\n"))
 

@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_UPSTREAM_REPO = "DrKLO/Telegram"
 DOTTED_VERSION_RE = re.compile(r"(\d+(?:\.\d+)+)")
+COMMIT_UPDATE_VERSION_RE = re.compile(r"\bupdate\s+to\s+(\d+(?:\.\d+)+)", re.IGNORECASE)
 TRAILING_BUILD_RE = re.compile(r"[_-](\d+)$")
 
 
@@ -63,29 +64,73 @@ def read_pinned_config(repo_root: str) -> Dict[str, Any]:
         return {}
 
 
+def parse_commit_update_version(message: Optional[str]) -> Optional[str]:
+    """Extracts version from DrKLO/Telegram commit titles like 'update to 13.4.4 (7407)'."""
+    if not message:
+        return None
+    first_line = message.splitlines()[0].strip() if message.splitlines() else message.strip()
+    m = COMMIT_UPDATE_VERSION_RE.search(first_line)
+    return m.group(1) if m else None
+
+
+def fetch_latest_commit_release(
+    repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12
+) -> Tuple[Optional[str], Optional[str]]:
+    """Checks recent commits for 'update to X.Y.Z' when upstream stops pushing Git tags."""
+    commits_url = f"https://api.github.com/repos/{repo}/commits?per_page=10"
+    try:
+        payload = _http_get_json(commits_url, timeout=timeout)
+        if not isinstance(payload, list):
+            return None, None
+        best_ver: Optional[str] = None
+        best_sha: Optional[str] = None
+        best_tuple: Tuple[int, ...] = ()
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            commit_obj = item.get("commit")
+            msg = commit_obj.get("message") if isinstance(commit_obj, dict) else None
+            ver = parse_commit_update_version(msg if isinstance(msg, str) else None)
+            if not ver:
+                continue
+            ver_tuple = parse_semver_tuple(ver)
+            if ver_tuple > best_tuple:
+                best_tuple = ver_tuple
+                best_ver = ver
+                sha = item.get("sha")
+                best_sha = sha if isinstance(sha, str) else None
+        return best_ver, best_sha
+    except (urllib.error.URLError, ValueError, OSError):
+        return None, None
+
+
 def fetch_tag_commit_sha(
     tag: Optional[str], repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12
 ) -> Optional[str]:
-    """Resolves the commit SHA for an upstream Git tag via GitHub Git Data API."""
+    """Resolves the commit SHA for an upstream Git tag (or commit-fallback version) via GitHub API."""
     if not tag:
         return None
     ref_url = f"https://api.github.com/repos/{repo}/git/ref/tags/{tag}"
     try:
         ref_data = _http_get_json(ref_url, timeout=timeout)
-        if not isinstance(ref_data, dict):
-            return None
-        obj = ref_data.get("object")
-        if not isinstance(obj, dict):
-            return None
-        sha = obj.get("sha")
-        obj_type = obj.get("type")
-        if obj_type == "tag" and isinstance(obj.get("url"), str):
-            tag_obj = _http_get_json(obj["url"], timeout=timeout)
-            if isinstance(tag_obj, dict) and isinstance(tag_obj.get("object"), dict):
-                return tag_obj["object"].get("sha")
-        return sha if isinstance(sha, str) else None
+        if isinstance(ref_data, dict):
+            obj = ref_data.get("object")
+            if isinstance(obj, dict):
+                sha = obj.get("sha")
+                obj_type = obj.get("type")
+                if obj_type == "tag" and isinstance(obj.get("url"), str):
+                    tag_obj = _http_get_json(obj["url"], timeout=timeout)
+                    if isinstance(tag_obj, dict) and isinstance(tag_obj.get("object"), dict):
+                        return tag_obj["object"].get("sha")
+                if isinstance(sha, str):
+                    return sha
     except (urllib.error.URLError, ValueError, OSError):
-        return None
+        pass
+
+    commit_ver, commit_sha = fetch_latest_commit_release(repo=repo, timeout=timeout)
+    if commit_ver and commit_sha and parse_semver_tuple(commit_ver) == parse_semver_tuple(tag):
+        return commit_sha
+    return None
 
 
 def read_local_version(telegram_dir: str) -> str:
@@ -151,22 +196,28 @@ def _http_get_json(url: str, timeout: int = 12) -> Any:
 
 
 def fetch_latest_upstream_tag(repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12) -> Optional[str]:
-    """Fetches the highest release tag name from DrKLO/Telegram via GitHub REST API."""
+    """Fetches the highest upstream release version from tags, releases, and /commits fallback."""
+    candidates: List[str] = []
+
     tags_url = f"https://api.github.com/repos/{repo}/tags?per_page=20"
     try:
         payload = _http_get_json(tags_url, timeout=timeout)
         if isinstance(payload, list):
-            candidates: List[str] = []
             for item in payload:
                 if isinstance(item, dict) and isinstance(item.get("name"), str):
                     name = item["name"].strip()
                     if DOTTED_VERSION_RE.search(name):
                         candidates.append(name)
-            if candidates:
-                candidates.sort(key=parse_semver_tuple, reverse=True)
-                return candidates[0]
     except (urllib.error.URLError, ValueError, OSError):
         pass
+
+    commit_ver, _ = fetch_latest_commit_release(repo=repo, timeout=timeout)
+    if commit_ver:
+        candidates.append(commit_ver)
+
+    if candidates:
+        candidates.sort(key=parse_semver_tuple, reverse=True)
+        return candidates[0]
 
     latest_url = f"https://api.github.com/repos/{repo}/releases/latest"
     try:

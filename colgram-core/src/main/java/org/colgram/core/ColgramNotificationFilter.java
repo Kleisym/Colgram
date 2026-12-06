@@ -50,6 +50,7 @@ public final class ColgramNotificationFilter {
     private static final Set<String> SUPPORTED_PACKAGES = Set.of(
             "org.colgram.messenger.web",
             "org.colgram.messenger",
+            "org.colgram.messenger.beta",
             "org.telegram.messenger",
             "org.telegram.messenger.web",
             "org.telegram.messenger.beta",
@@ -98,9 +99,24 @@ public final class ColgramNotificationFilter {
         return sb.toString();
     }
 
+    private static String collapseSpaced(Pattern pattern, String input, boolean stripPattern) {
+        Matcher m = pattern.matcher(input);
+        if (!m.find()) {
+            return input;
+        }
+        StringBuffer sb = new StringBuffer(input.length());
+        do {
+            String g = m.group();
+            String rep = stripPattern ? SPACED_STRIP.matcher(g).replaceAll("") : g.replace(" ", "");
+            m.appendReplacement(sb, Matcher.quoteReplacement(rep));
+        } while (m.find());
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
     private static String normalizeProse(String input) {
-        String collapsed = SPACED.matcher(input).replaceAll(m -> SPACED_STRIP.matcher(m.group()).replaceAll(""));
-        collapsed = SPACED_WS.matcher(collapsed).replaceAll(m -> m.group().replace(" ", ""));
+        String collapsed = collapseSpaced(SPACED, input, true);
+        collapsed = collapseSpaced(SPACED_WS, collapsed, false);
         boolean hasCyr = CYR.matcher(collapsed).find();
         Matcher wm = WORD.matcher(collapsed);
         StringBuffer out = new StringBuffer(collapsed.length());

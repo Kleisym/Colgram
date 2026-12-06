@@ -43,14 +43,26 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         vpn = _read(VENDOR / "ColgramVpnService.java")
         open_fn = _extract_method(vpn, "public ParcelFileDescriptor open(TunOptions options)")
         self.assertNotIn("Build.VERSION.SDK_INT < 33 && !v4Excludes.isEmpty()", open_fn)
-        self.assertIn("computeComplementaryIpv4RoutesViaCore(", open_fn)
+        self.assertNotIn("computeComplementaryIpv4RoutesViaCore(", open_fn)
+        self.assertIn('builder.addRoute("0.0.0.0", 0);', open_fn)
+        self.assertIn("subtractIpv4CidrsViaCore(", open_fn)
+        self.assertIn("subtractIpv6CidrsViaCore(", open_fn)
+        self.assertIn("excludeCidrRoute(builder, cidr)", open_fn)
         self.assertIn("v4TunCidrs", open_fn)
         self.assertIn("v6TunCidrs", open_fn)
         self.assertIn("v6DnsIps", open_fn)
+        self.assertIn("builder.addRoute(dnsIp, 32);", open_fn)
         self.assertIn("builder.addRoute(dnsIp, 128);", open_fn)
         self.assertIn("if (systemDpi) {\n                applyPackage(builder, getPackageName(), false);", open_fn.replace("    applyPackage", "applyPackage"))
         self.assertIn("applyPackage(builder, getPackageName(), false);", open_fn)
         self.assertIn("builder.addAllowedApplication(getPackageName());", open_fn)
+
+        start_fn = _extract_method(vpn, "private void startProfile(int startId)")
+        self.assertIn("sanitizeThrowableSummary(t)", start_fn)
+        self.assertNotIn("t.getMessage()", vpn)
+        ipv6_sync = _extract_method(vpn, "private void syncSystemDpiIpv6State()")
+        self.assertIn("SYSTEM_DPI_IPV6_DEBOUNCE_MS", ipv6_sync)
+        self.assertIn("applyDebouncedSystemDpiIpv6(", ipv6_sync)
 
         pb = _read(CORE / "ColgramProfileBuilder.java")
         sys_fn = _extract_method(
@@ -58,8 +70,16 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
             "public static String forSystemDpiSocks(String host, int port, String username, String password,\n"
             "                                           int localDnsPort, boolean enableIpv6)",
         )
+        self.assertIn('.put("stack", "gvisor")', sys_fn)
+        self.assertIn('.put("ip_is_private", true).put("outbound", "direct")', sys_fn)
+        self.assertIn("directOutbound()", sys_fn)
         self.assertIn('.put("log", new JSONObject().put("level", "warn").put("timestamp", true))', sys_fn)
         self.assertNotIn('.put("disabled", true)', sys_fn)
+        excl_fn = _extract_method(pb, "static String[] systemDpiRouteExcludeCidrs(boolean enableIpv6)")
+        for cidr in ("100.64.0.0/10", "0.0.0.0/8", "240.0.0.0/4", "255.255.255.255/32", "ff00::/8"):
+            self.assertIn(f'"{cidr}"', excl_fn)
+        self.assertIn("public static java.util.List<String> subtractIpv4Cidrs(", pb)
+        self.assertIn("public static java.util.List<String> subtractIpv6Cidrs(", pb)
 
         tun = _read(CORE / "ColgramCallSocksTunnel.java")
         tun_status = _extract_method(tun, "public static String status(Context context, boolean localDpi)")
@@ -119,13 +139,17 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         self.assertIn("CELLULAR_BYPASS_SELECTION_TCP_TIMEOUT_MS = 3_500;", pm)
         self.assertIn("DIRECT_BYPASS_RETRY_DELAY_MS = 5_000L;", pm)
 
+        http_budget = _extract_method(pm, "private static int dpiBypassFeedBudgetMs()")
+        self.assertIn("5_500 : 5_000", http_budget)
         http_bridge = _extract_method(pm, "private static String httpGetViaDpiBypassBridge(")
         self.assertIn("ColgramDohResolver.createProtectedConnectProxy(", http_bridge)
+        self.assertIn("Math.max(1_200, Math.min(5_500, budgetMs))", http_bridge)
         http_get = _extract_method(pm, "private static String httpGet(String sourceUrl)")
+        self.assertIn("12_000L", http_get)
         self.assertIn("httpGetViaDpiBypassBridge(url, dpiBypassFeedBudgetMs())", http_get)
         self.assertIn("httpGetOnce(url, java.net.Proxy.NO_PROXY", http_get)
         http_l3 = _extract_method(pm, "private static String httpGetL3Fast(String sourceUrl, int budgetMs)")
-        self.assertIn("httpGetViaDpiBypassBridge(url, dpiBypassFeedBudgetMs())", http_l3)
+        self.assertIn("httpGetViaDpiBypassBridge(url, Math.min(bounded, dpiBypassFeedBudgetMs()))", http_l3)
         multi = _extract_method(pm, "private static String httpGetViaNativeMultiSplit(")
         self.assertNotIn('"vk.com"', multi)
 
@@ -138,7 +162,11 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         self.assertIn("mainHandler.postDelayed(directBypassCutoff, DIRECT_BYPASS_RETRY_DELAY_MS);", chk)
 
         gp = _read(CORE / "ColgramGuestProxyProbe.java")
-        self.assertIn("long directTimeoutMs = bypassEligible ? 5_000L : CHECK_TIMEOUT_MS;", gp)
+        self.assertIn("DIRECT_FIRST_PROBE_TIMEOUT_MS = 2_500L;", gp)
+        self.assertIn("long directTimeoutMs = bypassEligible ? DIRECT_FIRST_PROBE_TIMEOUT_MS : CHECK_TIMEOUT_MS;", gp)
+        bg_guest = _extract_method(pm, "private static boolean startBackgroundGuestProbe(")
+        self.assertIn("shouldPreferBypassForBackgroundProbe(candidate, selection.network)", bg_guest)
+        self.assertIn("recordDirectMtprotoProbeOutcome(", bg_guest)
 
         nd = _read(CORE / "ColgramNativeDesync.java")
         self.assertIn("public void sendProxyHopDesync(", nd)
@@ -148,6 +176,43 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         self.assertIn("sendProxyHopDesync(", hop)
         self.assertNotIn("writeTlsRecordSplitAt", hop)
         self.assertNotIn("executeParallelReplayPlan", hop)
+        self.assertIn("runReplayableProxyHopSession(", dpi)
+        self.assertIn("buildProxyHopFallbackModes(", dpi)
+
+    def test_cg24_dns_truncation_udp_api32_jni_and_passive_catalog_discovery_locks(self):
+        dns = _read(CORE / "ColgramLocalDnsProxy.java")
+        empty_fn = _extract_method(dns, "static byte[] buildEmptyNoErrorReply(byte[] query)")
+        servfail_fn = _extract_method(dns, "static byte[] buildServFailReply(byte[] query)")
+        self.assertIn("questionSectionEndOffset(query)", empty_fn)
+        self.assertIn("Arrays.copyOf(query, end)", empty_fn)
+        self.assertNotIn("query.clone()", empty_fn)
+        self.assertIn("questionSectionEndOffset(query)", servfail_fn)
+        self.assertIn("Arrays.copyOf(query, end)", servfail_fn)
+        self.assertNotIn("query.clone()", servfail_fn)
+
+        udp = _read(CORE / "ColgramUdpTunnel.java")
+        self.assertNotIn(".transferTo(", udp)
+        self.assertIn("new byte[8192]", udp)
+
+        desync_c = _read(ROOT / "colgram-core/src/main/cpp/colgram_desync.c")
+        fd_prot = _extract_method(desync_c, "static int invoke_fd_protector(")
+        self.assertIn("GetMethodID", fd_prot)
+        self.assertGreaterEqual(fd_prot.count("ExceptionClear"), 2)
+
+        jni_bridge = _read(ROOT / "tools/warpgo/native/jni_bridge.c")
+        set_vpn = _extract_method(jni_bridge, "Java_org_colgram_core_ColgramMasqueNative_colgram_1masque_1set_1vpn(")
+        self.assertIn("vpn_vm = NULL;", set_vpn)
+        prot_fd = _extract_method(jni_bridge, "int colgram_masque_protect_fd(int fd)")
+        self.assertIn("if (vm == NULL || active_service == NULL) return 1;", prot_fd)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        self.assertIn("static boolean catalogDiscoveryNeeded()", pm)
+        self.assertIn("catalogDiscoveryNeeded()", _extract_method(pm, "private static boolean backgroundRelayOrProxyWorkNeeded(boolean manual)"))
+        self.assertIn("catalogDiscoveryNeeded()", _extract_method(pm, "private static boolean catalogChecksAllowed()"))
+        self.assertIn("if (!ColgramConfig.isAutoProxyEnabled()) return;", _extract_method(pm, "private static void autoConnectIfBlocked()"))
+        self.assertIn("if (!ColgramConfig.isAutoProxyEnabled()) return;", _extract_method(pm, "private static void applyEmergencyVerifiedProxyIfL3Blocked()"))
+        bj = _read(CORE / "ColgramBootJobService.java")
+        self.assertIn("ColgramProxyManager.catalogDiscoveryNeeded()", bj)
 
     def test_cg23_mirrors_byte_identical_with_telegram_src(self):
         if not (TG_SRC / "TMessagesProj").is_dir():

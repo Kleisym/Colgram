@@ -524,6 +524,26 @@ public final class ColgramSessionHygiene {
         return lastReadReceiptRpcAtMs.replace(account, prev, nowMs);
     }
 
+    /**
+     * Returns remaining milliseconds before the next viewer-lookup RPC is permitted for {@code account},
+     * or 0L if allowed immediately. Callers schedule a delayed retry rather than emitting fake empty state.
+     */
+    public static long getReadReceiptRetryDelayMs(int account) {
+        return getReadReceiptRetryDelayMs(account, System.currentTimeMillis());
+    }
+
+    public static long getReadReceiptRetryDelayMs(int account, long nowMs) {
+        Long prev = lastReadReceiptRpcAtMs.get(account);
+        if (prev == null || nowMs < prev) {
+            return 0L;
+        }
+        long elapsed = nowMs - prev;
+        if (elapsed >= READ_RECEIPT_PACING_MS) {
+            return 0L;
+        }
+        return Math.max(60L, READ_RECEIPT_PACING_MS - elapsed + 25L);
+    }
+
     public static void resetReadReceiptPacingForTest() {
         lastReadReceiptRpcAtMs.clear();
     }

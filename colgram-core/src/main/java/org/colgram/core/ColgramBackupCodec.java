@@ -37,7 +37,8 @@ public final class ColgramBackupCodec {
         return path.startsWith("shared_prefs/")
                 || path.startsWith("files/")
                 || path.startsWith("databases/")
-                || path.startsWith("vault_raw/");
+                || path.startsWith("vault_raw/")
+                || path.startsWith("account_export/");
     }
 
     public static byte[] encodeSnapshot(Map<String, byte[]> entries, long createdAtMs) throws Exception {
@@ -164,6 +165,739 @@ public final class ColgramBackupCodec {
             return ColgramCryptoVault.decryptWithAad(key, cipherBlob, header);
         } finally {
             ColgramCryptoVault.zeroize(key);
+        }
+    }
+
+    // =========================================================================================
+    // Portable Single-Account Encrypted Archive (.colgram-acc) & tgnet.dat / StringSession Codec
+    // =========================================================================================
+
+    public static final String ACCOUNT_EXPORT_META_PATH = "account_export/meta.properties";
+    public static final String ACCOUNT_EXPORT_USERCONFIG_PATH = "account_export/userconfing.xml";
+    public static final String ACCOUNT_EXPORT_TGNET_PREFIX = "account_export/tgnet/";
+    public static final int MIN_EXPORT_PASSPHRASE_LEN = 4;
+
+    private static final int TL_BOOL_TRUE = 0x997275b5;
+    private static final int TL_BOOL_FALSE = 0xbc799737;
+
+    public static final class SingleAccountArchive {
+        public final long userId;
+        public final String name;
+        public final String username;
+        public final String phone;
+        public final boolean isBot;
+        public final String botToken;
+        public final int dcId;
+        public final long exportedAtMs;
+        public final byte[] userConfigXml;
+        public final Map<String, byte[]> tgnetFiles;
+
+        public SingleAccountArchive(
+                long userId,
+                String name,
+                String username,
+                String phone,
+                boolean isBot,
+                String botToken,
+                int dcId,
+                long exportedAtMs,
+                byte[] userConfigXml,
+                Map<String, byte[]> tgnetFiles) {
+            this.userId = userId;
+            this.name = name != null ? name : "";
+            this.username = username != null ? username : "";
+            this.phone = phone != null ? phone : "";
+            this.isBot = isBot;
+            this.botToken = botToken != null ? botToken : "";
+            this.dcId = dcId;
+            this.exportedAtMs = exportedAtMs;
+            this.userConfigXml = userConfigXml != null ? userConfigXml : new byte[0];
+            this.tgnetFiles = tgnetFiles != null ? tgnetFiles : new LinkedHashMap<>();
+        }
+    }
+
+    public static final class TgnetSessionInfo {
+        public final int dcId;
+        public final boolean testBackend;
+        public final String dcAddress;
+        public final int dcPort;
+        public final byte[] authKeyPerm;
+        public final long authKeyPermId;
+
+        public TgnetSessionInfo(
+                int dcId,
+                boolean testBackend,
+                String dcAddress,
+                int dcPort,
+                byte[] authKeyPerm,
+                long authKeyPermId) {
+            this.dcId = dcId;
+            this.testBackend = testBackend;
+            this.dcAddress = dcAddress != null ? dcAddress : defaultDcIpv4(dcId);
+            this.dcPort = dcPort > 0 ? dcPort : 443;
+            this.authKeyPerm = authKeyPerm;
+            this.authKeyPermId = authKeyPermId;
+        }
+    }
+
+    public static String defaultDcIpv4(int dcId) {
+        switch (dcId) {
+            case 1: return "149.154.175.53";
+            case 2: return "149.154.167.51";
+            case 3: return "149.154.175.100";
+            case 4: return "149.154.167.91";
+            case 5: return "91.108.56.130";
+            default: return "149.154.167.51";
+        }
+    }
+
+    public static byte[] encodeSingleAccountArchive(
+            long userId,
+            String name,
+            String username,
+            String phone,
+            boolean isBot,
+            String botToken,
+            int dcId,
+            byte[] userConfigXml,
+            Map<String, byte[]> tgnetFiles,
+            char[] passphrase) throws Exception {
+        if (passphrase == null || passphrase.length < MIN_EXPORT_PASSPHRASE_LEN) {
+            throw new GeneralSecurityException("Passphrase must be at least " + MIN_EXPORT_PASSPHRASE_LEN + " characters");
+        }
+        boolean hasXml = userConfigXml != null && userConfigXml.length > 0;
+        boolean hasDat = tgnetFiles != null && !tgnetFiles.isEmpty();
+        if (!hasXml && !hasDat) {
+            throw new IllegalArgumentException("Account session has neither userconfing nor tgnet.dat");
+        }
+        int effectiveDc = dcId;
+        if (effectiveDc <= 0 && tgnetFiles != null) {
+            byte[] mainDat = tgnetFiles.get("tgnet.dat");
+            TgnetSessionInfo parsed = parseTgnetDat(mainDat);
+            if (parsed != null && parsed.dcId > 0) {
+                effectiveDc = parsed.dcId;
+            }
+        }
+        long nowMs = System.currentTimeMillis();
+        java.util.Properties props = new java.util.Properties();
+        props.setProperty("format", "colgram-single-account-v1");
+        props.setProperty("userId", Long.toString(userId));
+        props.setProperty("name", name != null ? name : "");
+        props.setProperty("username", username != null ? username : "");
+        props.setProperty("phone", phone != null ? phone : "");
+        props.setProperty("isBot", Boolean.toString(isBot));
+        props.setProperty("botToken", botToken != null ? botToken : "");
+        props.setProperty("dcId", Integer.toString(effectiveDc));
+        props.setProperty("exportedAtMs", Long.toString(nowMs));
+
+        ByteArrayOutputStream metaOut = new ByteArrayOutputStream(512);
+        props.store(metaOut, null);
+
+        Map<String, byte[]> entries = new LinkedHashMap<>();
+        entries.put(ACCOUNT_EXPORT_META_PATH, metaOut.toByteArray());
+        if (hasXml) {
+            entries.put(ACCOUNT_EXPORT_USERCONFIG_PATH, userConfigXml);
+        }
+        if (tgnetFiles != null) {
+            for (Map.Entry<String, byte[]> e : tgnetFiles.entrySet()) {
+                String k = e.getKey();
+                byte[] v = e.getValue();
+                if (k == null || v == null) continue;
+                String cleanName = sanitizeSimpleFileName(k);
+                if (!cleanName.isEmpty()) {
+                    entries.put(ACCOUNT_EXPORT_TGNET_PREFIX + cleanName, v);
+                }
+            }
+        }
+        byte[] snapshot = encodeSnapshot(entries, nowMs);
+        try {
+            return encryptEnvelope(snapshot, passphrase, true);
+        } finally {
+            ColgramCryptoVault.zeroize(snapshot);
+        }
+    }
+
+    public static SingleAccountArchive decodeSingleAccountArchive(byte[] envelope, char[] passphrase) throws Exception {
+        if (!isPassphraseProtected(envelope)) {
+            throw new GeneralSecurityException("Not a passphrase-protected .colgram-acc archive");
+        }
+        if (passphrase == null || passphrase.length == 0) {
+            throw new GeneralSecurityException("Passphrase required");
+        }
+        byte[] plainSnap = decryptEnvelope(envelope, passphrase);
+        try {
+            Map<String, byte[]> entries = decodeSnapshot(plainSnap);
+            byte[] metaBytes = entries.get(ACCOUNT_EXPORT_META_PATH);
+            if (metaBytes == null || metaBytes.length == 0) {
+                throw new IllegalArgumentException("Archive is not a single-account .colgram-acc export");
+            }
+            java.util.Properties props = new java.util.Properties();
+            props.load(new ByteArrayInputStream(metaBytes));
+            if (!"colgram-single-account-v1".equals(props.getProperty("format", ""))) {
+                throw new IllegalArgumentException("Unsupported account archive format");
+            }
+            long userId = parseLongSafe(props.getProperty("userId"), 0L);
+            String name = props.getProperty("name", "");
+            String username = props.getProperty("username", "");
+            String phone = props.getProperty("phone", "");
+            boolean isBot = Boolean.parseBoolean(props.getProperty("isBot", "false"));
+            String botToken = props.getProperty("botToken", "");
+            int dcId = (int) parseLongSafe(props.getProperty("dcId"), 0L);
+            long exportedAtMs = parseLongSafe(props.getProperty("exportedAtMs"), 0L);
+
+            byte[] xml = entries.get(ACCOUNT_EXPORT_USERCONFIG_PATH);
+            Map<String, byte[]> tgnet = new LinkedHashMap<>();
+            for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+                String k = e.getKey();
+                if (k != null && k.startsWith(ACCOUNT_EXPORT_TGNET_PREFIX)) {
+                    String fname = sanitizeSimpleFileName(k.substring(ACCOUNT_EXPORT_TGNET_PREFIX.length()));
+                    if (!fname.isEmpty() && e.getValue() != null) {
+                        tgnet.put(fname, e.getValue());
+                    }
+                }
+            }
+            if ((xml == null || xml.length == 0) && tgnet.isEmpty()) {
+                throw new IllegalArgumentException("Archive contains no session data");
+            }
+            return new SingleAccountArchive(
+                    userId, name, username, phone, isBot, botToken, dcId, exportedAtMs, xml, tgnet);
+        } finally {
+            ColgramCryptoVault.zeroize(plainSnap);
+        }
+    }
+
+    private static String sanitizeSimpleFileName(String name) {
+        if (name == null) return "";
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        String base = slash >= 0 ? name.substring(slash + 1) : name;
+        base = base.trim();
+        if (base.isEmpty() || base.contains("..") || base.length() > 96) {
+            return "";
+        }
+        for (int i = 0; i < base.length(); i++) {
+            char c = base.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '-';
+            if (!ok) return "";
+        }
+        return base;
+    }
+
+    private static long parseLongSafe(String raw, long def) {
+        if (raw == null || raw.trim().isEmpty()) return def;
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return def;
+        }
+    }
+
+    /**
+     * Parses native {@code tgnet.dat} (ConnectionsManager v1..v5 + Datacenter v1..v13)
+     * in pure Java and extracts the active DC's 256-byte permanent MTProto auth key.
+     */
+    public static TgnetSessionInfo parseTgnetDat(byte[] tgnetBytes) {
+        if (tgnetBytes == null || tgnetBytes.length < 32) {
+            return null;
+        }
+        try {
+            LeReader r = new LeReader(tgnetBytes);
+            int declaredSize = r.readInt32();
+            int limit = (declaredSize > 0 && declaredSize + 4 <= tgnetBytes.length)
+                    ? (declaredSize + 4)
+                    : tgnetBytes.length;
+            r.setLimit(limit);
+
+            int version = r.readInt32();
+            if (version < 1 || version > 5) {
+                return null;
+            }
+            boolean testBackend = r.readBool();
+            if (version >= 3) {
+                r.readBool(); // clientBlocked
+            }
+            if (version >= 4) {
+                r.readString(); // lastInitSystemLangcode
+            }
+            boolean hasCurrentDc = r.readBool();
+            if (!hasCurrentDc) {
+                return null;
+            }
+            int currentDcId = r.readInt32();
+            r.readInt32(); // timeDifference
+            r.readInt32(); // lastDcUpdateTime
+            r.readInt64(); // pushSessionId
+            if (version >= 2) {
+                r.readBool(); // registeredForInternalPush
+            }
+            if (version >= 5) {
+                r.readInt32(); // lastServerTime
+            }
+            int destroyCount = r.readInt32();
+            if (destroyCount < 0 || destroyCount > 4096) {
+                return null;
+            }
+            for (int i = 0; i < destroyCount; i++) {
+                r.readInt64();
+            }
+            int dcCount = r.readInt32();
+            if (dcCount <= 0 || dcCount > 64) {
+                return null;
+            }
+
+            TgnetSessionInfo bestMatch = null;
+            TgnetSessionInfo fallbackAuthorized = null;
+            for (int d = 0; d < dcCount; d++) {
+                int dcVer = r.readInt32();
+                if (dcVer < 1 || dcVer > 20) {
+                    return bestMatch != null ? bestMatch : fallbackAuthorized;
+                }
+                int dcId = r.readInt32();
+                if (dcVer >= 3) {
+                    r.readInt32(); // lastInitVersion
+                }
+                if (dcVer >= 10) {
+                    r.readInt32(); // lastInitMediaVersion
+                }
+                int addrLists = dcVer >= 5 ? 4 : 1;
+                String firstIpv4 = null;
+                int firstPort = 443;
+                for (int b = 0; b < addrLists; b++) {
+                    int addrCount = r.readInt32();
+                    if (addrCount < 0 || addrCount > 512) {
+                        return bestMatch != null ? bestMatch : fallbackAuthorized;
+                    }
+                    for (int a = 0; a < addrCount; a++) {
+                        String ip = r.readString();
+                        int port = r.readInt32();
+                        int flags = dcVer >= 7 ? r.readInt32() : 0;
+                        String secret = dcVer >= 9 ? r.readString() : "";
+                        if (b == 0 && firstIpv4 == null && ip != null && !ip.isEmpty() && (flags == 0 || secret.isEmpty())) {
+                            firstIpv4 = ip;
+                            firstPort = port;
+                        }
+                    }
+                }
+                boolean isCdn = dcVer >= 6 && r.readBool();
+                int permLen = r.readInt32();
+                byte[] permKey = permLen > 0 ? r.readRawBytes(permLen) : null;
+                long permKeyId = 0L;
+                if (dcVer >= 4) {
+                    permKeyId = r.readInt64();
+                } else {
+                    int idLen = r.readInt32();
+                    if (idLen != 0) permKeyId = r.readInt64();
+                }
+                if (dcVer >= 8) {
+                    int tempLen = r.readInt32();
+                    if (tempLen > 0) r.readRawBytes(tempLen);
+                    r.readInt64();
+                }
+                if (dcVer >= 12) {
+                    int mediaTempLen = r.readInt32();
+                    if (mediaTempLen > 0) r.readRawBytes(mediaTempLen);
+                    r.readInt64();
+                }
+                int authorized = r.readInt32();
+                int saltCount = r.readInt32();
+                if (saltCount < 0 || saltCount > 2048) {
+                    return bestMatch != null ? bestMatch : fallbackAuthorized;
+                }
+                for (int s = 0; s < saltCount; s++) {
+                    r.readInt32();
+                    r.readInt32();
+                    r.readInt64();
+                }
+                if (dcVer >= 13) {
+                    int mediaSaltCount = r.readInt32();
+                    if (mediaSaltCount < 0 || mediaSaltCount > 2048) {
+                        return bestMatch != null ? bestMatch : fallbackAuthorized;
+                    }
+                    for (int s = 0; s < mediaSaltCount; s++) {
+                        r.readInt32();
+                        r.readInt32();
+                        r.readInt64();
+                    }
+                }
+
+                if (!isCdn && permKey != null && permKey.length == 256) {
+                    TgnetSessionInfo info = new TgnetSessionInfo(
+                            dcId, testBackend, firstIpv4 != null ? firstIpv4 : defaultDcIpv4(dcId),
+                            firstPort, permKey, permKeyId);
+                    if (dcId == currentDcId) {
+                        bestMatch = info;
+                    } else if (fallbackAuthorized == null && authorized != 0) {
+                        fallbackAuthorized = info;
+                    }
+                }
+            }
+            return bestMatch != null ? bestMatch : fallbackAuthorized;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Encodes a {@link TgnetSessionInfo} into a standard Telethon v1 StringSession
+     * ({@code '1' + Base64UrlSafe(dcId[1] + ip[4] + port[2 BE] + authKey[256])}).
+     */
+    public static String toTelethonStringSession(TgnetSessionInfo info) {
+        if (info == null || info.authKeyPerm == null || info.authKeyPerm.length != 256) {
+            return null;
+        }
+        if (info.dcId < 1 || info.dcId > 255) {
+            return null;
+        }
+        byte[] ipBytes = parseIpv4Literal(info.dcAddress);
+        if (ipBytes == null) {
+            ipBytes = parseIpv4Literal(defaultDcIpv4(info.dcId));
+        }
+        if (ipBytes == null) {
+            return null;
+        }
+        int port = (info.dcPort > 0 && info.dcPort <= 65535) ? info.dcPort : 443;
+        byte[] raw = new byte[1 + 4 + 2 + 256];
+        raw[0] = (byte) (info.dcId & 0xFF);
+        System.arraycopy(ipBytes, 0, raw, 1, 4);
+        raw[5] = (byte) ((port >>> 8) & 0xFF);
+        raw[6] = (byte) (port & 0xFF);
+        System.arraycopy(info.authKeyPerm, 0, raw, 7, 256);
+        try {
+            return "1" + java.util.Base64.getUrlEncoder().encodeToString(raw);
+        } finally {
+            ColgramCryptoVault.zeroize(raw);
+        }
+    }
+
+    /**
+     * Parses a Telethon v1 StringSession (IPv4 263B or IPv6 275B payload) into {@link TgnetSessionInfo}.
+     */
+    public static TgnetSessionInfo parseTelethonStringSession(String sessionStr) {
+        if (sessionStr == null) return null;
+        String clean = sessionStr.trim();
+        if (clean.length() < 340 || clean.charAt(0) != '1') {
+            return null;
+        }
+        String b64 = clean.substring(1).replace('-', '+').replace('_', '/');
+        while ((b64.length() & 3) != 0) {
+            b64 += "=";
+        }
+        byte[] raw;
+        try {
+            raw = java.util.Base64.getDecoder().decode(b64);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        try {
+            int dcId;
+            String ipStr;
+            int port;
+            int keyOffset;
+            if (raw.length == 263) {
+                dcId = raw[0] & 0xFF;
+                ipStr = (raw[1] & 0xFF) + "." + (raw[2] & 0xFF) + "." + (raw[3] & 0xFF) + "." + (raw[4] & 0xFF);
+                port = ((raw[5] & 0xFF) << 8) | (raw[6] & 0xFF);
+                keyOffset = 7;
+            } else if (raw.length == 275) {
+                dcId = raw[0] & 0xFF;
+                ipStr = defaultDcIpv4(dcId);
+                port = ((raw[17] & 0xFF) << 8) | (raw[18] & 0xFF);
+                keyOffset = 19;
+            } else {
+                return null;
+            }
+            if (dcId < 1 || dcId > 5) {
+                return null;
+            }
+            byte[] authKey = Arrays.copyOfRange(raw, keyOffset, keyOffset + 256);
+            long keyId = computeAuthKeyIdLe(authKey);
+            return new TgnetSessionInfo(dcId, false, ipStr, port > 0 ? port : 443, authKey, keyId);
+        } finally {
+            ColgramCryptoVault.zeroize(raw);
+        }
+    }
+
+    /**
+     * Synthesizes a native {@code tgnet.dat} (ConnectionsManager v5 + Datacenter v13) from a
+     * 256-byte MTProto permanent auth key so an imported session loads cleanly in {@code libtmessages}.
+     */
+    public static byte[] buildTgnetDat(TgnetSessionInfo info) throws Exception {
+        if (info == null || info.authKeyPerm == null || info.authKeyPerm.length != 256) {
+            throw new IllegalArgumentException("256-byte permanent auth key required");
+        }
+        long keyId = info.authKeyPermId != 0L ? info.authKeyPermId : computeAuthKeyIdLe(info.authKeyPerm);
+        int nowSec = (int) (System.currentTimeMillis() / 1000L);
+        long pushSessionId = 0x434F4C4752414D01L ^ System.nanoTime();
+        if (pushSessionId == 0L) pushSessionId = 1L;
+
+        LeWriter body = new LeWriter(1024);
+        body.writeInt32(5); // ConnectionsManager configVersion = 5
+        body.writeBool(info.testBackend);
+        body.writeBool(false); // clientBlocked
+        body.writeString("ru"); // lastInitSystemLangcode
+        body.writeBool(true); // hasCurrentDc
+        body.writeInt32(info.dcId);
+        body.writeInt32(0); // timeDifference
+        body.writeInt32(nowSec); // lastDcUpdateTime
+        body.writeInt64(pushSessionId);
+        body.writeBool(false); // registeredForInternalPush
+        body.writeInt32(nowSec); // lastServerTime
+        body.writeInt32(0); // sessionsToDestroy count
+        body.writeInt32(1); // datacenters count
+
+        // Datacenter v13
+        body.writeInt32(13); // dc configVersion
+        body.writeInt32(info.dcId);
+        body.writeInt32(1); // lastInitVersion
+        body.writeInt32(1); // lastInitMediaVersion
+        // addressesIpv4
+        body.writeInt32(1);
+        body.writeString(info.dcAddress != null && !info.dcAddress.isEmpty() ? info.dcAddress : defaultDcIpv4(info.dcId));
+        body.writeInt32(info.dcPort > 0 ? info.dcPort : 443);
+        body.writeInt32(0); // flags
+        body.writeString(""); // secret
+        // addressesIpv6, addressesIpv4Download, addressesIpv6Download
+        body.writeInt32(0);
+        body.writeInt32(0);
+        body.writeInt32(0);
+        body.writeBool(false); // isCdnDatacenter
+        body.writeInt32(256);
+        body.writeRawBytes(info.authKeyPerm);
+        body.writeInt64(keyId);
+        body.writeInt32(0); // authKeyTemp len
+        body.writeInt64(0L); // authKeyTempId
+        body.writeInt32(0); // authKeyMediaTemp len
+        body.writeInt64(0L); // authKeyMediaTempId
+        body.writeInt32(1); // authorized = 1
+        body.writeInt32(0); // serverSalts count
+        body.writeInt32(0); // mediaServerSalts count
+
+        byte[] payload = body.toByteArray();
+        LeWriter framed = new LeWriter(4 + payload.length);
+        framed.writeInt32(payload.length);
+        framed.writeRawBytes(payload);
+        return framed.toByteArray();
+    }
+
+    public static long computeAuthKeyIdLe(byte[] authKey256) {
+        if (authKey256 == null || authKey256.length == 0) {
+            return 0L;
+        }
+        try {
+            java.security.MessageDigest sha1 = java.security.MessageDigest.getInstance("SHA-1");
+            byte[] digest = sha1.digest(authKey256);
+            long id = 0L;
+            for (int i = 0; i < 8; i++) {
+                id |= ((long) (digest[12 + i] & 0xFF)) << (8 * i);
+            }
+            return id;
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-1 unavailable", e);
+        }
+    }
+
+    private static byte[] parseIpv4Literal(String ip) {
+        if (ip == null) return null;
+        String[] parts = ip.trim().split("\\.");
+        if (parts.length != 4) return null;
+        byte[] out = new byte[4];
+        try {
+            for (int i = 0; i < 4; i++) {
+                int v = Integer.parseInt(parts[i]);
+                if (v < 0 || v > 255) return null;
+                out[i] = (byte) v;
+            }
+            return out;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Synthesizes a minimal {@code userconfing.xml} carrying a serialized {@code TLRPC.TL_user}
+     * so a raw {@code tgnet.dat} or Telethon StringSession activates a native account slot cleanly
+     * (with {@code syncContacts=false} by default).
+     */
+    public static byte[] buildMinimalUserConfigXml(
+            long userId, String firstName, String username, String phone, boolean isBot, int slot) {
+        long safeUid = userId > 0L ? userId : 1L;
+        LeWriter tlUser = new LeWriter(128);
+        // TL_user_layer199 / minimal TL_userSelf legacy-safe constructor: 0x215c4438 or minimal flags:
+        // Use upstream TL_user#20b1422 (layer 185+) or write base64 only when userId > 0:
+        // Actually UserConfig.loadConfig() deserializes Base64 "user" via SerializedData -> TLRPC.User.TLdeserialize!
+        // TL_userEmpty = 0xd3bc4b7a (id:long) is universally supported across ALL Telegram layers and immediately
+        // gets replaced by MessagesController.loadCurrentUser() on connection! Even better: TL_userSelf_old2 or TL_userEmpty?
+        // Wait: UserObject.isEmpty(TL_userEmpty) is true, whereas TL_userContact_old2 = 0xca3286d5:
+        // id:int32! In 64-bit user IDs, let's check: TL_user_layer165 = 0xeb602f25: flags, flags2, id(long), access_hash(opt), first_name(opt)...
+        int flags = 0;
+        String fn = (firstName == null || firstName.trim().isEmpty()) ? ("UID " + safeUid) : firstName.trim();
+        String un = username == null ? "" : username.trim();
+        String ph = phone == null ? "" : phone.trim();
+        flags |= 2; // first_name
+        if (!un.isEmpty()) flags |= 8;
+        if (!ph.isEmpty()) flags |= 16;
+        flags |= 1024; // self
+        if (isBot) flags |= 16384;
+
+        tlUser.writeInt32(0xeb602f25); // TLRPC.TL_user_layer165 (64-bit id, stable in TLRPC.User.TLdeserialize)
+        tlUser.writeInt32(flags);
+        tlUser.writeInt32(0); // flags2
+        tlUser.writeInt64(safeUid);
+        tlUser.writeString(fn);
+        if (!un.isEmpty()) tlUser.writeString(un);
+        if (!ph.isEmpty()) tlUser.writeString(ph);
+        if (isBot) tlUser.writeInt32(0); // bot_info_version
+
+        String userB64 = java.util.Base64.getEncoder().encodeToString(tlUser.toByteArray());
+        int loginTimeSec = (int) (System.currentTimeMillis() / 1000L);
+        StringBuilder xml = new StringBuilder(512);
+        xml.append("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n");
+        if (slot == 0) {
+            xml.append("    <int name=\"selectedAccount\" value=\"0\" />\n");
+        }
+        xml.append("    <boolean name=\"registeredForPush\" value=\"false\" />\n");
+        xml.append("    <boolean name=\"syncContacts\" value=\"false\" />\n");
+        xml.append("    <boolean name=\"suggestContacts\" value=\"true\" />\n");
+        xml.append("    <boolean name=\"contactsReimported\" value=\"true\" />\n");
+        xml.append("    <int name=\"loginTime\" value=\"").append(loginTimeSec).append("\" />\n");
+        xml.append("    <string name=\"user\">").append(userB64).append("</string>\n");
+        xml.append("</map>\n");
+        return xml.toString().getBytes( java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private static final class LeReader {
+        private final byte[] buf;
+        private int pos;
+        private int limit;
+
+        LeReader(byte[] buf) {
+            this.buf = buf;
+            this.pos = 0;
+            this.limit = buf.length;
+        }
+
+        void setLimit(int lim) {
+            this.limit = Math.min(buf.length, Math.max(0, lim));
+        }
+
+        private void require(int n) {
+            if (n < 0 || pos + n > limit) {
+                throw new IllegalStateException("EOF in tgnet stream");
+            }
+        }
+
+        int readInt32() {
+            require(4);
+            int v = (buf[pos] & 0xFF)
+                    | ((buf[pos + 1] & 0xFF) << 8)
+                    | ((buf[pos + 2] & 0xFF) << 16)
+                    | ((buf[pos + 3] & 0xFF) << 24);
+            pos += 4;
+            return v;
+        }
+
+        long readInt64() {
+            long lo = readInt32() & 0xFFFFFFFFL;
+            long hi = readInt32() & 0xFFFFFFFFL;
+            return lo | (hi << 32);
+        }
+
+        boolean readBool() {
+            int v = readInt32();
+            if (v == TL_BOOL_TRUE) return true;
+            if (v == TL_BOOL_FALSE) return false;
+            return v != 0;
+        }
+
+        byte[] readRawBytes(int len) {
+            if (len < 0 || len > 1024 * 1024) {
+                throw new IllegalStateException("Invalid raw len: " + len);
+            }
+            require(len);
+            byte[] out = Arrays.copyOfRange(buf, pos, pos + len);
+            pos += len;
+            return out;
+        }
+
+        String readString() {
+            require(1);
+            int sl = 1;
+            int l = buf[pos++] & 0xFF;
+            if (l >= 254) {
+                require(3);
+                l = (buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8) | ((buf[pos + 2] & 0xFF) << 16);
+                pos += 3;
+                sl = 4;
+            }
+            if (l < 0 || l > 65536) {
+                throw new IllegalStateException("Invalid TL string len: " + l);
+            }
+            require(l);
+            String s = new String(buf, pos, l, java.nio.charset.StandardCharsets.UTF_8);
+            pos += l;
+            int pad = (4 - ((l + sl) & 3)) & 3;
+            require(pad);
+            pos += pad;
+            return s;
+        }
+    }
+
+    private static final class LeWriter {
+        private final ByteArrayOutputStream out;
+
+        LeWriter(int cap) {
+            this.out = new ByteArrayOutputStream(cap);
+        }
+
+        void writeInt32(int v) {
+            out.write(v & 0xFF);
+            out.write((v >>> 8) & 0xFF);
+            out.write((v >>> 16) & 0xFF);
+            out.write((v >>> 24) & 0xFF);
+        }
+
+        void writeInt64(long v) {
+            writeInt32((int) v);
+            writeInt32((int) (v >>> 32));
+        }
+
+        void writeBool(boolean b) {
+            writeInt32(b ? TL_BOOL_TRUE : TL_BOOL_FALSE);
+        }
+
+        void writeRawBytes(byte[] b) {
+            if (b != null && b.length > 0) {
+                out.write(b, 0, b.length);
+            }
+        }
+
+        void writeString(String s) {
+            byte[] bytes = (s != null ? s : "").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            int l = bytes.length;
+            int sl;
+            if (l <= 253) {
+                out.write(l);
+                sl = 1;
+            } else {
+                out.write(254);
+                out.write(l & 0xFF);
+                out.write((l >>> 8) & 0xFF);
+                out.write((l >>> 16) & 0xFF);
+                sl = 4;
+            }
+            if (l > 0) {
+                out.write(bytes, 0, l);
+            }
+            int pad = (4 - ((l + sl) & 3)) & 3;
+            for (int i = 0; i < pad; i++) {
+                out.write(0);
+            }
+        }
+
+        byte[] toByteArray() {
+            return out.toByteArray();
         }
     }
 }

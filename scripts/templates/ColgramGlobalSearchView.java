@@ -998,7 +998,7 @@ public class ColgramGlobalSearchView extends FrameLayout {
                 if (selected) {
                     bg.setColor(pal.accentPrimary);
                     bg.setStroke(0, 0);
-                    pill.setTextColor(Color.WHITE);
+                    pill.setTextColor(pal.onAccentPrimary);
                 } else {
                     bg.setColor(pal.chipSurface);
                     bg.setStroke(Math.max(1, dp(0.8f)), pal.borderSubtle);

@@ -21,7 +21,13 @@ import java.io.File;
  */
 final class NativeCrashSignal {
 
+    private static volatile boolean installed;
+
     private NativeCrashSignal() {}
+
+    static boolean isInstalled() {
+        return installed;
+    }
 
     static void install(File reportFile) {
         try {
@@ -33,6 +39,7 @@ final class NativeCrashSignal {
         }
         try {
             nativeInstall(reportFile.getAbsolutePath());
+            installed = true;
             Log.i("ColgramCrashGuard", "native signal handler installed -> " + reportFile.getName());
         } catch (Throwable t) {
             Log.w("ColgramCrashGuard", "native signal handler unavailable: " + t);

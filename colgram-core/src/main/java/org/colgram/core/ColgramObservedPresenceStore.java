@@ -1,0 +1,304 @@
+package org.colgram.core;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Passive local tracker for real observed user activity timestamps when a peer hides their
+ * exact online time behind {@code TL_userStatusRecently} / {@code LastWeek} / {@code LastMonth}.
+ *
+ * <p>All reads on {@link #getObservedLastSeenSec(Context, long)} are O(1) lock-free RAM lookups
+ * backed by {@link ConcurrentHashMap} so {@code LocaleController.formatUserStatus} never contends
+ * on SQLite or disk I/O during chat/dialog scrolling.</p>
+ */
+public final class ColgramObservedPresenceStore {
+
+    public static final String PREFS_NAME = "colgram_observed_presence_v1";
+    private static final String KEY_ENTRIES = "entries_v1";
+
+    public static final int MAX_ENTRIES = 2000;
+    public static final int MAX_FUTURE_SKEW_SEC = 120;
+    public static final int JUST_NOW_WINDOW_SEC = 90;
+    private static final long PERSIST_DEBOUNCE_MS = 3_000L;
+
+    private static final Object STORE_LOCK = new Object();
+    private static final ConcurrentHashMap<Long, Integer> FAST_CACHE = new ConcurrentHashMap<>();
+    private static final LinkedHashMap<Long, Integer> LRU_ORDER =
+            new LinkedHashMap<>(256, 0.75f, true);
+
+    private static volatile boolean loadedFromPrefs = false;
+    private static volatile SharedPreferences testPrefsOverride = null;
+    private static long lastPersistElapsedMs = 0L;
+    private static boolean dirtyPendingPersist = false;
+
+    private ColgramObservedPresenceStore() {}
+
+    /**
+     * Returns {@code true} when Telegram's {@code user.status.expires} value is one of the
+     * privacy-bucketed / empty sentinels rather than an exact Unix timestamp.
+     */
+    public static boolean isHiddenStatus(int expires) {
+        return expires == 0
+                || expires == -100
+                || expires == -101
+                || expires == -102
+                || expires == -1000
+                || expires == -1001
+                || expires == -1002;
+    }
+
+    /**
+     * Records a real observed activity timestamp (monotonic max) for a positive user ID.
+     * Rejects non-positive IDs, non-positive timestamps, and timestamps skewed more than
+     * {@link #MAX_FUTURE_SKEW_SEC} seconds ahead of {@code nowSec}.
+     */
+    public static void recordObservedActivity(Context ctx, long userId, int unixSec, int nowSec) {
+        if (userId <= 0L || unixSec <= 0) {
+            return;
+        }
+        if (nowSec > 0 && unixSec > nowSec + MAX_FUTURE_SKEW_SEC) {
+            return;
+        }
+        ensureLoaded(ctx);
+        Integer curFast = FAST_CACHE.get(userId);
+        if (curFast != null && curFast >= unixSec) {
+            return;
+        }
+        String snapshotToPersist = null;
+        synchronized (STORE_LOCK) {
+            Integer existing = LRU_ORDER.get(userId);
+            if (existing != null && existing >= unixSec) {
+                FAST_CACHE.put(userId, existing);
+                return;
+            }
+            LRU_ORDER.put(userId, unixSec);
+            FAST_CACHE.put(userId, unixSec);
+            while (LRU_ORDER.size() > MAX_ENTRIES) {
+                Iterator<Map.Entry<Long, Integer>> it = LRU_ORDER.entrySet().iterator();
+                if (!it.hasNext()) {
+                    break;
+                }
+                Map.Entry<Long, Integer> eldest = it.next();
+                it.remove();
+                FAST_CACHE.remove(eldest.getKey());
+            }
+            dirtyPendingPersist = true;
+            if (ctx != null || testPrefsOverride != null) {
+                long nowMs = System.currentTimeMillis();
+                if (lastPersistElapsedMs == 0L || (nowMs - lastPersistElapsedMs) >= PERSIST_DEBOUNCE_MS) {
+                    lastPersistElapsedMs = nowMs;
+                    dirtyPendingPersist = false;
+                    snapshotToPersist = encodeLocked();
+                }
+            }
+        }
+        if (snapshotToPersist != null) {
+            writeSnapshotSafe(ctx, snapshotToPersist);
+        }
+    }
+
+    /**
+     * O(1) lock-free lookup of the latest observed Unix timestamp (seconds) for {@code userId},
+     * or {@code 0} when no activity has been observed locally.
+     */
+    public static int getObservedLastSeenSec(Context ctx, long userId) {
+        if (userId <= 0L) {
+            return 0;
+        }
+        if (!loadedFromPrefs && (ctx != null || testPrefsOverride != null)) {
+            ensureLoaded(ctx);
+        }
+        Integer sec = FAST_CACHE.get(userId);
+        return sec != null ? sec : 0;
+    }
+
+    /**
+     * Formats an honest observed-presence string for UI display when Telegram's status is hidden,
+     * or returns {@code null} if {@code observedSec <= 0} so standard {@code "был(а) недавно"} stays intact.
+     */
+    public static String formatObservedSuffix(
+            int observedSec,
+            int nowSec,
+            String formattedOnlineDate,
+            boolean russian) {
+        if (observedSec <= 0) {
+            return null;
+        }
+        if (nowSec > 0 && (nowSec - observedSec) < JUST_NOW_WINDOW_SEC) {
+            return russian ? "замечен(а) только что" : "seen just now (observed)";
+        }
+        if (formattedOnlineDate == null) {
+            return null;
+        }
+        String clean = formattedOnlineDate.trim();
+        if (clean.isEmpty() || "LOC_ERR".equals(clean)) {
+            return null;
+        }
+        String lower = clean.toLowerCase(Locale.ROOT);
+        if (russian) {
+            if (lower.startsWith("был") || lower.startsWith("замечен")) {
+                return clean + " (замечен)";
+            }
+            return "был(а) " + clean + " (замечен)";
+        }
+        if (lower.startsWith("last seen") || lower.startsWith("seen ")) {
+            return clean + " (observed)";
+        }
+        return "last seen " + clean + " (observed)";
+    }
+
+    /** Flushes any debounced in-memory updates immediately to SharedPreferences. */
+    public static void flushNow(Context ctx) {
+        if (ctx == null && testPrefsOverride == null) {
+            return;
+        }
+        ensureLoaded(ctx);
+        String snapshot = null;
+        synchronized (STORE_LOCK) {
+            if (dirtyPendingPersist) {
+                dirtyPendingPersist = false;
+                lastPersistElapsedMs = System.currentTimeMillis();
+                snapshot = encodeLocked();
+            }
+        }
+        if (snapshot != null) {
+            writeSnapshotSafe(ctx, snapshot);
+        }
+    }
+
+    static void setPrefsForTest(SharedPreferences sp) {
+        synchronized (STORE_LOCK) {
+            testPrefsOverride = sp;
+            loadedFromPrefs = false;
+        }
+    }
+
+    public static int sizeForTest() {
+        return FAST_CACHE.size();
+    }
+
+    public static void resetForTest() {
+        synchronized (STORE_LOCK) {
+            LRU_ORDER.clear();
+            FAST_CACHE.clear();
+            loadedFromPrefs = false;
+            testPrefsOverride = null;
+            lastPersistElapsedMs = 0L;
+            dirtyPendingPersist = false;
+        }
+    }
+
+    private static SharedPreferences resolvePrefs(Context ctx) {
+        SharedPreferences override = testPrefsOverride;
+        if (override != null) {
+            return override;
+        }
+        if (ctx == null) {
+            return null;
+        }
+        Context app = ctx.getApplicationContext();
+        if (app == null) {
+            app = ctx;
+        }
+        return app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    private static void ensureLoaded(Context ctx) {
+        if (loadedFromPrefs || (ctx == null && testPrefsOverride == null)) {
+            return;
+        }
+        synchronized (STORE_LOCK) {
+            if (loadedFromPrefs) {
+                return;
+            }
+            try {
+                SharedPreferences sp = resolvePrefs(ctx);
+                if (sp != null) {
+                    String raw = sp.getString(KEY_ENTRIES, null);
+                    if (raw != null && !raw.isEmpty()) {
+                        decodeIntoLocked(raw);
+                    }
+                    loadedFromPrefs = true;
+                }
+            } catch (Throwable ignored) {
+                // Unit-test Context stubs without SharedPreferences remain non-fatal in RAM mode.
+            }
+        }
+    }
+
+    private static void decodeIntoLocked(String raw) {
+        int start = 0;
+        int len = raw.length();
+        while (start < len) {
+            int semi = raw.indexOf(';', start);
+            int end = semi >= 0 ? semi : len;
+            if (end > start) {
+                int colon = raw.indexOf(':', start);
+                if (colon > start && colon < end - 1) {
+                    try {
+                        long uid = Long.parseLong(raw.substring(start, colon));
+                        int sec = Integer.parseInt(raw.substring(colon + 1, end));
+                        if (uid > 0L && sec > 0) {
+                            Integer prev = LRU_ORDER.get(uid);
+                            int merged = prev != null ? Math.max(prev, sec) : sec;
+                            LRU_ORDER.put(uid, merged);
+                            FAST_CACHE.put(uid, merged);
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            start = end + 1;
+        }
+        while (LRU_ORDER.size() > MAX_ENTRIES) {
+            Iterator<Map.Entry<Long, Integer>> it = LRU_ORDER.entrySet().iterator();
+            if (!it.hasNext()) {
+                break;
+            }
+            Map.Entry<Long, Integer> eldest = it.next();
+            it.remove();
+            FAST_CACHE.remove(eldest.getKey());
+        }
+    }
+
+    private static String encodeLocked() {
+        if (LRU_ORDER.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(LRU_ORDER.size() * 20);
+        for (Map.Entry<Long, Integer> entry : LRU_ORDER.entrySet()) {
+            Long uid = entry.getKey();
+            Integer sec = entry.getValue();
+            if (uid == null || sec == null || uid <= 0L || sec <= 0) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(';');
+            }
+            sb.append(uid.longValue()).append(':').append(sec.intValue());
+        }
+        return sb.toString();
+    }
+
+    private static void writeSnapshotSafe(Context ctx, String encoded) {
+        if (ctx == null && testPrefsOverride == null) {
+            return;
+        }
+        try {
+            SharedPreferences sp = resolvePrefs(ctx);
+            if (sp != null) {
+                SharedPreferences.Editor ed = sp.edit();
+                if (ed != null) {
+                    ed.putString(KEY_ENTRIES, encoded).apply();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+}

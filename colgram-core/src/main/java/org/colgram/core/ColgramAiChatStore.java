@@ -57,7 +57,17 @@ public final class ColgramAiChatStore {
         public String boundChatTitle;
         public long createdAtMs;
         public long updatedAtMs;
-        public final List<ChatMessage> messages = new ArrayList<>();
+        public final List<ChatMessage> messages = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        public List<ChatMessage> getMessagesSnapshot() {
+            return new ArrayList<>(messages);
+        }
+
+        private ChatSession snapshotCopy() {
+            ChatSession copy = new ChatSession(id, title, boundDialogId, boundChatTitle, createdAtMs, updatedAtMs);
+            copy.messages.addAll(messages);
+            return copy;
+        }
 
         public ChatSession(String id, String title, long createdAtMs, long updatedAtMs) {
             this(id, title, 0L, "", createdAtMs, updatedAtMs);
@@ -258,10 +268,27 @@ public final class ColgramAiChatStore {
         }
     }
 
+    public static List<ChatMessage> getSessionMessages(String sessionId) {
+        synchronized (LOCK) {
+            if (sessionId != null) {
+                for (ChatSession s : sessions) {
+                    if (s.id.equals(sessionId)) {
+                        return new ArrayList<>(s.messages);
+                    }
+                }
+            }
+            return Collections.emptyList();
+        }
+    }
+
     public static List<ChatSession> listSessions() {
         synchronized (LOCK) {
             sortSessionsLocked();
-            return new ArrayList<>(sessions);
+            List<ChatSession> out = new ArrayList<>(sessions.size());
+            for (ChatSession s : sessions) {
+                out.add(s.snapshotCopy());
+            }
+            return out;
         }
     }
 

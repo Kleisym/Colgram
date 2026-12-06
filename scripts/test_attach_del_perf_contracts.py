@@ -104,7 +104,7 @@ class TrackBContractsTest(unittest.TestCase):
         self.assertIn("hookIoExecutor.execute(() -> db.purgeMessagesFromDiskOnly(dialogId, toPurge));", hh)
 
         db = read_text("colgram-core/src/main/java/org/colgram/core/ColgramDatabase.java")
-        self.assertIn("DATABASE_VERSION = 7;", db)
+        self.assertIn("DATABASE_VERSION = 8;", db)
         self.assertIn("peekPoisonedNonPositiveEntries()", db)
         self.assertIn("purgePoisonedNonPositiveEntries()", db)
         self.assertIn("purgeMessagesMemoryOnly(", db)

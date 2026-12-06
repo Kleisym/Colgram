@@ -69,6 +69,13 @@ public class ColgramGhostMode {
     }
 
     /**
+     * @return true when user opted into Always Online mode (mutually exclusive with Ghost Offline).
+     */
+    public static boolean shouldStayAlwaysOnline() {
+        return ColgramConfig.isAlwaysOnlineEnabled() && !ColgramConfig.isGhostOnlineEnabled();
+    }
+
+    /**
      * Determines whether WindowManager.LayoutParams.FLAG_SECURE should be stripped.
      */
     public static boolean shouldBypassFlagSecure() {

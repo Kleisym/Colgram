@@ -7,8 +7,8 @@ import android.util.Log;
 
 import java.io.File;
 import java.lang.reflect.Method;
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -41,10 +41,14 @@ public class ColgramPythonEngine {
     private static Class<?> pythonClass = null;
     private static Object pythonInstance = null;
     private static Method getModuleMethod = null;
+    private static Method getAttrMethod = null;
     private static Method callAttrMethod = null;
 
+    // Serializes CPython _execute_code calls so global sys.stdout/sys.stderr capture cannot race
+    private static final Object PY_EXEC_LOCK = new Object();
+
     // Active environment fallback variables
-    private static final Map<String, Object> fallbackScope = new HashMap<>();
+    private static final Map<String, Object> fallbackScope = new ConcurrentHashMap<>();
 
     /**
      * Registers the application context only. The CPython runtime is deliberately
@@ -116,6 +120,7 @@ public class ColgramPythonEngine {
 
                 getModuleMethod = pythonClass.getMethod("getModule", String.class);
                 Class<?> pyObjectClass = Class.forName("com.chaquo.python.PyObject");
+                getAttrMethod = pyObjectClass.getMethod("get", Object.class);
                 callAttrMethod = pyObjectClass.getMethod("callAttr", String.class, Object[].class);
 
                 // Setup Python runner and Telegram bridge
@@ -150,35 +155,37 @@ public class ColgramPythonEngine {
     private static void setupPythonEnvironment() {
         try {
             String bootstrap = 
-                "import sys, io, builtins\n" +
+                "import sys, io, builtins, threading\n" +
                 "_colgram_globals = {'__name__': '__main__'}\n" +
+                "_colgram_exec_lock = threading.Lock()\n" +
                 "\n" +
                 "def _execute_code(code_str):\n" +
-                "    old_stdout = sys.stdout\n" +
-                "    old_stderr = sys.stderr\n" +
-                "    captured_out = sys.stdout = io.StringIO()\n" +
-                "    captured_err = sys.stderr = io.StringIO()\n" +
-                "    try:\n" +
+                "    with _colgram_exec_lock:\n" +
+                "        old_stdout = sys.stdout\n" +
+                "        old_stderr = sys.stderr\n" +
+                "        captured_out = sys.stdout = io.StringIO()\n" +
+                "        captured_err = sys.stderr = io.StringIO()\n" +
                 "        try:\n" +
-                "            code_obj = compile(code_str, '<colgram>', 'eval')\n" +
-                "            res = eval(code_obj, _colgram_globals)\n" +
-                "            out = captured_out.getvalue()\n" +
-                "            if res is not None:\n" +
-                "                return f\"{out}{repr(res)}\" if out else repr(res)\n" +
-                "            return out if out else 'None'\n" +
-                "        except SyntaxError:\n" +
-                "            code_obj = compile(code_str, '<colgram>', 'exec')\n" +
-                "            exec(code_obj, _colgram_globals)\n" +
-                "            out = captured_out.getvalue()\n" +
-                "            err = captured_err.getvalue()\n" +
-                "            if err:\n" +
-                "                return f\"{out}\\nError: {err}\" if out else f\"Error: {err}\"\n" +
-                "            return out if out else 'Executed successfully.'\n" +
-                "    except Exception as e:\n" +
-                "        return f\"{type(e).__name__}: {e}\"\n" +
-                "    finally:\n" +
-                "        sys.stdout = old_stdout\n" +
-                "        sys.stderr = old_stderr\n" +
+                "            try:\n" +
+                "                code_obj = compile(code_str, '<colgram>', 'eval')\n" +
+                "                res = eval(code_obj, _colgram_globals)\n" +
+                "                out = captured_out.getvalue()\n" +
+                "                if res is not None:\n" +
+                "                    return f\"{out}{repr(res)}\" if out else repr(res)\n" +
+                "                return out if out else 'None'\n" +
+                "            except SyntaxError:\n" +
+                "                code_obj = compile(code_str, '<colgram>', 'exec')\n" +
+                "                exec(code_obj, _colgram_globals)\n" +
+                "                out = captured_out.getvalue()\n" +
+                "                err = captured_err.getvalue()\n" +
+                "                if err:\n" +
+                "                    return f\"{out}\\nError: {err}\" if out else f\"Error: {err}\"\n" +
+                "                return out if out else 'Executed successfully.'\n" +
+                "        except Exception as e:\n" +
+                "            return f\"{type(e).__name__}: {e}\"\n" +
+                "        finally:\n" +
+                "            sys.stdout = old_stdout\n" +
+                "            sys.stderr = old_stderr\n" +
                 "\n" +
                 "builtins._execute_code = _execute_code\n" +
                 "\n" +
@@ -241,7 +248,7 @@ public class ColgramPythonEngine {
      * Appends a filesystem path to Python's sys.path (e.g. for plugins directory).
      */
     public static void addPythonPath(String path) {
-        if (path == null) return;
+        if (path == null || path.isEmpty()) return;
         // The interpreter may not be up yet (startup registration happens before
         // the lazy runtime boots). Remember the path and apply it on start.
         if (!pythonInitialized || pythonInstance == null) {
@@ -250,11 +257,23 @@ public class ColgramPythonEngine {
             }
             return;
         }
+        appendToSysPath(path);
+    }
+
+    private static void appendToSysPath(String path) {
+        if (path == null || path.isEmpty() || pythonInstance == null || getModuleMethod == null || getAttrMethod == null) {
+            return;
+        }
         try {
             Object sysMod = getModuleMethod.invoke(pythonInstance, "sys");
-            Object pathObj = callAttrMethod.invoke(sysMod, "get", new Object[]{ "path" });
-            callAttrMethod.invoke(pathObj, "append", new Object[]{ path });
-        } catch (Throwable ignored) {}
+            if (sysMod == null) return;
+            Object pathObj = getAttrMethod.invoke(sysMod, "path");
+            if (pathObj != null) {
+                callAttrMethod.invoke(pathObj, "append", new Object[]{ path });
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "appendToSysPath failed for " + path + ": " + t.getMessage());
+        }
     }
 
     /** sys.path entries registered before the interpreter finished booting. */
@@ -269,11 +288,7 @@ public class ColgramPythonEngine {
             pendingPaths.clear();
         }
         for (String p : copy) {
-            try {
-                Object sysMod = getModuleMethod.invoke(pythonInstance, "sys");
-                Object pathObj = callAttrMethod.invoke(sysMod, "get", new Object[]{ "path" });
-                callAttrMethod.invoke(pathObj, "append", new Object[]{ p });
-            } catch (Throwable ignored) {}
+            appendToSysPath(p);
         }
     }
 
@@ -603,16 +618,18 @@ public class ColgramPythonEngine {
         // runtime only costs anything once the user actually runs Python.
         ensureInitialized();
 
-        // 1. Try real CPython runtime
+        // 1. Try real CPython runtime (serialized to prevent sys.stdout/sys.stderr races)
         if (pythonInitialized && pythonInstance != null) {
-            try {
-                Object builtinsMod = getModuleMethod.invoke(pythonInstance, "builtins");
-                Object result = callAttrMethod.invoke(builtinsMod, "_execute_code", new Object[]{ code });
-                if (result != null) {
-                    return String.valueOf(result);
+            synchronized (PY_EXEC_LOCK) {
+                try {
+                    Object builtinsMod = getModuleMethod.invoke(pythonInstance, "builtins");
+                    Object result = callAttrMethod.invoke(builtinsMod, "_execute_code", new Object[]{ code });
+                    if (result != null) {
+                        return String.valueOf(result);
+                    }
+                } catch (Throwable t) {
+                    Log.e(TAG, "CPython execution error, using fallback", t);
                 }
-            } catch (Throwable t) {
-                Log.e(TAG, "CPython execution error, using fallback", t);
             }
         }
 
@@ -742,9 +759,8 @@ public class ColgramPythonEngine {
             Object messageObject = msgObjClass
                     .getConstructor(int.class,
                             Class.forName("org.telegram.tgnet.TLRPC$Message"),
-                            Class.forName("android.util.LongSparseArray"),
                             boolean.class, boolean.class)
-                    .newInstance(currentAccount, msg, null, true, false);
+                    .newInstance(currentAccount, msg, true, false);
 
             Class<?> smhClass = Class.forName("org.telegram.messenger.SendMessagesHelper");
             Object smh = smhClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
@@ -758,9 +774,8 @@ public class ColgramPythonEngine {
             Class<?> docClass = Class.forName("org.telegram.tgnet.TLRPC$TL_document");
             Class<?> coverClass = Class.forName("org.telegram.tgnet.TLRPC$PhotoSize");
             Class<?> mapClass = Class.forName("java.util.HashMap");
-            Class<?> baseFragmentClass = Class.forName("org.telegram.ui.ActionBar.BaseFragment");
             java.lang.reflect.Method editMethod = smhClass.getMethod("editMessage", msgObjClass, photoClass, videoClass, docClass,
-                    String.class, coverClass, mapClass, boolean.class, boolean.class, baseFragmentClass);
+                    String.class, coverClass, mapClass, boolean.class, boolean.class, Object.class);
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                 try {
                     editMethod.invoke(smh, messageObject, null, null, null, null, null, null, false, false, reflectionRootFragment());

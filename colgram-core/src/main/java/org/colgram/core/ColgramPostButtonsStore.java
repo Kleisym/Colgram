@@ -335,23 +335,55 @@ public final class ColgramPostButtonsStore {
                 if (ksKey == null) {
                     throw new GeneralSecurityException("AndroidKeyStore unavailable for existing post-bot vault");
                 }
-                byte[] iv = ColgramPostButtonsModel.decodeBase64(ivB64);
-                byte[] wrapped = ColgramPostButtonsModel.decodeBase64(wrappedB64);
-                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-                c.init(Cipher.DECRYPT_MODE, ksKey, new GCMParameterSpec(128, iv));
-                cachedMasterKey = c.doFinal(wrapped);
-                return cachedMasterKey;
+                try {
+                    byte[] iv = ColgramPostButtonsModel.decodeBase64(ivB64);
+                    byte[] wrapped = ColgramPostButtonsModel.decodeBase64(wrappedB64);
+                    Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                    c.init(Cipher.DECRYPT_MODE, ksKey, new GCMParameterSpec(128, iv));
+                    cachedMasterKey = c.doFinal(wrapped);
+                    return cachedMasterKey;
+                } catch (javax.crypto.BadPaddingException
+                        | java.security.InvalidKeyException | IllegalArgumentException staleErr) {
+                    // KeyStore key was invalidated/lost across reinstall or Auto-Backup restore:
+                    // clear stale wrapped master key and unrecoverable old blobs, then re-key cleanly.
+                    Log.w(TAG, "Post-bot vault master unwrap failed, re-keying local wrapper: " + staleErr.getMessage());
+                    SharedPreferences.Editor ed = prefs.edit()
+                            .remove(KEY_WRAPPED_MASTER)
+                            .remove(KEY_WRAPPED_IV)
+                            .remove(KEY_GLOBAL_BOT);
+                    for (String k : prefs.getAll().keySet()) {
+                        if (k != null && k.startsWith(KEY_CHANNEL_BOT_PREFIX)) {
+                            ed.remove(k);
+                        }
+                    }
+                    ed.apply();
+                    ksKey = recreateKeyStoreAesKey();
+                }
             }
 
             if (ksKey != null) {
                 byte[] fresh = new byte[32];
                 new SecureRandom().nextBytes(fresh);
-                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-                c.init(Cipher.ENCRYPT_MODE, ksKey);
-                byte[] wrapped = c.doFinal(fresh);
+                byte[] wrapped;
+                byte[] iv;
+                try {
+                    Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                    c.init(Cipher.ENCRYPT_MODE, ksKey);
+                    wrapped = c.doFinal(fresh);
+                    iv = c.getIV();
+                } catch (java.security.InvalidKeyException invalidKeyErr) {
+                    ksKey = recreateKeyStoreAesKey();
+                    if (ksKey == null) {
+                        throw new GeneralSecurityException("Failed to recreate AndroidKeyStore key", invalidKeyErr);
+                    }
+                    Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                    c.init(Cipher.ENCRYPT_MODE, ksKey);
+                    wrapped = c.doFinal(fresh);
+                    iv = c.getIV();
+                }
                 prefs.edit()
                         .putString(KEY_WRAPPED_MASTER, ColgramPostButtonsModel.encodeBase64(wrapped))
-                        .putString(KEY_WRAPPED_IV, ColgramPostButtonsModel.encodeBase64(c.getIV()))
+                        .putString(KEY_WRAPPED_IV, ColgramPostButtonsModel.encodeBase64(iv))
                         .apply();
                 cachedMasterKey = fresh;
                 return cachedMasterKey;
@@ -398,6 +430,18 @@ public final class ColgramPostButtonsStore {
             Log.w(TAG, "AndroidKeyStore unavailable: " + safeError(t));
             return null;
         }
+    }
+
+    private static SecretKey recreateKeyStoreAesKey() {
+        if (Build.VERSION.SDK_INT < 23) return null;
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(KEYSTORE_ALIAS)) {
+                ks.deleteEntry(KEYSTORE_ALIAS);
+            }
+        } catch (Throwable ignored) {}
+        return loadOrCreateKeyStoreAesKey();
     }
 
     private static String safeError(Throwable t) {

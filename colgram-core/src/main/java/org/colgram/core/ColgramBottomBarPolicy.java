@@ -177,7 +177,7 @@ public final class ColgramBottomBarPolicy {
         list.add(new NativeTabDescriptor(
                 KEY_NEWS,
                 "Новости",
-                "Вкладка новостей / каналов Telegram (автоопределение)",
+                "Лента публикаций подписанных каналов Telegram",
                 false,
                 true));
         list.add(new NativeTabDescriptor(
@@ -520,6 +520,69 @@ public final class ColgramBottomBarPolicy {
             }
         }
         return entries;
+    }
+
+    /**
+     * Resolves active slots when multiple native GlassTabViews share the same originalPagerPos
+     * (e.g. Settings + Calls both mapped to POSITION_CALLS_OR_SETTINGS across 5-view, 6-view, or
+     * future upstream layouts) without hardcoding child count or raw child indices.
+     */
+    public static List<LiveTabSlot> resolveActiveSlotsForDuplicatePositions(
+            List<LiveTabSlot> rawSlots, boolean showCallsTab) {
+        return resolveActiveSlotsForDuplicatePositions(rawSlots, null, showCallsTab);
+    }
+
+    public static List<LiveTabSlot> resolveActiveSlotsForDuplicatePositions(
+            List<LiveTabSlot> rawSlots, boolean[] initiallyVisible, boolean showCallsTab) {
+        List<LiveTabSlot> out = new ArrayList<>();
+        if (rawSlots == null || rawSlots.isEmpty()) {
+            return out;
+        }
+        Map<Integer, List<Integer>> byOrigPos = new LinkedHashMap<>();
+        for (int i = 0; i < rawSlots.size(); i++) {
+            LiveTabSlot slot = rawSlots.get(i);
+            if (slot == null) {
+                continue;
+            }
+            List<Integer> group = byOrigPos.get(slot.originalPagerPos);
+            if (group == null) {
+                group = new ArrayList<>();
+                byOrigPos.put(slot.originalPagerPos, group);
+            }
+            group.add(i);
+        }
+        for (List<Integer> group : byOrigPos.values()) {
+            if (group.size() == 1) {
+                out.add(rawSlots.get(group.get(0)));
+                continue;
+            }
+            int chosenIdx = -1;
+            int settingsIdx = -1;
+            int callsIdx = -1;
+            for (int idx : group) {
+                String k = rawSlots.get(idx).key.trim().toLowerCase(Locale.ROOT);
+                if (KEY_SETTINGS.equals(k)) {
+                    settingsIdx = idx;
+                } else if (KEY_CALLS.equals(k)) {
+                    callsIdx = idx;
+                }
+            }
+            if (settingsIdx >= 0 && callsIdx >= 0) {
+                chosenIdx = showCallsTab ? callsIdx : settingsIdx;
+            } else if (initiallyVisible != null) {
+                for (int idx : group) {
+                    if (idx >= 0 && idx < initiallyVisible.length && initiallyVisible[idx]) {
+                        chosenIdx = idx;
+                        break;
+                    }
+                }
+            }
+            if (chosenIdx < 0) {
+                chosenIdx = group.get(0);
+            }
+            out.add(rawSlots.get(chosenIdx));
+        }
+        return out;
     }
 
     public static TabProjection computeProjection(List<LiveTabSlot> slots, Set<String> disabledKeys) {

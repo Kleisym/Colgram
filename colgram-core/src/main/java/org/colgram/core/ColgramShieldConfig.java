@@ -22,6 +22,7 @@ public final class ColgramShieldConfig {
     private static final String KEY_ANTIPING_STRANGERS_BIG_GROUPS = "anti_ping_strangers_big_groups";
     private static final String KEY_COLLAPSE_SPAM_PINGS = "collapse_spam_pings_enabled";
     private static final String KEY_AUTOCLEAR_SERVER_MENTIONS = "anti_ping_auto_clear_server_mentions";
+    private static final String KEY_DATA_SAVER_MODE = "data_saver_mode_enabled";
     private static final String KEY_SHIELD_SINGULAR_V5_MIGRATED = "colgram_shield_singular_v5_migrated";
     private static final String KEY_SHIELD_SINGULAR_V6_MIGRATED = "colgram_shield_singular_v6_migrated";
 
@@ -43,6 +44,7 @@ public final class ColgramShieldConfig {
     private static volatile boolean antiPingStrangersBigGroupsEnabled = true;
     private static volatile boolean collapseSpamPingsEnabled = true;
     private static volatile boolean antiPingAutoClearServerMentionsEnabled = true;
+    private static volatile boolean dataSaverModeEnabled = false;
 
     private ColgramShieldConfig() {
     }
@@ -55,8 +57,8 @@ public final class ColgramShieldConfig {
             Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
             SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             applyStorageCapMigration(appCtx, sp);
-            prefs = sp;
             loadAll(sp);
+            prefs = sp;
             if (prefChangeListener == null) {
                 prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
                     if (p == null) return;
@@ -83,6 +85,7 @@ public final class ColgramShieldConfig {
         antiPingStrangersBigGroupsEnabled = p.getBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, true);
         collapseSpamPingsEnabled = p.getBoolean(KEY_COLLAPSE_SPAM_PINGS, true);
         antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, true);
+        dataSaverModeEnabled = p.getBoolean(KEY_DATA_SAVER_MODE, false);
     }
 
     private static void updateKey(SharedPreferences p, String key) {
@@ -116,6 +119,9 @@ public final class ColgramShieldConfig {
                 break;
             case KEY_AUTOCLEAR_SERVER_MENTIONS:
                 antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, true);
+                break;
+            case KEY_DATA_SAVER_MODE:
+                dataSaverModeEnabled = p.getBoolean(KEY_DATA_SAVER_MODE, false);
                 break;
             default:
                 break;
@@ -260,6 +266,18 @@ public final class ColgramShieldConfig {
         }
     }
 
+    public static boolean isDataSaverModeEnabled() {
+        return dataSaverModeEnabled;
+    }
+
+    public static void setDataSaverModeEnabled(boolean v) {
+        dataSaverModeEnabled = v;
+        SharedPreferences sp = prefs;
+        if (sp != null) {
+            sp.edit().putBoolean(KEY_DATA_SAVER_MODE, v).apply();
+        }
+    }
+
     /** One-time v5 Singular Storage rescue migration: enforces 512 MB cap unless explicitly uncapped after v5. */
     public static void applyStorageCapMigration(Context appCtx, SharedPreferences sp) {
         if (sp == null) return;
@@ -321,8 +339,8 @@ public final class ColgramShieldConfig {
     public static void initForTest(SharedPreferences sp) {
         if (sp == null) return;
         applyStorageCapMigration(null, sp);
-        prefs = sp;
         loadAll(sp);
+        prefs = sp;
     }
 
     /** Resets volatile defaults for isolated JVM unit tests. */
@@ -339,5 +357,6 @@ public final class ColgramShieldConfig {
         antiPingStrangersBigGroupsEnabled = true;
         collapseSpamPingsEnabled = true;
         antiPingAutoClearServerMentionsEnabled = true;
+        dataSaverModeEnabled = false;
     }
 }

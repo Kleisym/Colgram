@@ -333,8 +333,34 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
     }
 
+    private static int questionSectionEndOffset(byte[] msg) {
+        if (msg == null || msg.length < 12) return msg == null ? 0 : msg.length;
+        int qdCount = ((msg[4] & 0xFF) << 8) | (msg[5] & 0xFF);
+        int pos = 12;
+        for (int q = 0; q < qdCount; q++) {
+            while (pos < msg.length) {
+                int labelLen = msg[pos++] & 0xFF;
+                if (labelLen == 0) break;
+                if ((labelLen & 0xC0) == 0xC0) {
+                    if (pos >= msg.length) return msg.length;
+                    pos++;
+                    break;
+                }
+                if ((labelLen & 0xC0) != 0 || pos + labelLen > msg.length) {
+                    return msg.length;
+                }
+                pos += labelLen;
+            }
+            if (pos + 4 > msg.length) return msg.length;
+            pos += 4; // QTYPE (2) + QCLASS (2)
+        }
+        return pos;
+    }
+
     static byte[] buildEmptyNoErrorReply(byte[] query) {
-        byte[] resp = query.clone();
+        if (query == null || query.length < 12) return null;
+        int end = questionSectionEndOffset(query);
+        byte[] resp = java.util.Arrays.copyOf(query, end);
         resp[2] = (byte) ((query[2] & 0x01) | 0x81); // QR=1, RD preserved
         resp[3] = (byte) 0x80; // RA=1, RCODE=0 (NOERROR)
         resp[6] = 0; resp[7] = 0; // ANCOUNT=0
@@ -344,7 +370,9 @@ final class ColgramLocalDnsProxy implements Closeable {
     }
 
     static byte[] buildServFailReply(byte[] query) {
-        byte[] resp = query.clone();
+        if (query == null || query.length < 12) return null;
+        int end = questionSectionEndOffset(query);
+        byte[] resp = java.util.Arrays.copyOf(query, end);
         resp[2] = (byte) ((query[2] & 0x01) | 0x81);
         resp[3] = (byte) 0x82; // RA=1, RCODE=2 (SERVFAIL)
         resp[6] = 0; resp[7] = 0;

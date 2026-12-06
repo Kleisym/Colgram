@@ -227,6 +227,9 @@ public class ColgramUpdater {
                         EXPECTED_SHA256_BY_URL.put(apkDownloadUrl, expectedSha);
                     }
                     pendingUpdate = new PendingUpdate(tagName, body, apkDownloadUrl, expectedSha);
+                    ColgramNotificationCenter.notifyOtaEvent(
+                            "Доступно обновление Colgram " + tagName,
+                            "Нажмите, чтобы открыть Colgram и установить новую версию.");
                     final String finalApkUrl = apkDownloadUrl;
                     postToMain(() -> callback.onUpdateAvailable(tagName, body, finalApkUrl));
                 } else {
@@ -362,15 +365,21 @@ public class ColgramUpdater {
         if (context == null || apkUrl == null || apkUrl.trim().isEmpty()) return;
         final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         final String displayVersion = versionName == null || versionName.trim().isEmpty() ? "Colgram" : versionName.trim();
-        if (listener != null) {
-            activeProgressListener = listener;
+        if (!DOWNLOAD_ACTIVE.get()) {
+            cleanupStaleUpdateApks(appCtx, 0L);
         }
         if (!DOWNLOAD_ACTIVE.compareAndSet(false, true)) {
-            notifyListenerComplete(false, null, "Загрузка обновления уже выполняется");
+            if (listener != null) {
+                postToMain(() -> {
+                    try {
+                        listener.onComplete(false, null, "Загрузка обновления уже выполняется");
+                    } catch (Throwable ignored) {}
+                });
+            }
             return;
         }
+        activeProgressListener = listener;
         CANCEL_REQUESTED.set(false);
-        cleanupStaleUpdateApks(appCtx, 0L);
 
         if (listener == null) {
             postToMain(() -> Toast.makeText(
@@ -549,6 +558,21 @@ public class ColgramUpdater {
         return safe;
     }
 
+    static String derivePartFileName(String assetName, String versionTag, String apkUrl) {
+        String safeAsset = (assetName == null || assetName.isEmpty()) ? "Colgram-Update.apk" : assetName;
+        String stem = safeAsset.toLowerCase(Locale.US).endsWith(".apk")
+                ? safeAsset.substring(0, safeAsset.length() - 4)
+                : safeAsset;
+        String tag = versionTag == null ? "" : versionTag.trim().replaceAll("[^A-Za-z0-9._-]", "_");
+        if (tag.isEmpty() || "Colgram".equalsIgnoreCase(tag)) {
+            tag = apkUrl != null ? Integer.toHexString(apkUrl.hashCode()) : "v0";
+        }
+        if (stem.contains(tag)) {
+            return stem + ".apk.part";
+        }
+        return stem + "-" + tag + ".apk.part";
+    }
+
     private static void downloadViaColgramHttpResumable(
             final Context ctx,
             final String apkUrl,
@@ -560,7 +584,21 @@ public class ColgramUpdater {
             File otaDir = resolveOtaDir(ctx);
             String assetName = deriveAssetFileName(apkUrl);
             File finalApk = new File(otaDir, assetName);
-            File partFile = new File(otaDir, assetName + ".part");
+            File partFile = new File(otaDir, derivePartFileName(assetName, versionName, apkUrl));
+            // Remove stale .apk.part files belonging to other versions so partial bytes never mix.
+            try {
+                File[] existing = otaDir.listFiles();
+                if (existing != null) {
+                    for (File f : existing) {
+                        if (f != null && f.isFile()
+                                && f.getName().endsWith(".apk.part")
+                                && !f.getName().equals(partFile.getName())) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
             try {
                 String expectedSha = initialExpectedSha256;
                 if ((expectedSha == null || expectedSha.isEmpty()) && sha256Url != null && !sha256Url.isEmpty()) {
@@ -584,7 +622,7 @@ public class ColgramUpdater {
                 Throwable lastErr = null;
                 boolean downloadedOk = false;
                 for (int attempt = 0; attempt < MAX_OTA_ATTEMPTS && !CANCEL_REQUESTED.get(); attempt++) {
-                    boolean directOnly = (attempt % 2 == 1);
+                    boolean directOnly = !ColgramConfig.isMaxAnonymityEnabled() && (attempt % 2 == 1);
                     long existingLen = partFile.isFile() ? Math.max(0L, partFile.length()) : 0L;
                     String rangeHeader = existingLen > 0L ? ("bytes=" + existingLen + "-") : null;
                     String routeLabel = directOnly ? "DoH напрямую" : "канал Colgram";
@@ -668,6 +706,9 @@ public class ColgramUpdater {
                     String errMsg = lastErr != null && lastErr.getMessage() != null
                             ? lastErr.getMessage() : "неизвестная ошибка сети";
                     updateProgressNotification(ctx, versionName, 0, "Ошибка загрузки: " + errMsg, false);
+                    ColgramNotificationCenter.notifyOtaEvent(
+                            "Ошибка обновления Colgram " + versionName,
+                            "Загрузка не завершилась: " + errMsg);
                     notifyListenerComplete(false, null, "Загрузка не завершилась: " + errMsg);
                     if (activeProgressListener == null) {
                         postToMain(() -> Toast.makeText(
@@ -683,6 +724,9 @@ public class ColgramUpdater {
                         //noinspection ResultOfMethodCallIgnored
                         partFile.delete();
                         updateProgressNotification(ctx, versionName, 0, "Ошибка SHA-256: файл повреждён", false);
+                        ColgramNotificationCenter.notifyOtaEvent(
+                                "Ошибка обновления Colgram " + versionName,
+                                "Контрольная сумма SHA-256 не совпала");
                         notifyListenerComplete(false, null, "Контрольная сумма SHA-256 не совпала");
                         if (activeProgressListener == null) {
                             postToMain(() -> Toast.makeText(
@@ -701,6 +745,9 @@ public class ColgramUpdater {
             } catch (Throwable t) {
                 String msg = t.getMessage() != null ? t.getMessage() : t.toString();
                 updateProgressNotification(ctx, versionName, 0, "Ошибка: " + msg, false);
+                ColgramNotificationCenter.notifyOtaEvent(
+                        "Ошибка обновления Colgram " + versionName,
+                        "Загрузка не завершилась: " + msg);
                 notifyListenerComplete(false, null, "Загрузка не завершилась: " + msg);
                 if (activeProgressListener == null) {
                     postToMain(() -> Toast.makeText(
@@ -716,6 +763,9 @@ public class ColgramUpdater {
         ColgramStorageCapEnforcer.markDiskDirty();
         savePendingInstallPrefs(ctx, finalApk, expectedSha);
         cancelProgressNotification(ctx);
+        ColgramNotificationCenter.notifyOtaEvent(
+                "Обновление Colgram " + versionName + " загружено",
+                "Файл проверен и готов к установке.");
         notifyListenerComplete(true, finalApk, "Готово к установке");
         postToMain(() -> installApk(ctx, finalApk));
     }
@@ -803,6 +853,11 @@ public class ColgramUpdater {
 
     private static void installApk(Context context, File apkFile) {
         try {
+            // Android 10-16 Background Activity Launch (BAL) drops background startActivity();
+            // keep KEY_PENDING_APK_PATH intact until LaunchActivity resumes in the foreground.
+            if (!ColgramUiBridge.isAppInForeground()) {
+                return;
+            }
             boolean canInstall = Build.VERSION.SDK_INT < 26 || context.getPackageManager().canRequestPackageInstalls();
             SharedPreferences sp = null;
             try {

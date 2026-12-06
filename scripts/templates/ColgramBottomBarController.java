@@ -153,6 +153,12 @@ public final class ColgramBottomBarController {
         updateAdaptiveMaxWidth();
     }
 
+    public void onDynamicTabsUpdated() {
+        this.lastCallTabsVisible = activity.getUserConfig().showCallsTab;
+        discoverAndProject(true, false);
+        updateAdaptiveMaxWidth();
+    }
+
     public int getActiveFragmentsCount(int fallbackCount) {
         if (currentProjection != null && currentProjection.activeCount > 0) {
             return currentProjection.activeCount;
@@ -304,12 +310,15 @@ public final class ColgramBottomBarController {
         final int[] rawOrigPos = new int[childCount];
         final String[] rawLabels = new String[childCount];
         final boolean[] rawAvatars = new boolean[childCount];
+        final boolean[] initiallyVisible = new boolean[childCount];
         int maxOrigPos = -1;
         for (int i = 0; i < childCount; i++) {
             GlassTabView child = tabChildren.get(i);
-            int origPos = indexMapper != null ? indexMapper.mapIndexToPagerPosition(i) : i;
+            Object tagObj = child.getTag();
+            int mappedTabIndex = (tagObj instanceof Integer) ? ((Integer) tagObj) : i;
+            int origPos = indexMapper != null ? indexMapper.mapIndexToPagerPosition(mappedTabIndex) : mappedTabIndex;
             if (origPos < 0) {
-                origPos = i;
+                origPos = mappedTabIndex;
             }
             rawOrigPos[i] = origPos;
             if (origPos > maxOrigPos) {
@@ -317,35 +326,41 @@ public final class ColgramBottomBarController {
             }
             rawLabels[i] = extractTabLabel(child);
             rawAvatars[i] = hasAvatarView(child);
+            initiallyVisible[i] = child.getVisibility() == View.VISIBLE;
         }
 
-        final boolean sharedCallsSettingsLayout = isSharedCallsSettingsLayout(rawOrigPos, childCount, maxOrigPos);
         final ArrayList<ColgramBottomBarPolicy.DiscoveredTabRecord> discovered = new ArrayList<>(childCount);
-        final ArrayList<ColgramBottomBarPolicy.LiveTabSlot> activeSlots = new ArrayList<>(childCount);
+        final ArrayList<ColgramBottomBarPolicy.LiveTabSlot> rawSlots = new ArrayList<>(childCount);
         final int[] childToActiveSlotIndex = new int[childCount];
         Arrays.fill(childToActiveSlotIndex, -1);
 
-        final String[] keysByChild = new String[childCount];
         for (int i = 0; i < childCount; i++) {
+            GlassTabView child = tabChildren.get(i);
+            Object tagObj = child.getTag();
+            int mappedTabIndex = (tagObj instanceof Integer) ? ((Integer) tagObj) : i;
             String key = ColgramBottomBarPolicy.classifyNativeTab(
                     rawLabels[i],
-                    i,
+                    mappedTabIndex,
                     rawOrigPos[i],
                     childCount,
                     maxOrigPos,
                     rawAvatars[i],
                     lastCallTabsVisible);
-            keysByChild[i] = key;
             discovered.add(new ColgramBottomBarPolicy.DiscoveredTabRecord(
                     key,
                     rawLabels[i],
                     rawOrigPos[i],
                     ColgramBottomBarPolicy.isToggleLocked(key)));
+            rawSlots.add(new ColgramBottomBarPolicy.LiveTabSlot(key, rawLabels[i], i, rawOrigPos[i]));
+        }
 
-            boolean inactiveDualSibling = sharedCallsSettingsLayout && ((lastCallTabsVisible && i == 2) || (!lastCallTabsVisible && i == 3));
-            if (!inactiveDualSibling) {
-                childToActiveSlotIndex[i] = activeSlots.size();
-                activeSlots.add(new ColgramBottomBarPolicy.LiveTabSlot(key, rawLabels[i], i, rawOrigPos[i]));
+        final List<ColgramBottomBarPolicy.LiveTabSlot> activeSlots =
+                ColgramBottomBarPolicy.resolveActiveSlotsForDuplicatePositions(
+                        rawSlots, initiallyVisible, lastCallTabsVisible);
+        for (int s = 0; s < activeSlots.size(); s++) {
+            int childIdx = activeSlots.get(s).tabIndex;
+            if (childIdx >= 0 && childIdx < childCount) {
+                childToActiveSlotIndex[childIdx] = s;
             }
         }
 
@@ -364,8 +379,21 @@ public final class ColgramBottomBarController {
             tabsView.setViewVisible(child, show, animated);
         }
 
+        boolean initialMismatch = false;
+        if (prevProjection == null && initialAttach) {
+            if (nextProjection.activeCount != (maxOrigPos + 1)) {
+                initialMismatch = true;
+            } else {
+                for (int p = 0; p < nextProjection.activeToOriginalPagerPos.length; p++) {
+                    if (nextProjection.activeToOriginalPagerPos[p] != p) {
+                        initialMismatch = true;
+                        break;
+                    }
+                }
+            }
+        }
         final boolean mappingChanged = prevProjection == null
-                ? (initialAttach && !disabledKeys.isEmpty() && nextProjection.activeCount < (maxOrigPos + 1))
+                ? initialMismatch
                 : !Arrays.equals(prevProjection.activeToOriginalPagerPos, nextProjection.activeToOriginalPagerPos);
 
         if (mappingChanged && viewPager != null && viewPager.adapter != null) {
@@ -460,13 +488,6 @@ public final class ColgramBottomBarController {
         for (int i = 0; i < keptByNextPos.size(); i++) {
             arr.put(keptByNextPos.keyAt(i), keptByNextPos.valueAt(i));
         }
-    }
-
-    private static boolean isSharedCallsSettingsLayout(int[] rawOrigPos, int childCount, int maxOrigPos) {
-        return childCount == 5
-                && maxOrigPos == 3
-                && rawOrigPos[2] == 2
-                && rawOrigPos[3] == 2;
     }
 
     private static String extractTabLabel(View view) {
@@ -979,6 +1000,16 @@ public final class ColgramBottomBarController {
                 return true;
             }
             return super.onTouchEvent(ev);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            dragging = false;
+            if (velocityTracker != null) {
+                velocityTracker.recycle();
+                velocityTracker = null;
+            }
         }
 
         @Override

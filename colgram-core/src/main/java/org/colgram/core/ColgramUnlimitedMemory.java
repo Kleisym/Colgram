@@ -34,7 +34,8 @@ public final class ColgramUnlimitedMemory {
     private static final int KEEP_MEDIA_FOREVER = 2;
     private static final int KEEP_MEDIA_ONE_MONTH = 1;
 
-    private static volatile boolean compressionRunning = false;
+    private static final java.util.concurrent.atomic.AtomicBoolean compressionRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final String PREF_COMPRESS_STATS = "colgram_storage_stats";
     private static final String KEY_COMPRESSED_FILES = "compressed_files_total";
     private static final String KEY_COMPRESSED_SAVED_BYTES = "compressed_saved_bytes";
@@ -142,6 +143,7 @@ public final class ColgramUnlimitedMemory {
                 editor.putInt(KEY_KEEP_MEDIA, KEEP_MEDIA_FOREVER);
                 for (int t = 0; t < 4; t++) {
                     editor.putInt(KEY_KEEP_MEDIA_TYPE_PREFIX + t, KEEP_MEDIA_FOREVER);
+                    targetKeepTypes[t] = KEEP_MEDIA_FOREVER;
                 }
             } else {
                 int capMb = ColgramShieldConfig.getStorageHardCapMb();
@@ -435,7 +437,7 @@ public final class ColgramUnlimitedMemory {
      * Unlimited Storage stays compact without ever deleting user media.
      */
     public static void autoCompressOversizedCacheImagesAsync(Context context) {
-        if (context == null || compressionRunning) return;
+        if (context == null || compressionRunning.get()) return;
         final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         if (!ColgramPowerGuard.isCharging(appCtx)
                 || ColgramPowerGuard.isThermalThrottled(appCtx)
@@ -485,8 +487,7 @@ public final class ColgramUnlimitedMemory {
                                                                                int maxFilesPerSweep) {
         ColgramStorageOptimizer.SweepResult total = new ColgramStorageOptimizer.SweepResult();
         if (appCtx == null) return total;
-        if (!manualForce && compressionRunning) return total;
-        compressionRunning = true;
+        if (!compressionRunning.compareAndSet(false, true)) return total;
         try {
             ColgramStorageIndex.init(appCtx.getFilesDir());
             Collection<File> roots = collectOptimizationRoots(appCtx);
@@ -558,7 +559,7 @@ public final class ColgramUnlimitedMemory {
         } catch (Throwable t) {
             Log.w(TAG, "storage optimization sweep failed: " + t.getMessage());
         } finally {
-            compressionRunning = false;
+            compressionRunning.set(false);
         }
         return total;
     }

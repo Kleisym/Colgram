@@ -21,6 +21,7 @@ import androidx.annotation.NonNull;
 
 import org.colgram.core.ColgramAccountManager;
 import org.colgram.core.ColgramAccountVaultPolicy;
+import org.colgram.core.ColgramBackupCodec;
 import org.colgram.core.ColgramPersistentBackup;
 import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
@@ -187,6 +188,10 @@ public final class ColgramAccountSwitcherHelper {
         o.add(R.drawable.msg_secret, vaultTitle, () -> {
             o.dismiss();
             showAccountVaultSheet(fragment, currentAccount);
+        });
+        o.add(R.drawable.msg_archive, "Экспорт / импорт аккаунтов", () -> {
+            o.dismiss();
+            showAccountExportImportSheet(fragment);
         });
     }
 
@@ -501,7 +506,7 @@ public final class ColgramAccountSwitcherHelper {
         addBtn.setText("+ Добавить аккаунт");
         addBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         addBtn.setTypeface(AndroidUtilities.bold());
-        addBtn.setTextColor(0xFFFFFFFF);
+        addBtn.setTextColor(pal.onAccentPrimary);
         addBtn.setGravity(Gravity.CENTER);
         addBtn.setMinHeight(dp(44));
         addBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(12), pal.accentPrimary, pal.accentSecondary));
@@ -593,6 +598,20 @@ public final class ColgramAccountSwitcherHelper {
         });
         backupRow.addView(restoreBtn, LayoutHelper.createLinear(0, 40, 1f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
         root.addView(backupRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView singleExportImportBtn = new TextView(activity);
+        singleExportImportBtn.setText("Экспорт / импорт отдельного аккаунта (.colgram-acc)");
+        singleExportImportBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+        singleExportImportBtn.setTypeface(AndroidUtilities.bold());
+        singleExportImportBtn.setTextColor(pal.textPrimary);
+        singleExportImportBtn.setGravity(Gravity.CENTER);
+        singleExportImportBtn.setMinHeight(dp(40));
+        ColgramMenuChrome.attachTactileFeedback(singleExportImportBtn, 12, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
+        singleExportImportBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            showAccountExportImportSheet(fragment);
+        });
+        root.addView(singleExportImportBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 40, 0, 8, 0, 2));
 
         final int maxH = Math.round(AndroidUtilities.displaySize.y * 0.72f);
         ScrollView scroll = new ScrollView(activity) {
@@ -693,7 +712,501 @@ public final class ColgramAccountSwitcherHelper {
         return null;
     }
 
+    public static final int REQ_EXPORT_SINGLE_ACCOUNT = 9475;
+    public static final int REQ_IMPORT_SINGLE_ACCOUNT = 9476;
+
     private static volatile char[] pendingExportPassphrase = null;
+    private static volatile byte[] pendingSingleExportBytes = null;
+
+    /**
+     * Interactive sheet for passphrase-encrypted single-account (.colgram-acc) export & import,
+     * live tgnet.dat auth_key inspection, optional Telethon v1 StringSession export/import,
+     * and honest Android UID/SELinux sandbox isolation guidance.
+     */
+    public static void showAccountExportImportSheet(BaseFragment fragment) {
+        if (fragment == null || fragment.isFinishing()) return;
+        final Activity activity = fragment.getParentActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        final Context ctx = activity.getApplicationContext();
+
+        final org.telegram.ui.ActionBar.BottomSheet[] holder = new org.telegram.ui.ActionBar.BottomSheet[1];
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(12), dp(18), dp(18) + AndroidUtilities.navigationBarHeight);
+
+        View handle = new View(activity);
+        handle.setBackground(Theme.createRoundRectDrawable(dp(2.5f), pal.dark ? 0x44FFFFFF : 0x300F172A));
+        root.addView(handle, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
+
+        TextView sheetTitle = new TextView(activity);
+        sheetTitle.setText("Экспорт и импорт аккаунтов");
+        sheetTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18.5f);
+        sheetTitle.setTypeface(AndroidUtilities.bold());
+        sheetTitle.setTextColor(pal.textPrimary);
+        sheetTitle.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.addView(sheetTitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
+        LinearLayout infoCard = new LinearLayout(activity);
+        infoCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable infoBg = new GradientDrawable();
+        infoBg.setColor(pal.chipSurface);
+        infoBg.setCornerRadius(dp(12));
+        infoBg.setStroke(dp(1), pal.borderSubtle);
+        infoCard.setBackground(infoBg);
+        infoCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        TextView sandboxNote = new TextView(activity);
+        sandboxNote.setText("🛡 " + ColgramAccountVaultPolicy.SANDBOX_ISOLATION_NOTICE_RU
+                + "\n\n⚠️ " + ColgramAccountVaultPolicy.DUPLICATE_AUTH_KEY_WARNING_RU
+                + "\n\n💡 Для входа с Telegram Desktop / официального клиента без выгрузки ключа используйте вход по QR-коду (Настройки -> Устройства).");
+        sandboxNote.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        sandboxNote.setTextColor(pal.textSecondary);
+        infoCard.addView(sandboxNote);
+        root.addView(infoCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
+
+        TextView exportHeader = new TextView(activity);
+        exportHeader.setText("Экспорт аккаунта (AES-256-GCM .colgram-acc / tgnet.dat)");
+        exportHeader.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        exportHeader.setTypeface(AndroidUtilities.bold());
+        exportHeader.setTextColor(pal.accentPrimary);
+        exportHeader.setPadding(dp(4), dp(2), dp(4), dp(6));
+        root.addView(exportHeader);
+
+        ArrayList<Integer> activeSlots = new ArrayList<>();
+        HashSet<Long> activeUserIds = new HashSet<>();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            UserConfig cfg = UserConfig.getInstance(a);
+            cfg.loadConfig();
+            if (cfg.isClientActivated()) {
+                activeSlots.add(a);
+                long uid = cfg.getCurrentUser() != null ? cfg.getCurrentUser().id : cfg.getClientUserId();
+                if (uid > 0) activeUserIds.add(uid);
+            }
+        }
+        activeSlots = sortActiveSlots(ctx, activeSlots);
+
+        for (final int slot : activeSlots) {
+            final UserConfig cfg = UserConfig.getInstance(slot);
+            final TLRPC.User u = cfg.getCurrentUser();
+            final long uid = u != null ? u.id : cfg.getClientUserId();
+            final String uName = u != null ? UserObject.getUserName(u) : ("Слот " + (slot + 1));
+            final String uNick = u != null && u.username != null ? u.username : "";
+            final String uPhone = u != null && u.phone != null ? u.phone : "";
+            final boolean isBot = u != null && u.bot;
+            final ColgramBackupCodec.TgnetSessionInfo tgInfo = ColgramAccountManager.inspectNativeSlotSession(ctx, slot);
+
+            LinearLayout card = new LinearLayout(activity);
+            card.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setColor(pal.cardSurface);
+            cardBg.setCornerRadius(dp(12));
+            cardBg.setStroke(dp(1), pal.borderSubtle);
+            card.setBackground(cardBg);
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+            TextView rowTitle = new TextView(activity);
+            rowTitle.setText(uName + (uNick.isEmpty() ? "" : " (@" + uNick + ")"));
+            rowTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
+            rowTitle.setTypeface(AndroidUtilities.bold());
+            rowTitle.setTextColor(pal.textPrimary);
+            card.addView(rowTitle);
+
+            String dcLabel = tgInfo != null
+                    ? ("tgnet.dat: DC" + tgInfo.dcId + " · auth_key 256B OK")
+                    : "tgnet.dat: локальная сессия слота " + (slot + 1);
+            TextView rowSub = new TextView(activity);
+            rowSub.setText("ID " + uid + " · " + dcLabel);
+            rowSub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+            rowSub.setTextColor(pal.textSecondary);
+            card.addView(rowSub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 8));
+
+            LinearLayout btnRow = new LinearLayout(activity);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+            TextView expAccBtn = new TextView(activity);
+            expAccBtn.setText("Экспорт .colgram-acc");
+            expAccBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            expAccBtn.setTypeface(AndroidUtilities.bold());
+            expAccBtn.setTextColor(pal.onAccentPrimary);
+            expAccBtn.setGravity(Gravity.CENTER);
+            expAccBtn.setMinHeight(dp(36));
+            expAccBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(10), pal.accentPrimary, pal.accentSecondary));
+            expAccBtn.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                promptExportSlotArchive(activity, slot, uid, uName, uNick, uPhone, isBot);
+            });
+            btnRow.addView(expAccBtn, LayoutHelper.createLinear(0, 36, 1.25f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+
+            if (tgInfo != null && !isBot) {
+                TextView strBtn = new TextView(activity);
+                strBtn.setText("StringSession");
+                strBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+                strBtn.setTypeface(AndroidUtilities.bold());
+                strBtn.setTextColor(pal.textPrimary);
+                strBtn.setGravity(Gravity.CENTER);
+                strBtn.setMinHeight(dp(36));
+                ColgramMenuChrome.attachTactileFeedback(strBtn, 10, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
+                strBtn.setOnClickListener(v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    promptCopyStringSession(activity, slot, uName);
+                });
+                btnRow.addView(strBtn, LayoutHelper.createLinear(0, 36, 0.9f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
+            }
+
+            card.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            root.addView(card, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+        }
+
+        List<ColgramAccountManager.VaultEntry> allVault = ColgramAccountManager.listVaultedAccounts(ctx);
+        for (final ColgramAccountManager.VaultEntry entry : allVault) {
+            if (entry.userId > 0 && activeUserIds.contains(entry.userId)) continue;
+            LinearLayout vRow = new LinearLayout(activity);
+            vRow.setOrientation(LinearLayout.HORIZONTAL);
+            vRow.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable vBg = new GradientDrawable();
+            vBg.setColor(pal.cardSurface);
+            vBg.setCornerRadius(dp(10));
+            vBg.setStroke(dp(1), pal.borderSubtle);
+            vRow.setBackground(vBg);
+            vRow.setPadding(dp(12), dp(8), dp(10), dp(8));
+
+            TextView vName = new TextView(activity);
+            vName.setText("Сейф: " + (TextUtils.isEmpty(entry.name) ? ("ID " + entry.userId) : entry.name));
+            vName.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+            vName.setTypeface(AndroidUtilities.bold());
+            vName.setTextColor(pal.textPrimary);
+            vRow.addView(vName, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+
+            TextView vExpBtn = new TextView(activity);
+            vExpBtn.setText("Экспорт .colgram-acc");
+            vExpBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+            vExpBtn.setTypeface(AndroidUtilities.bold());
+            vExpBtn.setTextColor(pal.accentPrimary);
+            vExpBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            ColgramMenuChrome.attachTactileFeedback(vExpBtn, 8, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
+            vExpBtn.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                promptExportVaultEntryArchive(activity, entry);
+            });
+            vRow.addView(vExpBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            root.addView(vRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 6));
+        }
+
+        TextView importHeader = new TextView(activity);
+        importHeader.setText("Импорт в свободный слот / сейф Colgram");
+        importHeader.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        importHeader.setTypeface(AndroidUtilities.bold());
+        importHeader.setTextColor(pal.accentPrimary);
+        importHeader.setPadding(dp(4), dp(8), dp(4), dp(6));
+        root.addView(importHeader);
+
+        LinearLayout importActions = new LinearLayout(activity);
+        importActions.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView impFileBtn = new TextView(activity);
+        impFileBtn.setText("Импорт .colgram-acc");
+        impFileBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+        impFileBtn.setTypeface(AndroidUtilities.bold());
+        impFileBtn.setTextColor(pal.onAccentPrimary);
+        impFileBtn.setGravity(Gravity.CENTER);
+        impFileBtn.setMinHeight(dp(42));
+        impFileBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(12), pal.accentPrimary, pal.accentSecondary));
+        impFileBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            launchSingleAccountImport(activity);
+        });
+        importActions.addView(impFileBtn, LayoutHelper.createLinear(0, 42, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+
+        TextView impStrBtn = new TextView(activity);
+        impStrBtn.setText("Вставить StringSession");
+        impStrBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+        impStrBtn.setTypeface(AndroidUtilities.bold());
+        impStrBtn.setTextColor(pal.textPrimary);
+        impStrBtn.setGravity(Gravity.CENTER);
+        impStrBtn.setMinHeight(dp(42));
+        ColgramMenuChrome.attachTactileFeedback(impStrBtn, 12, pal.chipSurface, pal.borderSubtle, pal.accentSoft);
+        impStrBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            promptImportTelethonStringSession(activity);
+        });
+        importActions.addView(impStrBtn, LayoutHelper.createLinear(0, 42, 1f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
+
+        root.addView(importActions, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        final int maxH = Math.round(AndroidUtilities.displaySize.y * 0.78f);
+        ScrollView scroll = new ScrollView(activity) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int hMode = View.MeasureSpec.getMode(heightMeasureSpec);
+                int hSize = View.MeasureSpec.getSize(heightMeasureSpec);
+                int capped = (hMode == View.MeasureSpec.UNSPECIFIED)
+                        ? View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
+                        : View.MeasureSpec.makeMeasureSpec(Math.min(hSize, maxH), hMode);
+                super.onMeasure(widthMeasureSpec, capped);
+            }
+        };
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(root);
+
+        org.telegram.ui.ActionBar.BottomSheet.Builder builder =
+                new org.telegram.ui.ActionBar.BottomSheet.Builder(activity, false, fragment.getResourceProvider());
+        builder.setApplyTopPadding(false);
+        builder.setCustomView(scroll);
+        org.telegram.ui.ActionBar.BottomSheet sheet = builder.create();
+        ColgramAeroStyler.applyFlagshipSheetChrome(sheet, scroll, pal);
+        holder[0] = sheet;
+        fragment.showDialog(sheet);
+    }
+
+    private static void promptExportSlotArchive(
+            Activity activity, int slot, long uid, String name, String username, String phone, boolean isBot) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        final Context appCtx = activity.getApplicationContext();
+        ColgramUiKit.showInputSheet(
+                activity,
+                null,
+                R.drawable.msg_secret,
+                "Экспорт аккаунта (.colgram-acc)",
+                "Сессия (tgnet.dat + userconfing) будет зашифрована AES-256-GCM.\n" + ColgramAccountVaultPolicy.DUPLICATE_AUTH_KEY_WARNING_RU,
+                "Пароль шифрования (мин. 4 символа)",
+                null,
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                true,
+                !org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure(),
+                true,
+                "Выбрать место сохранения",
+                rawPass -> {
+                    String pass = rawPass != null ? rawPass : "";
+                    if (pass.length() < ColgramBackupCodec.MIN_EXPORT_PASSPHRASE_LEN) {
+                        ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Пароль должен содержать минимум 4 символа", true);
+                        return;
+                    }
+                    final char[] chars = pass.toCharArray();
+                    org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            UserConfig.getInstance(slot).saveConfig(true);
+                            byte[] blob = ColgramAccountManager.exportNativeSlotToEncryptedArchive(
+                                    appCtx, slot, uid, name, username, phone, isBot, chars);
+                            final String suggested = ColgramAccountVaultPolicy.buildExportFileName(username, uid);
+                            AndroidUtilities.runOnUIThread(() -> launchSingleAccountSaveIntent(activity, blob, suggested));
+                        } catch (Throwable t) {
+                            AndroidUtilities.runOnUIThread(() ->
+                                    ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка подготовки .colgram-acc: " + t.getMessage(), true));
+                        } finally {
+                            java.util.Arrays.fill(chars, '\0');
+                        }
+                    });
+                },
+                null,
+                null
+        );
+    }
+
+    private static void promptExportVaultEntryArchive(Activity activity, ColgramAccountManager.VaultEntry entry) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        final Context appCtx = activity.getApplicationContext();
+        ColgramUiKit.showInputSheet(
+                activity,
+                null,
+                R.drawable.msg_secret,
+                "Экспорт из сейфа (.colgram-acc)",
+                "Задайте пароль шифрования для переноса аккаунта " + entry.name,
+                "Пароль шифрования (мин. 4 символа)",
+                null,
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                true,
+                !org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure(),
+                true,
+                "Сохранить .colgram-acc",
+                rawPass -> {
+                    String pass = rawPass != null ? rawPass : "";
+                    if (pass.length() < ColgramBackupCodec.MIN_EXPORT_PASSPHRASE_LEN) {
+                        ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Пароль должен содержать минимум 4 символа", true);
+                        return;
+                    }
+                    final char[] chars = pass.toCharArray();
+                    org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            byte[] blob = ColgramAccountManager.exportVaultEntryToEncryptedArchive(appCtx, entry.vaultKey, chars);
+                            final String suggested = ColgramAccountVaultPolicy.buildExportFileName(entry.username, entry.userId);
+                            AndroidUtilities.runOnUIThread(() -> launchSingleAccountSaveIntent(activity, blob, suggested));
+                        } catch (Throwable t) {
+                            AndroidUtilities.runOnUIThread(() ->
+                                    ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка экспорта: " + t.getMessage(), true));
+                        } finally {
+                            java.util.Arrays.fill(chars, '\0');
+                        }
+                    });
+                },
+                null,
+                null
+        );
+    }
+
+    private static void promptCopyStringSession(Activity activity, int slot, String accountName) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        final Context appCtx = activity.getApplicationContext();
+        ColgramUiKit.showInputSheet(
+                activity,
+                null,
+                R.drawable.msg_secret,
+                "Экспорт Telethon StringSession",
+                "Внимание: StringSession даёт полный доступ к аккаунту без пароля! "
+                        + ColgramAccountVaultPolicy.DUPLICATE_AUTH_KEY_WARNING_RU
+                        + "\nВведите слово EXPORT для копирования в буфер обмена.",
+                "Введите EXPORT",
+                null,
+                android.text.InputType.TYPE_CLASS_TEXT,
+                false,
+                !org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure(),
+                true,
+                "Скопировать StringSession",
+                confirmTxt -> {
+                    if (confirmTxt == null || !"EXPORT".equalsIgnoreCase(confirmTxt.trim())) {
+                        ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Экспорт отменён (нужно ввести EXPORT)", true);
+                        return;
+                    }
+                    org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                        String ss = ColgramAccountManager.exportNativeSlotStringSession(appCtx, slot);
+                        AndroidUtilities.runOnUIThread(() -> {
+                            if (TextUtils.isEmpty(ss)) {
+                                ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Не удалось извлечь 256B auth_key из tgnet.dat", true);
+                            } else {
+                                AndroidUtilities.addToClipboard(ss);
+                                ColgramUiKit.showNotice(appCtx, R.drawable.msg_check_s, "StringSession (" + accountName + ") скопирован в буфер", false);
+                            }
+                        });
+                    });
+                },
+                null,
+                null
+        );
+    }
+
+    private static void launchSingleAccountSaveIntent(Activity activity, byte[] encryptedBytes, String fileName) {
+        if (activity == null || activity.isFinishing()) return;
+        pendingSingleExportBytes = encryptedBytes;
+        try {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("application/octet-stream");
+            intent.putExtra(Intent.EXTRA_TITLE, fileName);
+            activity.startActivityForResult(intent, REQ_EXPORT_SINGLE_ACCOUNT);
+        } catch (Throwable t) {
+            pendingSingleExportBytes = null;
+            ColgramUiKit.showNotice(activity.getApplicationContext(), R.drawable.msg_info,
+                    "Не удалось открыть сохранение файла: " + t.getMessage(), true);
+        }
+    }
+
+    public static void launchSingleAccountImport(Activity activity) {
+        if (activity == null || activity.isFinishing()) return;
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            activity.startActivityForResult(intent, REQ_IMPORT_SINGLE_ACCOUNT);
+        } catch (Throwable t) {
+            ColgramUiKit.showNotice(activity.getApplicationContext(), R.drawable.msg_info,
+                    "Не удалось открыть выбор файла: " + t.getMessage(), true);
+        }
+    }
+
+    private static void promptImportTelethonStringSession(Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        final Context appCtx = activity.getApplicationContext();
+        ColgramUiKit.showInputSheet(
+                activity,
+                null,
+                R.drawable.msg_secret,
+                "Импорт Telethon StringSession (v1)",
+                "Вставьте строку сессии, начинающуюся с '1...'. Сессия будет сконвертирована в нативный tgnet.dat и загружена в свободный слот.",
+                "1BVtsO...",
+                null,
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                false,
+                !org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure(),
+                true,
+                "Импортировать сессию",
+                rawSession -> {
+                    final String clean = rawSession != null ? rawSession.trim() : "";
+                    if (clean.length() < 340 || clean.charAt(0) != '1') {
+                        ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Некорректная строка Telethon StringSession v1", true);
+                        return;
+                    }
+                    org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            int targetSlot = prepareTargetSlotForImport(appCtx);
+                            ColgramAccountManager.VaultEntry entry = ColgramAccountManager.importTelethonStringSession(
+                                    appCtx, clean, 0L, null, targetSlot);
+                            AndroidUtilities.runOnUIThread(() -> relaunchIntoImportedAccount(activity, entry.name));
+                        } catch (Throwable t) {
+                            AndroidUtilities.runOnUIThread(() ->
+                                    ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка импорта StringSession: " + t.getMessage(), true));
+                        }
+                    });
+                },
+                null,
+                null
+        );
+    }
+
+    private static int prepareTargetSlotForImport(Context ctx) {
+        Integer free = findFreeNativeSlot();
+        if (free != null) {
+            return free;
+        }
+        boolean[] pinned = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
+        long[] lastUsed = new long[UserConfig.MAX_ACCOUNT_COUNT];
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            UserConfig cfg = UserConfig.getInstance(a);
+            cfg.loadConfig();
+            long uid = cfg.getCurrentUser() != null ? cfg.getCurrentUser().id : cfg.getClientUserId();
+            pinned[a] = ColgramAccountManager.isAccountPinned(ctx, uid, a);
+            lastUsed[a] = cfg.loginTime;
+        }
+        int targetSlot = ColgramAccountVaultPolicy.pickEvictableSlotAllowPinnedFallback(
+                pinned, lastUsed, UserConfig.selectedAccount);
+        if (targetSlot >= 0 && UserConfig.getInstance(targetSlot).isClientActivated()) {
+            if (!archiveNativeSlot(ctx, targetSlot)) {
+                throw new IllegalStateException("Не удалось зашифровать занятый слот в сейф");
+            }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                MessagesController.getInstance(targetSlot).performLogout(0);
+            } else {
+                final java.util.concurrent.CountDownLatch logoutLatch = new java.util.concurrent.CountDownLatch(1);
+                AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        MessagesController.getInstance(targetSlot).performLogout(0);
+                    } finally {
+                        logoutLatch.countDown();
+                    }
+                });
+                try {
+                    logoutLatch.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            ColgramAccountManager.clearBotTokenForSlot(ctx, targetSlot);
+        }
+        return targetSlot;
+    }
+
+    private static void relaunchIntoImportedAccount(Activity activity, String label) {
+        Context ctx = activity.getApplicationContext();
+        ColgramUiKit.showNotice(ctx, R.drawable.msg_check_s,
+                "Аккаунт " + (TextUtils.isEmpty(label) ? "" : label + " ") + "импортирован. Перезапуск…", false);
+        Intent relaunch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+        if (relaunch != null) {
+            relaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            activity.startActivity(relaunch);
+        }
+        AndroidUtilities.runOnUIThread(() ->
+                android.os.Process.killProcess(android.os.Process.myPid()), 160L);
+    }
 
     /** Opens Android SAF picker pre-navigated to Documents/ColgramBackup to restore a full backup. */
     public static void launchPersistentBackupRestore(Activity activity) {
@@ -724,8 +1237,52 @@ public final class ColgramAccountSwitcherHelper {
         }
     }
 
-    /** Handles SAF results from LaunchActivity.onActivityResult for full-vault backup & restore. */
+    /** Handles SAF results from LaunchActivity.onActivityResult for full-vault backup & single-account export/import. */
     public static boolean onPersistentBackupActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_EXPORT_SINGLE_ACCOUNT) {
+            final byte[] payload = pendingSingleExportBytes;
+            pendingSingleExportBytes = null;
+            if (activity == null || resultCode != Activity.RESULT_OK || data == null || data.getData() == null || payload == null) {
+                return true;
+            }
+            final android.net.Uri uri = data.getData();
+            final Context appCtx = activity.getApplicationContext();
+            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(uri, "wt")) {
+                    if (os == null) throw new IllegalStateException("Не удалось открыть файл для записи");
+                    os.write(payload);
+                    os.flush();
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(appCtx, R.drawable.msg_check_s, "Файл аккаунта (.colgram-acc) сохранён!", false));
+                } catch (Throwable t) {
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка записи .colgram-acc: " + t.getMessage(), true));
+                }
+            });
+            return true;
+        }
+        if (requestCode == REQ_IMPORT_SINGLE_ACCOUNT) {
+            if (activity == null || resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                return true;
+            }
+            final android.net.Uri uri = data.getData();
+            final Context appCtx = activity.getApplicationContext();
+            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                try {
+                    final byte[] blob = ColgramPersistentBackup.readUriBytes(appCtx, uri);
+                    if (!ColgramBackupCodec.isPassphraseProtected(blob)) {
+                        AndroidUtilities.runOnUIThread(() ->
+                                ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Выбранный файл не является зашифрованным .colgram-acc", true));
+                        return;
+                    }
+                    AndroidUtilities.runOnUIThread(() -> promptSingleAccountImportPassphrase(activity, blob));
+                } catch (Throwable t) {
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка чтения файла: " + t.getMessage(), true));
+                }
+            });
+            return true;
+        }
         if (requestCode != ColgramPersistentBackup.REQ_RESTORE_PERSISTENT_BACKUP
                 && requestCode != ColgramPersistentBackup.REQ_EXPORT_PERSISTENT_BACKUP) {
             return false;
@@ -781,6 +1338,68 @@ public final class ColgramAccountSwitcherHelper {
             }
         });
         return true;
+    }
+
+    private static void promptSingleAccountImportPassphrase(Activity activity, byte[] blob) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        final Context appCtx = activity.getApplicationContext();
+        ColgramUiKit.showInputSheet(
+                activity,
+                null,
+                R.drawable.msg_secret,
+                "Импорт аккаунта (.colgram-acc)",
+                "Введите пароль шифрования от файла .colgram-acc",
+                "Пароль от файла аккаунта",
+                null,
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                true,
+                !org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure(),
+                true,
+                "Импортировать",
+                rawPass -> {
+                    String passStr = rawPass != null ? rawPass : "";
+                    if (passStr.isEmpty()) {
+                        ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Введите пароль", true);
+                        return;
+                    }
+                    final char[] chars = passStr.toCharArray();
+                    org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            ColgramBackupCodec.SingleAccountArchive archive =
+                                    ColgramBackupCodec.decodeSingleAccountArchive(blob, chars);
+                            // Check if already active in a slot first
+                            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                                UserConfig cfg = UserConfig.getInstance(a);
+                                cfg.loadConfig();
+                                if (cfg.isClientActivated()) {
+                                    long uid = cfg.getCurrentUser() != null ? cfg.getCurrentUser().id : cfg.getClientUserId();
+                                    if (archive.userId > 0 && uid == archive.userId) {
+                                        final int existingSlot = a;
+                                        AndroidUtilities.runOnUIThread(() -> {
+                                            ColgramUiKit.showNotice(appCtx, R.drawable.msg_check_s, "Аккаунт уже активен — переключаем…", false);
+                                            if (LaunchActivity.instance != null) {
+                                                LaunchActivity.instance.switchToAccount(existingSlot, true);
+                                            }
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                            int targetSlot = prepareTargetSlotForImport(appCtx);
+                            ColgramAccountManager.VaultEntry entry =
+                                    ColgramAccountManager.importSingleAccountArchive(appCtx, archive, targetSlot);
+                            AndroidUtilities.runOnUIThread(() -> relaunchIntoImportedAccount(activity, entry.name));
+                        } catch (Throwable t) {
+                            AndroidUtilities.runOnUIThread(() ->
+                                    ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка импорта .colgram-acc: неверный пароль или повреждён файл", true));
+                        } finally {
+                            java.util.Arrays.fill(chars, '\0');
+                        }
+                    });
+                },
+                null,
+                null
+        );
     }
 
     private static void promptRestorePassphraseAndApply(Activity activity, byte[] blob) {

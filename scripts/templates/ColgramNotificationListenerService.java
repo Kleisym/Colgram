@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Parcelable;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -71,10 +72,25 @@ public class ColgramNotificationListenerService extends NotificationListenerServ
             }
 
             ArrayList<String> lines = new ArrayList<>();
-            CharSequence[] textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
-            if (textLines != null) {
-                for (CharSequence cs : textLines) {
-                    if (!TextUtils.isEmpty(cs)) lines.add(cs.toString());
+            if (Build.VERSION.SDK_INT >= 24) {
+                Parcelable[] extraMessages = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+                if (extraMessages != null && extraMessages.length > 0) {
+                    for (Parcelable item : extraMessages) {
+                        if (item instanceof Bundle) {
+                            CharSequence msgText = ((Bundle) item).getCharSequence("text");
+                            lines.add(msgText != null ? msgText.toString() : "");
+                        } else {
+                            lines.add("");
+                        }
+                    }
+                }
+            }
+            if (lines.isEmpty()) {
+                CharSequence[] textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+                if (textLines != null) {
+                    for (CharSequence cs : textLines) {
+                        if (!TextUtils.isEmpty(cs)) lines.add(cs.toString());
+                    }
                 }
             }
             if (lines.isEmpty()) {

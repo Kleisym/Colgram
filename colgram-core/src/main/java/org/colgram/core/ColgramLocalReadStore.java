@@ -133,6 +133,30 @@ public final class ColgramLocalReadStore {
         return val != null ? val : 0;
     }
 
+    /**
+     * Returns an immutable snapshot of pending local read watermarks for {@code account}
+     * so turning Ghost Read OFF can flush every stored watermark via readHistory RPCs and
+     * clear each entry only after the server confirms receipt.
+     */
+    public static Map<Long, Integer> getAccountWatermarksSnapshot(Context ctx, int account) {
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        ConcurrentHashMap<Long, Integer> map = WATERMARKS.get(account);
+        if (map == null || map.isEmpty()) {
+            return java.util.Collections.emptyMap();
+        }
+        return java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(map));
+    }
+
+    public static boolean hasPendingWatermarks(Context ctx, int account) {
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        ConcurrentHashMap<Long, Integer> map = WATERMARKS.get(account);
+        return map != null && !map.isEmpty();
+    }
+
     public static boolean clearIfCaughtUp(Context ctx, int account, long dialogId, int serverReadInboxMax) {
         if (dialogId == 0L || serverReadInboxMax <= 0) {
             return false;

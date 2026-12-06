@@ -34,10 +34,19 @@ public final class ColgramBypassNotice {
     private ColgramBypassNotice() {}
 
     /**
-     * Previously posted a persistent status banner; "Локальный слой всегда включён", so this is
-     * intentionally silent and clears any stale notice instead of nagging the user.
+     * Previously posted a persistent status banner; "Локальный слой всегда включён", so this stays
+     * silent unless the user explicitly enabled Colgram notifications and the bypass category, in
+     * which case it dispatches through ColgramNotificationCenter; otherwise it clears stale notices.
      */
     public static void showBlocked(Context context, String diagnosis) {
+        if (context != null) {
+            ColgramNotificationCenter.init(context);
+        }
+        if (ColgramNotificationPrefs.isMasterEnabled()
+                && ColgramNotificationPrefs.isCategoryEnabled(ColgramNotificationPrefs.CAT_BYPASS)) {
+            ColgramNotificationCenter.notifyBypassEvent("Обход сети Colgram", diagnosis, true);
+            return;
+        }
         clear(context);
     }
 

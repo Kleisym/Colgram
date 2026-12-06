@@ -84,8 +84,36 @@ public class ColgramPluginsActivity extends BaseFragment {
     private volatile boolean destroyed = false;
 
     private final List<ColgramPluginManager.CatalogEntry> catalog = new ArrayList<>();
+    private volatile java.util.Set<String> installedFileNamesCache = java.util.Collections.emptySet();
     private boolean catalogLoading = true;
     private boolean catalogIsRemote = false;
+
+    private static List<ColgramPluginManager.PluginInfo> snapshotLoadedPlugins() {
+        List<ColgramPluginManager.PluginInfo> loaded = ColgramPluginManager.getLoadedPlugins();
+        if (loaded == null) return java.util.Collections.emptyList();
+        synchronized (loaded) {
+            return new ArrayList<>(loaded);
+        }
+    }
+
+    private void refreshInstalledCacheOnBg(List<ColgramPluginManager.CatalogEntry> catalogSnap) {
+        java.util.HashSet<String> next = new java.util.HashSet<>();
+        for (ColgramPluginManager.PluginInfo pi : snapshotLoadedPlugins()) {
+            if (pi != null && pi.fileName != null && !pi.fileName.isEmpty()) {
+                next.add(pi.fileName);
+            }
+        }
+        if (catalogSnap != null) {
+            for (ColgramPluginManager.CatalogEntry ce : catalogSnap) {
+                if (ce == null) continue;
+                String fn = ColgramPluginManager.fileNameFor(ce);
+                if (fn != null && !fn.isEmpty() && !next.contains(fn) && ColgramPluginManager.isPluginInstalled(fn)) {
+                    next.add(fn);
+                }
+            }
+        }
+        installedFileNamesCache = java.util.Collections.unmodifiableSet(next);
+    }
 
     @Override
     public boolean onFragmentCreate() {
@@ -165,6 +193,9 @@ public class ColgramPluginsActivity extends BaseFragment {
                 case Row.KIND_FEATURE:
                     handleFeatureTap(row);
                     break;
+                case Row.KIND_OPEN_BROADCASTER:
+                    presentFragment(new ColgramBroadcastActivity());
+                    break;
                 case Row.KIND_INSTALLED:
                 case Row.KIND_BUILTIN:
                     if (row.plugin != null) {
@@ -234,6 +265,7 @@ public class ColgramPluginsActivity extends BaseFragment {
         static final int KIND_CATALOG_STATUS = 9;
         static final int KIND_REFRESH_CATALOG = 10;
         static final int KIND_SHADOW = 11;
+        static final int KIND_OPEN_BROADCASTER = 12;
 
         final int kind;
         final String header;
@@ -272,6 +304,7 @@ public class ColgramPluginsActivity extends BaseFragment {
         // made "по умолчанию в приложении" depend on a script engine booting. They are part
         // of Colgram now: toggles here, logic in colgram-core, no interpreter in the path.
         rows.add(new Row(Row.KIND_HEADER, "Встроенные функции", null, null));
+        rows.add(new Row(Row.KIND_OPEN_BROADCASTER, null, null, null));
         rows.add(new Row(Row.KIND_FEATURE, null, null, null, "auto_reply", "Автоответчик",
                 "отвечает за вас в личке (и в группах — по настройке)"));
         rows.add(new Row(Row.KIND_FEATURE, null, null, null, "keywords", "Ключевые слова",
@@ -288,7 +321,7 @@ public class ColgramPluginsActivity extends BaseFragment {
         rows.add(new Row(Row.KIND_INSTALL_FILE, null, null, null));
         rows.add(new Row(Row.KIND_SHADOW, null, null, null));
 
-        List<ColgramPluginManager.PluginInfo> installed = ColgramPluginManager.getLoadedPlugins();
+        List<ColgramPluginManager.PluginInfo> installed = snapshotLoadedPlugins();
         int builtInCount = 0;
         for (ColgramPluginManager.PluginInfo p : installed) if (p.builtIn) builtInCount++;
         if (builtInCount > 0) {
@@ -428,6 +461,7 @@ public class ColgramPluginsActivity extends BaseFragment {
             }
             final List<ColgramPluginManager.CatalogEntry> result =
                     fetched == null ? new ArrayList<>() : fetched;
+            refreshInstalledCacheOnBg(result);
             final boolean isRemote = remote;
             mainHandler.post(() -> {
                 if (destroyed) return;
@@ -456,7 +490,7 @@ public class ColgramPluginsActivity extends BaseFragment {
         Activity act = getParentActivity();
         if (act == null) return;
         final String fileName = ColgramPluginManager.fileNameFor(e);
-        boolean already = ColgramPluginManager.isPluginInstalled(fileName);
+        boolean already = installedFileNamesCache.contains(fileName);
 
         StringBuilder msg = new StringBuilder();
         if (e.description != null && !e.description.isEmpty()) msg.append(e.description).append("\n\n");
@@ -487,6 +521,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                     } catch (Throwable t) {
                         err = t.getMessage() == null ? t.toString() : t.getMessage();
                     }
+                    if (ok) refreshInstalledCacheOnBg(null);
                     final boolean success = ok;
                     final String failure = err;
                     mainHandler.post(() -> {
@@ -542,6 +577,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                         } catch (Throwable t) {
                             err = t.getMessage() == null ? t.toString() : t.getMessage();
                         }
+                        if (ok) refreshInstalledCacheOnBg(null);
                         final boolean success = ok;
                         final String failure = err;
                         mainHandler.post(() -> {
@@ -590,7 +626,7 @@ public class ColgramPluginsActivity extends BaseFragment {
             super.onActivityResultFragment(requestCode, resultCode, data);
             return;
         }
-        if (data == null || data.getData() == null || getParentActivity() == null) return;
+        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null || getParentActivity() == null) return;
         final Uri uri = data.getData();
         final Context ctx = getParentActivity();
         safeExecute(() -> {
@@ -614,6 +650,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                 err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
             final boolean success = ok;
+            if (ok) refreshInstalledCacheOnBg(null);
             final String failure = err;
             mainHandler.post(() -> {
                 if (destroyed) return;
@@ -697,6 +734,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                     } else if (w == 2) {
                         safeExecute(() -> {
                             ColgramPluginManager.deletePlugin(p.fileName);
+                            refreshInstalledCacheOnBg(null);
                             mainHandler.post(() -> {
                                 if (destroyed) return;
                                 rebuildRows();
@@ -986,7 +1024,7 @@ public class ColgramPluginsActivity extends BaseFragment {
             switch (holder.getItemViewType()) {
                 case 10: {
                     ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
-                    List<ColgramPluginManager.PluginInfo> installedList = ColgramPluginManager.getLoadedPlugins();
+                    List<ColgramPluginManager.PluginInfo> installedList = snapshotLoadedPlugins();
                     int customCount = 0;
                     for (ColgramPluginManager.PluginInfo pi : installedList) {
                         if (!pi.builtIn) customCount++;
@@ -995,7 +1033,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                             "Плагины",
                             "Встроенные инструменты и Python-модули",
                             "",
-                            "Встроенных: 4",
+                            "Встроенных: 5",
                             "Своих: " + customCount,
                             catalogLoading ? "Обновление…" : (catalogIsRemote ? "Каталог онлайн" : "Офлайн"));
                     break;
@@ -1064,7 +1102,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                                 R.drawable.msg_info, ColgramMenuChrome.COLOR_CYAN, divider);
                     } else if (row.entry != null) {
                         String fn = ColgramPluginManager.fileNameFor(row.entry);
-                        boolean already = ColgramPluginManager.isPluginInstalled(fn);
+                        boolean already = installedFileNamesCache.contains(fn);
                         String author = row.entry.author == null || row.entry.author.isEmpty()
                                 ? "" : " • " + row.entry.author;
                         String desc = row.entry.description == null ? "" : row.entry.description;
@@ -1086,6 +1124,9 @@ public class ColgramPluginsActivity extends BaseFragment {
                     } else if (row.kind == Row.KIND_INSTALL_FILE) {
                         ColgramMenuChrome.applySettingIcon(s, R.drawable.msg_folders, ColgramMenuChrome.COLOR_AMBER);
                         s.setTextAndValue("Установить из файла", "выбрать .py", divider);
+                    } else if (row.kind == Row.KIND_OPEN_BROADCASTER) {
+                        ColgramMenuChrome.applySettingIcon(s, R.drawable.msg_send, ColgramMenuChrome.COLOR_BLUE);
+                        s.setTextAndValue("Рассыльщик по папкам", "папки, фильтры, !инструкция", divider);
                     } else if (row.kind == Row.KIND_REFRESH_CATALOG) {
                         ColgramMenuChrome.applySettingIcon(s, R.drawable.msg_retry, ColgramMenuChrome.COLOR_VIOLET);
                         s.setTextAndValue("Обновить каталог", catalogLoading ? "загрузка…" : "проверить GitHub", false);
