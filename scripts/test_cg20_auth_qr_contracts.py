@@ -132,7 +132,7 @@ class Cg20AuthQrContractsTest(unittest.TestCase):
             self.assertIn(required, lph, f"Missing symbol in ColgramLoginPayHelper: {required}")
 
     def test_qr_login_patches_2pass_on_current_and_upstream_head(self):
-        if not TG_SRC.is_dir():
+        if not (TG_SRC / "TMessagesProj").is_dir():
             self.skipTest("Telegram-Src not present")
         ap = _load_apply_patches()
 
@@ -171,7 +171,7 @@ class Cg20AuthQrContractsTest(unittest.TestCase):
             assert_2pass_conn(p2, "UPSTREAM_HEAD_F2908B14")
 
     def test_signup_hardening_cg20_2pass_on_current_and_010(self):
-        if not TG_SRC.is_dir():
+        if not (TG_SRC / "TMessagesProj").is_dir():
             self.skipTest("Telegram-Src not present")
         ap = _load_apply_patches()
         rels = (LOGIN_REL, PAY_REL, RU_REL)

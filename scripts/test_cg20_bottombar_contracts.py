@@ -202,7 +202,7 @@ class Cg20BottomBarContractsTest(unittest.TestCase):
         self.assertIn("updater_patches", ap)
         self.assertGreaterEqual(ap.count('"ColgramBottomBarController.java"'), 2)
 
-    @unittest.skipUnless(TG_SRC.is_dir(), "Telegram-Src required for isolated patcher tests")
+    @unittest.skipUnless((TG_SRC / "TMessagesProj").is_dir(), "Telegram-Src required for isolated patcher tests")
     def test_04_bottom_bar_patches_two_pass_idempotency_and_pristine_support(self):
         rel_files = [
             "TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java",
@@ -442,7 +442,7 @@ public class MainTabsActivity extends ViewPagerActivity {
             self.assertEqual(misses_p2, [], f"Pristine Pass 2 misses: {misses_p2}")
             self.assertEqual(rewrites_p2, [])
 
-    @unittest.skipUnless(TG_SRC.is_dir(), "Telegram-Src required for isolated ui_polish_patches test")
+    @unittest.skipUnless((TG_SRC / "TMessagesProj").is_dir(), "Telegram-Src required for isolated ui_polish_patches test")
     def test_05_ui_polish_patches_two_pass_and_miss_recording(self):
         rel_files = [
             "TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java",

@@ -210,7 +210,7 @@ class Cg20ProxyVpnContractsTest(unittest.TestCase):
         self.assertNotIn("ColgramDpiBypass.stop()", pm)
 
     def test_guest_and_bypass_patchers_two_pass_isolated_idempotency(self):
-        if not TG_SRC.is_dir():
+        if not (TG_SRC / "TMessagesProj").is_dir():
             self.skipTest("Telegram-Src not cloned")
         sys.path.insert(0, str(SCRIPTS))
         import bypass_bg_patches

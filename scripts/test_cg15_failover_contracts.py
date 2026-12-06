@@ -241,7 +241,7 @@ class Cg15FailoverContractsTest(unittest.TestCase):
         self.assertIn("ColgramDpiBypass.isL3RelayCascadeActive() || ColgramDpiBypass.isStrictL3WhitelistDetected()", dpi_status)
 
     def test_proxylist_patch_converges_two_pass_from_both_ci204_and_clean_010(self):
-        if not TG_SRC.is_dir():
+        if not (TG_SRC / "TMessagesProj").is_dir():
             self.skipTest("Telegram-Src not cloned")
         if str(SCRIPTS) not in sys.path:
             sys.path.insert(0, str(SCRIPTS))
