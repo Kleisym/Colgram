@@ -76,6 +76,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
     private static final int ACT_LEGACY_USERBOT = 12;
     private static final int ACT_DM_AUTO_DELETE_MUTES = 13;
     private static final int ACT_CLEAR_SPAM_PINGS_NOW = 14;
+    private static final int ACT_BLOCKED_NOTIFY_USERS = 15;
 
     private static final int CHK_SPAM_GUARD = 101;
     private static final int CHK_NOTIF_FILTER = 102;
@@ -193,8 +194,8 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         rows.add(new RowItem(TYPE_HERO, 0, "Антиспам & Colemailer", null, false, null));
         rows.add(new RowItem(TYPE_HEADER, 0, "Антиспам-щит и фильтр пингов", null, false, null));
         rows.add(new RowItem(TYPE_CHECK, CHK_SPAM_GUARD, "3-уровневый детектор спам-пингов", null, ColgramConfig.isSpamGuardEnabled(), null));
-        rows.add(new RowItem(TYPE_CHECK, CHK_STRANGER_BIG_GROUPS, "Блок чужих пингов в больших группах (>=50)", null, ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled(), null));
-        rows.add(new RowItem(TYPE_CHECK, CHK_COLLAPSE_SPAM_PINGS, "Сворачивать заблокированные спам-пинги", null, ColgramShieldConfig.isCollapseSpamPingsEnabled(), null));
+        rows.add(new RowItem(TYPE_CHECK, CHK_STRANGER_BIG_GROUPS, "Анти-пинг в группах (без звука и @)", null, ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled(), null));
+        rows.add(new RowItem(TYPE_CHECK, CHK_COLLAPSE_SPAM_PINGS, "Скрывать текст пинг-сообщений", null, ColgramShieldConfig.isCollapseSpamPingsEnabled(), null));
         rows.add(new RowItem(TYPE_CHECK, CHK_AUTO_CLEAR_SERVER_MENTIONS, "Авто-сброс бейджа @ на сервере (даже в Ghost)", null, ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled(), null));
         rows.add(new RowItem(TYPE_SETTING, ACT_CLEAR_SPAM_PINGS_NOW, "Очистить спам-пинги сейчас", "В 1 нажатие", false, null));
         rows.add(new RowItem(TYPE_CHECK, CHK_NOTIF_FILTER, "Автоочистка спам-уведомлений (Android)", null, ColgramConfig.isNotificationAdFilterEnabled(), null));
@@ -205,7 +206,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 formatMuteMode(ColgramConfig.getDefaultMuteMode()), false, null));
         rows.add(new RowItem(TYPE_SETTING, ACT_TEST_DETECTOR, "Проверить текст в детекторе (песочница)", "Скоринг", false, null));
         rows.add(new RowItem(TYPE_INFO, 0,
-                "Перехватывает скрытые @-упоминания, омоглифы, спам-прайсы и пробелы по буквам. Личные 1-на-1 чаты, коды входа и реальные вопросы покупателей не затрагиваются.",
+                "Анти-пинг по умолчанию глушит звук и значок «@» от незнакомцев в группах, оставляя текст сообщений видимым сразу. Сворачивание текста за плашку «Показать» выключено по умолчанию. Контакты, белый список, 1-на-1 ЛС и ответы на ваши сообщения не затрагиваются.",
                 null, false, null));
 
         rows.add(new RowItem(TYPE_HEADER, 0, "Муты, белый список и .тишина", null, false, null));
@@ -213,6 +214,13 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 String.valueOf(engine.getDmAutoDeleteMutedDialogs(currentAccount).size()), false, null));
         rows.add(new RowItem(TYPE_SETTING, ACT_MUTE_RULES, "Правила .мутить (пользователи / чаты)",
                 String.valueOf(engine.listMuteRules().size()), false, null));
+        int blockedUsersCount = 0;
+        try {
+            blockedUsersCount = org.colgram.core.ColgramDatabase.getInstance(context.getApplicationContext())
+                    .getBlockedNotifyUsers().size();
+        } catch (Throwable ignored) {}
+        rows.add(new RowItem(TYPE_SETTING, ACT_BLOCKED_NOTIFY_USERS, "Заглушённые пользователи",
+                String.valueOf(blockedUsersCount), false, null));
         rows.add(new RowItem(TYPE_SETTING, ACT_WHITELIST, "Белый список (неприкосновенные ID)",
                 String.valueOf(engine.listWhitelist().size()), false, null));
         rows.add(new RowItem(TYPE_SETTING, ACT_QUIET_CHATS, "Сохранённые снимки (.тишина)",
@@ -333,6 +341,9 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 break;
             case ACT_MUTE_RULES:
                 showMuteRulesDialog(ctx);
+                break;
+            case ACT_BLOCKED_NOTIFY_USERS:
+                showBlockedNotifyUsersDialog(ctx);
                 break;
             case ACT_WHITELIST:
                 showWhitelistDialog(ctx);
@@ -606,6 +617,58 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                     ColgramColemailerEngine.MuteRule r = rules.get(which);
                     engine.removeMuteRule(r.senderId, r.scopeChatId, r.wholeChat);
                     if (!r.wholeChat && r.senderId != 0) ColgramHookHandler.setNotificationsBlocked(r.senderId, false);
+                    refreshList(ctx);
+                }
+        );
+    }
+
+    private void showBlockedNotifyUsersDialog(Context ctx) {
+        Activity act = getParentActivity();
+        if (act == null) return;
+        org.colgram.core.ColgramDatabase db = org.colgram.core.ColgramDatabase.getInstance(ctx.getApplicationContext());
+        List<Long> blocked = db.getBlockedNotifyUsers();
+        if (blocked == null || blocked.isEmpty()) {
+            ColgramUiKit.showNotice(this, R.drawable.msg_mute, "Список заглушённых пользователей пуст", false);
+            return;
+        }
+        MessagesController mc = MessagesController.getInstance(currentAccount);
+        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>(blocked.size() + 1);
+        for (int i = 0; i < blocked.size(); i++) {
+            long uid = blocked.get(i);
+            String label = "ID " + uid;
+            if (mc != null && uid > 0L) {
+                TLRPC.User u = mc.getUser(uid);
+                if (u != null) {
+                    String name = ((u.first_name != null ? u.first_name : "") + " " + (u.last_name != null ? u.last_name : "")).trim();
+                    if (!TextUtils.isEmpty(name)) {
+                        label = name + " (" + uid + ")";
+                    } else if (!TextUtils.isEmpty(u.username)) {
+                        label = "@" + u.username + " (" + uid + ")";
+                    }
+                }
+            }
+            items.add(ColgramUiKit.ChoiceItem.destructive(label, "Нажмите, чтобы снять заглушение", R.drawable.msg_unmute));
+        }
+        items.add(ColgramUiKit.ChoiceItem.destructive("Разглушить всех (" + blocked.size() + ")",
+                "Очистить весь список заглушённых пользователей", R.drawable.msg_delete));
+        ColgramUiKit.showChoiceSheet(
+                act,
+                resourceProvider,
+                R.drawable.msg_mute,
+                "Заглушённые пользователи (" + blocked.size() + ")",
+                "Уведомления от этих пользователей скрыты глобально. Нажмите для разблокировки.",
+                items,
+                which -> {
+                    if (which == blocked.size()) {
+                        for (Long uid : blocked) {
+                            if (uid != null) ColgramHookHandler.setNotificationsBlocked(uid, false);
+                        }
+                        ColgramUiKit.showNotice(this, R.drawable.msg_unmute, "Все пользователи разглушены", false);
+                    } else if (which >= 0 && which < blocked.size()) {
+                        long uid = blocked.get(which);
+                        ColgramHookHandler.setNotificationsBlocked(uid, false);
+                        ColgramUiKit.showNotice(this, R.drawable.msg_unmute, "Заглушение снято: " + uid, false);
+                    }
                     refreshList(ctx);
                 }
         );
@@ -1090,14 +1153,15 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                         + "• .размутить / .мутлист / .вайтлист\nУправление мутом и неприкосновенным белым списком.\n\n"
                         + "• .кнопки [Текст](https://...) || [Клик](cb:data)\nСохраняет черновик inline-кнопок (`.кнопки тест` / `.кнопки очистить`).\n\n"
                         + "• .рассыл Имя 15м | Текст\nСоздаёт/обновляет событийную рассылку (0% нагрузки в простое; поддержка `20 сообщений`, `1ч 15 сообщений`).\n\n"
-                        + "• .стоп [Имя] / .продолжить [Имя] / .синк\nПауза, запуск и синхронизация папок Telegram.";
+                        + "• .стоп [Имя] / .продолжить [Имя] / .синк\nПауза, запуск и синхронизация папок Telegram.\n\n"
+                        + "• !инструкция (в «Избранном»)\nПолное управление рассыльщиком по папкам: !папки, !папка, !чаты, !добавить, !удалить, !текст (вкл. reply), !медиа, !кнопки, !интервал, !пачка, !автоповтор, !автоудаление, !фильтры, !тест, !старт, !стоп, !лог.";
         ColgramNativeColemailerBridge.showAlert("Шпаргалка команд Colemailer", text);
     }
 
     private void showLegacyUserbotDialog(Context ctx) {
         Activity act = getParentActivity();
         if (act == null) return;
-        final int acct = UserConfig.selectedAccount;
+        final int acct = currentAccount;
         ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
         LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);

@@ -1062,7 +1062,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         for sym in (
             "L3_PIN_MONITOR",
             "compareRelaysByStability",
-            "setKeepalive(45, 15, 4, 60_000)",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
             "SYSTEM_WIDE_SESSIONS",
             "MAX_SYSTEM_WIDE_SESSIONS = 384",
             "systemWideWorkerPool",
@@ -1074,7 +1074,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         self.assertNotIn("l3RelayPenaltyUntil.clear()", clear_cd)
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
-        self.assertIn("setKeepalive(45, 15, 4, 60_000)", wss)
+        self.assertIn("applyAdaptiveWsKeepalive(", wss)
         self.assertIn("PREWARM_TTL_MS = 75_000L;", wss)
         self.assertIn("25_000L", wss)
 
@@ -1230,8 +1230,8 @@ class Cg19FixLocksTest(unittest.TestCase):
             "onClientTx(long",
             "txBytesSinceReply",
             "flushSystemDpiDnsCache(",
-            "setKeepalive(45, 15, 4, 60_000)",
-            "setKeepalive(40, 10, 3, 35_000)",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -1941,20 +1941,20 @@ class Cg25FixLocksTest(unittest.TestCase):
             "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 256L;",
             "CONNECT_FAILURE_BASE_DELAY_MS = 400L;",
             "CONNECT_FAILURE_MAX_DELAY_MS = 4000L;",
-            "setKeepalive(45, 15, 4, 60_000)",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
             "private static boolean ownsListener(ServerSocket listener, long generation)",
         ):
             self.assertIn(sym, dpi, sym)
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
         for sym in (
-            "PREWARM_TARGET_DCS = {2, -2, 4, -4};",
+            "PREWARM_TARGET_DCS = {2, -2, 4, -4, -5};",
             "DNS_REFRESH_POOL",
             "buildSecondaryDcRaceModes(",
             "buildColdRaceModes(",
             "buildUniqueEdgeRacePlan(",
             "effectivePrewarmCapFor(",
-            "setKeepalive(45, 15, 4, 60_000)",
+            "applyAdaptiveWsKeepalive(",
         ):
             self.assertIn(sym, wss, sym)
 
@@ -2169,19 +2169,19 @@ class Cg26FixLocksTest(unittest.TestCase):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
             "keepaliveParamsForMode(",
-            "setKeepalive(45, 15, 4, 60_000)",
-            "setKeepalive(40, 10, 3, 35_000)",
-            "setKeepalive(55, 15, 3, 45_000)",
-            "setKeepalive(45, 15, 3, 45_000)",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 12_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
         for sym in (
-            "setKeepalive(45, 15, 4, 60_000)",
-            "setKeepalive(40, 10, 3, 35_000)",
-            "setKeepalive(55, 15, 3, 45_000)",
-            "setKeepalive(45, 15, 3, 45_000)",
+            "applyAdaptiveWsKeepalive(",
+            "applyAdaptiveWsKeepaliveToSocket(",
+            "ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode)",
+            "ns.setKeepalive(p[0], p[1], p[2], p[3]);",
         ):
             self.assertIn(sym, wss, sym)
 
@@ -2234,6 +2234,182 @@ class Cg26FixLocksTest(unittest.TestCase):
                 crlf = raw.count(b"\r\n")
                 self.assertGreater(crlf, 0, tpl_name)
                 self.assertEqual(0, raw.count(b"\n") - crlf, tpl_name)
+
+
+class Cg27FixLocksTest(unittest.TestCase):
+    """CG27 locks: Track A (TCP_INFO stall reap, 15 JNI exports, 8/8/8 media & emoji speed),
+    Track B (Premium+ saved tags/folders/forward-folder, ColeMailer multi-line/commands, Silent Anti-Ping),
+    and Track C (decoupled 6-tab Calls+Settings, QuickBar/Search/Done state machine, gated rich motion,
+    and .colgram-settings v2 export/import with SHA-256 & secret stripping)."""
+
+    def test_cg27_track_a_native_stall_and_speed_locks(self):
+        c_src = _read(ROOT / "colgram-core/src/main/cpp/colgram_desync.c")
+        for sym in (
+            "nativeIsTcpStalled",
+            "nativeIsFdTcpStalled",
+            "nativeApplyFdKeepalive",
+            "is_fd_tcp_stalled(",
+            "monotonic_ms(",
+            "int keepidle = 30;",
+            "int user_timeout = 15000;",
+        ):
+            self.assertIn(sym, c_src, sym)
+
+        for abi in ("arm64-v8a", "armeabi-v7a", "x86", "x86_64"):
+            so_bytes = (ROOT / "colgram-core/src/main/jniLibs" / abi / "libcolgramdesync.so").read_bytes()
+            exports = set(re.findall(rb"Java_org_colgram_core_ColgramNativeDesync_[A-Za-z0-9_]+", so_bytes))
+            self.assertEqual(len(exports), 15, f"{abi} expected 15 JNI exports, got {len(exports)}")
+            for req in (
+                b"Java_org_colgram_core_ColgramNativeDesync_nativeIsTcpStalled",
+                b"Java_org_colgram_core_ColgramNativeDesync_nativeIsFdTcpStalled",
+                b"Java_org_colgram_core_ColgramNativeDesync_nativeApplyFdKeepalive",
+            ):
+                self.assertIn(req, exports, f"{abi} missing {req.decode()}")
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "reapStalledTcpSessions(",
+            "LIVE_MAIN_DC_RX_FRESHNESS_MS = 30_000L;",
+            "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 8_000L;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 12_000;",
+            "clearConnectionFailureBackoff(boolean wipePersistedHints, boolean runWsWarmup)",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        wss = _read(CORE / "ColgramTelegramWsBridge.java")
+        for sym in (
+            "PREWARM_TARGET_DCS = {2, -2, 4, -4, -5};",
+            "PREWARM_MEDIA_MAX_PER_BUCKET = 2;",
+            "applyAdaptiveWsKeepalive(",
+            "applyAdaptiveWsKeepaliveToSocket(",
+        ):
+            self.assertIn(sym, wss, sym)
+
+        vpn = _read(ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java")
+        self.assertIn("colgram_vpn_always_on", vpn)
+
+    def test_cg27_track_b_premium_folders_colemailer_and_silent_antiping_locks(self):
+        fms = _read(CORE / "ColgramFolderMetaStore.java")
+        for sym in ("colgram_folder_meta", "reloadFromDisk(Context"):
+            self.assertIn(sym, fms, sym)
+        fpp = _read(CORE / "ColgramForwardPacingPolicy.java")
+        self.assertIn("shouldWarnLargeBatch(", fpp)
+
+        sc = _read(CORE / "ColgramShieldConfig.java")
+        for sym in (
+            "DEFAULT_COLLAPSE_SPAM_PINGS = false;",
+            "shield_cg27_silent_antiping_v1",
+            "resolveEffectiveGroupParticipants(",
+            "reloadFromDisk(Context",
+        ):
+            self.assertIn(sym, sc, sym)
+
+        cfg = _read(CORE / "ColgramConfig.java")
+        self.assertIn("colemailerCommandsEnabled = true;", cfg)
+        self.assertIn("reloadFromDisk(Context", cfg)
+
+        cme = _read(CORE / "ColgramColemailerEngine.java")
+        for sym in ("startsWithBangCommand(", "normalizeFolderQuery(", "syncFolderTargets("):
+            self.assertIn(sym, cme, sym)
+
+        for name in ("ColgramForwardFolderSheet.java", "ColgramFolderForwarder.java"):
+            txt = _read(TEMPLATES / name)
+            self.assertNotIn("new AlertDialog.Builder", txt)
+            self.assertNotIn("Toast.makeText", txt)
+
+    def test_cg27_track_c_calls_tab_quickbar_motion_and_settings_v2_locks(self):
+        bb_pol = _read(CORE / "ColgramBottomBarPolicy.java")
+        self.assertIn("totalTabCount == 6 && (maxOriginalPagerPos == 5 || maxOriginalPagerPos == 4)", bb_pol)
+
+        dc = _read(CORE / "ColgramDesignConfig.java")
+        self.assertIn("public static synchronized void reloadFromDisk(Context context)", dc)
+
+        sb = _read(CORE / "ColgramSettingsBackup.java")
+        for sym in (
+            "public static final int SCHEMA_VERSION = 2;",
+            'FORMAT_ID = "colgram-settings"',
+            '"colgram_folder_meta"',
+            "isBlockedKey(",
+            "isAllowedStoreKey(",
+            "sha256Hex(",
+            "reloadAllCoreStores(",
+        ):
+            self.assertIn(sym, sb, sym)
+        self.assertNotIn("import org.json.", sb)
+
+        pb = _read(CORE / "ColgramPersistentBackup.java")
+        for pref in ("colgram_design_studio.xml", "colgram_folder_meta.xml", "colgram_shield_config.xml"):
+            self.assertIn(pref, pb, pref)
+
+        chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
+        for sym in (
+            "public static boolean canRunRichMotion(Context ctx)",
+            "SpringAnimation",
+            "SPRING_PRESS_STIFFNESS = 550f",
+            "SPRING_RELEASE_DAMPING = 0.62f",
+            "triggerOneShotSheen(",
+        ):
+            self.assertIn(sym, chrome, sym)
+        self.assertIn("if (listView.hasSections())", _extract_method(chrome, "public static void attachDynamicListAnimations("))
+
+        qb = _read(TEMPLATES / "ColgramQuickBarView.java")
+        for sym in ("updatePillStatesInPlace()", "playExpandMicroStagger()", "dismissActivePopup()"):
+            self.assertIn(sym, qb, sym)
+
+        ash = _read(TEMPLATES / "ColgramAccountSwitcherHelper.java")
+        for sym in ("REQ_EXPORT_SETTINGS = 9477", "REQ_IMPORT_SETTINGS = 9478", "notifySettingsImportedLiveReload("):
+            self.assertIn(sym, ash, sym)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        for sym in (
+            "Экспорт всех настроек (.colgram-settings)",
+            "Импорт настроек (.colgram-settings)",
+            "Включить подписку VPN и ручные прокси",
+            "colemailerCommandsRow",
+            "Анти-пинг в группах (без звука и @)",
+            "Скрывать текст пинг-сообщений",
+        ):
+            self.assertIn(sym, csa, sym)
+
+        if os.name == "nt":
+            for tpl_name in (
+                "ColgramBottomBarConfig.java",
+                "ColgramBottomBarController.java",
+                "ColgramQuickBarView.java",
+                "ColgramMenuChrome.java",
+                "ColgramAeroStyler.java",
+                "ColgramUiKit.java",
+                "ColgramAccountSwitcherHelper.java",
+                "ColgramSettingsActivity.java",
+                "ColgramForwardFolderSheet.java",
+                "ColgramFolderForwarder.java",
+            ):
+                raw = (TEMPLATES / tpl_name).read_bytes()
+                crlf = raw.count(b"\r\n")
+                lf_only = raw.count(b"\n") - crlf
+                self.assertTrue(crlf == 0 or lf_only == 0, f"mixed EOL in {tpl_name}")
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            mta = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java")
+            self.assertIn("public static final int TABS_COUNT = 6;", mta)
+            self.assertIn("private static final int POSITION_SETTINGS = 3;", mta)
+            self.assertIn("private static final int POSITION_CALLS = 4;", mta)
+            self.assertNotIn("POSITION_CALLS_OR_SETTINGS", mta)
+
+            da = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
+            for sym in (
+                "COLGRAM_MENU_ID_PROXY = 9002",
+                "COLGRAM_MENU_ID_QUICKBAR = 9004",
+                "checkUi_itemColgramProxyVisibility()",
+                "animatorQuickBarButtonVisible",
+                "colgramOpenForwardFolderSheet(",
+            ):
+                self.assertIn(sym, da, sym)
+
+            tp = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Components/DialogsActivityTopPanelLayout.java")
+            self.assertIn("getMetadata().getTotalVisibility() <= 0.01f", tp)
+            self.assertIn("backgroundDrawable.setBounds(0, 0, 0, 0);", tp)
 
 
 if __name__ == "__main__":

@@ -77,6 +77,81 @@ public final class ColgramNativeDesync {
         return LOADED;
     }
 
+    /**
+     * Checks kernel {@code TCP_INFO} and {@code SO_ERROR} for a native socket handle.
+     * Catches {@link UnsatisfiedLinkError} so host JVM tests and older prebuilt {@code .so}
+     * binaries never crash.
+     */
+    public static boolean isTcpStalled(long handle) {
+        if (!LOADED || handle <= 0L) return false;
+        try {
+            return nativeIsTcpStalled(handle);
+        } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Checks whether a connected socket (either {@link NativeSocket} or Java fallback {@link Socket})
+     * is TCP-stalled via kernel {@code TCP_INFO} / {@code SO_ERROR}.
+     */
+    public static boolean isSocketTcpStalled(Socket socket) {
+        if (socket == null) return false;
+        if (socket.isClosed()) return true;
+        if (socket instanceof NativeSocket) {
+            return ((NativeSocket) socket).isTcpStalled();
+        }
+        if (socket instanceof FirstTlsNativeSocket) {
+            return ((FirstTlsNativeSocket) socket).base.isTcpStalled();
+        }
+        if (!LOADED || android.os.Build.VERSION.SDK_INT < 29) return false;
+        try (android.os.ParcelFileDescriptor pfd = android.os.ParcelFileDescriptor.fromSocket(socket)) {
+            if (pfd == null) return false;
+            int fd = pfd.getFd();
+            if (fd < 0) return false;
+            return nativeIsFdTcpStalled(fd);
+        } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Applies TCP keepalive and {@code TCP_USER_TIMEOUT} to a {@link NativeSocket} or Java
+     * fallback {@link Socket} (safely via API 29+ dup'd {@code ParcelFileDescriptor.fromSocket}).
+     */
+    public static boolean applySocketKeepalive(Socket socket, int idleSec, int intvlSec,
+                                               int cnt, int userTimeoutMs) {
+        if (socket == null || socket.isClosed()) return false;
+        if (socket instanceof NativeSocket) {
+            ((NativeSocket) socket).setKeepalive(idleSec, intvlSec, cnt, userTimeoutMs);
+            return true;
+        }
+        if (socket instanceof FirstTlsNativeSocket) {
+            ((FirstTlsNativeSocket) socket).base.setKeepalive(idleSec, intvlSec, cnt, userTimeoutMs);
+            return true;
+        }
+        try {
+            socket.setKeepAlive(idleSec > 0);
+        } catch (Throwable ignored) {
+        }
+        if (!LOADED || android.os.Build.VERSION.SDK_INT < 29) return false;
+        try (android.os.ParcelFileDescriptor pfd = android.os.ParcelFileDescriptor.fromSocket(socket)) {
+            if (pfd == null) return false;
+            int fd = pfd.getFd();
+            if (fd < 0) return false;
+            nativeApplyFdKeepalive(fd, idleSec, intvlSec, cnt, userTimeoutMs);
+            return true;
+        } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static void setTempDir(String path) {
         if (path != null && !path.isEmpty()) {
             tempDirPath = path;
@@ -432,6 +507,16 @@ public final class ColgramNativeDesync {
             return nativeIsSocketIdleClean(handle);
         }
 
+        /** Returns true if kernel TCP_INFO reports non-ESTABLISHED or >=3 unacked retransmits. */
+        public boolean isTcpStalled() {
+            if (closed.get()) return true;
+            return ColgramNativeDesync.isTcpStalled(handle);
+        }
+
+        public long getNativeHandle() {
+            return handle;
+        }
+
         /** Updates TCP keepalive and TCP_USER_TIMEOUT parameters cleanly on an open socket. */
         public void setKeepalive(int idleSec, int intvlSec, int cnt, int userTimeoutMs) {
             if (!closed.get() && LOADED) {
@@ -757,6 +842,10 @@ public final class ColgramNativeDesync {
                                              int mssClamp, int windowClamp, FdProtector protector);
     private static native void nativeUnclampWindow(long handle);
     private static native boolean nativeIsSocketIdleClean(long handle);
+    private static native boolean nativeIsTcpStalled(long handle);
+    private static native boolean nativeIsFdTcpStalled(int fd);
+    private static native void nativeApplyFdKeepalive(int fd, int idleSec, int intvlSec,
+                                                      int cnt, int userTimeoutMs);
     private static native void nativeSetKeepalive(long handle, int idleSec, int intvlSec,
                                                   int cnt, int userTimeoutMs);
     private static native int nativeSendDesync(long handle, byte[] payload, int off, int len,

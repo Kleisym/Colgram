@@ -6,18 +6,19 @@ import os
 
 def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str, superseded_marker: str = "") -> None:
     """Apply an idempotent EOL-normalized patch matching whichever anchor state the target file holds."""
-    if os.path.exists(filepath):
-        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            norm = f.read().replace("\r\n", "\n")
-        if superseded_marker and superseded_marker in norm:
+    if not os.path.exists(filepath):
+        return
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        norm = f.read().replace("\r\n", "\n")
+    if superseded_marker and superseded_marker in norm:
+        return
+    if replacement.replace("\r\n", "\n").strip() in norm:
+        eol_patch_fn(filepath, replacement, replacement, desc)
+        return
+    for anchor in anchors:
+        if anchor.replace("\r\n", "\n") in norm:
+            eol_patch_fn(filepath, anchor, replacement, desc)
             return
-        if replacement.replace("\r\n", "\n").strip() in norm:
-            eol_patch_fn(filepath, replacement, replacement, desc)
-            return
-        for anchor in anchors:
-            if anchor.replace("\r\n", "\n") in norm:
-                eol_patch_fn(filepath, anchor, replacement, desc)
-                return
     eol_patch_fn(filepath, anchors[-1], replacement, desc)
 
 
@@ -2289,4 +2290,154 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 }
                 if (msg != null && msg.type == MessageObject.TYPE_JOINED_CHANNEL) {""",
         "ChatActivity.java tap collapsed spam stub to expand/collapse message",
+    )
+
+    # 12. CG27 Silent Anti-Ping execution-order fix in MessagesController.java:
+    #     Run ColgramNativeColemailerBridge.preFilterIncomingMessageObjects BEFORE
+    #     enqueueing NotificationsController.processNewMessages across all 5 incoming paths
+    #     so msg.mentioned is cleared and recentSuppressVerdicts is populated BEFORE notification checks!
+    mc_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        mc_path,
+        [
+            """                                getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                                    if (!pushMessages.isEmpty()) {
+                                        AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, true, false, null));
+                                    }
+                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);
+                                });""",
+        ],
+        """                                getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                                    if (!pushMessages.isEmpty()) {
+                                        ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessages);
+                                        AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, true, false, null));
+                                    }
+                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);
+                                });""",
+        "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (channel diff)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        mc_path,
+        [
+            """                                getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                                    if (!pushMessages.isEmpty()) {
+                                        AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, !(res instanceof TLRPC.TL_updates_differenceSlice), false, null));
+                                    }
+                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);""",
+        ],
+        """                                getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                                    if (!pushMessages.isEmpty()) {
+                                        ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessages);
+                                        AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, !(res instanceof TLRPC.TL_updates_differenceSlice), false, null));
+                                    }
+                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);""",
+        "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (updates diff)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        mc_path,
+        [
+            """                    if (message.from_id.user_id != getUserConfig().getClientUserId()) {
+                        getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, true, false, null)));
+                    }
+                    getMessagesStorage().putMessages(messagesArr, true, true, false, 0, 0, 0);""",
+        ],
+        """                    if (message.from_id.user_id != getUserConfig().getClientUserId()) {
+                        ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessages);
+                        getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, true, false, null)));
+                    }
+                    getMessagesStorage().putMessages(messagesArr, true, true, false, 0, 0, 0);""",
+        "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (chat invite)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        mc_path,
+        [
+            """                    if (!obj.isOut()) {
+                        getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(objArr, true, false, null)));
+                    }
+                    getMessagesStorage().putMessages(arr, false, true, false, 0, 0, 0);""",
+        ],
+        """                    if (!obj.isOut()) {
+                        ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, objArr);
+                        getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(objArr, true, false, null)));
+                    }
+                    getMessagesStorage().putMessages(arr, false, true, false, 0, 0, 0);""",
+        "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (short chat msg)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        mc_path,
+        [
+            """        if (pushMessages != null) {
+            ArrayList<MessageObject> pushMessagesFinal = pushMessages;
+            getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessagesFinal, true, false, null)));
+        }""",
+        ],
+        """        if (pushMessages != null) {
+            ArrayList<MessageObject> pushMessagesFinal = pushMessages;
+            ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessagesFinal);
+            getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessagesFinal, true, false, null)));
+        }""",
+        "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (processUpdateArray)",
+    )
+
+    # 13. CG27 Silent Anti-Ping guard on NotificationsController mute-override `if (messageObject.messageOwner.mentioned)`
+    notif_ctrl = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "NotificationsController.java"
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        notif_ctrl,
+        [
+            """                if (messageObject.messageOwner.mentioned) {
+                    if (!allowPinned && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionPinMessage) {
+                        if (BuildVars.LOGS_ENABLED) {
+                            FileLog.d("skipped message because message is mention of pinned");
+                        }
+                        continue;
+                    }
+                    dialogId = messageObject.getFromChatId();
+                }""",
+        ],
+        """                if (messageObject.messageOwner.mentioned && !ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject)) {
+                    if (!allowPinned && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionPinMessage) {
+                        if (BuildVars.LOGS_ENABLED) {
+                            FileLog.d("skipped message because message is mention of pinned");
+                        }
+                        continue;
+                    }
+                    dialogId = messageObject.getFromChatId();
+                }""",
+        "NotificationsController.java CG27 guard processNewMessages mention mute-override",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        notif_ctrl,
+        [
+            """                    if (messageObject.messageOwner.mentioned) {
+                        dialog_id = messageObject.getFromChatId();
+                    }""",
+        ],
+        """                    if (messageObject.messageOwner.mentioned && !ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject)) {
+                        dialog_id = messageObject.getFromChatId();
+                    }""",
+        "NotificationsController.java CG27 guard loadFromStorage mention mute-override (dialog_id)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        notif_ctrl,
+        [
+            """                    if (messageObject.messageOwner.mentioned) {
+                        dialogId = messageObject.getFromChatId();
+                    }""",
+        ],
+        """                    if (messageObject.messageOwner.mentioned && !ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject)) {
+                        dialogId = messageObject.getFromChatId();
+                    }""",
+        "NotificationsController.java CG27 guard loadFromStorage mention mute-override (dialogId)",
     )

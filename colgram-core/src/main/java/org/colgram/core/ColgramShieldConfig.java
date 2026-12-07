@@ -25,10 +25,14 @@ public final class ColgramShieldConfig {
     private static final String KEY_DATA_SAVER_MODE = "data_saver_mode_enabled";
     private static final String KEY_SHIELD_SINGULAR_V5_MIGRATED = "colgram_shield_singular_v5_migrated";
     private static final String KEY_SHIELD_SINGULAR_V6_MIGRATED = "colgram_shield_singular_v6_migrated";
+    private static final String KEY_CG27_SILENT_ANTIPING_MIGRATED = "shield_cg27_silent_antiping_v1";
 
     public static final int DEFAULT_STORAGE_HARD_CAP_MB = 512;
     public static final int DEFAULT_AUTODOWNLOAD_MOBILE_MB = 15;
     public static final int DEFAULT_AUTODOWNLOAD_WIFI_MB = 50;
+    public static final boolean DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS = true;
+    public static final boolean DEFAULT_COLLAPSE_SPAM_PINGS = false;
+    public static final boolean DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS = true;
 
     private static volatile SharedPreferences prefs;
     private static volatile Object prefChangeListener;
@@ -41,9 +45,9 @@ public final class ColgramShieldConfig {
     private static volatile boolean malwareDownloadShieldEnabled = true;
     private static volatile int autoDownloadMaxMobileMb = DEFAULT_AUTODOWNLOAD_MOBILE_MB;
     private static volatile int autoDownloadMaxWifiMb = DEFAULT_AUTODOWNLOAD_WIFI_MB;
-    private static volatile boolean antiPingStrangersBigGroupsEnabled = true;
-    private static volatile boolean collapseSpamPingsEnabled = true;
-    private static volatile boolean antiPingAutoClearServerMentionsEnabled = true;
+    private static volatile boolean antiPingStrangersBigGroupsEnabled = DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS;
+    private static volatile boolean collapseSpamPingsEnabled = DEFAULT_COLLAPSE_SPAM_PINGS;
+    private static volatile boolean antiPingAutoClearServerMentionsEnabled = DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS;
     private static volatile boolean dataSaverModeEnabled = false;
 
     private ColgramShieldConfig() {
@@ -73,6 +77,36 @@ public final class ColgramShieldConfig {
         }
     }
 
+    /** Cross-track contract: forces reload of all cached shield preferences from disk after restore. */
+    public static void reloadFromDisk(Context ctx) {
+        synchronized (ColgramShieldConfig.class) {
+            SharedPreferences sp = prefs;
+            Context appCtx = null;
+            if (ctx != null) {
+                appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            }
+            if (sp != null) {
+                applyStorageCapMigration(appCtx, sp);
+                loadAll(sp);
+                prefs = sp;
+                if (prefChangeListener == null) {
+                    prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
+                        if (p == null) return;
+                        if (key == null) {
+                            loadAll(p);
+                        } else {
+                            updateKey(p, key);
+                        }
+                    };
+                }
+                try {
+                    sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private static void loadAll(SharedPreferences p) {
         if (p == null) return;
         storageHardCapMb = Math.max(0, p.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB));
@@ -82,9 +116,9 @@ public final class ColgramShieldConfig {
         malwareDownloadShieldEnabled = p.getBoolean(KEY_MALWARE_SHIELD, true);
         autoDownloadMaxMobileMb = clampMobileMb(p.getInt(KEY_AUTODOWNLOAD_MOBILE_MB, DEFAULT_AUTODOWNLOAD_MOBILE_MB));
         autoDownloadMaxWifiMb = clampWifiMb(p.getInt(KEY_AUTODOWNLOAD_WIFI_MB, DEFAULT_AUTODOWNLOAD_WIFI_MB));
-        antiPingStrangersBigGroupsEnabled = p.getBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, true);
-        collapseSpamPingsEnabled = p.getBoolean(KEY_COLLAPSE_SPAM_PINGS, true);
-        antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, true);
+        antiPingStrangersBigGroupsEnabled = p.getBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS);
+        collapseSpamPingsEnabled = p.getBoolean(KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
+        antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
         dataSaverModeEnabled = p.getBoolean(KEY_DATA_SAVER_MODE, false);
     }
 
@@ -112,13 +146,13 @@ public final class ColgramShieldConfig {
                 autoDownloadMaxWifiMb = clampWifiMb(p.getInt(KEY_AUTODOWNLOAD_WIFI_MB, DEFAULT_AUTODOWNLOAD_WIFI_MB));
                 break;
             case KEY_ANTIPING_STRANGERS_BIG_GROUPS:
-                antiPingStrangersBigGroupsEnabled = p.getBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, true);
+                antiPingStrangersBigGroupsEnabled = p.getBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS);
                 break;
             case KEY_COLLAPSE_SPAM_PINGS:
-                collapseSpamPingsEnabled = p.getBoolean(KEY_COLLAPSE_SPAM_PINGS, true);
+                collapseSpamPingsEnabled = p.getBoolean(KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
                 break;
             case KEY_AUTOCLEAR_SERVER_MENTIONS:
-                antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, true);
+                antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
                 break;
             case KEY_DATA_SAVER_MODE:
                 dataSaverModeEnabled = p.getBoolean(KEY_DATA_SAVER_MODE, false);
@@ -234,6 +268,19 @@ public final class ColgramShieldConfig {
         return antiPingStrangersBigGroupsEnabled;
     }
 
+    /**
+     * Resolves effective participant count for Anti-Ping big-group evaluation:
+     * Telegram lightweight TL_channel megagroups frequently report participants_count == 0
+     * until ChatFull is fetched. Treat megagroups with unknown count (<= 0) as eligible (50)
+     * instead of silently bypassing Anti-Ping.
+     */
+    public static int resolveEffectiveGroupParticipants(int rawParticipantsCount, boolean isMegagroup) {
+        if (rawParticipantsCount > 0) {
+            return rawParticipantsCount;
+        }
+        return isMegagroup ? 50 : 0;
+    }
+
     public static void setAntiPingStrangersBigGroupsEnabled(boolean v) {
         antiPingStrangersBigGroupsEnabled = v;
         SharedPreferences sp = prefs;
@@ -325,6 +372,15 @@ public final class ColgramShieldConfig {
                 }
                 edV6.apply();
             }
+            // One-time CG27 Silent Anti-Ping migration: legacy builds defaulted collapse_spam_pings
+            // to true, hiding message text behind tap-to-reveal. Reset to false once while keeping
+            // silent Anti-Ping & server mention auto-clear enabled; future manual opt-in persists.
+            if (!sp.getBoolean(KEY_CG27_SILENT_ANTIPING_MIGRATED, false)) {
+                sp.edit()
+                        .putBoolean(KEY_COLLAPSE_SPAM_PINGS, false)
+                        .putBoolean(KEY_CG27_SILENT_ANTIPING_MIGRATED, true)
+                        .apply();
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -354,9 +410,9 @@ public final class ColgramShieldConfig {
         malwareDownloadShieldEnabled = true;
         autoDownloadMaxMobileMb = DEFAULT_AUTODOWNLOAD_MOBILE_MB;
         autoDownloadMaxWifiMb = DEFAULT_AUTODOWNLOAD_WIFI_MB;
-        antiPingStrangersBigGroupsEnabled = true;
-        collapseSpamPingsEnabled = true;
-        antiPingAutoClearServerMentionsEnabled = true;
+        antiPingStrangersBigGroupsEnabled = DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS;
+        collapseSpamPingsEnabled = DEFAULT_COLLAPSE_SPAM_PINGS;
+        antiPingAutoClearServerMentionsEnabled = DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS;
         dataSaverModeEnabled = false;
     }
 }

@@ -871,7 +871,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 || object instanceof TLRPC.TL_messages_getBotCallbackAnswer;
     }""",
         "ConnectionsManager.java remove heavy media and upload RPCs from colgramIsInstantSendRequest",
-        superseded_marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory;",
+        superseded_marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2361,8 +2361,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 6;
             maxDownloadRequestsBig = 6;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);""",
-        ],
-        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -2374,7 +2373,22 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 4;
             maxDownloadRequestsBig = 4;
             maxDownloadRequestsAnimation = 4;""",
-        "FileLoadOperation.java 32KB small-file chunks (<128KB) and safe 4/4/4 request caps",
+        ],
+        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        if (boost && !forceSmallChunk) {
+            downloadChunkSize = isSmallOrThumbOrAvatar
+                    ? (totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64)
+                    : 1024 * 128;
+            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;
+            maxDownloadRequests = 8;
+            maxDownloadRequestsBig = 8;
+            maxDownloadRequestsAnimation = 8;""",
+        "FileLoadOperation.java 64KB small/emoji/avatar chunks and 8/8/8 pipelined request depth",
     )
     eol_patch_fn(
         file_load_op,
@@ -2510,8 +2524,17 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "        if (operation.totalBytesCount > 2 * 1024 * 1024 || isStory) {",
         "FileLoader.java split smallFilesQueue vs largeFilesQueue at 2MB for instant avatars",
     )
+    _patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            "        loaderQueue.checkLoadingOperations(operation.isStory && priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX);",
+        ],
+        "        loaderQueue.checkLoadingOperations((operation.isStory || loaderQueue.type == FileLoaderPriorityQueue.TYPE_SMALL) && priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX);",
+        "FileLoader.java dispatch PRIORITY_HIGH smallFilesQueue ops immediately without 8ms delay",
+    )
 
-    # 9. FileLoaderPriorityQueue.java: add PRIORITY_VALUE_NORMAL_UP, checkDelayMs=8, safe cap (3/6).
+    # 9. FileLoaderPriorityQueue.java: add PRIORITY_VALUE_NORMAL_UP, 0ms small-queue delay, raised boosted cap (4/16, 12 cellular/throttled).
     prio_queue = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoaderPriorityQueue.java"
     )
@@ -2533,23 +2556,30 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         prio_queue,
         [
+            """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 8 : 20;
+        workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);""",
             """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 1 : 20;
         workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);""",
             """        workerQueue.postRunnable(checkOperationsRunnable, 20);""",
         ],
-        """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 8 : 20;
+        """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()
+                ? (type == TYPE_SMALL ? 0 : 8)
+                : 20;
         workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);""",
-        "FileLoaderPriorityQueue.java cap boosted checkDelayMs at 8ms",
+        "FileLoaderPriorityQueue.java zero checkDelayMs for boosted smallFilesQueue",
     )
     _patch_eol_variants(
         eol_patch_fn,
         prio_queue,
         [
+            "            max = Math.max(max, type == TYPE_LARGE ? 3 : 6);",
             "            max = Math.max(max, type == TYPE_LARGE ? 3 : 12);",
             "            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);",
         ],
-        "            max = Math.max(max, type == TYPE_LARGE ? 3 : 6);",
-        "FileLoaderPriorityQueue.java cap boosted concurrent operations (3/6)",
+        """            boolean colgramThrottleSmall = org.colgram.core.ColgramDpiBypass.isCellularNetwork()
+                    || org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
+            max = Math.max(max, type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16));""",
+        "FileLoaderPriorityQueue.java raise boosted concurrent cap to 4/16 (12 on cellular/throttled)",
     )
 
     # 10. ImageLoader.java: cacheOutQueue/cacheThumbOutQueue threads (3/2) + dedicated Lottie queue.
@@ -2797,12 +2827,31 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 eol_patch_fn,
                 image_loader,
                 [
+                    "        int lottieCacheSize = 512 * 512 * 2 * 4 * 5;",
                     "        int lottieCacheSize = unlimited ? 512 * 512 * 2 * 4 * 5 : 512 * 512 * 2 * 4 * 2;",
                     "        int lottieCacheSize = 512 * 512 * 2 * 4 * 2;",
                 ],
-                "        int lottieCacheSize = 512 * 512 * 2 * 4 * 5;",
-                "ImageLoader.java unconditionally enable 5-slot lottieMemCache",
+                "        int lottieCacheSize = memoryClass >= 512 ? 24 * 1024 * 1024 : 512 * 512 * 2 * 4 * 5;",
+                "ImageLoader.java scale lottieMemCache to 24MB on >=512MB RAM devices",
             )
+        _patch_eol_variants(
+            eol_patch_fn,
+            image_loader,
+            [
+                """    public void clearMemory() {
+        smallImagesMemCache.evictAll();
+        memCache.evictAll();
+        lottieMemCache.evictAll();
+    }""",
+            ],
+            """    public void clearMemory() {
+        smallImagesMemCache.evictAll();
+        memCache.evictAll();
+        lottieMemCache.evictAll();
+        org.telegram.ui.Components.AnimatedEmojiDrawable.colgramFlushDetachedCache();
+    }""",
+            "ImageLoader.java flush AnimatedEmojiDrawable detached LRU on clearMemory/onTrimMemory",
+        )
 
     # 11. AnimatedEmojiDrawable.java: remove doOnIdle on DB->server lookup & bot/RPC callbacks,
     #     stagger > 100 ID chunks by 50ms, and add bounded retry + reconnect observer on transient errors.
@@ -3152,6 +3201,472 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }));
         }""",
         "AnimatedEmojiDrawable.java remove doOnIdle delay, stagger >100 chunks 50ms, and add bounded retry",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        anim_emoji,
+        [
+            """        public EmojiDocumentFetcher(int account) {
+            currentAccount = account;
+        }""",
+        ],
+        """        private volatile boolean colgramPrewarmScheduled;
+
+        public EmojiDocumentFetcher(int account) {
+            currentAccount = account;
+            colgramPrewarmFromDatabaseIfAllowed();
+        }
+
+        public void colgramPrewarmFromDatabaseIfAllowed() {
+            if (colgramPrewarmScheduled) {
+                return;
+            }
+            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                    || (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx))) {
+                return;
+            }
+            colgramPrewarmScheduled = true;
+            MessagesStorage messagesStorage = MessagesStorage.getInstance(currentAccount);
+            if (messagesStorage == null || messagesStorage.getStorageQueue() == null) {
+                return;
+            }
+            messagesStorage.getStorageQueue().postRunnable(() -> {
+                SQLiteDatabase database = messagesStorage.getDatabase();
+                if (database == null) {
+                    return;
+                }
+                SQLiteCursor cursor = null;
+                try {
+                    cursor = database.queryFinalized("SELECT document_id, data FROM animated_emoji ORDER BY rowid DESC LIMIT 256");
+                    ArrayList<TLRPC.Document> prewarmed = new ArrayList<>(64);
+                    while (cursor.next()) {
+                        NativeByteBuffer byteBuffer = cursor.byteBufferValue(1);
+                        if (byteBuffer == null) {
+                            continue;
+                        }
+                        try {
+                            TLRPC.Document document = TLRPC.Document.TLdeserialize(byteBuffer, byteBuffer.readInt32(true), true);
+                            if (document != null && document.id != 0) {
+                                prewarmed.add(document);
+                            }
+                        } catch (Exception ignored) {
+                        } finally {
+                            byteBuffer.reuse();
+                        }
+                    }
+                    if (!prewarmed.isEmpty()) {
+                        synchronized (this) {
+                            if (emojiDocumentsCache == null) {
+                                emojiDocumentsCache = new HashMap<>(prewarmed.size() * 2);
+                            }
+                            for (int i = 0; i < prewarmed.size(); i++) {
+                                TLRPC.Document d = prewarmed.get(i);
+                                if (!emojiDocumentsCache.containsKey(d.id)) {
+                                    emojiDocumentsCache.put(d.id, d);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (cursor != null) {
+                        cursor.dispose();
+                    }
+                }
+            });
+        }""",
+        "AnimatedEmojiDrawable.java gated cold-start SQLite animated_emoji prewarm (up to 256 rows)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        anim_emoji,
+        [
+            """        private void putToStorage(ArrayList<Object> objects) {
+            MessagesStorage.getInstance(currentAccount).getStorageQueue().postRunnable(() -> {
+                SQLiteDatabase database = MessagesStorage.getInstance(currentAccount).getDatabase();
+                try {
+                    SQLitePreparedStatement state = database.executeFast("REPLACE INTO animated_emoji VALUES(?, ?)");
+                    for (int i = 0; i < objects.size(); i++) {
+                        if (objects.get(i) instanceof TLRPC.Document) {
+                            TLRPC.Document document = (TLRPC.Document) objects.get(i);
+                            NativeByteBuffer data = null;
+                            try {
+                                data = new NativeByteBuffer(document.getObjectSize());
+                                document.serializeToStream(data);
+                                state.requery();
+                                state.bindLong(1, document.id);
+                                state.bindByteBuffer(2, data);
+                                state.step();
+                            } catch (Exception e) {
+                                e.printStackTrace();
+                            }
+                            if (data != null) {
+                                data.reuse();
+                            }
+                        }
+                    }
+                    state.dispose();
+                } catch (SQLiteException e) {
+                    FileLog.e(e);
+                }
+            });
+        }""",
+        ],
+        """        private void putToStorage(ArrayList<Object> objects) {
+            if (objects == null || objects.isEmpty()) {
+                return;
+            }
+            MessagesStorage.getInstance(currentAccount).getStorageQueue().postRunnable(() -> {
+                SQLiteDatabase database = MessagesStorage.getInstance(currentAccount).getDatabase();
+                if (database == null) {
+                    return;
+                }
+                SQLitePreparedStatement state = null;
+                boolean inTx = false;
+                try {
+                    database.beginTransaction();
+                    inTx = true;
+                    state = database.executeFast("REPLACE INTO animated_emoji VALUES(?, ?)");
+                    for (int i = 0; i < objects.size(); i++) {
+                        if (objects.get(i) instanceof TLRPC.Document) {
+                            TLRPC.Document document = (TLRPC.Document) objects.get(i);
+                            NativeByteBuffer data = null;
+                            try {
+                                data = new NativeByteBuffer(document.getObjectSize());
+                                document.serializeToStream(data);
+                                state.requery();
+                                state.bindLong(1, document.id);
+                                state.bindByteBuffer(2, data);
+                                state.step();
+                            } catch (Exception e) {
+                                e.printStackTrace();
+                            } finally {
+                                if (data != null) {
+                                    data.reuse();
+                                }
+                            }
+                        }
+                    }
+                } catch (SQLiteException e) {
+                    FileLog.e(e);
+                } finally {
+                    if (state != null) {
+                        state.dispose();
+                    }
+                    if (inTx) {
+                        database.commitTransaction();
+                    }
+                }
+            });
+        }""",
+        "AnimatedEmojiDrawable.java wrap putToStorage in SQLite transaction",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        anim_emoji,
+        [
+            """                ImageLocation thumbLocation = null;
+                if (cacheType == CACHE_TYPE_EMOJI_CALL) {
+                    thumbLocation = ImageLocation.getForDocument(thumb, document);
+                }
+                imageReceiver.setImage(mediaLocation, mediaFilter, ImageLocation.getForDocument(thumb, document), sizedp + "_" + sizedp, thumbLocation, null, thumbDrawable, document.size, null, document, 1);""",
+        ],
+        """                ImageLocation thumbLocation = null;
+                if (cacheType == CACHE_TYPE_EMOJI_CALL) {
+                    thumbLocation = ImageLocation.getForDocument(thumb, document);
+                }
+                ImageLocation colgramPreviewLoc = ImageLocation.getForDocument(thumb, document);
+                if (mediaLocation != null && thumbDrawable != null && thumb != null
+                        && !(thumb instanceof TLRPC.TL_photoStrippedSize)
+                        && !(thumb instanceof TLRPC.TL_photoPathSize)) {
+                    colgramPreviewLoc = null;
+                }
+                imageReceiver.setImage(mediaLocation, mediaFilter, colgramPreviewLoc, sizedp + "_" + sizedp, thumbLocation, null, thumbDrawable, document.size, null, document, 1);""",
+        "AnimatedEmojiDrawable.java skip redundant remote webp thumb download when local placeholder exists",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        anim_emoji,
+        [
+            """            if (attached) {
+                imageReceiver.onAttachedToWindow();
+            } else {
+                imageReceiver.onDetachedFromWindow();
+            }
+            if (LOG_MEMORY_LEAK) {
+                if (attachedDrawable == null) {
+                    attachedDrawable = new ArrayList<>();
+                }
+                if (attached) {
+                    attachedCount++;
+                    attachedDrawable.add(this);
+                } else {
+                    attachedCount--;
+                    attachedDrawable.remove(this);
+                }
+                Log.d("animatedDrawable", "attached count " + attachedCount);
+            }
+
+            if (!attached) {
+                AndroidUtilities.cancelRunOnUIThread(cleanup);
+                AndroidUtilities.runOnUIThread(cleanup, 5000);
+            }
+        }
+    }
+
+    private static final Runnable cleanup = () -> {
+        AndroidUtilities.cancelRunOnUIThread(AnimatedEmojiDrawable.cleanup);
+        try {
+            if (globalEmojiCache != null) {
+                for (int i = 0; i < globalEmojiCache.size(); ++i) {
+                    final LongSparseArray<AnimatedEmojiDrawable> array = globalEmojiCache.valueAt(i);
+                    for (int j = 0; j < array.size(); ++j) {
+                        final AnimatedEmojiDrawable drawable = array.valueAt(j);
+                        if (!drawable.attached) {
+                            array.removeAt(j);
+                            j--;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            if (BuildVars.DEBUG_PRIVATE_VERSION) {
+                FileLog.e(e);
+            }
+        }
+    };""",
+        ],
+        """            if (attached) {
+                colgramDetachedAtMs = 0L;
+                imageReceiver.onAttachedToWindow();
+            } else {
+                colgramDetachedAtMs = android.os.SystemClock.elapsedRealtime();
+                imageReceiver.onDetachedFromWindow();
+            }
+            if (LOG_MEMORY_LEAK) {
+                if (attachedDrawable == null) {
+                    attachedDrawable = new ArrayList<>();
+                }
+                if (attached) {
+                    attachedCount++;
+                    attachedDrawable.add(this);
+                } else {
+                    attachedCount--;
+                    attachedDrawable.remove(this);
+                }
+                Log.d("animatedDrawable", "attached count " + attachedCount);
+            }
+
+            if (!attached) {
+                AndroidUtilities.cancelRunOnUIThread(cleanup);
+                AndroidUtilities.runOnUIThread(cleanup, 15_000L);
+            }
+        }
+    }
+
+    private static final int COLGRAM_DETACHED_LRU_MAX = 160;
+    private static final long COLGRAM_DETACHED_RETENTION_MS = 45_000L;
+    private long colgramDetachedAtMs;
+
+    private static final class ColgramDetachedEntry {
+        final LongSparseArray<AnimatedEmojiDrawable> array;
+        final long key;
+        final long detachedAtMs;
+
+        ColgramDetachedEntry(LongSparseArray<AnimatedEmojiDrawable> array, long key, long detachedAtMs) {
+            this.array = array;
+            this.key = key;
+            this.detachedAtMs = detachedAtMs;
+        }
+    }
+
+    public static void colgramFlushDetachedCache() {
+        if (Thread.currentThread() != Looper.getMainLooper().getThread()) {
+            AndroidUtilities.runOnUIThread(AnimatedEmojiDrawable::colgramFlushDetachedCache);
+            return;
+        }
+        AndroidUtilities.cancelRunOnUIThread(AnimatedEmojiDrawable.cleanup);
+        try {
+            if (globalEmojiCache != null) {
+                for (int i = 0; i < globalEmojiCache.size(); ++i) {
+                    final LongSparseArray<AnimatedEmojiDrawable> array = globalEmojiCache.valueAt(i);
+                    for (int j = 0; j < array.size(); ++j) {
+                        final AnimatedEmojiDrawable drawable = array.valueAt(j);
+                        if (!drawable.attached) {
+                            array.removeAt(j);
+                            j--;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            if (BuildVars.DEBUG_PRIVATE_VERSION) {
+                FileLog.e(e);
+            }
+        }
+    }
+
+    private static final Runnable cleanup = () -> {
+        AndroidUtilities.cancelRunOnUIThread(AnimatedEmojiDrawable.cleanup);
+        try {
+            if (globalEmojiCache != null) {
+                final long nowMs = android.os.SystemClock.elapsedRealtime();
+                ArrayList<ColgramDetachedEntry> retained = null;
+                for (int i = 0; i < globalEmojiCache.size(); ++i) {
+                    final LongSparseArray<AnimatedEmojiDrawable> array = globalEmojiCache.valueAt(i);
+                    for (int j = 0; j < array.size(); ++j) {
+                        final AnimatedEmojiDrawable drawable = array.valueAt(j);
+                        if (!drawable.attached) {
+                            long detachedAt = drawable.colgramDetachedAtMs;
+                            if (detachedAt <= 0L || (nowMs - detachedAt) >= COLGRAM_DETACHED_RETENTION_MS) {
+                                array.removeAt(j);
+                                j--;
+                            } else {
+                                if (retained == null) {
+                                    retained = new ArrayList<>();
+                                }
+                                retained.add(new ColgramDetachedEntry(array, array.keyAt(j), detachedAt));
+                            }
+                        }
+                    }
+                }
+                if (retained != null && retained.size() > COLGRAM_DETACHED_LRU_MAX) {
+                    java.util.Collections.sort(retained, (a, b) -> Long.compare(a.detachedAtMs, b.detachedAtMs));
+                    int toEvict = retained.size() - COLGRAM_DETACHED_LRU_MAX;
+                    for (int i = 0; i < toEvict; i++) {
+                        ColgramDetachedEntry victim = retained.get(i);
+                        AnimatedEmojiDrawable cur = victim.array.get(victim.key);
+                        if (cur != null && !cur.attached) {
+                            victim.array.remove(victim.key);
+                        }
+                    }
+                }
+                if (retained != null && !retained.isEmpty()) {
+                    AndroidUtilities.runOnUIThread(AnimatedEmojiDrawable.cleanup, 15_000L);
+                }
+            }
+        } catch (Exception e) {
+            if (BuildVars.DEBUG_PRIVATE_VERSION) {
+                FileLog.e(e);
+            }
+        }
+    };""",
+        "AnimatedEmojiDrawable.java replace 5s eviction cliff with 160-entry 45s detached LRU + trim flush",
+    )
+
+    # 11b. MessagesController.java: gated batch-prefetch of top-15 dialogs' custom emoji IDs + Wi-Fi avatars.
+    messages_ctrl = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_ctrl,
+        [
+            """                if (dialogsRes.dialogs != null) {
+                    for (int i = 0; i < dialogsRes.dialogs.size(); i++) {
+                        final long dialogId = dialogsRes.dialogs.get(i).id;
+                        if (isForum(dialogId) || isMonoForumWithManageRights(dialogId)) {
+                            topicsController.preloadTopics(-dialogId);
+                        }
+                    }
+                }
+            });
+        });
+    }""",
+        ],
+        """                if (dialogsRes.dialogs != null) {
+                    for (int i = 0; i < dialogsRes.dialogs.size(); i++) {
+                        final long dialogId = dialogsRes.dialogs.get(i).id;
+                        if (isForum(dialogId) || isMonoForumWithManageRights(dialogId)) {
+                            topicsController.preloadTopics(-dialogId);
+                        }
+                    }
+                }
+                colgramPrefetchVisibleDialogsMediaAndEmojis(allDialogs);
+            });
+        });
+    }
+
+    private void colgramPrefetchVisibleDialogsMediaAndEmojis(ArrayList<TLRPC.Dialog> dialogs) {
+        if (dialogs == null || dialogs.isEmpty()) {
+            return;
+        }
+        android.content.Context ctx = ApplicationLoader.applicationContext;
+        if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                || (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx))) {
+            return;
+        }
+        TLRPC.User selfUser = getUserConfig().getCurrentUser();
+        if (selfUser != null && selfUser.bot) {
+            return;
+        }
+        try {
+            org.telegram.ui.Components.AnimatedEmojiDrawable.EmojiDocumentFetcher fetcher =
+                    org.telegram.ui.Components.AnimatedEmojiDrawable.getDocumentFetcher(currentAccount);
+            fetcher.colgramPrewarmFromDatabaseIfAllowed();
+            boolean prefetchAvatarsWifi = !org.colgram.core.ColgramDpiBypass.isCellularNetwork();
+            java.util.HashSet<Long> emojiIds = new java.util.HashSet<>(32);
+            int limit = Math.min(15, dialogs.size());
+            for (int i = 0; i < limit; i++) {
+                TLRPC.Dialog dialog = dialogs.get(i);
+                if (dialog == null) {
+                    continue;
+                }
+                long did = dialog.id;
+                TLObject peerObj = null;
+                if (DialogObject.isUserDialog(did)) {
+                    TLRPC.User u = getUser(did);
+                    if (u != null) {
+                        peerObj = u;
+                        long statusId = DialogObject.getEmojiStatusDocumentId(u.emoji_status);
+                        if (statusId != 0 && emojiIds.size() < 64) {
+                            emojiIds.add(statusId);
+                        }
+                    }
+                } else if (DialogObject.isChatDialog(did)) {
+                    TLRPC.Chat c = getChat(-did);
+                    if (c != null) {
+                        peerObj = c;
+                        long statusId = DialogObject.getEmojiStatusDocumentId(c.emoji_status);
+                        if (statusId != 0 && emojiIds.size() < 64) {
+                            emojiIds.add(statusId);
+                        }
+                    }
+                }
+                ArrayList<MessageObject> msgs = dialogMessage.get(did);
+                if (msgs != null && !msgs.isEmpty()) {
+                    MessageObject topMsg = msgs.get(0);
+                    if (topMsg != null && topMsg.messageOwner != null && topMsg.messageOwner.entities != null) {
+                        ArrayList<TLRPC.MessageEntity> entities = topMsg.messageOwner.entities;
+                        for (int e = 0; e < entities.size() && emojiIds.size() < 64; e++) {
+                            TLRPC.MessageEntity entity = entities.get(e);
+                            if (entity instanceof TLRPC.TL_messageEntityCustomEmoji) {
+                                long docId = ((TLRPC.TL_messageEntityCustomEmoji) entity).document_id;
+                                if (docId != 0) {
+                                    emojiIds.add(docId);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (prefetchAvatarsWifi && peerObj != null) {
+                    ImageLocation avatarLoc = ImageLocation.getForUserOrChat(currentAccount, peerObj, ImageLocation.TYPE_SMALL);
+                    if (avatarLoc != null && avatarLoc.location != null) {
+                        java.io.File existing = getFileLoader().getPathToAttach(avatarLoc.location, true);
+                        if (existing == null || !existing.exists()) {
+                            getFileLoader().loadFile(avatarLoc, peerObj, null, FileLoader.PRIORITY_NORMAL_UP, 1);
+                        }
+                    }
+                }
+            }
+            for (Long docId : emojiIds) {
+                fetcher.fetchDocument(docId, null);
+            }
+        } catch (Throwable ignored) {
+        }
+    }""",
+        "MessagesController.java gated top-15 dialog custom emoji & Wi-Fi avatar prefetch",
     )
 
     # 12. ChatActivity.java: restore immediate MODE_SCHEDULED probe, keep participants 350ms deferral, block sponsored reads.

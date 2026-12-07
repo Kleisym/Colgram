@@ -33,6 +33,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private static final String TAG = "ColgramVpn";
     private static final String ACTION_START = "org.colgram.singbox.START";
     private static final String ACTION_STOP = "org.colgram.singbox.STOP";
+    private static final String PREFS_ALWAYS_ON = "colgram_vpn_always_on";
+    private static final String KEY_LAST_PROFILE = "last_profile";
+    private static final String KEY_LAST_ACTIVE = "last_active";
     private static final int FOREGROUND_ID = 0x43_01;
     private static final String EXTRA_GENERATION = "generation";
     private static long controlGeneration;
@@ -251,6 +254,10 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             return START_NOT_STICKY;
         }
         if (!ACTION_START.equals(action)) {
+            if (VpnService.SERVICE_INTERFACE.equals(action)) {
+                handleAlwaysOnLaunch(startId);
+                return START_NOT_STICKY;
+            }
             if (intent == null) {
                 startForegroundCompat();
                 stopForeground(true);
@@ -269,6 +276,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
         long requestedGeneration = intent.getLongExtra(EXTRA_GENERATION, -1L);
         String path = intent.getStringExtra("profile");
+        boolean leavingSystemDpi = false;
         synchronized (ColgramVpnService.class) {
             if (requestedGeneration != controlGeneration || !"starting".equals(controlState)
                     || path == null || !path.equals(controlProfile)) {
@@ -278,6 +286,8 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 }
                 return START_NOT_STICKY;
             }
+            leavingSystemDpi = "colgram-system-dpi".equals(profilePath)
+                    && !"colgram-system-dpi".equals(path);
             if (appProfile != null) appProfile.close();
             generation = requestedGeneration;
             profilePath = path;
@@ -285,10 +295,106 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             appProfileAttached = false;
             pendingAppProfile = null;
         }
+        if (leavingSystemDpi) {
+            try {
+                Class.forName("org.colgram.core.ColgramDpiBypass")
+                        .getMethod("setActiveSystemDpiVpn", android.net.VpnService.class)
+                        .invoke(null, (android.net.VpnService) null);
+            } catch (Throwable ignored) {}
+            invalidateSystemVpnCachesViaCore();
+            if (systemDpiTransitionEnded.compareAndSet(false, true)) {
+                notifySystemDpiTransitionViaCore(false);
+            }
+        }
         vpnExecutor.execute(() -> startProfile(startId));
         // Only an explicit current profile request starts this service; never resurrect an
         // older route after process death or after switching back to Direct.
         return START_NOT_STICKY;
+    }
+
+    private void persistLastProfile(String path, boolean active) {
+        if (path == null || path.isEmpty()
+                || "colgram-call-socks".equals(path)
+                || "colgram-call-dpi".equals(path)) {
+            return;
+        }
+        try {
+            getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE).edit()
+                    .putString(KEY_LAST_PROFILE, path)
+                    .putBoolean(KEY_LAST_ACTIVE, active)
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void markLastProfileInactive() {
+        try {
+            getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_LAST_ACTIVE, false)
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private String resolveAlwaysOnProfile() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE);
+            String saved = sp.getString(KEY_LAST_PROFILE, null);
+            if ("colgram-system-dpi".equals(saved)) {
+                return saved;
+            }
+            if (saved != null && !saved.isEmpty() && new java.io.File(saved).isFile()) {
+                return saved;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> cfg = Class.forName("org.colgram.core.ColgramConfig");
+            cfg.getMethod("init", Context.class).invoke(null, getApplicationContext());
+            Object enabled = cfg.getMethod("isSystemDpiVpnEnabled").invoke(null);
+            if (Boolean.TRUE.equals(enabled)) {
+                return "colgram-system-dpi";
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private void handleAlwaysOnLaunch(int startId) {
+        if (!startForegroundCompat()) {
+            stopSelf(startId);
+            return;
+        }
+        synchronized (ColgramVpnService.class) {
+            if ("starting".equals(controlState) || "running".equals(controlState)) {
+                return;
+            }
+        }
+        final String target = resolveAlwaysOnProfile();
+        if (target == null) {
+            Log.i(TAG, "Always-On VPN launch ignored: no persisted VPN or System-DPI profile");
+            stopForeground(true);
+            stopSelf(startId);
+            return;
+        }
+        Log.i(TAG, "Always-On VPN launch restoring profile: " + target);
+        if ("colgram-system-dpi".equals(target)) {
+            final Context app = getApplicationContext();
+            vpnExecutor.execute(() -> {
+                try {
+                    Class<?> tunnel = Class.forName("org.colgram.core.ColgramCallSocksTunnel");
+                    tunnel.getMethod("startSystemDpi", Context.class).invoke(null, app);
+                } catch (Throwable err) {
+                    Log.w(TAG, "Always-On System-DPI restore failed: " + sanitizeThrowableSummary(err));
+                    stopForeground(true);
+                    stopSelf(startId);
+                }
+            });
+            return;
+        }
+        try {
+            start(getApplicationContext(), target);
+        } catch (Throwable err) {
+            Log.w(TAG, "Always-On profile restore failed: " + sanitizeThrowableSummary(err));
+            stopForeground(true);
+            stopSelf(startId);
+        }
     }
 
     private void startProfile(int startId) {
@@ -312,6 +418,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 throw new FgsStartException();
             }
             publishState("running");
+            persistLastProfile(profilePath, true);
             if ("colgram-system-dpi".equals(profilePath)) {
                 notifySystemDpiTransitionViaCore(true);
             }
@@ -559,6 +666,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
         // The user revoked consent in system settings. Leaving a tunnel running after that would
         // be routing traffic the user has just said no to.
+        markLastProfileInactive();
         Log.i(TAG, "consent revoked; taking the tunnel down");
         stop(this);
         super.onRevoke();

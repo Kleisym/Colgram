@@ -91,7 +91,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("isClosed()", tier)
         self.assertIn("!s.writingUpstream", tier)
         self.assertIn(">= 15_000L", tier)
-        reap = extract_method(dpi, "static int reapStaleSessionsAt(")
+        reap = extract_method(dpi, "static int reapStaleSessionsAt(long nowMs, long maxPendingReplyMs, long maxIdleMs,\n")
         self.assertIn("s.writingUpstream", reap)
         self.assertIn("MAX_ACTIVE_UPLOAD_UNREPLIED_MS", reap)
         self.assertIn("static boolean shouldSkipDcBackoffSleep(", dpi)
@@ -100,7 +100,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("persistWssTransportPreferred(", dpi)
         self.assertIn("speculativeWsByRawSocket", dpi)
         self.assertIn("public static boolean hasLiveEstablishedMainDcSession()", dpi)
-        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 60_000;", dpi)
+        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;", dpi)
         self.assertIn("wsSession.forcePatchDc = ((call == null || call.systemWide) && !wsEdgeHost && signedDc != 0);", dpi)
 
         close_all = extract_method(dpi, "public static int closeAllActiveSessions()")
@@ -148,7 +148,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("writeFrameLocked(0x82, buf, off, len, flush);", send_bin)
         self.assertNotIn("0x80 : 0x00", send_bin)
         self.assertIn("PREWARM_MAX_PER_BUCKET = 1;", ws)
-        self.assertIn("PREWARM_MEDIA_MAX_PER_BUCKET = 1;", ws)
+        self.assertIn("PREWARM_MEDIA_MAX_PER_BUCKET = 2;", ws)
         self.assertIn("DEFAULT_EDGE_DEPRIORITIZE_TTL_MS = 8_000L;", ws)
         self.assertIn("DC135_DEAD_COOLDOWN_MS = 2_000L;", ws)
         self.assertIn("DC135_MAX_BACKOFF_MS = 4_000L;", ws)
@@ -158,13 +158,13 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("Math.min(4, fastCands.size())", dial_fresh)
         self.assertIn("buildSecondaryDcRaceModes(preferredFragMode, canNative)", dial_fresh)
         self.assertIn("buildColdRaceModes(preferredFragMode, canNative)", dial_fresh)
-        self.assertIn("PREWARM_TARGET_DCS = {2, -2, 4, -4};", ws)
+        self.assertIn("PREWARM_TARGET_DCS = {2, -2, 4, -4, -5};", ws)
         self.assertIn("DNS_REFRESH_POOL", ws)
         self.assertIn("buildUniqueEdgeRacePlan(picked)", ws)
-        self.assertIn("ns.setKeepalive(45, 15, 4, 60_000);", ws)
-        self.assertIn("ns.setKeepalive(40, 10, 3, 35_000);", ws)
-        self.assertIn("ns.setKeepalive(55, 15, 3, 45_000);", ws)
-        self.assertIn("ns.setKeepalive(45, 15, 3, 45_000);", ws)
+        self.assertIn("applyAdaptiveWsKeepalive(", ws)
+        self.assertIn("applyAdaptiveWsKeepaliveToSocket(", ws)
+        self.assertIn("ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode)", ws)
+        self.assertIn("ns.setKeepalive(p[0], p[1], p[2], p[3]);", ws)
         self.assertIn("public static Obfuscated2FrameSplitter create(byte[] initBuf, int initLen, int dcId,\n"
                       "                                                      boolean forcePatchDc)", ws)
         self.assertIn("PREWARM_TTL_MS = 75_000L;", ws)
@@ -274,7 +274,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("computeLocalWatchPeriodSec(foreground, screenOn)", lwatch)
         self.assertIn('tgnetSoftResume("bg-local-watch")', lwatch)
         self.assertIn("onBackgroundPause()", extract_method(pm, "public static void onAppBackgrounded()"))
-        self.assertNotIn("awayMs >= 20_000L", extract_method(pm, "public static void onAppForegrounded()"))
+        self.assertIn("reapStalledTcpSessions(", extract_method(pm, "public static void onAppForegrounded()"))
 
         act = extract_method(pm, "public static void activateBuiltinProxy(final Context context)")
         exec_idx = act.index("executor.execute(() -> {")
@@ -335,9 +335,9 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("ExceptionCheck", c_src)
         self.assertNotIn("buf_sz = 262144", c_src)
         self.assertIn("int buf_sz = 131072;", c_src)
-        self.assertIn("int keepidle = 180;", c_src)
-        self.assertIn("int keepintvl = 30;", c_src)
-        self.assertIn("int user_timeout = 45000;", c_src)
+        self.assertIn("int keepidle = 30;", c_src)
+        self.assertIn("int keepintvl = 5;", c_src)
+        self.assertIn("int user_timeout = 15000;", c_src)
         self.assertIn("wait_pollout_slices(", c_src)
         self.assertIn("TCP_QUICKACK", c_src)
         self.assertIn("nativeIsSocketIdleClean(", c_src)
@@ -468,10 +468,10 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("req.cdn_supported = !org.colgram.core.ColgramDpiBypass.isBound();", flo)
             self.assertIn('error.text.startsWith("CDN_")', flo)
             self.assertIn("requestedBytesCount = Math.max(downloadedBytes, requestedBytesCount - requestInfo.chunkSize);", flo)
-            self.assertIn("maxDownloadRequests = 4;", flo)
-            self.assertIn("maxDownloadRequestsBig = 4;", flo)
-            self.assertIn("maxDownloadRequestsAnimation = 4;", flo)
-            self.assertIn("totalBytesCount >= 1024 * 128 ? 1024 * 64 : 1024 * 32", flo)
+            self.assertIn("maxDownloadRequests = 8;", flo)
+            self.assertIn("maxDownloadRequestsBig = 8;", flo)
+            self.assertIn("maxDownloadRequestsAnimation = 8;", flo)
+            self.assertIn("totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64", flo)
 
             fl = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[7])
             self.assertIn("operation.totalBytesCount > 2 * 1024 * 1024 || isStory", fl)
@@ -482,8 +482,8 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
 
             fpq = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[8])
             self.assertIn("PRIORITY_VALUE_NORMAL_UP = PRIORITY_VALUE_NORMAL + 1;", fpq)
-            self.assertIn("type == TYPE_LARGE ? 3 : 6", fpq)
-            self.assertIn("? 8 : 20", fpq)
+            self.assertIn("type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16)", fpq)
+            self.assertIn("? (type == TYPE_SMALL ? 0 : 8)", fpq)
 
             sm = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[9])
             self.assertIn("connectionsManager.colgramIsRawDisconnected()", sm)
@@ -497,7 +497,7 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("int fitzModifier, boolean isSingleChannel", il)
             self.assertNotIn("int[] fitzModifier", il)
             self.assertIn("boolean unlimited = true;", il)
-            self.assertIn("int lottieCacheSize = 512 * 512 * 2 * 4 * 5;", il)
+            self.assertIn("int lottieCacheSize = memoryClass >= 512 ? 24 * 1024 * 1024 : 512 * 512 * 2 * 4 * 5;", il)
             self.assertNotIn("ColgramConfig.isUnlimitedMemoryEnabled()", il)
 
             chat_src = read_text(tmp_path / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
@@ -592,6 +592,11 @@ public class ImageLoader {
                         lottieDrawable = new RLottieDrawable(cacheImage.finalFilePath, null, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
                     }
     }
+    public void clearMemory() {
+        smallImagesMemCache.evictAll();
+        memCache.evictAll();
+        lottieMemCache.evictAll();
+    }
 }
 """
 
@@ -662,6 +667,20 @@ public class ImageLoader {
             # Reset FileLoadOperation.java to apply-patches.py perf #1 (isAvatarOrSmall) + cdn_supported=true baseline
             flo_path = tmp_path / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java"
             flo_src = read_text(flo_path).replace("\r\n", "\n")
+            flo_cg27_params = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        if (boost && !forceSmallChunk) {
+            downloadChunkSize = isSmallOrThumbOrAvatar
+                    ? (totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64)
+                    : 1024 * 128;
+            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;
+            maxDownloadRequests = 8;
+            maxDownloadRequestsBig = 8;
+            maxDownloadRequestsAnimation = 8;"""
             flo_new_params = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
@@ -695,7 +714,10 @@ public class ImageLoader {
             maxDownloadRequests = 12;
             maxDownloadRequestsBig = 12;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 12);"""
-            matched_flo = flo_new_params if flo_new_params in flo_src else flo_old_params
+            matched_flo = (
+                flo_cg27_params if flo_cg27_params in flo_src
+                else (flo_new_params if flo_new_params in flo_src else flo_old_params)
+            )
             self.assertIn(matched_flo, flo_src)
             flo_src = flo_src.replace(matched_flo, flo_010_params, 1)
             flo_src = flo_src.replace("req.cdn_supported = !org.colgram.core.ColgramDpiBypass.isBound();", "req.cdn_supported = true;", 1)
@@ -709,6 +731,13 @@ public class ImageLoader {
                 "",
                 1,
             ).replace(
+                "        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()\n"
+                "                ? (type == TYPE_SMALL ? 0 : 8)\n"
+                "                : 20;\n"
+                "        workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);",
+                "        workerQueue.postRunnable(checkOperationsRunnable, 20);",
+                1,
+            ).replace(
                 "        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 8 : 20;\n"
                 "        workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);",
                 "        workerQueue.postRunnable(checkOperationsRunnable, 20);",
@@ -717,6 +746,12 @@ public class ImageLoader {
                 "        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 1 : 20;\n"
                 "        workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);",
                 "        workerQueue.postRunnable(checkOperationsRunnable, 20);",
+                1,
+            ).replace(
+                "            boolean colgramThrottleSmall = org.colgram.core.ColgramDpiBypass.isCellularNetwork()\n"
+                "                    || org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);\n"
+                "            max = Math.max(max, type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16));",
+                "            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);",
                 1,
             ).replace("max = Math.max(max, type == TYPE_LARGE ? 3 : 6);", "max = Math.max(max, type == TYPE_LARGE ? 8 : 24);", 1).replace("max = Math.max(max, type == TYPE_LARGE ? 3 : 12);", "max = Math.max(max, type == TYPE_LARGE ? 8 : 24);", 1)
             fpq_path.write_text(fpq_src, encoding="utf-8", newline="\n")

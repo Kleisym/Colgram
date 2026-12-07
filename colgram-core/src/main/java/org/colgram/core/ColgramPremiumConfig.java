@@ -60,6 +60,39 @@ public final class ColgramPremiumConfig {
         }
     }
 
+    /** Cross-track contract: forces reload of all cached Premium+ preferences from disk after restore. */
+    public static void reloadFromDisk(Context ctx) {
+        synchronized (ColgramPremiumConfig.class) {
+            SharedPreferences sp = prefs;
+            if (ctx != null) {
+                Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            }
+            if (sp != null) {
+                prefs = sp;
+                loadAll(sp);
+                if (prefListener == null) {
+                    prefListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
+                        if (sharedPreferences != null) {
+                            loadAll(sharedPreferences);
+                        }
+                    };
+                }
+                try {
+                    sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefListener);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    public static void initForTest(SharedPreferences sp) {
+        if (sp == null) return;
+        synchronized (ColgramPremiumConfig.class) {
+            prefs = sp;
+            loadAll(sp);
+        }
+    }
+
     private static void loadAll(SharedPreferences sp) {
         if (sp == null) return;
         blockSponsoredAdsEnabled = sp.getBoolean(KEY_BLOCK_SPONSORED_ADS, true);

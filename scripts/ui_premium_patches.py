@@ -14,11 +14,12 @@ import re
 
 
 def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker: str = "") -> None:
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
-            norm = fh.read().replace("\r\n", "\n")
-        if (marker and marker in norm) or new in norm:
-            return
+    if not os.path.isfile(path):
+        return
+    with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        norm = fh.read().replace("\r\n", "\n")
+    if (marker and marker in norm) or new in norm:
+        return
     eol_patch_fn(path, old, new, label)
 
 
@@ -3290,8 +3291,1563 @@ def _patch_premium_plus_features(repo_path: str, eol_patch_fn) -> None:
     )
 
 
+def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn) -> None:
+    """CG27 Track B: Complete client-side Premium unlocks, Folder local overlay, and Forward-to-Folder."""
+    ui = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
+    msg_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger")
+
+    # =========================================================================
+    # 1. Saved Messages Tags — Unlock all 4 missed custom-emoji picker gates
+    #    + instant local return & skip redundant RPC in MessagesController
+    # =========================================================================
+    custom_rx_win = os.path.join(ui, "Components", "Reactions", "CustomEmojiReactionsWindow.java")
+    _eol_replace(
+        custom_rx_win,
+        (
+            "                if (baseFragment != null && !reactionsContainerLayout.channelReactions && reactionsContainerLayout.getWindowType() != SelectAnimatedEmojiDialog.TYPE_STICKER_SET_EMOJI && !UserConfig.getInstance(baseFragment.getCurrentAccount()).isPremium()) {\n"
+            "                    try {\n"
+            "                        windowView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);\n"
+            "                    } catch (Exception ignored) {}\n"
+            "                    BulletinFactory.of(windowView, null).createEmojiBulletin(\n"
+            "                            document,\n"
+            "                            AndroidUtilities.replaceTags(LocaleController.getString(R.string.UnlockPremiumEmojiReaction)),\n"
+            "                            LocaleController.getString(R.string.PremiumMore),\n"
+            "                            () -> showUnlockPremiumAlert()\n"
+            "                    ).show();\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (documentId == null && document == null) return;\n"
+            "                if (document != null) {\n"
+            "                    AnimatedEmojiDrawable.getDocumentFetcher(UserConfig.selectedAccount).putDocument(document);\n"
+            "                }"
+        ),
+        (
+            "                boolean colgramSavedTagsFree = reactionsContainerLayout.getWindowType() == SelectAnimatedEmojiDialog.TYPE_TAGS\n"
+            "                        && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled();\n"
+            "                if (baseFragment != null && !reactionsContainerLayout.channelReactions && reactionsContainerLayout.getWindowType() != SelectAnimatedEmojiDialog.TYPE_STICKER_SET_EMOJI && !colgramSavedTagsFree && !UserConfig.getInstance(baseFragment.getCurrentAccount()).isPremium()) {\n"
+            "                    try {\n"
+            "                        windowView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);\n"
+            "                    } catch (Exception ignored) {}\n"
+            "                    BulletinFactory.of(windowView, null).createEmojiBulletin(\n"
+            "                            document,\n"
+            "                            AndroidUtilities.replaceTags(LocaleController.getString(R.string.UnlockPremiumEmojiReaction)),\n"
+            "                            LocaleController.getString(R.string.PremiumMore),\n"
+            "                            () -> showUnlockPremiumAlert()\n"
+            "                    ).show();\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (documentId == null && document == null) return;\n"
+            "                if (document != null) {\n"
+            "                    int colgramAcc = baseFragment != null ? baseFragment.getCurrentAccount() : UserConfig.selectedAccount;\n"
+            "                    AnimatedEmojiDrawable.getDocumentFetcher(colgramAcc).putDocument(document);\n"
+            "                }"
+        ),
+        "CustomEmojiReactionsWindow.java CG27 unlock TYPE_TAGS custom emoji + multi-account fetcher",
+        eol_patch_fn,
+        marker="boolean colgramSavedTagsFree = reactionsContainerLayout.getWindowType() == SelectAnimatedEmojiDialog.TYPE_TAGS",
+    )
+
+    select_emoji = os.path.join(ui, "SelectAnimatedEmojiDialog.java")
+    _eol_replace(
+        select_emoji,
+        (
+            "                @Override\n"
+            "                protected ColorFilter getEmojiColorFilter() {\n"
+            "                    return premiumStarColorFilter;\n"
+            "                }"
+        ),
+        (
+            "                @Override\n"
+            "                protected boolean allowEmojisForNonPremium() {\n"
+            "                    return type == TYPE_TAGS && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled();\n"
+            "                }\n"
+            "\n"
+            "                @Override\n"
+            "                protected ColorFilter getEmojiColorFilter() {\n"
+            "                    return premiumStarColorFilter;\n"
+            "                }"
+        ),
+        "SelectAnimatedEmojiDialog.java CG27 allowEmojisForNonPremium for TYPE_TAGS tab strip",
+        eol_patch_fn,
+        marker="protected boolean allowEmojisForNonPremium() {\n                    return type == TYPE_TAGS",
+    )
+    _eol_replace(
+        select_emoji,
+        (
+            "                    boolean lock = false;\n"
+            "                    if (type != TYPE_SET_REPLY_ICON && type != TYPE_SET_REPLY_ICON_BOTTOM && type != TYPE_CHAT_REACTIONS) {\n"
+            "                        lock = !pack.free && !UserConfig.getInstance(currentAccount).isPremium();\n"
+            "                    }"
+        ),
+        (
+            "                    boolean lock = false;\n"
+            "                    if (type != TYPE_SET_REPLY_ICON && type != TYPE_SET_REPLY_ICON_BOTTOM && type != TYPE_CHAT_REACTIONS && !(type == TYPE_TAGS && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled())) {\n"
+            "                        lock = !pack.free && !UserConfig.getInstance(currentAccount).isPremium();\n"
+            "                    }"
+        ),
+        "SelectAnimatedEmojiDialog.java CG27 remove pack header padlocks in TYPE_TAGS",
+        eol_patch_fn,
+        marker="!(type == TYPE_TAGS && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled())) {\n                        lock = !pack.free",
+    )
+    _eol_replace(
+        select_emoji,
+        (
+            "                        button.set(pack.set.title, !pack.free && !UserConfig.getInstance(currentAccount).isPremium(), pack.installed, e -> {\n"
+            "                            if (!pack.free && !UserConfig.getInstance(currentAccount).isPremium()) {\n"
+            "                                BaseFragment fragment = LaunchActivity.getLastFragment();\n"
+            "                                if (fragment != null) {\n"
+            "                                    fragment.showDialog(new PremiumFeatureBottomSheet(baseFragment, getContext(), currentAccount, PremiumPreviewFragment.PREMIUM_FEATURE_ANIMATED_EMOJI, false));\n"
+            "                                }\n"
+            "                                return;\n"
+            "                            }"
+        ),
+        (
+            "                        boolean colgramTagsFree = type == TYPE_TAGS && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled();\n"
+            "                        button.set(pack.set.title, !pack.free && !colgramTagsFree && !UserConfig.getInstance(currentAccount).isPremium(), pack.installed, e -> {\n"
+            "                            if (!pack.free && !colgramTagsFree && !UserConfig.getInstance(currentAccount).isPremium()) {\n"
+            "                                BaseFragment fragment = LaunchActivity.getLastFragment();\n"
+            "                                if (fragment != null) {\n"
+            "                                    fragment.showDialog(new PremiumFeatureBottomSheet(baseFragment, getContext(), currentAccount, PremiumPreviewFragment.PREMIUM_FEATURE_ANIMATED_EMOJI, false));\n"
+            "                                }\n"
+            "                                return;\n"
+            "                            }"
+        ),
+        "SelectAnimatedEmojiDialog.java CG27 unlock VIEW_TYPE_BUTTON expand in TYPE_TAGS",
+        eol_patch_fn,
+        marker="boolean colgramTagsFree = type == TYPE_TAGS && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled();",
+    )
+
+    mc_path = os.path.join(msg_dir, "MessagesController.java")
+    _eol_replace(
+        mc_path,
+        (
+            "                TLRPC.TL_messages_getSavedReactionTags req = new TLRPC.TL_messages_getSavedReactionTags();\n"
+            "                if (finalResult instanceof TLRPC.TL_messages_savedReactionsTags) {\n"
+            "                    req.hash = finalResult.hash;\n"
+            "                }\n"
+            "                if (topic_id != 0) {\n"
+            "                    req.flags |= 1;\n"
+            "                    req.peer = getInputPeer(topic_id);\n"
+            "                }\n"
+            "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {"
+        ),
+        (
+            "                if (!getUserConfig().isPremium() && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled() && reactionTags != null && reactionTags.get(topic_id) != null) {\n"
+            "                    TLRPC.TL_messages_savedReactionsTags localMerged = org.telegram.ui.ColgramNativeTagsBridge.mergeIntoSavedReactionTags(\n"
+            "                            currentAccount, topic_id, reactionTags.get(topic_id));\n"
+            "                    if (localMerged != null) {\n"
+            "                        reactionTags.put(topic_id, localMerged);\n"
+            "                        getNotificationCenter().postNotificationName(NotificationCenter.savedReactionTagsUpdate, topic_id);\n"
+            "                    }\n"
+            "                    return;\n"
+            "                }\n"
+            "                TLRPC.TL_messages_getSavedReactionTags req = new TLRPC.TL_messages_getSavedReactionTags();\n"
+            "                if (finalResult instanceof TLRPC.TL_messages_savedReactionsTags) {\n"
+            "                    req.hash = finalResult.hash;\n"
+            "                }\n"
+            "                if (topic_id != 0) {\n"
+            "                    req.flags |= 1;\n"
+            "                    req.peer = getInputPeer(topic_id);\n"
+            "                }\n"
+            "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {"
+        ),
+        "MessagesController.java CG27 skip redundant getSavedReactionTags RPC for non-Premium",
+        eol_patch_fn,
+        marker="if (!getUserConfig().isPremium() && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled() && reactionTags != null && reactionTags.get(topic_id) != null)",
+    )
+    _eol_replace(
+        mc_path,
+        (
+            "                }));\n"
+            "            });\n"
+            "        });\n"
+            "        return null;\n"
+            "    }\n"
+            "\n"
+            "    private void saveSavedReactionsTags(long topic_id, TLRPC.TL_messages_savedReactionsTags res) {"
+        ),
+        (
+            "                }));\n"
+            "            });\n"
+            "        });\n"
+            "        if (org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled()) {\n"
+            "            TLRPC.TL_messages_savedReactionsTags colgramImmediate = org.telegram.ui.ColgramNativeTagsBridge.mergeIntoSavedReactionTags(\n"
+            "                    currentAccount, topic_id, reactionTags != null ? reactionTags.get(topic_id) : null);\n"
+            "            if (colgramImmediate != null) {\n"
+            "                if (reactionTags != null) {\n"
+            "                    reactionTags.put(topic_id, colgramImmediate);\n"
+            "                }\n"
+            "                return colgramImmediate;\n"
+            "            }\n"
+            "        }\n"
+            "        return null;\n"
+            "    }\n"
+            "\n"
+            "    private void saveSavedReactionsTags(long topic_id, TLRPC.TL_messages_savedReactionsTags res) {"
+        ),
+        "MessagesController.java CG27 return local saved reaction tags synchronously on first load",
+        eol_patch_fn,
+        marker="TLRPC.TL_messages_savedReactionsTags colgramImmediate = org.telegram.ui.ColgramNativeTagsBridge.mergeIntoSavedReactionTags(",
+    )
+
+    # =========================================================================
+    # 2. Folder Settings Local Overlay (ColgramFolderMetaStore)
+    # =========================================================================
+    _eol_replace(
+        mc_path,
+        (
+            "    public void lockFiltersInternal() {\n"
+            "        boolean changed = false;\n"
+            "        if (!getUserConfig().isPremium() && dialogFilters.size() - 1 > dialogFiltersLimitDefault) {\n"
+            "            int n = dialogFilters.size() - 1 - dialogFiltersLimitDefault;\n"
+            "            ArrayList<DialogFilter> filtersSortedById = new ArrayList<>(dialogFilters);\n"
+            "            Collections.reverse(filtersSortedById);\n"
+            "            for (int i = 0; i < filtersSortedById.size(); i++) {\n"
+            "                if (i < n) {\n"
+            "                    if (!filtersSortedById.get(i).locked) {\n"
+            "                        changed = true;\n"
+            "                    }\n"
+            "                    filtersSortedById.get(i).locked = true;\n"
+            "                } else {\n"
+            "                    if (filtersSortedById.get(i).locked) {\n"
+            "                        changed = true;\n"
+            "                    }\n"
+            "                    filtersSortedById.get(i).locked = false;\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        if (changed) {\n"
+            "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "        }\n"
+            "    }"
+        ),
+        (
+            "    public void colgramApplyFolderMetaOverlay() {\n"
+            "        try {\n"
+            "            org.colgram.core.ColgramFolderMetaStore.init(ApplicationLoader.applicationContext);\n"
+            "            boolean effTags = org.colgram.core.ColgramFolderMetaStore.getEffectiveFolderTags(\n"
+            "                    currentAccount, folderTags, getUserConfig().isPremium());\n"
+            "            if (folderTags != effTags) {\n"
+            "                setFolderTags(effTags);\n"
+            "            }\n"
+            "            if (dialogFilters == null || dialogFilters.isEmpty()) return;\n"
+            "            java.util.ArrayList<Integer> serverOrder = new java.util.ArrayList<>(dialogFilters.size());\n"
+            "            java.util.HashMap<Integer, DialogFilter> byKey = new java.util.HashMap<>(dialogFilters.size());\n"
+            "            for (int i = 0; i < dialogFilters.size(); i++) {\n"
+            "                DialogFilter f = dialogFilters.get(i);\n"
+            "                if (f == null) continue;\n"
+            "                f.locked = false;\n"
+            "                int key = f.isDefault() ? 0 : f.id;\n"
+            "                serverOrder.add(key);\n"
+            "                byKey.put(key, f);\n"
+            "                if (!f.isDefault()) {\n"
+            "                    int localColor = org.colgram.core.ColgramFolderMetaStore.getFilterColor(currentAccount, f.id);\n"
+            "                    if (localColor >= 0) {\n"
+            "                        f.color = localColor;\n"
+            "                    }\n"
+            "                    org.colgram.core.ColgramFolderMetaStore.RichTitle rt =\n"
+            "                            org.colgram.core.ColgramFolderMetaStore.getRichTitle(currentAccount, f.id);\n"
+            "                    if (rt != null && !android.text.TextUtils.isEmpty(rt.text)) {\n"
+            "                        f.name = rt.text;\n"
+            "                        f.title_noanimate = rt.noAnimate;\n"
+            "                        java.util.List<org.colgram.core.ColgramFolderMetaStore.CustomEmojiEntity> dec =\n"
+            "                                org.colgram.core.ColgramFolderMetaStore.decodeCustomEmojiEntities(rt.entitiesJson);\n"
+            "                        if (!dec.isEmpty()) {\n"
+            "                            ArrayList<TLRPC.MessageEntity> ents = new ArrayList<>(dec.size());\n"
+            "                            for (int e = 0; e < dec.size(); e++) {\n"
+            "                                org.colgram.core.ColgramFolderMetaStore.CustomEmojiEntity ce = dec.get(e);\n"
+            "                                TLRPC.TL_messageEntityCustomEmoji te = new TLRPC.TL_messageEntityCustomEmoji();\n"
+            "                                te.offset = ce.offset;\n"
+            "                                te.length = ce.length;\n"
+            "                                te.document_id = ce.documentId;\n"
+            "                                ents.add(te);\n"
+            "                            }\n"
+            "                            f.entities = ents;\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "            java.util.List<Integer> mergedOrder = org.colgram.core.ColgramFolderMetaStore.applyLocalOrder(currentAccount, serverOrder);\n"
+            "            if (mergedOrder.size() == dialogFilters.size()) {\n"
+            "                ArrayList<DialogFilter> reordered = new ArrayList<>(mergedOrder.size());\n"
+            "                for (int i = 0; i < mergedOrder.size(); i++) {\n"
+            "                    DialogFilter f = byKey.get(mergedOrder.get(i));\n"
+            "                    if (f != null) {\n"
+            "                        f.order = i;\n"
+            "                        reordered.add(f);\n"
+            "                    }\n"
+            "                }\n"
+            "                if (reordered.size() == dialogFilters.size()) {\n"
+            "                    dialogFilters.clear();\n"
+            "                    dialogFilters.addAll(reordered);\n"
+            "                }\n"
+            "            }\n"
+            "        } catch (Throwable ignored) {}\n"
+            "    }\n"
+            "\n"
+            "    public void lockFiltersInternal() {\n"
+            "        // CG27: disable artificial client-side locking of >10 existing folders\n"
+            "        boolean changed = false;\n"
+            "        for (int i = 0; i < dialogFilters.size(); i++) {\n"
+            "            DialogFilter f = dialogFilters.get(i);\n"
+            "            if (f != null && f.locked) {\n"
+            "                f.locked = false;\n"
+            "                changed = true;\n"
+            "            }\n"
+            "        }\n"
+            "        if (changed) {\n"
+            "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "        }\n"
+            "    }"
+        ),
+        "MessagesController.java CG27 ColgramFolderMetaStore overlay + unlock >10 excess folders",
+        eol_patch_fn,
+        marker="public void colgramApplyFolderMetaOverlay() {",
+    )
+    _eol_replace(
+        mc_path,
+        (
+            "                lockFiltersInternal();\n"
+            "\n"
+            "                if (onDone != null) {"
+        ),
+        (
+            "                colgramApplyFolderMetaOverlay();\n"
+            "                lockFiltersInternal();\n"
+            "\n"
+            "                if (onDone != null) {"
+        ),
+        "MessagesController.java CG27 apply folder meta overlay in processLoadedDialogFilters",
+        eol_patch_fn,
+        marker="colgramApplyFolderMetaOverlay();\n                lockFiltersInternal();",
+    )
+    _eol_replace(
+        mc_path,
+        (
+            "            } else if (response instanceof TLRPC.TL_messages_dialogFilters) {\n"
+            "                TLRPC.TL_messages_dialogFilters res = (TLRPC.TL_messages_dialogFilters) response;\n"
+            "                if (folderTags != res.tags_enabled) {\n"
+            "                    setFolderTags(res.tags_enabled);\n"
+            "                    AndroidUtilities.runOnUIThread(() -> {\n"
+            "                        getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "                    });\n"
+            "                }"
+        ),
+        (
+            "            } else if (response instanceof TLRPC.TL_messages_dialogFilters) {\n"
+            "                TLRPC.TL_messages_dialogFilters res = (TLRPC.TL_messages_dialogFilters) response;\n"
+            "                org.colgram.core.ColgramFolderMetaStore.init(ApplicationLoader.applicationContext);\n"
+            "                boolean colgramEffTags = org.colgram.core.ColgramFolderMetaStore.getEffectiveFolderTags(\n"
+            "                        currentAccount, res.tags_enabled, getUserConfig().isPremium());\n"
+            "                if (folderTags != colgramEffTags) {\n"
+            "                    setFolderTags(colgramEffTags);\n"
+            "                    AndroidUtilities.runOnUIThread(() -> {\n"
+            "                        getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "                    });\n"
+            "                }"
+        ),
+        "MessagesController.java CG27 preserve local folderTags overlay in loadRemoteFilters",
+        eol_patch_fn,
+        marker="boolean colgramEffTags = org.colgram.core.ColgramFolderMetaStore.getEffectiveFolderTags(",
+    )
+
+    dialog_cell_tags = os.path.join(ui, "Components", "DialogCellTags.java")
+    _eol_replace(
+        dialog_cell_tags,
+        "        if (!(controller.folderTags && account.getUserConfig().isPremium())) {",
+        "        if (!org.colgram.core.ColgramFolderMetaStore.getEffectiveFolderTags(currentAccount, controller.folderTags, account.getUserConfig().isPremium())) {",
+        "DialogCellTags.java CG27 draw folder tags locally for non-Premium",
+        eol_patch_fn,
+        marker="ColgramFolderMetaStore.getEffectiveFolderTags(currentAccount, controller.folderTags",
+    )
+
+    filters_setup = os.path.join(ui, "FiltersSetupActivity.java")
+    _eol_replace(
+        filters_setup,
+        (
+            "        items.add(ItemInner.asShadow(!getUserConfig().isPremium() ? AndroidUtilities.replaceSingleTag(LocaleController.getString(R.string.FolderShowTagsInfoPremium), Theme.key_windowBackgroundWhiteBlueHeader, AndroidUtilities.REPLACING_TAG_TYPE_LINKBOLD, () -> {\n"
+            "            presentFragment(new PremiumPreviewFragment(\"settings\"));\n"
+            "        }) : LocaleController.getString(R.string.FolderShowTagsInfo)));"
+        ),
+        "        items.add(ItemInner.asShadow(LocaleController.getString(R.string.FolderShowTagsInfo)));",
+        "FiltersSetupActivity.java CG27 remove FolderShowTagsInfoPremium upsell footer",
+        eol_patch_fn,
+        marker="items.add(ItemInner.asShadow(LocaleController.getString(R.string.FolderShowTagsInfo)));",
+    )
+    _eol_replace(
+        filters_setup,
+        (
+            "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "            getMessagesStorage().saveDialogFiltersOrder();\n"
+            "            TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();\n"
+            "            ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();\n"
+            "            for (int a = 0, N = filters.size(); a < N; a++) {\n"
+            "                MessagesController.DialogFilter filter = filters.get(a);\n"
+            "                req.order.add(filter.id);\n"
+            "            }"
+        ),
+        (
+            "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "            getMessagesStorage().saveDialogFiltersOrder();\n"
+            "            TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();\n"
+            "            ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();\n"
+            "            java.util.ArrayList<Integer> colgramOrder = new java.util.ArrayList<>(filters.size());\n"
+            "            for (int a = 0, N = filters.size(); a < N; a++) {\n"
+            "                MessagesController.DialogFilter filter = filters.get(a);\n"
+            "                req.order.add(filter.id);\n"
+            "                colgramOrder.add(filter.isDefault() ? 0 : filter.id);\n"
+            "            }\n"
+            "            org.colgram.core.ColgramFolderMetaStore.setLocalOrder(currentAccount, colgramOrder);"
+        ),
+        "FiltersSetupActivity.java CG27 persist local folder order including All Chats",
+        eol_patch_fn,
+        marker="ColgramFolderMetaStore.setLocalOrder(currentAccount, colgramOrder);",
+    )
+    _eol_replace(
+        filters_setup,
+        (
+            "            if (item.viewType == VIEW_TYPE_CHECK) {\n"
+            "                if (!getUserConfig().isPremium()) {\n"
+            "                    showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_FOLDER_TAGS, true));\n"
+            "                    return;\n"
+            "                }\n"
+            "                TLRPC.TL_messages_toggleDialogFilterTags req = new TLRPC.TL_messages_toggleDialogFilterTags();\n"
+            "                req.enabled = !getMessagesController().folderTags;\n"
+            "                getMessagesController().setFolderTags(req.enabled);\n"
+            "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n"
+            "                    if (req.enabled && !loadedColors) {\n"
+            "                        loadingFiltersForColors = true;"
+        ),
+        (
+            "            if (item.viewType == VIEW_TYPE_CHECK) {\n"
+            "                boolean colgramNextTags = !getMessagesController().folderTags;\n"
+            "                org.colgram.core.ColgramFolderMetaStore.setLocalFolderTagsEnabled(currentAccount, colgramNextTags);\n"
+            "                getMessagesController().setFolderTags(colgramNextTags);\n"
+            "                if (view instanceof TextCheckCell) {\n"
+            "                    ((TextCheckCell) view).setChecked(colgramNextTags);\n"
+            "                }\n"
+            "                getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "                if (!getUserConfig().isPremium()) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                TLRPC.TL_messages_toggleDialogFilterTags req = new TLRPC.TL_messages_toggleDialogFilterTags();\n"
+            "                req.enabled = colgramNextTags;\n"
+            "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n"
+            "                    if (req.enabled && !loadedColors) {\n"
+            "                        loadingFiltersForColors = true;"
+        ),
+        "FiltersSetupActivity.java CG27 unlock Folder Tags toggle via local overlay",
+        eol_patch_fn,
+        marker="ColgramFolderMetaStore.setLocalFolderTagsEnabled(currentAccount, colgramNextTags);",
+    )
+    _eol_replace(
+        filters_setup,
+        (
+            "        if (\n"
+            "            count - 1 >= getMessagesController().dialogFiltersLimitDefault && !getUserConfig().isPremium() ||\n"
+            "            count >= getMessagesController().dialogFiltersLimitPremium\n"
+            "        ) {\n"
+            "            showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_FOLDERS, currentAccount, null));\n"
+            "        } else if (navigationLayout != null) {"
+        ),
+        (
+            "        if (\n"
+            "            count - 1 >= getMessagesController().dialogFiltersLimitDefault && !getUserConfig().isPremium() ||\n"
+            "            count >= getMessagesController().dialogFiltersLimitPremium\n"
+            "        ) {\n"
+            "            ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Сервер Telegram ограничивает число папок (\" + getMessagesController().dialogFiltersLimitDefault + \") без подписки Premium.\", false);\n"
+            "        } else if (navigationLayout != null) {"
+        ),
+        "FiltersSetupActivity.java CG27 honest notice on server folder limit",
+        eol_patch_fn,
+        marker="Сервер Telegram ограничивает число папок",
+    )
+    _eol_replace(
+        filters_setup,
+        "                    cell.setCheckBoxIcon(!getUserConfig().isPremium() ? R.drawable.permission_locked : 0);",
+        "                    cell.setCheckBoxIcon(0);",
+        "FiltersSetupActivity.java CG27 remove Folder Tags padlock icon",
+        eol_patch_fn,
+        marker="cell.setTextAndCheck(item.text, getMessagesController().folderTags, divider);\n                    cell.setCheckBoxIcon(0);",
+    )
+    _eol_replace(
+        filters_setup,
+        (
+            "        private void resetDefaultPosition() {\n"
+            "            if (UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {\n"
+            "                return;\n"
+            "            }"
+        ),
+        (
+            "        private void resetDefaultPosition() {\n"
+            "            if (true || UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {\n"
+            "                return;\n"
+            "            }"
+        ),
+        "FiltersSetupActivity.java CG27 allow moving All Chats folder anywhere",
+        eol_patch_fn,
+        marker="if (true || UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {\n                return;\n            }\n            ArrayList<MessagesController.DialogFilter>",
+    )
+
+    filter_tabs = os.path.join(ui, "Components", "FilterTabsView.java")
+    _eol_replace(
+        filter_tabs,
+        (
+            "            for (int a = 0, N = filters.size(); a < N; a++) {\n"
+            "                MessagesController.DialogFilter filter = filters.get(a);\n"
+            "                if (filter.isDefault()) {\n"
+            "                    req.order.add(0);\n"
+            "                } else {\n"
+            "                    req.order.add(filter.id);\n"
+            "                }\n"
+            "            }\n"
+            "            MessagesController.getInstance(UserConfig.selectedAccount).lockFiltersInternal();"
+        ),
+        (
+            "            java.util.ArrayList<Integer> colgramTabOrder = new java.util.ArrayList<>(filters.size());\n"
+            "            for (int a = 0, N = filters.size(); a < N; a++) {\n"
+            "                MessagesController.DialogFilter filter = filters.get(a);\n"
+            "                if (filter.isDefault()) {\n"
+            "                    req.order.add(0);\n"
+            "                    colgramTabOrder.add(0);\n"
+            "                } else {\n"
+            "                    req.order.add(filter.id);\n"
+            "                    colgramTabOrder.add(filter.id);\n"
+            "                }\n"
+            "            }\n"
+            "            org.colgram.core.ColgramFolderMetaStore.setLocalOrder(UserConfig.selectedAccount, colgramTabOrder);\n"
+            "            MessagesController.getInstance(UserConfig.selectedAccount).lockFiltersInternal();"
+        ),
+        "FilterTabsView.java CG27 persist local folder tab order including All Chats",
+        eol_patch_fn,
+        marker="ColgramFolderMetaStore.setLocalOrder(UserConfig.selectedAccount, colgramTabOrder);",
+    )
+    _eol_replace(
+        filter_tabs,
+        "            if (MessagesController.getInstance(UserConfig.selectedAccount).premiumFeaturesBlocked() && (!isEditing || (viewHolder.getAdapterPosition() == 0 && tabs.get(0).isDefault && !UserConfig.getInstance(UserConfig.selectedAccount).isPremium()))) {",
+        "            if (MessagesController.getInstance(UserConfig.selectedAccount).premiumFeaturesBlocked() && !isEditing) {",
+        "FilterTabsView.java CG27 unlock getMovementFlags for All Chats tab",
+        eol_patch_fn,
+        marker="if (MessagesController.getInstance(UserConfig.selectedAccount).premiumFeaturesBlocked() && !isEditing) {",
+    )
+    _eol_replace(
+        filter_tabs,
+        "            if (MessagesController.getInstance(UserConfig.selectedAccount).premiumFeaturesBlocked() && ((source.getAdapterPosition() == 0 || target.getAdapterPosition() == 0) && !UserConfig.getInstance(UserConfig.selectedAccount).isPremium())) {",
+        "            if (false && MessagesController.getInstance(UserConfig.selectedAccount).premiumFeaturesBlocked() && ((source.getAdapterPosition() == 0 || target.getAdapterPosition() == 0) && !UserConfig.getInstance(UserConfig.selectedAccount).isPremium())) {",
+        "FilterTabsView.java CG27 unlock onMove for All Chats tab",
+        eol_patch_fn,
+        marker="if (false && MessagesController.getInstance(UserConfig.selectedAccount).premiumFeaturesBlocked() && ((source.getAdapterPosition() == 0",
+    )
+    _eol_replace(
+        filter_tabs,
+        (
+            "        private final Runnable resetDefaultPosition = () ->  {\n"
+            "            if (UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {\n"
+            "                return;\n"
+            "            }"
+        ),
+        (
+            "        private final Runnable resetDefaultPosition = () ->  {\n"
+            "            if (true || UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {\n"
+            "                return;\n"
+            "            }"
+        ),
+        "FilterTabsView.java CG27 disable All Chats tab snap-back",
+        eol_patch_fn,
+        marker="private final Runnable resetDefaultPosition = () ->  {\n            if (true || UserConfig.getInstance(UserConfig.selectedAccount).isPremium())",
+    )
+
+    filter_create = os.path.join(ui, "FilterCreateActivity.java")
+    _eol_replace(
+        filter_create,
+        (
+            "        req.filter.title = new TLRPC.TL_textWithEntities();\n"
+            "        req.filter.title.text = newFilterName;\n"
+            "        req.filter.title.entities = newFilterNameEntities;\n"
+            "        req.filter.title_noanimate = newFilterNoanimate;\n"
+            "        if (newFilterColor < 0) {\n"
+            "            req.filter.flags &=~ 134217728;\n"
+            "            req.filter.color = 0;\n"
+            "        } else {\n"
+            "            req.filter.flags |= 134217728;\n"
+            "            req.filter.color = newFilterColor;\n"
+            "        }"
+        ),
+        (
+            "        final int colgramFilterAcc = fragment.getCurrentAccount();\n"
+            "        final boolean colgramIsPrem = fragment.getUserConfig().isPremium();\n"
+            "        org.colgram.core.ColgramFolderMetaStore.setFilterColor(colgramFilterAcc, filter.id, newFilterColor);\n"
+            "        java.util.ArrayList<org.colgram.core.ColgramFolderMetaStore.CustomEmojiEntity> colgramRichEnts = new java.util.ArrayList<>();\n"
+            "        if (newFilterNameEntities != null) {\n"
+            "            for (int ceIdx = 0; ceIdx < newFilterNameEntities.size(); ceIdx++) {\n"
+            "                TLRPC.MessageEntity me = newFilterNameEntities.get(ceIdx);\n"
+            "                if (me instanceof TLRPC.TL_messageEntityCustomEmoji) {\n"
+            "                    TLRPC.TL_messageEntityCustomEmoji ce = (TLRPC.TL_messageEntityCustomEmoji) me;\n"
+            "                    long docId = ce.document_id != 0 ? ce.document_id : (ce.document != null ? ce.document.id : 0L);\n"
+            "                    if (docId != 0L && ce.length > 0) {\n"
+            "                        colgramRichEnts.add(new org.colgram.core.ColgramFolderMetaStore.CustomEmojiEntity(ce.offset, ce.length, docId));\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        org.colgram.core.ColgramFolderMetaStore.setRichTitle(\n"
+            "                colgramFilterAcc, filter.id, newFilterName,\n"
+            "                org.colgram.core.ColgramFolderMetaStore.encodeCustomEmojiEntities(colgramRichEnts),\n"
+            "                newFilterNoanimate);\n"
+            "        req.filter.title = new TLRPC.TL_textWithEntities();\n"
+            "        req.filter.title.text = newFilterName;\n"
+            "        req.filter.title.entities = colgramIsPrem ? newFilterNameEntities : new ArrayList<>();\n"
+            "        req.filter.title_noanimate = colgramIsPrem && newFilterNoanimate;\n"
+            "        if (newFilterColor < 0 || !colgramIsPrem) {\n"
+            "            req.filter.flags &=~ 134217728;\n"
+            "            req.filter.color = 0;\n"
+            "        } else {\n"
+            "            req.filter.flags |= 134217728;\n"
+            "            req.filter.color = newFilterColor;\n"
+            "        }"
+        ),
+        "FilterCreateActivity.java CG27 save local folder color & rich title, strip server flags when !isPremium",
+        eol_patch_fn,
+        marker="ColgramFolderMetaStore.setFilterColor(colgramFilterAcc, filter.id, newFilterColor);",
+    )
+    _eol_replace(
+        filter_create,
+        (
+            "                    cell.setAllowEntities(false);\n"
+            "                    cell.editTextEmoji.getEditText().setEmojiColor(getThemedColor(Theme.key_featuredStickers_addButton));"
+        ),
+        (
+            "                    cell.setAllowEntities(false);\n"
+            "                    cell.editTextEmoji.allowEmojisForNonPremium(true);\n"
+            "                    cell.editTextEmoji.getEditText().setEmojiColor(getThemedColor(Theme.key_featuredStickers_addButton));"
+        ),
+        "FilterCreateActivity.java CG27 allow custom/animated emoji in folder title",
+        eol_patch_fn,
+        marker="cell.editTextEmoji.allowEmojisForNonPremium(true);",
+    )
+    _eol_replace(
+        filter_create,
+        (
+            "                    folderTagsHeader.setPreviewColor(!getUserConfig().isPremium() ? -1 : newFilterColor, false);\n"
+            "                    folderTagsHeader.setText(LocaleController.getString(R.string.FolderTagColor));\n"
+            "                    break;\n"
+            "                }\n"
+            "                case VIEW_TYPE_COLOR: {\n"
+            "                    PeerColorActivity.PeerColorGrid cell = (PeerColorActivity.PeerColorGrid) holder.itemView;\n"
+            "                    cell.setCloseAsLock(!getUserConfig().isPremium());\n"
+            "                    cell.setSelected(!getUserConfig().isPremium() ? -1 : newFilterColor, false);\n"
+            "                    cell.setOnColorClick(color -> {\n"
+            "                        if (!getUserConfig().isPremium()) {\n"
+            "                            showDialog(new PremiumFeatureBottomSheet(FilterCreateActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_FOLDER_TAGS, true));\n"
+            "                            return;\n"
+            "                        }\n"
+            "                        cell.setSelected(newFilterColor = color, true);\n"
+            "                        if (folderTagsHeader != null) {\n"
+            "                            folderTagsHeader.setPreviewColor(!getUserConfig().isPremium() ? -1 : newFilterColor, true);\n"
+            "                        }"
+        ),
+        (
+            "                    folderTagsHeader.setPreviewColor(newFilterColor, false);\n"
+            "                    folderTagsHeader.setText(LocaleController.getString(R.string.FolderTagColor));\n"
+            "                    break;\n"
+            "                }\n"
+            "                case VIEW_TYPE_COLOR: {\n"
+            "                    PeerColorActivity.PeerColorGrid cell = (PeerColorActivity.PeerColorGrid) holder.itemView;\n"
+            "                    cell.setCloseAsLock(false);\n"
+            "                    cell.setSelected(newFilterColor, false);\n"
+            "                    cell.setOnColorClick(color -> {\n"
+            "                        cell.setSelected(newFilterColor = color, true);\n"
+            "                        if (folderTagsHeader != null) {\n"
+            "                            folderTagsHeader.setPreviewColor(newFilterColor, true);\n"
+            "                        }"
+        ),
+        "FilterCreateActivity.java CG27 unlock Folder Tag Color picker locally",
+        eol_patch_fn,
+        marker="cell.setCloseAsLock(false);\n                    cell.setSelected(newFilterColor, false);",
+    )
+    _eol_replace(
+        filter_create,
+        (
+            "            noTag.setTextColor(FilterCreateActivity.this.getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));\n"
+            "            noTag.setText(LocaleController.getString(getUserConfig().isPremium() ? R.string.FolderTagNoColor : R.string.FolderTagNoColorPremium));"
+        ),
+        (
+            "            noTag.setTextColor(FilterCreateActivity.this.getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));\n"
+            "            noTag.setText(LocaleController.getString(R.string.FolderTagNoColor));"
+        ),
+        "FilterCreateActivity.java CG27 remove FolderTagNoColorPremium label (ctor)",
+        eol_patch_fn,
+        marker="noTag.setTextColor(FilterCreateActivity.this.getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));\n            noTag.setText(LocaleController.getString(R.string.FolderTagNoColor));",
+    )
+    _eol_replace(
+        filter_create,
+        (
+            "        public void setPreviewColor(int colorId, boolean animated) {\n"
+            "            noTag.setText(LocaleController.getString(getUserConfig().isPremium() ? R.string.FolderTagNoColor : R.string.FolderTagNoColorPremium));"
+        ),
+        (
+            "        public void setPreviewColor(int colorId, boolean animated) {\n"
+            "            noTag.setText(LocaleController.getString(R.string.FolderTagNoColor));"
+        ),
+        "FilterCreateActivity.java CG27 remove FolderTagNoColorPremium label (setPreviewColor)",
+        eol_patch_fn,
+        marker="public void setPreviewColor(int colorId, boolean animated) {\n            noTag.setText(LocaleController.getString(R.string.FolderTagNoColor));",
+    )
+    _eol_replace(
+        filter_create,
+        (
+            "            if (peers.size() > maxCount) {\n"
+            "                showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null));\n"
+            "                return;\n"
+            "            }"
+        ),
+        (
+            "            if (peers.size() > maxCount) {\n"
+            "                ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Сервер Telegram ограничивает число чатов в папке (\" + maxCount + \") без подписки Premium.\", false);\n"
+            "                return;\n"
+            "            }"
+        ),
+        "FilterCreateActivity.java CG27 honest notice on server chat-in-folder limit",
+        eol_patch_fn,
+        marker="Сервер Telegram ограничивает число чатов в папке",
+    )
+    _eol_replace(
+        filter_create,
+        (
+            "        if (\"INVITE_PEERS_TOO_MUCH\".equals(err.text)) {\n"
+            "            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, fragment.getCurrentAccount(), null).show();\n"
+            "        } else if (\"PEERS_LIST_EMPTY\".equals(err.text)) {\n"
+            "            factory.createErrorBulletin(LocaleController.getString(R.string.FolderLinkNoChatsError)).show();\n"
+            "        } else if (\"USER_CHANNELS_TOO_MUCH\".equals(err.text)) {\n"
+            "            factory.createErrorBulletin(LocaleController.getString(R.string.FolderLinkOtherAdminLimitError)).show();\n"
+            "        } else if (\"CHANNELS_TOO_MUCH\".equals(err.text)) {\n"
+            "            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_TO0_MANY_COMMUNITIES, fragment.getCurrentAccount(), null).show();\n"
+            "        } else if (\"INVITES_TOO_MUCH\".equals(err.text)) {\n"
+            "            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_FOLDER_INVITES, fragment.getCurrentAccount(), null).show();\n"
+            "        } else if (\"CHATLISTS_TOO_MUCH\".equals(err.text)) {\n"
+            "            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_SHARED_FOLDERS, fragment.getCurrentAccount(), null).show();\n"
+            "        } else if (\"INVITE_SLUG_EXPIRED\".equals(err.text)) {\n"
+            "            factory.createErrorBulletin(LocaleController.getString(R.string.NoFolderFound)).show();\n"
+            "        } else if (\"FILTER_INCLUDE_TOO_MUCH\".equals(err.text)) {\n"
+            "            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, fragment.getCurrentAccount(), null).show();\n"
+            "        } else if (\"DIALOG_FILTERS_TOO_MUCH\".equals(err.text)) {\n"
+            "            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_FOLDERS, fragment.getCurrentAccount(), null).show();"
+        ),
+        (
+            "        if (\"INVITE_PEERS_TOO_MUCH\".equals(err.text) || \"FILTER_INCLUDE_TOO_MUCH\".equals(err.text)) {\n"
+            "            ColgramUiKit.showNotice(fragment, R.drawable.msg_folders, \"Достигнут серверный лимит чатов в папке Telegram.\", false);\n"
+            "        } else if (\"PEERS_LIST_EMPTY\".equals(err.text)) {\n"
+            "            factory.createErrorBulletin(LocaleController.getString(R.string.FolderLinkNoChatsError)).show();\n"
+            "        } else if (\"USER_CHANNELS_TOO_MUCH\".equals(err.text)) {\n"
+            "            factory.createErrorBulletin(LocaleController.getString(R.string.FolderLinkOtherAdminLimitError)).show();\n"
+            "        } else if (\"CHANNELS_TOO_MUCH\".equals(err.text)) {\n"
+            "            ColgramUiKit.showNotice(fragment, R.drawable.msg_folders, \"Достигнут серверный лимит каналов/групп Telegram.\", false);\n"
+            "        } else if (\"INVITES_TOO_MUCH\".equals(err.text)) {\n"
+            "            ColgramUiKit.showNotice(fragment, R.drawable.msg_folders, \"Достигнут серверный лимит ссылок на папку Telegram.\", false);\n"
+            "        } else if (\"CHATLISTS_TOO_MUCH\".equals(err.text)) {\n"
+            "            ColgramUiKit.showNotice(fragment, R.drawable.msg_folders, \"Достигнут серверный лимит общих папок Telegram.\", false);\n"
+            "        } else if (\"INVITE_SLUG_EXPIRED\".equals(err.text)) {\n"
+            "            factory.createErrorBulletin(LocaleController.getString(R.string.NoFolderFound)).show();\n"
+            "        } else if (\"DIALOG_FILTERS_TOO_MUCH\".equals(err.text)) {\n"
+            "            ColgramUiKit.showNotice(fragment, R.drawable.msg_folders, \"Достигнут серверный лимит папок Telegram (10 без Premium).\", false);"
+        ),
+        "FilterCreateActivity.java CG27 honest notices on server folder RPC limit errors",
+        eol_patch_fn,
+        marker="Достигнут серверный лимит папок Telegram (10 без Premium).",
+    )
+
+    filter_chatlist = os.path.join(ui, "FilterChatlistActivity.java")
+    _eol_replace(
+        filter_chatlist,
+        (
+            "                    if (selectedPeers.size() + 1 > getMaxChats()) {\n"
+            "                        showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null));\n"
+            "                        return;\n"
+            "                    }"
+        ),
+        (
+            "                    if (selectedPeers.size() + 1 > getMaxChats()) {\n"
+            "                        ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Достигнут серверный лимит чатов в общей папке Telegram.\", false);\n"
+            "                        return;\n"
+            "                    }"
+        ),
+        "FilterChatlistActivity.java CG27 honest notice on max chats",
+        eol_patch_fn,
+        marker="Достигнут серверный лимит чатов в общей папке Telegram.",
+    )
+    _eol_replace(
+        filter_chatlist,
+        (
+            "            if (err != null && \"INVITES_TOO_MUCH\".equals(err.text)) {\n"
+            "                showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_FOLDER_INVITES, currentAccount, null));\n"
+            "            } else if (err != null && \"INVITE_PEERS_TOO_MUCH\".equals(err.text)) {\n"
+            "                showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null));\n"
+            "            } else if (err != null && \"CHATLISTS_TOO_MUCH\".equals(err.text)) {\n"
+            "                showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_SHARED_FOLDERS, currentAccount, null));\n"
+            "            }"
+        ),
+        (
+            "            if (err != null && (\"INVITES_TOO_MUCH\".equals(err.text) || \"INVITE_PEERS_TOO_MUCH\".equals(err.text) || \"CHATLISTS_TOO_MUCH\".equals(err.text))) {\n"
+            "                ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Серверный лимит общих папок/ссылок Telegram (\" + err.text + \").\", false);\n"
+            "            }"
+        ),
+        "FilterChatlistActivity.java CG27 honest notice on RPC folder invite limits",
+        eol_patch_fn,
+        marker="Серверный лимит общих папок/ссылок Telegram",
+    )
+
+    users_select = os.path.join(ui, "UsersSelectActivity.java")
+    _eol_replace(
+        users_select,
+        (
+            "                    if (!(object instanceof String) && (!getUserConfig().isPremium() && selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitDefault) || selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitPremium) {\n"
+            "                        LimitReachedBottomSheet limitReachedBottomSheet = new LimitReachedBottomSheet(this, context, LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null);\n"
+            "                        limitReachedBottomSheet.setCurrentValue(selectedCount);\n"
+            "                        showDialog(limitReachedBottomSheet);\n"
+            "                        return;\n"
+            "                    }"
+        ),
+        (
+            "                    if (!(object instanceof String) && (!getUserConfig().isPremium() && selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitDefault) || selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitPremium) {\n"
+            "                        ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Серверный лимит чатов в папке Telegram (\" + selectedCount + \").\", false);\n"
+            "                        return;\n"
+            "                    }"
+        ),
+        "UsersSelectActivity.java CG27 honest notice on folder chat limit",
+        eol_patch_fn,
+        marker="Серверный лимит чатов в папке Telegram",
+    )
+
+    # =========================================================================
+    # 3. Everywhere Else in the App — Pure Client Unlocks & Upsell Removal
+    # =========================================================================
+
+    # 3a. Native App Icons (Settings -> Chat Settings -> App Icon)
+    icons_path = os.path.join(ui, "Cells", "AppIconsSelectorCell.java")
+    _eol_replace(
+        icons_path,
+        (
+            "            if (icon.premium && !UserConfig.hasPremiumOnAccounts()) {\n"
+            "                fragment.showDialog(new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_APPLICATION_ICONS, true));\n"
+            "                return;\n"
+            "            }"
+        ),
+        (
+            "            if (false && icon.premium && !UserConfig.hasPremiumOnAccounts()) {\n"
+            "                fragment.showDialog(new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_APPLICATION_ICONS, true));\n"
+            "                return;\n"
+            "            }"
+        ),
+        "AppIconsSelectorCell.java CG27 unlock click on all native app icons",
+        eol_patch_fn,
+        marker="if (false && icon.premium && !UserConfig.hasPremiumOnAccounts()) {\n                fragment.showDialog",
+    )
+    _eol_replace(
+        icons_path,
+        "            if (icon.premium && !UserConfig.hasPremiumOnAccounts()) {\n                SpannableString str = new SpannableString(\"d \" + LocaleController.getString(icon.title));",
+        "            if (false && icon.premium && !UserConfig.hasPremiumOnAccounts()) {\n                SpannableString str = new SpannableString(\"d \" + LocaleController.getString(icon.title));",
+        "AppIconsSelectorCell.java CG27 remove lock badge on native app icons",
+        eol_patch_fn,
+        marker="if (false && icon.premium && !UserConfig.hasPremiumOnAccounts()) {\n                SpannableString str",
+    )
+
+    # 3b. Translate Entire Chats — all 4 remaining UI gates
+    chat_act = os.path.join(ui, "ChatActivity.java")
+    _eol_replace(
+        chat_act,
+        "                if (getUserConfig().isPremium() || currentChat != null && currentChat.autotranslation) {\n                    getMessagesController().getTranslateController().toggleTranslatingDialog(getDialogId());",
+        "                if (getUserConfig().isPremium() || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled() || currentChat != null && currentChat.autotranslation) {\n                    getMessagesController().getTranslateController().toggleTranslatingDialog(getDialogId());",
+        "ChatActivity.java CG27 unlock top Translate bar tap",
+        eol_patch_fn,
+        marker="org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled() || currentChat != null && currentChat.autotranslation",
+    )
+    lang_sel = os.path.join(ui, "LanguageSelectActivity.java")
+    _eol_replace(
+        lang_sel,
+        "                        if (value && !getUserConfig().isPremium()) {\n                            showDialog(new PremiumFeatureBottomSheet(LanguageSelectActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_TRANSLATIONS, false));",
+        "                        if (value && !getUserConfig().isPremium() && !org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {\n                            showDialog(new PremiumFeatureBottomSheet(LanguageSelectActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_TRANSLATIONS, false));",
+        "LanguageSelectActivity.java CG27 unlock Translate Entire Chats toggle",
+        eol_patch_fn,
+        marker="!getUserConfig().isPremium() && !org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {\n                            showDialog(new PremiumFeatureBottomSheet(LanguageSelectActivity.this",
+    )
+    _eol_replace(
+        lang_sel,
+        "                        cell.setCheckBoxIcon(!getUserConfig().isPremium() ? R.drawable.permission_locked : 0);",
+        "                        cell.setCheckBoxIcon((!getUserConfig().isPremium() && !org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) ? R.drawable.permission_locked : 0);",
+        "LanguageSelectActivity.java CG27 remove padlock on Translate Entire Chats",
+        eol_patch_fn,
+        marker="(!getUserConfig().isPremium() && !org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) ? R.drawable.permission_locked : 0",
+    )
+    translate_alert3 = os.path.join(ui, "Components", "TranslateAlert3.java")
+    _eol_replace(
+        translate_alert3,
+        "                if (!UserConfig.getInstance(currentAccount).isPremium()) {\n                    final BaseFragment fragment = LaunchActivity.getSafeLastFragment();",
+        "                if (!UserConfig.getInstance(currentAccount).isPremium() && !org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {\n                    final BaseFragment fragment = LaunchActivity.getSafeLastFragment();",
+        "TranslateAlert3.java CG27 unlock Translate Entire Chat row",
+        eol_patch_fn,
+        marker="!UserConfig.getInstance(currentAccount).isPremium() && !org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {\n                    final BaseFragment fragment",
+    )
+    translate_btn = os.path.join(ui, "Components", "TranslateButton.java")
+    _eol_replace(
+        translate_btn,
+        "        if (UserConfig.getInstance(currentAccount).isPremium() && detectedLanguageNameAccusative != null) {",
+        "        if ((UserConfig.getInstance(currentAccount).isPremium() || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) && detectedLanguageNameAccusative != null) {",
+        "TranslateButton.java CG27 unlock Do Not Translate Language menu item",
+        eol_patch_fn,
+        marker="UserConfig.getInstance(currentAccount).isPremium() || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) && detectedLanguageNameAccusative",
+    )
+
+    # 3c. Stories Save to Gallery & Stories HD Playback Quality
+    peer_stories = os.path.join(ui, "Stories", "PeerStoriesView.java")
+    _eol_replace(
+        peer_stories,
+        (
+            "                        if (!unsupported && allowShare && !currentStory.isLive) {\n"
+            "                            if (UserConfig.getInstance(currentAccount).isPremium()) {\n"
+            "                                ActionBarMenuItem.addItem(popupLayout, R.drawable.msg_gallery, getString(R.string.SaveToGallery), false, resourcesProvider).setOnClickListener(v -> {"
+        ),
+        (
+            "                        if (!unsupported && allowShare && !currentStory.isLive) {\n"
+            "                            if (UserConfig.getInstance(currentAccount).isPremium() || org.colgram.core.ColgramPremiumConfig.isBypassNoForwardsEnabled()) {\n"
+            "                                ActionBarMenuItem.addItem(popupLayout, R.drawable.msg_gallery, getString(R.string.SaveToGallery), false, resourcesProvider).setOnClickListener(v -> {"
+        ),
+        "PeerStoriesView.java CG27 unlock Save Story to Gallery",
+        eol_patch_fn,
+        marker="UserConfig.getInstance(currentAccount).isPremium() || org.colgram.core.ColgramPremiumConfig.isBypassNoForwardsEnabled()) {\n                                ActionBarMenuItem.addItem(popupLayout, R.drawable.msg_gallery",
+    )
+    _eol_replace(
+        peer_stories,
+        (
+            "        final boolean qualityFull = MessagesController.getInstance(currentAccount).storyQualityFull;\n"
+            "        if (UserConfig.getInstance(currentAccount).isPremium()) {\n"
+            "            ActionBarMenuItem.addItem(popupLayout, qualityFull ? R.drawable.menu_quality_sd : R.drawable.menu_quality_hd,"
+        ),
+        (
+            "        final boolean qualityFull = MessagesController.getInstance(currentAccount).storyQualityFull;\n"
+            "        if (true || UserConfig.getInstance(currentAccount).isPremium()) {\n"
+            "            ActionBarMenuItem.addItem(popupLayout, qualityFull ? R.drawable.menu_quality_sd : R.drawable.menu_quality_hd,"
+        ),
+        "PeerStoriesView.java CG27 unlock Stories HD Playback Quality menu",
+        eol_patch_fn,
+        marker="final boolean qualityFull = MessagesController.getInstance(currentAccount).storyQualityFull;\n        if (true || UserConfig.getInstance(currentAccount).isPremium())",
+    )
+    _eol_replace(
+        mc_path,
+        (
+            "    public boolean isStoryQualityFullOnAccount() {\n"
+            "        return getUserConfig().isPremium() && storyQualityFull;\n"
+            "    }"
+        ),
+        (
+            "    public boolean isStoryQualityFullOnAccount() {\n"
+            "        return storyQualityFull;\n"
+            "    }"
+        ),
+        "MessagesController.java CG27 unlock local Stories HD playback quality",
+        eol_patch_fn,
+        marker="public boolean isStoryQualityFullOnAccount() {\n        return storyQualityFull;",
+    )
+
+    # 3d. Allow installing emoji packs (for Saved Messages tags & local folder titles)
+    stickers_alert = os.path.join(ui, "Components", "StickersAlert.java")
+    _eol_replace(
+        stickers_alert,
+        "            if (stickerSet != null && stickerSet.set != null && stickerSet.set.emojis && !UserConfig.getInstance(currentAccount).isPremium() && customButtonDelegate == null) {",
+        "            if (false && stickerSet != null && stickerSet.set != null && stickerSet.set.emojis && !UserConfig.getInstance(currentAccount).isPremium() && customButtonDelegate == null) {",
+        "StickersAlert.java CG27 allow installing emoji packs without Premium",
+        eol_patch_fn,
+        marker="if (false && stickerSet != null && stickerSet.set != null && stickerSet.set.emojis",
+    )
+    emoji_packs_alert = os.path.join(ui, "Components", "EmojiPacksAlert.java")
+    _eol_replace(
+        emoji_packs_alert,
+        "            if (premium && unlockButtonView != null && !UserConfig.getInstance(currentAccount).isPremium()) {",
+        "            if (false && premium && unlockButtonView != null && !UserConfig.getInstance(currentAccount).isPremium()) {",
+        "EmojiPacksAlert.java CG27 show Add button instead of Unlock on emoji packs",
+        eol_patch_fn,
+        marker="if (false && premium && unlockButtonView != null && !UserConfig.getInstance(currentAccount).isPremium())",
+    )
+    _eol_replace(
+        emoji_packs_alert,
+        (
+            "    public void showPremiumAlert() {\n"
+            "        if (fragment != null) {\n"
+            "            new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_ANIMATED_EMOJI, false).show();\n"
+            "        } else if (getContext() instanceof LaunchActivity) {\n"
+            "            ((LaunchActivity) getContext()).presentFragment(new PremiumPreviewFragment(null));\n"
+            "        }\n"
+            "    }"
+        ),
+        (
+            "    public void showPremiumAlert() {\n"
+            "        org.telegram.ui.ColgramUiKit.showNotice(getContext(), R.drawable.msg_emoji_smiles, \"Набор эмодзи можно установить для тегов «Избранного» и названий папок Colgram.\", false);\n"
+            "    }"
+        ),
+        "EmojiPacksAlert.java CG27 replace Premium upsell with honest notice",
+        eol_patch_fn,
+        marker="Набор эмодзи можно установить для тегов «Избранного»",
+    )
+    stickers_act = os.path.join(ui, "StickersActivity.java")
+    _eol_replace(
+        stickers_act,
+        (
+            "        } else if (cell.premiumButtonView == view) {\n"
+            "            showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_ANIMATED_EMOJI, false));\n"
+            "        }"
+        ),
+        (
+            "        } else if (cell.premiumButtonView == view) {\n"
+            "            MediaDataController.getInstance(currentAccount).toggleStickerSet(getParentActivity(), set, 2, this, false, false);\n"
+            "        }"
+        ),
+        "StickersActivity.java CG27 install emoji pack directly on premiumButtonView tap",
+        eol_patch_fn,
+        marker="} else if (cell.premiumButtonView == view) {\n            MediaDataController.getInstance(currentAccount).toggleStickerSet",
+    )
+
+    # 3e. StealthModeAlert -> redirect to Colgram Ghost Mode notice
+    stealth_alert = os.path.join(ui, "Stories", "StealthModeAlert.java")
+    _eol_replace(
+        stealth_alert,
+        (
+            "            button.setButton(LocaleController.getString(R.string.UnlockStealthMode), v -> {\n"
+            "                dismiss();\n"
+            "                BaseFragment baseFragment = LaunchActivity.getLastFragment();\n"
+            "                if (baseFragment != null) {\n"
+            "                    PremiumFeatureBottomSheet sheet = new PremiumFeatureBottomSheet(baseFragment, PremiumPreviewFragment.PREMIUM_FEATURE_STORIES, false);\n"
+            "                    baseFragment.showDialog(sheet);\n"
+            "                }\n"
+            "            });"
+        ),
+        (
+            "            button.setButton(\"Включить Ghost Stories (Colgram)\", v -> {\n"
+            "                org.colgram.core.ColgramConfig.setStealthStoriesEnabled(true);\n"
+            "                dismiss();\n"
+            "                org.telegram.ui.ColgramUiKit.showNotice(getContext(), R.drawable.msg_secret, \"Режим призрака для историй (Colgram Ghost Stories) включён!\", false);\n"
+            "            });"
+        ),
+        "StealthModeAlert.java CG27 redirect UnlockStealthMode button to Colgram Ghost Stories",
+        eol_patch_fn,
+        marker="Включить Ghost Stories (Colgram)",
+    )
+    _eol_replace(
+        stealth_alert,
+        (
+            "            if (!user.premium) {\n"
+            "                dismiss();\n"
+            "                BaseFragment baseFragment = LaunchActivity.getLastFragment();\n"
+            "                if (baseFragment != null) {\n"
+            "                    PremiumFeatureBottomSheet sheet = new PremiumFeatureBottomSheet(baseFragment, PremiumPreviewFragment.PREMIUM_FEATURE_STORIES, false);\n"
+            "                    baseFragment.showDialog(sheet);\n"
+            "                }\n"
+            "            } else {"
+        ),
+        (
+            "            if (!user.premium) {\n"
+            "                org.colgram.core.ColgramConfig.setStealthStoriesEnabled(true);\n"
+            "                dismiss();\n"
+            "                org.telegram.ui.ColgramUiKit.showNotice(getContext(), R.drawable.msg_secret, \"Режим призрака для историй (Colgram Ghost Stories) включён!\", false);\n"
+            "            } else {"
+        ),
+        "StealthModeAlert.java CG27 redirect StealthMode click to Colgram Ghost Stories",
+        eol_patch_fn,
+        marker="if (!user.premium) {\n                org.colgram.core.ColgramConfig.setStealthStoriesEnabled(true);",
+    )
+
+    # 3f. Suppress download-speed promo & STT trial-end upsells; route Ad-removal upsells to Colgram ad-blocker
+    search_vp = os.path.join(ui, "Components", "SearchViewPager.java")
+    _eol_replace(
+        search_vp,
+        (
+            "                        } else {\n"
+            "                            new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true).show();\n"
+            "                        }"
+        ),
+        (
+            "                        } else {\n"
+            "                            org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                            removeAllAds();\n"
+            "                            org.telegram.ui.ColgramUiKit.showNotice(fragment, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                        }"
+        ),
+        "SearchViewPager.java CG27 route Remove Ads to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                            removeAllAds();",
+    )
+    _eol_replace(
+        search_vp,
+        "            parent.showDialog(new PremiumFeatureBottomSheet(parent, PremiumPreviewFragment.PREMIUM_FEATURE_DOWNLOAD_SPEED, true));",
+        "            org.telegram.ui.ColgramUiKit.showNotice(parent, R.drawable.msg_download, \"Ускорение загрузки Colgram управляется в настройках Colgram.\", false);",
+        "SearchViewPager.java CG27 suppress download speed Premium upsell",
+        eol_patch_fn,
+        marker="Ускорение загрузки Colgram управляется в настройках Colgram.",
+    )
+    _eol_replace(
+        chat_act,
+        (
+            "            case OPTION_SPEED_PROMO: {\n"
+            "                showDialog(new PremiumFeatureBottomSheet(ChatActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_DOWNLOAD_SPEED, true));\n"
+            "                break;\n"
+            "            }"
+        ),
+        (
+            "            case OPTION_SPEED_PROMO: {\n"
+            "                ColgramUiKit.showNotice(ChatActivity.this, R.drawable.msg_download, \"Ускорение загрузки Colgram управляется в настройках Colgram.\", false);\n"
+            "                break;\n"
+            "            }"
+        ),
+        "ChatActivity.java CG27 suppress OPTION_SPEED_PROMO Premium upsell",
+        eol_patch_fn,
+        marker="case OPTION_SPEED_PROMO: {\n                ColgramUiKit.showNotice",
+    )
+    _eol_replace(
+        chat_act,
+        (
+            "        @Override\n"
+            "        public void needShowPremiumBulletin(int type) {\n"
+            "            if (type == 0) {"
+        ),
+        (
+            "        @Override\n"
+            "        public void needShowPremiumBulletin(int type) {\n"
+            "            if (org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled()) {\n"
+            "                return;\n"
+            "            }\n"
+            "            if (type == 0) {"
+        ),
+        "ChatActivity.java CG27 suppress STT trial-end Premium upsell when local STT enabled",
+        eol_patch_fn,
+        marker="public void needShowPremiumBulletin(int type) {\n            if (org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled())",
+    )
+    _eol_replace(
+        chat_act,
+        (
+            "                                getMessagesController().disableAds(true);\n"
+            "                            } else {\n"
+            "                                showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+            "                            }"
+        ),
+        (
+            "                                getMessagesController().disableAds(true);\n"
+            "                            } else {\n"
+            "                                org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                                botSponsoredMessage = null;\n"
+            "                                updateTopPanel(true);\n"
+            "                                ColgramUiKit.showNotice(this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                            }"
+        ),
+        "ChatActivity.java CG27 route sponsored banner Remove Ads (1) to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                                botSponsoredMessage = null;",
+    )
+    _eol_replace(
+        chat_act,
+        (
+            "                        getMessagesController().disableAds(true);\n"
+            "                    } else {\n"
+            "                        showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+            "                    }"
+        ),
+        (
+            "                        getMessagesController().disableAds(true);\n"
+            "                    } else {\n"
+            "                        org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                        botSponsoredMessage = null;\n"
+            "                        updateTopPanel(true);\n"
+            "                        ColgramUiKit.showNotice(this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                    }"
+        ),
+        "ChatActivity.java CG27 route sponsored banner Remove Ads (2) to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                        botSponsoredMessage = null;",
+    )
+    _eol_replace(
+        chat_act,
+        (
+            "            removeFromSponsored(selectedObject);\n"
+            "            removeMessageWithThanos(selectedObject);\n"
+            "        } else {\n"
+            "            showDialog(new PremiumFeatureBottomSheet(ChatActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+            "        }"
+        ),
+        (
+            "            removeFromSponsored(selectedObject);\n"
+            "            removeMessageWithThanos(selectedObject);\n"
+            "        } else {\n"
+            "            org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "            removeFromSponsored(selectedObject);\n"
+            "            removeMessageWithThanos(selectedObject);\n"
+            "            ColgramUiKit.showNotice(ChatActivity.this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "        }"
+        ),
+        "ChatActivity.java CG27 route hideAds() to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n            removeFromSponsored(selectedObject);",
+    )
+    photo_viewer = os.path.join(ui, "PhotoViewer.java")
+    _eol_replace(
+        photo_viewer,
+        (
+            "                } else {\n"
+            "                    new PremiumFeatureBottomSheet(parentFragment, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true).show();\n"
+            "                }"
+        ),
+        (
+            "                } else {\n"
+            "                    org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                    if (parentFragment instanceof ChatActivity) {\n"
+            "                        ChatActivity chatActivity = (ChatActivity) parentFragment;\n"
+            "                        chatActivity.removeFromSponsored(currentMessageObject);\n"
+            "                        chatActivity.removeMessageWithThanos(currentMessageObject);\n"
+            "                    }\n"
+            "                    ColgramUiKit.showNotice(parentFragment, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                }"
+        ),
+        "PhotoViewer.java CG27 route sponsored media Remove Ads (1) to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                    if (parentFragment instanceof ChatActivity)",
+    )
+    _eol_replace(
+        photo_viewer,
+        (
+            "                    } else {\n"
+            "                        new PremiumFeatureBottomSheet(parentFragment, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true).show();\n"
+            "                    }"
+        ),
+        (
+            "                    } else {\n"
+            "                        org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                        if (parentFragment instanceof ChatActivity) {\n"
+            "                            ChatActivity chatActivity = (ChatActivity) parentFragment;\n"
+            "                            chatActivity.removeFromSponsored(currentMessageObject);\n"
+            "                            chatActivity.removeMessageWithThanos(currentMessageObject);\n"
+            "                        }\n"
+            "                        ColgramUiKit.showNotice(parentFragment, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                    }"
+        ),
+        "PhotoViewer.java CG27 route sponsored media Remove Ads (2) to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                        if (parentFragment instanceof ChatActivity)",
+    )
+    report_sheet = os.path.join(ui, "ReportBottomSheet.java")
+    _eol_replace(
+        report_sheet,
+        (
+            "                                        fragment.removeFromSponsored(message);\n"
+            "                                        fragment.removeMessageWithThanos(message);\n"
+            "                                    }, 200);\n"
+            "                                }\n"
+            "\n"
+            "                                @Override\n"
+            "                                public void onPremiumRequired() {\n"
+            "                                    fragment.showDialog(new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+            "                                }"
+        ),
+        (
+            "                                        fragment.removeFromSponsored(message);\n"
+            "                                        fragment.removeMessageWithThanos(message);\n"
+            "                                    }, 200);\n"
+            "                                }\n"
+            "\n"
+            "                                @Override\n"
+            "                                public void onPremiumRequired() {\n"
+            "                                    org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                                    fragment.removeFromSponsored(message);\n"
+            "                                    fragment.removeMessageWithThanos(message);\n"
+            "                                    ColgramUiKit.showNotice(fragment, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                                }"
+        ),
+        "ReportBottomSheet.java CG27 route ad report onPremiumRequired (1) to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="fragment.removeMessageWithThanos(message);\n                                    ColgramUiKit.showNotice(fragment, R.drawable.msg_cancel",
+    )
+    _eol_replace(
+        report_sheet,
+        (
+            "                                @Override\n"
+            "                                public void onPremiumRequired() {\n"
+            "                                    showPremium.run();\n"
+            "//                                    fragment.showDialog(new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+            "                                }"
+        ),
+        (
+            "                                @Override\n"
+            "                                public void onPremiumRequired() {\n"
+            "                                    org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                                    if (done != null) done.run();\n"
+            "                                    ColgramUiKit.showNotice(context, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                                }"
+        ),
+        "ReportBottomSheet.java CG27 route showPremium ad callback (2) to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="if (done != null) done.run();\n                                    ColgramUiKit.showNotice(context, R.drawable.msg_cancel",
+    )
+    _eol_replace(
+        report_sheet,
+        (
+            "                                        AndroidUtilities.runOnUIThread(remove);\n"
+            "                                    }, 200);\n"
+            "                                }\n"
+            "\n"
+            "                                @Override\n"
+            "                                public void onPremiumRequired() {\n"
+            "                                    fragment.showDialog(new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+            "                                }"
+        ),
+        (
+            "                                        AndroidUtilities.runOnUIThread(remove);\n"
+            "                                    }, 200);\n"
+            "                                }\n"
+            "\n"
+            "                                @Override\n"
+            "                                public void onPremiumRequired() {\n"
+            "                                    org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+            "                                    AndroidUtilities.runOnUIThread(remove);\n"
+            "                                    ColgramUiKit.showNotice(fragment, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+            "                                }"
+        ),
+        "ReportBottomSheet.java CG27 route ad report onPremiumRequired (3) to Colgram ad-blocker",
+        eol_patch_fn,
+        marker="AndroidUtilities.runOnUIThread(remove);\n                                    ColgramUiKit.showNotice(fragment, R.drawable.msg_cancel",
+    )
+
+    # =========================================================================
+    # 4. Forward Message to Folder (ShareAlert + ChatActivity) + Multi-Account EditHistory
+    # =========================================================================
+    share_alert = os.path.join(ui, "Components", "ShareAlert.java")
+    _eol_replace(
+        share_alert,
+        "        frameLayout.addView(searchView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 40, Gravity.BOTTOM | Gravity.LEFT, 11, 7, 11, 11));",
+        (
+            "        if (sendingMessageObjects != null && org.telegram.ui.ColgramForwardFolderSheet.hasCustomFolders(currentAccount)) {\n"
+            "            ImageView colgramFoldersBtn = new ImageView(context);\n"
+            "            colgramFoldersBtn.setScaleType(ImageView.ScaleType.CENTER);\n"
+            "            colgramFoldersBtn.setImageResource(R.drawable.msg_folders);\n"
+            "            colgramFoldersBtn.setColorFilter(new PorterDuffColorFilter(getThemedColor(Theme.key_dialogSearchIcon), PorterDuff.Mode.MULTIPLY));\n"
+            "            colgramFoldersBtn.setBackground(Theme.createSelectorDrawable(getThemedColor(Theme.key_listSelector), Theme.RIPPLE_MASK_CIRCLE_20DP));\n"
+            "            colgramFoldersBtn.setContentDescription(\"Папки\");\n"
+            "            colgramFoldersBtn.setOnClickListener(v -> {\n"
+            "                org.telegram.ui.ColgramForwardFolderSheet.show(\n"
+            "                        context, resourcesProvider, currentAccount, sendingMessageObjects, null,\n"
+            "                        new org.telegram.ui.ColgramForwardFolderSheet.FolderActionCallback() {\n"
+            "                            @Override\n"
+            "                            public void onSelectDialogs(ArrayList<Long> dialogIds) {\n"
+            "                                if (dialogIds == null || dialogIds.isEmpty()) return;\n"
+            "                                MessagesController mc = MessagesController.getInstance(currentAccount);\n"
+            "                                for (int i = 0; i < dialogIds.size(); i++) {\n"
+            "                                    long did = dialogIds.get(i);\n"
+            "                                    TLRPC.Dialog d = mc != null ? mc.dialogs_dict.get(did) : null;\n"
+            "                                    if (d == null) {\n"
+            "                                        d = new TLRPC.TL_dialog();\n"
+            "                                        d.id = did;\n"
+            "                                    }\n"
+            "                                    selectedDialogs.put(did, d);\n"
+            "                                }\n"
+            "                                updateSelectedCount(2);\n"
+            "                                if (listAdapter != null) {\n"
+            "                                    listAdapter.notifyDataSetChanged();\n"
+            "                                }\n"
+            "                            }\n"
+            "\n"
+            "                            @Override\n"
+            "                            public void onForwardNow(ArrayList<Long> dialogIds) {\n"
+            "                                if (dialogIds == null || dialogIds.isEmpty()) return;\n"
+            "                                selectedDialogs.clear();\n"
+            "                                onSelectDialogs(dialogIds);\n"
+            "                                sendInternal(true);\n"
+            "                            }\n"
+            "                        });\n"
+            "            });\n"
+            "            searchView.addAdditionalIcon(colgramFoldersBtn);\n"
+            "        }\n"
+            "        frameLayout.addView(searchView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 40, Gravity.BOTTOM | Gravity.LEFT, 11, 7, 11, 11));"
+        ),
+        "ShareAlert.java CG27 add Folders button to searchView for Forward-to-Folder",
+        eol_patch_fn,
+        marker="searchView.addAdditionalIcon(colgramFoldersBtn);",
+    )
+    _eol_replace(
+        share_alert,
+        (
+            "        AlertsCreator.ensurePaidMessagesMultiConfirmation(currentAccount, paidDialogIds, messagesCount, prices -> {\n"
+            "            boolean hadPaid = false;\n"
+            "            if (sendingMessageObjects != null) {\n"
+            "                List<Long> removeKeys = new ArrayList<>();"
+        ),
+        (
+            "        AlertsCreator.ensurePaidMessagesMultiConfirmation(currentAccount, paidDialogIds, messagesCount, prices -> {\n"
+            "            boolean hadPaid = false;\n"
+            "            if (sendingMessageObjects != null && org.colgram.core.ColgramForwardPacingPolicy.shouldUsePacedForward(selectedDialogs.size())) {\n"
+            "                ArrayList<Long> colgramDids = new ArrayList<>(selectedDialogs.size());\n"
+            "                java.util.HashMap<Long, MessageObject> colgramReplyTops = new java.util.HashMap<>();\n"
+            "                java.util.HashMap<Long, Long> colgramMonoPeers = new java.util.HashMap<>();\n"
+            "                for (int a = 0; a < selectedDialogs.size(); a++) {\n"
+            "                    long key = selectedDialogs.keyAt(a);\n"
+            "                    colgramDids.add(key);\n"
+            "                    boolean isMonoForum = MessagesController.getInstance(currentAccount).isMonoForum(key);\n"
+            "                    TLRPC.TL_forumTopic topic = selectedDialogTopics.get(selectedDialogs.get(key));\n"
+            "                    if (topic != null && isMonoForum) {\n"
+            "                        colgramMonoPeers.put(key, DialogObject.getPeerDialogId(topic.from_id));\n"
+            "                    } else if (topic != null) {\n"
+            "                        MessageObject replyTopMsg = new MessageObject(currentAccount, topic.topicStartMessage, false, false);\n"
+            "                        replyTopMsg.isTopicMainMessage = true;\n"
+            "                        colgramReplyTops.put(key, replyTopMsg);\n"
+            "                    }\n"
+            "                }\n"
+            "                CharSequence colgramCap = (frameLayout2.getTag() != null && commentTextView.length() > 0 && text[0] != null) ? text[0] : null;\n"
+            "                org.telegram.ui.ColgramFolderForwarder.forwardWithPacing(\n"
+            "                        getContext(), parentFragment, currentAccount, colgramDids, sendingMessageObjects,\n"
+            "                        colgramCap, entities, !showSendersName, false, !withSound,\n"
+            "                        0, 0, video_timestamp, prices, colgramReplyTops, colgramMonoPeers, null);\n"
+            "                if (delegate != null) {\n"
+            "                    delegate.didShare();\n"
+            "                }\n"
+            "                dismiss();\n"
+            "                return;\n"
+            "            }\n"
+            "            if (sendingMessageObjects != null) {\n"
+            "                List<Long> removeKeys = new ArrayList<>();"
+        ),
+        "ShareAlert.java CG27 use paced ColgramFolderForwarder when >3 chats",
+        eol_patch_fn,
+        marker="ColgramForwardPacingPolicy.shouldUsePacedForward(selectedDialogs.size())",
+    )
+
+    _eol_replace(
+        chat_act,
+        (
+            "        for (int j = 0; j < dids.size(); j++) {\n"
+            "            TLRPC.Chat chat = getMessagesController().getChat(-dids.get(j).dialogId);\n"
+            "            if (chat != null) {\n"
+            "                for (int i = 0; i < fmessages.size(); i++) {\n"
+            "                    int sendError = SendMessagesHelper.canSendMessageToChat(chat, fmessages.get(i));\n"
+            "                    if (sendError != 0) {\n"
+            "                        AlertsCreator.showSendMediaAlert(sendError, fragment, null);\n"
+            "                        return false;\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "        }"
+        ),
+        (
+            "        if (dids.size() == 1) {\n"
+            "            TLRPC.Chat chat = getMessagesController().getChat(-dids.get(0).dialogId);\n"
+            "            if (chat != null) {\n"
+            "                for (int i = 0; i < fmessages.size(); i++) {\n"
+            "                    int sendError = SendMessagesHelper.canSendMessageToChat(chat, fmessages.get(i));\n"
+            "                    if (sendError != 0) {\n"
+            "                        AlertsCreator.showSendMediaAlert(sendError, fragment, null);\n"
+            "                        return false;\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "        } else if (dids.size() > 1) {\n"
+            "            ArrayList<MessagesStorage.TopicKey> colgramFilteredDids = new ArrayList<>(dids.size());\n"
+            "            for (int j = 0; j < dids.size(); j++) {\n"
+            "                MessagesStorage.TopicKey tk = dids.get(j);\n"
+            "                TLRPC.Chat chat = getMessagesController().getChat(-tk.dialogId);\n"
+            "                boolean ok = true;\n"
+            "                if (chat != null) {\n"
+            "                    for (int i = 0; i < fmessages.size(); i++) {\n"
+            "                        if (SendMessagesHelper.canSendMessageToChat(chat, fmessages.get(i)) != 0) {\n"
+            "                            ok = false;\n"
+            "                            break;\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "                if (ok) colgramFilteredDids.add(tk);\n"
+            "            }\n"
+            "            if (colgramFilteredDids.isEmpty()) {\n"
+            "                ColgramUiKit.showNotice(fragment, R.drawable.msg_forward, \"Ни один из выбранных чатов не разрешает отправку этого сообщения.\", true);\n"
+            "                return false;\n"
+            "            }\n"
+            "            dids.clear();\n"
+            "            dids.addAll(colgramFilteredDids);\n"
+            "        }"
+        ),
+        "ChatActivity.java CG27 skip individual unwritable chats instead of aborting multi-forward batch",
+        eol_patch_fn,
+        marker="ArrayList<MessagesStorage.TopicKey> colgramFilteredDids = new ArrayList<>(dids.size());",
+    )
+    _eol_replace(
+        chat_act,
+        (
+            "                for (int a = 0; a < dids.size(); a++) {\n"
+            "                    final long did = dids.get(a).dialogId;\n"
+            "                    final Long price = prices == null ? (Long) 0L : prices.get(did);\n"
+            "                    if (message != null) {\n"
+            "                        final SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(message.toString(), did, null, null, null, true, null, null, null, notify, scheduleDate, scheduleRepeatPeriod, null, false);\n"
+            "                        params.sendMessageChatArguments = getMessageChatSendParams();\n"
+            "                        params.payStars = price == null ? 0 : price;\n"
+            "                        params.monoForumPeer = getSendMonoForumPeerId();\n"
+            "                        params.suggestionParams = messageSuggestionParams;\n"
+            "                        getSendMessagesHelper().sendMessage(params);\n"
+            "                    }\n"
+            "                    getSendMessagesHelper().sendMessage(fmessages, did, false, false, notify, scheduleDate, scheduleRepeatPeriod, null, -1, price == null ? 0 : price, getSendMonoForumPeerId(), getSendMessageSuggestionParams());\n"
+            "                }"
+        ),
+        (
+            "                if (org.colgram.core.ColgramForwardPacingPolicy.shouldUsePacedForward(dids.size())) {\n"
+            "                    ArrayList<Long> colgramFwdIds = new ArrayList<>(dids.size());\n"
+            "                    for (int a = 0; a < dids.size(); a++) {\n"
+            "                        colgramFwdIds.add(dids.get(a).dialogId);\n"
+            "                    }\n"
+            "                    org.telegram.ui.ColgramFolderForwarder.forwardWithPacing(\n"
+            "                            getParentActivity(), ChatActivity.this, currentAccount, colgramFwdIds, fmessages,\n"
+            "                            message, null, false, false, !notify,\n"
+            "                            scheduleDate, scheduleRepeatPeriod, -1, prices, null, null, null);\n"
+            "                } else {\n"
+            "                    for (int a = 0; a < dids.size(); a++) {\n"
+            "                        final long did = dids.get(a).dialogId;\n"
+            "                        final Long price = prices == null ? (Long) 0L : prices.get(did);\n"
+            "                        if (message != null) {\n"
+            "                            final SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(message.toString(), did, null, null, null, true, null, null, null, notify, scheduleDate, scheduleRepeatPeriod, null, false);\n"
+            "                            params.sendMessageChatArguments = getMessageChatSendParams();\n"
+            "                            params.payStars = price == null ? 0 : price;\n"
+            "                            params.monoForumPeer = getSendMonoForumPeerId();\n"
+            "                            params.suggestionParams = messageSuggestionParams;\n"
+            "                            getSendMessagesHelper().sendMessage(params);\n"
+            "                        }\n"
+            "                        getSendMessagesHelper().sendMessage(fmessages, did, false, false, notify, scheduleDate, scheduleRepeatPeriod, null, -1, price == null ? 0 : price, getSendMonoForumPeerId(), getSendMessageSuggestionParams());\n"
+            "                    }\n"
+            "                }"
+        ),
+        "ChatActivity.java CG27 use paced ColgramFolderForwarder when dids.size() > 3",
+        eol_patch_fn,
+        marker="ColgramForwardPacingPolicy.shouldUsePacedForward(dids.size())",
+    )
+    _eol_replace(
+        chat_act,
+        (
+            "            org.telegram.ui.ColgramEditHistorySheet.show(\n"
+            "                    getParentActivity(),\n"
+            "                    histDid,\n"
+            "                    histMsgId,\n"
+            "                    curText,\n"
+            "                    curEntities,\n"
+            "                    curMediaPath,\n"
+            "                    curIsVideo);"
+        ),
+        (
+            "            org.telegram.ui.ColgramEditHistorySheet.show(\n"
+            "                    getParentActivity(),\n"
+            "                    currentAccount,\n"
+            "                    histDid,\n"
+            "                    histMsgId,\n"
+            "                    curText,\n"
+            "                    curEntities,\n"
+            "                    curMediaPath,\n"
+            "                    curIsVideo);"
+        ),
+        "ChatActivity.java CG27 pass currentAccount to ColgramEditHistorySheet.show",
+        eol_patch_fn,
+        marker="org.telegram.ui.ColgramEditHistorySheet.show(\n                    getParentActivity(),\n                    currentAccount,",
+    )
+
+
 def apply(repo_path: str, patch_file_fn, eol_patch_fn, koliti_enabled: bool = True) -> None:
     """Apply all Track 3 UI overhaul, HUD, and Client-Side Premium+ patches idempotently."""
     _ = koliti_enabled  # shared UI/Premium+ hooks are cleanly decoupled from Koliti via ColgramLocalStt reflection
     _patch_ui_cells_and_hud(repo_path, patch_file_fn, eol_patch_fn)
     _patch_premium_plus_features(repo_path, eol_patch_fn)
+    _patch_cg27_premium_unlocks_and_forward_folders(repo_path, eol_patch_fn)

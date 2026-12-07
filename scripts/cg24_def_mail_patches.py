@@ -48,13 +48,42 @@ def _patch_send_messages_helper(repo_path: str, eol_patch_fn) -> None:
         return
 
     anchor_fresh = (
+        "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"
+        "            if (org.colgram.core.ColgramHookHandler.startsWithCommandPrefix(sendMessageParams.message)) {\n"
+        "                int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
+        "                long colgramReplySender = 0L;\n"
+        "                if (sendMessageParams.replyToMsg != null) {\n"
+        "                    colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
+        "                    if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
+        "                            && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
+        "                        colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
+        "                    }\n"
+        "                }\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, sendMessageParams.replyToMsg,\n"
+        "                        org.colgram.core.ColgramHookHandler.startsWithDotCommand(sendMessageParams.message));\n"
         "                if (org.colgram.core.ColgramHookHandler.hookOnSendMessage("
         "currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
         "                    return;\n"
         "                }\n"
-        "            } else if (colgramHasAnyPendingReply) {"
+        "            } else if (colgramHasAnyPendingReply) {\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, null, false);\n"
+        "            }\n"
+        "        }"
     )
     anchor_v1 = (
+        "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"
+        "            if (org.colgram.core.ColgramHookHandler.startsWithCommandPrefix(sendMessageParams.message)) {\n"
+        "                int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
+        "                long colgramReplySender = 0L;\n"
+        "                if (sendMessageParams.replyToMsg != null) {\n"
+        "                    colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
+        "                    if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
+        "                            && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
+        "                        colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
+        "                    }\n"
+        "                }\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, sendMessageParams.replyToMsg,\n"
+        "                        org.colgram.core.ColgramHookHandler.startsWithDotCommand(sendMessageParams.message));\n"
         "                if (org.colgram.core.ColgramHookHandler.hookOnSendMessage("
         "currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
         "                    return;\n"
@@ -63,9 +92,25 @@ def _patch_send_messages_helper(repo_path: str, eol_patch_fn) -> None:
         "                    && ColgramNativeColemailerBridge.tryHandleSelfSavedCommand("
         "currentAccount, sendMessageParams.peer, sendMessageParams.message)) {\n"
         "                return;\n"
-        "            } else if (colgramHasAnyPendingReply) {"
+        "            } else if (colgramHasAnyPendingReply) {\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, null, false);\n"
+        "            }\n"
+        "        }"
     )
-    replacement_v2 = (
+    anchor_v2 = (
+        "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"
+        "            if (org.colgram.core.ColgramHookHandler.startsWithCommandPrefix(sendMessageParams.message)) {\n"
+        "                int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
+        "                long colgramReplySender = 0L;\n"
+        "                if (sendMessageParams.replyToMsg != null) {\n"
+        "                    colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
+        "                    if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
+        "                            && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
+        "                        colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
+        "                    }\n"
+        "                }\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, sendMessageParams.replyToMsg,\n"
+        "                        org.colgram.core.ColgramHookHandler.startsWithDotCommand(sendMessageParams.message));\n"
         "                if (org.colgram.core.ColgramHookHandler.hookOnSendMessage("
         "currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
         "                    return;\n"
@@ -74,25 +119,65 @@ def _patch_send_messages_helper(repo_path: str, eol_patch_fn) -> None:
         "                    && ColgramNativeColemailerBridge.tryHandleSelfSavedCommand("
         "currentAccount, sendMessageParams.peer, sendMessageParams.message, sendMessageParams.entities)) {\n"
         "                return;\n"
-        "            } else if (colgramHasAnyPendingReply) {"
+        "            } else if (colgramHasAnyPendingReply) {\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, null, false);\n"
+        "            }\n"
+        "        }"
+    )
+    replacement_v3 = (
+        "        if (sendMessageParams != null) {\n"
+        "            String colgramBangText = sendMessageParams.message != null ? sendMessageParams.message : sendMessageParams.caption;\n"
+        "            if (sendMessageParams.message != null && org.colgram.core.ColgramHookHandler.startsWithCommandPrefix(sendMessageParams.message)) {\n"
+        "                int replyId = sendMessageParams.replyToMsg != null ? sendMessageParams.replyToMsg.getId() : 0;\n"
+        "                long colgramReplySender = 0L;\n"
+        "                if (sendMessageParams.replyToMsg != null) {\n"
+        "                    colgramReplySender = sendMessageParams.replyToMsg.getSenderId();\n"
+        "                    if (colgramReplySender == 0L && sendMessageParams.replyToMsg.messageOwner != null\n"
+        "                            && sendMessageParams.replyToMsg.messageOwner.from_id != null) {\n"
+        "                        colgramReplySender = MessageObject.getPeerId(sendMessageParams.replyToMsg.messageOwner.from_id);\n"
+        "                    }\n"
+        "                }\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, sendMessageParams.replyToMsg,\n"
+        "                        org.colgram.core.ColgramHookHandler.startsWithDotCommand(sendMessageParams.message));\n"
+        "                if (org.colgram.core.ColgramHookHandler.hookOnSendMessage("
+        "currentAccount, sendMessageParams.peer, replyId, sendMessageParams.message, colgramReplySender)) {\n"
+        "                    return;\n"
+        "                }\n"
+        "            } else if (colgramBangText != null\n"
+        "                    && org.colgram.core.ColgramColemailerEngine.startsWithBangCommand(colgramBangText)\n"
+        "                    && ColgramNativeColemailerBridge.tryHandleSelfSavedCommand("
+        "currentAccount, sendMessageParams.peer, colgramBangText, sendMessageParams.entities, "
+        "sendMessageParams.replyToMsg, sendMessageParams.path, sendMessageParams.photo, sendMessageParams.document)) {\n"
+        "                return;\n"
+        "            } else if (sendMessageParams.message != null && colgramHasAnyPendingReply) {\n"
+        "                colgramRememberPendingReplyIfNeeded(sendMessageParams.peer, null, false);\n"
+        "            }\n"
+        "        }"
     )
 
     norm = _read_norm(send_helper)
-    if replacement_v2 in norm:
+    if replacement_v3 in norm:
         return
-    if anchor_v1 in norm:
+    if anchor_v2 in norm:
+        eol_patch_fn(
+            send_helper,
+            anchor_v2,
+            replacement_v3,
+            "SendMessagesHelper.java CG27 upgrade Saved-Messages !command hook (trim + caption + reply/media)",
+        )
+    elif anchor_v1 in norm:
         eol_patch_fn(
             send_helper,
             anchor_v1,
-            replacement_v2,
-            "SendMessagesHelper.java CG25 upgrade Saved-Messages !command hook with entities",
+            replacement_v3,
+            "SendMessagesHelper.java CG27 upgrade v1 Saved-Messages !command hook (trim + caption + reply/media)",
         )
     else:
         eol_patch_fn(
             send_helper,
             anchor_fresh,
-            replacement_v2,
-            "SendMessagesHelper.java CG24/CG25 opt-in Saved-Messages !command hook",
+            replacement_v3,
+            "SendMessagesHelper.java CG27 Saved-Messages !command hook (trim + caption + reply/media)",
         )
 
 

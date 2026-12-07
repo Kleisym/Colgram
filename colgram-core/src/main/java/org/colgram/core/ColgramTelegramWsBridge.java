@@ -307,7 +307,7 @@ public final class ColgramTelegramWsBridge {
     private static final long DIAL_SLOT_ACQUIRE_WAIT_MS = 2200L;
     private static final SecureRandom SHARED_MASK_SEEDER = new SecureRandom();
     static final int PREWARM_MAX_PER_BUCKET = 1;
-    static final int PREWARM_MEDIA_MAX_PER_BUCKET = 1;
+    static final int PREWARM_MEDIA_MAX_PER_BUCKET = 2;
     static final int PREWARM_WIFI_ACTIVE_CAP = 2;
     static final long PREWARM_TTL_MS = 75_000L;
     static final long PREWARM_REFRESH_MS = 60_000L;
@@ -320,7 +320,7 @@ public final class ColgramTelegramWsBridge {
     private static final int DC135_WIFI_CONNECT_TIMEOUT_MS = 700;
     private static final int DC135_CELLULAR_CONNECT_TIMEOUT_MS = 1000;
     private static final byte[] EMPTY_BYTES = new byte[0];
-    static final int[] PREWARM_TARGET_DCS = {2, -2, 4, -4};
+    static final int[] PREWARM_TARGET_DCS = {2, -2, 4, -4, -5};
     private static final ExecutorService PREWARM_POOL = createWsDaemonPool(
             12, "colgram-ws-prewarm", "ws prewarm err: ", android.os.Process.THREAD_PRIORITY_BACKGROUND);
 
@@ -375,17 +375,48 @@ public final class ColgramTelegramWsBridge {
         if (normDc == 2 || normDc == 4) {
             return media ? PREWARM_MEDIA_MAX_PER_BUCKET : PREWARM_MAX_PER_BUCKET;
         }
+        if (normDc == 5 && media) {
+            return PREWARM_MEDIA_MAX_PER_BUCKET;
+        }
         if (normDc == 1 || normDc == 3 || normDc == 5) {
             return isSecondaryBucketTouched(normDc, media) ? 1 : 0;
         }
         return 0;
     }
 
+    private static volatile Boolean foregroundOverrideForTest = null;
+
+    static void setForegroundOverrideForTest(Boolean fg) {
+        foregroundOverrideForTest = fg;
+    }
+
+    private static boolean isForegroundActiveForPrewarm() {
+        Boolean ov = foregroundOverrideForTest;
+        return ov != null ? ov : ColgramUiBridge.isAppInForeground();
+    }
+
     static int effectivePrewarmCapFor(int normDc, boolean media) {
+        if (ColgramShieldConfig.isDataSaverModeEnabled()) {
+            return 0;
+        }
+        android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+        boolean throttled = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
         if (normDc == 2 || normDc == 4) {
-            return cellularNetwork
-                    ? (media ? PREWARM_MEDIA_MAX_PER_BUCKET : PREWARM_MAX_PER_BUCKET)
-                    : PREWARM_WIFI_ACTIVE_CAP;
+            if (throttled) return 1;
+            if (cellularNetwork) {
+                if (media) {
+                    return isForegroundActiveForPrewarm() ? PREWARM_MEDIA_MAX_PER_BUCKET : 1;
+                }
+                return PREWARM_MAX_PER_BUCKET;
+            }
+            return PREWARM_WIFI_ACTIVE_CAP;
+        }
+        if (normDc == 5 && media) {
+            if (throttled) return 1;
+            if (cellularNetwork) {
+                return isForegroundActiveForPrewarm() ? PREWARM_MEDIA_MAX_PER_BUCKET : 1;
+            }
+            return PREWARM_WIFI_ACTIVE_CAP;
         }
         return prewarmMaxFor(normDc, media);
     }
@@ -669,21 +700,24 @@ public final class ColgramTelegramWsBridge {
 
         boolean needsForegroundRefresh(int normDc, boolean media, boolean wantProtected, long nowMs) {
             int bucket = bucketFor(normDc, media);
-            if (inFlight.get(bucket) > 0) return false;
+            int cap = prewarmMaxForBucket(bucket);
+            if (cap <= 0 || inFlight.get(bucket) > 0) return false;
             java.util.concurrent.ConcurrentLinkedDeque<PrewarmedEntry> q = buckets[bucket];
             pruneExpired(q, nowMs);
             PrewarmedEntry newest = null;
+            int usableCount = 0;
             for (PrewarmedEntry entry : q) {
                 if (entry.protectedSocket == wantProtected && isPrewarmUsable(entry, nowMs)) {
+                    usableCount++;
                     if (newest == null || entry.createdAtMs > newest.createdAtMs) {
                         newest = entry;
                     }
                 }
             }
-            if (newest == null) return true;
+            if (newest == null || usableCount < cap) return true;
             long refreshMs = cellularNetwork ? Math.min(PREWARM_REFRESH_MS, CELLULAR_PREWARM_REFRESH_MS) : PREWARM_REFRESH_MS;
             if ((nowMs - newest.createdAtMs) >= refreshMs) {
-                if (q.size() >= prewarmMaxForBucket(bucket)) {
+                if (q.size() >= cap) {
                     PrewarmedEntry evicted = q.pollLast();
                     if (evicted != null) evicted.session.close();
                 }
@@ -965,13 +999,13 @@ public final class ColgramTelegramWsBridge {
             return;
         }
         if (ctx != null && ColgramPowerGuard.shouldThrottle(ctx)) return;
+        if (ColgramShieldConfig.isDataSaverModeEnabled()) return;
         long now = System.currentTimeMillis();
         PREWARMED_POOL.evictExpired(now);
         if (!workedOnNetwork && !ColgramDpiBypass.isWsPreferredAnyBucket()) {
             return;
         }
         if (cellularNetwork) {
-            if (!ColgramDpiBypass.isActiveCellularKeepaliveMode()) return;
             if (!ColgramDpiBypass.hasRecentRxWithin(CELLULAR_PREWARM_ACTIVITY_WINDOW_MS)) return;
             if ((now - lastCellularPrewarmRefreshAtMs) < CELLULAR_PREWARM_REFRESH_MS) return;
         }
@@ -1032,12 +1066,15 @@ public final class ColgramTelegramWsBridge {
             hit.fromPrewarm = true;
             if (hit.rawSocket instanceof ColgramNativeDesync.NativeSocket) {
                 applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.rawSocket);
+            } else if (hit.rawSocket != null) {
+                applyAdaptiveWsKeepaliveToSocket(hit.rawSocket);
             }
             if (hit.socket instanceof ColgramNativeDesync.NativeSocket) {
                 applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) hit.socket);
             }
             if (effectivePrewarmCapFor(norm, media) > 0
-                    && (!cellularNetwork || ColgramDpiBypass.isActiveCellularKeepaliveMode())) {
+                    && (!cellularNetwork || ColgramUiBridge.isAppInForeground()
+                            || ColgramDpiBypass.isActiveCellularKeepaliveMode())) {
                 replenishPrewarmedAsync(norm, media, 1);
             }
         }
@@ -1903,10 +1940,10 @@ public final class ColgramTelegramWsBridge {
         } else {
             tlsSni = realHost;
         }
+        SSLSocket ssl = null;
         try {
             SSLSocketFactory sf = ColgramNativeDesync.createEngineSslSocketFactory();
             Socket underlying = wrapSocketForMode(tcp.socket, tlsSni, fragMode);
-            SSLSocket ssl;
             try {
                 // Key TLS session tickets on realHost (per Telegram edge cluster) while overriding wire SNI via SSLParameters.
                 ssl = (SSLSocket) sf.createSocket(underlying, realHost, 443, true);
@@ -1981,6 +2018,12 @@ public final class ColgramTelegramWsBridge {
             }
             Log.d(TAG, "WSS handshake failed on " + ip + " (host=" + realHost + ", tlsSni=" + tlsSni
                     + ", fragMode=" + fragMode + "): " + t.getMessage());
+            if (ssl != null) {
+                try {
+                    ssl.close();
+                } catch (Throwable ignored) {
+                }
+            }
             try {
                 tcp.socket.close();
             } catch (Throwable ignored) {
@@ -2049,11 +2092,12 @@ public final class ColgramTelegramWsBridge {
         String host = (realHost != null && !realHost.isEmpty()) ? realHost : primaryWssHostForSignedDc(wireDcId);
         String label = (relayLabel != null && !relayLabel.isEmpty()) ? relayLabel : host;
         String tlsSni = pickSpoofSni(FRAG_SPOOF_SNI_TLSREC);
+        SSLSocket ssl = null;
         try {
             relayTcpSocket.setTcpNoDelay(true);
             SSLSocketFactory sf = ColgramNativeDesync.createEngineSslSocketFactory();
             Socket underlying = new FragmentedHelloSocket(relayTcpSocket, tlsSni, FRAG_TCP_2BYTE_SNI);
-            SSLSocket ssl = (SSLSocket) sf.createSocket(underlying, host, 443, true);
+            ssl = (SSLSocket) sf.createSocket(underlying, host, 443, true);
             try {
                 SSLParameters params = ssl.getSSLParameters();
                 if (tlsSni != null && !ColgramDohResolver.isIpLiteral(tlsSni)) {
@@ -2085,6 +2129,11 @@ public final class ColgramTelegramWsBridge {
             try {
                 Log.d(TAG, "WSS-over-L3-relay failed relay=" + label + " host=" + host + ": " + t.getMessage());
             } catch (Throwable ignored) {}
+            if (ssl != null) {
+                try {
+                    ssl.close();
+                } catch (Throwable ignored) {}
+            }
             try {
                 relayTcpSocket.close();
             } catch (Throwable ignored) {}
@@ -2397,25 +2446,29 @@ public final class ColgramTelegramWsBridge {
         if (s == null) return;
         try { s.setTcpNoDelay(true); } catch (Throwable ignored) {}
         try { s.setKeepAlive(true); } catch (Throwable ignored) {}
-        if (applyCellularKeepalive && s instanceof ColgramNativeDesync.NativeSocket) {
-            applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) s);
+        if (applyCellularKeepalive) {
+            if (s instanceof ColgramNativeDesync.NativeSocket) {
+                applyAdaptiveWsKeepalive((ColgramNativeDesync.NativeSocket) s);
+            } else if (!(s instanceof SSLSocket)) {
+                applyAdaptiveWsKeepaliveToSocket(s);
+            }
         }
     }
 
     static void applyAdaptiveWsKeepalive(ColgramNativeDesync.NativeSocket ns) {
         if (ns == null) return;
-        if (!cellularNetwork) {
-            ns.setKeepalive(45, 15, 3, 45_000);
-            return;
-        }
-        int mode = ColgramDpiBypass.cellularKeepaliveMode(false);
-        if (mode == ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE) {
-            ns.setKeepalive(45, 15, 4, 60_000);
-        } else if (mode == ColgramDpiBypass.KEEPALIVE_MODE_DOZE) {
-            ns.setKeepalive(55, 15, 3, 45_000);
-        } else {
-            ns.setKeepalive(40, 10, 3, 35_000);
-        }
+        int mode = cellularNetwork ? ColgramDpiBypass.cellularKeepaliveMode(false)
+                : ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE;
+        int[] p = ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode);
+        ns.setKeepalive(p[0], p[1], p[2], p[3]);
+    }
+
+    static void applyAdaptiveWsKeepaliveToSocket(Socket s) {
+        if (s == null || s.isClosed()) return;
+        int mode = cellularNetwork ? ColgramDpiBypass.cellularKeepaliveMode(false)
+                : ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE;
+        int[] p = ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode);
+        ColgramNativeDesync.applySocketKeepalive(s, p[0], p[1], p[2], p[3]);
     }
 
     public static long pumpUpstreamFrames(WsSession session, OutputStream clientOut,
@@ -2774,7 +2827,7 @@ public final class ColgramTelegramWsBridge {
         long now = System.currentTimeMillis();
         if (now - resolvedAt > DNS_CACHE_TTL_MS && refreshInFlight.compareAndSet(false, true)) {
             try {
-                RACE_POOL.execute(ColgramTelegramWsBridge::refreshResolvedIps);
+                DNS_REFRESH_POOL.execute(ColgramTelegramWsBridge::refreshResolvedIps);
             } catch (Throwable rejected) {
                 refreshInFlight.set(false);
             }
@@ -2926,50 +2979,64 @@ public final class ColgramTelegramWsBridge {
         }
     }
 
+    private static void finishResolvedIpRefresh(AtomicInteger resolvedCount) {
+        long now = System.currentTimeMillis();
+        if (resolvedCount.get() > 0) {
+            resolvedAt = now;
+        } else {
+            // Do not cache an empty DoH failure for 5 minutes; retry after 15s.
+            resolvedAt = Math.max(0L, now - DNS_CACHE_TTL_MS + DNS_RETRY_BACKOFF_MS);
+        }
+        refreshInFlight.set(false);
+    }
+
     private static void refreshResolvedIps() {
         final AtomicInteger resolvedCount = new AtomicInteger(0);
+        if (ALL_EDGE_HOSTS.length == 0) {
+            finishResolvedIpRefresh(resolvedCount);
+            return;
+        }
         final AtomicInteger remaining = new AtomicInteger(ALL_EDGE_HOSTS.length);
         for (final String host : ALL_EDGE_HOSTS) {
-            DNS_REFRESH_POOL.execute(() -> {
-                try {
-                    InetAddress[] addrs = ColgramDohResolver.resolveWithIpv6(host);
-                    if (addrs == null || addrs.length == 0) {
-                        addrs = ColgramDohResolver.resolveOrSystem(host);
-                    }
-                    if (addrs != null) {
-                        List<String> v4 = new ArrayList<>();
-                        List<String> v6 = new ArrayList<>();
-                        for (InetAddress a : addrs) {
-                            if (a == null || a.getAddress() == null) continue;
-                            String ip = a.getHostAddress();
-                            if (a.getAddress().length == 4) {
-                                if (!v4.contains(ip)) v4.add(ip);
-                            } else if (a.getAddress().length == 16) {
-                                if (!v6.contains(ip)) v6.add(ip);
+            try {
+                DNS_REFRESH_POOL.execute(() -> {
+                    try {
+                        InetAddress[] addrs = ColgramDohResolver.resolveWithIpv6(host);
+                        if (addrs == null || addrs.length == 0) {
+                            addrs = ColgramDohResolver.resolveOrSystem(host);
+                        }
+                        if (addrs != null) {
+                            List<String> v4 = new ArrayList<>();
+                            List<String> v6 = new ArrayList<>();
+                            for (InetAddress a : addrs) {
+                                if (a == null || a.getAddress() == null) continue;
+                                String ip = a.getHostAddress();
+                                if (a.getAddress().length == 4) {
+                                    if (!v4.contains(ip)) v4.add(ip);
+                                } else if (a.getAddress().length == 16) {
+                                    if (!v6.contains(ip)) v6.add(ip);
+                                }
+                            }
+                            List<String> combined = new ArrayList<>(v4.size() + v6.size());
+                            combined.addAll(v4);
+                            combined.addAll(v6);
+                            if (!combined.isEmpty()) {
+                                perHostIps.put(host, Collections.unmodifiableList(combined));
+                                resolvedCount.incrementAndGet();
                             }
                         }
-                        List<String> combined = new ArrayList<>(v4.size() + v6.size());
-                        combined.addAll(v4);
-                        combined.addAll(v6);
-                        if (!combined.isEmpty()) {
-                            perHostIps.put(host, Collections.unmodifiableList(combined));
-                            resolvedCount.incrementAndGet();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            finishResolvedIpRefresh(resolvedCount);
                         }
                     }
-                } catch (Throwable ignored) {
-                } finally {
-                    if (remaining.decrementAndGet() == 0) {
-                        long now = System.currentTimeMillis();
-                        if (resolvedCount.get() > 0) {
-                            resolvedAt = now;
-                        } else {
-                            // Do not cache an empty DoH failure for 5 minutes; retry after 15s.
-                            resolvedAt = Math.max(0L, now - DNS_CACHE_TTL_MS + DNS_RETRY_BACKOFF_MS);
-                        }
-                        refreshInFlight.set(false);
-                    }
+                });
+            } catch (Throwable rejected) {
+                if (remaining.decrementAndGet() == 0) {
+                    finishResolvedIpRefresh(resolvedCount);
                 }
-            });
+            }
         }
     }
 
@@ -3100,6 +3167,7 @@ public final class ColgramTelegramWsBridge {
         final AtomicBoolean done = new AtomicBoolean(false);
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicInteger pending = new AtomicInteger(plan.length);
+        final List<Socket> inFlightSockets = new ArrayList<>();
 
         for (int i = 0; i < plan.length; i++) {
             final EdgeEndpoint ep = plan[i];
@@ -3129,9 +3197,16 @@ public final class ColgramTelegramWsBridge {
                                         if (protector != null && !protector.protect(j)) {
                                             Log.w(TAG, "WS Java socket protect returned false on self-excluded app; continuing unprotected");
                                         }
+                                        synchronized (winnerLock) {
+                                            if (done.get()) {
+                                                try { j.close(); } catch (Throwable ignored) {}
+                                                return;
+                                            }
+                                            inFlightSockets.add(j);
+                                        }
+                                        sock = j;
                                         ColgramDpiBypass.connectTracked(
                                                 j, new InetSocketAddress(ep.ip, 443), attemptTimeoutMs);
-                                        sock = j;
                                     }
                                 } else {
                                     throw nativeErr;
@@ -3146,20 +3221,38 @@ public final class ColgramTelegramWsBridge {
                                 }
                                 Log.w(TAG, "WS Java socket protect returned false on self-excluded app; continuing unprotected");
                             }
+                            synchronized (winnerLock) {
+                                if (done.get()) return;
+                                inFlightSockets.add(sock);
+                            }
                             ColgramDpiBypass.connectTracked(sock, new InetSocketAddress(ep.ip, 443), attemptTimeoutMs);
                         }
                         DialedTcp candidate = new DialedTcp(ep, sock);
+                        List<Socket> losersToAbort = null;
                         synchronized (winnerLock) {
                             if (!timedOut[0] && winner.get() == null) {
                                 winner.set(candidate);
                                 done.set(true);
+                                inFlightSockets.remove(sock);
+                                if (!inFlightSockets.isEmpty()) {
+                                    losersToAbort = new ArrayList<>(inFlightSockets);
+                                    inFlightSockets.clear();
+                                }
                                 latch.countDown();
                                 sock = null;
+                            }
+                        }
+                        if (losersToAbort != null) {
+                            for (Socket loser : losersToAbort) {
+                                try { loser.close(); } catch (Throwable ignored) {}
                             }
                         }
                     } catch (Throwable ignored) {
                     } finally {
                         if (sock != null) {
+                            synchronized (winnerLock) {
+                                inFlightSockets.remove(sock);
+                            }
                             try {
                                 sock.close();
                             } catch (Throwable ignored) {
@@ -3184,10 +3277,21 @@ public final class ColgramTelegramWsBridge {
             Thread.currentThread().interrupt();
         }
         DialedTcp result;
+        List<Socket> remainingInFlight;
         synchronized (winnerLock) {
             timedOut[0] = true;
             done.set(true);
             result = winner.get();
+            remainingInFlight = inFlightSockets.isEmpty() ? null : new ArrayList<>(inFlightSockets);
+            inFlightSockets.clear();
+        }
+        if (remainingInFlight != null) {
+            Socket winnerSock = result != null ? result.socket : null;
+            for (Socket loser : remainingInFlight) {
+                if (loser != null && loser != winnerSock) {
+                    try { loser.close(); } catch (Throwable ignored) {}
+                }
+            }
         }
         if (result == null) {
             Log.d(TAG, "WS TCP connect race timed out (" + plan[0]

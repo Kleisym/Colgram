@@ -8363,6 +8363,8 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramReadReceiptsHelper.java",
         "ColgramPostButtonsBridge.java",
         "ColgramPostButtonsSheet.java",
+        "ColgramForwardFolderSheet.java",
+        "ColgramFolderForwarder.java",
     ):
         if not koliti_enabled and name in koliti_stubbed_ui:
             continue
@@ -14406,7 +14408,7 @@ _PRE_BYPASS_BG_SPECS = [
     (
         'TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java',
         'FileLoaderPriorityQueue.java perf #2',
-        ('type == TYPE_LARGE ? 3 : 6', 'type == TYPE_LARGE ? 3 : 12'),
+        ('type == TYPE_LARGE ? 3 : 6', 'type == TYPE_LARGE ? 3 : 12', 'type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16)'),
         (
             '        boolean pauseAllNextOperations = false;\n'
             '        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;\n'
@@ -19178,6 +19180,677 @@ def inject_cg24_theme_contrast_patches(repo_path):
         _patch_file_eol(full_path, target, replacement, label)
 
 
+def inject_cg27_dialogs_ui_patches(repo_path):
+    """CG27: Fix DialogsActivity folder-reorder Done overlap, QuickBar/Search state machine,
+    DialogsActivityTopPanelLayout invisible touch swallow, and DIALOGS_TYPE_FORWARD folder picker."""
+    def _apply_eol_patch(filepath, old_block, new_block, label, marker=None):
+        if not os.path.isfile(filepath):
+            return False
+        with open(filepath, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            raw = fh.read()
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        norm = raw.replace("\r\n", "\n")
+        old_n = old_block.replace("\r\n", "\n")
+        new_n = new_block.replace("\r\n", "\n")
+        if (marker and marker in norm) or (new_n and new_n in norm):
+            return False
+        if old_n not in norm:
+            PATCH_MISSES.append(label)
+            return False
+        updated = norm.replace(old_n, new_n, 1)
+        out = updated.replace("\n", eol) if eol == "\r\n" else updated
+        return write_text_if_changed(filepath, out, encoding="utf-8", newline="")
+
+    # 1. DialogsActivityTopPanelLayout.java: kill invisible 14dp touch-swallowing strip
+    top_panel_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui",
+        "Components", "DialogsActivityTopPanelLayout.java",
+    )
+    _apply_eol_patch(
+        top_panel_path,
+        """    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        return super.dispatchTouchEvent(ev)
+            || ev.getAction() == MotionEvent.ACTION_DOWN && backgroundDrawable != null && backgroundDrawable.getBounds().contains((int) ev.getX(), (int) ev.getY());
+    }""",
+        """    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (getMetadata().getTotalVisibility() <= 0.01f) {
+            return false;
+        }
+        return super.dispatchTouchEvent(ev)
+            || ev.getAction() == MotionEvent.ACTION_DOWN && backgroundDrawable != null && backgroundDrawable.getBounds().contains((int) ev.getX(), (int) ev.getY());
+    }""",
+        "DialogsActivityTopPanelLayout.dispatchTouchEvent ignore invisible panel",
+        marker="if (getMetadata().getTotalVisibility() <= 0.01f)",
+    )
+    _apply_eol_patch(
+        top_panel_path,
+        """        if (backgroundDrawable != null) {
+            backgroundDrawable.setAlpha((int) (bgAlpha * 255));
+            backgroundDrawable.setBounds(dp(4), dp(14), getMeasuredWidth() - dp(4), getPaddingTop() + getPaddingBottom() + (int) bgHeight - dp(14));
+            backgroundDrawable.setRadius(Math.min(dp(defaultRadiusDp), bgHeight / 2));
+        }""",
+        """        if (backgroundDrawable != null) {
+            backgroundDrawable.setAlpha((int) (bgAlpha * 255));
+            if (bgHeight <= 0f || bgAlpha <= 0.01f) {
+                backgroundDrawable.setBounds(0, 0, 0, 0);
+            } else {
+                backgroundDrawable.setBounds(dp(4), dp(14), getMeasuredWidth() - dp(4), getPaddingTop() + getPaddingBottom() + (int) bgHeight - dp(14));
+            }
+            backgroundDrawable.setRadius(Math.min(dp(defaultRadiusDp), Math.max(0f, bgHeight) / 2f));
+        }""",
+        "DialogsActivityTopPanelLayout.checkBoundsAndClipping empty bounds when collapsed",
+        marker="backgroundDrawable.setBounds(0, 0, 0, 0);",
+    )
+
+    # 2. DialogsActivity.java
+    dialogs_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "DialogsActivity.java"
+    )
+    if not os.path.isfile(dialogs_path):
+        return
+
+    # 2a. Animator ID + BoolAnimator for QuickBar ActionBar button
+    _apply_eol_patch(
+        dialogs_path,
+        """    private static final int ANIMATOR_ID_SEARCH_FILTER_TABS_VISIBLE = 9;""",
+        """    private static final int ANIMATOR_ID_SEARCH_FILTER_TABS_VISIBLE = 9;
+    private static final int ANIMATOR_ID_COLGRAM_QUICKBAR_BUTTON_VISIBLE = 10;""",
+        "DialogsActivity ANIMATOR_ID_COLGRAM_QUICKBAR_BUTTON_VISIBLE",
+        marker="ANIMATOR_ID_COLGRAM_QUICKBAR_BUTTON_VISIBLE",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """    private final BoolAnimator animatorSearchFilterTabsVisible = new BoolAnimator(ANIMATOR_ID_SEARCH_FILTER_TABS_VISIBLE,
+            this, CubicBezierInterpolator.EASE_OUT_QUINT, 350);""",
+        """    private final BoolAnimator animatorSearchFilterTabsVisible = new BoolAnimator(ANIMATOR_ID_SEARCH_FILTER_TABS_VISIBLE,
+            this, CubicBezierInterpolator.EASE_OUT_QUINT, 350);
+    private final BoolAnimator animatorQuickBarButtonVisible = new BoolAnimator(ANIMATOR_ID_COLGRAM_QUICKBAR_BUTTON_VISIBLE,
+            this, CubicBezierInterpolator.EASE_OUT_QUINT, 240);""",
+        "DialogsActivity animatorQuickBarButtonVisible",
+        marker="animatorQuickBarButtonVisible",
+    )
+
+    # 2b. State machine fields + unique menu IDs + active popup + forward folders button
+    _apply_eol_patch(
+        dialogs_path,
+        """    private ColgramQuickBarView colgramQuickBarView;
+    private ActionBarMenuItem colgramQuickBarItem;
+    private ActionBarMenuItem colgramProxyItem;
+    private boolean colgramQuickBarUserCollapsed = false;
+    private boolean colgramQuickBarStripVisible = true;
+    private int colgramLastQbPlacement = -1;
+    private long colgramLastNavTapMs = 0L;""",
+        """    private static final int COLGRAM_MENU_ID_PROXY = 9002;
+    private static final int COLGRAM_MENU_ID_QUICKBAR = 9004;
+    private static final int COLGRAM_MENU_ID_FORWARD_FOLDERS = 18;
+    private enum ColgramQuickBarMode { HIDDEN, EXPANDED_STRIP, COLLAPSED_BUTTON, SUPPRESSED }
+    private ColgramQuickBarView colgramQuickBarView;
+    private ActionBarMenuItem colgramQuickBarItem;
+    private ActionBarMenuItem colgramProxyItem;
+    private ActionBarMenuItem colgramForwardFoldersItem;
+    private ItemOptions colgramActivePopup;
+    private ColgramQuickBarMode colgramQuickBarMode = ColgramQuickBarMode.HIDDEN;
+    private boolean colgramQuickBarUserCollapsed = false;
+    private boolean colgramQuickBarScrollCollapsed = false;
+    private boolean colgramQuickBarStripVisible = true;
+    private int colgramLastQbPlacement = -1;
+    private long colgramLastNavTapMs = 0L;""",
+        "DialogsActivity QuickBar state machine and unique menu IDs",
+        marker="COLGRAM_MENU_ID_QUICKBAR = 9004",
+    )
+
+    # 2c. RTL doneItem gravity + unique menu IDs without String tag clobbering + proxy visibility gate
+    _apply_eol_patch(
+        dialogs_path,
+        """            doneItem.setText(LocaleController.getString(R.string.Done).toUpperCase());
+            actionBar.addView(doneItem, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT, 0, 0, 10, 0));""",
+        """            doneItem.setText(LocaleController.getString(R.string.Done).toUpperCase());
+            actionBar.addView(doneItem, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT), LocaleController.isRTL ? 10 : 0, 0, LocaleController.isRTL ? 0 : 10, 0));""",
+        "DialogsActivity doneItem RTL gravity mirror",
+        marker="Gravity.TOP | (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT)",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """            // COLGRAM_QUICK_BAR_BUTTON = 4 (appears in ActionBar when Quick Bar collapses on scroll/user toggle, just like Search!)
+            colgramQuickBarItem = menu.addItem(4, R.drawable.msg_speed);
+            colgramQuickBarItem.setTag("colgram_quick_bar_btn");
+            colgramQuickBarItem.setContentDescription("Быстрый доступ Colgram");
+            colgramQuickBarItem.setVisibility(View.GONE);
+            colgramQuickBarItem.setOnClickListener(v -> {
+                if (colgramQuickBarView != null) {
+                    colgramQuickBarView.showQuickPopup(colgramQuickBarItem, colgramQuickBarUserCollapsed, () -> {
+                        colgramQuickBarUserCollapsed = !colgramQuickBarUserCollapsed;
+                        checkUi_searchFieldVisibility();
+                    });
+                }
+            });
+            colgramQuickBarItem.setOnLongClickListener(v -> {
+                if (colgramQuickBarView != null) {
+                    colgramQuickBarView.showCustomizeDialog(getParentActivity());
+                    return true;
+                }
+                return false;
+            });
+
+            // COLGRAM_HEADER_NETWORK_MENU = 2
+            colgramProxyDrawable = new ProxyDrawable(context);
+            colgramProxyItem = menu.addItem(2, colgramProxyDrawable);
+            colgramProxyItem.setTag("colgram_network_menu");
+            colgramProxyItem.setVisibility(org.colgram.core.ColgramDesignConfig.isShowHeaderShield() ? View.VISIBLE : View.GONE);""",
+        """            // COLGRAM_MENU_ID_QUICKBAR = 9004 (preserve ActionBarMenu Integer tag; persist expand/collapse + scrollToTop)
+            colgramQuickBarItem = menu.addItem(COLGRAM_MENU_ID_QUICKBAR, R.drawable.msg_speed);
+            colgramQuickBarItem.setContentDescription("Быстрый доступ Colgram");
+            colgramQuickBarItem.setVisibility(View.GONE);
+            colgramQuickBarItem.setOnClickListener(v -> {
+                if (searching || isFinishing() || colgramQuickBarView == null) return;
+                colgramDismissActivePopups();
+                colgramQuickBarView.showQuickPopup(colgramQuickBarItem, colgramQuickBarUserCollapsed, () -> {
+                    colgramQuickBarUserCollapsed = !colgramQuickBarUserCollapsed;
+                    int nextPlacement = colgramQuickBarUserCollapsed
+                            ? org.colgram.core.ColgramDesignConfig.QUICK_BAR_ACTION_BUTTON
+                            : org.colgram.core.ColgramDesignConfig.QUICK_BAR_UNDER_SEARCH;
+                    org.colgram.core.ColgramDesignConfig.setQuickBarPlacement(nextPlacement);
+                    colgramLastQbPlacement = nextPlacement;
+                    if (!colgramQuickBarUserCollapsed) {
+                        colgramQuickBarScrollCollapsed = false;
+                        if (scrollYOffset < 0) {
+                            scrollToTop(true, false);
+                        }
+                    }
+                    checkUi_searchFieldVisibility();
+                });
+            });
+            colgramQuickBarItem.setOnLongClickListener(v -> {
+                if (searching || isFinishing()) return false;
+                if (colgramQuickBarView != null) {
+                    colgramDismissActivePopups();
+                    colgramQuickBarView.showCustomizeDialog(getParentActivity());
+                    return true;
+                }
+                return false;
+            });
+
+            // COLGRAM_MENU_ID_PROXY = 9002 (preserve ActionBarMenu Integer tag; gated by checkUi_itemColgramProxyVisibility)
+            colgramProxyDrawable = new ProxyDrawable(context);
+            colgramProxyItem = menu.addItem(COLGRAM_MENU_ID_PROXY, colgramProxyDrawable);
+            checkUi_itemColgramProxyVisibility();""",
+        "DialogsActivity unique menu IDs and QuickBar popup expand persistence",
+        marker="menu.addItem(COLGRAM_MENU_ID_QUICKBAR, R.drawable.msg_speed);",
+    )
+
+    # 2d. DIALOGS_TYPE_FORWARD "Папки" action item + folder tab tap/long-press -> ColgramForwardFolderSheet
+    _apply_eol_patch(
+        dialogs_path,
+        """        if (initialDialogsType == DIALOGS_TYPE_DEFAULT) {
+            optionsItem = menu.addItem(4, R.drawable.ic_ab_other);
+            optionsItem.setContentDescription(LocaleController.getString(R.string.AccDescrMoreOptions));
+            optionsItem.setOnClickListener(v -> {
+                getContactsController().loadGlobalPrivacySetting();
+                showItemOptions();
+            });
+            optionsItem.setOnLongClickListener(v -> {
+                getContactsController().loadGlobalPrivacySetting();
+                showItemOptions();
+                return true;
+            });
+        }""",
+        """        if (initialDialogsType == DIALOGS_TYPE_DEFAULT) {
+            optionsItem = menu.addItem(4, R.drawable.ic_ab_other);
+            optionsItem.setContentDescription(LocaleController.getString(R.string.AccDescrMoreOptions));
+            optionsItem.setOnClickListener(v -> {
+                getContactsController().loadGlobalPrivacySetting();
+                showItemOptions();
+            });
+            optionsItem.setOnLongClickListener(v -> {
+                getContactsController().loadGlobalPrivacySetting();
+                showItemOptions();
+                return true;
+            });
+        } else if (initialDialogsType == DIALOGS_TYPE_FORWARD) {
+            colgramForwardFoldersItem = menu.addItem(COLGRAM_MENU_ID_FORWARD_FOLDERS, R.drawable.msg_folders);
+            colgramForwardFoldersItem.setContentDescription("Выбрать папку для пересылки");
+            colgramForwardFoldersItem.setOnClickListener(v -> colgramOpenForwardFolderSheet(null));
+        }""",
+        "DialogsActivity DIALOGS_TYPE_FORWARD folders action item",
+        marker="colgramForwardFoldersItem = menu.addItem(COLGRAM_MENU_ID_FORWARD_FOLDERS",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """                } else if (id == 11) {
+                    openAccountSelector(switchItem);
+                } else if (id == add_to_folder) {""",
+        """                } else if (id == 11) {
+                    openAccountSelector(switchItem);
+                } else if (id == COLGRAM_MENU_ID_FORWARD_FOLDERS) {
+                    colgramOpenForwardFolderSheet(null);
+                } else if (id == add_to_folder) {""",
+        "DialogsActivity onItemClick COLGRAM_MENU_ID_FORWARD_FOLDERS",
+        marker="else if (id == COLGRAM_MENU_ID_FORWARD_FOLDERS)",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """                @Override
+                public boolean didSelectTab(FilterTabsView.TabView tabView, boolean selected) {
+                    if (initialDialogsType != DIALOGS_TYPE_DEFAULT) {
+                        return false;
+                    }""",
+        """                @Override
+                public boolean didSelectTab(FilterTabsView.TabView tabView, boolean selected) {
+                    if (initialDialogsType == DIALOGS_TYPE_FORWARD) {
+                        if (tabView != null && tabView.getId() != filterTabsView.getDefaultTabId()) {
+                            ArrayList<MessagesController.DialogFilter> dialogFilters = getMessagesController().getDialogFilters();
+                            final int idx = tabView.getId();
+                            if (dialogFilters != null && idx >= 0 && idx < dialogFilters.size()) {
+                                MessagesController.DialogFilter targetFilter = dialogFilters.get(idx);
+                                if (targetFilter != null && !targetFilter.isDefault()) {
+                                    colgramOpenForwardFolderSheet(targetFilter);
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    if (initialDialogsType != DIALOGS_TYPE_DEFAULT) {
+                        return false;
+                    }""",
+        "DialogsActivity didSelectTab open ColgramForwardFolderSheet in DIALOGS_TYPE_FORWARD",
+        marker="colgramOpenForwardFolderSheet(targetFilter);",
+    )
+
+    # 2e. Search expand / collapse / showSearch: immediately dismiss popups and suppress/restore QuickBar
+    _apply_eol_patch(
+        dialogs_path,
+        """            public void onSearchExpand() {
+                searching = true;""",
+        """            public void onSearchExpand() {
+                searching = true;
+                colgramSuppressQuickBarForSearch();""",
+        "DialogsActivity.onSearchExpand suppress QuickBar and dismiss popups",
+        marker="colgramSuppressQuickBarForSearch();",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """                updateFloatingButtonVisibility(true);
+                checkUi_mainTabsVisible();
+                blur3_InvalidateBlur();
+            }
+
+            @Override
+            public void onTextChanged(EditText editText) {""",
+        """                updateFloatingButtonVisibility(true);
+                checkUi_mainTabsVisible();
+                colgramRestoreQuickBarAfterSearchCollapse();
+                blur3_InvalidateBlur();
+            }
+
+            @Override
+            public void onTextChanged(EditText editText) {""",
+        "DialogsActivity.onSearchCollapse restore QuickBar cleanly",
+        marker="colgramRestoreQuickBarAfterSearchCollapse();",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """    private void showSearch(boolean show, boolean startFromDownloads, boolean animated, boolean forceNotOnlyDialogs) {
+        animatorSearchVisible.setValue(show, animated);""",
+        """    private void showSearch(boolean show, boolean startFromDownloads, boolean animated, boolean forceNotOnlyDialogs) {
+        if (show) {
+            colgramSuppressQuickBarForSearch();
+        }
+        animatorSearchVisible.setValue(show, animated);""",
+        "DialogsActivity.showSearch suppress QuickBar immediately before search animates in",
+        marker="if (show) {\n            colgramSuppressQuickBarForSearch();\n        }",
+    )
+
+    # 2f. Scroll IDLE settle + collapse-to-button persistence + onResume proxy/quickbar update + finishFragment cleanup
+    _apply_eol_patch(
+        dialogs_path,
+        """                        checkAutoscrollToStories(viewPage);
+                    }
+                }
+
+                @Override
+                public void onScrolled(RecyclerView recyclerView, int dx, int dy) {""",
+        """                        checkAutoscrollToStories(viewPage);
+                        checkUi_searchFieldVisibility();
+                    }
+                }
+
+                @Override
+                public void onScrolled(RecyclerView recyclerView, int dx, int dy) {""",
+        "DialogsActivity.onScrollStateChanged IDLE settle QuickBar hysteresis",
+        marker="checkAutoscrollToStories(viewPage);\n                        checkUi_searchFieldVisibility();",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """                colgramQuickBarView.setOnCollapseToButtonRequested(() -> {
+                    colgramQuickBarUserCollapsed = true;
+                    checkUi_searchFieldVisibility();
+                });""",
+        """                colgramQuickBarView.setOnCollapseToButtonRequested(() -> {
+                    colgramQuickBarUserCollapsed = true;
+                    org.colgram.core.ColgramDesignConfig.setQuickBarPlacement(
+                            org.colgram.core.ColgramDesignConfig.QUICK_BAR_ACTION_BUTTON);
+                    colgramLastQbPlacement = org.colgram.core.ColgramDesignConfig.QUICK_BAR_ACTION_BUTTON;
+                    checkUi_searchFieldVisibility();
+                });""",
+        "DialogsActivity persist QuickBar collapse-to-button placement",
+        marker="org.colgram.core.ColgramDesignConfig.setQuickBarPlacement(\n                            org.colgram.core.ColgramDesignConfig.QUICK_BAR_ACTION_BUTTON);",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """        if (filterOptions != null) {
+            filterOptions.dismiss();
+        }
+    }
+
+    @Override
+    public void onResume() {""",
+        """        if (filterOptions != null) {
+            filterOptions.dismiss();
+        }
+        colgramDismissActivePopups();
+    }
+
+    @Override
+    public void onResume() {""",
+        "DialogsActivity.finishFragment dismiss Colgram active popups",
+        marker="        colgramDismissActivePopups();\n    }\n\n    @Override\n    public void onResume()",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """        if (colgramProxyItem != null) {
+            colgramProxyItem.setVisibility(org.colgram.core.ColgramDesignConfig.isShowHeaderShield() ? View.VISIBLE : View.GONE);
+        }""",
+        """        checkUi_itemColgramProxyVisibility();""",
+        "DialogsActivity.onResume route colgramProxyItem through checkUi_itemColgramProxyVisibility",
+        marker="        checkUi_itemColgramProxyVisibility();\n        if (folderId == 0",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """            colgramQuickBarView.rebuild();
+            checkUi_searchFieldVisibility();""",
+        """            colgramQuickBarView.updatePillStatesInPlace();
+            checkUi_searchFieldVisibility();""",
+        "DialogsActivity.onResume in-place QuickBar pill refresh",
+        marker="colgramQuickBarView.updatePillStatesInPlace();",
+    )
+
+    # 2g. showItemOptions search guard & popup tracking + onFactorChanged
+    _apply_eol_patch(
+        dialogs_path,
+        """    private void showItemOptions() {
+        ItemOptions io = ItemOptions.makeOptions(this, optionsItem);""",
+        """    private void showItemOptions() {
+        if (searching || isFinishing()) {
+            return;
+        }
+        colgramDismissActivePopups();
+        ItemOptions io = ItemOptions.makeOptions(this, optionsItem);""",
+        "DialogsActivity.showItemOptions guard against search and dismiss prior popups",
+        marker="        colgramDismissActivePopups();\n        ItemOptions io = ItemOptions.makeOptions(this, optionsItem);",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """        io.show();
+        io.setTranslationY(-dp(64));
+    }""",
+        """        colgramActivePopup = io;
+        io.show();
+        io.setTranslationY(-dp(64));
+    }""",
+        "DialogsActivity.showItemOptions track colgramActivePopup",
+        marker="colgramActivePopup = io;",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """        } else if (id == ANIMATOR_ID_SEARCH_FILTER_TABS_VISIBLE) {
+            checkUi_searchFiltersVisibility();
+        }
+    }""",
+        """        } else if (id == ANIMATOR_ID_SEARCH_FILTER_TABS_VISIBLE) {
+            checkUi_searchFiltersVisibility();
+        } else if (id == ANIMATOR_ID_COLGRAM_QUICKBAR_BUTTON_VISIBLE) {
+            checkUi_itemQuickBarVisibility();
+        }
+    }""",
+        "DialogsActivity.onFactorChanged handle ANIMATOR_ID_COLGRAM_QUICKBAR_BUTTON_VISIBLE",
+        marker="else if (id == ANIMATOR_ID_COLGRAM_QUICKBAR_BUTTON_VISIBLE)",
+    )
+
+    # 2h. QuickBar state machine with hysteresis + checkUi_itemColgramProxyVisibility + menuItems + helpers
+    _apply_eol_patch(
+        dialogs_path,
+        """        if (colgramQuickBarView != null && topPanelLayout != null) {
+            final int qbPlacement = org.colgram.core.ColgramDesignConfig.getQuickBarPlacement();
+            final boolean qbAllowed = org.colgram.core.ColgramConfig.isQuickBarEnabled()
+                    && qbPlacement != org.colgram.core.ColgramDesignConfig.QUICK_BAR_HIDDEN;
+            final boolean wantStrip = qbAllowed
+                    && qbPlacement == org.colgram.core.ColgramDesignConfig.QUICK_BAR_UNDER_SEARCH
+                    && !colgramQuickBarUserCollapsed
+                    && !searching
+                    && searchFieldVisible < 0.05f
+                    && alphaByScrollOffset > 0.35f
+                    && actionModeVisible < 0.05f
+                    && getRightSlidingProgress() < 0.05f;
+            if (wantStrip != colgramQuickBarStripVisible) {
+                colgramQuickBarStripVisible = wantStrip;
+                topPanelLayout.setViewVisible(colgramQuickBarView, wantStrip, true);
+            }
+            checkUi_itemQuickBarVisibility();
+        }
+    }
+
+    private void checkUi_itemQuickBarVisibility() {
+        if (colgramQuickBarItem == null) {
+            return;
+        }
+        final int qbPlacement = org.colgram.core.ColgramDesignConfig.getQuickBarPlacement();
+        final boolean qbAllowed = org.colgram.core.ColgramConfig.isQuickBarEnabled()
+                && qbPlacement != org.colgram.core.ColgramDesignConfig.QUICK_BAR_HIDDEN;
+        final float factor0 = qbAllowed && !colgramQuickBarStripVisible ? 1f : 0f;
+        final float factor1 = 1f - animatorSearchVisible.getFloatValue();
+        final float factor2 = 1f - getRightSlidingProgress();
+        final float factor3 = 1f - animatorDoneButtonVisible.getFloatValue();
+        final float factor4 = 1f - Math.max(progressToActionMode, animatorActionModeVisible.getFloatValue());
+        final float factor = factor0 * factor1 * factor2 * factor3 * factor4;
+        FragmentFloatingButton.setAnimatedVisibility(colgramQuickBarItem, factor);
+    }""",
+        """        if (colgramQuickBarView != null && topPanelLayout != null) {
+            final int qbPlacement = org.colgram.core.ColgramDesignConfig.getQuickBarPlacement();
+            final boolean qbAllowed = org.colgram.core.ColgramConfig.isQuickBarEnabled()
+                    && qbPlacement != org.colgram.core.ColgramDesignConfig.QUICK_BAR_HIDDEN;
+            final boolean isDragging = scrollingManually
+                    || (viewPages[0] != null && viewPages[0].listView != null
+                        && viewPages[0].listView.getScrollState() == RecyclerView.SCROLL_STATE_DRAGGING);
+            final boolean suppressed = searching
+                    || searchIsShowed
+                    || searchFieldVisible >= 0.05f
+                    || actionModeVisible >= 0.05f
+                    || animatorDoneButtonVisible.getFloatValue() >= 0.05f
+                    || getRightSlidingProgress() >= 0.05f;
+            if (!isDragging) {
+                if (!colgramQuickBarScrollCollapsed && alphaByScrollOffset < 0.20f) {
+                    colgramQuickBarScrollCollapsed = true;
+                } else if (colgramQuickBarScrollCollapsed && alphaByScrollOffset > 0.85f) {
+                    colgramQuickBarScrollCollapsed = false;
+                }
+            }
+            final ColgramQuickBarMode nextMode;
+            if (!qbAllowed) {
+                nextMode = ColgramQuickBarMode.HIDDEN;
+            } else if (suppressed) {
+                nextMode = ColgramQuickBarMode.SUPPRESSED;
+            } else if (qbPlacement == org.colgram.core.ColgramDesignConfig.QUICK_BAR_UNDER_SEARCH
+                    && !colgramQuickBarUserCollapsed
+                    && !colgramQuickBarScrollCollapsed) {
+                nextMode = ColgramQuickBarMode.EXPANDED_STRIP;
+            } else {
+                nextMode = ColgramQuickBarMode.COLLAPSED_BUTTON;
+            }
+            final boolean wantStrip = nextMode == ColgramQuickBarMode.EXPANDED_STRIP;
+            final boolean wantButton = nextMode == ColgramQuickBarMode.COLLAPSED_BUTTON;
+            if (wantStrip != colgramQuickBarStripVisible && (!isDragging || suppressed || !qbAllowed)) {
+                final boolean animateStrip = !suppressed;
+                colgramQuickBarStripVisible = wantStrip;
+                topPanelLayout.setViewVisible(colgramQuickBarView, wantStrip, animateStrip);
+                if (wantStrip && animateStrip) {
+                    colgramQuickBarView.playExpandMicroStagger();
+                }
+            }
+            colgramQuickBarMode = nextMode;
+            animatorQuickBarButtonVisible.setValue(wantButton, !suppressed);
+            checkUi_itemQuickBarVisibility();
+        }
+    }
+
+    private void checkUi_itemQuickBarVisibility() {
+        if (colgramQuickBarItem == null) {
+            return;
+        }
+        final float factor0 = animatorQuickBarButtonVisible.getFloatValue();
+        final float factor1 = 1f - animatorSearchVisible.getFloatValue();
+        final float factor2 = 1f - getRightSlidingProgress();
+        final float factor3 = 1f - animatorDoneButtonVisible.getFloatValue();
+        final float factor4 = 1f - Math.max(progressToActionMode, animatorActionModeVisible.getFloatValue());
+        final float factor = factor0 * factor1 * factor2 * factor3 * factor4;
+        FragmentFloatingButton.setAnimatedVisibility(colgramQuickBarItem, factor);
+    }
+
+    private void checkUi_itemColgramProxyVisibility() {
+        if (colgramProxyItem == null) {
+            return;
+        }
+        final float factor0 = org.colgram.core.ColgramDesignConfig.isShowHeaderShield() ? 1f : 0f;
+        final float factor1 = 1f - animatorSearchVisible.getFloatValue();
+        final float factor2 = 1f - getRightSlidingProgress();
+        final float factor3 = 1f - animatorDoneButtonVisible.getFloatValue();
+        final float factor4 = 1f - Math.max(progressToActionMode, animatorActionModeVisible.getFloatValue());
+        FragmentFloatingButton.setAnimatedVisibility(colgramProxyItem, factor0 * factor1 * factor2 * factor3 * factor4);
+    }
+
+    private void colgramDismissActivePopups() {
+        if (colgramActivePopup != null) {
+            try {
+                colgramActivePopup.dismiss();
+            } catch (Throwable ignored) {}
+            colgramActivePopup = null;
+        }
+        if (colgramQuickBarView != null) {
+            colgramQuickBarView.dismissActivePopup();
+        }
+    }
+
+    private void colgramSuppressQuickBarForSearch() {
+        colgramDismissActivePopups();
+        if (colgramQuickBarView != null && topPanelLayout != null) {
+            colgramQuickBarMode = ColgramQuickBarMode.SUPPRESSED;
+            if (colgramQuickBarStripVisible) {
+                colgramQuickBarStripVisible = false;
+                topPanelLayout.setViewVisible(colgramQuickBarView, false, false);
+            }
+            animatorQuickBarButtonVisible.setValue(false, false);
+            checkUi_itemQuickBarVisibility();
+        }
+        checkUi_itemColgramProxyVisibility();
+    }
+
+    private void colgramRestoreQuickBarAfterSearchCollapse() {
+        if (colgramQuickBarView != null && topPanelLayout != null) {
+            final int qbPlacement = org.colgram.core.ColgramDesignConfig.getQuickBarPlacement();
+            final boolean qbAllowed = org.colgram.core.ColgramConfig.isQuickBarEnabled()
+                    && qbPlacement != org.colgram.core.ColgramDesignConfig.QUICK_BAR_HIDDEN;
+            final int maxScrollWithoutSearch = getMaxScrollYOffsetWithoutSearch();
+            final float alphaByScrollOffset = 1f - MathUtils.clamp((-scrollYOffset - maxScrollWithoutSearch) / dp(SEARCH_FIELD_HEIGHT), 0, 1);
+            if (alphaByScrollOffset > 0.85f) {
+                colgramQuickBarScrollCollapsed = false;
+                if (qbAllowed && qbPlacement == org.colgram.core.ColgramDesignConfig.QUICK_BAR_UNDER_SEARCH
+                        && !colgramQuickBarUserCollapsed
+                        && animatorDoneButtonVisible.getFloatValue() < 0.05f
+                        && getRightSlidingProgress() < 0.05f) {
+                    colgramQuickBarMode = ColgramQuickBarMode.EXPANDED_STRIP;
+                    if (!colgramQuickBarStripVisible) {
+                        colgramQuickBarStripVisible = true;
+                        topPanelLayout.setViewVisible(colgramQuickBarView, true, false);
+                    }
+                    animatorQuickBarButtonVisible.setValue(false, false);
+                }
+            }
+            checkUi_searchFieldVisibility();
+        }
+        checkUi_itemColgramProxyVisibility();
+    }
+
+    private void colgramOpenForwardFolderSheet(MessagesController.DialogFilter preselected) {
+        if (isFinishing() || getParentActivity() == null) {
+            return;
+        }
+        ColgramForwardFolderSheet.show(this, currentAccount, null, preselected, new ColgramForwardFolderSheet.FolderActionCallback() {
+            @Override
+            public void onSelectDialogs(ArrayList<Long> dialogIds) {
+                if (dialogIds == null || dialogIds.isEmpty()) {
+                    return;
+                }
+                for (int i = 0; i < dialogIds.size(); i++) {
+                    Long did = dialogIds.get(i);
+                    if (did != null && !selectedDialogs.contains(did)) {
+                        selectedDialogs.add(did);
+                    }
+                }
+                updateSelectedCount();
+                for (int p = 0; p < viewPages.length; p++) {
+                    if (viewPages[p] != null && viewPages[p].dialogsAdapter != null) {
+                        viewPages[p].dialogsAdapter.notifyDataSetChanged();
+                    }
+                }
+                if (searchViewPager != null && searchViewPager.dialogsSearchAdapter != null) {
+                    searchViewPager.dialogsSearchAdapter.notifyDataSetChanged();
+                }
+            }
+
+            @Override
+            public void onForwardNow(ArrayList<Long> dialogIds) {
+                if (dialogIds == null || dialogIds.isEmpty()) {
+                    return;
+                }
+                selectedDialogs.clear();
+                selectedDialogs.addAll(dialogIds);
+                updateSelectedCount();
+                if (delegate != null) {
+                    ArrayList<MessagesStorage.TopicKey> topicKeys = new ArrayList<>(dialogIds.size());
+                    for (int i = 0; i < dialogIds.size(); i++) {
+                        Long did = dialogIds.get(i);
+                        if (did != null) {
+                            topicKeys.add(MessagesStorage.TopicKey.of(did, 0));
+                        }
+                    }
+                    if (!topicKeys.isEmpty()) {
+                        CharSequence comment = commentView != null ? commentView.getFieldText() : null;
+                        delegate.didSelectDialogs(DialogsActivity.this, topicKeys, comment, false, notify, scheduleDate, scheduleRepeatPeriod, null);
+                    }
+                }
+            }
+        });
+    }""",
+        "DialogsActivity QuickBar state machine, proxy visibility gate, and forward folder sheet helper",
+        marker="private void checkUi_itemColgramProxyVisibility()",
+    )
+    _apply_eol_patch(
+        dialogs_path,
+        """        checkUi_itemSearchVisibility();
+        checkUi_itemQuickBarVisibility();
+    }""",
+        """        checkUi_itemSearchVisibility();
+        checkUi_itemQuickBarVisibility();
+        checkUi_itemColgramProxyVisibility();
+    }""",
+        "DialogsActivity.checkUi_menuItems include checkUi_itemColgramProxyVisibility",
+        marker="checkUi_itemQuickBarVisibility();\n        checkUi_itemColgramProxyVisibility();",
+    )
+    print(" [+] Applied CG27 DialogsActivity UI/QuickBar/Search/Forward-Folder patches")
+
+
 def strip_settings_activity_list_animation(repo_path):
     """Strip legacy ColgramMenuChrome.attachDynamicListAnimations(listView) from SettingsActivity (both consolidated & fresh)."""
     sa_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "SettingsActivity.java")
@@ -19332,6 +20005,7 @@ def main():
     from cg24_notifications_patches import apply as inject_cg24_notifications_patches
     inject_cg24_notifications_patches(target_repo, patch_file, _patch_file_eol)
     inject_cg24_theme_contrast_patches(target_repo)
+    inject_cg27_dialogs_ui_patches(target_repo)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

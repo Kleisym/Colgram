@@ -100,9 +100,31 @@ public final class ColgramDesignConfig {
 
     public static synchronized void init(Context context) {
         if (context == null || prefs != null) return;
-        SharedPreferences p = context.getApplicationContext()
+        Context app = context.getApplicationContext();
+        SharedPreferences p = (app != null ? app : context)
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         prefs = p;
+        loadFromPrefs(p);
+    }
+
+    /** Reloads all Design Studio values from SharedPreferences on disk and bumps revision. */
+    public static synchronized void reloadFromDisk(Context context) {
+        SharedPreferences p;
+        if (context != null) {
+            Context app = context.getApplicationContext();
+            p = (app != null ? app : context)
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs = p;
+        } else {
+            p = prefs;
+        }
+        if (p != null) {
+            loadFromPrefs(p);
+        }
+    }
+
+    private static void loadFromPrefs(SharedPreferences p) {
+        if (p == null) return;
         accentColor = p.getInt(KEY_ACCENT_COLOR, 0);
         surfacePreset = clamp(p.getInt(KEY_SURFACE_PRESET, SURFACE_AUTO), SURFACE_AUTO, SURFACE_CUSTOM_HEX);
         customSurfaceColor = p.getInt(KEY_CUSTOM_SURFACE_COLOR, 0xFF0E111A);

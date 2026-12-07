@@ -172,7 +172,9 @@ class Cg20BottomBarContractsTest(unittest.TestCase):
         self.assertNotIn("unlimitedMemoryRow", csa)
         self.assertIn("bottomBarRow", csa)
         self.assertIn("Нижняя панель и вкладки", csa)
-        self.assertIn("ColgramBottomBarConfig.invalidateCache()", csa)
+        self.assertIn("ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(", csa)
+        ash = _read(TEMPLATES / "ColgramAccountSwitcherHelper.java")
+        self.assertIn("ColgramBottomBarConfig.invalidateCache()", ash)
         self.assertIn("ColgramMenuChrome.styleActionBar(actionBar);", _extract_method(csa, "public ArrayList<ThemeDescription> getThemeDescriptions()"))
         rows_block = csa[csa.index("int[] rowsToUpdate = {") : csa.index("};", csa.index("int[] rowsToUpdate = {")) + 2]
         self.assertNotIn("liveTelemetryRow", rows_block)
@@ -249,7 +251,21 @@ class Cg20BottomBarContractsTest(unittest.TestCase):
         # Synthetic pristine upstream (12.10.6 without 010 bottom dock)
         pristine_mta = """package org.telegram.ui;
 public class MainTabsActivity extends ViewPagerActivity {
-    public static final int TABS_COUNT = 5;
+    public static final int TABS_COUNT = 4;
+    private static final int POSITION_CHATS = 0;
+    private static final int POSITION_CONTACTS = 1;
+    private static final int POSITION_CALLS_OR_SETTINGS = 2;
+    private static final int POSITION_PROFILE = 3;
+
+    private static final int INDEX_CHATS = 0;
+    private static final int INDEX_CONTACTS = 1;
+    private static final int INDEX_SETTINGS = 2;
+    private static final int INDEX_CALLS = 3;
+    private static final int INDEX_PROFILE = 4;
+
+    private static int indexToPosition(int index) {
+        return index > 2 ? index - 1 : index;
+    }
     private FrameLayout tabsViewWrapper;
     private MainTabsLayout tabsView;
     private BlurredBackgroundDrawable tabsViewBackground;
@@ -274,7 +290,12 @@ public class MainTabsActivity extends ViewPagerActivity {
                 selectTab(position, true);
                 viewPager.scrollToPosition(position);
             });
+            tabsView.addView(tabs[index]);
+            tabsView.setViewVisible(view, true, false);
         }
+        checkUi_callTabVisible(getUserConfig().showCallsTab, false);
+
+        selectTab(viewPager.getCurrentPosition(), false);
         iBlur3FactoryGlass.setLiquidGlassEffectAllowed(LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS));
         tabsView.setBackground(tabsViewBackground);
 
@@ -282,6 +303,22 @@ public class MainTabsActivity extends ViewPagerActivity {
         updateLayoutWrapper = new UpdateLayoutWrapper(context);
         contentView.addView(updateLayoutWrapper, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM));
         return contentView;
+    }
+    public boolean openCallsSelector(View anchor) {
+        if (getUserConfig().showCallsTab) {
+            o.add(R.drawable.msg_archive_hide, getString(R.string.HideCallTab), () -> {
+                getUserConfig().setShowCallsTab(false);
+                checkUi_callTabVisible(false, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+            });
+        } else {
+            o.add(R.drawable.menu_add_tab_24, getString(R.string.GroupCallShowInMainTabs), () -> {
+                getUserConfig().setShowCallsTab(true);
+                checkUi_callTabVisible(true, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+            });
+        }
+        return true;
     }
     @Override
     public void onResume() {
@@ -343,6 +380,16 @@ public class MainTabsActivity extends ViewPagerActivity {
     protected BaseFragment createBaseFragmentAt(int position) {
         if (position == POSITION_CONTACTS) {
             return null;
+        } else if (position == POSITION_CALLS_OR_SETTINGS) {
+            if (getUserConfig().showCallsTab) {
+                Bundle args = new Bundle();
+                args.putBoolean("needFinishFragment", false);
+                args.putBoolean("hasMainTabs", true);
+                return new CallLogActivity(args);
+            }
+            Bundle args = new Bundle();
+            args.putBoolean("hasMainTabs", true);
+            return new SettingsActivity(args);
         }
         return null;
     }
@@ -434,6 +481,10 @@ public class MainTabsActivity extends ViewPagerActivity {
             p1_text = mta_path.read_text(encoding="utf-8")
             self.assertIn("colgramBarController.attach(", p1_text)
             self.assertIn("colgramBarController.updateTabsPosition(factor);", p1_text)
+            self.assertIn("public static final int TABS_COUNT = 6;", p1_text)
+            self.assertIn("private static final int POSITION_SETTINGS = 3;", p1_text)
+            self.assertIn("private static final int POSITION_CALLS = 4;", p1_text)
+            self.assertNotIn("POSITION_CALLS_OR_SETTINGS", p1_text)
 
             misses_p2: list[str] = []
             rewrites_p2: list[str] = []

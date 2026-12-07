@@ -158,6 +158,43 @@ public final class ColgramNotificationPrefs {
         }
     }
 
+    /** Cross-track contract: forces reload of all cached notification preferences from disk after restore. */
+    public static void reloadFromDisk(Context context) {
+        synchronized (ColgramNotificationPrefs.class) {
+            SharedPreferences sp = prefs;
+            if (context != null) {
+                Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+                sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            }
+            if (sp != null) {
+                loadAll(sp);
+                prefs = sp;
+                if (prefChangeListener == null) {
+                    prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
+                        if (p == null) return;
+                        if (key == null) {
+                            loadAll(p);
+                        } else {
+                            updateKey(p, key);
+                        }
+                    };
+                }
+                try {
+                    sp.registerOnSharedPreferenceChangeListener(
+                            (SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    public static void initForTest(SharedPreferences sp) {
+        if (sp == null) return;
+        synchronized (ColgramNotificationPrefs.class) {
+            loadAll(sp);
+            prefs = sp;
+        }
+    }
+
     private static void loadAll(SharedPreferences p) {
         if (p == null) return;
         masterEnabled = p.getBoolean(KEY_MASTER_ENABLED, false);

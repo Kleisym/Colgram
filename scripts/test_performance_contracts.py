@@ -210,11 +210,11 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
         self.assertIn("TLRPC.TL_inputPhotoFileLocation", update_params)
         self.assertIn("!allowDisordererFileSave", update_params)
         self.assertIn("totalBytesCount < 256 * 1024", update_params)
-        self.assertIn("downloadChunkSize = isSmallOrThumbOrAvatar ? (totalBytesCount >= 1024 * 128 ? 1024 * 64 : 1024 * 32) : 1024 * 128;", update_params)
+        self.assertIn("totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64", update_params)
         self.assertIn("downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;", update_params)
-        self.assertIn("maxDownloadRequests = 4;", update_params)
-        self.assertIn("maxDownloadRequestsBig = 4;", update_params)
-        self.assertIn("maxDownloadRequestsAnimation = 4;", update_params)
+        self.assertIn("maxDownloadRequests = 8;", update_params)
+        self.assertIn("maxDownloadRequestsBig = 8;", update_params)
+        self.assertIn("maxDownloadRequestsAnimation = 8;", update_params)
         self.assertNotIn("maxDownloadRequests = boost ? 6 : 8;", update_params)
         # Prebuilt libtmessages.49.so uses DOWNLOAD_CONNECTIONS_COUNT == 2
         self.assertNotIn("waitingDownloadSize = new int[4]", flo)
@@ -239,8 +239,8 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
         self.assertIn("return FileLoader.PRIORITY_HIGH;", get_prio)
 
         fpq = read_text(MSG / "FileLoaderPriorityQueue.java")
-        self.assertIn("type == TYPE_LARGE ? 3 : 6", fpq)
-        self.assertIn("isDownloadSpeedBoostEnabled() ? 8 : 20", fpq)
+        self.assertIn("type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16)", fpq)
+        self.assertIn("? (type == TYPE_SMALL ? 0 : 8)", fpq)
 
     def test_image_loader_parallel_decode_and_http_concurrency(self):
         il = read_text(MSG / "ImageLoader.java")

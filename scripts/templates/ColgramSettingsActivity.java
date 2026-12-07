@@ -225,6 +225,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int pluginsRow;
     private int antiSpamRow;
     private int colemailerBroadcastRow;
+    private int colemailerCommandsRow;
     private int antiPingBigGroupsRow;
     private int collapseSpamPingsRow;
     private int autoClearMentionsRow;
@@ -370,6 +371,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         pluginsRow = rowCount++;
         antiSpamRow = rowCount++;
         colemailerBroadcastRow = rowCount++;
+        colemailerCommandsRow = rowCount++;
         antiPingBigGroupsRow = rowCount++;
         collapseSpamPingsRow = rowCount++;
         autoClearMentionsRow = rowCount++;
@@ -486,6 +488,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                 return;
             } else if (position == colemailerBroadcastRow) {
                 presentFragment(new ColgramBroadcastActivity());
+                return;
+            } else if (position == colemailerCommandsRow) {
+                boolean val = !ColgramConfig.isColemailerCommandsEnabled();
+                ColgramConfig.setColemailerCommandsEnabled(val);
+                if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
                 return;
             } else if (position == autoReplyRow) {
                 presentFragment(new ColgramAutoReplyActivity());
@@ -1007,33 +1014,41 @@ public class ColgramSettingsActivity extends BaseFragment {
         android.app.Activity act = getParentActivity();
         if (isFinishing() || act == null || act.isFinishing() || act.isDestroyed() || getVisibleDialog() != null) return;
         final Context appCtx = act.getApplicationContext();
-        final java.io.File backupFile = new java.io.File(ColgramStorageSandbox.getRootPath(appCtx), "colgram_settings_backup.json");
-        java.util.List<ColgramUiKit.ChoiceItem> items = new java.util.ArrayList<>(9);
+        final java.io.File backupFile = new java.io.File(ColgramStorageSandbox.getRootPath(appCtx), "colgram_settings_backup.colgram-settings");
+        java.util.List<ColgramUiKit.ChoiceItem> items = new java.util.ArrayList<>(11);
+        items.add(ColgramUiKit.ChoiceItem.of("Экспорт всех настроек (.colgram-settings)", "Дизайн, панель, приватность, ИИ, папки · без секретов", R.drawable.msg_forward));
+        items.add(ColgramUiKit.ChoiceItem.of("Импорт настроек (.colgram-settings)", "Перенос всех настроек Colgram на новое устройство", R.drawable.msg_download));
         items.add(ColgramUiKit.ChoiceItem.of("Сохранить ВСЕ аккаунты и данные в Documents/ColgramBackup", "AES-256 · портативный сейф", R.drawable.msg_archive));
         items.add(ColgramUiKit.ChoiceItem.of("Восстановить ВСЕ аккаунты и данные из файла (.cgb)", "Импорт через SAF", R.drawable.msg_download));
-        items.add(ColgramUiKit.ChoiceItem.of("Перенести на другой телефон (экспорт .cgb с паролем)", "Зашифрованный перенос", R.drawable.msg_forward));
-        items.add(ColgramUiKit.ChoiceItem.of("Экспорт настроек в файл: " + backupFile.getName(), null, R.drawable.msg_view_file));
-        items.add(ColgramUiKit.ChoiceItem.of("Импорт настроек из файла: " + backupFile.getName(), null, R.drawable.msg_view_file));
-        items.add(ColgramUiKit.ChoiceItem.of("Копировать JSON в буфер обмена", null, R.drawable.msg_copy));
-        items.add(ColgramUiKit.ChoiceItem.of("Восстановить JSON из буфера обмена", null, R.drawable.msg_edit));
+        items.add(ColgramUiKit.ChoiceItem.of("Перенести на другой телефон (экспорт .cgb с паролем)", "Зашифрованный перенос аккаунтов", R.drawable.msg_forward));
+        items.add(ColgramUiKit.ChoiceItem.of("Экспорт настроек в локальный файл: " + backupFile.getName(), null, R.drawable.msg_view_file));
+        items.add(ColgramUiKit.ChoiceItem.of("Импорт настроек из локального файла: " + backupFile.getName(), null, R.drawable.msg_view_file));
+        items.add(ColgramUiKit.ChoiceItem.of("Копировать JSON настроек в буфер обмена", null, R.drawable.msg_copy));
+        items.add(ColgramUiKit.ChoiceItem.of("Восстановить JSON настроек из буфера обмена", null, R.drawable.msg_edit));
         items.add(ColgramUiKit.ChoiceItem.of("Зашифрованный экспорт настроек в буфер (AES-256)", null, R.drawable.msg_secret));
         items.add(ColgramUiKit.ChoiceItem.of("Импорт зашифрованного бэкапа из буфера", null, R.drawable.msg_secret));
         ColgramUiKit.showChoiceSheet(
                 act,
                 resourceProvider,
                 R.drawable.msg_archive,
-                "Бэкап аккаунтов и настроек (AES-256)",
-                "Выберите способ сохранения или восстановления",
+                "Экспорт и бэкап настроек Colgram",
+                "Формат .colgram-settings переносит все настройки без токенов и аккаунтов",
                 items,
                 which -> {
                     try {
                         if (which == 0) {
-                            promptDocumentsBackupPassphrase(act, appCtx);
+                            showSettingsExportOptionsSheet(act);
                         } else if (which == 1) {
-                            ColgramAccountSwitcherHelper.launchPersistentBackupRestore(act);
+                            ColgramAccountSwitcherHelper.launchSettingsImport(act, () -> {
+                                if (!isFinishing()) refreshSettings();
+                            });
                         } else if (which == 2) {
-                            promptPortableVaultPassphrase(act);
+                            promptDocumentsBackupPassphrase(act, appCtx);
                         } else if (which == 3) {
+                            ColgramAccountSwitcherHelper.launchPersistentBackupRestore(act);
+                        } else if (which == 4) {
+                            promptPortableVaultPassphrase(act);
+                        } else if (which == 5) {
                             warpOperations.execute(() -> {
                                 try {
                                     java.io.File written = ColgramSettingsBackup.exportToFile(appCtx, backupFile);
@@ -1044,16 +1059,19 @@ public class ColgramSettingsActivity extends BaseFragment {
                                             "Ошибка: " + error.getMessage(), true));
                                 }
                             });
-                        } else if (which == 4) {
+                        } else if (which == 6) {
                             warpOperations.execute(() -> {
                                 try {
-                                    if (!backupFile.exists()) {
+                                    java.io.File src = backupFile.exists()
+                                            ? backupFile
+                                            : new java.io.File(ColgramStorageSandbox.getRootPath(appCtx), "colgram_settings_backup.json");
+                                    if (!src.exists()) {
                                         uiHandler.post(() -> ColgramUiKit.showNotice(this, R.drawable.msg_info,
                                                 "Файл не найден: " + backupFile.getAbsolutePath(), true));
                                         return;
                                     }
-                                    int restored = ColgramSettingsBackup.importFromFile(appCtx, backupFile);
-                                    ColgramBottomBarConfig.invalidateCache();
+                                    int restored = ColgramSettingsBackup.importFromFile(appCtx, src);
+                                    ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(appCtx);
                                     uiHandler.post(() -> {
                                         if (!isFinishing()) refreshSettings();
                                         ColgramUiKit.showNotice(this, R.drawable.msg_archive,
@@ -1064,11 +1082,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                                             "Ошибка: " + error.getMessage(), true));
                                 }
                             });
-                        } else if (which == 5) {
+                        } else if (which == 7) {
                             String json = ColgramSettingsBackup.exportToJson(appCtx);
                             AndroidUtilities.addToClipboard(json);
-                            ColgramUiKit.showNotice(this, R.drawable.msg_copy, "JSON бэкап скопирован", false);
-                        } else if (which == 6) {
+                            ColgramUiKit.showNotice(this, R.drawable.msg_copy, "JSON бэкап (.colgram-settings v2) скопирован", false);
+                        } else if (which == 8) {
                             ClipboardManager cm = (ClipboardManager) appCtx.getSystemService(Context.CLIPBOARD_SERVICE);
                             ClipData clip = cm != null ? cm.getPrimaryClip() : null;
                             CharSequence raw = (clip != null && clip.getItemCount() > 0) ? clip.getItemAt(0).coerceToText(appCtx) : null;
@@ -1077,12 +1095,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 return;
                             }
                             int restored = ColgramSettingsBackup.importFromJson(appCtx, raw.toString());
-                            ColgramBottomBarConfig.invalidateCache();
+                            ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(appCtx);
                             refreshSettings();
                             ColgramUiKit.showNotice(this, R.drawable.msg_archive, "Импортировано настроек: " + restored, false);
-                        } else if (which == 7) {
+                        } else if (which == 9) {
                             promptBackupPassphrase(act, true, null);
-                        } else if (which == 8) {
+                        } else if (which == 10) {
                             ClipboardManager cm = (ClipboardManager) appCtx.getSystemService(Context.CLIPBOARD_SERVICE);
                             ClipData clip = cm != null ? cm.getPrimaryClip() : null;
                             CharSequence raw = (clip != null && clip.getItemCount() > 0) ? clip.getItemAt(0).coerceToText(appCtx) : null;
@@ -1096,6 +1114,28 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramUiKit.showNotice(this, R.drawable.msg_info, "Ошибка: " + error.getMessage(), true);
                     }
                 }
+        );
+    }
+
+    private void showSettingsExportOptionsSheet(android.app.Activity act) {
+        if (isFinishing() || act == null || act.isFinishing() || act.isDestroyed()) return;
+        java.util.List<ColgramUiKit.ChoiceItem> opts = new java.util.ArrayList<>(2);
+        opts.add(ColgramUiKit.ChoiceItem.of(
+                "Стандартный экспорт (.colgram-settings)",
+                "Все 11 разделов настроек без VPN-подписки, прокси и секретов",
+                R.drawable.msg_check_s));
+        opts.add(ColgramUiKit.ChoiceItem.of(
+                "Включить подписку VPN и ручные прокси",
+                "Добавляет ссылку подписки, ручные прокси и MASQUE edge (без приватных ключей)",
+                R.drawable.msg_link));
+        ColgramUiKit.showChoiceSheet(
+                act,
+                resourceProvider,
+                R.drawable.msg_forward,
+                "Экспорт настроек (.colgram-settings)",
+                "Токены ботов, API-ключи и локальные пути автоматически исключаются",
+                opts,
+                idx -> ColgramAccountSwitcherHelper.launchSettingsExport(act, idx == 1)
         );
     }
 
@@ -1210,7 +1250,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 });
                             } else {
                                 int n = ColgramSettingsBackup.importAuto(appCtx, clipboardPayload, chars);
-                                ColgramBottomBarConfig.invalidateCache();
+                                ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(appCtx);
                                 uiHandler.post(() -> {
                                     if (!isFinishing()) refreshSettings();
                                     ColgramUiKit.showNotice(this, R.drawable.msg_archive,
@@ -2008,7 +2048,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
                    position == sandboxStorageRow || position == sandboxFilesRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == menuEffectsRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
                    position == defenderRow || position == botRealtimeRow || position == botTestRow || position == postButtonsRow || position == pluginsRow ||
-                   position == antiSpamRow || position == colemailerBroadcastRow || position == autoReplyRow || position == tempMailRow || position == versionsRow ||
+                   position == antiSpamRow || position == colemailerBroadcastRow || position == colemailerCommandsRow || position == autoReplyRow || position == tempMailRow || position == versionsRow ||
                    position == cloudflareWarpRow || position == subscriptionRow || position == directConnectionRow
                    || position == publicProxyRow || position == subscriptionNodeRow || position == callsRow || position == browserRow
                    || position == dataSettingsRow || position == dataSaverModeRow || position == cacheSettingsRow
@@ -2175,17 +2215,23 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndValueAndCheck("Щит от вредоносных и тяжёлых APK",
                                 "Предупреждает при загрузке APK / архивов и опасных вложений",
                                 ColgramShieldConfig.isMalwareDownloadShieldEnabled(), true, false);
+                    } else if (position == colemailerCommandsRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_bot);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Команды ColeMailer (!инструкция)",
+                                "Обрабатывает исходящие команды !инструкция / !рассылка в чатах",
+                                ColgramConfig.isColemailerCommandsEnabled(), true, true);
                     } else if (position == antiPingBigGroupsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_block);
                         checkCell.setColgramWrapTitle(true);
-                        checkCell.setTextAndValueAndCheck("Анти-пинг незнакомцев в больших группах",
-                                "Отключает уведомления об @упоминаниях от незнакомцев",
+                        checkCell.setTextAndValueAndCheck("Анти-пинг в группах (без звука и @)",
+                                "Глушит звук и значок @ на спам-пингах, текст остаётся читаемым",
                                 ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled(), true, true);
                     } else if (position == collapseSpamPingsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_clear);
                         checkCell.setColgramWrapTitle(true);
-                        checkCell.setTextAndValueAndCheck("Сворачивать спам-пинги и простыни в чатах",
-                                "Авто-сворачивание длинных спам-сообщений с @упоминаниями",
+                        checkCell.setTextAndValueAndCheck("Скрывать текст пинг-сообщений",
+                                "Сворачивает текст длинных спам-пингов (по умолчанию выключено)",
                                 ColgramShieldConfig.isCollapseSpamPingsEnabled(), true, true);
                     } else if (position == autoClearMentionsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_check_s);

@@ -54,7 +54,8 @@ public final class ColgramCg24SyncAuthTest {
         // Works cleanly even when prefs == null (pre-init calls never dropped)
         check(!ColgramConfig.isAlwaysOnlineEnabled(), "Always Online default false");
         check(!ColgramConfig.isContactSyncOptInEnabled(), "Contact sync opt-in default false");
-        check(!ColgramConfig.isColemailerCommandsEnabled(), "Colemailer commands default false");
+        check(ColgramConfig.isColemailerCommandsEnabled(), "Colemailer commands default true");
+        check(!ColgramConfig.isBroadcasterEnabled(), "Colemailer broadcaster default false");
         check(ColgramConfig.isDefenderBackgroundHealEnabled(), "Defender BG heal default true");
 
         ColgramConfig.setGhostReadEnabled(true);

@@ -142,7 +142,7 @@ public class ColgramConfig {
     private static volatile boolean maxAnonPrevConfirmLinksMem = false;
     private static volatile boolean bypassFlagSecureEnabled = true;
     private static volatile boolean contactSyncOptInEnabled = false;
-    private static volatile boolean colemailerCommandsEnabled = false;
+    private static volatile boolean colemailerCommandsEnabled = true;
     private static volatile boolean defenderBackgroundHealEnabled = true;
     private static volatile boolean autoHidePhoneEnabled = false;
     private static volatile boolean sandboxStorageEnabled = true;
@@ -275,6 +275,19 @@ public class ColgramConfig {
             ColgramMasqueNative.setProbeContext(probeCtx);
             ColgramDesignConfig.init(probeCtx);
         }
+    }
+
+    /** Re-runs migrations and refreshes in-memory caches after external disk restoration. */
+    public static void reloadFromDisk(Context context) {
+        if (context != null) {
+            Context appCtx = context.getApplicationContext();
+            if (appCtx == null) appCtx = context;
+            synchronized (INIT_LOCK) {
+                appContextRef = appCtx;
+                prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            }
+        }
+        reloadFromDisk();
     }
 
     /** Re-runs migrations and refreshes in-memory caches after external disk restoration. */
@@ -465,7 +478,7 @@ public class ColgramConfig {
             confirmCallsEnabled = false;
             confirmLinksEnabled = false;
             contactSyncOptInEnabled = false;
-            colemailerCommandsEnabled = false;
+            colemailerCommandsEnabled = true;
             defenderBackgroundHealEnabled = true;
             keepDeletedMutedDmCache.clear();
             botTokenPrefill = DEFAULT_BOT_TOKEN;
@@ -502,7 +515,7 @@ public class ColgramConfig {
         observedLastSeenEnabled = p.getBoolean(KEY_OBSERVED_LAST_SEEN, true);
         bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true);
         contactSyncOptInEnabled = p.getBoolean(KEY_CONTACT_SYNC_OPT_IN, false);
-        colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, false);
+        colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, true);
         defenderBackgroundHealEnabled = p.getBoolean(KEY_DEFENDER_BG_HEAL, true);
         autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false);
         sandboxStorageEnabled = p.getBoolean(KEY_SANDBOX_STORAGE_ENABLED, true);
@@ -635,7 +648,7 @@ public class ColgramConfig {
                 observedLastSeenEnabled = p.getBoolean(KEY_OBSERVED_LAST_SEEN, true);
                 break;
             case KEY_CONTACT_SYNC_OPT_IN: contactSyncOptInEnabled = p.getBoolean(KEY_CONTACT_SYNC_OPT_IN, false); break;
-            case KEY_COLEMAILER_COMMANDS: colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, false); break;
+            case KEY_COLEMAILER_COMMANDS: colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, true); break;
             case KEY_DEFENDER_BG_HEAL: defenderBackgroundHealEnabled = p.getBoolean(KEY_DEFENDER_BG_HEAL, true); break;
             case KEY_BYPASS_FLAG_SECURE: bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true); break;
             case KEY_AUTO_HIDE_PHONE: autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false); break;
@@ -924,8 +937,8 @@ public class ColgramConfig {
     }
 
     public static void setEditHistoryEnabled(boolean enabled) {
+        editHistoryEnabled = enabled;
         if (prefs != null) {
-            editHistoryEnabled = enabled;
             prefs.edit().putBoolean(KEY_EDIT_HISTORY_ENABLED, enabled).apply();
         }
     }
@@ -940,8 +953,8 @@ public class ColgramConfig {
     }
 
     public static void setAntiDeleteHighlightEnabled(boolean enabled) {
+        antiDeleteHighlightEnabled = enabled;
         if (prefs != null) {
-            antiDeleteHighlightEnabled = enabled;
             prefs.edit().putBoolean(KEY_ANTI_DELETE_HIGHLIGHT, enabled).apply();
         }
     }
@@ -960,8 +973,8 @@ public class ColgramConfig {
     }
 
     public static void setAntiDeleteWipeEnabled(boolean enabled) {
+        antiDeleteWipeEnabled = enabled;
         if (prefs != null) {
-            antiDeleteWipeEnabled = enabled;
             prefs.edit().putBoolean(KEY_ANTI_DELETE_WIPE, enabled).apply();
         }
     }
@@ -971,8 +984,8 @@ public class ColgramConfig {
     }
 
     public static void setChatWallpaperEnabled(boolean enabled) {
+        chatWallpaperEnabled = enabled;
         if (prefs != null) {
-            chatWallpaperEnabled = enabled;
             prefs.edit().putBoolean(KEY_CHAT_WALLPAPER_ENABLED, enabled).apply();
         }
     }
@@ -982,8 +995,8 @@ public class ColgramConfig {
     }
 
     public static void setPreserveMediaEnabled(boolean enabled) {
+        preserveMediaEnabled = enabled;
         if (prefs != null) {
-            preserveMediaEnabled = enabled;
             prefs.edit().putBoolean(KEY_PRESERVE_MEDIA, enabled).apply();
         }
     }
@@ -1085,8 +1098,8 @@ public class ColgramConfig {
     }
 
     public static void setBypassFlagSecureEnabled(boolean enabled) {
+        bypassFlagSecureEnabled = enabled;
         if (prefs != null) {
-            bypassFlagSecureEnabled = enabled;
             prefs.edit().putBoolean(KEY_BYPASS_FLAG_SECURE, enabled).apply();
         }
     }
@@ -1108,8 +1121,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoHidePhoneEnabled(boolean enabled) {
+        autoHidePhoneEnabled = enabled;
         if (prefs != null) {
-            autoHidePhoneEnabled = enabled;
             prefs.edit().putBoolean(KEY_AUTO_HIDE_PHONE, enabled).apply();
         }
     }
@@ -1120,8 +1133,8 @@ public class ColgramConfig {
     }
 
     public static void setSandboxStorageEnabled(boolean enabled) {
+        sandboxStorageEnabled = enabled;
         if (prefs != null) {
-            sandboxStorageEnabled = enabled;
             prefs.edit().putBoolean(KEY_SANDBOX_STORAGE_ENABLED, enabled).apply();
         }
     }
@@ -1147,8 +1160,8 @@ public class ColgramConfig {
     }
 
     public static void setBuiltinProxyEnabled(boolean enabled) {
+        builtinProxyEnabled = enabled;
         if (prefs != null) {
-            builtinProxyEnabled = enabled;
             prefs.edit().putBoolean(KEY_BUILTIN_PROXY_ENABLED, enabled).apply();
         }
     }
@@ -1158,8 +1171,8 @@ public class ColgramConfig {
     }
 
     public static void setDohEnabled(boolean enabled) {
+        dohEnabled = enabled;
         if (prefs != null) {
-            dohEnabled = enabled;
             prefs.edit().putBoolean(KEY_DOH_ENABLED, enabled).apply();
         }
     }
@@ -1169,8 +1182,8 @@ public class ColgramConfig {
     }
 
     public static void setProxyBrowserEnabled(boolean enabled) {
+        proxyBrowserEnabled = enabled;
         if (prefs != null) {
-            proxyBrowserEnabled = enabled;
             prefs.edit().putBoolean(KEY_PROXY_BROWSER_ENABLED, enabled).apply();
         }
     }
@@ -1196,8 +1209,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoUpdateEnabled(boolean enabled) {
+        autoUpdateEnabled = enabled;
         if (prefs != null) {
-            autoUpdateEnabled = enabled;
             prefs.edit().putBoolean(KEY_AUTO_UPDATE_ENABLED, enabled).apply();
         }
     }
@@ -1221,8 +1234,8 @@ public class ColgramConfig {
     }
 
     public static void setCyberThemeEnabled(boolean enabled) {
+        cyberThemeEnabled = enabled;
         if (prefs != null) {
-            cyberThemeEnabled = enabled;
             prefs.edit().putBoolean(KEY_CYBER_THEME_ENABLED, enabled).apply();
         }
     }
@@ -1242,8 +1255,8 @@ public class ColgramConfig {
     }
 
     public static void setPendingUpstreamTag(String tag) {
+        pendingUpstreamTag = tag;
         if (prefs != null) {
-            pendingUpstreamTag = tag;
             prefs.edit().putString(KEY_PENDING_UPSTREAM_TAG, tag).apply();
         }
     }
@@ -1266,8 +1279,8 @@ public class ColgramConfig {
     }
 
     public static void setMiniAppPipEnabled(boolean enabled) {
+        miniAppPipEnabled = enabled;
         if (prefs != null) {
-            miniAppPipEnabled = enabled;
             prefs.edit().putBoolean(KEY_MINIAPP_PIP_ENABLED, enabled).apply();
         }
     }
@@ -1288,8 +1301,8 @@ public class ColgramConfig {
     }
 
     public static void setMiniAppPipMaxWindows(int max) {
+        miniAppPipMaxWindows = max;
         if (prefs != null) {
-            miniAppPipMaxWindows = max;
             prefs.edit().putInt(KEY_MINIAPP_PIP_MAX, max).apply();
         }
     }
@@ -1311,9 +1324,9 @@ public class ColgramConfig {
     }
 
     public static void setMiniAppPipPosition(int slot, int x, int y) {
+        String val = x + "," + y;
+        miniAppPipPosCache.put(slot, val);
         if (prefs != null) {
-            String val = x + "," + y;
-            miniAppPipPosCache.put(slot, val);
             prefs.edit().putString(KEY_MINIAPP_PIP_POS_PREFIX + slot, val).apply();
         }
     }
@@ -1338,8 +1351,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyEnabled(boolean enabled) {
+        autoReplyEnabled = enabled;
         if (prefs != null) {
-            autoReplyEnabled = enabled;
             prefs.edit().putBoolean(KEY_AUTO_REPLY_ENABLED, enabled).apply();
         }
     }
@@ -1349,8 +1362,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyText(String text) {
+        autoReplyText = text != null ? text : DEFAULT_AUTO_REPLY_TEXT;
         if (prefs != null) {
-            autoReplyText = text != null ? text : DEFAULT_AUTO_REPLY_TEXT;
             prefs.edit().putString(KEY_AUTO_REPLY_TEXT, text).apply();
         }
     }
@@ -1361,8 +1374,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyInGroups(boolean enabled) {
+        autoReplyInGroups = enabled;
         if (prefs != null) {
-            autoReplyInGroups = enabled;
             prefs.edit().putBoolean(KEY_AUTO_REPLY_GROUPS, enabled).apply();
         }
     }
@@ -1373,8 +1386,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyCooldownSec(int seconds) {
+        autoReplyCooldownSec = seconds;
         if (prefs != null) {
-            autoReplyCooldownSec = seconds;
             prefs.edit().putInt(KEY_AUTO_REPLY_COOLDOWN, seconds).apply();
         }
     }
@@ -1384,8 +1397,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyScheduleEnabled(boolean enabled) {
+        autoReplyScheduleEnabled = enabled;
         if (prefs != null) {
-            autoReplyScheduleEnabled = enabled;
             prefs.edit().putBoolean(KEY_AUTO_REPLY_SCHEDULE, enabled).apply();
         }
     }
@@ -1395,8 +1408,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyOnlyWhenAway(boolean enabled) {
+        autoReplyOnlyWhenAway = enabled;
         if (prefs != null) {
-            autoReplyOnlyWhenAway = enabled;
             prefs.edit().putBoolean(KEY_AUTO_REPLY_ONLY_AWAY, enabled).apply();
         }
     }
@@ -1406,8 +1419,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyStartMin(int minutes) {
+        autoReplyStartMin = minutes;
         if (prefs != null) {
-            autoReplyStartMin = minutes;
             prefs.edit().putInt(KEY_AUTO_REPLY_START_MIN, minutes).apply();
         }
     }
@@ -1417,8 +1430,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyEndMin(int minutes) {
+        autoReplyEndMin = minutes;
         if (prefs != null) {
-            autoReplyEndMin = minutes;
             prefs.edit().putInt(KEY_AUTO_REPLY_END_MIN, minutes).apply();
         }
     }
@@ -1428,8 +1441,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyAwayText(String text) {
+        autoReplyAwayText = text != null ? text : DEFAULT_AUTO_REPLY_AWAY_TEXT;
         if (prefs != null) {
-            autoReplyAwayText = text != null ? text : DEFAULT_AUTO_REPLY_AWAY_TEXT;
             prefs.edit().putString(KEY_AUTO_REPLY_AWAY_TEXT, text).apply();
         }
     }
@@ -1439,8 +1452,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyAudience(int mode) {
+        autoReplyAudience = mode;
         if (prefs != null) {
-            autoReplyAudience = mode;
             prefs.edit().putInt(KEY_AUTO_REPLY_AUDIENCE, mode).apply();
         }
     }
@@ -1450,8 +1463,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyToBots(boolean enabled) {
+        autoReplyToBots = enabled;
         if (prefs != null) {
-            autoReplyToBots = enabled;
             prefs.edit().putBoolean(KEY_AUTO_REPLY_BOTS, enabled).apply();
         }
     }
@@ -1461,9 +1474,9 @@ public class ColgramConfig {
     }
 
     public static void setAutoReplyBlacklist(String csv) {
+        String clean = csv == null ? "" : csv;
+        autoReplyBlacklist = clean;
         if (prefs != null) {
-            String clean = csv == null ? "" : csv;
-            autoReplyBlacklist = clean;
             prefs.edit().putString(KEY_AUTO_REPLY_BLACKLIST, clean).apply();
         }
     }
@@ -1475,9 +1488,9 @@ public class ColgramConfig {
     }
 
     public static void setLiveWallpaperStyle(int style) {
+        int clamped = Math.max(0, Math.min(4, style));
+        liveWallpaperStyle = clamped;
         if (prefs != null) {
-            int clamped = Math.max(0, Math.min(4, style));
-            liveWallpaperStyle = clamped;
             prefs.edit()
                     .putInt(KEY_LIVE_WALLPAPER_STYLE, clamped)
                     .putBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, true)
@@ -1492,8 +1505,8 @@ public class ColgramConfig {
     }
 
     public static void setKeywordAlertsEnabled(boolean enabled) {
+        keywordAlertsEnabled = enabled;
         if (prefs != null) {
-            keywordAlertsEnabled = enabled;
             prefs.edit().putBoolean(KEY_KEYWORD_ALERTS, enabled).apply();
         }
     }
@@ -1504,9 +1517,9 @@ public class ColgramConfig {
     }
 
     public static void setKeywordAlertsList(String keywords) {
+        String clean = keywords == null ? "" : keywords;
+        keywordAlertsList = clean;
         if (prefs != null) {
-            String clean = keywords == null ? "" : keywords;
-            keywordAlertsList = clean;
             prefs.edit().putString(KEY_KEYWORD_ALERTS_LIST, clean).apply();
         }
     }
@@ -1530,8 +1543,8 @@ public class ColgramConfig {
     }
 
     public static void setMessageLoggerEnabled(boolean enabled) {
+        messageLoggerEnabled = enabled;
         if (prefs != null) {
-            messageLoggerEnabled = enabled;
             prefs.edit().putBoolean(KEY_MESSAGE_LOGGER, enabled).apply();
         }
     }
@@ -1556,8 +1569,8 @@ public class ColgramConfig {
     }
 
     public static void setWarpEnabled(boolean enabled) {
+        warpEnabled = enabled;
         if (prefs != null) {
-            warpEnabled = enabled;
             prefs.edit().putBoolean(KEY_WARP_ENABLED, enabled).apply();
         }
     }
@@ -1631,8 +1644,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoProxyEnabled(boolean enabled) {
+        autoProxyEnabled = enabled;
         if (prefs != null) {
-            autoProxyEnabled = enabled;
             prefs.edit().putBoolean(KEY_AUTO_PROXY, enabled).apply();
         }
     }
@@ -1643,8 +1656,8 @@ public class ColgramConfig {
     }
 
     public static void setStrictProxySecurityEnabled(boolean enabled) {
+        strictProxySecurityEnabled = enabled;
         if (prefs != null) {
-            strictProxySecurityEnabled = enabled;
             prefs.edit().putBoolean(KEY_STRICT_PROXY_SECURITY, enabled).apply();
         }
     }
@@ -1654,9 +1667,9 @@ public class ColgramConfig {
     }
 
     public static void setBrowserRouteMode(String mode) {
+        String clean = mode == null || mode.trim().isEmpty() ? "LOCAL_DPI" : mode.trim();
+        browserRouteMode = clean;
         if (prefs != null) {
-            String clean = mode == null || mode.trim().isEmpty() ? "LOCAL_DPI" : mode.trim();
-            browserRouteMode = clean;
             prefs.edit().putString(KEY_BROWSER_ROUTE, clean).apply();
         }
     }
@@ -1666,9 +1679,9 @@ public class ColgramConfig {
     }
 
     public static void setBrowserRouteSocks(String socksIdentity) {
+        String clean = socksIdentity == null ? "" : socksIdentity.trim();
+        browserRouteSocks = clean;
         if (prefs != null) {
-            String clean = socksIdentity == null ? "" : socksIdentity.trim();
-            browserRouteSocks = clean;
             prefs.edit().putString(KEY_BROWSER_ROUTE_SOCKS, clean).apply();
         }
     }
@@ -1905,8 +1918,8 @@ public class ColgramConfig {
     }
 
     public static void setSaveOneTimeMediaEnabled(boolean enabled) {
+        saveOneTimeMediaEnabled = enabled;
         if (prefs != null) {
-            saveOneTimeMediaEnabled = enabled;
             prefs.edit().putBoolean(KEY_SAVE_ONETIME_MEDIA, enabled).apply();
         }
     }
@@ -1916,8 +1929,8 @@ public class ColgramConfig {
     }
 
     public static void setHideScreenshotNotifyEnabled(boolean enabled) {
+        hideScreenshotNotifyEnabled = enabled;
         if (prefs != null) {
-            hideScreenshotNotifyEnabled = enabled;
             prefs.edit().putBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, enabled).apply();
         }
     }
@@ -1938,8 +1951,8 @@ public class ColgramConfig {
     }
 
     public static void setForwardNoQuoteEnabled(boolean enabled) {
+        forwardNoQuoteEnabled = enabled;
         if (prefs != null) {
-            forwardNoQuoteEnabled = enabled;
             prefs.edit().putBoolean(KEY_FORWARD_NO_QUOTE, enabled).apply();
         }
     }
@@ -1949,8 +1962,8 @@ public class ColgramConfig {
     }
 
     public static void setHidePhoneLocalEnabled(boolean enabled) {
+        hidePhoneLocalEnabled = enabled;
         if (prefs != null) {
-            hidePhoneLocalEnabled = enabled;
             prefs.edit().putBoolean(KEY_HIDE_PHONE_LOCAL, enabled).apply();
         }
     }
@@ -1960,8 +1973,8 @@ public class ColgramConfig {
     }
 
     public static void setAntiDeleteSelfEnabled(boolean enabled) {
+        antiDeleteSelfEnabled = enabled;
         if (prefs != null) {
-            antiDeleteSelfEnabled = enabled;
             prefs.edit().putBoolean(KEY_ANTI_DELETE_SELF, enabled).apply();
         }
     }
@@ -1971,8 +1984,8 @@ public class ColgramConfig {
     }
 
     public static void setConfirmCallsEnabled(boolean enabled) {
+        confirmCallsEnabled = enabled;
         if (prefs != null) {
-            confirmCallsEnabled = enabled;
             prefs.edit().putBoolean(KEY_CONFIRM_CALLS, enabled).apply();
         }
     }
@@ -1982,8 +1995,8 @@ public class ColgramConfig {
     }
 
     public static void setConfirmStickersEnabled(boolean enabled) {
+        confirmStickersEnabled = enabled;
         if (prefs != null) {
-            confirmStickersEnabled = enabled;
             prefs.edit().putBoolean(KEY_CONFIRM_STICKERS, enabled).apply();
         }
     }
@@ -1993,8 +2006,8 @@ public class ColgramConfig {
     }
 
     public static void setConfirmLinksEnabled(boolean enabled) {
+        confirmLinksEnabled = enabled;
         if (prefs != null) {
-            confirmLinksEnabled = enabled;
             prefs.edit().putBoolean(KEY_CONFIRM_LINKS, enabled).apply();
         }
     }
@@ -2010,8 +2023,8 @@ public class ColgramConfig {
     }
 
     public static void setTlsMimicEnabled(boolean enabled) {
+        tlsMimicEnabled = enabled;
         if (prefs != null) {
-            tlsMimicEnabled = enabled;
             prefs.edit().putBoolean(KEY_TLS_MIMIC, enabled).apply();
         }
     }
@@ -2026,8 +2039,8 @@ public class ColgramConfig {
     }
 
     public static void setIpv6BypassEnabled(boolean enabled) {
+        ipv6BypassEnabled = enabled;
         if (prefs != null) {
-            ipv6BypassEnabled = enabled;
             prefs.edit().putBoolean(KEY_IPV6_BYPASS, enabled).apply();
         }
     }
@@ -2054,9 +2067,9 @@ public class ColgramConfig {
     }
 
     public static void setDcRemapEnabled(boolean enabled) {
+        dcRemapEnabled = enabled;
+        dcRemapLoaded = true;
         if (prefs != null) {
-            dcRemapEnabled = enabled;
-            dcRemapLoaded = true;
             prefs.edit().putBoolean(KEY_DC_REMAP, enabled).apply();
         }
     }
@@ -2071,9 +2084,9 @@ public class ColgramConfig {
     }
 
     public static void setRelayUrl(String url) {
+        String clean = url == null ? "" : url.trim();
+        relayUrl = clean;
         if (prefs != null) {
-            String clean = url == null ? "" : url.trim();
-            relayUrl = clean;
             prefs.edit().putString(KEY_RELAY_URL, clean).apply();
         }
     }
@@ -2105,8 +2118,8 @@ public class ColgramConfig {
     }
 
     public static void setSpamGuardEnabled(boolean enabled) {
+        spamGuardEnabled = enabled;
         if (prefs != null) {
-            spamGuardEnabled = enabled;
             prefs.edit().putBoolean(KEY_SPAM_GUARD, enabled).apply();
         }
     }
@@ -2116,8 +2129,8 @@ public class ColgramConfig {
     }
 
     public static void setNotificationAdFilterEnabled(boolean enabled) {
+        notificationAdFilterEnabled = enabled;
         if (prefs != null) {
-            notificationAdFilterEnabled = enabled;
             prefs.edit().putBoolean(KEY_COLEMAILER_NOTIF_FILTER, enabled).apply();
         }
     }
@@ -2128,8 +2141,8 @@ public class ColgramConfig {
     }
 
     public static void setSaveLeadsEnabled(boolean enabled) {
+        saveLeadsEnabled = enabled;
         if (prefs != null) {
-            saveLeadsEnabled = enabled;
             prefs.edit().putBoolean(KEY_COLEMAILER_SAVE_LEADS, enabled).apply();
         }
     }
@@ -2139,8 +2152,8 @@ public class ColgramConfig {
     }
 
     public static void setBroadcasterEnabled(boolean enabled) {
+        broadcasterEnabled = enabled;
         if (prefs != null) {
-            broadcasterEnabled = enabled;
             prefs.edit().putBoolean(KEY_COLEMAILER_BROADCASTER, enabled).apply();
         }
     }
@@ -2150,8 +2163,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoSubEnabled(boolean enabled) {
+        autoSubEnabled = enabled;
         if (prefs != null) {
-            autoSubEnabled = enabled;
             prefs.edit().putBoolean(KEY_COLEMAILER_AUTOSUB, enabled).apply();
         }
     }
@@ -2175,9 +2188,9 @@ public class ColgramConfig {
     }
 
     public static void setHelperBotToken(String token) {
+        String clean = token == null ? "" : token.trim();
+        helperBotToken = clean;
         if (prefs != null) {
-            String clean = token == null ? "" : token.trim();
-            helperBotToken = clean;
             prefs.edit().putString(KEY_COLEMAILER_BOT_TOKEN, clean.isEmpty() ? "" : sealBotSecret(clean)).apply();
         }
     }
@@ -2259,9 +2272,9 @@ public class ColgramConfig {
     }
 
     public static void setColemailerState(String serialized) {
+        String clean = serialized == null ? "" : serialized;
+        colemailerState = clean;
         if (prefs != null) {
-            String clean = serialized == null ? "" : serialized;
-            colemailerState = clean;
             prefs.edit().putString(KEY_COLEMAILER_STATE, clean).apply();
         }
     }
@@ -2303,9 +2316,9 @@ public class ColgramConfig {
     }
 
     public static void setUnlimitedMemoryEnabled(boolean enabled) {
+        unlimitedMemoryConfigured = true;
+        unlimitedMemoryEnabled = enabled;
         if (prefs != null) {
-            unlimitedMemoryConfigured = true;
-            unlimitedMemoryEnabled = enabled;
             SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_UNLIMITED_MEMORY, enabled);
             if (prefs.getBoolean(KEY_SINGULAR_STORAGE_V5_MIGRATED, false)) {
                 explicitUncappedLocalV5 = enabled;
@@ -2320,8 +2333,8 @@ public class ColgramConfig {
     }
 
     public static void setAutoCompressStorageEnabled(boolean enabled) {
+        autoCompressStorageEnabled = enabled;
         if (prefs != null) {
-            autoCompressStorageEnabled = enabled;
             prefs.edit().putBoolean("auto_compress_storage_enabled", enabled).apply();
         }
     }
@@ -2348,9 +2361,9 @@ public class ColgramConfig {
     }
 
     public static void setChatVideoWallpaper(long dialogId, String path) {
+        if (path == null || path.trim().isEmpty()) {
+            chatVideoWallpapersCache.put(dialogId, "");
         if (prefs != null) {
-            if (path == null || path.trim().isEmpty()) {
-                chatVideoWallpapersCache.put(dialogId, "");
                 prefs.edit().remove("colgram_video_wp_" + dialogId).apply();
             } else {
                 String clean = path.trim();
@@ -2382,9 +2395,9 @@ public class ColgramConfig {
     }
 
     public static void setChatImageWallpaper(long dialogId, String path) {
+        if (path == null || path.trim().isEmpty()) {
+            chatImageWallpapersCache.put(dialogId, "");
         if (prefs != null) {
-            if (path == null || path.trim().isEmpty()) {
-                chatImageWallpapersCache.put(dialogId, "");
                 prefs.edit().remove("colgram_img_wp_" + dialogId).apply();
             } else {
                 String clean = path.trim();
@@ -2405,8 +2418,8 @@ public class ColgramConfig {
     }
 
     public static void setAlwaysBackgroundEnabled(boolean enabled) {
+        alwaysBackgroundEnabled = enabled;
         if (prefs != null) {
-            alwaysBackgroundEnabled = enabled;
             prefs.edit().putBoolean(KEY_ALWAYS_BACKGROUND, enabled).apply();
         }
     }
@@ -2416,8 +2429,8 @@ public class ColgramConfig {
     }
 
     public static void setLastAutoUpdateCheckMs(long tsMs) {
+        lastAutoUpdateCheckMs = tsMs;
         if (prefs != null) {
-            lastAutoUpdateCheckMs = tsMs;
             prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, tsMs).apply();
         }
     }
@@ -2427,8 +2440,8 @@ public class ColgramConfig {
     }
 
     public static void setShowMessageSecondsEnabled(boolean enabled) {
+        showMessageSecondsEnabled = enabled;
         if (prefs != null) {
-            showMessageSecondsEnabled = enabled;
             prefs.edit().putBoolean(KEY_SHOW_MESSAGE_SECONDS, enabled).apply();
         }
     }
@@ -2438,8 +2451,8 @@ public class ColgramConfig {
     }
 
     public static void setShowMessageIdEnabled(boolean enabled) {
+        showMessageIdEnabled = enabled;
         if (prefs != null) {
-            showMessageIdEnabled = enabled;
             prefs.edit().putBoolean(KEY_SHOW_MESSAGE_ID, enabled).apply();
         }
     }
@@ -2461,8 +2474,8 @@ public class ColgramConfig {
     }
 
     public static void setDefenderEnabled(boolean enabled) {
+        defenderEnabled = enabled;
         if (prefs != null) {
-            defenderEnabled = enabled;
             prefs.edit().putBoolean(KEY_DEFENDER_ENABLED, enabled).apply();
         }
     }
@@ -2472,8 +2485,8 @@ public class ColgramConfig {
     }
 
     public static void setDefenderAutoCloseEnabled(boolean enabled) {
+        defenderAutoCloseEnabled = enabled;
         if (prefs != null) {
-            defenderAutoCloseEnabled = enabled;
             prefs.edit().putBoolean(KEY_DEFENDER_AUTO_CLOSE, enabled).apply();
         }
     }
@@ -2483,8 +2496,8 @@ public class ColgramConfig {
     }
 
     public static void setDefenderBlockVoipP2pEnabled(boolean enabled) {
+        defenderBlockVoipP2pEnabled = enabled;
         if (prefs != null) {
-            defenderBlockVoipP2pEnabled = enabled;
             prefs.edit().putBoolean(KEY_DEFENDER_BLOCK_VOIP_P2P, enabled).apply();
         }
     }
@@ -2494,8 +2507,8 @@ public class ColgramConfig {
     }
 
     public static void setDefenderBlockBotLocationEnabled(boolean enabled) {
+        defenderBlockBotLocationEnabled = enabled;
         if (prefs != null) {
-            defenderBlockBotLocationEnabled = enabled;
             prefs.edit().putBoolean(KEY_DEFENDER_BLOCK_BOT_LOCATION, enabled).apply();
         }
     }
@@ -2505,8 +2518,8 @@ public class ColgramConfig {
     }
 
     public static void setDefenderStripTrackersEnabled(boolean enabled) {
+        defenderStripTrackersEnabled = enabled;
         if (prefs != null) {
-            defenderStripTrackersEnabled = enabled;
             prefs.edit().putBoolean(KEY_DEFENDER_STRIP_TRACKERS, enabled).apply();
         }
     }
@@ -2516,8 +2529,8 @@ public class ColgramConfig {
     }
 
     public static void setDefenderWebViewHardeningEnabled(boolean enabled) {
+        defenderWebViewHardeningEnabled = enabled;
         if (prefs != null) {
-            defenderWebViewHardeningEnabled = enabled;
             prefs.edit().putBoolean(KEY_DEFENDER_WEBVIEW_HARDENING, enabled).apply();
         }
     }
@@ -2527,8 +2540,8 @@ public class ColgramConfig {
     }
 
     public static void setDefenderLastScanMs(long tsMs) {
+        defenderLastScanMs = tsMs;
         if (prefs != null) {
-            defenderLastScanMs = tsMs;
             prefs.edit().putLong(KEY_DEFENDER_LAST_SCAN_MS, tsMs).apply();
         }
     }
@@ -2584,8 +2597,8 @@ public class ColgramConfig {
     }
 
     public static void setQuickBarEnabled(boolean enabled) {
+        quickBarEnabled = enabled;
         if (prefs != null) {
-            quickBarEnabled = enabled;
             prefs.edit().putBoolean(KEY_QUICK_BAR_ENABLED, enabled).apply();
         }
     }

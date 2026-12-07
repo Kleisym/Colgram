@@ -50,9 +50,36 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
     cm_path = os.path.join(tgnet_dir, "ConnectionsManager.java")
     mc_path = os.path.join(msg_dir, "MessagesController.java")
 
-    # 1. Include ALL 10 read RPCs in colgramIsInstantSendRequest so paused/background reads never stall
-    _eol_replace(
+    # 1. Include ALL 10 read RPCs + 5 fast sync/emoji metadata RPCs in colgramIsInstantSendRequest
+    #    so paused/background reads and cold-start chats/premium-emojis never stall behind stageQueue
+    _upgrade_or_patch(
         cm_path,
+        [
+            (
+                "    private static boolean colgramIsInstantSendRequest(TLObject object) {\n"
+                "        return object instanceof TLRPC.TL_messages_sendMessage\n"
+                "                || object instanceof TLRPC.TL_messages_forwardMessages\n"
+                "                || object instanceof TLRPC.TL_messages_editMessage\n"
+                "                || object instanceof TLRPC.TL_messages_sendReaction\n"
+                "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+                "                || object instanceof TLRPC.TL_messages_sendVote\n"
+                "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_toggleTodoCompleted\n"
+                "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_readHistory\n"
+                "                || object instanceof TLRPC.TL_channels_readHistory\n"
+                "                || object instanceof TLRPC.TL_messages_readDiscussion\n"
+                "                || object instanceof TLRPC.TL_messages_readSavedHistory\n"
+                "                || object instanceof TLRPC.TL_messages_readMessageContents\n"
+                "                || object instanceof TLRPC.TL_channels_readMessageContents\n"
+                "                || object instanceof TLRPC.TL_messages_readMentions\n"
+                "                || object instanceof TLRPC.TL_messages_readReactions\n"
+                "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
+                "                || object instanceof TLRPC.TL_messages_readEncryptedHistory;\n"
+                "    }"
+            ),
+        ],
         (
             "    private static boolean colgramIsInstantSendRequest(TLObject object) {\n"
             "        return object instanceof TLRPC.TL_messages_sendMessage\n"
@@ -88,12 +115,17 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
             "                || object instanceof TLRPC.TL_messages_readMentions\n"
             "                || object instanceof TLRPC.TL_messages_readReactions\n"
             "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
-            "                || object instanceof TLRPC.TL_messages_readEncryptedHistory;\n"
+            "                || object instanceof TLRPC.TL_messages_readEncryptedHistory\n"
+            "                || object instanceof TLRPC.TL_messages_getCustomEmojiDocuments\n"
+            "                || object instanceof TLRPC.TL_messages_getDialogs\n"
+            "                || object instanceof TLRPC.TL_messages_getPinnedDialogs\n"
+            "                || object instanceof TLRPC.TL_updates_getDifference\n"
+            "                || object instanceof TLRPC.TL_messages_getHistory;\n"
             "    }"
         ),
-        "ConnectionsManager.colgramIsInstantSendRequest include all 10 read RPCs",
+        "ConnectionsManager.colgramIsInstantSendRequest include read + instant sync/emoji RPCs",
         eol_patch_fn,
-        marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory;",
+        marker="|| object instanceof TLRPC.TL_messages_getHistory;",
     )
 
     # 2. Complete Ghost Read firewall coverage (include TL_messages_readDiscussion & TL_messages_readEncryptedHistory)

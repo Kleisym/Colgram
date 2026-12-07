@@ -408,7 +408,7 @@ public final class ColgramSocketConnectRace {
                 }
                 pending.add(socket);
             }
-            Thread attempt = new Thread(() -> {
+            if (!submitRaceTask(null, () -> {
                 boolean selected = false;
                 try {
                     long left = nanosLeft(deadline);
@@ -429,9 +429,11 @@ public final class ColgramSocketConnectRace {
                     synchronized (gate) { pending.remove(socket); }
                     if (remaining.decrementAndGet() == 0) outcome.countDown();
                 }
-            }, "colgram-prot-dial");
-            attempt.setDaemon(true);
-            attempt.start();
+            })) {
+                close(socket);
+                synchronized (gate) { pending.remove(socket); }
+                if (remaining.decrementAndGet() == 0) outcome.countDown();
+            }
         }
         try {
             outcome.await(Math.max(0L, nanosLeft(deadline)), TimeUnit.NANOSECONDS);
@@ -462,7 +464,7 @@ public final class ColgramSocketConnectRace {
                 }
                 pending.add(socket);
             }
-            Thread attempt = new Thread(() -> {
+            if (!submitRaceTask(null, () -> {
                 boolean selected = false;
                 try {
                     long left = nanosLeft(deadline);
@@ -483,9 +485,11 @@ public final class ColgramSocketConnectRace {
                     synchronized (gate) { pending.remove(socket); }
                     if (remaining.decrementAndGet() == 0) outcome.countDown();
                 }
-            }, "colgram-direct-dial");
-            attempt.setDaemon(true);
-            attempt.start();
+            })) {
+                close(socket);
+                synchronized (gate) { pending.remove(socket); }
+                if (remaining.decrementAndGet() == 0) outcome.countDown();
+            }
         }
         try {
             outcome.await(Math.max(0L, nanosLeft(deadline)), TimeUnit.NANOSECONDS);

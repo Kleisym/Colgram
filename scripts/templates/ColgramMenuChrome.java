@@ -29,6 +29,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.dynamicanimation.animation.DynamicAnimation;
+import androidx.dynamicanimation.animation.SpringAnimation;
+import androidx.dynamicanimation.animation.SpringForce;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramBuildFlags;
@@ -194,6 +197,13 @@ public final class ColgramMenuChrome {
         attachDynamicListAnimations(listView);
     }
 
+    /** Single-source-of-truth motion gate respecting "Чистый Telegram", OS animator scale, and Power Save mode. */
+    public static boolean canRunRichMotion(Context ctx) {
+        return org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                && ValueAnimator.areAnimatorsEnabled()
+                && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx);
+    }
+
     /** Adds one-shot 120Hz staggered entrance choreography without ever dimming alpha or causing scroll jitter. */
     public static void attachDynamicListAnimations(RecyclerListView listView) {
         if (listView == null || Boolean.TRUE.equals(listView.getTag(0x636f6c02))) return;
@@ -237,9 +247,7 @@ public final class ColgramMenuChrome {
                     return;
                 }
                 boolean animOk = !entranceDone[0]
-                        && org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
-                        && ValueAnimator.areAnimatorsEnabled()
-                        && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(listView.getContext());
+                        && canRunRichMotion(listView.getContext());
                 if (!animOk || view instanceof HeroBannerCell || !listView.isShown()) {
                     view.setScaleX(1f);
                     view.setScaleY(1f);
@@ -310,8 +318,8 @@ public final class ColgramMenuChrome {
         attachSpringPress(target);
     }
 
-    private static final DecelerateInterpolator SPRING_PRESS_INTERP = new DecelerateInterpolator();
-    private static final OvershootInterpolator SPRING_RELEASE_INTERP = new OvershootInterpolator(1.05f);
+    private static final float SPRING_PRESS_STIFFNESS = 550f;
+    private static final float SPRING_RELEASE_DAMPING = 0.62f;
 
     public static void attachSpringPress(View target) {
         if (target == null || Boolean.TRUE.equals(target.getTag(0x636f6c01))) return;
@@ -327,32 +335,60 @@ public final class ColgramMenuChrome {
         target.setTag(0x636f6c01, Boolean.TRUE);
         target.setOnTouchListener(new View.OnTouchListener() {
             private boolean springCancelledByMove;
+            private SpringAnimation scaleXAnim;
+            private SpringAnimation scaleYAnim;
+
+            private void ensureSprings(View v) {
+                if (scaleXAnim == null) {
+                    scaleXAnim = new SpringAnimation(v, DynamicAnimation.SCALE_X, 1f);
+                    scaleXAnim.setMinimumVisibleChange(0.002f);
+                    scaleXAnim.setSpring(new SpringForce(1f)
+                            .setStiffness(SPRING_PRESS_STIFFNESS)
+                            .setDampingRatio(SPRING_RELEASE_DAMPING));
+                }
+                if (scaleYAnim == null) {
+                    scaleYAnim = new SpringAnimation(v, DynamicAnimation.SCALE_Y, 1f);
+                    scaleYAnim.setMinimumVisibleChange(0.002f);
+                    scaleYAnim.setSpring(new SpringForce(1f)
+                            .setStiffness(SPRING_PRESS_STIFFNESS)
+                            .setDampingRatio(SPRING_RELEASE_DAMPING));
+                }
+            }
+
+            private void animateScale(View v, float targetScale, float dampingRatio) {
+                ensureSprings(v);
+                scaleXAnim.getSpring().setStiffness(SPRING_PRESS_STIFFNESS).setDampingRatio(dampingRatio);
+                scaleYAnim.getSpring().setStiffness(SPRING_PRESS_STIFFNESS).setDampingRatio(dampingRatio);
+                scaleXAnim.animateToFinalPosition(targetScale);
+                scaleYAnim.animateToFinalPosition(targetScale);
+            }
 
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
-                if (!ValueAnimator.areAnimatorsEnabled()) {
+                if (!canRunRichMotion(v.getContext())) {
+                    if (scaleXAnim != null && scaleXAnim.isRunning()) scaleXAnim.cancel();
+                    if (scaleYAnim != null && scaleYAnim.isRunning()) scaleYAnim.cancel();
+                    if (v.getScaleX() != 1f) v.setScaleX(1f);
+                    if (v.getScaleY() != 1f) v.setScaleY(1f);
                     return false;
                 }
                 int action = ev.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
                     springCancelledByMove = false;
-                    v.animate().scaleX(0.972f).scaleY(0.972f).setDuration(90L)
-                            .setInterpolator(SPRING_PRESS_INTERP).start();
+                    animateScale(v, 0.965f, 0.88f);
                 } else if (action == MotionEvent.ACTION_MOVE) {
                     if (!springCancelledByMove) {
                         float slop = dp(8);
                         if (ev.getX() < -slop || ev.getY() < -slop
                                 || ev.getX() > v.getWidth() + slop || ev.getY() > v.getHeight() + slop) {
                             springCancelledByMove = true;
-                            v.animate().scaleX(1f).scaleY(1f).setDuration(140L)
-                                    .setInterpolator(SPRING_PRESS_INTERP).start();
+                            animateScale(v, 1f, 0.85f);
                         }
                     }
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     if (!springCancelledByMove) {
                         springCancelledByMove = true;
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(240L)
-                                .setInterpolator(SPRING_RELEASE_INTERP).start();
+                        animateScale(v, 1f, SPRING_RELEASE_DAMPING);
                     }
                 }
                 return false;
@@ -496,7 +532,10 @@ public final class ColgramMenuChrome {
         private String lastPill = "";
         private String[] lastChips;
         private ValueAnimator waveAnim;
+        private ValueAnimator sheenAnim;
         private float wavePhase = 0f;
+        private float sheenProgress = -1f;
+        private boolean sheenPlayed = false;
         private long lastWaveDrawMs = 0L;
         private float rippleX = -1f;
         private float rippleY = -1f;
@@ -546,7 +585,7 @@ public final class ColgramMenuChrome {
                                 Shader.TileMode.CLAMP
                         );
                         glowPaint.setShader(cachedGlow);
-                        int sheenMid = dark ? 0x10FFFFFF : 0x1CFFFFFF;
+                        int sheenMid = dark ? 0x16FFFFFF : 0x24FFFFFF;
                         cachedSheen = new LinearGradient(
                                 -w * 0.22f, 0, w * 0.22f, h * 0.6f,
                                 new int[]{0x00FFFFFF, sheenMid, 0x00FFFFFF},
@@ -554,11 +593,6 @@ public final class ColgramMenuChrome {
                                 Shader.TileMode.CLAMP
                         );
                         sheenPaint.setShader(cachedSheen);
-                        float sheenFrac = (wavePhase * 1.6f) % 1.6f;
-                        if (sheenFrac < 1.0f) {
-                            sheenMatrix.setTranslate((sheenFrac * 1.8f - 0.4f) * w, 0f);
-                            cachedSheen.setLocalMatrix(sheenMatrix);
-                        }
                     }
 
                     // 1. Soft radial emblem ambient glow (card uses ViewOutlineProvider dp(16) HW clip)
@@ -619,8 +653,10 @@ public final class ColgramMenuChrome {
                         canvas.drawPath(cachedCrestPaths[layer], waveCrestPaint);
                     }
 
-                    // 3. Gentle diagonal glass sheen glide
-                    if (((wavePhase * 1.6f) % 1.6f) < 1.0f) {
+                    // 3. One-shot 720ms entry specular sheen (zero allocations in onDraw, 0% idle drain)
+                    if (cachedSheen != null && sheenProgress >= 0f && sheenProgress <= 1f) {
+                        sheenMatrix.setTranslate((sheenProgress * 1.8f - 0.4f) * w, 0f);
+                        cachedSheen.setLocalMatrix(sheenMatrix);
                         canvas.drawRect(0, 0, w, h, sheenPaint);
                     }
 
@@ -735,6 +771,39 @@ public final class ColgramMenuChrome {
             rippleAnim.start();
         }
 
+        private void triggerOneShotSheen() {
+            if (sheenPlayed || !canRunRichMotion(getContext())
+                    || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) {
+                return;
+            }
+            sheenPlayed = true;
+            if (sheenAnim != null) {
+                sheenAnim.cancel();
+            }
+            sheenAnim = ValueAnimator.ofFloat(0f, 1f);
+            sheenAnim.setDuration(720L);
+            sheenAnim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+            sheenAnim.addUpdateListener(a -> {
+                sheenProgress = (float) a.getAnimatedValue();
+                card.invalidate();
+            });
+            sheenAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(android.animation.Animator animation) {
+                    sheenProgress = -1f;
+                    sheenAnim = null;
+                    card.invalidate();
+                }
+
+                @Override
+                public void onAnimationCancel(android.animation.Animator animation) {
+                    sheenProgress = -1f;
+                    sheenAnim = null;
+                }
+            });
+            sheenAnim.start();
+        }
+
         private void syncWaveAnim(boolean visible) {
             // Static crisp wave phase (0.35f) -> 0 invalidations/sec, 0% idle GPU/CPU drain.
             if (waveAnim != null) {
@@ -742,6 +811,11 @@ public final class ColgramMenuChrome {
                 waveAnim = null;
             }
             wavePhase = 0.35f;
+            if (!visible && sheenAnim != null) {
+                sheenAnim.cancel();
+                sheenAnim = null;
+                sheenProgress = -1f;
+            }
             if (visible && isAttachedToWindow()) {
                 card.invalidate();
             }
@@ -754,11 +828,20 @@ public final class ColgramMenuChrome {
                 attachDynamicListAnimations((RecyclerListView) getParent());
             }
             syncWaveAnim(getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE);
+            if (getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE) {
+                triggerOneShotSheen();
+            }
         }
 
         @Override
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
+            sheenPlayed = false;
+            if (sheenAnim != null) {
+                sheenAnim.cancel();
+                sheenAnim = null;
+            }
+            sheenProgress = -1f;
             if (waveAnim != null) {
                 waveAnim.cancel();
                 waveAnim = null;

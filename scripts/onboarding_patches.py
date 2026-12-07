@@ -280,7 +280,7 @@ def patch_intro_branding_and_menu(content):
 
 
 def patch_dialogs_network_menu(content):
-    if HEADER_MARKER in content:
+    if HEADER_MARKER in content or "COLGRAM_MENU_ID_PROXY" in content:
         return content
     migrated = _migrate_menu_v1(content, HEADER_MARKER, "colgramProxyItem")
     if migrated is not None:

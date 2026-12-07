@@ -134,6 +134,9 @@ public class ColgramAutoReplyActivity extends BaseFragment {
                 boolean val = !ColgramConfig.isAutoReplyInGroups();
                 ColgramConfig.setAutoReplyInGroups(val);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
+                if (listAdapter != null) {
+                    listAdapter.notifyItemChanged(heroRow);
+                }
             } else if (position == botsRow) {
                 boolean val = !ColgramConfig.isAutoReplyToBots();
                 ColgramConfig.setAutoReplyToBots(val);

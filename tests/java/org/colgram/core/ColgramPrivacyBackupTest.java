@@ -39,7 +39,7 @@ public final class ColgramPrivacyBackupTest {
     }
 
     private static void testBackupSchemaVersion() {
-        assertTrue(ColgramSettingsBackup.SCHEMA_VERSION == 1, "schema version should be 1");
+        assertTrue(ColgramSettingsBackup.SCHEMA_VERSION == 2, "schema version should be 2");
     }
 
     private static void testPrivacyDefaultsAndConstants() {

@@ -281,7 +281,7 @@ class KolitiSplitContractsTest(unittest.TestCase):
             self.assertIn(m, aero)
 
         chrome = (SCRIPTS / "templates/ColgramMenuChrome.java").read_text(encoding="utf-8")
-        for m in ("SPRING_PRESS_INTERP", "SPRING_RELEASE_INTERP", "springCancelledByMove"):
+        for m in ("SPRING_PRESS_STIFFNESS", "SPRING_RELEASE_DAMPING", "SpringAnimation", "springCancelledByMove"):
             self.assertIn(m, chrome)
 
         orb = (SCRIPTS / "templates/ColgramGlobalOrbController.java").read_text(encoding="utf-8")

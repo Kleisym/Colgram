@@ -1,5 +1,6 @@
 package org.telegram.ui;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
@@ -16,9 +17,12 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.core.graphics.ColorUtils;
+
 import org.colgram.core.ColgramAiConfig;
 import org.colgram.core.ColgramBuildFlags;
 import org.colgram.core.ColgramConfig;
+import org.colgram.core.ColgramDesignConfig;
 import org.colgram.core.ColgramProxyManager;
 import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
@@ -27,10 +31,12 @@ import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Components.CubicBezierInterpolator;
 import org.telegram.ui.Components.LayoutHelper;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -76,9 +82,44 @@ public class ColgramQuickBarView extends FrameLayout {
     private static final CopyOnWriteArrayList<WeakReference<ColgramQuickBarView>> LIVE_VIEWS =
             new CopyOnWriteArrayList<>();
 
+    private static final class PillHolder {
+        final ActionDef def;
+        final LinearLayout root;
+        final GradientDrawable bg;
+        final ImageView icon;
+        final TextView label;
+        boolean active;
+        int bgColor;
+        int strokeColor;
+        int inkColor;
+        int iconTint;
+        ValueAnimator morphAnim;
+
+        PillHolder(ActionDef def, LinearLayout root, GradientDrawable bg, ImageView icon, TextView label,
+                boolean active, int bgColor, int strokeColor, int inkColor, int iconTint) {
+            this.def = def;
+            this.root = root;
+            this.bg = bg;
+            this.icon = icon;
+            this.label = label;
+            this.active = active;
+            this.bgColor = bgColor;
+            this.strokeColor = strokeColor;
+            this.inkColor = inkColor;
+            this.iconTint = iconTint;
+        }
+    }
+
     private final BaseFragment hostFragment;
     private final HorizontalScrollView scrollView;
     private final LinearLayout chipsRow;
+    private final ArrayList<PillHolder> pillHolders = new ArrayList<>();
+    private List<String> lastRenderedIds = Collections.emptyList();
+    private TextView customizePillView;
+    private GradientDrawable customizePillBg;
+    private TextView collapsePillView;
+    private GradientDrawable collapsePillBg;
+    private org.telegram.ui.Components.ItemOptions activeQuickPopup;
     private Runnable onVisibilityChangeRequested;
     private Runnable onCollapseToButtonRequested;
     private long lastNavActionMs;
@@ -90,7 +131,7 @@ public class ColgramQuickBarView extends FrameLayout {
                 if (view == null) {
                     LIVE_VIEWS.remove(ref);
                 } else if (view.isAttachedToWindow()) {
-                    view.rebuild();
+                    view.updatePillStatesInPlace();
                 }
             }
         });
@@ -118,11 +159,57 @@ public class ColgramQuickBarView extends FrameLayout {
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        cancelPillAnimations();
+        dismissActivePopup();
         for (WeakReference<ColgramQuickBarView> ref : LIVE_VIEWS) {
             ColgramQuickBarView existing = ref.get();
             if (existing == null || existing == this) {
                 LIVE_VIEWS.remove(ref);
             }
+        }
+    }
+
+    public void dismissActivePopup() {
+        org.telegram.ui.Components.ItemOptions popup = activeQuickPopup;
+        activeQuickPopup = null;
+        if (popup != null) {
+            try {
+                popup.dismiss();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void cancelPillAnimations() {
+        for (int i = 0; i < pillHolders.size(); i++) {
+            PillHolder h = pillHolders.get(i);
+            if (h != null && h.morphAnim != null) {
+                h.morphAnim.cancel();
+                h.morphAnim = null;
+            }
+        }
+    }
+
+    /** Subtle horizontal micro-stagger when the QuickBar strip expands into view (strictly gated). */
+    public void playExpandMicroStagger() {
+        Context ctx = getContext();
+        if (ctx == null || !ColgramMenuChrome.canRunRichMotion(ctx)) {
+            return;
+        }
+        final int count = Math.min(chipsRow.getChildCount(), 7);
+        final float shiftPx = dp(10);
+        for (int i = 0; i < count; i++) {
+            final View child = chipsRow.getChildAt(i);
+            if (child == null) continue;
+            child.animate().cancel();
+            child.setTranslationX(shiftPx);
+            child.setAlpha(0f);
+            child.animate()
+                    .translationX(0f)
+                    .alpha(1f)
+                    .setStartDelay(i * 16L)
+                    .setDuration(180L)
+                    .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
+                    .start();
         }
     }
 
@@ -166,6 +253,12 @@ public class ColgramQuickBarView extends FrameLayout {
     }
 
     public void rebuild() {
+        cancelPillAnimations();
+        pillHolders.clear();
+        customizePillView = null;
+        customizePillBg = null;
+        collapsePillView = null;
+        collapsePillBg = null;
         chipsRow.removeAllViews();
         Context ctx = getContext();
         if (ctx == null) return;
@@ -173,13 +266,17 @@ public class ColgramQuickBarView extends FrameLayout {
         ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
 
         List<String> enabledIds = ColgramConfig.getQuickBarItems();
+        ArrayList<String> rendered = new ArrayList<>(enabledIds.size());
         for (String id : enabledIds) {
             ActionDef def = findDef(id);
             if (def == null) continue;
-            View pill = buildActionPill(ctx, def, pal);
-            chipsRow.addView(pill, LayoutHelper.createLinear(
+            rendered.add(id);
+            PillHolder holder = buildActionPill(ctx, def, pal);
+            pillHolders.add(holder);
+            chipsRow.addView(holder.root, LayoutHelper.createLinear(
                     LayoutHelper.WRAP_CONTENT, 32, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
         }
+        lastRenderedIds = rendered;
 
         // Always append compact "+" customize pill & collapse-to-button pill
         View addPill = buildCustomizePill(ctx, pal);
@@ -205,8 +302,141 @@ public class ColgramQuickBarView extends FrameLayout {
             collapseBtn.setOnClickListener(v -> {
                 if (onCollapseToButtonRequested != null) onCollapseToButtonRequested.run();
             });
+            collapsePillView = collapseBtn;
+            collapsePillBg = cgd;
             chipsRow.addView(collapseBtn, LayoutHelper.createLinear(
                     LayoutHelper.WRAP_CONTENT, 32, Gravity.CENTER_VERTICAL, 0, 0, 4, 0));
+        }
+    }
+
+    /**
+     * Morphs pill colors, labels, and icon tints in place without calling removeAllViews()
+     * or losing horizontal scroll position. Falls back to rebuild() only if the item set changed.
+     */
+    public void updatePillStatesInPlace() {
+        Context ctx = getContext();
+        if (ctx == null) return;
+        ColgramConfig.init(ctx);
+        List<String> enabledIds = ColgramConfig.getQuickBarItems();
+        ArrayList<String> expected = new ArrayList<>(enabledIds.size());
+        for (String id : enabledIds) {
+            if (findDef(id) != null) {
+                expected.add(id);
+            }
+        }
+        boolean hasCollapse = (onCollapseToButtonRequested != null);
+        if (pillHolders.size() != expected.size()
+                || !expected.equals(lastRenderedIds)
+                || (hasCollapse != (collapsePillView != null))) {
+            rebuild();
+            return;
+        }
+
+        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final boolean richMotion = ColgramMenuChrome.canRunRichMotion(ctx);
+        final int strokeW = Math.max(1, dp(0.9f));
+
+        for (int i = 0; i < pillHolders.size(); i++) {
+            final PillHolder h = pillHolders.get(i);
+            final boolean nextActive = isActionActive(ctx, h.def.id);
+            final int targetBg;
+            final int targetStroke;
+            final int targetInk;
+            final int targetIconTint;
+            if (nextActive) {
+                targetBg = withAlpha(h.def.accentColor, pal.dark ? 0x34 : 0x20);
+                targetStroke = withAlpha(h.def.accentColor, pal.dark ? 0xAA : 0x88);
+                targetInk = pal.dark ? 0xFFF8FAFC : darken(h.def.accentColor);
+                targetIconTint = pal.dark ? lighten(h.def.accentColor) : h.def.accentColor;
+            } else {
+                targetBg = pal.cardSurface;
+                targetStroke = pal.borderSubtle;
+                targetInk = pal.textPrimary;
+                targetIconTint = pal.dark ? lighten(h.def.accentColor) : h.def.accentColor;
+            }
+
+            String nextLabel = buildDisplayLabel(ctx, h.def, nextActive);
+            if (!TextUtils.equals(h.label.getText(), nextLabel)) {
+                h.label.setText(nextLabel);
+            }
+
+            boolean toggled = (h.active != nextActive);
+            boolean colorsChanged = (h.bgColor != targetBg || h.strokeColor != targetStroke
+                    || h.inkColor != targetInk || h.iconTint != targetIconTint);
+
+            if (h.morphAnim != null) {
+                h.morphAnim.cancel();
+                h.morphAnim = null;
+            }
+
+            if (richMotion && (toggled || colorsChanged)) {
+                final int fromBg = h.bgColor;
+                final int fromStroke = h.strokeColor;
+                final int fromInk = h.inkColor;
+                final int fromIcon = h.iconTint;
+                final boolean tintIcon = h.def.iconRes != R.drawable.koliti_avatar;
+                ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+                anim.setDuration(200L);
+                anim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+                anim.addUpdateListener(a -> {
+                    float t = (float) a.getAnimatedValue();
+                    int cBg = ColorUtils.blendARGB(fromBg, targetBg, t);
+                    int cStroke = ColorUtils.blendARGB(fromStroke, targetStroke, t);
+                    int cInk = ColorUtils.blendARGB(fromInk, targetInk, t);
+                    int cIcon = ColorUtils.blendARGB(fromIcon, targetIconTint, t);
+                    h.bg.setColor(cBg);
+                    h.bg.setStroke(strokeW, cStroke);
+                    h.label.setTextColor(cInk);
+                    if (tintIcon) {
+                        h.icon.setColorFilter(cIcon, PorterDuff.Mode.SRC_IN);
+                    }
+                    h.bgColor = cBg;
+                    h.strokeColor = cStroke;
+                    h.inkColor = cInk;
+                    h.iconTint = cIcon;
+                });
+                h.morphAnim = anim;
+                h.active = nextActive;
+                anim.start();
+
+                if (toggled) {
+                    h.root.animate().cancel();
+                    h.root.animate()
+                            .scaleX(1.05f)
+                            .scaleY(1.05f)
+                            .setDuration(85L)
+                            .withEndAction(() -> h.root.animate()
+                                    .scaleX(1f)
+                                    .scaleY(1f)
+                                    .setDuration(150L)
+                                    .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
+                                    .start())
+                            .start();
+                }
+            } else {
+                h.bg.setColor(targetBg);
+                h.bg.setStroke(strokeW, targetStroke);
+                h.label.setTextColor(targetInk);
+                if (h.def.iconRes != R.drawable.koliti_avatar) {
+                    h.icon.setColorFilter(targetIconTint, PorterDuff.Mode.SRC_IN);
+                }
+                h.active = nextActive;
+                h.bgColor = targetBg;
+                h.strokeColor = targetStroke;
+                h.inkColor = targetInk;
+                h.iconTint = targetIconTint;
+            }
+        }
+
+        if (customizePillView != null && customizePillBg != null) {
+            customizePillView.setTextColor(pal.textPrimary);
+            customizePillBg.setColor(pal.dark ? 0xBB161922 : 0xE6FFFFFF);
+            customizePillBg.setStroke(strokeW, pal.dark ? 0x33FFFFFF : 0x240F172A);
+        }
+        if (collapsePillView != null && collapsePillBg != null) {
+            collapsePillView.setTextColor(pal.textSecondary);
+            collapsePillBg.setColor(pal.dark ? 0xAA161922 : 0xD8FFFFFF);
+            collapsePillBg.setStroke(Math.max(1, dp(0.8f)), pal.dark ? 0x26FFFFFF : 0x1E0F172A);
         }
     }
 
@@ -217,6 +447,7 @@ public class ColgramQuickBarView extends FrameLayout {
     public void showQuickPopup(View anchor, boolean currentlyPinnedCollapsed, Runnable onTogglePinCollapsed) {
         Context ctx = getContext();
         if (ctx == null || hostFragment == null || anchor == null) return;
+        dismissActivePopup();
         org.telegram.ui.Components.ItemOptions io = org.telegram.ui.Components.ItemOptions.makeOptions(hostFragment, anchor);
         List<String> enabledIds = ColgramConfig.getQuickBarItems();
         for (String id : enabledIds) {
@@ -238,10 +469,11 @@ public class ColgramQuickBarView extends FrameLayout {
                     currentlyPinnedCollapsed ? "Развернуть полосу под поиском" : "Закрепить как кнопку",
                     onTogglePinCollapsed);
         }
+        activeQuickPopup = io;
         io.show();
     }
 
-    private View buildActionPill(Context ctx, ActionDef def, ColgramAeroStyler.Palette pal) {
+    private PillHolder buildActionPill(Context ctx, ActionDef def, ColgramAeroStyler.Palette pal) {
         boolean active = isActionActive(ctx, def.id);
         LinearLayout pill = new LinearLayout(ctx);
         pill.setOrientation(LinearLayout.HORIZONTAL);
@@ -300,7 +532,7 @@ public class ColgramQuickBarView extends FrameLayout {
             showCustomizeDialog(ctx);
             return true;
         });
-        return pill;
+        return new PillHolder(def, pill, gd, iv, tv, active, bgCol, strokeCol, inkCol, iconTint);
     }
 
     private View buildCustomizePill(Context ctx, ColgramAeroStyler.Palette pal) {
@@ -320,6 +552,8 @@ public class ColgramQuickBarView extends FrameLayout {
         btn.setContentDescription("Настроить панель быстрого доступа");
         ColgramMenuChrome.attachSpringPress(btn);
         btn.setOnClickListener(v -> showCustomizeDialog(ctx));
+        customizePillView = btn;
+        customizePillBg = gd;
         return btn;
     }
 
@@ -376,7 +610,7 @@ public class ColgramQuickBarView extends FrameLayout {
                 } else {
                     flushPendingLocalReadsAllAccounts();
                 }
-                rebuild();
+                updatePillStatesInPlace();
                 ColgramBottomBarConfig.notifyStateRefreshed();
                 ColgramUiKit.showNotice(hostFragment, R.drawable.msg_secret,
                         next ? "Невидимка ВКЛ: оффлайн, чтение и набор скрыты"
@@ -408,7 +642,7 @@ public class ColgramQuickBarView extends FrameLayout {
             }
             case "theme": {
                 toggleQuickTheme(appCtx);
-                rebuild();
+                updatePillStatesInPlace();
                 break;
             }
             case "design": {
@@ -427,7 +661,7 @@ public class ColgramQuickBarView extends FrameLayout {
                                 .invoke(null);
                     } catch (Throwable ignored) {}
                 }
-                rebuild();
+                updatePillStatesInPlace();
                 ColgramUiKit.showNotice(hostFragment, R.drawable.input_mic,
                         next ? "Озвучка ответов Koliti включена" : "Озвучка ответов Koliti отключена",
                         false);
@@ -436,7 +670,7 @@ public class ColgramQuickBarView extends FrameLayout {
             case "antidelete": {
                 boolean next = !ColgramConfig.isAntiDeleteEnabled();
                 ColgramConfig.setAntiDeleteEnabled(next);
-                rebuild();
+                updatePillStatesInPlace();
                 ColgramUiKit.showNotice(hostFragment, R.drawable.msg_delete,
                         next ? "Анти-удаление включено" : "Анти-удаление отключено",
                         false);

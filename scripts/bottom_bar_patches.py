@@ -92,28 +92,12 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
         return
 
     norm_init, _ = _read_norm(path)
-    # 0. Native "Новости" (Channel Feed) tab constants, GlassTabView creation, and view tagging
-    if "private static final int POSITION_CONTACTS = 1;" in norm_init:
+    # 0. Native "Новости" (Channel Feed) + decoupled Settings/Calls 6-slot ViewPager constants
+    if "private static final int POSITION_CALLS = 4;" not in norm_init:
         _patch_eol_variants(
             path,
             [
-                """    public static final int TABS_COUNT = 4;
-    private static final int POSITION_CHATS = 0;
-    private static final int POSITION_CONTACTS = 1;
-    private static final int POSITION_CALLS_OR_SETTINGS = 2;
-    private static final int POSITION_PROFILE = 3;
-
-    private static final int INDEX_CHATS = 0;
-    private static final int INDEX_CONTACTS = 1;
-    private static final int INDEX_SETTINGS = 2;
-    private static final int INDEX_CALLS = 3;
-    private static final int INDEX_PROFILE = 4;
-
-    private static int indexToPosition(int index) {
-        return index > 2 ? index - 1 : index;
-    }"""
-            ],
-            """    public static final int TABS_COUNT = 5;
+                """    public static final int TABS_COUNT = 5;
     private static final int POSITION_CHATS = 0;
     private static final int POSITION_NEWS = 1;
     private static final int POSITION_CONTACTS = 2;
@@ -130,9 +114,43 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
     private static int indexToPosition(int index) {
         return index > INDEX_SETTINGS ? index - 1 : index;
     }""",
-            "MainTabsActivity add POSITION_NEWS and INDEX_NEWS constants",
+                """    public static final int TABS_COUNT = 4;
+    private static final int POSITION_CHATS = 0;
+    private static final int POSITION_CONTACTS = 1;
+    private static final int POSITION_CALLS_OR_SETTINGS = 2;
+    private static final int POSITION_PROFILE = 3;
+
+    private static final int INDEX_CHATS = 0;
+    private static final int INDEX_CONTACTS = 1;
+    private static final int INDEX_SETTINGS = 2;
+    private static final int INDEX_CALLS = 3;
+    private static final int INDEX_PROFILE = 4;
+
+    private static int indexToPosition(int index) {
+        return index > 2 ? index - 1 : index;
+    }""",
+            ],
+            """    public static final int TABS_COUNT = 6;
+    private static final int POSITION_CHATS = 0;
+    private static final int POSITION_NEWS = 1;
+    private static final int POSITION_CONTACTS = 2;
+    private static final int POSITION_SETTINGS = 3;
+    private static final int POSITION_CALLS = 4;
+    private static final int POSITION_PROFILE = 5;
+
+    private static final int INDEX_CHATS = 0;
+    private static final int INDEX_NEWS = 1;
+    private static final int INDEX_CONTACTS = 2;
+    private static final int INDEX_SETTINGS = 3;
+    private static final int INDEX_CALLS = 4;
+    private static final int INDEX_PROFILE = 5;
+
+    private static int indexToPosition(int index) {
+        return index;
+    }""",
+            "MainTabsActivity decouple POSITION_SETTINGS and POSITION_CALLS into 6 slots",
             eol_patch_fn=eol_patch_fn,
-            marker="private static final int POSITION_NEWS = 1;",
+            marker="private static final int POSITION_CALLS = 4;",
         )
 
     if "tabs = new GlassTabView[5];" in norm_init:
@@ -383,6 +401,70 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
         marker="                });\n        checkUi_callTabVisible(getUserConfig().showCallsTab, false);",
     )
 
+    # 5b. Remove redundant pre-attach checkUi_callTabVisible before colgramBarController.attach
+    _patch_eol_variants(
+        path,
+        [
+            """            tabsView.addView(tabs[index]);
+            tabsView.setViewVisible(view, true, false);
+        }
+        checkUi_callTabVisible(getUserConfig().showCallsTab, false);
+
+        selectTab(viewPager.getCurrentPosition(), false);"""
+        ],
+        """            tabsView.addView(tabs[index]);
+            tabsView.setViewVisible(view, true, false);
+        }
+
+        selectTab(viewPager.getCurrentPosition(), false);""",
+        "MainTabsActivity.createView remove redundant pre-attach checkUi_callTabVisible",
+        eol_patch_fn=eol_patch_fn,
+        marker="""            tabsView.addView(tabs[index]);
+            tabsView.setViewVisible(view, true, false);
+        }
+
+        selectTab(viewPager.getCurrentPosition(), false);""",
+    )
+
+    # 5c. openCallsSelector bidirectional sync with ColgramBottomBarConfig "calls" without hiding Settings
+    _patch_eol_variants(
+        path,
+        [
+            """        if (getUserConfig().showCallsTab) {
+            o.add(R.drawable.msg_archive_hide, getString(R.string.HideCallTab), () -> {
+                getUserConfig().setShowCallsTab(false);
+                checkUi_callTabVisible(false, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+            });
+        } else {
+            o.add(R.drawable.menu_add_tab_24, getString(R.string.GroupCallShowInMainTabs), () -> {
+                getUserConfig().setShowCallsTab(true);
+                checkUi_callTabVisible(true, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+            });
+        }"""
+        ],
+        """        final boolean colgramCallsShown = ColgramBottomBarConfig.isNativeTabEnabled(org.colgram.core.ColgramBottomBarPolicy.KEY_CALLS);
+        if (colgramCallsShown) {
+            o.add(R.drawable.msg_archive_hide, getString(R.string.HideCallTab), () -> {
+                getUserConfig().setShowCallsTab(false);
+                ColgramBottomBarConfig.setNativeTabEnabled(org.colgram.core.ColgramBottomBarPolicy.KEY_CALLS, false);
+                checkUi_callTabVisible(false, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+            });
+        } else {
+            o.add(R.drawable.menu_add_tab_24, getString(R.string.GroupCallShowInMainTabs), () -> {
+                getUserConfig().setShowCallsTab(true);
+                ColgramBottomBarConfig.setNativeTabEnabled(org.colgram.core.ColgramBottomBarPolicy.KEY_CALLS, true);
+                checkUi_callTabVisible(true, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+            });
+        }""",
+        "MainTabsActivity.openCallsSelector bidirectional sync with ColgramBottomBarConfig",
+        eol_patch_fn=eol_patch_fn,
+        marker="final boolean colgramCallsShown = ColgramBottomBarConfig.isNativeTabEnabled(",
+    )
+
     # 6. openFolder() uses projected POSITION_CHATS
     _patch_eol_variants(
         path,
@@ -418,24 +500,11 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
         marker="final int chatsPos = colgramBarController.toActivePosition(POSITION_CHATS);",
     )
 
-    # 7. onViewPagerScrollEnd() uses projected active positions with >= 0 guards
+    # 7. onViewPagerScrollEnd() uses projected active positions with >= 0 guards (decoupled POSITION_CALLS)
     _patch_eol_variants(
         path,
         [
             """            final int currentPosition = viewPager.getCurrentPosition();
-            if (currentPosition != POSITION_CALLS_OR_SETTINGS && dropCallsFragmentAfterPageScroll) {
-                dropFragmentAtPosition(POSITION_CALLS_OR_SETTINGS);
-                dropCallsFragmentAfterPageScroll = false;
-            }
-            if (currentPosition != POSITION_PROFILE) {
-                dropFragmentAtPosition(POSITION_PROFILE);
-            }
-            if (pendingFolderId != null && currentPosition == POSITION_CHATS && dialogsActivity != null) {
-                dialogsActivity.scrollToFolder(pendingFolderId);
-                pendingFolderId = null;
-            }"""
-        ],
-        """            final int currentPosition = viewPager.getCurrentPosition();
             final int callsOrSettingsPos = colgramBarController.toActivePosition(POSITION_CALLS_OR_SETTINGS);
             if (callsOrSettingsPos >= 0 && currentPosition != callsOrSettingsPos && dropCallsFragmentAfterPageScroll) {
                 dropFragmentAtPosition(callsOrSettingsPos);
@@ -450,9 +519,37 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
                 dialogsActivity.scrollToFolder(pendingFolderId);
                 pendingFolderId = null;
             }""",
-        "MainTabsActivity.onViewPagerScrollEnd projected drop/scroll",
+            """            final int currentPosition = viewPager.getCurrentPosition();
+            if (currentPosition != POSITION_CALLS_OR_SETTINGS && dropCallsFragmentAfterPageScroll) {
+                dropFragmentAtPosition(POSITION_CALLS_OR_SETTINGS);
+                dropCallsFragmentAfterPageScroll = false;
+            }
+            if (currentPosition != POSITION_PROFILE) {
+                dropFragmentAtPosition(POSITION_PROFILE);
+            }
+            if (pendingFolderId != null && currentPosition == POSITION_CHATS && dialogsActivity != null) {
+                dialogsActivity.scrollToFolder(pendingFolderId);
+                pendingFolderId = null;
+            }""",
+        ],
+        """            final int currentPosition = viewPager.getCurrentPosition();
+            final int callsPos = colgramBarController.toActivePosition(POSITION_CALLS);
+            if (callsPos >= 0 && currentPosition != callsPos && dropCallsFragmentAfterPageScroll) {
+                dropFragmentAtPosition(callsPos);
+                dropCallsFragmentAfterPageScroll = false;
+            }
+            final int profilePos = colgramBarController.toActivePosition(POSITION_PROFILE);
+            if (profilePos >= 0 && currentPosition != profilePos) {
+                dropFragmentAtPosition(profilePos);
+            }
+            final int chatsPos = colgramBarController.toActivePosition(POSITION_CHATS);
+            if (pendingFolderId != null && chatsPos >= 0 && currentPosition == chatsPos && dialogsActivity != null) {
+                dialogsActivity.scrollToFolder(pendingFolderId);
+                pendingFolderId = null;
+            }""",
+        "MainTabsActivity.onViewPagerScrollEnd projected drop/scroll with POSITION_CALLS",
         eol_patch_fn=eol_patch_fn,
-        marker="final int callsOrSettingsPos = colgramBarController.toActivePosition(POSITION_CALLS_OR_SETTINGS);",
+        marker="final int callsPos = colgramBarController.toActivePosition(POSITION_CALLS);",
     )
 
     # 8. getFragmentsCount(), getStartPosition(), prepareDialogsActivity(), createBaseFragmentAt()
@@ -535,6 +632,35 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
             marker="return new ColgramNewsFeedActivity(args);",
         )
 
+    # 8b. Decouple POSITION_SETTINGS and POSITION_CALLS in createBaseFragmentAt
+    _patch_eol_variants(
+        path,
+        [
+            """        } else if (position == POSITION_CALLS_OR_SETTINGS) {
+            if (getUserConfig().showCallsTab) {
+                Bundle args = new Bundle();
+                args.putBoolean("needFinishFragment", false);
+                args.putBoolean("hasMainTabs", true);
+                return new CallLogActivity(args);
+            }
+            Bundle args = new Bundle();
+            args.putBoolean("hasMainTabs", true);
+            return new SettingsActivity(args);"""
+        ],
+        """        } else if (position == POSITION_SETTINGS) {
+            Bundle args = new Bundle();
+            args.putBoolean("hasMainTabs", true);
+            return new SettingsActivity(args);
+        } else if (position == POSITION_CALLS) {
+            Bundle args = new Bundle();
+            args.putBoolean("needFinishFragment", false);
+            args.putBoolean("hasMainTabs", true);
+            return new CallLogActivity(args);""",
+        "MainTabsActivity.createBaseFragmentAt separate POSITION_SETTINGS and POSITION_CALLS",
+        eol_patch_fn=eol_patch_fn,
+        marker="} else if (position == POSITION_CALLS) {",
+    )
+
     # 9. selectTab() and setGestureSelectedOverride()
     _patch_eol_variants(
         path,
@@ -605,17 +731,6 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
             """        } else if (id == NotificationCenter.callTabsVisibleToggled) {
             final boolean callTabsVisible = getUserConfig().showCallsTab;
             checkUi_callTabVisible(callTabsVisible, true);
-            if (viewPager != null && viewPager.getCurrentPosition() == POSITION_CALLS_OR_SETTINGS) {
-                viewPager.scrollToPosition(POSITION_CHATS);
-                selectTab(POSITION_CHATS, true);
-                dropCallsFragmentAfterPageScroll = true;
-            } else {
-                dropFragmentAtPosition(POSITION_CALLS_OR_SETTINGS);
-            }"""
-        ],
-        """        } else if (id == NotificationCenter.callTabsVisibleToggled) {
-            final boolean callTabsVisible = getUserConfig().showCallsTab;
-            checkUi_callTabVisible(callTabsVisible, true);
             final int callsOrSettingsActivePos = colgramBarController.toActivePosition(POSITION_CALLS_OR_SETTINGS);
             final int chatsActivePos = colgramBarController.getStartActivePosition(POSITION_CHATS);
             if (callsOrSettingsActivePos >= 0 && viewPager != null && viewPager.getCurrentPosition() == callsOrSettingsActivePos) {
@@ -625,9 +740,33 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
             } else if (callsOrSettingsActivePos >= 0) {
                 dropFragmentAtPosition(callsOrSettingsActivePos);
             }""",
-        "MainTabsActivity.callTabsVisibleToggled projected pos",
+            """        } else if (id == NotificationCenter.callTabsVisibleToggled) {
+            final boolean callTabsVisible = getUserConfig().showCallsTab;
+            checkUi_callTabVisible(callTabsVisible, true);
+            if (viewPager != null && viewPager.getCurrentPosition() == POSITION_CALLS_OR_SETTINGS) {
+                viewPager.scrollToPosition(POSITION_CHATS);
+                selectTab(POSITION_CHATS, true);
+                dropCallsFragmentAfterPageScroll = true;
+            } else {
+                dropFragmentAtPosition(POSITION_CALLS_OR_SETTINGS);
+            }""",
+        ],
+        """        } else if (id == NotificationCenter.callTabsVisibleToggled) {
+            final boolean callTabsVisible = getUserConfig().showCallsTab;
+            ColgramBottomBarConfig.setNativeTabEnabled(org.colgram.core.ColgramBottomBarPolicy.KEY_CALLS, callTabsVisible);
+            checkUi_callTabVisible(callTabsVisible, true);
+            final int callsActivePos = colgramBarController.toActivePosition(POSITION_CALLS);
+            final int chatsActivePos = colgramBarController.getStartActivePosition(POSITION_CHATS);
+            if (!callTabsVisible && callsActivePos >= 0 && viewPager != null && viewPager.getCurrentPosition() == callsActivePos) {
+                viewPager.scrollToPosition(chatsActivePos);
+                selectTab(chatsActivePos, true);
+                dropCallsFragmentAfterPageScroll = true;
+            } else if (!callTabsVisible && callsActivePos >= 0) {
+                dropFragmentAtPosition(callsActivePos);
+            }""",
+        "MainTabsActivity.callTabsVisibleToggled sync POSITION_CALLS without hiding Settings",
         eol_patch_fn=eol_patch_fn,
-        marker="final int callsOrSettingsActivePos = colgramBarController.toActivePosition(POSITION_CALLS_OR_SETTINGS);",
+        marker="final int callsActivePos = colgramBarController.toActivePosition(POSITION_CALLS);",
     )
     _patch_eol_variants(
         path,

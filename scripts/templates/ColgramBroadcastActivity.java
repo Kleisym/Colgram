@@ -140,6 +140,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private static final int ACT_FOCUS_CHAT_TOGGLE_EXCLUDE = 25;
     private static final int ACT_FOCUS_FOLDER_TOGGLE = 26;
     private static final int ACT_FOCUS_FOLDER_ONLY = 27;
+    private static final int ACT_SEND_INSTRUCTION_SAVED = 28;
 
     private static final String ARG_FOCUS_DIALOG_ID = "focus_dialog_id";
     private static final String ARG_FOCUS_TITLE = "focus_title";
@@ -395,6 +396,17 @@ public class ColgramBroadcastActivity extends BaseFragment {
             case ACT_SHOW_HELP:
                 showCommandsHelpSheet();
                 break;
+            case ACT_SEND_INSTRUCTION_SAVED: {
+                if (!ColgramConfig.isColemailerCommandsEnabled()) {
+                    ColgramConfig.setColemailerCommandsEnabled(true);
+                }
+                boolean sent = ColgramNativeColemailerBridge.sendInstructionToSavedMessages(currentAccount);
+                ColgramUiKit.showNotice(this, R.drawable.msg_bots,
+                        sent ? "Инструкция !инструкция отправлена в «Избранное»"
+                                : "Не удалось отправить в «Избранное» — войдите в аккаунт", !sent);
+                rebuildRows();
+                break;
+            }
             case ACT_START_RUN:
                 confirmAndStartRun();
                 break;
@@ -2159,11 +2171,15 @@ public class ColgramBroadcastActivity extends BaseFragment {
         rows.add(new Row(ROW_CHECK, "Рассыльщик Colgram", null,
                 ColgramConfig.isBroadcasterEnabled(), ACT_TOGGLE_ENABLED,
                 R.drawable.msg_send, ColgramMenuChrome.COLOR_BLUE));
+        boolean cmdsOn = ColgramConfig.isColemailerCommandsEnabled();
         rows.add(new Row(ROW_CHECK, "Управление командами (!инструкция)", null,
-                ColgramConfig.isColemailerCommandsEnabled(), ACT_TOGGLE_COMMANDS,
+                cmdsOn, ACT_TOGGLE_COMMANDS,
                 R.drawable.msg_bots, ColgramMenuChrome.COLOR_VIOLET));
+        rows.add(new Row(ROW_ACTION, "Отправить !инструкция в Избранное",
+                cmdsOn ? "Вкл · только «Избранное»" : "Выкл · включите для !инструкция", false, ACT_SEND_INSTRUCTION_SAVED,
+                R.drawable.msg_send, ColgramMenuChrome.COLOR_INDIGO));
         rows.add(new Row(ROW_ACTION, "Справка по командам (!инструкция)",
-                "только «Избранное» (выкл. по умолчанию)", false, ACT_SHOW_HELP,
+                cmdsOn ? "Вкл · только «Избранное»" : "Выкл · включите для !инструкция", false, ACT_SHOW_HELP,
                 R.drawable.msg_info, ColgramMenuChrome.COLOR_INDIGO));
         if (snap.running) {
             rows.add(new Row(ROW_ACTION, snap.paused ? "Продолжить рассылку" : "Поставить на паузу",

@@ -277,7 +277,7 @@ class SessionHygieneContractsTest(unittest.TestCase):
 
         ws = read_text(CORE / "ColgramTelegramWsBridge.java")
         self.assertIn("PREWARM_MAX_PER_BUCKET = 1;", ws)
-        self.assertIn("PREWARM_MEDIA_MAX_PER_BUCKET = 1;", ws)
+        self.assertIn("PREWARM_MEDIA_MAX_PER_BUCKET = 2;", ws)
         self.assertIn("PREWARM_TTL_MS = 75_000L;", ws)
         self.assertIn("PREWARM_REFRESH_MS = 60_000L;", ws)
 

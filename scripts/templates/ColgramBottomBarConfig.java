@@ -145,6 +145,26 @@ public final class ColgramBottomBarConfig {
         return ColgramBottomBarPolicy.isNativeTabEnabled(key, getDisabledNativeKeys());
     }
 
+    public static void setNativeTabEnabled(String key, boolean enabled) {
+        if (key == null) return;
+        String norm = key.trim().toLowerCase(java.util.Locale.ROOT);
+        if (norm.isEmpty() || ColgramBottomBarPolicy.isToggleLocked(norm)) {
+            return;
+        }
+        Set<String> current = getDisabledNativeKeys();
+        boolean currentlyEnabled = !current.contains(norm);
+        if (currentlyEnabled == enabled) {
+            return;
+        }
+        Set<String> next = new LinkedHashSet<>(current);
+        if (enabled) {
+            next.remove(norm);
+        } else {
+            next.add(norm);
+        }
+        setDisabledNativeKeys(next);
+    }
+
     public static void setDisabledNativeKeys(Set<String> keys) {
         Set<String> clean = new LinkedHashSet<>();
         if (keys != null) {
@@ -741,22 +761,24 @@ public final class ColgramBottomBarConfig {
             for (int i = 0; i < ALL_BUTTONS.length; i++) {
                 if (checked[i] && isButtonAvailable(ALL_BUTTONS[i])) selected.add(ALL_BUTTONS[i].id);
             }
-            applyConfig(disabledNative, selected);
+            boolean callsToggled = false;
             try {
                 int acc = hostFragment.getCurrentAccount();
                 UserConfig uc = UserConfig.getInstance(acc);
                 boolean callsOn = !disabledNative.contains(ColgramBottomBarPolicy.KEY_CALLS);
-                boolean settingsOn = !disabledNative.contains(ColgramBottomBarPolicy.KEY_SETTINGS);
-                if (callsOn && !settingsOn && !uc.showCallsTab) {
-                    uc.showCallsTab = true;
+                if (uc.showCallsTab != callsOn) {
+                    uc.showCallsTab = callsOn;
                     uc.saveConfig(false);
-                    NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.callTabsVisibleToggled);
-                } else if (settingsOn && !callsOn && uc.showCallsTab) {
-                    uc.showCallsTab = false;
-                    uc.saveConfig(false);
-                    NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+                    callsToggled = true;
                 }
             } catch (Throwable ignored) {}
+            applyConfig(disabledNative, selected);
+            if (callsToggled) {
+                try {
+                    int acc = hostFragment.getCurrentAccount();
+                    NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+                } catch (Throwable ignored) {}
+            }
             if (onApplied != null) onApplied.run();
             sheet.dismiss();
             ColgramUiKit.showNotice(act, R.drawable.msg_check_s,

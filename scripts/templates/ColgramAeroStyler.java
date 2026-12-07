@@ -25,6 +25,7 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Components.CubicBezierInterpolator;
 import org.telegram.ui.Components.LayoutHelper;
 
 /**
@@ -718,7 +719,9 @@ public final class ColgramAeroStyler {
         private int cachedWidth;
         private boolean cachedDark;
         private boolean cachedCyber;
-        private final float phase = 0.5f;
+        private float sheenPhase = 0.5f;
+        private ValueAnimator sheenAnim;
+        private boolean sheenPlayed;
 
         AccentHairlineStrip(Context ctx) {
             super(ctx);
@@ -730,7 +733,49 @@ public final class ColgramAeroStyler {
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
-            invalidate();
+            if (!sheenPlayed && ColgramMenuChrome.canRunRichMotion(getContext())
+                    && org.colgram.core.ColgramDesignConfig.getNeonIntensity() > 0) {
+                sheenPlayed = true;
+                if (sheenAnim != null) {
+                    sheenAnim.cancel();
+                }
+                sheenAnim = ValueAnimator.ofFloat(0f, 1f);
+                sheenAnim.setDuration(720L);
+                sheenAnim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+                sheenAnim.addUpdateListener(a -> {
+                    sheenPhase = (float) a.getAnimatedValue();
+                    invalidate();
+                });
+                sheenAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(android.animation.Animator animation) {
+                        sheenPhase = 0.5f;
+                        sheenAnim = null;
+                        invalidate();
+                    }
+
+                    @Override
+                    public void onAnimationCancel(android.animation.Animator animation) {
+                        sheenPhase = 0.5f;
+                        sheenAnim = null;
+                    }
+                });
+                sheenAnim.start();
+            } else {
+                sheenPhase = 0.5f;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            sheenPlayed = false;
+            if (sheenAnim != null) {
+                sheenAnim.cancel();
+                sheenAnim = null;
+            }
+            sheenPhase = 0.5f;
         }
 
         private int cachedAccent;
@@ -770,12 +815,12 @@ public final class ColgramAeroStyler {
                         new float[]{0f, 0.28f, 0.52f, 0.76f, 1f},
                         Shader.TileMode.CLAMP
                 );
-                float shift = (phase * 1.85f - 0.42f) * w;
-                shaderMatrix.setTranslate(shift, 0f);
-                cachedGradient.setLocalMatrix(shaderMatrix);
                 paint.setShader(cachedGradient);
                 wavePaint.setShader(cachedGradient);
             }
+            float shift = (sheenPhase * 1.85f - 0.42f) * w;
+            shaderMatrix.setTranslate(shift, 0f);
+            cachedGradient.setLocalMatrix(shaderMatrix);
 
             // Soft bottom glow bed
             canvas.drawRect(0, h - dp(1.2f), w, h, paint);
@@ -784,7 +829,7 @@ public final class ColgramAeroStyler {
             if (cachedWaveW != w || cachedWaveH != h) {
                 cachedWaveW = w;
                 cachedWaveH = h;
-                float t = phase * (float) (Math.PI * 2.0);
+                float t = 0.5f * (float) (Math.PI * 2.0);
                 float midY = h * 0.56f;
                 float amp = Math.max(1f, h * 0.34f);
                 wavePath.rewind();

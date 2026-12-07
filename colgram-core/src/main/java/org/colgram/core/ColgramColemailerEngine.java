@@ -213,6 +213,7 @@ public final class ColgramColemailerEngine {
         public volatile int batchSize = 10;
         public volatile int batchPauseSec = 30;
         public volatile int repeatIntervalMin = 0;
+        public volatile int autoDeleteSec = 0;
         public volatile String mediaPath = "";
         public final List<TextEntity> entities = new ArrayList<>();
         public volatile String entitiesJson = "";
@@ -348,14 +349,20 @@ public final class ColgramColemailerEngine {
         public final int intB;
         public final boolean valid;
         public final String error;
+        public final int bodyOffset;
 
         public BangCommand(String action, String rawArg, int intA, int intB, boolean valid, String error) {
+            this(action, rawArg, intA, intB, valid, error, -1);
+        }
+
+        public BangCommand(String action, String rawArg, int intA, int intB, boolean valid, String error, int bodyOffset) {
             this.action = action;
             this.rawArg = rawArg == null ? "" : rawArg;
             this.intA = intA;
             this.intB = intB;
             this.valid = valid;
             this.error = error == null ? "" : error;
+            this.bodyOffset = bodyOffset;
         }
     }
 
@@ -812,6 +819,7 @@ public final class ColgramColemailerEngine {
         c.batchSize = 10;
         c.batchPauseSec = 30;
         c.repeatIntervalMin = 0;
+        c.autoDeleteSec = 0;
         c.mediaPath = "";
         c.entities.clear();
         c.entitiesJson = "";
@@ -993,15 +1001,46 @@ public final class ColgramColemailerEngine {
             folderTargetsCache.put(cacheKey, Collections.unmodifiableSet(new LinkedHashSet<>(safeIds)));
         }
         boolean changed = false;
+        String normFolder = normalizeFolderQuery(folderName);
         for (BroadcastCampaign c : campaigns.values()) {
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
-            if (folderName.equalsIgnoreCase(c.folderName)) {
+            boolean matchesFolder = folderName.equalsIgnoreCase(c.folderName)
+                    || (!normFolder.isEmpty() && normFolder.equals(normalizeFolderQuery(c.folderName)));
+            if (!matchesFolder && !c.folderNames.isEmpty()) {
+                for (String fn : c.folderNames) {
+                    if (fn != null && (folderName.equalsIgnoreCase(fn)
+                            || (!normFolder.isEmpty() && normFolder.equals(normalizeFolderQuery(fn))))) {
+                        matchesFolder = true;
+                        break;
+                    }
+                }
+            }
+            if (matchesFolder) {
                 LinkedHashSet<Long> merged = new LinkedHashSet<>();
-                for (Long id : safeIds) {
-                    if (id != null && !c.excludeChatIds.contains(id)
-                            && !ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(id)
-                            && !ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(id)) {
-                        merged.add(id);
+                if (c.folderNames.size() <= 1) {
+                    for (Long id : safeIds) {
+                        if (id != null && !c.excludeChatIds.contains(id)
+                                && !ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(id)
+                                && !ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(id)) {
+                            merged.add(id);
+                        }
+                    }
+                } else {
+                    for (String fn : c.folderNames) {
+                        Set<Long> cached = folderTargetsCache.get(folderCacheKey(account, fn));
+                        if (cached == null && (folderName.equalsIgnoreCase(fn)
+                                || (!normFolder.isEmpty() && normFolder.equals(normalizeFolderQuery(fn))))) {
+                            cached = safeIds;
+                        }
+                        if (cached != null) {
+                            for (Long id : cached) {
+                                if (id != null && !c.excludeChatIds.contains(id)
+                                        && !ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(id)
+                                        && !ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(id)) {
+                                    merged.add(id);
+                                }
+                            }
+                        }
                     }
                 }
                 for (Long inc : c.includeChatIds) {
@@ -1856,33 +1895,136 @@ public final class ColgramColemailerEngine {
         return parts.isEmpty() ? "без фильтров" : String.join(", ", parts);
     }
 
+    /** Normalizes folder queries for matching: lowercase, `ё`->`е`, strips emoji/symbols, collapses whitespace. */
+    public static String normalizeFolderQuery(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String lower = raw.toLowerCase(Locale.ROOT).replace('ё', 'е');
+        StringBuilder sb = new StringBuilder(lower.length());
+        boolean prevSpace = true;
+        for (int i = 0; i < lower.length(); ) {
+            int cp = lower.codePointAt(i);
+            i += Character.charCount(cp);
+            if (Character.isLetterOrDigit(cp)) {
+                sb.appendCodePoint(cp);
+                prevSpace = false;
+            } else if (Character.isWhitespace(cp) || cp == '-' || cp == '_') {
+                if (!prevSpace) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    /** Fast gate matching `!command` with optional leading whitespace, ignoring `!!` or bare `!`. */
+    public static boolean startsWithBangCommand(String rawText) {
+        if (rawText == null || rawText.length() < 2) return false;
+        int idx = 0;
+        int len = rawText.length();
+        while (idx < len && Character.isWhitespace(rawText.charAt(idx))) idx++;
+        if (idx + 1 >= len) return false;
+        if (rawText.charAt(idx) != '!') return false;
+        char next = rawText.charAt(idx + 1);
+        return next != '!' && !Character.isWhitespace(next);
+    }
+
+    private static int parseDurationMinutes(String arg) {
+        if (arg == null) return -1;
+        String t = arg.trim().toLowerCase(Locale.ROOT);
+        if (t.isEmpty()) return -1;
+        if (t.equals("0") || t.equals("выкл") || t.equals("off") || t.equals("нет") || t.equals("убрать")) {
+            return 0;
+        }
+        String digits = t.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return -1;
+        int val;
+        try {
+            val = Integer.parseInt(digits);
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+        if (val <= 0) return 0;
+        if (t.contains("д") || t.contains("d")) {
+            return Math.min(43200, val * 1440);
+        }
+        if (t.contains("ч") || t.contains("h")) {
+            return Math.min(43200, val * 60);
+        }
+        return Math.min(43200, val);
+    }
+
+    private static int parseDurationSeconds(String arg) {
+        if (arg == null) return -1;
+        String t = arg.trim().toLowerCase(Locale.ROOT);
+        if (t.isEmpty()) return -1;
+        if (t.equals("0") || t.equals("выкл") || t.equals("off") || t.equals("нет") || t.equals("убрать")) {
+            return 0;
+        }
+        String digits = t.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return -1;
+        int val;
+        try {
+            val = Integer.parseInt(digits);
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+        if (val <= 0) return 0;
+        if (t.contains("ч") || t.contains("h")) {
+            return Math.min(86400, val * 3600);
+        }
+        if (t.contains("м") || t.contains("m")) {
+            return Math.min(86400, val * 60);
+        }
+        return Math.min(86400, val);
+    }
+
     /**
-     * Pure-Java parser for opt-in Saved-Messages Colemailer `!` commands.
+     * Pure-Java parser for Saved-Messages Colemailer `!` commands.
+     * Preserves exact verbatim body slice + UTF-16 `bodyOffset` for rich entities & Premium Emoji.
      * Returns null for non-command text so ordinary `!` messages send normally.
      */
     public static BangCommand parseBangCommand(String rawText) {
-        if (rawText == null) return null;
-        String trimmed = rawText.trim();
-        if (!trimmed.startsWith("!") || trimmed.length() < 2) return null;
-        int nl = trimmed.indexOf('\n');
-        String firstLine = nl >= 0 ? trimmed.substring(0, nl).trim() : trimmed;
-        String restBody = nl >= 0 ? trimmed.substring(nl + 1).trim() : "";
-        int sp = -1;
-        for (int i = 0; i < firstLine.length(); i++) {
-            if (Character.isWhitespace(firstLine.charAt(i))) {
-                sp = i;
-                break;
-            }
+        if (!startsWithBangCommand(rawText)) return null;
+        int len = rawText.length();
+        int cmdStart = 0;
+        while (cmdStart < len && Character.isWhitespace(rawText.charAt(cmdStart))) cmdStart++;
+        int cmdEnd = cmdStart;
+        while (cmdEnd < len && !Character.isWhitespace(rawText.charAt(cmdEnd))) cmdEnd++;
+        String cmd = rawText.substring(cmdStart, cmdEnd).toLowerCase(Locale.ROOT);
+
+        // Find exact UTF-16 start of verbatim body (skip spaces/tabs after command token, plus at most one newline)
+        int bodyStart = cmdEnd;
+        while (bodyStart < len && (rawText.charAt(bodyStart) == ' ' || rawText.charAt(bodyStart) == '\t')) {
+            bodyStart++;
         }
-        String cmd = (sp > 0 ? firstLine.substring(0, sp) : firstLine).toLowerCase(Locale.ROOT);
-        String lineArg = sp > 0 ? firstLine.substring(sp + 1).trim() : "";
-        String fullArg = restBody.isEmpty() ? lineArg : (lineArg.isEmpty() ? restBody : lineArg + "\n" + restBody);
+        if (bodyStart < len && rawText.charAt(bodyStart) == '\r') {
+            bodyStart++;
+            if (bodyStart < len && rawText.charAt(bodyStart) == '\n') bodyStart++;
+        } else if (bodyStart < len && rawText.charAt(bodyStart) == '\n') {
+            bodyStart++;
+        }
+        int bodyEnd = len;
+        while (bodyEnd > bodyStart && Character.isWhitespace(rawText.charAt(bodyEnd - 1))) {
+            bodyEnd--;
+        }
+        String verbatimBody = bodyEnd > bodyStart ? rawText.substring(bodyStart, bodyEnd) : "";
+        int effectiveBodyOffset = verbatimBody.isEmpty() ? -1 : bodyStart;
+
+        int firstNl = rawText.indexOf('\n', cmdEnd);
+        String lineArg = (firstNl >= 0
+                ? rawText.substring(cmdEnd, firstNl)
+                : rawText.substring(cmdEnd)).trim();
 
         switch (cmd) {
             case "!инструкция":
             case "!помощь":
             case "!help":
                 return new BangCommand("help", "", 0, 0, true, "");
+            case "!рассылка":
+            case "!рассыл":
+            case "!broadcast":
+                return new BangCommand("broadcast", lineArg.toLowerCase(Locale.ROOT), 0, 0, true, "");
             case "!статус":
             case "!status":
                 return new BangCommand("status", "", 0, 0, true, "");
@@ -1895,25 +2037,51 @@ public final class ColgramColemailerEngine {
                     return new BangCommand("folder", "", 0, 0, false, "Укажите имя или номер папки: !папка Работа");
                 }
                 return new BangCommand("folder", lineArg, 0, 0, true, "");
+            case "!чаты":
+            case "!список":
+            case "!chats":
+            case "!list":
+                return new BangCommand("chats", lineArg, 0, 0, true, "");
+            case "!добавить":
+            case "!add":
+                return new BangCommand("add_chat", lineArg, 0, 0, true, "");
+            case "!удалить":
+            case "!убрать":
+            case "!remove":
+            case "!del":
+                return new BangCommand("remove_chat", lineArg, 0, 0, true, "");
             case "!текст":
             case "!text":
-                if (fullArg.isEmpty()) {
-                    return new BangCommand("text", "", 0, 0, false, "Укажите текст рассылки: !текст Привет, {first_name}!");
+                if (verbatimBody.isEmpty()) {
+                    return new BangCommand("text", "", 0, 0, false,
+                            "Укажите текст рассылки или ответьте (reply) командой !текст на пост: !текст Привет, {first_name}!", -1);
                 }
-                return new BangCommand("text", fullArg, 0, 0, true, "");
+                return new BangCommand("text", verbatimBody, 0, 0, true, "", effectiveBodyOffset);
+            case "!медиа":
+            case "!media":
+                return new BangCommand("media", lineArg.toLowerCase(Locale.ROOT), 0, 0, true, "");
             case "!интервал":
             case "!interval": {
                 if (lineArg.isEmpty()) {
                     return new BangCommand("interval", "", 0, 0, false, "Формат: !интервал 2-6 (в секундах)");
                 }
+                String lowArg = lineArg.toLowerCase(Locale.ROOT);
+                // Reject minute/hour units explicitly instead of silently stripping them to seconds
+                if (lowArg.matches(".*\\d+\\s*(м|мин|m|min|ч|час|h|hr|hour).*")) {
+                    return new BangCommand("interval", lineArg, 0, 0, false,
+                            "Интервал между чатами задаётся в секундах (напр. !интервал 3-7). Для повтора рассылки используйте !автоповтор " + lineArg);
+                }
                 String[] nums = lineArg.replace("–", "-").replace("—", "-").split("[-\\s,]+");
                 List<Integer> vals = new ArrayList<>(2);
                 for (String tok : nums) {
                     if (tok.isEmpty()) continue;
-                    String digits = tok.replaceAll("[^0-9]", "");
-                    if (!digits.isEmpty()) {
-                        vals.add(parseClampedInt(digits, 2, 1, 300));
+                    String lowTok = tok.toLowerCase(Locale.ROOT);
+                    String stripped = lowTok.replaceAll("(сек|sec|с|s)$", "");
+                    if (!stripped.matches("\\d+")) {
+                        return new BangCommand("interval", lineArg, 0, 0, false,
+                                "Неверная единица «" + tok + "». Укажите секунды, напр. !интервал 2-6");
                     }
+                    vals.add(parseClampedInt(stripped, 2, 1, 300));
                 }
                 if (vals.isEmpty()) {
                     return new BangCommand("interval", lineArg, 0, 0, false, "Неверный интервал. Пример: !интервал 2-6");
@@ -1945,6 +2113,49 @@ public final class ColgramColemailerEngine {
                 int pauseS = vals.size() > 1 ? Math.max(0, Math.min(3600, vals.get(1))) : 30;
                 return new BangCommand("batch", lineArg, batchN, pauseS, true, "");
             }
+            case "!автоповтор":
+            case "!расписание":
+            case "!repeat": {
+                if (lineArg.isEmpty()) {
+                    return new BangCommand("repeat", "", -1, 0, true, "");
+                }
+                int mins = parseDurationMinutes(lineArg);
+                if (mins < 0) {
+                    return new BangCommand("repeat", lineArg, 0, 0, false,
+                            "Формат: !автоповтор 30м, !автоповтор 2ч или !автоповтор выкл");
+                }
+                return new BangCommand("repeat", lineArg, mins, 0, true, "");
+            }
+            case "!автоудаление":
+            case "!autodelete": {
+                if (lineArg.isEmpty()) {
+                    return new BangCommand("autodelete", "", -1, 0, true, "");
+                }
+                int secs = parseDurationSeconds(lineArg);
+                if (secs < 0) {
+                    return new BangCommand("autodelete", lineArg, 0, 0, false,
+                            "Формат: !автоудаление 60с, !автоудаление 5м или !автоудаление выкл");
+                }
+                return new BangCommand("autodelete", lineArg, secs, 0, true, "");
+            }
+            case "!кнопки":
+            case "!buttons":
+                return new BangCommand("buttons", verbatimBody, 0, 0, true, "", effectiveBodyOffset);
+            case "!лог":
+            case "!log": {
+                int limit = 10;
+                if (!lineArg.isEmpty()) {
+                    String low = lineArg.toLowerCase(Locale.ROOT);
+                    if (low.equals("очистить") || low.equals("clear") || low.equals("сброс")) {
+                        return new BangCommand("log", "clear", 0, 0, true, "");
+                    }
+                    String digits = low.replaceAll("[^0-9]", "");
+                    if (!digits.isEmpty()) {
+                        limit = parseClampedInt(digits, 10, 1, 50);
+                    }
+                }
+                return new BangCommand("log", lineArg, limit, 0, true, "");
+            }
             case "!фильтры":
             case "!filters":
                 return new BangCommand("filters", lineArg.toLowerCase(Locale.ROOT), 0, 0, true, "");
@@ -1975,22 +2186,28 @@ public final class ColgramColemailerEngine {
     public static String formatBangInstructionText() {
         return "📨 Рассыльщик по папкам Colgram — инструкция\n\n"
                 + "Безопасность: команды `!` работают ТОЛЬКО в вашем «Избранном» (Saved Messages) "
-                + "и ТОЛЬКО при включённом переключателе «Управление командами (!инструкция)».\n\n"
+                + "и никогда не срабатывают от чужих сообщений.\n\n"
                 + "Основные команды:\n"
                 + "• !инструкция / !помощь — эта справка\n"
-                + "• !статус — текущие папки, текст, фильтры, задержка и прогресс\n"
-                + "• !папки — список всех папок Telegram с номерами и числом чатов\n"
-                + "• !папка <имя или номер> — добавить/убрать папку для рассылки\n"
-                + "• !текст <сообщение> — задать шаблон (теги: {name}, {first_name}, {username}, {time})\n"
-                + "• !интервал <мин-макс> — случайная пауза между чатами в сек (напр. !интервал 3-7)\n"
+                + "• !рассылка [вкл|выкл] — состояние или переключение рассыльщика\n"
+                + "• !статус — папки, чаты, текст, медиа, фильтры, задержка и прогресс\n"
+                + "• !папки — список папок Telegram с номерами и числом чатов\n"
+                + "• !папка <имя или номер> — добавить/убрать папку\n"
+                + "• !чаты / !список — список выбранных и исключённых чатов\n"
+                + "• !добавить <id/@user/имя> — добавить чат вручную\n"
+                + "• !удалить <id/@user/имя> — убрать/исключить чат\n"
+                + "• !текст <сообщение> (или reply !текст на пост) — шаблон с сохранением Premium-эмодзи, форматирования и тегов {name}, {first_name}, {username}, {time}\n"
+                + "• !медиа [убрать] (или фото/видео/файл с подписью !медиа, либо reply) — прикрепить/снять медиа\n"
+                + "• !кнопки <Текст | https://...> или !кнопки убрать — URL-кнопки поста\n"
+                + "• !интервал <мин-макс> — пауза между чатами в сек (напр. !интервал 3-7)\n"
                 + "• !пачка <N> <сек> — пауза после каждых N чатов (напр. !пачка 10 30)\n"
-                + "• !фильтры [мут|боты|архив|каналы|лс|группы|сброс] — показать или переключить фильтры\n"
-                + "• !тест — пробный прогон (показать итоговых получателей без отправки)\n"
-                + "• !старт — запустить рассылку по выбранным папкам\n"
-                + "• !пауза — поставить активную рассылку на паузу\n"
-                + "• !продолжить — продолжить после паузы\n"
-                + "• !стоп — немедленно остановить рассылку\n"
-                + "• !сброс — сбросить настройки рассылки";
+                + "• !автоповтор <30м|2ч|выкл> — периодический повтор рассылки\n"
+                + "• !автоудаление <60с|5м|выкл> — автоудаление отправленных постов (по умолч. выкл)\n"
+                + "• !фильтры [мут|боты|архив|каналы|лс|группы|сброс] — фильтры получателей\n"
+                + "• !тест — пробный прогон без отправки\n"
+                + "• !старт / !пауза / !продолжить / !стоп — управление отправкой\n"
+                + "• !лог [N|очистить] — журнал последних отправок\n"
+                + "• !сброс — сбросить настройки кампании";
     }
 
     // --- Rotations ---
@@ -2371,7 +2588,8 @@ public final class ColgramColemailerEngine {
                     .append('\t').append(c.sentCount)
                     .append('\t').append(c.failedCount)
                     .append('\t').append(esc(c.lastError))
-                    .append('\t').append(esc(serializeEntitiesJson(c.getEntitiesSnapshot()))).append('\n');
+                    .append('\t').append(esc(serializeEntitiesJson(c.getEntitiesSnapshot())))
+                    .append('\t').append(Math.max(0, c.autoDeleteSec)).append('\n');
             for (Map.Entry<Long, Long> tsEntry : c.chatLastSentAt.entrySet()) {
                 Long cid = tsEntry.getKey();
                 Long ts = tsEntry.getValue();
@@ -2515,6 +2733,15 @@ public final class ColgramColemailerEngine {
                             c.setEntities(deserializeEntitiesJson(unesc(p[16])));
                         } else {
                             c.setEntities(Collections.emptyList());
+                        }
+                        if (p.length >= 18 && !p[17].trim().isEmpty()) {
+                            try {
+                                c.autoDeleteSec = Math.max(0, Math.min(86400, Integer.parseInt(p[17].trim())));
+                            } catch (NumberFormatException ignored) {
+                                c.autoDeleteSec = 0;
+                            }
+                        } else {
+                            c.autoDeleteSec = 0;
                         }
                         c.refreshTargetSnapshot();
                     }

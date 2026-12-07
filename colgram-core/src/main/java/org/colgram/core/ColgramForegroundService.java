@@ -764,13 +764,15 @@ public class ColgramForegroundService extends Service {
         if (!ColgramConfig.isAlwaysBackgroundEnabled()) return;
         final boolean hasBots = hasConfiguredBotTokens(app);
         scheduleDozeKeepalive(app);
-        if (!hasBots && ColgramProxyManager.isTelegramConnected() && ColgramDpiBypass.isBound()) {
+        boolean[] preReapedMain = new boolean[1];
+        int preReapedStalled = ColgramDpiBypass.reapStalledTcpSessions(preReapedMain);
+        if (!hasBots && preReapedStalled == 0 && ColgramProxyManager.isTelegramConnected() && ColgramDpiBypass.isBound()) {
             return;
         }
         if (!dozePulseInFlight.compareAndSet(false, true)) return;
         final android.content.BroadcastReceiver.PendingResult claimedPending = PENDING_DOZE_RESULT.get();
         PENDING_DOZE_RESULT.remove();
-        final boolean needWakeRecovery = hasBots || !ColgramProxyManager.isTelegramConnected();
+        final boolean needWakeRecovery = hasBots || preReapedStalled > 0 || !ColgramProxyManager.isTelegramConnected();
         PowerManager.WakeLock wl = null;
         if (needWakeRecovery && !ColgramPowerGuard.shouldThrottle(app)) {
             try {
@@ -783,41 +785,62 @@ public class ColgramForegroundService extends Service {
             } catch (Throwable ignored) {}
         }
         final PowerManager.WakeLock wakeLock = wl;
+        final boolean hadPreReap = preReapedStalled > 0;
         Thread t = new Thread(() -> {
             boolean scheduledAsyncRelease = false;
             try {
                 boolean disconnected = !ColgramProxyManager.isTelegramConnected();
+                int reaped = hadPreReap ? preReapedStalled : 0;
                 if (disconnected) {
-                    ColgramDpiBypass.reapStaleSessions(10_000L, 0L);
+                    reaped += ColgramDpiBypass.reapStaleSessions(10_000L, 0L);
+                } else if (!hadPreReap) {
+                    reaped += ColgramDpiBypass.reapStalledTcpSessions();
                 }
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.restartIfDeadAndWait(2000L);
                 }
-                if (hasBots || disconnected) {
+                boolean reconnecting = disconnected || reaped > 0;
+                if (hasBots || reconnecting) {
                     kickActiveHumanAccounts(false, false);
                 }
                 if (wakeLock != null) {
-                    try {
-                        Looper mainLooper = Looper.getMainLooper();
-                        if (mainLooper != null) {
-                            new Handler(mainLooper).postDelayed(
-                                    () -> finishDozeKeepalivePulse(wakeLock, claimedPending), DOZE_PULSE_HOLD_MS);
+                    final long maxHoldMs = reconnecting ? DOZE_WAKELOCK_MS : DOZE_PULSE_HOLD_MS;
+                    if (reconnecting) {
+                        long deadline = safeElapsedRealtime() + maxHoldMs;
+                        while (safeElapsedRealtime() < deadline) {
+                            if (ColgramProxyManager.isTelegramConnected()) {
+                                break;
+                            }
+                            try {
+                                Thread.sleep(Math.min(DOZE_PULSE_HOLD_MS, Math.max(50L, deadline - safeElapsedRealtime())));
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                    } else {
+                        try {
+                            Looper mainLooper = Looper.getMainLooper();
+                            if (mainLooper != null) {
+                                new Handler(mainLooper).postDelayed(
+                                        () -> finishDozeKeepalivePulse(wakeLock, claimedPending), DOZE_PULSE_HOLD_MS);
+                                scheduledAsyncRelease = true;
+                            }
+                        } catch (Throwable ignored) {}
+                        if (!scheduledAsyncRelease) {
+                            Thread releaser = new Thread(() -> {
+                                try {
+                                    Thread.sleep(DOZE_PULSE_HOLD_MS);
+                                } catch (InterruptedException ignored) {
+                                    Thread.currentThread().interrupt();
+                                } finally {
+                                    finishDozeKeepalivePulse(wakeLock, claimedPending);
+                                }
+                            }, "colgram-doze-release");
+                            releaser.setDaemon(true);
+                            releaser.start();
                             scheduledAsyncRelease = true;
                         }
-                    } catch (Throwable ignored) {}
-                    if (!scheduledAsyncRelease) {
-                        Thread releaser = new Thread(() -> {
-                            try {
-                                Thread.sleep(DOZE_PULSE_HOLD_MS);
-                            } catch (InterruptedException ignored) {
-                                Thread.currentThread().interrupt();
-                            } finally {
-                                finishDozeKeepalivePulse(wakeLock, claimedPending);
-                            }
-                        }, "colgram-doze-release");
-                        releaser.setDaemon(true);
-                        releaser.start();
-                        scheduledAsyncRelease = true;
                     }
                 }
             } catch (Throwable err) {

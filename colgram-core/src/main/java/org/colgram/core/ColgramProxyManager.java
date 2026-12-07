@@ -802,8 +802,7 @@ public class ColgramProxyManager {
             ColgramSessionHygiene.resetEgressForNetworkChange();
             ColgramDpiBypass.closeAllActiveSessions();
             updateTransportCapabilities(manager, null);
-            invalidateNetworkProbeState("overlay transport changed");
-            executor.execute(() -> tgnetForceReconnect("overlay transport changed:" + trigger));
+            invalidateNetworkProbeState("overlay transport changed:" + trigger);
         }
 
         static Object register(final ConnectivityManager manager) {
@@ -1257,9 +1256,14 @@ public class ColgramProxyManager {
                 }
             }
         }
-        ColgramDohResolver.resetHealth();
-        ColgramDcRemap.invalidateFailedProbes();
         boolean fullReset = manual || networkSwitched;
+        boolean linkChanged = reason != null && reason.contains("link properties");
+        if (fullReset || linkChanged) {
+            ColgramDohResolver.onNetworkChanged();
+        } else {
+            ColgramDohResolver.resetHealth();
+        }
+        ColgramDcRemap.invalidateFailedProbes();
         if (fullReset) {
             forceReconnectFailureStreak = 0;
             localBaseSoftResumed = false;
@@ -1678,8 +1682,11 @@ public class ColgramProxyManager {
                 if (state == TG_STATE_CONNECTED) {
                     applied.nativeFailures = 0;
                     applied.failedVerdicts = 0;
-                    if ((++healthyWatchdogTicks % 3) == 1 && !hasSystemVpn(ctx)) {
-                        ColgramTelegramWsBridge.maintainForegroundPrewarmIfNeeded(ctx);
+                    if (!hasSystemVpn(ctx)) {
+                        ColgramDpiBypass.reapStalledTcpSessions();
+                        if ((++healthyWatchdogTicks % 3) == 1) {
+                            ColgramTelegramWsBridge.maintainForegroundPrewarmIfNeeded(ctx);
+                        }
                     }
                 } else {
                     healthyWatchdogTicks = 0;
@@ -2152,12 +2159,16 @@ public class ColgramProxyManager {
      * Forces native tgnet across all activated accounts to drop wedged loopback/proxy sockets
      * even when Android's networkType did not change across Wi-Fi <-> 4G/LTE handoffs or Doze sleep.
      */
+    static boolean isHardNetworkChangeReason(String reason) {
+        return "network available".equals(reason)
+                || "cellular transport changed".equals(reason)
+                || "manual recheck".equals(reason)
+                || (reason != null && reason.startsWith("overlay transport changed"));
+    }
+
     private static void tgnetForceReconnect(String reason) {
         long now = safeClockMs();
-        boolean hardNetworkChange = "network available".equals(reason)
-                || "cellular transport changed".equals(reason)
-                || "overlay transport changed".equals(reason)
-                || "manual recheck".equals(reason);
+        boolean hardNetworkChange = isHardNetworkChangeReason(reason);
         updateReconnectCircuitBreaker(tgnetConnectionState(), now);
         if (!hardNetworkChange && isTelegramConnected() && ColgramDpiBypass.hasRecentRxWithin(25_000L)) {
             tgnetSoftResume(reason + " (connected+rx)");
@@ -6233,11 +6244,19 @@ public static void reportProxyFailure() {
         ScheduledCatalogCheck job = scheduledCatalogCheck;
         scheduledCatalogCheck = null;
         if (job == null) return;
-        mainHandler.removeCallbacks(job.timeout);
+        if (mainHandler != null) mainHandler.removeCallbacks(job.timeout);
         if (notify && job.completed != null) job.completed.run();
         if (!ColgramUiBridge.isAppInForeground() && backgroundProxySelection != null) {
             backgroundProxyTick(backgroundProxySelection);
         }
+    }
+
+    static void setScheduledCatalogCheckForTest(Runnable completed) {
+        scheduledCatalogCheck = completed != null ? new ScheduledCatalogCheck(completed) : null;
+    }
+
+    static void finishScheduledCatalogCheckForTest(boolean notify) {
+        finishScheduledCatalogCheck(notify);
     }
 
     public static void cancelScheduledCatalogCheck() {
@@ -6288,7 +6307,7 @@ public static void reportProxyFailure() {
                 mainHandler.removeCallbacks(bg.tick);
                 backgroundProxySelection = null;
             }
-            finishScheduledCatalogCheck(false);
+            finishScheduledCatalogCheck(true);
         });
     }
 
@@ -6313,22 +6332,24 @@ public static void reportProxyFailure() {
         executor.execute(() -> {
             ColgramDpiBypass.clearTransientCooldowns();
             ColgramTelegramWsBridge.clearCooldowns();
+            boolean[] reapedMainDc = new boolean[1];
             if (isTelegramConnected()) {
-                ColgramDpiBypass.reapStaleSessions(45_000L, 120_000L);
+                long maxIdleMs = ColgramDpiBypass.isCellularNetwork() ? 45_000L : 120_000L;
+                ColgramDpiBypass.reapStaleSessionsReportMainDc(45_000L, maxIdleMs, reapedMainDc);
             } else {
-                ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
+                ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, 45_000L, reapedMainDc);
             }
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
                 mainHandler.post(() -> ensureLocalBaseRoute(appContext));
             }
             int state = tgnetConnectionState();
-            if (state != TG_STATE_CONNECTED && state != TG_STATE_UPDATING) {
+            if (reapedMainDc[0] || (state != TG_STATE_CONNECTED && state != TG_STATE_UPDATING)) {
                 ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
                 if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
                     ColgramDpiBypass.resetL3WhitelistCache();
                 }
-                tgnetSoftResume("screen turned on state=" + state);
+                tgnetSoftResume("screen turned on state=" + state + " reapedMain=" + reapedMainDc[0]);
             }
         });
     }
@@ -6354,25 +6375,32 @@ public static void reportProxyFailure() {
             executor.execute(() -> {
                 ColgramTelegramWsBridge.onForegroundResume();
                 int preState = tgnetConnectionState();
+                boolean[] reapedMainDc = new boolean[1];
                 if (preState != TG_STATE_CONNECTED) {
-                    ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
+                    ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, 45_000L, reapedMainDc);
+                } else if (awayMs >= 20_000L && ColgramDpiBypass.isCellularNetwork()) {
+                    ColgramDpiBypass.reapStaleSessionsReportMainDc(45_000L, 45_000L, reapedMainDc);
                 } else if (awayMs >= 45_000L) {
-                    ColgramDpiBypass.reapStaleSessions(45_000L, 120_000L);
+                    ColgramDpiBypass.reapStaleSessionsReportMainDc(45_000L, 120_000L, reapedMainDc);
+                } else {
+                    ColgramDpiBypass.reapStalledTcpSessions(reapedMainDc);
                 }
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.startImmediately();
                     mainHandler.post(() -> ensureLocalBaseRoute(appContext));
                 }
                 int state = tgnetConnectionState();
-                boolean updatingHealthy = (state == TG_STATE_UPDATING
+                boolean updatingHealthy = !reapedMainDc[0]
+                        && (state == TG_STATE_UPDATING
                         && awayMs < 30_000L
                         && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L));
-                if (state != TG_STATE_CONNECTED && !updatingHealthy) {
+                if (reapedMainDc[0] || (state != TG_STATE_CONNECTED && !updatingHealthy)) {
                     ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
                     if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
                         ColgramDpiBypass.resetL3WhitelistCache();
                     }
-                    tgnetSoftResume("app foregrounded awayMs=" + awayMs + " state=" + state);
+                    tgnetSoftResume("app foregrounded awayMs=" + awayMs + " state=" + state
+                            + " reapedMain=" + reapedMainDc[0]);
                 }
             });
             int curState = tgnetConnectionState();

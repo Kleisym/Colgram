@@ -729,9 +729,13 @@ public final class ColgramAccountSwitcherHelper {
 
     public static final int REQ_EXPORT_SINGLE_ACCOUNT = 9475;
     public static final int REQ_IMPORT_SINGLE_ACCOUNT = 9476;
+    public static final int REQ_EXPORT_SETTINGS = 9477;
+    public static final int REQ_IMPORT_SETTINGS = 9478;
 
     private static volatile char[] pendingExportPassphrase = null;
     private static volatile byte[] pendingSingleExportBytes = null;
+    private static volatile boolean pendingExportSettingsIncludeNetwork = false;
+    private static volatile Runnable pendingImportSettingsOnApplied = null;
 
     /**
      * Interactive sheet for passphrase-encrypted single-account (.colgram-acc) export & import,
@@ -1142,6 +1146,60 @@ public final class ColgramAccountSwitcherHelper {
         }
     }
 
+    /** Launches Android SAF Save dialog to export all portable settings as {@code .colgram-settings} (v2 JSON). */
+    public static void launchSettingsExport(Activity activity, boolean includeNetworkLinks) {
+        if (activity == null || activity.isFinishing()) return;
+        pendingExportSettingsIncludeNetwork = includeNetworkLinks;
+        try {
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US)
+                    .format(new java.util.Date());
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("application/json");
+            intent.putExtra(Intent.EXTRA_TITLE, "colgram_settings_" + stamp + ".colgram-settings");
+            activity.startActivityForResult(intent, REQ_EXPORT_SETTINGS);
+        } catch (Throwable t) {
+            pendingExportSettingsIncludeNetwork = false;
+            ColgramUiKit.showNotice(activity.getApplicationContext(), R.drawable.msg_info,
+                    "Не удалось открыть сохранение файла: " + t.getMessage(), true);
+        }
+    }
+
+    /** Launches Android SAF Open dialog to import a {@code .colgram-settings} (v2/v1/encrypted) file. */
+    public static void launchSettingsImport(Activity activity, Runnable onApplied) {
+        if (activity == null || activity.isFinishing()) return;
+        pendingImportSettingsOnApplied = onApplied;
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            activity.startActivityForResult(intent, REQ_IMPORT_SETTINGS);
+        } catch (Throwable t) {
+            pendingImportSettingsOnApplied = null;
+            ColgramUiKit.showNotice(activity.getApplicationContext(), R.drawable.msg_info,
+                    "Не удалось открыть выбор файла: " + t.getMessage(), true);
+        }
+    }
+
+    /** Refreshes all live UI surfaces after a settings import so changes apply immediately without restart. */
+    public static void notifySettingsImportedLiveReload(Context appCtx) {
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                ColgramBottomBarConfig.invalidateCache();
+            } catch (Throwable ignored) {}
+            try {
+                ColgramQuickBarView.notifyExternalStateChanged();
+            } catch (Throwable ignored) {}
+            try {
+                ColgramAeroStyler.invalidateKolitiAvatarCache();
+            } catch (Throwable ignored) {}
+            try {
+                org.telegram.messenger.NotificationCenter.getGlobalInstance().postNotificationName(
+                        org.telegram.messenger.NotificationCenter.didSetNewTheme, Theme.isCurrentThemeNight(), true, false);
+            } catch (Throwable ignored) {}
+        });
+    }
+
     private static void promptImportTelethonStringSession(Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         final Context appCtx = activity.getApplicationContext();
@@ -1307,6 +1365,99 @@ public final class ColgramAccountSwitcherHelper {
                 } catch (Throwable t) {
                     AndroidUtilities.runOnUIThread(() ->
                             ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка чтения файла: " + t.getMessage(), true));
+                }
+            });
+            return true;
+        }
+        if (requestCode == REQ_EXPORT_SETTINGS) {
+            final boolean includeNet = pendingExportSettingsIncludeNetwork;
+            pendingExportSettingsIncludeNetwork = false;
+            if (activity == null || resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                return true;
+            }
+            final android.net.Uri uri = data.getData();
+            final Context appCtx = activity.getApplicationContext();
+            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                try {
+                    String json = org.colgram.core.ColgramSettingsBackup.exportToJson(appCtx, includeNet);
+                    byte[] bytes = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(uri, "wt")) {
+                        if (os == null) throw new IllegalStateException("Не удалось открыть файл для записи");
+                        os.write(bytes);
+                        os.flush();
+                    }
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(appCtx, R.drawable.msg_check_s,
+                                    includeNet
+                                            ? "Настройки (+ VPN/прокси) сохранены в .colgram-settings!"
+                                            : "Все настройки сохранены в .colgram-settings!",
+                                    false));
+                } catch (Throwable t) {
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(appCtx, R.drawable.msg_info,
+                                    "Ошибка экспорта настроек: " + t.getMessage(), true));
+                }
+            });
+            return true;
+        }
+        if (requestCode == REQ_IMPORT_SETTINGS) {
+            final Runnable onApplied = pendingImportSettingsOnApplied;
+            pendingImportSettingsOnApplied = null;
+            if (activity == null || resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                return true;
+            }
+            final android.net.Uri uri = data.getData();
+            final Context appCtx = activity.getApplicationContext();
+            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                try {
+                    byte[] rawBytes = ColgramPersistentBackup.readUriBytes(appCtx, uri);
+                    final String payload = new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8);
+                    if (org.colgram.core.ColgramSettingsBackup.isEncryptedBackup(payload)) {
+                        AndroidUtilities.runOnUIThread(() -> {
+                            if (activity.isFinishing() || activity.isDestroyed()) return;
+                            ColgramUiKit.showInputSheet(
+                                    activity, null, R.drawable.msg_secret,
+                                    "Импорт зашифрованных настроек",
+                                    "Введите пароль для расшифровки .colgram-settings",
+                                    "Пароль", null,
+                                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                                    true, false, true, "Импортировать",
+                                    rawPass -> {
+                                        if (rawPass == null || rawPass.isEmpty()) return;
+                                        final char[] chars = rawPass.toCharArray();
+                                        org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                                            try {
+                                                int restored = org.colgram.core.ColgramSettingsBackup.importAuto(appCtx, payload, chars);
+                                                notifySettingsImportedLiveReload(appCtx);
+                                                AndroidUtilities.runOnUIThread(() -> {
+                                                    if (onApplied != null) onApplied.run();
+                                                    ColgramUiKit.showNotice(appCtx, R.drawable.msg_check_s,
+                                                            "Импортировано настроек: " + restored, false);
+                                                });
+                                            } catch (Throwable err) {
+                                                AndroidUtilities.runOnUIThread(() ->
+                                                        ColgramUiKit.showNotice(appCtx, R.drawable.msg_info,
+                                                                "Ошибка импорта: " + err.getMessage(), true));
+                                            } finally {
+                                                java.util.Arrays.fill(chars, '\0');
+                                            }
+                                        });
+                                    }, null, null
+                            );
+                        });
+                        return;
+                    }
+                    int restored = org.colgram.core.ColgramSettingsBackup.importFromJson(appCtx, payload);
+                    notifySettingsImportedLiveReload(appCtx);
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (onApplied != null) onApplied.run();
+                        ColgramUiKit.showNotice(appCtx, R.drawable.msg_check_s,
+                                "Импортировано настроек: " + restored, false);
+                    });
+                } catch (Throwable t) {
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(appCtx, R.drawable.msg_info,
+                                    "Ошибка импорта настроек: " + t.getMessage(), true));
                 }
             });
             return true;

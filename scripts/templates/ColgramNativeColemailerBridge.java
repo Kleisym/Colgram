@@ -80,6 +80,7 @@ public final class ColgramNativeColemailerBridge {
     private static final AtomicLong broadcastEpoch = new AtomicLong(1L);
     private static final AtomicInteger queuedBroadcastCount = new AtomicInteger(0);
     private static final Set<String> inFlightBroadcastKeys = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<String, Integer> pendingAutoDeleteSecByDialog = new ConcurrentHashMap<>();
     private static volatile long nextBroadcastReadyAtMs = 0L;
 
     private static final class PendingClientSend {
@@ -705,6 +706,10 @@ public final class ColgramNativeColemailerBridge {
         queuedBroadcastCount.addAndGet(targets.size());
         broadcastExecutor.execute(() -> {
             int sentInBatch = 0;
+            int localProcessed = 0;
+            int localSent = 0;
+            int localFailed = 0;
+            int localSkipped = 0;
             try {
                 for (int i = 0; i < targets.size(); i++) {
                     ColgramColemailerEngine.DialogCandidate target = targets.get(i);
@@ -721,14 +726,19 @@ public final class ColgramNativeColemailerBridge {
                         if (activeRunEpoch != myEpoch || bEpoch != broadcastEpoch.get()) {
                             return;
                         }
+                        activeRunCurrentTitle = target.title;
                     }
-
-                    activeRunCurrentTitle = target.title;
                     notifyRunProgress();
 
                     if (isBlockedTargetDialog(account, target.dialogId)) {
-                        activeRunSkipped++;
-                        activeRunProcessed++;
+                        localSkipped++;
+                        localProcessed++;
+                        synchronized (activeRunLock) {
+                            if (activeRunEpoch == myEpoch) {
+                                activeRunSkipped = localSkipped;
+                                activeRunProcessed = localProcessed;
+                            }
+                        }
                         engine.recordDelivery(camp.name, target.dialogId, target.title,
                                 ColgramColemailerEngine.DELIVERY_SKIPPED, "защищённый диалог");
                         queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
@@ -738,8 +748,14 @@ public final class ColgramNativeColemailerBridge {
                     long nowMs = System.currentTimeMillis();
                     if (engine.isFloodBackedOff(account, target.dialogId, nowMs)) {
                         long remSec = (engine.getFloodBackoffRemainingMs(account, target.dialogId, nowMs) + 999L) / 1000L;
-                        activeRunSkipped++;
-                        activeRunProcessed++;
+                        localSkipped++;
+                        localProcessed++;
+                        synchronized (activeRunLock) {
+                            if (activeRunEpoch == myEpoch) {
+                                activeRunSkipped = localSkipped;
+                                activeRunProcessed = localProcessed;
+                            }
+                        }
                         engine.recordDelivery(camp.name, target.dialogId, target.title,
                                 ColgramColemailerEngine.DELIVERY_FLOOD_WAIT, "ожидание " + remSec + "с");
                         queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
@@ -752,10 +768,17 @@ public final class ColgramNativeColemailerBridge {
                         contentCamp = camp;
                     }
                     boolean ok = dispatchCampaignToChatSync(account, camp, contentCamp, target.dialogId, target.title, target.username);
-                    if (ok) activeRunSent++;
-                    else activeRunFailed++;
-                    activeRunProcessed++;
+                    if (ok) localSent++;
+                    else localFailed++;
+                    localProcessed++;
                     sentInBatch++;
+                    synchronized (activeRunLock) {
+                        if (activeRunEpoch == myEpoch) {
+                            activeRunSent = localSent;
+                            activeRunFailed = localFailed;
+                            activeRunProcessed = localProcessed;
+                        }
+                    }
                     queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
                     notifyRunProgress();
 
@@ -775,25 +798,29 @@ public final class ColgramNativeColemailerBridge {
                     }
                 }
             } finally {
-                int remaining = Math.max(0, targets.size() - activeRunProcessed);
+                int remaining = Math.max(0, targets.size() - localProcessed);
                 if (remaining > 0) {
                     queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - remaining));
                 }
+                final boolean isCurrentEpoch;
                 synchronized (activeRunLock) {
-                    if (activeRunEpoch == myEpoch) {
+                    isCurrentEpoch = (activeRunEpoch == myEpoch);
+                    if (isCurrentEpoch) {
                         activeRunRunning = false;
                         activeRunPaused = false;
                         activeRunCurrentTitle = "";
                     }
                 }
-                engine.notifyBroadcastEvent(
-                        "Рассылка «" + camp.name + "» завершена: отправлено " + activeRunSent
-                                + "/" + targets.size()
-                                + (activeRunFailed > 0 ? ", ошибок: " + activeRunFailed : "")
-                                + (activeRunSkipped > 0 ? ", пропущено: " + activeRunSkipped : ""),
-                        activeRunFailed > 0);
-                notifyRunProgress();
-                AndroidUtilities.runOnUIThread(ColgramNativeColemailerBridge::rescheduleScheduler);
+                if (isCurrentEpoch) {
+                    engine.notifyBroadcastEvent(
+                            "Рассылка «" + camp.name + "» завершена: отправлено " + localSent
+                                    + "/" + targets.size()
+                                    + (localFailed > 0 ? ", ошибок: " + localFailed : "")
+                                    + (localSkipped > 0 ? ", пропущено: " + localSkipped : ""),
+                            localFailed > 0);
+                    notifyRunProgress();
+                    AndroidUtilities.runOnUIThread(ColgramNativeColemailerBridge::rescheduleScheduler);
+                }
             }
         });
         return targets.size();
@@ -1282,6 +1309,10 @@ public final class ColgramNativeColemailerBridge {
             lastDispatchedCampaignByDialog.put(
                     accountKey(account, dialogId),
                     new PendingClientSend(baseCampaign.name, chatTitle, prevTs, System.currentTimeMillis()));
+            int autoDelSec = contentCampaign.autoDeleteSec > 0 ? contentCampaign.autoDeleteSec : baseCampaign.autoDeleteSec;
+            if (autoDelSec > 0) {
+                pendingAutoDeleteSecByDialog.put(accountKey(account, dialogId), autoDelSec);
+            }
 
             String mediaPath = contentCampaign.mediaPath;
             if (!TextUtils.isEmpty(mediaPath) && new File(mediaPath).isFile()) {
@@ -1364,16 +1395,21 @@ public final class ColgramNativeColemailerBridge {
     }
 
     /**
-     * Opt-in self-only Saved Messages `!` command controller for Folder Broadcaster.
+     * Self-only Saved Messages `!` command controller for Folder Broadcaster.
      *
      * Hard security invariants:
-     *  1. Disabled by default (`ColgramConfig.isColemailerCommandsEnabled()` defaults to false).
+     *  1. Enabled by default (`ColgramConfig.isColemailerCommandsEnabled()` defaults to true),
+     *     while `ColgramConfig.isBroadcasterEnabled()` remains false until explicitly started.
      *  2. Strictly triggers ONLY when `peerDialogId == selfUserId` (Saved Messages, outgoing only).
      *  3. Never fires on incoming messages or in any group/channel/DM with another user.
      *  4. Zero recursion guaranteed via ThreadLocal `inBangCommandReply` guard + `📨 ` reply prefix.
      */
     public static boolean tryHandleSelfSavedCommand(int account, long peerDialogId, String text,
-                                                    ArrayList<TLRPC.MessageEntity> entities) {
+                                                    ArrayList<TLRPC.MessageEntity> entities,
+                                                    MessageObject replyToMsg,
+                                                    String attachPath,
+                                                    TLRPC.TL_photo attachPhoto,
+                                                    TLRPC.TL_document attachDocument) {
         if (Boolean.TRUE.equals(inBangCommandReply.get())) return false;
         if (!ColgramConfig.isColemailerCommandsEnabled()) return false;
         if (TextUtils.isEmpty(text)) return false;
@@ -1386,28 +1422,195 @@ public final class ColgramNativeColemailerBridge {
         if (cmd == null) {
             return false;
         }
-        String reply = executeSelfSavedBangCommand(safeAcc, cmd, text, entities);
+        String reply = executeSelfSavedBangCommand(
+                safeAcc, cmd, text, entities, replyToMsg, attachPath, attachPhoto, attachDocument);
         ColgramColemailerEngine.getInstance().notifyBroadcastEvent(
                 "Команда !" + cmd.action + (cmd.valid ? " выполнена" : ": ошибка"), !cmd.valid);
         postSavedCommandReply(safeAcc, selfId, reply);
         return true;
     }
 
+    public static boolean tryHandleSelfSavedCommand(int account, long peerDialogId, String text,
+                                                    ArrayList<TLRPC.MessageEntity> entities) {
+        return tryHandleSelfSavedCommand(account, peerDialogId, text, entities, null, null, null, null);
+    }
+
     public static boolean tryHandleSelfSavedCommand(int account, long peerDialogId, String text) {
-        return tryHandleSelfSavedCommand(account, peerDialogId, text, null);
+        return tryHandleSelfSavedCommand(account, peerDialogId, text, null, null, null, null, null);
+    }
+
+    /** One-tap UI helper: posts `!инструкция` directly into the current account's Saved Messages. */
+    public static boolean sendInstructionToSavedMessages(int account) {
+        int safeAcc = (account >= 0 && account < UserConfig.MAX_ACCOUNT_COUNT) ? account : UserConfig.selectedAccount;
+        long selfId = UserConfig.getInstance(safeAcc).getClientUserId();
+        if (selfId <= 0L) return false;
+        postSavedCommandReply(safeAcc, selfId, ColgramColemailerEngine.formatBangInstructionText());
+        return true;
+    }
+
+    private static String resolveExistingMediaPath(int account, MessageObject replyToMsg,
+                                                   String attachPath, TLRPC.TL_photo attachPhoto,
+                                                   TLRPC.TL_document attachDocument) {
+        if (!TextUtils.isEmpty(attachPath) && new File(attachPath).isFile()) {
+            return attachPath;
+        }
+        try {
+            FileLoader fl = FileLoader.getInstance(account);
+            if (fl != null) {
+                if (attachDocument != null) {
+                    File f = fl.getPathToAttach(attachDocument, true);
+                    if (f != null && f.isFile()) return f.getAbsolutePath();
+                }
+                if (attachPhoto != null && attachPhoto.sizes != null && !attachPhoto.sizes.isEmpty()) {
+                    TLRPC.PhotoSize best = FileLoader.getClosestPhotoSizeWithSize(attachPhoto.sizes, 2560);
+                    if (best != null) {
+                        File f = fl.getPathToAttach(best, true);
+                        if (f != null && f.isFile()) return f.getAbsolutePath();
+                    }
+                }
+                if (replyToMsg != null && replyToMsg.messageOwner != null) {
+                    File f = fl.getPathToMessage(replyToMsg.messageOwner);
+                    if (f != null && f.isFile()) return f.getAbsolutePath();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private static Long resolveDialogByQuery(int account, String query, MessageObject replyToMsg) {
+        String q = query == null ? "" : query.trim();
+        if (q.isEmpty() && replyToMsg != null && replyToMsg.messageOwner != null
+                && replyToMsg.messageOwner.fwd_from != null && replyToMsg.messageOwner.fwd_from.from_id != null) {
+            long fwdDid = MessageObject.getPeerId(replyToMsg.messageOwner.fwd_from.from_id);
+            if (fwdDid != 0L) return fwdDid;
+        }
+        if (q.isEmpty()) return null;
+        try {
+            return Long.parseLong(q);
+        } catch (NumberFormatException ignored) {}
+        String cleanUser = q.startsWith("@") ? q.substring(1).toLowerCase(Locale.ROOT) : q.toLowerCase(Locale.ROOT);
+        String normQ = ColgramColemailerEngine.normalizeFolderQuery(q);
+        MessagesController mc = MessagesController.getInstance(account);
+        if (mc == null) return null;
+        ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
+        Long partialMatch = null;
+        if (dialogs != null) {
+            for (int i = 0, n = dialogs.size(); i < n; i++) {
+                TLRPC.Dialog d = dialogs.get(i);
+                if (d == null || d.id == 0L) continue;
+                String title = "";
+                String uname = "";
+                if (d.id > 0L) {
+                    TLRPC.User u = mc.getUser(d.id);
+                    if (u != null) {
+                        title = ((u.first_name != null ? u.first_name : "") + " " + (u.last_name != null ? u.last_name : "")).trim();
+                        uname = u.username != null ? u.username.toLowerCase(Locale.ROOT) : "";
+                    }
+                } else {
+                    TLRPC.Chat c = mc.getChat(-d.id);
+                    if (c != null) {
+                        title = c.title != null ? c.title : "";
+                        uname = c.username != null ? c.username.toLowerCase(Locale.ROOT) : "";
+                    }
+                }
+                if (!uname.isEmpty() && uname.equals(cleanUser)) {
+                    return d.id;
+                }
+                if (!title.isEmpty() && title.equalsIgnoreCase(q)) {
+                    return d.id;
+                }
+                if (partialMatch == null && !normQ.isEmpty()
+                        && ColgramColemailerEngine.normalizeFolderQuery(title).contains(normQ)) {
+                    partialMatch = d.id;
+                }
+            }
+        }
+        return partialMatch;
     }
 
     private static String executeSelfSavedBangCommand(int account, ColgramColemailerEngine.BangCommand cmd,
-                                                      String rawText, ArrayList<TLRPC.MessageEntity> rawEntities) {
+                                                      String rawText, ArrayList<TLRPC.MessageEntity> rawEntities,
+                                                      MessageObject replyToMsg,
+                                                      String attachPath, TLRPC.TL_photo attachPhoto,
+                                                      TLRPC.TL_document attachDocument) {
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        ColgramColemailerEngine.BroadcastCampaign camp = engine.getOrCreateDefaultCampaign(account);
+
+        // Allow reply-to-message template capture on bare `!текст`
+        if ("text".equals(cmd.action) && TextUtils.isEmpty(cmd.rawArg) && replyToMsg != null && replyToMsg.messageOwner != null) {
+            String srcText = !TextUtils.isEmpty(replyToMsg.messageOwner.message)
+                    ? replyToMsg.messageOwner.message
+                    : (replyToMsg.caption != null ? replyToMsg.caption.toString() : "");
+            List<ColgramColemailerEngine.TextEntity> capturedEntities =
+                    fromTlMessageEntities(replyToMsg.messageOwner.entities, srcText.length());
+            String capturedMedia = resolveExistingMediaPath(account, replyToMsg, attachPath, attachPhoto, attachDocument);
+            if (TextUtils.isEmpty(srcText) && TextUtils.isEmpty(capturedMedia)) {
+                return "📨 Ошибка: сообщение в ответе не содержит текста или скачанного медиа.";
+            }
+            ColgramColemailerEngine.ParsedPost parsed = ColgramColemailerEngine.extractButtonsFromPost(srcText);
+            camp.text = parsed.body;
+            camp.buttons.clear();
+            if (!parsed.buttons.isEmpty()) {
+                camp.buttons.addAll(parsed.buttons);
+            } else if (replyToMsg.messageOwner.reply_markup instanceof TLRPC.TL_replyInlineMarkup) {
+                TLRPC.TL_replyInlineMarkup rm = (TLRPC.TL_replyInlineMarkup) replyToMsg.messageOwner.reply_markup;
+                if (rm.rows != null) {
+                    for (TL_keyboard.KeyboardInlineButtonRow row : rm.rows) {
+                        if (row == null || row.buttons == null) continue;
+                        List<ColgramColemailerEngine.ButtonSpec> bRow = new ArrayList<>();
+                        for (TL_keyboard.KeyboardInlineButton kb : row.buttons) {
+                            if (kb != null && kb.type instanceof TL_keyboard.TL_inlineButtonTypeUrl) {
+                                String btnUrl = ((TL_keyboard.TL_inlineButtonTypeUrl) kb.type).url;
+                                if (!TextUtils.isEmpty(kb.text) && !TextUtils.isEmpty(btnUrl)) {
+                                    bRow.add(new ColgramColemailerEngine.ButtonSpec("url", kb.text, btnUrl));
+                                }
+                            }
+                        }
+                        if (!bRow.isEmpty()) camp.buttons.add(bRow);
+                    }
+                }
+            }
+            List<ColgramColemailerEngine.TextEntity> shifted = parsed.body.isEmpty()
+                    ? Collections.emptyList()
+                    : ColgramColemailerEngine.sliceAndShiftEntities(capturedEntities, 0, parsed.body.length());
+            camp.setEntities(shifted);
+            if (!TextUtils.isEmpty(capturedMedia)) {
+                camp.mediaPath = capturedMedia;
+            }
+            engine.addOrUpdateCampaign(camp);
+            return "📨 Шаблон взят из ответа (" + camp.text.length() + " симв."
+                    + (camp.getEntitiesSnapshot().isEmpty() ? "" : ", стилей/эмодзи: " + camp.getEntitiesSnapshot().size())
+                    + (camp.buttons.isEmpty() ? "" : ", рядов кнопок: " + camp.buttons.size())
+                    + (TextUtils.isEmpty(capturedMedia) ? "" : ", +медиа") + ").";
+        }
+
         if (!cmd.valid) {
             return "📨 Ошибка: " + cmd.error;
         }
-        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
-        ColgramColemailerEngine.BroadcastCampaign camp = engine.getOrCreateDefaultCampaign(account);
 
         switch (cmd.action) {
             case "help":
                 return ColgramColemailerEngine.formatBangInstructionText();
+
+            case "broadcast": {
+                String arg = cmd.rawArg.trim();
+                if (arg.equals("вкл") || arg.equals("on") || arg.equals("1")) {
+                    ColgramConfig.setBroadcasterEnabled(true);
+                    rescheduleScheduler();
+                    return "📨 Рассыльщик Colgram включён. Для запуска используйте !старт или откройте настройки рассылки.";
+                }
+                if (arg.equals("выкл") || arg.equals("off") || arg.equals("0")) {
+                    stopScheduler();
+                    camp.enabled = false;
+                    engine.addOrUpdateCampaign(camp);
+                    ColgramConfig.setBroadcasterEnabled(false);
+                    return "📨 Рассыльщик Colgram выключен и остановлен.";
+                }
+                List<ColgramColemailerEngine.DialogCandidate> resolved = resolveCampaignCandidates(account, camp);
+                return "📨 Рассыльщик Colgram: " + (ColgramConfig.isBroadcasterEnabled() ? "Вкл" : "Выкл")
+                        + "\nПапок: " + camp.folderNames.size() + " • Получателей: " + resolved.size()
+                        + "\nКоманды: !рассылка вкл | !рассылка выкл | !статус | !инструкция";
+            }
 
             case "folders": {
                 List<FolderInfo> folders = listAvailableFolders(account);
@@ -1446,11 +1649,48 @@ public final class ColgramNativeColemailerBridge {
                     }
                 }
                 if (match == null) {
+                    String normArg = ColgramColemailerEngine.normalizeFolderQuery(arg);
+                    if (!normArg.isEmpty()) {
+                        for (FolderInfo f : folders) {
+                            if (ColgramColemailerEngine.normalizeFolderQuery(f.name).equals(normArg)) {
+                                match = f;
+                                break;
+                            }
+                        }
+                        if (match == null) {
+                            for (FolderInfo f : folders) {
+                                if (ColgramColemailerEngine.normalizeFolderQuery(f.name).contains(normArg)) {
+                                    match = f;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (match == null) {
                     return "📨 Папка «" + arg + "» не найдена. Проверьте список через !папки.";
                 }
-                boolean removed = camp.folderIds.remove(match.id);
+                String normMatch = ColgramColemailerEngine.normalizeFolderQuery(match.name);
+                boolean hadByName = camp.folderNames.contains(match.name);
+                if (!hadByName && !normMatch.isEmpty()) {
+                    for (String fn : camp.folderNames) {
+                        if (ColgramColemailerEngine.normalizeFolderQuery(fn).equals(normMatch)) {
+                            hadByName = true;
+                            break;
+                        }
+                    }
+                }
+                boolean removed = camp.folderIds.remove(match.id) || hadByName;
                 if (removed) {
                     camp.folderNames.remove(match.name);
+                    if (!normMatch.isEmpty()) {
+                        java.util.Iterator<String> it = camp.folderNames.iterator();
+                        while (it.hasNext()) {
+                            if (ColgramColemailerEngine.normalizeFolderQuery(it.next()).equals(normMatch)) {
+                                it.remove();
+                            }
+                        }
+                    }
                 } else {
                     camp.folderIds.add(match.id);
                     camp.folderNames.add(match.name);
@@ -1463,6 +1703,50 @@ public final class ColgramNativeColemailerBridge {
                         + " • Итого получателей: " + resolved.size();
             }
 
+            case "chats": {
+                List<ColgramColemailerEngine.DialogCandidate> resolved = resolveCampaignCandidates(account, camp);
+                StringBuilder sb = new StringBuilder("📨 Получатели рассылки (").append(resolved.size()).append(")\n");
+                sb.append("Вручную добавлено: ").append(camp.includeChatIds.size())
+                        .append(" • Исключено: ").append(camp.excludeChatIds.size()).append('\n');
+                int lim = Math.min(resolved.size(), 25);
+                for (int i = 0; i < lim; i++) {
+                    ColgramColemailerEngine.DialogCandidate c = resolved.get(i);
+                    sb.append(i + 1).append(". ").append(c.title).append(" [").append(c.dialogId).append("]\n");
+                }
+                if (resolved.size() > lim) {
+                    sb.append("… и ещё ").append(resolved.size() - lim).append(" чатов\n");
+                }
+                sb.append("\nДобавить: !добавить <id/@user/имя> • Убрать: !удалить <id/@user/имя>");
+                return sb.toString().trim();
+            }
+
+            case "add_chat": {
+                Long did = resolveDialogByQuery(account, cmd.rawArg, replyToMsg);
+                if (did == null || did == 0L) {
+                    return "📨 Не найден чат «" + cmd.rawArg + "». Укажите ID, @username или часть названия: !добавить @channel";
+                }
+                if (isBlockedTargetDialog(account, did)) {
+                    return "📨 Нельзя добавить защищённый/служебный диалог (" + did + ").";
+                }
+                camp.excludeChatIds.remove(did);
+                camp.includeChatIds.add(did);
+                engine.addOrUpdateCampaign(camp);
+                List<ColgramColemailerEngine.DialogCandidate> resolved = resolveCampaignCandidates(account, camp);
+                return "📨 Чат " + did + " добавлен в рассылку. Итого получателей: " + resolved.size();
+            }
+
+            case "remove_chat": {
+                Long did = resolveDialogByQuery(account, cmd.rawArg, replyToMsg);
+                if (did == null || did == 0L) {
+                    return "📨 Не найден чат «" + cmd.rawArg + "». Укажите ID, @username или часть названия: !удалить @channel";
+                }
+                camp.includeChatIds.remove(did);
+                camp.excludeChatIds.add(did);
+                engine.addOrUpdateCampaign(camp);
+                List<ColgramColemailerEngine.DialogCandidate> resolved = resolveCampaignCandidates(account, camp);
+                return "📨 Чат " + did + " исключён из рассылки. Итого получателей: " + resolved.size();
+            }
+
             case "text": {
                 ColgramColemailerEngine.ParsedPost parsed = ColgramColemailerEngine.extractButtonsFromPost(cmd.rawArg);
                 camp.text = parsed.body;
@@ -1470,10 +1754,12 @@ public final class ColgramNativeColemailerBridge {
                 camp.buttons.addAll(parsed.buttons);
                 List<ColgramColemailerEngine.TextEntity> preservedEntities = Collections.emptyList();
                 if (rawEntities != null && !rawEntities.isEmpty() && rawText != null && !parsed.body.isEmpty()) {
-                    int cmdEnd = 0;
-                    while (cmdEnd < rawText.length() && Character.isWhitespace(rawText.charAt(cmdEnd))) cmdEnd++;
-                    while (cmdEnd < rawText.length() && !Character.isWhitespace(rawText.charAt(cmdEnd))) cmdEnd++;
-                    int bodyStart = rawText.indexOf(parsed.body, cmdEnd);
+                    int bodyStart = cmd.bodyOffset;
+                    if (bodyStart < 0 || bodyStart + parsed.body.length() > rawText.length()
+                            || !rawText.regionMatches(bodyStart, parsed.body, 0, parsed.body.length())) {
+                        int searchFrom = Math.max(0, cmd.bodyOffset);
+                        bodyStart = rawText.indexOf(parsed.body, searchFrom);
+                    }
                     if (bodyStart >= 0) {
                         List<ColgramColemailerEngine.TextEntity> rawConverted =
                                 fromTlMessageEntities(rawEntities, rawText.length());
@@ -1482,11 +1768,121 @@ public final class ColgramNativeColemailerBridge {
                     }
                 }
                 camp.setEntities(preservedEntities);
+                String attachedMedia = resolveExistingMediaPath(account, null, attachPath, attachPhoto, attachDocument);
+                if (!TextUtils.isEmpty(attachedMedia)) {
+                    camp.mediaPath = attachedMedia;
+                }
                 engine.addOrUpdateCampaign(camp);
                 int entCount = camp.getEntitiesSnapshot().size();
                 return "📨 Текст рассылки обновлён (" + camp.text.length() + " симв."
                         + (entCount > 0 ? ", стилей/эмодзи: " + entCount : "")
-                        + (camp.buttons.isEmpty() ? "" : ", рядов кнопок: " + camp.buttons.size()) + ").";
+                        + (camp.buttons.isEmpty() ? "" : ", рядов кнопок: " + camp.buttons.size())
+                        + (TextUtils.isEmpty(attachedMedia) ? "" : ", +медиа") + ").";
+            }
+
+            case "media": {
+                String arg = cmd.rawArg.trim();
+                if (arg.equals("убрать") || arg.equals("удалить") || arg.equals("clear")
+                        || arg.equals("off") || arg.equals("нет") || arg.equals("сброс")) {
+                    camp.mediaPath = "";
+                    engine.addOrUpdateCampaign(camp);
+                    return "📨 Медиавложение убрано из рассылки.";
+                }
+                String resolvedMedia = resolveExistingMediaPath(account, replyToMsg, attachPath, attachPhoto, attachDocument);
+                if (TextUtils.isEmpty(resolvedMedia)) {
+                    if (!TextUtils.isEmpty(camp.mediaPath) && arg.isEmpty()) {
+                        return "📨 Текущее медиа: " + new File(camp.mediaPath).getName()
+                                + "\nЧтобы заменить — отправьте файл с подписью !медиа или ответьте !медиа на скачанное медиа. Убрать: !медиа убрать";
+                    }
+                    return "📨 Медиа не найдено. Отправьте фото/видео/файл с подписью !медиа, либо ответьте !медиа на скачанное сообщение, либо !медиа убрать.";
+                }
+                camp.mediaPath = resolvedMedia;
+                engine.addOrUpdateCampaign(camp);
+                return "📨 Медиа прикреплено к рассылке: " + new File(resolvedMedia).getName();
+            }
+
+            case "repeat": {
+                if (cmd.intA < 0) {
+                    return camp.repeatIntervalMin > 0
+                            ? "📨 Автоповтор: каждые " + camp.repeatIntervalMin + " мин. Отключить: !автоповтор выкл"
+                            : "📨 Автоповтор выключен. Включить: !автоповтор 30м или !автоповтор 2ч";
+                }
+                camp.repeatIntervalMin = cmd.intA;
+                if (cmd.intA > 0) {
+                    camp.mode = ColgramColemailerEngine.MODE_INTERVAL;
+                    camp.intervalSec = cmd.intA * 60L;
+                    camp.enabled = true;
+                } else {
+                    camp.enabled = false;
+                }
+                engine.addOrUpdateCampaign(camp);
+                rescheduleScheduler();
+                return cmd.intA > 0
+                        ? "📨 Автоповтор установлен: каждые " + cmd.intA + " мин."
+                        : "📨 Автоповтор отключён.";
+            }
+
+            case "autodelete": {
+                if (cmd.intA < 0) {
+                    return camp.autoDeleteSec > 0
+                            ? "📨 Автоудаление отправленных постов: через " + camp.autoDeleteSec + " сек. Отключить: !автоудаление выкл"
+                            : "📨 Автоудаление выключено (по умолчанию). Пример: !автоудаление 60с или !автоудаление 5м";
+                }
+                camp.autoDeleteSec = cmd.intA;
+                engine.addOrUpdateCampaign(camp);
+                return cmd.intA > 0
+                        ? "📨 Автоудаление отправленных постов: через " + cmd.intA + " сек."
+                        : "📨 Автоудаление отключено.";
+            }
+
+            case "buttons": {
+                String arg = cmd.rawArg.trim();
+                if (arg.isEmpty()) {
+                    if (camp.buttons.isEmpty()) {
+                        return "📨 Кнопки не заданы. Пример:\n!кнопки Канал | https://t.me/example\nУбрать: !кнопки убрать";
+                    }
+                    return "📨 Текущие кнопки:\n" + ColgramColemailerEngine.formatButtonsPreview(camp.buttons)
+                            + "\nУбрать: !кнопки убрать";
+                }
+                String low = arg.toLowerCase(Locale.ROOT);
+                if (low.equals("убрать") || low.equals("clear") || low.equals("нет") || low.equals("off") || low.equals("сброс")) {
+                    camp.buttons.clear();
+                    engine.addOrUpdateCampaign(camp);
+                    return "📨 Кнопки рассылки очищены.";
+                }
+                List<List<ColgramColemailerEngine.ButtonSpec>> parsedBtns = ColgramColemailerEngine.parseButtonLayout(arg);
+                if (parsedBtns.isEmpty()) {
+                    return "📨 Не удалось разобрать кнопки. Формат: !кнопки Текст | https://example.com";
+                }
+                camp.buttons.clear();
+                camp.buttons.addAll(parsedBtns);
+                engine.addOrUpdateCampaign(camp);
+                return "📨 Кнопки обновлены (рядов: " + camp.buttons.size() + ").";
+            }
+
+            case "log": {
+                if ("clear".equals(cmd.rawArg)) {
+                    engine.clearDeliveryLog();
+                    return "📨 Журнал отправок очищен.";
+                }
+                List<ColgramColemailerEngine.DeliveryEntry> entries = engine.listDeliveryLog(cmd.intA > 0 ? cmd.intA : 10);
+                if (entries.isEmpty()) {
+                    return "📨 Журнал отправок пуст.";
+                }
+                StringBuilder sb = new StringBuilder("📨 Последние отправки (").append(entries.size()).append("):\n");
+                for (int i = 0; i < entries.size(); i++) {
+                    ColgramColemailerEngine.DeliveryEntry e = entries.get(i);
+                    String icon = ColgramColemailerEngine.DELIVERY_SENT.equals(e.status) ? "✅"
+                            : (ColgramColemailerEngine.DELIVERY_FLOOD_WAIT.equals(e.status) ? "⏳"
+                            : (ColgramColemailerEngine.DELIVERY_SKIPPED.equals(e.status) ? "⏭" : "❌"));
+                    sb.append(i + 1).append(". ").append(icon).append(' ')
+                            .append(TextUtils.isEmpty(e.chatTitle) ? String.valueOf(e.dialogId) : e.chatTitle);
+                    if (!TextUtils.isEmpty(e.detail)) {
+                        sb.append(" — ").append(e.detail);
+                    }
+                    sb.append('\n');
+                }
+                return sb.toString().trim();
             }
 
             case "interval": {
@@ -1569,6 +1965,10 @@ public final class ColgramNativeColemailerBridge {
                 if (TextUtils.isEmpty(camp.text) && TextUtils.isEmpty(camp.mediaPath)) {
                     return "📨 Сначала задайте текст: !текст <сообщение>";
                 }
+                List<ColgramColemailerEngine.DialogCandidate> previewTargets = resolveCampaignCandidates(account, camp);
+                if (previewTargets.isEmpty()) {
+                    return "📨 Нет подходящих чатов. Выберите папки через !папка <имя> или добавьте чат через !добавить.";
+                }
                 ColgramConfig.setBroadcasterEnabled(true);
                 int count = startFolderBroadcastRun(account, camp.name);
                 if (count <= 0) {
@@ -1591,7 +1991,10 @@ public final class ColgramNativeColemailerBridge {
 
             case "stop":
                 stopScheduler();
-                return "📨 Рассылка остановлена, очередь очищена.";
+                camp.enabled = false;
+                engine.addOrUpdateCampaign(camp);
+                ColgramConfig.setBroadcasterEnabled(false);
+                return "📨 Рассылка остановлена, автоповтор и рассыльщик отключены, очередь очищена.";
 
             case "reset":
                 stopActiveRun();
@@ -1603,7 +2006,8 @@ public final class ColgramNativeColemailerBridge {
                 RunSnapshot snap = getRunSnapshot();
                 List<ColgramColemailerEngine.DialogCandidate> resolved = resolveCampaignCandidates(account, camp);
                 StringBuilder sb = new StringBuilder("📨 Статус рассыльщика Colgram\n");
-                sb.append("Состояние: ").append(snap.running ? (snap.paused ? "На паузе" : "Идёт рассылка") : "Ожидание").append('\n');
+                sb.append("Состояние: ").append(snap.running ? (snap.paused ? "На паузе" : "Идёт рассылка")
+                        : (ColgramConfig.isBroadcasterEnabled() ? "Готов (Вкл)" : "Ожидание (Выкл)")).append('\n');
                 if (snap.running) {
                     sb.append("Прогресс: ").append(snap.processed).append('/').append(snap.total)
                             .append(" (отправлено: ").append(snap.sent)
@@ -1617,6 +2021,15 @@ public final class ColgramNativeColemailerBridge {
                 sb.append("Фильтры: ").append(ColgramColemailerEngine.formatFilterSummary(camp.filterFlags)).append('\n');
                 sb.append("Интервал: ").append(camp.minDelaySec).append('–').append(camp.maxDelaySec)
                         .append("с • Пачка: ").append(camp.batchSize).append(" / пауза ").append(camp.batchPauseSec).append("с\n");
+                if (camp.repeatIntervalMin > 0) {
+                    sb.append("Автоповтор: каждые ").append(camp.repeatIntervalMin).append(" мин\n");
+                }
+                if (camp.autoDeleteSec > 0) {
+                    sb.append("Автоудаление: через ").append(camp.autoDeleteSec).append(" сек\n");
+                }
+                if (!TextUtils.isEmpty(camp.mediaPath)) {
+                    sb.append("Медиа: ").append(new File(camp.mediaPath).getName()).append('\n');
+                }
                 sb.append("Текст: ").append(TextUtils.isEmpty(camp.text) ? "(не задан)"
                         : (camp.text.length() > 80 ? camp.text.substring(0, 80) + "…" : camp.text));
                 return sb.toString();
@@ -1647,6 +2060,23 @@ public final class ColgramNativeColemailerBridge {
         if (msg == null) return;
         try {
             long dialogId = MessageObject.getDialogId(msg);
+            if (dialogId != 0L && msg.id > 0) {
+                Integer autoDel = pendingAutoDeleteSecByDialog.remove(accountKey(account, dialogId));
+                if (autoDel != null && autoDel > 0) {
+                    final int mid = msg.id;
+                    final long did = dialogId;
+                    mentionClearExecutor.schedule(() -> AndroidUtilities.runOnUIThread(() -> {
+                        try {
+                            MessagesController mc = MessagesController.getInstance(account);
+                            if (mc != null) {
+                                ArrayList<Integer> ids = new ArrayList<>(1);
+                                ids.add(mid);
+                                mc.deleteMessages(ids, null, null, did, 0, true, 0);
+                            }
+                        } catch (Throwable ignored) {}
+                    }), autoDel, TimeUnit.SECONDS);
+                }
+            }
             if (dialogId > 0L) {
                 ColgramHookHandler.recordOutgoingUserInteraction(dialogId);
             }
@@ -1685,6 +2115,12 @@ public final class ColgramNativeColemailerBridge {
         MessageObject replyObj = pendingReplyByDialog.remove(accountKey(account, dialogId));
 
         switch (cmd) {
+            case ".инструкция":
+            case ".инструкц":
+                sendInstructionToSavedMessages(account);
+                showToast("Инструкция ColeMailer", "Отправлена в «Избранное» (!инструкция)");
+                return true;
+
             case ".очиститьпинги":
             case ".clearpings":
                 startClearUnreadSpamPings(account, dialogId);
@@ -2014,9 +2450,42 @@ public final class ColgramNativeColemailerBridge {
         MessagesController mc = MessagesController.getInstance(account);
         if (mc == null) return 0;
         TLRPC.Chat chat = mc.getChat(-dialogId);
-        if (chat != null && chat.participants_count > 0) return chat.participants_count;
-        TLRPC.ChatFull full = mc.getChatFull(-dialogId);
-        return full != null ? Math.max(0, full.participants_count) : 0;
+        int raw = 0;
+        if (chat != null && chat.participants_count > 0) {
+            raw = chat.participants_count;
+        } else {
+            TLRPC.ChatFull full = mc.getChatFull(-dialogId);
+            if (full != null && full.participants_count > 0) {
+                raw = full.participants_count;
+            }
+        }
+        boolean isMegagroup = chat != null && chat.megagroup && !ChatObject.isChannelAndNotMegaGroup(chat);
+        return ColgramShieldConfig.resolveEffectiveGroupParticipants(raw, isMegagroup);
+    }
+
+    /**
+     * Synchronous pre-filter called from MessagesController BEFORE enqueueing
+     * NotificationsController.processNewMessages so Silent Anti-Ping strips `msg.mentioned`
+     * and caches `recentSuppressVerdicts` ahead of any notification evaluation (CG27).
+     */
+    public static void preFilterIncomingMessages(int account, List<TLRPC.Message> messages) {
+        if (messages == null || messages.isEmpty()) return;
+        for (int i = 0, n = messages.size(); i < n; i++) {
+            TLRPC.Message m = messages.get(i);
+            if (m != null) {
+                interceptIncomingSpamPing(account, m);
+            }
+        }
+    }
+
+    public static void preFilterIncomingMessageObjects(int account, List<MessageObject> messageObjects) {
+        if (messageObjects == null || messageObjects.isEmpty()) return;
+        for (int i = 0, n = messageObjects.size(); i < n; i++) {
+            MessageObject mo = messageObjects.get(i);
+            if (mo != null && mo.messageOwner != null) {
+                interceptIncomingSpamPing(account, mo.messageOwner);
+            }
+        }
     }
 
     private static int countCustomEmojiEntities(TLRPC.Message msg) {
@@ -2170,7 +2639,8 @@ public final class ColgramNativeColemailerBridge {
         boolean hadMention = msg.mentioned || msg.media_unread;
         msg.mentioned = false;
         msg.media_unread = false;
-        msg.unread = false;
+        // CG27 Silent Anti-Ping: do NOT mutate msg.unread = false so chat/topic unread counters stay accurate
+        // and the message stays readable inline without hiding text unless collapse_spam_pings is explicitly ON.
         String cacheKey = msg.id > 0 ? (account + ":" + dialogId + ":" + msg.id) : null;
         if (cacheKey != null) {
             synchronized (recentSuppressVerdicts) {
@@ -2520,7 +2990,11 @@ public final class ColgramNativeColemailerBridge {
         String ownUname = ownUsername(account);
         List<String> own = ownLabels(account);
         String pingKind = classifyMessagePing(account, msg, selfId, ownUname, own, targets);
-        boolean isPing = msg.mentioned || pingKind != null;
+        boolean preFilteredMention = false;
+        synchronized (recentSuppressVerdicts) {
+            preFilteredMention = Boolean.TRUE.equals(recentSuppressVerdicts.get(dedupeKey));
+        }
+        boolean isPing = msg.mentioned || pingKind != null || preFilteredMention;
         boolean hiddenEntity = ColgramSpamGuard.hasHiddenOrMassMentionEntity(text, targets);
         boolean visualMedia = isVisualMedia(msg);
         boolean viaBot = msg.via_bot_id != 0;
@@ -2558,7 +3032,11 @@ public final class ColgramNativeColemailerBridge {
             if (isPing) {
                 clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, trigger);
             }
-            applyMuteAction(account, dialogId, senderId, msg.id, ColgramConfig.getDefaultMuteMode());
+            // CG27: NEVER permanently mute/block non-spam strangers via TABLE_BLOCKED_USERS for mere
+            // big-group silent anti-ping; only apply mute action on verified spam!
+            if (report.isSpam) {
+                applyMuteAction(account, dialogId, senderId, msg.id, ColgramConfig.getDefaultMuteMode());
+            }
         }
     }
 

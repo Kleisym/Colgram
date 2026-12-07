@@ -312,6 +312,26 @@ public final class ColgramBottomBarPolicy {
             }
         }
 
+        // CG27 decoupled 6-tab MainTabsActivity (Chats=0, News=1, Contacts=2, Settings=3, Calls=4, Profile=5)
+        // and legacy 6-view/5-pager layout (maxOriginalPagerPos == 4).
+        if (totalTabCount == 6 && (maxOriginalPagerPos == 5 || maxOriginalPagerPos == 4)) {
+            if (maxOriginalPagerPos == 5 && tabIndex == 1 && originalPagerPos == 1) {
+                return KEY_NEWS;
+            }
+            if (tabIndex == 2 && originalPagerPos == 2) {
+                return KEY_CONTACTS;
+            }
+            if (tabIndex == 3 && originalPagerPos == 3) {
+                return KEY_SETTINGS;
+            }
+            if (tabIndex == 4 && (originalPagerPos == 4 || (maxOriginalPagerPos == 4 && originalPagerPos == 3))) {
+                return KEY_CALLS;
+            }
+            if (tabIndex == 5 && (originalPagerPos == 5 || (maxOriginalPagerPos == 4 && originalPagerPos == 4))) {
+                return KEY_PROFILE;
+            }
+        }
+
         String seed = norm.isEmpty() ? ("slot_" + originalPagerPos + "_" + tabIndex) : norm;
         return UNKNOWN_PREFIX + stableHash(seed);
     }
@@ -534,6 +554,11 @@ public final class ColgramBottomBarPolicy {
 
     public static List<LiveTabSlot> resolveActiveSlotsForDuplicatePositions(
             List<LiveTabSlot> rawSlots, boolean[] initiallyVisible, boolean showCallsTab) {
+        return resolveActiveSlotsForDuplicatePositions(rawSlots, initiallyVisible, showCallsTab, null);
+    }
+
+    public static List<LiveTabSlot> resolveActiveSlotsForDuplicatePositions(
+            List<LiveTabSlot> rawSlots, boolean[] initiallyVisible, boolean showCallsTab, Set<String> disabledKeys) {
         List<LiveTabSlot> out = new ArrayList<>();
         if (rawSlots == null || rawSlots.isEmpty()) {
             return out;
@@ -568,7 +593,19 @@ public final class ColgramBottomBarPolicy {
                 }
             }
             if (settingsIdx >= 0 && callsIdx >= 0) {
-                chosenIdx = showCallsTab ? callsIdx : settingsIdx;
+                if (disabledKeys != null) {
+                    boolean settingsEn = isNativeTabEnabled(KEY_SETTINGS, disabledKeys);
+                    boolean callsEn = isNativeTabEnabled(KEY_CALLS, disabledKeys);
+                    if (callsEn && !settingsEn) {
+                        chosenIdx = callsIdx;
+                    } else if (settingsEn && !callsEn) {
+                        chosenIdx = settingsIdx;
+                    } else {
+                        chosenIdx = showCallsTab ? callsIdx : settingsIdx;
+                    }
+                } else {
+                    chosenIdx = showCallsTab ? callsIdx : settingsIdx;
+                }
             } else if (initiallyVisible != null) {
                 for (int idx : group) {
                     if (idx >= 0 && idx < initiallyVisible.length && initiallyVisible[idx]) {

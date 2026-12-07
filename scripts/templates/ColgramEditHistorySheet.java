@@ -110,7 +110,16 @@ public class ColgramEditHistorySheet {
     public static void show(final Context context, final long dialogId, final int messageId,
                             final String currentText, final ArrayList<TLRPC.MessageEntity> currentEntities,
                             final String currentMediaPath, final boolean currentIsVideo) {
+        show(context, UserConfig.selectedAccount, dialogId, messageId,
+                currentText, currentEntities, currentMediaPath, currentIsVideo);
+    }
+
+    public static void show(final Context context, final int account, final long dialogId, final int messageId,
+                            final String currentText, final ArrayList<TLRPC.MessageEntity> currentEntities,
+                            final String currentMediaPath, final boolean currentIsVideo) {
         if (context == null) return;
+        final int safeAccount = (account >= 0 && account < UserConfig.MAX_ACCOUNT_COUNT)
+                ? account : UserConfig.selectedAccount;
         final android.app.Activity act = AndroidUtilities.findActivity(context);
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
 
@@ -340,7 +349,7 @@ public class ColgramEditHistorySheet {
                         TimelineItem item = timeline.get(i);
                         View card;
                         if (item.isMedia) {
-                            card = buildMediaCard(act, dialogId, messageId, isRu, pal, item.mediaEntry, item.seqNumber,
+                            card = buildMediaCard(act, safeAccount, dialogId, messageId, isRu, pal, item.mediaEntry, item.seqNumber,
                                     cardBg, cardStroke, textPrimary, textSecondary, accentColor, reloadTimeline[0]);
                         } else {
                             String label = item.seqNumber == 1
@@ -676,6 +685,7 @@ public class ColgramEditHistorySheet {
 
     private static View buildMediaCard(
             final Context context,
+            final int account,
             final long dialogId,
             final int messageId,
             final boolean isRu,
@@ -799,7 +809,7 @@ public class ColgramEditHistorySheet {
             if (rev.isPreviewThumbOnly() && rev.canDownloadFromTelegram()) {
                 final TextView hdBtn = makePillButton(context, isRu ? "Скачать оригинал" : "Download HD", accentColor, onAccentInk);
                 hdBtn.setOnClickListener(v -> downloadRevisionFromTelegram(
-                        context, dialogId, messageId, rev, hdBtn, isRu, reloadTimeline));
+                        context, account, dialogId, messageId, rev, hdBtn, isRu, reloadTimeline));
                 card.addView(hdBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
             }
         } else if (rev.canDownloadFromTelegram()) {
@@ -812,7 +822,7 @@ public class ColgramEditHistorySheet {
 
             final TextView dlBtn = makePillButton(context, isRu ? "Скачать из Telegram" : "Download from Telegram", accentColor, onAccentInk);
             dlBtn.setOnClickListener(v -> downloadRevisionFromTelegram(
-                    context, dialogId, messageId, rev, dlBtn, isRu, reloadTimeline));
+                    context, account, dialogId, messageId, rev, dlBtn, isRu, reloadTimeline));
             card.addView(dlBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         } else {
             TextView gone = new TextView(context);
@@ -847,6 +857,7 @@ public class ColgramEditHistorySheet {
 
     private static void downloadRevisionFromTelegram(
             final Context context,
+            final int accountArg,
             final long dialogId,
             final int messageId,
             final org.colgram.core.ColgramDatabase.MediaRevision rev,
@@ -872,7 +883,8 @@ public class ColgramEditHistorySheet {
             ColgramUiKit.showNotice(context, isRu ? "Не удалось прочитать метаданные медиа" : "Invalid media metadata", true);
             return;
         }
-        final int account = UserConfig.selectedAccount;
+        final int account = (accountArg >= 0 && accountArg < UserConfig.MAX_ACCOUNT_COUNT)
+                ? accountArg : UserConfig.selectedAccount;
         final FileLoader fl = FileLoader.getInstance(account);
         final TLRPC.MessageMedia media = parsedMedia;
 

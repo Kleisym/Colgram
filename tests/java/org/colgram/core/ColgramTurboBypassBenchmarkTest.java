@@ -416,14 +416,21 @@ public final class ColgramTurboBypassBenchmarkTest {
         long now = System.currentTimeMillis();
         try (ServerSocket sink = new ServerSocket(0, 4, InetAddress.getLoopbackAddress());
              Socket dummy = new Socket("127.0.0.1", sink.getLocalPort());
-             Socket accepted = sink.accept()) {
+             Socket accepted = sink.accept();
+             Socket dummy2 = new Socket("127.0.0.1", sink.getLocalPort());
+             Socket accepted2 = sink.accept()) {
             ColgramTelegramWsBridge.WsSession aging = new ColgramTelegramWsBridge.WsSession(
                     2, 2, "149.154.167.220", "kws2.web.telegram.org", dummy,
                     dummy.getInputStream(), dummy.getOutputStream());
+            ColgramTelegramWsBridge.WsSession aging2 = new ColgramTelegramWsBridge.WsSession(
+                    2, 2, "149.154.167.220", "kws2.web.telegram.org", dummy2,
+                    dummy2.getInputStream(), dummy2.getOutputStream());
             check(ColgramTelegramWsBridge.offerPrewarmedForTest(aging, now - 5_000L, false),
-                    "fresh prewarm offer failed");
+                    "fresh prewarm offer #1 failed");
+            check(ColgramTelegramWsBridge.offerPrewarmedForTest(aging2, now - 5_000L, false),
+                    "fresh prewarm offer #2 failed");
             check(!ColgramTelegramWsBridge.needsForegroundRefreshForTest(2, false, false, now),
-                    "5s-old prewarm entry should not need refresh");
+                    "full 5s-old prewarm bucket should not need refresh");
             check(ColgramTelegramWsBridge.needsForegroundRefreshForTest(2, false, false, now + 56_000L),
                     "61s-old prewarm entry (>= PREWARM_REFRESH_MS) must request foreground refresh");
         } finally {

@@ -41,6 +41,11 @@ public class ColgramHookHandler {
             android.util.Log.w("ColgramHookHandler", "ColgramShieldConfig init failed", t);
         }
         try {
+            ColgramFolderMetaStore.init(appContext);
+        } catch (Throwable t) {
+            android.util.Log.w("ColgramHookHandler", "ColgramFolderMetaStore init failed", t);
+        }
+        try {
             hookIoExecutor.execute(() -> {
                 try {
                     java.io.File cacheDir = appContext.getCacheDir();
@@ -354,6 +359,8 @@ public class ColgramHookHandler {
     private static volatile java.lang.reflect.Method cachedMcGetInstanceMethod;
     private static volatile java.lang.reflect.Method cachedMcGetUserMethod;
     private static volatile java.lang.reflect.Method cachedMcGetChatMethod;
+    private static volatile java.lang.reflect.Method cachedMcIsDialogMuted2Method;
+    private static volatile java.lang.reflect.Method cachedMcIsDialogMuted1Method;
 
     private static volatile boolean tlInitAttempted = false;
     private static volatile java.lang.reflect.Field cachedUserFirstNameField;
@@ -430,6 +437,12 @@ public class ColgramHookHandler {
                 cachedMcGetInstanceMethod = mcClass.getMethod("getInstance", int.class);
                 cachedMcGetUserMethod = mcClass.getMethod("getUser", Long.class);
                 cachedMcGetChatMethod = mcClass.getMethod("getChat", Long.class);
+                try {
+                    cachedMcIsDialogMuted2Method = mcClass.getMethod("isDialogMuted", long.class, long.class);
+                } catch (Throwable ignored) {}
+                try {
+                    cachedMcIsDialogMuted1Method = mcClass.getMethod("isDialogMuted", long.class);
+                } catch (Throwable ignored) {}
             } catch (Throwable ignored) {
             } finally {
                 messagesInitAttempted = true;
@@ -517,6 +530,9 @@ public class ColgramHookHandler {
     public static void hookOnMessageReceived(int account, long dialogId, int messageId, String text, long senderId, boolean isOut) {
         if (dialogId == 0L || ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(dialogId)) return;
         int resolvedAcc = account >= 0 && account < 5 ? account : resolveSelectedAccount();
+        if (isOut && messageId > 0) {
+            recordLiveOutgoingMessage(dialogId, messageId, true);
+        }
         colgramMessageLog(resolvedAcc, dialogId, messageId, text, isOut);
         if (isOut) return;
         if (!colgramRememberDispatch(resolvedAcc, dialogId, messageId)) return;
@@ -966,11 +982,37 @@ public class ColgramHookHandler {
             ColgramDatabase.getInstance(appContext).markMessageDeleted(dialogId, messageId);
         }
         try {
+            DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                    dialogId, messageId, isDialogMuted ? Boolean.TRUE : null, null, null);
             ColgramNotificationCenter.notifyDeletedMessage(
-                    dialogId, 1, isDialogMuted, dialogId <= -1000000000000L, false, null, null);
+                    dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
         } catch (Throwable ignored) {}
 
         // Return true to tell Telegram's storage layer NOT to delete the row
+        return true;
+    }
+
+    public static boolean hookShouldPreventDelete(long dialogId, int messageId, boolean isDialogMuted,
+                                                  boolean isSelfAction, String chatTitle) {
+        if (dialogId == 0L || messageId <= 0) {
+            return false;
+        }
+        if (isForcePurged(dialogId, messageId)) {
+            unmarkMessageDeleted(dialogId, messageId);
+            return false;
+        }
+        if (!shouldPreserveDeletedForDialog(dialogId, isDialogMuted)) {
+            return false;
+        }
+        if (appContext != null) {
+            ColgramDatabase.getInstance(appContext).markMessageDeleted(dialogId, messageId);
+        }
+        try {
+            DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                    dialogId, messageId, isDialogMuted ? Boolean.TRUE : null, isSelfAction, chatTitle);
+            ColgramNotificationCenter.notifyDeletedMessage(
+                    dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
+        } catch (Throwable ignored) {}
         return true;
     }
 
@@ -1015,8 +1057,18 @@ public class ColgramHookHandler {
                 ColgramDatabase.getInstance(appContext).markMessagesDeleted(dialogId, toPreserve);
             }
             try {
+                boolean allOut = !toPreserve.isEmpty();
+                for (Integer mid : toPreserve) {
+                    if (!isRecordedOutgoingMessage(dialogId, mid != null ? mid.intValue() : 0)) {
+                        allOut = false;
+                        break;
+                    }
+                }
+                DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                        dialogId, toPreserve.get(0), isDialogMuted ? Boolean.TRUE : null,
+                        allOut ? Boolean.TRUE : null, null);
                 ColgramNotificationCenter.notifyDeletedMessage(
-                        dialogId, toPreserve.size(), isDialogMuted, dialogId <= -1000000000000L, false, null, null);
+                        dialogId, toPreserve.size(), meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
             } catch (Throwable ignored) {}
         }
         return prevented != null ? prevented : java.util.Collections.emptySet();
@@ -1040,8 +1092,10 @@ public class ColgramHookHandler {
             ColgramDatabase.getInstance(appContext).markDialogDeleted(dialogId, title);
         }
         try {
+            DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                    dialogId, 0, isDialogMuted ? Boolean.TRUE : null, null, title);
             ColgramNotificationCenter.notifyDeletedMessage(
-                    dialogId, 1, isDialogMuted, dialogId <= -1000000000000L, false, title, null);
+                    dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
         } catch (Throwable ignored) {}
         return true;
     }
@@ -1132,6 +1186,138 @@ public class ColgramHookHandler {
                     return size() > LIVE_SNAPSHOT_CAP;
                 }
             });
+
+    private static final java.util.Map<String, Boolean> LIVE_OUTGOING_KEYS =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                    return size() > LIVE_SNAPSHOT_CAP;
+                }
+            });
+
+    public static void recordLiveOutgoingMessage(long dialogId, int messageId, boolean isOut) {
+        if (dialogId == 0L || messageId <= 0) return;
+        String key = dialogId + ":" + messageId;
+        if (isOut) {
+            LIVE_OUTGOING_KEYS.put(key, Boolean.TRUE);
+        } else {
+            LIVE_OUTGOING_KEYS.remove(key);
+        }
+    }
+
+    public static boolean isRecordedOutgoingMessage(long dialogId, int messageId) {
+        if (dialogId == 0L || messageId <= 0) return false;
+        return Boolean.TRUE.equals(LIVE_OUTGOING_KEYS.get(dialogId + ":" + messageId));
+    }
+
+    /** Resolved dialog metadata for accurate ColgramNotificationCenter filtering (CG27). */
+    public static final class DialogNotificationMeta {
+        public final boolean isMuted;
+        public final boolean isChannel;
+        public final boolean isSelfAction;
+        public final String chatTitle;
+
+        public DialogNotificationMeta(boolean isMuted, boolean isChannel, boolean isSelfAction, String chatTitle) {
+            this.isMuted = isMuted;
+            this.isChannel = isChannel;
+            this.isSelfAction = isSelfAction;
+            this.chatTitle = (chatTitle != null && !chatTitle.trim().isEmpty()) ? chatTitle.trim() : null;
+        }
+    }
+
+    /** Optional hook allowing pure-JVM tests to inject deterministic dialog metadata. */
+    public interface DialogMetaResolver {
+        DialogNotificationMeta resolve(long dialogId, int messageId, Boolean explicitMuted,
+                                       Boolean explicitSelfAction, String explicitTitle);
+    }
+
+    private static volatile DialogMetaResolver testDialogMetaResolver;
+
+    public static void setDialogMetaResolverForTest(DialogMetaResolver resolver) {
+        testDialogMetaResolver = resolver;
+    }
+
+    /**
+     * Accurately resolves (isMuted, isChannel, isSelfAction, chatTitle) from Telegram's
+     * MessagesController without using the broken Bot-API `-1000000000000L` heuristic.
+     * On Android Telegram, channel & supergroup dialogIds are `-peer.channel_id`; broadcast
+     * channels are distinguished by `TLRPC.Chat.broadcast && !TLRPC.Chat.megagroup`.
+     */
+    public static DialogNotificationMeta resolveDialogNotificationMeta(
+            long dialogId, int messageId,
+            Boolean explicitMuted, Boolean explicitSelfAction, String explicitTitle) {
+        DialogMetaResolver custom = testDialogMetaResolver;
+        if (custom != null) {
+            DialogNotificationMeta res = custom.resolve(dialogId, messageId, explicitMuted, explicitSelfAction, explicitTitle);
+            if (res != null) return res;
+        }
+        boolean isMuted = Boolean.TRUE.equals(explicitMuted);
+        boolean isChannel = false;
+        boolean isSelfAction = Boolean.TRUE.equals(explicitSelfAction);
+        String chatTitle = (explicitTitle != null && !explicitTitle.trim().isEmpty()) ? explicitTitle.trim() : null;
+
+        int acc = resolveSelectedAccount();
+        long selfId = resolveSelfUserId(acc);
+        if (!isSelfAction) {
+            if ((selfId > 0L && dialogId == selfId) || isRecordedOutgoingMessage(dialogId, messageId)) {
+                isSelfAction = true;
+            }
+        }
+
+        try {
+            initMessagesHandles();
+            initTlHandles();
+            if (cachedMcGetInstanceMethod != null) {
+                Object mc = cachedMcGetInstanceMethod.invoke(null, acc);
+                if (mc != null) {
+                    if (explicitMuted == null) {
+                        if (cachedMcIsDialogMuted2Method != null) {
+                            Object r = cachedMcIsDialogMuted2Method.invoke(mc, dialogId, 0L);
+                            if (r instanceof Boolean) isMuted = ((Boolean) r).booleanValue();
+                        } else if (cachedMcIsDialogMuted1Method != null) {
+                            Object r = cachedMcIsDialogMuted1Method.invoke(mc, dialogId);
+                            if (r instanceof Boolean) isMuted = ((Boolean) r).booleanValue();
+                        }
+                    }
+                    if (dialogId < 0L && cachedMcGetChatMethod != null) {
+                        Object chat = cachedMcGetChatMethod.invoke(mc, Long.valueOf(-dialogId));
+                        if (chat != null) {
+                            boolean broadcast = cachedChatBroadcastField != null && cachedChatBroadcastField.getBoolean(chat);
+                            boolean megagroup = cachedChatMegagroupField != null && cachedChatMegagroupField.getBoolean(chat);
+                            isChannel = broadcast && !megagroup;
+                            if (chatTitle == null && cachedChatTitleField != null) {
+                                Object tObj = cachedChatTitleField.get(chat);
+                                if (tObj instanceof String && !((String) tObj).trim().isEmpty()) {
+                                    chatTitle = ((String) tObj).trim();
+                                }
+                            }
+                        }
+                    } else if (dialogId > 0L && chatTitle == null && cachedMcGetUserMethod != null) {
+                        Object user = cachedMcGetUserMethod.invoke(mc, Long.valueOf(dialogId));
+                        if (user != null) {
+                            String fn = cachedUserFirstNameField != null ? (String) cachedUserFirstNameField.get(user) : null;
+                            String ln = cachedUserLastNameField != null ? (String) cachedUserLastNameField.get(user) : null;
+                            String un = cachedUserUsernameField != null ? (String) cachedUserUsernameField.get(user) : null;
+                            StringBuilder sb = new StringBuilder();
+                            if (fn != null && !fn.trim().isEmpty()) sb.append(fn.trim());
+                            if (ln != null && !ln.trim().isEmpty()) {
+                                if (sb.length() > 0) sb.append(' ');
+                                sb.append(ln.trim());
+                            }
+                            if (sb.length() == 0 && un != null && !un.trim().isEmpty()) {
+                                sb.append('@').append(un.trim());
+                            }
+                            if (sb.length() > 0) {
+                                chatTitle = sb.toString();
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        return new DialogNotificationMeta(isMuted, isChannel, isSelfAction, chatTitle);
+    }
 
     public static void recordLiveMessageSnapshot(long dialogId, int messageId, String text) {
         recordLiveMessageSnapshot(dialogId, messageId, text, null);
@@ -1259,8 +1445,9 @@ public class ColgramHookHandler {
                 ColgramDatabase.getInstance(ctx).saveMessageEdit(dialogId, messageId, prevText, prevEnt, ts);
             }
             try {
+                DialogNotificationMeta meta = resolveDialogNotificationMeta(dialogId, messageId, null, null, null);
                 ColgramNotificationCenter.notifyEditedMessage(
-                        dialogId, false, dialogId <= -1000000000000L, false, null, prevText, safeNew);
+                        dialogId, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, prevText, safeNew);
             } catch (Throwable ignored) {}
         }
         if (!safeNew.isEmpty()) {
@@ -1340,8 +1527,9 @@ public class ColgramHookHandler {
         }
         ColgramDatabase.getInstance(appContext).saveMessageEdit(dialogId, messageId, oldText, editDate);
         try {
+            DialogNotificationMeta meta = resolveDialogNotificationMeta(dialogId, messageId, null, null, null);
             ColgramNotificationCenter.notifyEditedMessage(
-                    dialogId, false, dialogId <= -1000000000000L, false, null, oldText, null);
+                    dialogId, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, oldText, null);
         } catch (Throwable ignored) {}
     }
 

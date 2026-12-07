@@ -1,5 +1,6 @@
 package org.telegram.ui;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Outline;
@@ -128,6 +129,7 @@ public final class ColgramBottomBarController {
 
     public void detach() {
         unregisterListener();
+        cancelExtraTabAnimations();
         extraTabHolders.clear();
         colgramDockShell = null;
         colgramDockBackground = null;
@@ -279,6 +281,9 @@ public final class ColgramBottomBarController {
         }
         rebuildingUi = true;
         try {
+            if (activity != null && activity.getUserConfig() != null) {
+                this.lastCallTabsVisible = activity.getUserConfig().showCallsTab;
+            }
             discoverAndProject(true, false);
             rebuildDock();
             refreshExtraTabsState();
@@ -354,9 +359,10 @@ public final class ColgramBottomBarController {
             rawSlots.add(new ColgramBottomBarPolicy.LiveTabSlot(key, rawLabels[i], i, rawOrigPos[i]));
         }
 
+        final Set<String> disabledKeys = ColgramBottomBarConfig.getDisabledNativeKeys();
         final List<ColgramBottomBarPolicy.LiveTabSlot> activeSlots =
                 ColgramBottomBarPolicy.resolveActiveSlotsForDuplicatePositions(
-                        rawSlots, initiallyVisible, lastCallTabsVisible);
+                        rawSlots, initiallyVisible, lastCallTabsVisible, disabledKeys);
         for (int s = 0; s < activeSlots.size(); s++) {
             int childIdx = activeSlots.get(s).tabIndex;
             if (childIdx >= 0 && childIdx < childCount) {
@@ -366,7 +372,6 @@ public final class ColgramBottomBarController {
 
         ColgramBottomBarConfig.recordDiscoveredNativeTabs(discovered);
 
-        final Set<String> disabledKeys = ColgramBottomBarConfig.getDisabledNativeKeys();
         final ColgramBottomBarPolicy.TabProjection prevProjection = currentProjection;
         final ColgramBottomBarPolicy.TabProjection nextProjection =
                 ColgramBottomBarPolicy.computeProjection(activeSlots, disabledKeys);
@@ -608,6 +613,7 @@ public final class ColgramBottomBarController {
         }
 
         colgramDockPager.removeAllViews();
+        cancelExtraTabAnimations();
         extraTabHolders.clear();
 
         AndroidUtilities.removeFromParent(tabsView);
@@ -736,16 +742,68 @@ public final class ColgramBottomBarController {
         return holder;
     }
 
-    private void updateExtraTabsPalette(int unselected, int selected, int selectedText, int defaultText) {
+    private void cancelExtraTabAnimations() {
         for (int i = 0; i < extraTabHolders.size(); i++) {
             ColgramExtraTabHolder h = extraTabHolders.get(i);
-            boolean active = ColgramBottomBarConfig.isActionActive(h.def.id);
-            h.pillBg.setColor(active ? Theme.multAlpha(selected, 0.14f) : 0x00000000);
-            if (h.def.iconRes != R.drawable.koliti_avatar) {
-                h.icon.setColorFilter(active ? selected : unselected, PorterDuff.Mode.SRC_IN);
+            if (h != null && h.stateAnim != null) {
+                h.stateAnim.cancel();
+                h.stateAnim = null;
             }
-            int activeText = selectedText != 0 ? selectedText : selected;
-            h.label.setTextColor(active ? activeText : defaultText);
+        }
+    }
+
+    private void updateExtraTabsPalette(int unselected, int selected, int selectedText, int defaultText) {
+        final boolean richMotion = ColgramMenuChrome.canRunRichMotion(context);
+        final int activeText = selectedText != 0 ? selectedText : selected;
+        for (int i = 0; i < extraTabHolders.size(); i++) {
+            final ColgramExtraTabHolder h = extraTabHolders.get(i);
+            final boolean active = ColgramBottomBarConfig.isActionActive(h.def.id);
+            final int targetPill = active ? Theme.multAlpha(selected, 0.14f) : 0x00000000;
+            final int targetIcon = active ? selected : unselected;
+            final int targetText = active ? activeText : defaultText;
+            final boolean tintIcon = h.def.iconRes != R.drawable.koliti_avatar;
+
+            if (h.stateAnim != null) {
+                h.stateAnim.cancel();
+                h.stateAnim = null;
+            }
+
+            if (richMotion && h.hasBoundState && h.lastActive != active) {
+                final int fromPill = h.lastPillColor;
+                final int fromIcon = h.lastIconColor;
+                final int fromText = h.lastTextColor;
+                ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+                anim.setDuration(220L);
+                anim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+                anim.addUpdateListener(a -> {
+                    float t = (float) a.getAnimatedValue();
+                    int cPill = ColorUtils.blendARGB(fromPill, targetPill, t);
+                    int cIcon = ColorUtils.blendARGB(fromIcon, targetIcon, t);
+                    int cText = ColorUtils.blendARGB(fromText, targetText, t);
+                    h.pillBg.setColor(cPill);
+                    if (tintIcon) {
+                        h.icon.setColorFilter(cIcon, PorterDuff.Mode.SRC_IN);
+                    }
+                    h.label.setTextColor(cText);
+                    h.lastPillColor = cPill;
+                    h.lastIconColor = cIcon;
+                    h.lastTextColor = cText;
+                });
+                h.stateAnim = anim;
+                h.lastActive = active;
+                anim.start();
+            } else {
+                h.pillBg.setColor(targetPill);
+                if (tintIcon) {
+                    h.icon.setColorFilter(targetIcon, PorterDuff.Mode.SRC_IN);
+                }
+                h.label.setTextColor(targetText);
+                h.lastPillColor = targetPill;
+                h.lastIconColor = targetIcon;
+                h.lastTextColor = targetText;
+                h.lastActive = active;
+                h.hasBoundState = true;
+            }
         }
         if (colgramPageDotsView != null) {
             colgramPageDotsView.updateThemeColors(selected, unselected);
@@ -766,6 +824,12 @@ public final class ColgramBottomBarController {
         final GradientDrawable pillBg;
         final ImageView icon;
         final TextView label;
+        boolean hasBoundState;
+        boolean lastActive;
+        int lastPillColor;
+        int lastIconColor;
+        int lastTextColor;
+        ValueAnimator stateAnim;
 
         ColgramExtraTabHolder(ColgramBottomBarConfig.ButtonDef def, FrameLayout root,
                 GradientDrawable pillBg, ImageView icon, TextView label) {
@@ -843,6 +907,7 @@ public final class ColgramBottomBarController {
             } else {
                 targetAnimatingPage = -1;
                 scrollTo(targetX, 0);
+                applyPageDepthTransform();
                 if (progressListener != null) {
                     progressListener.onProgress(currentPage);
                 }
@@ -881,6 +946,46 @@ public final class ColgramBottomBarController {
                 }
                 int left = i * pageWidth + Math.max(0, (pageWidth - cw) / 2);
                 child.layout(left, 0, left + cw, h);
+            }
+            applyPageDepthTransform();
+        }
+
+        @Override
+        protected void onScrollChanged(int l, int t, int oldl, int oldt) {
+            super.onScrollChanged(l, t, oldl, oldt);
+            applyPageDepthTransform();
+        }
+
+        private void applyPageDepthTransform() {
+            final int count = getChildCount();
+            if (count <= 1 || pageWidth <= 0) {
+                for (int i = 0; i < count; i++) {
+                    View c = getChildAt(i);
+                    if (c != null) {
+                        c.setScaleX(1f);
+                        c.setScaleY(1f);
+                        c.setAlpha(1f);
+                    }
+                }
+                return;
+            }
+            final boolean rich = ColgramMenuChrome.canRunRichMotion(getContext());
+            final float scrollPage = (float) getScrollX() / (float) pageWidth;
+            for (int i = 0; i < count; i++) {
+                View c = getChildAt(i);
+                if (c == null) continue;
+                if (!rich) {
+                    c.setScaleX(1f);
+                    c.setScaleY(1f);
+                    c.setAlpha(1f);
+                } else {
+                    float dist = Math.min(1f, Math.abs(scrollPage - i));
+                    float scale = 1f - 0.04f * dist;
+                    float alpha = 1f - 0.35f * dist;
+                    c.setScaleX(scale);
+                    c.setScaleY(scale);
+                    c.setAlpha(alpha);
+                }
             }
         }
 
@@ -1017,6 +1122,7 @@ public final class ColgramBottomBarController {
             if (scroller.computeScrollOffset()) {
                 int x = scroller.getCurrX();
                 scrollTo(x, 0);
+                applyPageDepthTransform();
                 if (progressListener != null && pageWidth > 0) {
                     progressListener.onProgress((float) x / pageWidth);
                 }

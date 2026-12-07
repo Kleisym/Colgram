@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "ColgramNativeDesync"
@@ -195,6 +197,88 @@ static int get_default_ttl(int fd, int family) {
         return DEFAULT_TTL_FALLBACK;
     }
     return ttl;
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return ((int64_t)ts.tv_sec * 1000LL) + ((int64_t)ts.tv_nsec / 1000000LL);
+}
+
+static void apply_keepalive_to_fd(int fd, int idle_sec, int intvl_sec,
+                                  int cnt, int user_timeout_ms) {
+    if (fd < 0) return;
+    int ka = (idle_sec > 0) ? 1 : 0;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
+    if (ka) {
+#ifdef TCP_KEEPIDLE
+        {
+            int v = idle_sec;
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &v, sizeof(v));
+        }
+#else
+        (void)idle_sec;
+#endif
+#ifdef TCP_KEEPINTVL
+        if (intvl_sec > 0) {
+            int v = intvl_sec;
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &v, sizeof(v));
+        }
+#else
+        (void)intvl_sec;
+#endif
+#ifdef TCP_KEEPCNT
+        if (cnt > 0) {
+            int v = cnt;
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &v, sizeof(v));
+        }
+#else
+        (void)cnt;
+#endif
+    } else {
+        (void)intvl_sec;
+        (void)cnt;
+    }
+#ifdef TCP_USER_TIMEOUT
+    if (user_timeout_ms >= 0) {
+        int ut = user_timeout_ms;
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof(ut));
+    }
+#else
+    (void)user_timeout_ms;
+#endif
+}
+
+static jboolean is_fd_tcp_stalled(int fd) {
+    if (fd < 0) return JNI_TRUE;
+    int so_err = 0;
+    socklen_t err_len = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) != 0 || so_err != 0) {
+        return JNI_TRUE;
+    }
+#ifdef TCP_INFO
+    struct tcp_info ti;
+    socklen_t ilen = sizeof(ti);
+    memset(&ti, 0, sizeof(ti));
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &ilen) == 0 && ilen >= 1) {
+#ifdef TCP_ESTABLISHED
+        const uint8_t established_state = (uint8_t)TCP_ESTABLISHED;
+#else
+        const uint8_t established_state = 1u;
+#endif
+        if (ti.tcpi_state != established_state) {
+            return JNI_TRUE;
+        }
+        const socklen_t need_len = (socklen_t)(offsetof(struct tcp_info, tcpi_unacked)
+                + sizeof(ti.tcpi_unacked));
+        if (ilen >= need_len && ti.tcpi_unacked > 0 && ti.tcpi_retransmits >= 3) {
+            return JNI_TRUE;
+        }
+    }
+#endif
+    return JNI_FALSE;
 }
 
 static int wait_fd_event(DesyncConn *conn, short events, int timeout_ms) {
@@ -751,13 +835,13 @@ Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass claz
     }
 #ifdef TCP_KEEPIDLE
     {
-        int keepidle = 180;
+        int keepidle = 30;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
     }
 #endif
 #ifdef TCP_KEEPINTVL
     {
-        int keepintvl = 30;
+        int keepintvl = 5;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
     }
 #endif
@@ -769,7 +853,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass claz
 #endif
 #ifdef TCP_USER_TIMEOUT
     {
-        int user_timeout = 45000;
+        int user_timeout = 15000;
         setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
     }
 #endif
@@ -811,9 +895,16 @@ Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass claz
         pfd.events = POLLOUT;
         pfd.revents = 0;
         int wait_ms = timeoutMs > 0 ? (int)timeoutMs : 5000;
+        int64_t deadline = monotonic_ms() + (int64_t)wait_ms;
         int prc;
         do {
-            prc = poll(&pfd, 1, wait_ms);
+            int64_t rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                prc = 0;
+                break;
+            }
+            int poll_ms = rem > (int64_t)wait_ms ? wait_ms : (int)rem;
+            prc = poll(&pfd, 1, poll_ms);
         } while (prc < 0 && errno == EINTR);
         if (prc <= 0) {
             if (prc < 0) {
@@ -916,6 +1007,38 @@ Java_org_colgram_core_ColgramNativeDesync_nativeIsSocketIdleClean(JNIEnv *env, j
     return (rc == 0 && (pfd.revents & watch) == 0) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_org_colgram_core_ColgramNativeDesync_nativeIsTcpStalled(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    DesyncConn *conn = conn_acquire(handle);
+    if (conn == NULL) return JNI_TRUE;
+    if (atomic_load_explicit(&conn->closed, memory_order_acquire) || conn->fd < 0) {
+        conn_release(conn);
+        return JNI_TRUE;
+    }
+    jboolean stalled = is_fd_tcp_stalled(conn->fd);
+    conn_release(conn);
+    return stalled;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_colgram_core_ColgramNativeDesync_nativeIsFdTcpStalled(JNIEnv *env, jclass clazz, jint fd) {
+    (void)env;
+    (void)clazz;
+    return is_fd_tcp_stalled((int)fd);
+}
+
+JNIEXPORT void JNICALL
+Java_org_colgram_core_ColgramNativeDesync_nativeApplyFdKeepalive(JNIEnv *env, jclass clazz,
+                                                                 jint fd, jint idleSec,
+                                                                 jint intvlSec, jint cnt,
+                                                                 jint userTimeoutMs) {
+    (void)env;
+    (void)clazz;
+    apply_keepalive_to_fd((int)fd, (int)idleSec, (int)intvlSec, (int)cnt, (int)userTimeoutMs);
+}
+
 JNIEXPORT void JNICALL
 Java_org_colgram_core_ColgramNativeDesync_nativeSetKeepalive(JNIEnv *env, jclass clazz,
                                                              jlong handle, jint idleSec,
@@ -926,45 +1049,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSetKeepalive(JNIEnv *env, jclass
     DesyncConn *conn = conn_acquire(handle);
     if (conn == NULL) return;
     if (!atomic_load_explicit(&conn->closed, memory_order_acquire) && conn->fd >= 0) {
-        int ka = (idleSec > 0) ? 1 : 0;
-        setsockopt(conn->fd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
-        if (ka) {
-#ifdef TCP_KEEPIDLE
-            {
-                int v = (int)idleSec;
-                setsockopt(conn->fd, IPPROTO_TCP, TCP_KEEPIDLE, &v, sizeof(v));
-            }
-#else
-            (void)idleSec;
-#endif
-#ifdef TCP_KEEPINTVL
-            if (intvlSec > 0) {
-                int v = (int)intvlSec;
-                setsockopt(conn->fd, IPPROTO_TCP, TCP_KEEPINTVL, &v, sizeof(v));
-            }
-#else
-            (void)intvlSec;
-#endif
-#ifdef TCP_KEEPCNT
-            if (cnt > 0) {
-                int v = (int)cnt;
-                setsockopt(conn->fd, IPPROTO_TCP, TCP_KEEPCNT, &v, sizeof(v));
-            }
-#else
-            (void)cnt;
-#endif
-        } else {
-            (void)intvlSec;
-            (void)cnt;
-        }
-#ifdef TCP_USER_TIMEOUT
-        if (userTimeoutMs >= 0) {
-            int ut = (int)userTimeoutMs;
-            setsockopt(conn->fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof(ut));
-        }
-#else
-        (void)userTimeoutMs;
-#endif
+        apply_keepalive_to_fd(conn->fd, (int)idleSec, (int)intvlSec, (int)cnt, (int)userTimeoutMs);
     }
     conn_release(conn);
 }

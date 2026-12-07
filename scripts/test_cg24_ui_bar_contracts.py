@@ -266,7 +266,7 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
             # Verify News tab + GlassTabView + Mini-App + Traffic locks on patched output
             mta = snap1[rel_files[0]].decode("utf-8").replace("\r\n", "\n")
             self.assertIn("POSITION_NEWS = 1", mta)
-            self.assertIn("TABS_COUNT = 5", mta)
+            self.assertIn("TABS_COUNT = 6", mta)
             self.assertIn("new ColgramNewsFeedActivity(args)", mta)
             self.assertIn("NotificationCenter.appConfigUpdated", mta)
             self.assertIn("colgramBarController.onDynamicTabsUpdated()", mta)
@@ -308,11 +308,11 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
                 "TLRPC.TL_inputPhotoFileLocation",
                 "!allowDisordererFileSave",
                 "totalBytesCount < 256 * 1024",
-                "downloadChunkSize = isSmallOrThumbOrAvatar ? (totalBytesCount >= 1024 * 128 ? 1024 * 64 : 1024 * 32) : 1024 * 128;",
+                "totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64",
                 "downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;",
-                "maxDownloadRequests = 4;",
-                "maxDownloadRequestsBig = 4;",
-                "maxDownloadRequestsAnimation = 4;",
+                "maxDownloadRequests = 8;",
+                "maxDownloadRequestsBig = 8;",
+                "maxDownloadRequestsAnimation = 8;",
                 "!isPreloadVideoOperation",
                 "StatsController.TYPE_ROAMING",
                 "isDataSaverModeEnabled()",
@@ -678,8 +678,10 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
         self.assertNotIn("AlertDialog.Builder", studio)
 
         chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
+        motion_fn = _extract_method(chrome, "public static boolean canRunRichMotion(")
+        self.assertIn("ColgramDesignConfig.isMenuEffectsEnabled()", motion_fn)
         attach_fn = _extract_method(chrome, "public static void attachDynamicListAnimations(")
-        self.assertIn("ColgramDesignConfig.isMenuEffectsEnabled()", attach_fn)
+        self.assertIn("canRunRichMotion(", attach_fn)
         self.assertIn("view.setAlpha(1f);", attach_fn)
         self.assertNotIn("view.getAlpha() < 1f", attach_fn)
         self.assertIn("cachedWavePaths", chrome)

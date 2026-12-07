@@ -161,29 +161,37 @@ public final class ColgramCg25SpeedBypassTest {
 
     private static void testWave1ExpandedPrewarmAndTouchedSecondaryDcs() {
         ColgramTelegramWsBridge.resetNetworkState(false);
-        check(Arrays.equals(ColgramTelegramWsBridge.PREWARM_TARGET_DCS, new int[]{2, -2, 4, -4}),
-                "PREWARM_TARGET_DCS must cover {2, -2, 4, -4}");
+        check(Arrays.equals(ColgramTelegramWsBridge.PREWARM_TARGET_DCS, new int[]{2, -2, 4, -4, -5}),
+                "PREWARM_TARGET_DCS must cover {2, -2, 4, -4, -5}");
 
         ColgramTelegramWsBridge.setCellularNetwork(false);
         for (int dc : new int[]{2, 4}) {
+            check(ColgramTelegramWsBridge.prewarmMaxFor(dc, false) == 1,
+                    "Base prewarmMaxFor(" + dc + ",false) == 1");
+            check(ColgramTelegramWsBridge.prewarmMaxFor(dc, true) == 2,
+                    "Base prewarmMaxFor(" + dc + ",true) == 2");
             for (boolean media : new boolean[]{false, true}) {
-                check(ColgramTelegramWsBridge.prewarmMaxFor(dc, media) == 1,
-                        "Base prewarmMaxFor(" + dc + "," + media + ") == 1");
                 check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, media) == 2,
                         "Wi-Fi effectivePrewarmCapFor(" + dc + "," + media + ") == 2");
             }
         }
         ColgramTelegramWsBridge.setCellularNetwork(true);
+        ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.TRUE);
         for (int dc : new int[]{2, 4}) {
-            for (boolean media : new boolean[]{false, true}) {
-                check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, media) == 1,
-                        "Cellular effectivePrewarmCapFor(" + dc + "," + media + ") == 1");
-            }
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1,
+                    "Cellular control effectivePrewarmCapFor(" + dc + ",false) == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, true) == 2,
+                    "Cellular foreground media effectivePrewarmCapFor(" + dc + ",true) == 2");
         }
+        ColgramTelegramWsBridge.setForegroundOverrideForTest(null);
         ColgramTelegramWsBridge.setCellularNetwork(false);
 
-        // DC1/DC3/DC5: 0 until touched, 1 once touched, reset on resetNetworkState
-        for (int secDc : new int[]{1, 3, 5}) {
+        // DC1/DC3: 0 until touched, 1 once touched; DC5 media is always prewarmed (-5 in PREWARM_TARGET_DCS)
+        check(ColgramTelegramWsBridge.prewarmMaxFor(5, true) == 2,
+                "DC5 media is always prewarmed with cap 2");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(5, false) == 0,
+                "Generic bucket of DC5 stays 0 until touched");
+        for (int secDc : new int[]{1, 3}) {
             check(ColgramTelegramWsBridge.prewarmMaxFor(secDc, true) == 0,
                     "Untouched DC" + secDc + " media starts at 0");
             ColgramTelegramWsBridge.markSecondaryDcTouched(secDc, true);
@@ -233,8 +241,8 @@ public final class ColgramCg25SpeedBypassTest {
 
     private static void testWave2ActiveCellularKeepaliveAndWidenedConnectBackoff() throws Exception {
         int[] ka = ColgramDpiBypass.activeKeepaliveParamsForTest();
-        check(Arrays.equals(ka, new int[]{45, 15, 4, 60_000}),
-                "Active cellular keepalive must beat 60s CGNAT while preserving 60s USER_TIMEOUT: (45, 15, 4, 60_000)");
+        check(Arrays.equals(ka, new int[]{18, 3, 3, 15_000}),
+                "Active foreground keepalive must detect silent drops within 15s: (18, 3, 3, 15_000)");
 
         Field cfField = ColgramDpiBypass.class.getDeclaredField("connectFailures");
         cfField.setAccessible(true);

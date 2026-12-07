@@ -1277,14 +1277,19 @@ public final class ColgramDohResolver {
         return candidates;
     }
 
-    /** Picks up to {@code maxCount} endpoints from distinct providerGroups for a concurrent race wave. */
+    /**
+     * Picks up to {@code maxCount} endpoints from distinct (providerGroup + IP family) buckets
+     * for a concurrent race wave so interleaved IPv6 DoH servers always race in Wave 1 on
+     * dual-stack / IPv6-only cellular networks even when IPv4 already used the same provider.
+     */
     static List<Endpoint> pickDiverseWave(List<Endpoint> remaining, int maxCount) {
         List<Endpoint> wave = new ArrayList<>(maxCount);
         java.util.Set<String> usedGroups = new java.util.HashSet<>();
         java.util.Iterator<Endpoint> it = remaining.iterator();
         while (it.hasNext() && wave.size() < maxCount) {
             Endpoint ep = it.next();
-            if (usedGroups.add(ep.providerGroup)) {
+            String family = (ep.ip != null && ep.ip.indexOf(':') >= 0) ? ":v6" : ":v4";
+            if (usedGroups.add(ep.providerGroup + family)) {
                 wave.add(ep);
                 it.remove();
             }
@@ -2446,6 +2451,9 @@ public final class ColgramDohResolver {
                         activeSockets.add(raw);
                     }
                 }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new TcpConnectException("DoH native attempt aborted for " + endpoint.key(), null);
+                }
                 transport = ColgramNativeDesync.wrapForFirstTlsHello(
                         nativeSock, ColgramNativeDesync.MODE_MULTI_SPLIT_SNI, 0, true, true, cellularNetwork, 0);
             } else {
@@ -2457,6 +2465,11 @@ public final class ColgramDohResolver {
                     }
                     Log.w(TAG, "DoH Java socket protect returned false on self-excluded app for "
                             + endpoint.key() + "; continuing unprotected");
+                }
+                if (activeSockets != null) {
+                    synchronized (activeSockets) {
+                        activeSockets.add(raw);
+                    }
                 }
                 try {
                     ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(endpoint.ip, endpoint.port), connectTimeout);

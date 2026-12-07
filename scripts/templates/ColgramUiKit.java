@@ -477,19 +477,20 @@ public final class ColgramUiKit {
             public void onViewAttachedToWindow(@NonNull View v) {
                 if (Boolean.TRUE.equals(v.getTag(0x636f6c1a))) return;
                 v.setTag(0x636f6c1a, Boolean.TRUE);
-                if (!ValueAnimator.areAnimatorsEnabled()
-                        || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(v.getContext())) {
+                if (!ColgramMenuChrome.canRunRichMotion(v.getContext())) {
                     return;
                 }
                 int count = Math.min(root.getChildCount(), 7);
                 for (int i = 1; i < count; i++) {
                     View ch = root.getChildAt(i);
                     if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
-                    ch.setTranslationY(dp(14));
+                    ch.setTranslationY(dp(16));
+                    ch.setScaleY(0.985f);
                     ch.animate()
                             .translationY(0f)
-                            .setDuration(220L)
-                            .setStartDelay((i - 1) * 22L)
+                            .scaleY(1f)
+                            .setDuration(240L)
+                            .setStartDelay((i - 1) * 18L)
                             .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
                             .start();
                 }
@@ -502,6 +503,7 @@ public final class ColgramUiKit {
                     if (ch != null) {
                         ch.animate().cancel();
                         ch.setTranslationY(0f);
+                        ch.setScaleY(1f);
                     }
                 }
             }
@@ -1872,18 +1874,39 @@ public final class ColgramUiKit {
             });
 
             host.addView(card);
+            if (!ColgramMenuChrome.canRunRichMotion(card.getContext())) {
+                card.setAlpha(1f);
+                card.setScaleX(1f);
+                card.setScaleY(1f);
+                card.setTranslationY(0f);
+                return;
+            }
             card.setAlpha(0f);
-            card.setScaleX(0.96f);
-            card.setScaleY(0.96f);
-            card.setTranslationY(topOverlay ? -dp(20) : dp(20));
+            card.setScaleX(0.95f);
+            card.setScaleY(0.95f);
+            card.setTranslationY(topOverlay ? -dp(22) : dp(22));
             card.animate()
                     .alpha(1f)
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .translationY(0f)
-                    .setDuration(240L)
+                    .setDuration(180L)
                     .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
                     .start();
+            androidx.dynamicanimation.animation.SpringAnimation ty =
+                    new androidx.dynamicanimation.animation.SpringAnimation(
+                            card, androidx.dynamicanimation.animation.DynamicAnimation.TRANSLATION_Y, 0f);
+            ty.getSpring().setStiffness(420f).setDampingRatio(0.72f);
+            ty.start();
+            androidx.dynamicanimation.animation.SpringAnimation sx =
+                    new androidx.dynamicanimation.animation.SpringAnimation(
+                            card, androidx.dynamicanimation.animation.DynamicAnimation.SCALE_X, 1f);
+            sx.setMinimumVisibleChange(0.002f);
+            sx.getSpring().setStiffness(420f).setDampingRatio(0.72f);
+            sx.start();
+            androidx.dynamicanimation.animation.SpringAnimation sy =
+                    new androidx.dynamicanimation.animation.SpringAnimation(
+                            card, androidx.dynamicanimation.animation.DynamicAnimation.SCALE_Y, 1f);
+            sy.setMinimumVisibleChange(0.002f);
+            sy.getSpring().setStiffness(420f).setDampingRatio(0.72f);
+            sy.start();
         }
 
         private void applyHostMargins(ViewGroup host, HudCardView card, boolean topOverlay) {
