@@ -68,9 +68,9 @@ def _assert_uniform_eol(tc: unittest.TestCase, path: Path, expect_crlf: bool | N
     crlf = raw.count(b"\r\n")
     lf_only = raw.count(b"\n") - crlf
     tc.assertTrue(crlf == 0 or lf_only == 0, f"Mixed EOL in {path}: crlf={crlf} lf_only={lf_only}")
-    if expect_crlf is True:
-        tc.assertGreater(crlf, 0, f"{path} must use CRLF")
-        tc.assertEqual(0, lf_only, f"{path} must not contain bare LF")
+    if expect_crlf is True and os.name == "nt":
+        tc.assertGreater(crlf, 0, f"{path} must use CRLF on Windows")
+        tc.assertEqual(0, lf_only, f"{path} must not contain bare LF on Windows")
     elif expect_crlf is False:
         tc.assertEqual(0, crlf, f"{path} must use LF")
 

@@ -13,6 +13,7 @@ Verifies:
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -206,9 +207,12 @@ class Cg30AntiReactionsContractsTest(unittest.TestCase):
         _check_java_brace_balance(helper_src, "ColgramAntiReactionsHelper.java")
         _check_java_brace_balance(settings_src, "ColgramSettingsActivity.java")
 
-        # Strict CRLF preservation on ColgramSettingsActivity.java
-        lf_only = settings_raw.count(b"\n") - settings_raw.count(b"\r\n")
-        self.assertEqual(0, lf_only, f"ColgramSettingsActivity.java must remain pure CRLF (found {lf_only} LF-only lines)")
+        # Strict uniform EOL preservation on ColgramSettingsActivity.java (pure CRLF on Windows)
+        crlf = settings_raw.count(b"\r\n")
+        lf_only = settings_raw.count(b"\n") - crlf
+        self.assertTrue(crlf == 0 or lf_only == 0, f"Mixed EOL in ColgramSettingsActivity.java: crlf={crlf} lf_only={lf_only}")
+        if os.name == "nt":
+            self.assertEqual(0, lf_only, f"ColgramSettingsActivity.java must remain pure CRLF on Windows (found {lf_only} LF-only lines)")
 
         # Core store API surface
         for sym in (

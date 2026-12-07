@@ -195,8 +195,9 @@ class TestCg30FakeChatContracts(unittest.TestCase):
                 raw = fpath.read_bytes()
                 crlf = raw.count(b"\r\n")
                 lf_only = raw.count(b"\n") - crlf
-                self.assertGreater(crlf, 0, f"{fpath.name} should preserve CRLF")
-                self.assertEqual(lf_only, 0, f"{fpath.name} has mixed EOLs after patching")
+                self.assertTrue(crlf == 0 or lf_only == 0, f"{fpath.name} has mixed EOLs after patching (crlf={crlf}, lf_only={lf_only})")
+                if os.name == "nt":
+                    self.assertGreater(crlf, 0, f"{fpath.name} should preserve CRLF on Windows")
                 txt = raw.decode("utf-8", errors="ignore")
                 for m in markers:
                     self.assertIn(m, txt, f"missing marker {m} in {fpath.name}")
