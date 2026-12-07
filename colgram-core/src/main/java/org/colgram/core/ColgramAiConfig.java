@@ -2,6 +2,18 @@ package org.colgram.core;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Log;
+
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * Persistent preferences for the Colgram on-device & hybrid AI assistant.
@@ -30,6 +42,8 @@ public final class ColgramAiConfig {
     private static final String KEY_VOICE_OVER_ENABLED = "voice_over_enabled";
     private static final String KEY_VOICE_CLONE_ENDPOINT = "voice_clone_endpoint";
     private static final String KEY_VOICE_CLONE_API_KEY = "voice_clone_api_key";
+    private static final String VOICE_KEY_KS_ALIAS = "colgram_ai_voice_key_v1";
+    private static final String VOICE_KEY_ENC_PREFIX = "enc_v1:";
     private static final String KEY_VOICE_CLONE_VOICE_ID = "voice_clone_voice_id";
     private static final String KEY_VOICE_REFERENCE_PATH = "voice_reference_path";
     private static final String KEY_VOICE_SPEECH_RATE = "voice_speech_rate";
@@ -219,11 +233,100 @@ public final class ColgramAiConfig {
     }
 
     public static String getVoiceCloneApiKey(Context ctx) {
-        return ctx == null ? "" : prefs(ctx).getString(KEY_VOICE_CLONE_API_KEY, "");
+        if (ctx == null) return "";
+        SharedPreferences p = prefs(ctx);
+        String raw = p.getString(KEY_VOICE_CLONE_API_KEY, "");
+        if (raw == null || raw.isEmpty()) return "";
+        if (raw.startsWith(VOICE_KEY_ENC_PREFIX)) {
+            return unsealVoiceCloneSecret(raw);
+        }
+        // Transparent migration from legacy plaintext preference into KeyStore-sealed format.
+        String trimmed = raw.trim();
+        if (!trimmed.isEmpty()) {
+            String sealed = sealVoiceCloneSecret(trimmed);
+            if (sealed != null) {
+                p.edit().putString(KEY_VOICE_CLONE_API_KEY, sealed).apply();
+            }
+        }
+        return trimmed;
     }
 
     public static void setVoiceCloneApiKey(Context ctx, String apiKey) {
-        if (ctx != null) prefs(ctx).edit().putString(KEY_VOICE_CLONE_API_KEY, apiKey == null ? "" : apiKey.trim()).apply();
+        if (ctx == null) return;
+        String trimmed = apiKey == null ? "" : apiKey.trim();
+        if (trimmed.isEmpty()) {
+            prefs(ctx).edit().remove(KEY_VOICE_CLONE_API_KEY).apply();
+            return;
+        }
+        String sealed = sealVoiceCloneSecret(trimmed);
+        if (sealed == null) {
+            // Fail closed: never persist new voice-clone API keys in plaintext.
+            Log.w("ColgramAiConfig", "AndroidKeyStore unavailable; refusing to store voice_clone_api_key in plaintext");
+            return;
+        }
+        prefs(ctx).edit().putString(KEY_VOICE_CLONE_API_KEY, sealed).apply();
+    }
+
+    private static SecretKey loadOrCreateVoiceKey() {
+        if (Build.VERSION.SDK_INT < 23) return null;
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(VOICE_KEY_KS_ALIAS)) {
+                KeyStore.Entry entry = ks.getEntry(VOICE_KEY_KS_ALIAS, null);
+                if (entry instanceof KeyStore.SecretKeyEntry) {
+                    return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+                }
+            }
+            KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            kg.init(new KeyGenParameterSpec.Builder(
+                    VOICE_KEY_KS_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build());
+            return kg.generateKey();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String sealVoiceCloneSecret(String plain) {
+        try {
+            SecretKey key = loadOrCreateVoiceKey();
+            if (key == null) return null;
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] ct = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+            byte[] iv = cipher.getIV();
+            if (iv == null || iv.length == 0) return null;
+            return VOICE_KEY_ENC_PREFIX
+                    + ColgramBase64.encodeToString(iv)
+                    + ":"
+                    + ColgramBase64.encodeToString(ct);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String unsealVoiceCloneSecret(String sealed) {
+        try {
+            if (sealed == null || !sealed.startsWith(VOICE_KEY_ENC_PREFIX)) return "";
+            String rest = sealed.substring(VOICE_KEY_ENC_PREFIX.length());
+            int sep = rest.indexOf(':');
+            if (sep <= 0 || sep + 1 >= rest.length()) return "";
+            SecretKey key = loadOrCreateVoiceKey();
+            if (key == null) return "";
+            byte[] iv = ColgramBase64.decode(rest.substring(0, sep));
+            byte[] ct = ColgramBase64.decode(rest.substring(sep + 1));
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+            byte[] plain = cipher.doFinal(ct);
+            return new String(plain, StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     public static String getVoiceCloneVoiceId(Context ctx) {

@@ -2418,14 +2418,6 @@ public class ColgramTempMailActivity extends BaseFragment {
         ArrayList<ThemeDescription> list = new ArrayList<>();
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_actionBarDefault));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultIcon));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultTitle));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_SELECTORCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultSelector));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
                 null, null, null, null, Theme.key_listSelector));
         list.add(new ThemeDescription(listView, 0,
@@ -2458,6 +2450,7 @@ public class ColgramTempMailActivity extends BaseFragment {
                     }
                 }
             }
+            ColgramMenuChrome.styleActionBar(actionBar);
         }, Theme.key_windowBackgroundWhite));
         return list;
     }

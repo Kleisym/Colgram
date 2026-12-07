@@ -79,7 +79,7 @@ public final class ColgramMenuChrome {
     }
 
     public static void applyCheckIcon(TextCheckCell cell, int iconColor, int iconRes) {
-        applyCheckIcon(cell, iconColor, iconRes, false);
+        applyCheckIcon(cell, iconColor, iconRes, true);
     }
 
     public static void applyCheckIcon(TextCheckCell cell, int iconColor, int iconRes, boolean wrapTitle) {

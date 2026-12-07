@@ -404,7 +404,7 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertEqual(cm.count("public static String colgramGetLastProxySignature()"), 1)
             self.assertEqual(cm.count("TL_contacts_sponsoredPeersEmpty"), 1)
             self.assertEqual(cm.count("org.telegram.tgnet.Vector.Int::TLDeserialize"), 1)
-            self.assertIn("if (!enablePushConnection)", cm)
+            self.assertIn('installer = "";\n            regId = "";', cm)
             doh_task = extract_method(cm, "private static class ResolveHostByNameTask")
             self.assertEqual(doh_task.count("ColgramDohResolver.resolve("), 1)
             self.assertEqual(doh_task.count("ColgramDohResolver.resolveOrSystem("), 1)
@@ -432,7 +432,7 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             )
             self.assertIn("if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) return 0;", cm)
             self.assertIn(
-                'if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {\n'
+                'if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled() || org.colgram.core.ColgramConfig.isCloakEnabled()) {\n'
                 '            native_receivedIntegrityCheckClassic(',
                 cm,
             )
@@ -859,10 +859,24 @@ public class ImageLoader {
             cFingerprint = "";
             timezoneOffset = 0;
         }"""
+            cm_cloak_cg28 = """        regId = org.colgram.core.ColgramSessionHygiene.sanitizeDeviceToken(regId);
+        systemVersion = org.colgram.core.ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
+        appVersion = org.colgram.core.ColgramSessionHygiene.stripColgramVersionPreservingBuild(appVersion);
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            packageId = "org.telegram.messenger";
+            installer = "";
+            regId = "";
+            cFingerprint = "";
+            timezoneOffset = 0;
+        } else if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
+            if (!installer.isEmpty() && !installer.startsWith("com.android.")) {
+                installer = "";
+            }
+        }"""
             cm_cloak_010 = """        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
             installer = "com.android.vending";
         }"""
-            matched_cm = next((cand for cand in (cm_cloak_new, cm_cloak_max, cm_cloak_cur) if cand in cm_src), None)
+            matched_cm = next((cand for cand in (cm_cloak_cg28, cm_cloak_new, cm_cloak_max, cm_cloak_cur) if cand in cm_src), None)
             self.assertIsNotNone(matched_cm)
             cm_path.write_text(cm_src.replace(matched_cm, cm_cloak_010, 1), encoding="utf-8", newline="\n")
 

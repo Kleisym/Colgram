@@ -141,6 +141,12 @@ public final class ColgramLocalTranslator {
                 proxy = ColgramHttp.pickRelayProxy();
             } catch (Throwable ignored) {}
 
+            boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+            boolean externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
+            if (!isProxyAllowedUnderPolicy(proxy, maxAnon, externalVpn)) {
+                return null;
+            }
+
             String raw = fetchViaProxyOrDirect(urlStr, proxy, rateLimited);
             if (raw == null && proxy != null && shouldAllowNoProxyFallback()) {
                 raw = fetchViaProxyOrDirect(urlStr, Proxy.NO_PROXY, rateLimited);
@@ -158,6 +164,22 @@ public final class ColgramLocalTranslator {
         }
     }
 
+    static boolean isProxyAllowedUnderPolicy(Proxy proxy, boolean maxAnonymity, boolean externalVpnActive) {
+        if (!maxAnonymity) return true;
+        if (externalVpnActive) return true;
+        if (proxy == null || Proxy.NO_PROXY.equals(proxy) || proxy.type() == Proxy.Type.DIRECT) {
+            return false;
+        }
+        if (proxy.type() == Proxy.Type.SOCKS && proxy.address() instanceof java.net.InetSocketAddress) {
+            String host = ((java.net.InetSocketAddress) proxy.address()).getHostString();
+            if (ColgramDohResolver.isLoopbackHost(host)) {
+                // Local 127.0.0.1 DPI bypass exits from the user's real ISP IP — never allowed under Max Anonymity.
+                return false;
+            }
+        }
+        return true;
+    }
+
     static boolean shouldAllowNoProxyFallback() {
         return !ColgramConfig.isStrictProxySecurityEnabled()
                 && !ColgramConfig.isMaxAnonymityEnabled();
@@ -173,6 +195,12 @@ public final class ColgramLocalTranslator {
         try {
             URL url = new URL(urlStr);
             Proxy effectiveProxy = proxy != null ? proxy : Proxy.NO_PROXY;
+            if (!isProxyAllowedUnderPolicy(
+                    effectiveProxy,
+                    ColgramConfig.isMaxAnonymityEnabled(),
+                    ColgramHttp.isExternalAnonymizingVpnActive())) {
+                return null;
+            }
             conn = (HttpURLConnection) url.openConnection(effectiveProxy);
             if (conn instanceof HttpsURLConnection) {
                 InetAddress via = null;

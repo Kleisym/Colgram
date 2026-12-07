@@ -218,7 +218,14 @@ public final class ColgramUiKit {
 
     public static TextView makeCtaButton(Context ctx, CharSequence text, int fillColor, int textColor,
                                          boolean outlined, int strokeColor) {
-        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        return makeCtaButton(ctx, ColgramAeroStyler.Palette.resolve(), text, fillColor, textColor, outlined, strokeColor);
+    }
+
+    public static TextView makeCtaButton(Context ctx, ColgramAeroStyler.Palette pal, CharSequence text, int fillColor,
+                                         int textColor, boolean outlined, int strokeColor) {
+        if (pal == null) {
+            pal = ColgramAeroStyler.Palette.resolve();
+        }
         int resolvedTextColor = (!outlined && (textColor == 0 || textColor == 0xFFFFFFFF))
                 ? ColgramThemePolicy.contrastInkOn(fillColor)
                 : textColor;
@@ -304,8 +311,7 @@ public final class ColgramUiKit {
     public static LinearLayout makeSheetRoot(Context ctx, ColgramAeroStyler.Palette pal) {
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(SHEET_PAD_H_DP), dp(SHEET_PAD_T_DP), dp(SHEET_PAD_H_DP),
-                dp(SHEET_PAD_B_DP) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(SHEET_PAD_H_DP), dp(SHEET_PAD_T_DP), dp(SHEET_PAD_H_DP), dp(SHEET_PAD_B_DP));
         root.addView(makeDragHandle(ctx, pal),
                 LayoutHelper.createLinear(HANDLE_WIDTH_DP, HANDLE_HEIGHT_DP, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12));
         return root;
@@ -467,7 +473,7 @@ public final class ColgramUiKit {
         BottomSheet sheet = b.create();
         sheet.openInterpolator = CubicBezierInterpolator.EASE_OUT_QUINT;
         sheet.openDuration = 300;
-        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
         if (secureWindow && sheet.getWindow() != null) {
             sheet.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -527,7 +533,7 @@ public final class ColgramUiKit {
                                               CharSequence title, CharSequence subtitle,
                                               List<ChoiceItem> items, OnChoiceSelected listener) {
         if (!isValidActivity(act) || items == null) return null;
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
         root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -617,7 +623,7 @@ public final class ColgramUiKit {
         LinearLayout.LayoutParams lp = LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12);
         root.addView(scroll, lp);
 
-        TextView cancelBtn = makeCtaButton(act, LocaleController.getString(R.string.Cancel),
+        TextView cancelBtn = makeCtaButton(act, pal, LocaleController.getString(R.string.Cancel),
                 pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         cancelBtn.setOnClickListener(v -> sheet.dismiss());
         root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -640,7 +646,7 @@ public final class ColgramUiKit {
                                                CharSequence neutralText, Runnable onNeutral,
                                                CharSequence cancelText, Runnable onCancel) {
         if (!isValidActivity(act)) return null;
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
         int headerTint = destructive ? pal.semanticCrimson : pal.accentPrimary;
         root.addView(makeSheetHeader(act, pal, iconRes, headerTint, title, null, null),
@@ -664,13 +670,13 @@ public final class ColgramUiKit {
         String posLabel = TextUtils.isEmpty(confirmText) ? LocaleController.getString(R.string.OK) : confirmText.toString();
         String negLabel = TextUtils.isEmpty(cancelText) ? LocaleController.getString(R.string.Cancel) : cancelText.toString();
 
-        TextView btnNeg = makeCtaButton(act, negLabel, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
+        TextView btnNeg = makeCtaButton(act, pal, negLabel, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         btnNeg.setOnClickListener(v -> {
             ColgramHudManager.getInstance().markSheetDismissing(sheet);
             sheet.dismiss();
             if (onCancel != null) onCancel.run();
         });
-        TextView btnPos = makeCtaButton(act, posLabel, ctaColor, ColgramThemePolicy.contrastInkOn(ctaColor), false, 0);
+        TextView btnPos = makeCtaButton(act, pal, posLabel, ctaColor, ColgramThemePolicy.contrastInkOn(ctaColor), false, 0);
         btnPos.setOnClickListener(v -> {
             ColgramHudManager.getInstance().markSheetDismissing(sheet);
             sheet.dismiss();
@@ -680,7 +686,7 @@ public final class ColgramUiKit {
         root.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         if (!TextUtils.isEmpty(neutralText)) {
-            TextView btnNeutral = makeCtaButton(act, neutralText, pal.cardSurface, pal.accentPrimary, true,
+            TextView btnNeutral = makeCtaButton(act, pal, neutralText, pal.cardSurface, pal.accentPrimary, true,
                     withAlpha(pal.accentPrimary, 0x45));
             btnNeutral.setOnClickListener(v -> {
                 ColgramHudManager.getInstance().markSheetDismissing(sheet);
@@ -700,7 +706,7 @@ public final class ColgramUiKit {
                                             CharSequence secondaryText, Runnable onSecondary,
                                             boolean selectableText) {
         if (!isValidActivity(act)) return null;
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
         root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, null, null),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -723,7 +729,7 @@ public final class ColgramUiKit {
         if (!TextUtils.isEmpty(primaryText) || !TextUtils.isEmpty(secondaryText)) {
             TextView btnSec = null;
             if (!TextUtils.isEmpty(secondaryText)) {
-                btnSec = makeCtaButton(act, secondaryText, pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
+                btnSec = makeCtaButton(act, pal, secondaryText, pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
                 btnSec.setOnClickListener(v -> {
                     ColgramHudManager.getInstance().markSheetDismissing(sheet);
                     sheet.dismiss();
@@ -732,7 +738,7 @@ public final class ColgramUiKit {
             }
             TextView btnPri = null;
             if (!TextUtils.isEmpty(primaryText)) {
-                btnPri = makeCtaButton(act, primaryText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
+                btnPri = makeCtaButton(act, pal, primaryText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
                 btnPri.setOnClickListener(v -> {
                     ColgramHudManager.getInstance().markSheetDismissing(sheet);
                     sheet.dismiss();
@@ -742,7 +748,7 @@ public final class ColgramUiKit {
             LinearLayout row = buildAdaptiveActionButtons(act, btnSec, btnPri, 1f, 1.2f);
             root.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         } else {
-            TextView closeBtn = makeCtaButton(act, LocaleController.getString(R.string.Close),
+            TextView closeBtn = makeCtaButton(act, pal, LocaleController.getString(R.string.Close),
                     pal.accentPrimary, pal.onAccentPrimary, false, 0);
             closeBtn.setOnClickListener(v -> sheet.dismiss());
             root.addView(closeBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -760,7 +766,7 @@ public final class ColgramUiKit {
                                              OnInputConfirmed listener,
                                              CharSequence neutralText, OnInputConfirmed onNeutral) {
         if (!isValidActivity(act)) return null;
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
         root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -795,20 +801,20 @@ public final class ColgramUiKit {
             });
         }
 
-        TextView cancelBtn = makeCtaButton(act, LocaleController.getString(R.string.Cancel),
+        TextView cancelBtn = makeCtaButton(act, pal, LocaleController.getString(R.string.Cancel),
                 pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         cancelBtn.setOnClickListener(v -> {
             AndroidUtilities.hideKeyboard(editText);
             sheet.dismiss();
         });
         String okLabel = TextUtils.isEmpty(confirmText) ? LocaleController.getString(R.string.Save) : confirmText.toString();
-        TextView confirmBtn = makeCtaButton(act, okLabel, pal.accentPrimary, pal.onAccentPrimary, false, 0);
+        TextView confirmBtn = makeCtaButton(act, pal, okLabel, pal.accentPrimary, pal.onAccentPrimary, false, 0);
         confirmBtn.setOnClickListener(v -> submit.run());
         LinearLayout btnRow = buildAdaptiveActionButtons(act, cancelBtn, confirmBtn, 1f, 1.3f);
         root.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         if (!TextUtils.isEmpty(neutralText)) {
-            TextView nBtn = makeCtaButton(act, neutralText, pal.cardSurface, pal.accentPrimary, true,
+            TextView nBtn = makeCtaButton(act, pal, neutralText, pal.cardSurface, pal.accentPrimary, true,
                     withAlpha(pal.accentPrimary, 0x45));
             nBtn.setOnClickListener(v -> {
                 AndroidUtilities.hideKeyboard(editText);
@@ -837,7 +843,7 @@ public final class ColgramUiKit {
                                                   CharSequence negativeText,
                                                   boolean needFocus, boolean secureWindow) {
         if (!isValidActivity(act)) return null;
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
         root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -856,7 +862,7 @@ public final class ColgramUiKit {
         if (!TextUtils.isEmpty(positiveText) || !TextUtils.isEmpty(negativeText)) {
             TextView btnNeg = null;
             if (!TextUtils.isEmpty(negativeText)) {
-                btnNeg = makeCtaButton(act, negativeText, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
+                btnNeg = makeCtaButton(act, pal, negativeText, pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
                 btnNeg.setOnClickListener(v -> {
                     AndroidUtilities.hideKeyboard(root);
                     sheet.dismiss();
@@ -864,7 +870,7 @@ public final class ColgramUiKit {
             }
             TextView btnPos = null;
             if (!TextUtils.isEmpty(positiveText)) {
-                btnPos = makeCtaButton(act, positiveText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
+                btnPos = makeCtaButton(act, pal, positiveText, pal.accentPrimary, pal.onAccentPrimary, false, 0);
                 btnPos.setOnClickListener(v -> {
                     ColgramHudManager.getInstance().beginSheetButtonAction(sheet);
                     try {
@@ -883,7 +889,7 @@ public final class ColgramUiKit {
         }
 
         if (!TextUtils.isEmpty(neutralText)) {
-            TextView btnNeutral = makeCtaButton(act, neutralText, pal.cardSurface, pal.accentPrimary, true,
+            TextView btnNeutral = makeCtaButton(act, pal, neutralText, pal.cardSurface, pal.accentPrimary, true,
                     withAlpha(pal.accentPrimary, 0x45));
             btnNeutral.setOnClickListener(v -> {
                 ColgramHudManager.getInstance().beginSheetButtonAction(sheet);
@@ -963,7 +969,7 @@ public final class ColgramUiKit {
                                                         CharSequence title, CharSequence initialStatus,
                                                         boolean horizontalBar, Runnable onCancel) {
         if (!isValidActivity(act)) return null;
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
         root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, null, null),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -1014,7 +1020,7 @@ public final class ColgramUiKit {
             };
             sheet.setCancelable(true);
             sheet.setOnCancelListener(d -> fireCancelOnce.run());
-            TextView cancelBtn = makeCtaButton(act, LocaleController.getString(R.string.Cancel),
+            TextView cancelBtn = makeCtaButton(act, pal, LocaleController.getString(R.string.Cancel),
                     pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
             cancelBtn.setOnClickListener(v -> {
                 sheet.dismiss();
@@ -1125,7 +1131,7 @@ public final class ColgramUiKit {
             String threatReason, boolean isOpenAction,
             Runnable onProceedConfirmed) {
         if (!isValidActivity(act)) return;
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         final LinearLayout root = makeSheetRoot(act, pal);
         final String rawName = fileName == null ? "file" : fileName;
         final boolean hasBidiSpoof = hasBidiOverrideChars(rawName);
@@ -1196,6 +1202,7 @@ public final class ColgramUiKit {
 
         TextView proceedBtn = makeCtaButton(
                 act,
+                pal,
                 isOpenAction
                         ? (ru ? "Всё равно открыть" : "Open anyway")
                         : (ru ? "Всё равно скачать" : "Download anyway"),
@@ -1212,6 +1219,7 @@ public final class ColgramUiKit {
 
         TextView cancelBtn = makeCtaButton(
                 act,
+                pal,
                 LocaleController.getString(R.string.Cancel),
                 pal.accentPrimary,
                 pal.onAccentPrimary,

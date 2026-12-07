@@ -84,6 +84,9 @@ public class ColgramConfig {
     private static final String KEY_MINIAPP_PIP_MAX = "miniapp_pip_max_windows";
     private static final String KEY_MINIAPP_PIP_POS_PREFIX = "miniapp_pip_pos_";
 
+    // Local Fake Chat Sandbox (CG28)
+    private static final String KEY_FAKE_CHAT_ENABLED = "fake_chat_enabled";
+
     // Defaults
     public static final String DEFAULT_MODEL = "Google Pixel 8 Pro";
     public static final String DEFAULT_SYSTEM_VERSION = "SDK 34";
@@ -223,6 +226,7 @@ public class ColgramConfig {
     private static volatile int defenderP2pBlocked = 0;
     private static volatile boolean quickBarEnabled = true;
     private static volatile java.util.List<String> quickBarItems = parseQuickBarItems(DEFAULT_QUICK_BAR_ITEMS);
+    private static volatile boolean fakeChatEnabled = false;
 
     private static final String NULL_SENTINEL = new String("");
     private static final Object DEFENDER_COUNTER_LOCK = new Object();
@@ -274,6 +278,7 @@ public class ColgramConfig {
             appContextRef = probeCtx;
             ColgramMasqueNative.setProbeContext(probeCtx);
             ColgramDesignConfig.init(probeCtx);
+            ColgramLocalProfileStore.init(probeCtx);
         }
     }
 
@@ -400,7 +405,10 @@ public class ColgramConfig {
             String existingHelperTok = sp.getString(KEY_COLEMAILER_BOT_TOKEN, "");
             if (existingHelperTok != null && !existingHelperTok.isEmpty()
                     && !existingHelperTok.startsWith(BOT_SECRET_PREFIX)) {
-                hygEd.putString(KEY_COLEMAILER_BOT_TOKEN, sealBotSecret(existingHelperTok));
+                String sealedTok = sealBotSecret(existingHelperTok);
+                if (!sealedTok.isEmpty()) {
+                    hygEd.putString(KEY_COLEMAILER_BOT_TOKEN, sealedTok);
+                }
             }
             if (upgradingPreHygiene && !sp.getBoolean(KEY_MAX_ANONYMITY, false)) {
                 hygEd.putBoolean(KEY_AUTO_HIDE_PHONE, false);
@@ -489,6 +497,7 @@ public class ColgramConfig {
             explicitUncappedLocalV5 = false;
             singularStorageV5NeedsInitialVacuum = false;
             autoCompressStorageEnabled = true;
+            fakeChatEnabled = false;
         }
     }
 
@@ -595,6 +604,7 @@ public class ColgramConfig {
         defenderP2pBlocked = p.getInt(KEY_DEFENDER_P2P_BLOCKED, 0);
         quickBarEnabled = p.getBoolean(KEY_QUICK_BAR_ENABLED, true);
         quickBarItems = parseQuickBarItems(p.getString(KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
+        fakeChatEnabled = p.getBoolean(KEY_FAKE_CHAT_ENABLED, false);
         pinnedEndpointsCache.clear();
         miniAppPipPosCache.clear();
         chatVideoWallpapersCache.clear();
@@ -740,6 +750,9 @@ public class ColgramConfig {
             case KEY_QUICK_BAR_ENABLED: quickBarEnabled = p.getBoolean(KEY_QUICK_BAR_ENABLED, true); break;
             case KEY_QUICK_BAR_ITEMS:
                 quickBarItems = parseQuickBarItems(p.getString(KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
+                break;
+            case KEY_FAKE_CHAT_ENABLED:
+                fakeChatEnabled = p.getBoolean(KEY_FAKE_CHAT_ENABLED, false);
                 break;
             default:
                 if (key.startsWith("pin_")) {
@@ -2199,41 +2212,45 @@ public class ColgramConfig {
     private static final String BOT_KEYSTORE_ALIAS = "colgram_config_bot_key";
 
     static String sealBotSecret(String plain) {
+        return sealBotSecretWithKey(plain, getOrCreateBotConfigKey());
+    }
+
+    static String sealBotSecretWithKey(String plain, javax.crypto.SecretKey key) {
         if (plain == null || plain.isEmpty()) return "";
         if (plain.startsWith(BOT_SECRET_PREFIX)) return plain;
+        if (key == null) return "";
         try {
-            javax.crypto.SecretKey key = getOrCreateBotConfigKey();
-            if (key != null) {
-                javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
-                c.init(javax.crypto.Cipher.ENCRYPT_MODE, key);
-                byte[] iv = c.getIV();
-                byte[] ct = c.doFinal(plain.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                byte[] combined = new byte[1 + iv.length + ct.length];
-                combined[0] = (byte) iv.length;
-                System.arraycopy(iv, 0, combined, 1, iv.length);
-                System.arraycopy(ct, 0, combined, 1 + iv.length, ct.length);
-                return BOT_SECRET_PREFIX + java.util.Base64.getEncoder().encodeToString(combined);
-            }
+            javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, key);
+            byte[] iv = c.getIV();
+            byte[] ct = c.doFinal(plain.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] combined = new byte[1 + iv.length + ct.length];
+            combined[0] = (byte) iv.length;
+            System.arraycopy(iv, 0, combined, 1, iv.length);
+            System.arraycopy(ct, 0, combined, 1 + iv.length, ct.length);
+            return BOT_SECRET_PREFIX + ColgramBase64.encodeToString(combined);
         } catch (Throwable ignored) {}
-        return plain;
+        return "";
     }
 
     static String unsealBotSecret(String stored) {
+        return unsealBotSecretWithKey(stored, getOrCreateBotConfigKey());
+    }
+
+    static String unsealBotSecretWithKey(String stored, javax.crypto.SecretKey key) {
         if (stored == null || stored.isEmpty()) return "";
         if (!stored.startsWith(BOT_SECRET_PREFIX)) return stored;
+        if (key == null) return "";
         try {
-            javax.crypto.SecretKey key = getOrCreateBotConfigKey();
-            if (key != null) {
-                byte[] raw = java.util.Base64.getDecoder().decode(stored.substring(BOT_SECRET_PREFIX.length()));
-                if (raw.length > 17) {
-                    int ivLen = raw[0] & 0xFF;
-                    if (ivLen > 0 && 1 + ivLen < raw.length) {
-                        javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
-                        c.init(javax.crypto.Cipher.DECRYPT_MODE, key,
-                                new javax.crypto.spec.GCMParameterSpec(128, raw, 1, ivLen));
-                        byte[] pt = c.doFinal(raw, 1 + ivLen, raw.length - 1 - ivLen);
-                        return new String(pt, java.nio.charset.StandardCharsets.UTF_8);
-                    }
+            byte[] raw = ColgramBase64.decode(stored.substring(BOT_SECRET_PREFIX.length()));
+            if (raw != null && raw.length > 17) {
+                int ivLen = raw[0] & 0xFF;
+                if (ivLen > 0 && 1 + ivLen < raw.length) {
+                    javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                    c.init(javax.crypto.Cipher.DECRYPT_MODE, key,
+                            new javax.crypto.spec.GCMParameterSpec(128, raw, 1, ivLen));
+                    byte[] pt = c.doFinal(raw, 1 + ivLen, raw.length - 1 - ivLen);
+                    return new String(pt, java.nio.charset.StandardCharsets.UTF_8);
                 }
             }
         } catch (Throwable ignored) {}
@@ -2662,6 +2679,17 @@ public class ColgramConfig {
         observedLastSeenEnabled = enabled;
         if (prefs != null) {
             prefs.edit().putBoolean(KEY_OBSERVED_LAST_SEEN, enabled).apply();
+        }
+    }
+
+    public static boolean isFakeChatEnabled() {
+        return fakeChatEnabled;
+    }
+
+    public static void setFakeChatEnabled(boolean enabled) {
+        fakeChatEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_FAKE_CHAT_ENABLED, enabled).apply();
         }
     }
 

@@ -66,7 +66,7 @@ def scan_file(filepath):
                     continue
                 findings.append((line_no, kw, stripped))
 
-        if "Colgram/1.0" in raw_line or "Colgram/3.0" in raw_line:
+        if "Colgram/1.0" in raw_line or "Colgram/3.0" in raw_line or "Colgram/Subscription" in raw_line:
             findings.append((line_no, "custom-colgram-ua", stripped))
 
         if filepath.endswith(".xml") and 'android:allowBackup="true"' in raw_line:

@@ -57,10 +57,14 @@ public final class ColgramAccountSwitcherHelper {
 
     /** Builds a styled switcher row with avatar, name, Human/Bot pill badge, and pin toggle. */
     public static LinearLayout buildAccountRow(Context context, int account, boolean selected, Runnable onChanged) {
+        return buildAccountRow(context, null, account, selected, onChanged);
+    }
+
+    public static LinearLayout buildAccountRow(Context context, Theme.ResourcesProvider rp, int account, boolean selected, Runnable onChanged) {
         final LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector), 0, 0));
+        row.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), 0, 0));
 
         final TLRPC.User user = UserConfig.getInstance(account).getCurrentUser();
         final long userId = user != null ? user.id : UserConfig.getInstance(account).getClientUserId();
@@ -77,7 +81,7 @@ public final class ColgramAccountSwitcherHelper {
                 if (selected) {
                     selectedPaint.setStyle(Paint.Style.STROKE);
                     selectedPaint.setStrokeWidth(dp(1.5f));
-                    selectedPaint.setColor(Theme.getColor(Theme.key_featuredStickers_addButton));
+                    selectedPaint.setColor(Theme.getColor(Theme.key_featuredStickers_addButton, rp));
                     canvas.drawCircle(getWidth() / 2.0f, getHeight() / 2.0f, dp(16), selectedPaint);
                 }
                 super.dispatchDraw(canvas);
@@ -95,9 +99,9 @@ public final class ColgramAccountSwitcherHelper {
         avatarView.setForUserOrChat(user, avatarDrawable);
         avatarContainer.addView(avatarView, LayoutHelper.createFrame(32, 32, Gravity.CENTER));
 
-        final int bgSurface = Theme.getColor(Theme.key_dialogBackground);
+        final int bgSurface = Theme.getColor(Theme.key_dialogBackground, rp);
         final int textColor = ColgramThemePolicy.ensureReadableOnSurface(
-                Theme.getColor(Theme.key_dialogTextBlack), bgSurface, 0xffffffff, 0xff16181e, 4.5);
+                Theme.getColor(Theme.key_dialogTextBlack, rp), bgSurface, 0xffffffff, 0xff16181e, 4.5);
 
         final TextView nameView = new TextView(context);
         nameView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
@@ -109,18 +113,18 @@ public final class ColgramAccountSwitcherHelper {
         nameView.setEllipsize(TextUtils.TruncateAt.END);
         row.addView(nameView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 10, 0, 4, 0));
 
-        final TextView badgePill = buildRoleBadge(context, isBot);
+        final TextView badgePill = buildRoleBadge(context, rp, isBot);
         row.addView(badgePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 20, Gravity.CENTER_VERTICAL, 2, 0, 4, 0));
 
         final boolean[] isPinned = new boolean[] { ColgramAccountManager.isAccountPinned(context, userId, account) };
         final ImageView pinBtn = new ImageView(context);
         pinBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         pinBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
-        pinBtn.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector), dp(14), dp(14)));
-        applyPinIconStyle(pinBtn, isPinned[0], bgSurface);
+        pinBtn.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), dp(14), dp(14)));
+        applyPinIconStyle(pinBtn, rp, isPinned[0], bgSurface);
         pinBtn.setOnClickListener(v -> {
             isPinned[0] = ColgramAccountManager.toggleAccountPin(context, userId, account);
-            applyPinIconStyle(pinBtn, isPinned[0], bgSurface);
+            applyPinIconStyle(pinBtn, rp, isPinned[0], bgSurface);
             pinBtn.animate().scaleX(1.22f).scaleY(1.22f).setDuration(90)
                     .withEndAction(() -> pinBtn.animate().scaleX(1f).scaleY(1f).setDuration(90).start())
                     .start();
@@ -133,9 +137,9 @@ public final class ColgramAccountSwitcherHelper {
         return row;
     }
 
-    private static TextView buildRoleBadge(Context context, boolean isBot) {
+    private static TextView buildRoleBadge(Context context, Theme.ResourcesProvider rp, boolean isBot) {
         TextView badge = new TextView(context);
-        int accent = Theme.getColor(Theme.key_featuredStickers_addButton);
+        int accent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
         int fill = isBot ? (accent != 0 ? accent : 0xff1e78d6) : 0xff1e9e6a;
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(fill);
@@ -150,10 +154,10 @@ public final class ColgramAccountSwitcherHelper {
         return badge;
     }
 
-    private static void applyPinIconStyle(ImageView view, boolean pinned, int surfaceColor) {
+    private static void applyPinIconStyle(ImageView view, Theme.ResourcesProvider rp, boolean pinned, int surfaceColor) {
         view.setImageResource(pinned ? R.drawable.msg_pin_filled : R.drawable.msg_pin);
-        int accent = Theme.getColor(Theme.key_featuredStickers_addButton);
-        int tint = pinned ? (accent != 0 ? accent : 0xffffb733) : Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon);
+        int accent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+        int tint = pinned ? (accent != 0 ? accent : 0xffffb733) : Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon, rp);
         tint = ColgramThemePolicy.ensureReadableOnSurface(tint, surfaceColor, 0xffd0d6e0, 0xff5a6370, 2.2);
         view.setColorFilter(tint, PorterDuff.Mode.SRC_IN);
         view.setAlpha(pinned ? 1.0f : 0.72f);
@@ -239,6 +243,7 @@ public final class ColgramAccountSwitcherHelper {
         // Local-only cleanup so the archived server auth key stays 100% valid in the vault.
         MessagesController.getInstance(evictSlot).performLogout(0);
         ColgramAccountManager.clearBotTokenForSlot(ctx, evictSlot);
+        ColgramPostButtonsBridge.clearAllForAccount(evictSlot);
 
         try {
             BulletinFactory.of(navHost).createSimpleBulletin(
@@ -305,11 +310,12 @@ public final class ColgramAccountSwitcherHelper {
         }
 
         final org.telegram.ui.ActionBar.BottomSheet[] holder = new org.telegram.ui.ActionBar.BottomSheet[1];
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final Theme.ResourcesProvider rp = fragment.getResourceProvider();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(12), dp(18), dp(18) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(18), dp(12), dp(18), dp(18));
 
         View handle = new View(activity);
         handle.setBackground(Theme.createRoundRectDrawable(dp(2.5f), pal.dark ? 0x44FFFFFF : 0x300F172A));
@@ -336,7 +342,7 @@ public final class ColgramAccountSwitcherHelper {
         root.addView(header);
 
         for (final int slot : activeSlots) {
-            LinearLayout row = buildAccountRow(activity, slot, slot == currentAccount, () -> {
+            LinearLayout row = buildAccountRow(activity, rp, slot, slot == currentAccount, () -> {
                 if (holder[0] == null || !holder[0].isShowing()
                         || fragment.isFinishing() || fragment.getParentActivity() == null
                         || activity.isFinishing() || activity.isDestroyed()) return;
@@ -373,7 +379,7 @@ public final class ColgramAccountSwitcherHelper {
                 LinearLayout row = new LinearLayout(activity);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector), dp(8), dp(8)));
+                row.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), dp(8), dp(8)));
                 row.setPadding(dp(8), dp(6), dp(4), dp(6));
 
                 TLRPC.TL_user vaultAvatarUser = new TLRPC.TL_user();
@@ -425,13 +431,13 @@ public final class ColgramAccountSwitcherHelper {
                 infoCol.addView(sub);
 
                 row.addView(infoCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
-                row.addView(buildRoleBadge(activity, entry.isBot),
+                row.addView(buildRoleBadge(activity, rp, entry.isBot),
                         LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 20, Gravity.CENTER_VERTICAL, 4, 0, 4, 0));
 
                 boolean pinned = ColgramAccountManager.isVaultEntryPinned(ctx, entry.vaultKey, entry.userId);
                 ImageView pinBtn = new ImageView(activity);
                 pinBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                applyPinIconStyle(pinBtn, pinned, bgSurface);
+                applyPinIconStyle(pinBtn, rp, pinned, bgSurface);
                 pinBtn.setOnClickListener(v -> {
                     ColgramAccountManager.toggleVaultEntryPin(ctx, entry.vaultKey, entry.userId);
                     pinBtn.animate().scaleX(1.22f).scaleY(1.22f).setDuration(90)
@@ -449,7 +455,7 @@ public final class ColgramAccountSwitcherHelper {
                 ImageView delBtn = new ImageView(activity);
                 delBtn.setImageResource(R.drawable.msg_delete);
                 delBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                delBtn.setColorFilter(Theme.getColor(Theme.key_text_RedRegular), PorterDuff.Mode.SRC_IN);
+                delBtn.setColorFilter(Theme.getColor(Theme.key_text_RedRegular, rp), PorterDuff.Mode.SRC_IN);
                 delBtn.setOnClickListener(v -> {
                     ColgramAccountManager.removeVaultAccount(ctx, entry.vaultKey);
                     if (holder[0] != null) holder[0].dismiss();
@@ -699,6 +705,7 @@ public final class ColgramAccountSwitcherHelper {
             }
             MessagesController.getInstance(targetSlot).performLogout(0);
             ColgramAccountManager.clearBotTokenForSlot(ctx, targetSlot);
+            ColgramPostButtonsBridge.clearAllForAccount(targetSlot);
         }
 
         if (!ColgramAccountManager.writeVaultBundleToSlot(ctx, bundle, targetSlot)) {
@@ -749,11 +756,12 @@ public final class ColgramAccountSwitcherHelper {
         final Context ctx = activity.getApplicationContext();
 
         final org.telegram.ui.ActionBar.BottomSheet[] holder = new org.telegram.ui.ActionBar.BottomSheet[1];
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final Theme.ResourcesProvider rp = fragment.getResourceProvider();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(12), dp(18), dp(18) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(18), dp(12), dp(18), dp(18));
 
         View handle = new View(activity);
         handle.setBackground(Theme.createRoundRectDrawable(dp(2.5f), pal.dark ? 0x44FFFFFF : 0x300F172A));
@@ -928,9 +936,6 @@ public final class ColgramAccountSwitcherHelper {
         importHeader.setPadding(dp(4), dp(8), dp(4), dp(6));
         root.addView(importHeader);
 
-        LinearLayout importActions = new LinearLayout(activity);
-        importActions.setOrientation(LinearLayout.HORIZONTAL);
-
         TextView impFileBtn = new TextView(activity);
         impFileBtn.setText("Импорт .colgram-acc");
         impFileBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
@@ -946,7 +951,6 @@ public final class ColgramAccountSwitcherHelper {
             if (holder[0] != null) holder[0].dismiss();
             launchSingleAccountImport(activity);
         });
-        importActions.addView(impFileBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
         TextView impStrBtn = new TextView(activity);
         impStrBtn.setText("Вставить StringSession");
@@ -963,8 +967,8 @@ public final class ColgramAccountSwitcherHelper {
             if (holder[0] != null) holder[0].dismiss();
             promptImportTelethonStringSession(activity);
         });
-        importActions.addView(impStrBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
 
+        LinearLayout importActions = ColgramUiKit.buildAdaptiveActionButtons(activity, impStrBtn, impFileBtn, 1f, 1f);
         root.addView(importActions, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         final int maxH = Math.round(AndroidUtilities.displaySize.y * 0.78f);
@@ -1277,6 +1281,7 @@ public final class ColgramAccountSwitcherHelper {
                 }
             }
             ColgramAccountManager.clearBotTokenForSlot(ctx, targetSlot);
+            ColgramPostButtonsBridge.clearAllForAccount(targetSlot);
         }
         return targetSlot;
     }

@@ -96,7 +96,7 @@ public final class ColgramMessageSeenSheet {
                 || !canCheckSeen(currentAccount, message, chat, user)) {
             return;
         }
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourcesProvider);
         final boolean isDark = pal.dark;
         final int cTextPrimary = pal.textPrimary;
         final int cTextSecondary = pal.textSecondary;
@@ -121,7 +121,7 @@ public final class ColgramMessageSeenSheet {
         FrameLayout iconWrap = new FrameLayout(act);
         GradientDrawable iconBg = new GradientDrawable();
         iconBg.setShape(GradientDrawable.OVAL);
-        iconBg.setColor(isDark ? 0x2BE11D48 : 0x18E11D48);
+        iconBg.setColor(ColgramUiKit.withAlpha(cAccent, isDark ? 0x2B : 0x18));
         iconWrap.setBackground(iconBg);
         ImageView icon = new ImageView(act);
         icon.setImageResource(isPlayedMedia ? R.drawable.msg_played : R.drawable.msg_seen);

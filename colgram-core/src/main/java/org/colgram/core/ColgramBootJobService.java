@@ -224,7 +224,15 @@ public class ColgramBootJobService extends JobService {
                     boolean throttled = ColgramPowerGuard.shouldThrottle(app);
                     boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
                     boolean hasBots = ColgramForegroundService.hasConfiguredBotTokens();
-                    boolean needCatalogDiscovery = ColgramProxyManager.catalogDiscoveryNeeded() && !throttled;
+                    boolean suppressBgCellularCatalog = shouldSuppressBackgroundCellularCatalog(
+                            ColgramUiBridge.isAppInForeground(),
+                            ColgramDpiBypass.isCellularNetwork(),
+                            localHealthy,
+                            telegramConnected,
+                            ColgramConfig.isAutoProxyEnabled());
+                    boolean needCatalogDiscovery = ColgramProxyManager.catalogDiscoveryNeeded()
+                            && !throttled
+                            && !suppressBgCellularCatalog;
                     boolean recentRx = ColgramDpiBypass.hasRecentRxWithin(180_000L);
                     boolean canSkipInBackground = shouldSkipBackgroundJob(
                             ColgramUiBridge.isAppInForeground(),
@@ -309,6 +317,12 @@ public class ColgramBootJobService extends JobService {
             }
         });
         return true;
+    }
+
+    static boolean shouldSuppressBackgroundCellularCatalog(
+            boolean inForeground, boolean cellular, boolean localHealthy,
+            boolean telegramConnected, boolean autoProxyEnabled) {
+        return !inForeground && cellular && localHealthy && telegramConnected && !autoProxyEnabled;
     }
 
     static boolean shouldSkipBackgroundJob(boolean inForeground,

@@ -318,7 +318,8 @@ public final class ColgramSecurityPolicy {
      * WebGL GPU renderer strings inside Mini Apps and in-app WebViews.
      */
     public static String buildWebViewSpoofJs(String spoofModel, String spoofSystemVersion, boolean cloakEnabled) {
-        return buildWebViewSpoofJs(spoofModel, spoofSystemVersion, cloakEnabled, ColgramConfig.isMaxAnonymityEnabled());
+        boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+        return buildWebViewSpoofJs(spoofModel, spoofSystemVersion, cloakEnabled, maxAnon, cloakEnabled || maxAnon);
     }
 
     /** Overload allowing callers to control UTC timezone spoofing independently of device cloak. */
@@ -327,45 +328,66 @@ public final class ColgramSecurityPolicy {
             String spoofSystemVersion,
             boolean cloakEnabled,
             boolean maskTimezoneUtc) {
-        if (!cloakEnabled) return "";
-        String model = (spoofModel == null || spoofModel.trim().isEmpty()) ? "Google Pixel 8 Pro" : spoofModel.trim();
-        if (model.toLowerCase(Locale.US).contains("iphone")
-                || model.toLowerCase(Locale.US).contains("ipad")) {
-            model = "Google Pixel 8 Pro";
+        return buildWebViewSpoofJs(spoofModel, spoofSystemVersion, cloakEnabled, maskTimezoneUtc,
+                cloakEnabled || maskTimezoneUtc);
+    }
+
+    /**
+     * Full overload decoupling WebRTC STUN/ICE blocking from device cloak so WebView hardening
+     * and Max Anonymity always block {@code RTCPeerConnection} even when device cloak is OFF.
+     */
+    public static String buildWebViewSpoofJs(
+            String spoofModel,
+            String spoofSystemVersion,
+            boolean cloakEnabled,
+            boolean maskTimezoneUtc,
+            boolean blockWebRtc) {
+        boolean shouldBlockRtc = blockWebRtc || cloakEnabled;
+        if (!cloakEnabled && !maskTimezoneUtc && !shouldBlockRtc) {
+            return "";
         }
-        String escModel = jsEscape(model);
-        String osVer = jsEscape(extractAndroidRelease(spoofSystemVersion));
-        String platform = "Android";
-        String navPlatform = "Linux armv8l";
-        String tzBlock = maskTimezoneUtc
-                ? "try{Date.prototype.getTimezoneOffset=function(){return 0;};"
-                  + "if(window.Intl&&Intl.DateTimeFormat&&Intl.DateTimeFormat.prototype&&Intl.DateTimeFormat.prototype.resolvedOptions){"
-                  + "var _origResolved=Intl.DateTimeFormat.prototype.resolvedOptions;"
-                  + "Intl.DateTimeFormat.prototype.resolvedOptions=function(){"
-                  + "var r=_origResolved.apply(this,arguments);if(r&&typeof r==='object')r.timeZone='UTC';return r;};}}catch(e){}"
-                : "";
-        return "(function(){try{"
-                + "if(window.__colgramCloakApplied)return;window.__colgramCloakApplied=true;"
-                + "var m='" + escModel + "',pv='" + osVer + "',pl='" + platform + "';"
-                + "try{Object.defineProperty(navigator,'platform',{get:function(){return '" + navPlatform + "';},configurable:true});}catch(e){}"
-                + "try{Object.defineProperty(navigator,'hardwareConcurrency',{get:function(){return 8;},configurable:true});}catch(e){}"
-                + "try{Object.defineProperty(navigator,'deviceMemory',{get:function(){return 8;},configurable:true});}catch(e){}"
-                + "try{var uad={brands:[{brand:'Chromium',version:'130'},{brand:'Not_A Brand',version:'24'}],mobile:true,platform:pl,"
-                + "getHighEntropyValues:function(h){return Promise.resolve({architecture:'arm',bitness:'64',brands:this.brands,mobile:true,model:m,platform:pl,platformVersion:pv,uaFullVersion:'130.0.0.0'});},"
-                + "toJSON:function(){return{brands:this.brands,mobile:true,platform:pl};}};"
-                + "Object.defineProperty(navigator,'userAgentData',{get:function(){return uad;},configurable:true});}catch(e){}"
-                + "var maskGl=function(p){if(!p||!p.prototype||!p.prototype.getParameter)return;"
-                + "var orig=p.prototype.getParameter;p.prototype.getParameter=function(k){"
-                + "if(k===37445)return 'Google Inc. (ARM)';"
-                + "if(k===37446)return 'ANGLE (ARM, Immortalis-G715, OpenGL ES 3.2)';"
-                + "return orig.apply(this,arguments);};};"
-                + "maskGl(window.WebGLRenderingContext);maskGl(window.WebGL2RenderingContext);"
-                + tzBlock
-                + "try{var blockRtc=function(name){if(!(name in window))return;"
-                + "var BlockedRtc=function(){throw new DOMException('WebRTC disabled by Colgram privacy policy','SecurityError');};"
-                + "Object.defineProperty(window,name,{value:BlockedRtc,configurable:true,writable:false});};"
-                + "blockRtc('RTCPeerConnection');blockRtc('webkitRTCPeerConnection');}catch(e){}"
-                + "}catch(e){}})();";
+        StringBuilder body = new StringBuilder(1024);
+        body.append("(function(){try{if(window.__colgramCloakApplied)return;window.__colgramCloakApplied=true;");
+        if (cloakEnabled) {
+            String model = (spoofModel == null || spoofModel.trim().isEmpty()) ? "Google Pixel 8 Pro" : spoofModel.trim();
+            if (model.toLowerCase(Locale.US).contains("iphone")
+                    || model.toLowerCase(Locale.US).contains("ipad")) {
+                model = "Google Pixel 8 Pro";
+            }
+            String escModel = jsEscape(model);
+            String osVer = jsEscape(extractAndroidRelease(spoofSystemVersion));
+            String platform = "Android";
+            String navPlatform = "Linux armv8l";
+            body.append("var m='").append(escModel).append("',pv='").append(osVer).append("',pl='").append(platform).append("';")
+                .append("try{Object.defineProperty(navigator,'platform',{get:function(){return '").append(navPlatform).append("';},configurable:true});}catch(e){}")
+                .append("try{Object.defineProperty(navigator,'hardwareConcurrency',{get:function(){return 8;},configurable:true});}catch(e){}")
+                .append("try{Object.defineProperty(navigator,'deviceMemory',{get:function(){return 8;},configurable:true});}catch(e){}")
+                .append("try{var uad={brands:[{brand:'Chromium',version:'130'},{brand:'Not_A Brand',version:'24'}],mobile:true,platform:pl,")
+                .append("getHighEntropyValues:function(h){return Promise.resolve({architecture:'arm',bitness:'64',brands:this.brands,mobile:true,model:m,platform:pl,platformVersion:pv,uaFullVersion:'130.0.0.0'});},")
+                .append("toJSON:function(){return{brands:this.brands,mobile:true,platform:pl};}};")
+                .append("Object.defineProperty(navigator,'userAgentData',{get:function(){return uad;},configurable:true});}catch(e){}")
+                .append("var maskGl=function(p){if(!p||!p.prototype||!p.prototype.getParameter)return;")
+                .append("var orig=p.prototype.getParameter;p.prototype.getParameter=function(k){")
+                .append("if(k===37445)return 'Google Inc. (ARM)';")
+                .append("if(k===37446)return 'ANGLE (ARM, Immortalis-G715, OpenGL ES 3.2)';")
+                .append("return orig.apply(this,arguments);};};")
+                .append("maskGl(window.WebGLRenderingContext);maskGl(window.WebGL2RenderingContext);");
+        }
+        if (maskTimezoneUtc) {
+            body.append("try{Date.prototype.getTimezoneOffset=function(){return 0;};")
+                .append("if(window.Intl&&Intl.DateTimeFormat&&Intl.DateTimeFormat.prototype&&Intl.DateTimeFormat.prototype.resolvedOptions){")
+                .append("var _origResolved=Intl.DateTimeFormat.prototype.resolvedOptions;")
+                .append("Intl.DateTimeFormat.prototype.resolvedOptions=function(){")
+                .append("var r=_origResolved.apply(this,arguments);if(r&&typeof r==='object')r.timeZone='UTC';return r;};}}catch(e){}");
+        }
+        if (shouldBlockRtc) {
+            body.append("try{var blockRtc=function(name){if(!(name in window))return;")
+                .append("var BlockedRtc=function(){throw new DOMException('WebRTC disabled by Colgram privacy policy','SecurityError');};")
+                .append("Object.defineProperty(window,name,{value:BlockedRtc,configurable:true,writable:false});};")
+                .append("blockRtc('RTCPeerConnection');blockRtc('webkitRTCPeerConnection');}catch(e){}");
+        }
+        body.append("}catch(e){}})();");
+        return body.toString();
     }
 
     private static String jsEscape(String s) {

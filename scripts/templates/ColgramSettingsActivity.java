@@ -67,6 +67,10 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int heroBannerRow;
     private int liveTelemetryRow;
     private int premiumRow;
+    private int localProfileRow;
+    private int fakeChatToggleRow;
+    private int fakeChatListRow;
+    private int specialSectionRow;
     private int cloakingHeaderRow;
     private int cloakEnabledRow;
     private int cloakModelRow;
@@ -240,6 +244,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         ColgramConfig.init(getParentActivity());
         ColgramShieldConfig.init(getParentActivity());
         ColgramPremiumConfig.init(getParentActivity());
+        org.colgram.core.ColgramLocalProfileStore.init(getParentActivity());
         org.colgram.core.ColgramNotificationPrefs.init(getParentActivity());
         updateRows();
         return true;
@@ -279,6 +284,10 @@ public class ColgramSettingsActivity extends BaseFragment {
         heroBannerRow = rowCount++;
         liveTelemetryRow = rowCount++;
         premiumRow = rowCount++;
+        localProfileRow = rowCount++;
+        fakeChatToggleRow = rowCount++;
+        fakeChatListRow = rowCount++;
+        specialSectionRow = rowCount++;
         cloakingHeaderRow = rowCount++;
         cloakEnabledRow = rowCount++;
         cloakModelRow = rowCount++;
@@ -420,13 +429,32 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == dataSettingsRow || position == cacheSettingsRow
                     || position == ownProxyRow || position == sandboxFilesRow
                     || position == pluginsRow || position == accountVaultRow || position == accountExportImportRow
-                    || position == premiumRow || position == filesHubRow || position == colgramNotificationsRow) {
+                    || position == premiumRow || position == localProfileRow || position == fakeChatListRow
+                    || position == filesHubRow || position == colgramNotificationsRow) {
                 long now = android.os.SystemClock.uptimeMillis();
                 if (now - lastNavTapMs < 360L) return;
                 lastNavTapMs = now;
             }
             if (position == premiumRow) {
                 presentFragment(new ColgramPremiumActivity());
+                return;
+            } else if (position == localProfileRow) {
+                presentFragment(new ColgramLocalProfileActivity());
+                return;
+            } else if (position == fakeChatToggleRow) {
+                boolean val = !ColgramConfig.isFakeChatEnabled();
+                ColgramConfig.setFakeChatEnabled(val);
+                if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
+                if (listAdapter != null && fakeChatListRow >= 0) {
+                    listAdapter.notifyItemChanged(fakeChatListRow);
+                }
+                ColgramUiKit.showNotice(this, R.drawable.msg_secret,
+                        val ? "Локальный фейк-чат (Песочница) включён"
+                                : "Локальный фейк-чат скрыт из меню чатов",
+                        false);
+                return;
+            } else if (position == fakeChatListRow) {
+                presentFragment(new ColgramFakeChatListActivity());
                 return;
             } else if (position == filesHubRow) {
                 presentFragment(new ColgramFilesActivity());
@@ -979,6 +1007,11 @@ public class ColgramSettingsActivity extends BaseFragment {
     public void onResume() {
         super.onResume();
         screenVisible = true;
+        if (listAdapter != null) {
+            if (localProfileRow >= 0) listAdapter.notifyItemChanged(localProfileRow);
+            if (fakeChatToggleRow >= 0) listAdapter.notifyItemChanged(fakeChatToggleRow);
+            if (fakeChatListRow >= 0) listAdapter.notifyItemChanged(fakeChatListRow);
+        }
         uiHandler.removeCallbacks(refreshVisibleNetworkState);
         uiHandler.postDelayed(refreshVisibleNetworkState, 400L);
     }
@@ -2052,7 +2085,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    position == cloudflareWarpRow || position == subscriptionRow || position == directConnectionRow
                    || position == publicProxyRow || position == subscriptionNodeRow || position == callsRow || position == browserRow
                    || position == dataSettingsRow || position == dataSaverModeRow || position == cacheSettingsRow
-                   || position == premiumRow || position == filesHubRow
+                   || position == premiumRow || position == localProfileRow || position == fakeChatToggleRow || position == fakeChatListRow || position == filesHubRow
                    || position == infiniteStorageRow || position == storageCapRow
                    || position == lazyShadowVaultRow || position == malwareShieldRow
                    || position == antiPingBigGroupsRow || position == collapseSpamPingsRow
@@ -2074,7 +2107,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == directConnectionRow || position == publicProxyRow || position == cloudflareWarpRow
                     || position == subscriptionRow || position == subscriptionNodeRow
                     || position == callsRow || position == browserRow
-                    || position == bottomBarRow || position == colgramNotificationsRow || position == premiumRow || position == filesHubRow || position == storageCapRow
+                    || position == bottomBarRow || position == colgramNotificationsRow || position == premiumRow || position == localProfileRow || position == fakeChatListRow || position == filesHubRow || position == storageCapRow
                     || position == liveWallpaperRow || position == settingsBackupRow || position == pluginsRow
                     || position == autoReplyRow || position == botTestRow || position == dataSettingsRow) {
                 return 7; // TextDetailSettingsCell (two-line wrap-safe layout)
@@ -2083,7 +2116,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == postButtonsRow
                     || position == antiSpamRow || position == colemailerBroadcastRow || position == tempMailRow || position == versionsRow) {
                 return 2; // TextSettingsCell
-            } else if (position == cloakingSectionRow || position == vaultSectionRow || position == ghostSectionRow ||
+            } else if (position == specialSectionRow || position == cloakingSectionRow || position == vaultSectionRow || position == ghostSectionRow ||
                        position == networkSectionRow || position == resourceSectionRow || position == sandboxSectionRow ||
                        position == botsSectionRow) {
                 return 3; // ShadowSectionCell
@@ -2190,8 +2223,13 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
                 case 1: {
                     TextCheckCell checkCell = (TextCheckCell) holder.itemView;
-                    checkCell.setColgramWrapTitle(false);
-                    if (position == infiniteStorageRow) {
+                    checkCell.setColgramWrapTitle(true);
+                    if (position == fakeChatToggleRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_ROSE, R.drawable.msg_secret);
+                        checkCell.setTextAndValueAndCheck("Локальный фейк-чат (Песочница)",
+                                "Изолированный локальный диалог и пункт «Открыть в фейк-чате» (без отправки в Telegram)",
+                                ColgramConfig.isFakeChatEnabled(), true, true);
+                    } else if (position == infiniteStorageRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_folders);
                         checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndValueAndCheck("Режим облачного хранилища (без раздувания кэша)",
@@ -2472,7 +2510,23 @@ public class ColgramSettingsActivity extends BaseFragment {
                     } else if (position == premiumRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Colgram Premium+",
                                 "Теги в Избранном, 0 рекламы, локальный STT и переводчик",
-                                R.drawable.msg_reactions, ColgramMenuChrome.COLOR_VIOLET, false);
+                                R.drawable.msg_reactions, ColgramMenuChrome.COLOR_VIOLET, true);
+                    } else if (position == localProfileRow) {
+                        boolean localOn = org.colgram.core.ColgramLocalProfileStore.isEnabled(currentAccount);
+                        String localSub = localOn
+                                ? "Локально · видите только вы · ВКЛ"
+                                : "Локально · видите только вы";
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Спец. настройки профиля и подарки",
+                                localSub,
+                                R.drawable.msg_gift_premium, ColgramMenuChrome.COLOR_CRIMSON, true);
+                    } else if (position == fakeChatListRow) {
+                        int count = org.colgram.core.ColgramFakeChatStore.getThreadCount(mContext, currentAccount);
+                        String sub = count > 0
+                                ? ("Локальная песочница · диалогов: " + count)
+                                : "Локальная песочница · создать или открыть диалог";
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Локальный фейк-чат (Песочница)",
+                                sub,
+                                R.drawable.msg_discussion, ColgramMenuChrome.COLOR_INDIGO, false);
                     } else if (position == filesHubRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Диспетчер файлов и кэша",
                                 "Облачный кэш, структура диска и очистка",
@@ -2604,14 +2658,6 @@ public class ColgramSettingsActivity extends BaseFragment {
         ArrayList<ThemeDescription> list = new ArrayList<>();
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_actionBarDefault));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultIcon));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultTitle));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_SELECTORCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultSelector));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
                 null, null, null, null, Theme.key_listSelector));
         list.add(new ThemeDescription(listView, 0,

@@ -384,7 +384,7 @@ class Cg13FixLocksTest(unittest.TestCase):
         self.assertIn("activity.showDialog(bottomSheet", qr)
 
         csa = _read(ROOT / "scripts/templates/ColgramSettingsActivity.java")
-        self.assertIn("checkCell.setColgramWrapTitle(false);", csa)
+        self.assertIn("checkCell.setColgramWrapTitle(true);", csa)
         self.assertIn("if (isFinishing() || listAdapter == null || getParentActivity() == null) return;", csa)
         self.assertIn("LiveTelemetryCardView", csa)
         self.assertIn(".bindTheme()", csa)
@@ -851,7 +851,7 @@ class Cg16FixLocksTest(unittest.TestCase):
     def test_proxylist_and_ui_chrome_locks(self):
         tg_ui = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui"
         chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
-        self.assertIn("applyCheckIcon(cell, iconColor, iconRes, false);", chrome)
+        self.assertIn("applyCheckIcon(cell, iconColor, iconRes, true);", chrome)
         self.assertIn("setPadding(dp(12), dp(10), dp(12), dp(8));", chrome)
 
         uikit = _read(TEMPLATES / "ColgramUiKit.java")
@@ -1815,7 +1815,7 @@ class Cg24FixLocksTest(unittest.TestCase):
         self.assertIn("KEY_MAX_ANON_PREV_CONFIRM_LINKS", cfg)
 
         db = _read(CORE / "ColgramDatabase.java")
-        self.assertIn("DATABASE_VERSION = 8;", db)
+        self.assertIn("DATABASE_VERSION = 9;", db)
         self.assertIn('COL_MEDIA_TL = "media_tl";', db)
         self.assertIn("updateMediaRevisionLocalPath(", db)
 
@@ -2422,6 +2422,272 @@ class Cg27FixLocksTest(unittest.TestCase):
             tp = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Components/DialogsActivityTopPanelLayout.java")
             self.assertIn("getMetadata().getTotalVisibility() <= 0.01f", tp)
             self.assertIn("backgroundDrawable.setBounds(0, 0, 0, 0);", tp)
+
+
+class Cg28FixLocksTest(unittest.TestCase):
+    """CG28 locks across all 5 tracks:
+    Track 1 (Post-Buttons crash/scoping, API 24-29 Base64/Set.of, UDP/FD leaks, network privacy, vault & group call watch),
+    Track 2 (DB v9 multi-account isolation, Ghost Read / GMS / Firewall / WebView / Anti-Delete / Forward No-Quote),
+    Track 3 (Theme polarity/contrast, Aero badge gating, insets/motion/EditTextBoldCursor, Settings wiring),
+    Track 4 (Local Profile Gifts & Visual Cosmetics Studio), and
+    Track 5 (Local Fake Chat Sandbox)."""
+
+    def test_cg28_track1_crash_minsdk_privacy_vault_and_calls_locks(self):
+        b64 = _read(CORE / "ColgramBase64.java")
+        for sym in ("encodeToString(", "decode(", "encodeUrlNoPad("):
+            self.assertIn(sym, b64, sym)
+        self.assertNotIn("import java.util.Base64", b64)
+        self.assertNotIn("java.util.Base64.", b64)
+        self.assertNotIn("import android.util.Base64", b64)
+        self.assertNotIn("android.util.Base64.", b64)
+
+        udp = _read(CORE / "SocksUdpRelay.java")
+        for sym in ("buildUdpPacket(", "sendTo(byte[]"):
+            self.assertIn(sym, udp, sym)
+
+        sub = _read(CORE / "ColgramSubscriptionStore.java")
+        self.assertIn("getStableAndroidWebUa()", sub)
+        self.assertNotIn("Colgram/Subscription", sub)
+
+        brp = _read(CORE / "ColgramBrowserRoutePolicy.java")
+        for sym in ("usesSystemTunnel", "isRouteAllowed"):
+            self.assertIn(sym, brp, sym)
+
+        br = _read(TEMPLATES / "ColgramBrowserRoutes.java")
+        for sym in ("setRequestedWithHeaderOriginAllowList", "REQUESTED_WITH_HEADER_ALLOW_LIST"):
+            self.assertIn(sym, br, sym)
+
+        sp = _read(CORE / "ColgramSecurityPolicy.java")
+        self.assertIn("boolean blockWebRtc", sp)
+
+        http = _read(CORE / "ColgramHttp.java")
+        self.assertIn("isExternalAnonymizingVpnActive()", http)
+
+        ai_cfg = _read(CORE / "ColgramAiConfig.java")
+        self.assertIn("ColgramBase64", ai_cfg)
+
+        am = _read(CORE / "ColgramAccountManager.java")
+        self.assertNotIn("|colgram_vault_v1", am)
+
+        pbs = _read(CORE / "ColgramPostButtonsStore.java")
+        self.assertIn("bot_record_global_u", pbs)
+
+        pbb = _read(TEMPLATES / "ColgramPostButtonsBridge.java")
+        self.assertIn("clearAllForAccount(", pbb)
+
+        pbp = _read(SCRIPTS / "post_buttons_patches.py")
+        for sym in ("// colgram-post-buttons-badge-deferred", "slowModeButton != null"):
+            self.assertIn(sym, pbp, sym)
+
+        crp = _read(SCRIPTS / "call_route_patches.py")
+        for sym in ("COLGRAM_GROUP_CALL_ROUTE_PREFLIGHT", "COLGRAM_GROUP_CALL_ROUTE_WATCH"):
+            self.assertIn(sym, crp, sym)
+
+        vp = _read(SCRIPTS / "verify-privacy.py")
+        self.assertIn("Colgram/Subscription", vp)
+
+    def test_cg28_track2_db_v9_ghost_protocol_and_antidelete_locks(self):
+        db = _read(CORE / "ColgramDatabase.java")
+        for sym in ("DATABASE_VERSION = 9;", "accountDialogKey(", "accountMsgKey("):
+            self.assertIn(sym, db, sym)
+
+        hh = _read(CORE / "ColgramHookHandler.java")
+        for sym in (
+            "purgeMessagesFromDiskOnly(acc, dialogId, toPurge)",
+            "unmarkDialogDeleted(",
+            "editHistoryExecutor",
+        ):
+            self.assertIn(sym, hh, sym)
+
+        nc = _read(CORE / "ColgramNotificationCenter.java")
+        for sym in ("VISIBILITY_PRIVATE", '"currentAccount"'):
+            self.assertIn(sym, nc, sym)
+
+        cfg = _read(CORE / "ColgramConfig.java")
+        for sym in ("isFakeChatEnabled()", "setFakeChatEnabled(boolean", "ColgramLocalProfileStore.init("):
+            self.assertIn(sym, cfg, sym)
+
+        pp = _read(SCRIPTS / "cg28_privacy_protocol_patches.py")
+        for sym in (
+            "TL_stories_incrementStoryViews",
+            "RECAPTCHA_FAILED_PRIVACY_BLOCKED",
+            "shouldBlockBotLocation",
+            "// colgram-cg28-allow-manual-clear",
+            "// colgram-cg28-no-active-channel-tombstone",
+        ):
+            self.assertIn(sym, pp, sym)
+
+    def test_cg28_track3_track4_track5_ui_local_profile_and_fake_chat_locks(self):
+        aero = _read(TEMPLATES / "ColgramAeroStyler.java")
+        self.assertIn("Palette resolve(Theme.ResourcesProvider", aero)
+
+        sb = _read(CORE / "ColgramSettingsBackup.java")
+        for sym in ('"colgram_local_profile"', "ColgramLocalProfileStore.reloadFromDisk("):
+            self.assertIn(sym, sb, sym)
+
+        csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
+        for sym in (
+            "ColgramLocalProfileActivity",
+            "ColgramFakeChatListActivity",
+            "Спец. настройки профиля и подарки",
+            "Локальный фейк-чат (Песочница)",
+        ):
+            self.assertIn(sym, csa, sym)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        for sym in (
+            "inject_cg28_visual_ui_patches",
+            "cg28_privacy_protocol_patches",
+            "cg28_local_profile_patches",
+            "cg28_fake_chat_patches",
+        ):
+            self.assertIn(sym, ap, sym)
+
+        lps = _read(CORE / "ColgramLocalProfileStore.java")
+        for sym in ('PREFS_NAME = "colgram_local_profile"', "exportAccountJson(", "importAccountJson("):
+            self.assertIn(sym, lps, sym)
+        self.assertNotIn("import org.telegram.", lps)
+        self.assertNotIn("import org.json.", lps)
+        self.assertNotIn("java.util.Base64", lps)
+
+        lph = _read(TEMPLATES / "ColgramLocalProfileHelper.java")
+        for sym in ("isLocalGift(", "isLocalSlug(", "mergeIntoGiftsList(", "colgram_local_"):
+            self.assertIn(sym, lph, sym)
+
+        lpa = _read(TEMPLATES / "ColgramLocalProfileActivity.java")
+        for sym in ("class ColgramLocalProfileActivity extends BaseFragment", "Локально · видите только вы"):
+            self.assertIn(sym, lpa, sym)
+        self.assertNotIn("Toast.makeText", lpa)
+        self.assertNotIn("AlertDialog.Builder", lpa)
+
+        lpp = _read(SCRIPTS / "cg28_local_profile_patches.py")
+        for sym in ("colgramOfflineDrawable", "setColgramAllowNonPremium", "isLocalGift"):
+            self.assertIn(sym, lpp, sym)
+
+        fcs = _read(CORE / "ColgramFakeChatStore.java")
+        for sym in (
+            'DB_NAME = "colgram_fake_chats.db"',
+            "SYNTHETIC_PEER_BASE = 9_000_000_000_000L",
+            'MEDIA_ROOT_DIR = "colgram_fake_chat_media"',
+        ):
+            self.assertIn(sym, fcs, sym)
+        self.assertNotIn("import org.telegram.", fcs)
+        self.assertNotIn("import org.json.", fcs)
+        self.assertNotIn("import java.util.Base64", fcs)
+        self.assertNotIn("java.util.Base64.", fcs)
+
+        for name in ("ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java"):
+            txt = _read(TEMPLATES / name)
+            self.assertNotIn("Toast.makeText", txt, name)
+            self.assertNotIn("AlertDialog.Builder", txt, name)
+        fca = _read(TEMPLATES / "ColgramFakeChatActivity.java")
+        for sym in ("openThread(", "openForUser("):
+            self.assertIn(sym, fca, sym)
+
+        fcp = _read(SCRIPTS / "cg28_fake_chat_patches.py")
+        for sym in ("colgram_open_fake_chat = 197", "ColgramConfig.isFakeChatEnabled()", "Открыть в фейк-чате"):
+            self.assertIn(sym, fcp, sym)
+
+        if os.name == "nt":
+            for tpl_name in (
+                "ColgramLocalProfileHelper.java",
+                "ColgramLocalProfileActivity.java",
+                "ColgramFakeChatListActivity.java",
+                "ColgramFakeChatActivity.java",
+            ):
+                raw = (TEMPLATES / tpl_name).read_bytes()
+                crlf = raw.count(b"\r\n")
+                lf_only = raw.count(b"\n") - crlf
+                self.assertTrue(crlf == 0 or lf_only == 0, f"mixed EOL in {tpl_name}")
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            th = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java")
+            self.assertIn("boolean isDarkOutCur = customSurf != 0", th)
+            self.assertIn("boolean darkOutEff = customSurface != 0", th)
+
+            dc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Cells/DialogCell.java")
+            self.assertIn("boolean useAeroBadgeBg = paint.getShader() == null", dc)
+
+            cm = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
+            self.assertIn("TL_stories_incrementStoryViews", cm)
+            self.assertIn('installer = "";\n            regId = "";', cm)
+
+            ca = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
+            self.assertIn("colgram_open_fake_chat = 197", ca)
+            self.assertIn("org.telegram.ui.ColgramEditHistorySheet.show(\n                    getParentActivity(),\n                    currentAccount,", ca)
+
+            se = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/SelectAnimatedEmojiDialog.java")
+            self.assertIn("setColgramAllowNonPremium(boolean allow)", se)
+
+            vh = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Components/voip/VoIPHelper.java")
+            self.assertIn("// COLGRAM_GROUP_CALL_ROUTE_PREFLIGHT", vh)
+
+            vs = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/voip/VoIPService.java")
+            self.assertIn("// COLGRAM_GROUP_CALL_ROUTE_WATCH", vs)
+
+    def test_cg28_bg_metered_traffic_diet_locks(self):
+        boot = _read(CORE / "ColgramBootJobService.java")
+        self.assertIn("shouldSuppressBackgroundCellularCatalog(", boot)
+        self.assertIn("suppressBgCellularCatalog", boot)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "shouldSuppressBackgroundCellularCatalogWork(",
+            "isBackgroundCellularCatalogSuppressed()",
+            "decodeFeedBytesMaybeGzip(",
+            "Accept-Encoding: gzip",
+            '"Accept-Encoding", "gzip"',
+            "GZIPInputStream",
+        ):
+            self.assertIn(sym, pm, sym)
+        self.assertNotIn("Accept-Encoding: identity", pm)
+        self.assertNotIn('"Accept-Encoding", "identity"', pm)
+
+        ws = _read(CORE / "ColgramTelegramWsBridge.java")
+        self.assertIn("shouldSkipBackgroundCellularBulkDnsRefresh(", ws)
+
+        doh = _read(CORE / "ColgramDohResolver.java")
+        self.assertIn("shouldSkipBulkPrefetchOnBackgroundCellular(", doh)
+
+        pp = _read(SCRIPTS / "cg28_privacy_protocol_patches.py")
+        for sym in (
+            "def _patch_bg_metered_traffic_diet(",
+            "isColgramBackgroundMeteredDietActive()",
+            "colgramReevaluatePriorityQueues()",
+            "colgramBgMetered && operation.getPriority() <= PRIORITY_VALUE_LOW",
+            "!ApplicationLoader.mainInterfacePaused && shortPollChannels.size() != 0",
+            "!ApplicationLoader.mainInterfacePaused && shortPollOnlines.size() != 0",
+            "!ApplicationLoader.mainInterfacePaused && pollsToCheckSize > 0",
+            "long colgramHotCap =",
+        ):
+            self.assertIn(sym, pp, sym)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            dc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java")
+            self.assertIn("public static boolean isColgramBackgroundMeteredDietActive()", dc)
+            self.assertIn("if (objects.isEmpty() || isColgramBackgroundMeteredDietActive())", dc)
+            self.assertIn("public boolean isColgramStoryTrafficBlocked() {\n        if (isColgramBackgroundMeteredDietActive())", dc)
+
+            flpq = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
+            self.assertIn("else if (colgramBgMetered && operation.getPriority() <= PRIORITY_VALUE_LOW)", flpq)
+
+            fl = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java")
+            self.assertIn("public void colgramReevaluatePriorityQueues()", fl)
+
+            flo = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java")
+            self.assertIn("if (boost && DownloadController.isColgramBackgroundMeteredDietActive())", flo)
+
+            la = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java")
+            self.assertIn("// colgram-bg-diet-pause-queues", la)
+            self.assertIn("// colgram-bg-diet-resume-queues", la)
+
+            mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
+            self.assertIn("long colgramHotCap =", mc)
+            self.assertIn("!ApplicationLoader.mainInterfacePaused && shortPollChannels.size() != 0", mc)
+            self.assertIn("!ApplicationLoader.mainInterfacePaused && pollsToCheckSize > 0", mc)
+
+            nc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java")
+            self.assertIn("messageObject.getDocument().size <= 128L * 1024L", nc)
 
 
 if __name__ == "__main__":

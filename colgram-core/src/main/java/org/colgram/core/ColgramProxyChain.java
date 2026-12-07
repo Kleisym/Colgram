@@ -709,23 +709,31 @@ public final class ColgramProxyChain {
                     int payloadLen = len - payloadOffset;
                     if (payloadLen <= 0) continue;
 
-                    Socket relay = connectThrough(uplink, host, port, CONNECT_TIMEOUT_MS);
-                    if (relay == null) continue;
-                    relay.getOutputStream().write(body, payloadOffset, payloadLen);
-                    relay.getOutputStream().flush();
-                    relay.setSoTimeout(CONNECT_TIMEOUT_MS);
-                    InputStream in = relay.getInputStream();
-                    byte[] chunk = new byte[65500];
-                    int n = in.read(chunk);
-                    if (n > 0) {
-                        byte[] hdr = new byte[10 + n];
-                        hdr[3] = 1;
-                        hdr[8] = (byte) ((port >> 8) & 0xff);
-                        hdr[9] = (byte) (port & 0xff);
-                        System.arraycopy(chunk, 0, hdr, 10, n);
-                        udp.send(new DatagramPacket(hdr, hdr.length, client.getInetAddress(), client.getLocalPort()));
+                    Socket relay = null;
+                    try {
+                        relay = connectThrough(uplink, host, port, CONNECT_TIMEOUT_MS);
+                        if (relay == null) continue;
+                        relay.getOutputStream().write(body, payloadOffset, payloadLen);
+                        relay.getOutputStream().flush();
+                        relay.setSoTimeout(CONNECT_TIMEOUT_MS);
+                        InputStream in = relay.getInputStream();
+                        byte[] chunk = new byte[65500];
+                        int n = in.read(chunk);
+                        if (n > 0) {
+                            byte[] hdr = new byte[10 + n];
+                            hdr[3] = 1;
+                            hdr[8] = (byte) ((port >> 8) & 0xff);
+                            hdr[9] = (byte) (port & 0xff);
+                            System.arraycopy(chunk, 0, hdr, 10, n);
+                            udp.send(new DatagramPacket(hdr, hdr.length, client.getInetAddress(), client.getLocalPort()));
+                        }
+                    } catch (Throwable ignored) {
+                        // One timed-out/failed datagram must not leak relay or kill the UDP associate loop.
+                    } finally {
+                        if (relay != null) {
+                            try { relay.close(); } catch (Throwable ignored) {}
+                        }
                     }
-                    relay.close();
                 }
             } catch (Throwable ignored) {
                 // Same: a closed control connection is how this loop ends.

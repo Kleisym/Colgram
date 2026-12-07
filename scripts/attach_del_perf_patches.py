@@ -390,12 +390,30 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     #    - colgramAddImportedFiles() & colgramOpenDirectory() into native composer
     # =========================================================================
     doc_layout = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAttachAlertDocumentLayout.java")
-    eol_patch_fn(
-        doc_layout,
-        "if ((item.file.length() > FileLoader.DEFAULT_MAX_FILE_SIZE && !UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) || item.file.length() > FileLoader.DEFAULT_MAX_FILE_SIZE_PREMIUM) {",
-        "if ((item.file.length() >= FileLoader.DEFAULT_MAX_FILE_SIZE && !UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) || item.file.length() >= FileLoader.DEFAULT_MAX_FILE_SIZE_PREMIUM) {",
-        "ChatAttachAlertDocumentLayout.java strict < 2GB/4GB file limit",
+    _doc_limit_new = (
+        "final int colgramDocAcc = parentAlert != null ? parentAlert.currentAccount : UserConfig.selectedAccount;\n"
+        "                if ((item.file.length() >= FileLoader.DEFAULT_MAX_FILE_SIZE && !UserConfig.getInstance(colgramDocAcc).isPremium()) || item.file.length() >= FileLoader.DEFAULT_MAX_FILE_SIZE_PREMIUM) {\n"
+        "                    LimitReachedBottomSheet limitReachedBottomSheet = new LimitReachedBottomSheet(parentAlert.baseFragment, parentAlert.getContainer().getContext(), LimitReachedBottomSheet.TYPE_LARGE_FILE, colgramDocAcc, null);"
     )
+    _doc_limit_raw = (
+        "if ((item.file.length() > FileLoader.DEFAULT_MAX_FILE_SIZE && !UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) || item.file.length() > FileLoader.DEFAULT_MAX_FILE_SIZE_PREMIUM) {\n"
+        "                    LimitReachedBottomSheet limitReachedBottomSheet = new LimitReachedBottomSheet(parentAlert.baseFragment, parentAlert.getContainer().getContext(), LimitReachedBottomSheet.TYPE_LARGE_FILE, UserConfig.selectedAccount, null);"
+    )
+    _doc_limit_v1 = (
+        "if ((item.file.length() >= FileLoader.DEFAULT_MAX_FILE_SIZE && !UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) || item.file.length() >= FileLoader.DEFAULT_MAX_FILE_SIZE_PREMIUM) {\n"
+        "                    LimitReachedBottomSheet limitReachedBottomSheet = new LimitReachedBottomSheet(parentAlert.baseFragment, parentAlert.getContainer().getContext(), LimitReachedBottomSheet.TYPE_LARGE_FILE, UserConfig.selectedAccount, null);"
+    )
+    _doc_norm = ""
+    if os.path.isfile(doc_layout):
+        with open(doc_layout, "r", encoding="utf-8", errors="ignore") as _f:
+            _doc_norm = _f.read().replace("\r\n", "\n")
+    if "colgramDocAcc" not in _doc_norm:
+        eol_patch_fn(
+            doc_layout,
+            _doc_limit_v1 if _doc_limit_v1 in _doc_norm else _doc_limit_raw,
+            _doc_limit_new,
+            "ChatAttachAlertDocumentLayout.java strict < 2GB/4GB file limit (account-scoped)",
+        )
     eol_patch_fn(
         doc_layout,
         "delegate.didSelectFiles(files, caption, captionEntities, fmessages, notify, scheduleDate, 0, effectId, invertMedia, payStars);",
@@ -700,7 +718,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 "                            long duration = cursor.getLong(2);\n"
                 "                            long fileSize = cursor.getLong(3);\n"
                 "                            String mimeType = cursor.getString(4);\n"
-                "                            if (duration > MessagesController.getInstance(UserConfig.selectedAccount).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(UserConfig.selectedAccount).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !(\"audio/mpeg\".equals(mimeType) || !\"audio/mpeg4\".equals(mimeType)))) {\n"
+                "                            int colgramSoundAcc = parentAlert != null ? parentAlert.currentAccount : UserConfig.selectedAccount;\n"
+                "                            if (duration > MessagesController.getInstance(colgramSoundAcc).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(colgramSoundAcc).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !(\"audio/mpeg\".equals(mimeType) || !\"audio/mpeg4\".equals(mimeType)))) {\n"
                 "                                continue;\n"
                 "                            }\n"
                 "                            loaded.add(colgramCreateFileListItem(file));\n"
@@ -798,6 +817,12 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         patch_doc_layout,
         "colgramAddImportedFiles(",
         "ChatAttachAlertDocumentLayout.java SAF/Colgram roots, off-UI recent files, and composer bridge",
+    )
+    eol_patch_fn(
+        doc_layout,
+        'if (duration > MessagesController.getInstance(UserConfig.selectedAccount).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(UserConfig.selectedAccount).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !("audio/mpeg".equals(mimeType) || !"audio/mpeg4".equals(mimeType)))) {',
+        'int colgramSoundAcc = parentAlert != null ? parentAlert.currentAccount : UserConfig.selectedAccount;\n                            if (duration > MessagesController.getInstance(colgramSoundAcc).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(colgramSoundAcc).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !("audio/mpeg".equals(mimeType) || !"audio/mpeg4".equals(mimeType)))) {',
+        "ChatAttachAlertDocumentLayout.java upgrade ringtone limit check to parentAlert.currentAccount",
     )
 
     # =========================================================================
@@ -1943,7 +1968,17 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "MessagesStorage.java apply keepClauseFull to messages_topics in deleteDialog",
     )
 
-    if not os.path.isfile(msgs_storage) or 'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);' not in open(msgs_storage, "r", encoding="utf-8", errors="ignore").read():
+    _ms_txt_del = ""
+    if os.path.isfile(msgs_storage):
+        with open(msgs_storage, "r", encoding="utf-8", errors="ignore") as _f:
+            _ms_txt_del = _f.read()
+    if (
+        not os.path.isfile(msgs_storage)
+        or (
+            'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);' not in _ms_txt_del
+            and "// colgram-cg28-allow-manual-clear" not in _ms_txt_del
+        )
+    ):
         eol_patch_fn(
             msgs_storage,
             "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"

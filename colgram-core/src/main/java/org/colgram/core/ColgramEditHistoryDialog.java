@@ -1,10 +1,13 @@
 package org.colgram.core;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -31,8 +34,24 @@ public class ColgramEditHistoryDialog {
         }
     };
 
+    private static Activity findActivity(Context context) {
+        Context cur = context;
+        int depth = 0;
+        while (cur instanceof ContextWrapper && depth++ < 12) {
+            if (cur instanceof Activity) {
+                return (Activity) cur;
+            }
+            cur = ((ContextWrapper) cur).getBaseContext();
+        }
+        return (cur instanceof Activity) ? (Activity) cur : null;
+    }
+
     public static void show(Context context, long dialogId, int messageId) {
-        if (context == null) return;
+        Activity act = findActivity(context);
+        if (act == null || act.isFinishing() || (Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+            return;
+        }
+        context = act;
 
         float density = context.getResources() != null ? context.getResources().getDisplayMetrics().density : 2.5f;
         int dp8 = Math.round(8f * density);
@@ -156,6 +175,10 @@ public class ColgramEditHistoryDialog {
                     LinearLayout.LayoutParams.WRAP_CONTENT);
         }
         dialogRef[0] = d;
-        d.show();
+        try {
+            if (!act.isFinishing() && (Build.VERSION.SDK_INT < 17 || !act.isDestroyed())) {
+                d.show();
+            }
+        } catch (Throwable ignored) {}
     }
 }

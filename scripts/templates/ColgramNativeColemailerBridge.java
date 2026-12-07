@@ -658,9 +658,12 @@ public final class ColgramNativeColemailerBridge {
             showToast("Рассылка не найдена", name);
             return;
         }
-        int account = (c.ownerAccount >= 0 && c.ownerAccount < UserConfig.MAX_ACCOUNT_COUNT)
-                ? c.ownerAccount : UserConfig.selectedAccount;
-        startFolderBroadcastRun(account, c.name);
+        if (c.ownerAccount < 0 || c.ownerAccount >= UserConfig.MAX_ACCOUNT_COUNT
+                || !UserConfig.getInstance(c.ownerAccount).isClientActivated()) {
+            showToast("Рассылка недоступна", "Укажите активный аккаунт-владелец кампании");
+            return;
+        }
+        startFolderBroadcastRun(c.ownerAccount, c.name);
     }
 
     /**
@@ -2655,7 +2658,7 @@ public final class ColgramNativeColemailerBridge {
             }
         }
         if (allowCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled() && msg.id > 0) {
-            ColgramHookHandler.recordCollapsedSpam(dialogId, msg.id, senderId, reason);
+            ColgramHookHandler.recordCollapsedSpam(account, dialogId, msg.id, senderId, reason);
         }
         if (hadMention && msg.id > 0 && ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
             enqueueServerSpamMentionClear(account, dialogId, msg.id);
@@ -2663,6 +2666,7 @@ public final class ColgramNativeColemailerBridge {
     }
 
     private static void enqueueServerSpamMentionClear(int account, long dialogId, int msgId) {
+        if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) return;
         final String key = account + ":" + dialogId;
         boolean shouldSchedule;
         synchronized (mentionBatchLock) {
@@ -2685,7 +2689,8 @@ public final class ColgramNativeColemailerBridge {
                     batch = pendingMentionClearIds.remove(key);
                 }
                 if (batch != null && !batch.isEmpty()) {
-                    AndroidUtilities.runOnUIThread(() -> markMessageIdsRead(account, dialogId, batch, true));
+                    if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) return;
+                    AndroidUtilities.runOnUIThread(() -> markMessageIdsRead(account, dialogId, batch, false));
                 }
             }, 150, TimeUnit.MILLISECONDS);
         }
@@ -2694,6 +2699,7 @@ public final class ColgramNativeColemailerBridge {
     /** Reconciles unread spam mentions when TL_updates_channelDifferenceTooLong resets a channel dialog. */
     public static void reconcileChannelMentionsAfterTooLong(int account, long channelId, TLRPC.Dialog dialog) {
         if (channelId <= 0L || dialog == null || dialog.unread_mentions_count <= 0) return;
+        if (ColgramHookHandler.shouldPreventReadReceipt(-channelId)) return;
         if (!ColgramConfig.isSpamGuardEnabled()) return;
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
         if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
@@ -2703,11 +2709,12 @@ public final class ColgramNativeColemailerBridge {
         if (prev != null && (now - prev) < TOO_LONG_RECONCILE_DEBOUNCE_MS) return;
         lastTooLongReconcileMs.put(k, now);
         AndroidUtilities.runOnUIThread(() -> {
+            if (ColgramHookHandler.shouldPreventReadReceipt(-channelId)) return;
             MessagesController mc = MessagesController.getInstance(account);
             if (mc == null) return;
             TLRPC.InputPeer peer = mc.getInputPeer(-channelId);
             if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) return;
-            fetchMentionsPage(account, -channelId, peer, 0, 0, 0, 0, 0, true);
+            fetchMentionsPage(account, -channelId, peer, 0, 0, 0, 0, 0, true, false);
         });
     }
 
@@ -2748,7 +2755,7 @@ public final class ColgramNativeColemailerBridge {
             AndroidUtilities.runOnUIThread(() -> {
                 TLRPC.InputPeer peer = mc.getInputPeer(did);
                 if (peer != null && !(peer instanceof TLRPC.TL_inputPeerEmpty)) {
-                    fetchMentionsPage(account, did, peer, 0, 0, 0, 0, 0, silentDialog);
+                    fetchMentionsPage(account, did, peer, 0, 0, 0, 0, 0, silentDialog, true);
                 }
             }, delay);
         }
@@ -3035,7 +3042,7 @@ public final class ColgramNativeColemailerBridge {
                     "score=" + report.score + " trigger=" + trigger);
             boolean shouldCollapse = ColgramSpamGuard.shouldCollapseAsSpamPing(isPing, pingKind, hiddenEntity, report);
             if (shouldCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled()) {
-                ColgramHookHandler.recordCollapsedSpam(dialogId, msg.id, senderId, trigger);
+                ColgramHookHandler.recordCollapsedSpam(account, dialogId, msg.id, senderId, trigger);
             }
             if (isPing) {
                 clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, trigger, shouldCollapse);
@@ -3065,14 +3072,14 @@ public final class ColgramNativeColemailerBridge {
                 "Ищу спам-упоминания без открытия переписки",
                 R.drawable.outline_shield_check,
                 ColgramMenuChrome.COLOR_CYAN);
-        fetchMentionsPage(account, dialogId, inputPeer, 0, 0, 0, 0, 0, false);
+        fetchMentionsPage(account, dialogId, inputPeer, 0, 0, 0, 0, 0, false, true);
     }
 
     private static void fetchMentionsPage(int account, long dialogId, TLRPC.InputPeer peer,
                                           int offsetId, int page, int totalScanned, int totalCleared, int totalLeads,
-                                          boolean silent) {
+                                          boolean silent, boolean userInitiated) {
         if (page >= 10) {
-            finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent);
+            finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent, userInitiated);
             return;
         }
         TLRPC.TL_messages_getUnreadMentions req = new TLRPC.TL_messages_getUnreadMentions();
@@ -3100,7 +3107,7 @@ public final class ColgramNativeColemailerBridge {
             if (res.messages.isEmpty()) {
                 ColgramColemailerEngine.getInstance().recordPingRpc(
                         dialogId, "unread_mentions_done", true, "cleared=" + totalCleared);
-                finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent);
+                finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent, userInitiated);
                 return;
             }
 
@@ -3147,34 +3154,40 @@ public final class ColgramNativeColemailerBridge {
                     boolean shouldCollapse = forced != null
                             || ColgramSpamGuard.shouldCollapseAsSpamPing(true, pingKind, hiddenEntity, report);
                     if (shouldCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled()) {
-                        ColgramHookHandler.recordCollapsedSpam(dialogId, m.id, sender,
+                        ColgramHookHandler.recordCollapsedSpam(account, dialogId, m.id, sender,
                                 forced != null ? "mute_rule" : report.primaryTrigger);
                     }
                 }
             }
 
             if (!spamIds.isEmpty()) {
-                markMessageIdsRead(account, dialogId, spamIds, true);
+                if (userInitiated || !ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {
+                    markMessageIdsRead(account, dialogId, spamIds, userInitiated);
+                }
             }
 
             final int nextScanned = totalScanned + res.messages.size();
             final int nextCleared = totalCleared + spamIds.size();
             final int nextLeads = totalLeads + leadsInPage;
             if (res.messages.size() < 100 || minId == Integer.MAX_VALUE) {
-                finishClearPings(account, dialogId, nextScanned, nextCleared, nextLeads, silent);
+                finishClearPings(account, dialogId, nextScanned, nextCleared, nextLeads, silent, userInitiated);
             } else {
                 final int nextOffset = minId;
                 AndroidUtilities.runOnUIThread(() ->
-                        fetchMentionsPage(account, dialogId, peer, nextOffset, page + 1, nextScanned, nextCleared, nextLeads, silent), 250L);
+                        fetchMentionsPage(account, dialogId, peer, nextOffset, page + 1, nextScanned, nextCleared, nextLeads, silent, userInitiated), 250L);
             }
         });
     }
 
-    private static void finishClearPings(int account, long dialogId, int scanned, int cleared, int leads, boolean silent) {
+    private static void finishClearPings(int account, long dialogId, int scanned, int cleared, int leads, boolean silent, boolean userInitiated) {
         AndroidUtilities.runOnUIThread(() -> {
             if (cleared >= scanned && scanned > 0 && leads == 0) {
-                ColgramGhostMode.runAllowingSpamMentionClear(() ->
-                        MessagesController.getInstance(account).markMentionsAsRead(dialogId, 0));
+                if (userInitiated) {
+                    ColgramGhostMode.runAllowingSpamMentionClear(() ->
+                            MessagesController.getInstance(account).markMentionsAsRead(dialogId, 0));
+                } else if (!ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {
+                    MessagesController.getInstance(account).markMentionsAsRead(dialogId, 0);
+                }
             }
             if (!silent || cleared > 0) {
                 ColgramUiKit.showHudBanner(
@@ -3365,9 +3378,9 @@ public final class ColgramNativeColemailerBridge {
         markMessageIdsRead(account, dialogId, ids, false);
     }
 
-    private static void markMessageIdsRead(int account, long dialogId, List<Integer> ids, boolean spamAutoClear) {
+    private static void markMessageIdsRead(int account, long dialogId, List<Integer> ids, boolean explicitUserAction) {
         if (ids == null || ids.isEmpty() || dialogId == 0L) return;
-        if (!spamAutoClear && ColgramHookHandler.shouldPreventReadReceipt(dialogId)) return;
+        if (!explicitUserAction && ColgramHookHandler.shouldPreventReadReceipt(dialogId)) return;
         MessagesController mc = MessagesController.getInstance(account);
         if (mc == null) return;
         Runnable send = () -> {
@@ -3382,7 +3395,7 @@ public final class ColgramNativeColemailerBridge {
                 ConnectionsManager.getInstance(account).sendRequest(req, null);
             }
         };
-        if (spamAutoClear) {
+        if (explicitUserAction) {
             ColgramGhostMode.runAllowingSpamMentionClear(send);
         } else {
             send.run();

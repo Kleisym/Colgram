@@ -168,20 +168,20 @@ class CoreCacheAndDbSyncContractsTest(unittest.TestCase):
 
     def test_colgram_database_blocked_cache_and_batched_mark_messages_deleted(self):
         db = read_text(CORE / "ColgramDatabase.java")
-        self.assertIn("DATABASE_VERSION = 8", db)
+        self.assertIn("DATABASE_VERSION = 9", db)
         self.assertIn("blockedUsersCache", db)
-        blocked_fn = extract_method(db, "public boolean isNotificationsBlockedFrom(long userId)")
-        self.assertIn("blockedUsersCache.contains(userId)", blocked_fn)
+        blocked_fn = extract_method(db, "public boolean isNotificationsBlockedFrom(int account, long userId)")
+        self.assertIn("blockedUsersCache.contains(accountDialogKey(account, userId))", blocked_fn)
         self.assertNotIn("getReadableDatabase()", blocked_fn)
 
-        batch_fn = extract_method(db, "public void markMessagesDeleted(long dialogId, Collection<Integer> messageIds)")
+        batch_fn = extract_method(db, "public void markMessagesDeleted(int account, long dialogId, Collection<Integer> messageIds)")
         self.assertIn("compileStatement(", batch_fn)
         self.assertIn("db.beginTransaction();", batch_fn)
         self.assertIn("db.setTransactionSuccessful();", batch_fn)
         self.assertIn("db.endTransaction();", batch_fn)
 
-        get_ids = extract_method(db, "public java.util.List<Integer> getDeletedMessageIdsForDialog(long dialogId)")
-        self.assertIn("deletedMessagesByDialog.get(dialogId)", get_ids)
+        get_ids = extract_method(db, "public java.util.List<Integer> getDeletedMessageIdsForDialog(int account, long dialogId)")
+        self.assertIn("deletedMessagesByDialog.get(accountDialogKey(acc, dialogId))", get_ids)
         self.assertIn("false,", get_ids)
 
     def test_messages_controller_and_storage_sync_optimizations(self):

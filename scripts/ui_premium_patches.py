@@ -3369,7 +3369,7 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         ),
         "SelectAnimatedEmojiDialog.java CG27 allowEmojisForNonPremium for TYPE_TAGS tab strip",
         eol_patch_fn,
-        marker="protected boolean allowEmojisForNonPremium() {\n                    return type == TYPE_TAGS",
+        marker="protected boolean allowEmojisForNonPremium() {",
     )
     _eol_replace(
         select_emoji,
@@ -3414,7 +3414,7 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         ),
         "SelectAnimatedEmojiDialog.java CG27 unlock VIEW_TYPE_BUTTON expand in TYPE_TAGS",
         eol_patch_fn,
-        marker="boolean colgramTagsFree = type == TYPE_TAGS && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled();",
+        marker="boolean colgramTagsFree = ",
     )
 
     mc_path = os.path.join(msg_dir, "MessagesController.java")

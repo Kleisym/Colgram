@@ -337,7 +337,7 @@ public final class ColgramForwardFolderSheet {
                                   List<FolderEntry> allEntries,
                                   FolderEntry initialEntry,
                                   FolderActionCallback callback) {
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         final BottomSheet sheet = new BottomSheet(act, false, rp);
         final LinearLayout root = ColgramUiKit.makeSheetRoot(act, pal);
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
@@ -515,9 +515,9 @@ public final class ColgramForwardFolderSheet {
 
         final List<ImageView> checkIcons = new ArrayList<>(entry.writable.size());
         final TextView selectBtn = ColgramUiKit.makeCtaButton(
-                act, "Выбрать в списке (0)", pal.cardElevated, pal.textPrimary, true, pal.borderSubtle);
+                act, pal, "Выбрать в списке (0)", pal.cardElevated, pal.textPrimary, true, pal.borderSubtle);
         final TextView forwardBtn = ColgramUiKit.makeCtaButton(
-                act, "Переслать (0)", pal.accentPrimary, Color.WHITE, false, Color.TRANSPARENT);
+                act, pal, "Переслать (0)", pal.accentPrimary, pal.onAccentPrimary, false, Color.TRANSPARENT);
 
         final Runnable updateCounters = () -> {
             int sel = 0;
@@ -644,7 +644,7 @@ public final class ColgramForwardFolderSheet {
         if (checked) {
             bg.setColor(pal.accentPrimary);
             iv.setImageResource(R.drawable.msg_select);
-            iv.setColorFilter(new PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN));
+            iv.setColorFilter(new PorterDuffColorFilter(pal.onAccentPrimary, PorterDuff.Mode.SRC_IN));
         } else {
             bg.setColor(Color.TRANSPARENT);
             bg.setStroke(ColgramUiKit.dp(1.5f), pal.borderSubtle);

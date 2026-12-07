@@ -426,7 +426,7 @@ public final class ColgramUdpTunnel {
             // destination travels in the SOCKS header either way, because the proxy is the one that
             // has to decide where a datagram goes and a direct socket already knows.
             if (relay != null) {
-                relay.sendTo(body, offset, to, port);
+                relay.sendTo(body, offset, payload, to, port);
             } else {
                 upstream.send(new DatagramPacket(body, offset, payload, to, port));
             }

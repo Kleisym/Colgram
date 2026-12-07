@@ -183,7 +183,7 @@ class Cg20BottomBarContractsTest(unittest.TestCase):
             "ColgramStorageCapEnforcer.formatSingularSettingsSubtitle",
             "ColgramStorageCapEnforcer.isSingularInfiniteModeEnabled",
             "ColgramStorageCapEnforcer.setSingularInfiniteModeEnabled",
-            "checkCell.setColgramWrapTitle(false);",
+            "checkCell.setColgramWrapTitle(true);",
             "ColgramUiKit.LiveTelemetryCardView",
         ):
             self.assertIn(sym, csa, sym)

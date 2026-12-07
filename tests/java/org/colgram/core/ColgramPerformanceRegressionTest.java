@@ -778,10 +778,10 @@ public final class ColgramPerformanceRegressionTest {
         setPrivateField(db, "deletedCacheLoadStarted", Boolean.TRUE);
         setPrivateField(db, "blockedUsersLoaded", Boolean.TRUE);
 
-        // Verify schema bumped to DATABASE_VERSION == 8
+        // Verify schema bumped to DATABASE_VERSION == 9
         java.lang.reflect.Field dbVerF = ColgramDatabase.class.getDeclaredField("DATABASE_VERSION");
         dbVerF.setAccessible(true);
-        check(dbVerF.getInt(null) == 8, "ColgramDatabase.DATABASE_VERSION must be 8");
+        check(dbVerF.getInt(null) == 9, "ColgramDatabase.DATABASE_VERSION must be 9");
 
         // 1. O(1) blocked-users cache semantics (0 SQLite calls when loaded; ignores uid=0)
         check(!db.isNotificationsBlockedFrom(0L), "uid=0 never blocked");
@@ -823,7 +823,7 @@ public final class ColgramPerformanceRegressionTest {
         db.removeMessageDeleted(dialogA, 10);
         @SuppressWarnings("unchecked")
         java.util.Set<String> pendingPurges = (java.util.Set<String>) getPrivateField(db, "pendingPurgesDuringLoad");
-        check(pendingPurges.contains(dialogA + ":10"),
+        check(pendingPurges.contains("0:" + dialogA + ":10"),
                 "purge during preload recorded in pendingPurgesDuringLoad");
         check(!db.isMessageDeleted(dialogA, 10), "purged ID stays absent after preload catches Stub");
     }

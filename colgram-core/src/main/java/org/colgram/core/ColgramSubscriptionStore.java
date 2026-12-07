@@ -10,6 +10,8 @@ import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -128,19 +130,124 @@ public final class ColgramSubscriptionStore {
         return link == null ? new ArrayList<>() : usable(context, link);
     }
 
-    /** Provider fetches are direct, bounded and never log the credential-bearing URL or response. */
+    /** Standard Android WebView UA so subscription fetches never carry a fingerprinting Colgram UA. */
+    static String userAgent() {
+        return ColgramSessionHygiene.getStableAndroidWebUa();
+    }
+
+    /** Secret paid VPN subscription links must NEVER traverse third-party scraped or Worker relays. */
+    static boolean allowUntrustedRelays() {
+        return false;
+    }
+
+    /** Policy gate for opening a subscription URL without an explicit user SOCKS5 or local DPI proxy. */
+    static boolean canOpenWithoutProxy(
+            boolean maxAnonymity,
+            boolean strictProxySecurity,
+            boolean externalVpnActive,
+            boolean hasDohPinnedAddress) {
+        if (maxAnonymity) {
+            return externalVpnActive;
+        }
+        if (strictProxySecurity) {
+            return externalVpnActive || hasDohPinnedAddress;
+        }
+        return true;
+    }
+
+    private static Proxy resolveExplicitUserSocks() {
+        try {
+            ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
+            if (active != null && active.type == 0 && !active.autoSelected
+                    && !active.isLocalDpi() && !ColgramDohResolver.isLoopbackHost(active.address)) {
+                return new Proxy(Proxy.Type.SOCKS, new InetSocketAddress(active.address, active.port));
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Proxy resolveLocalDpiProxyIfAllowed(boolean maxAnonymity) {
+        if (maxAnonymity) return null;
+        try {
+            if (ColgramDpiBypass.isBound() && ColgramDpiBypass.activePort() > 0) {
+                return new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort()));
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static HttpURLConnection openSubscriptionConnection(
+            URL current,
+            Proxy userSocks,
+            Proxy localDpiProxy,
+            boolean maxAnon,
+            boolean strict,
+            boolean externalVpn) throws IOException {
+        boolean https = "https".equalsIgnoreCase(current.getProtocol());
+        if ((maxAnon || strict || userSocks != null) && !https) {
+            throw new IOException("в строгом режиме подписка должна использовать HTTPS");
+        }
+        Proxy chosen = userSocks != null ? userSocks : localDpiProxy;
+        if (chosen != null) {
+            HttpURLConnection conn;
+            if (https) {
+                conn = (HttpURLConnection) current.openConnection(chosen);
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(10000);
+                conn.setInstanceFollowRedirects(false);
+                if (conn instanceof javax.net.ssl.HttpsURLConnection) {
+                    conn = ColgramPinnedConnection.create(
+                            (javax.net.ssl.HttpsURLConnection) conn, current, null, chosen);
+                }
+            } else {
+                conn = ColgramDohResolver.openProtectedHttpConnection(current, chosen, null, 8000, 10000);
+            }
+            return conn;
+        }
+        InetAddress pinned = null;
+        try {
+            pinned = ColgramDohResolver.resolveOrNull(current.getHost());
+        } catch (Throwable ignored) {}
+        if (!canOpenWithoutProxy(maxAnon, strict, externalVpn, pinned != null)) {
+            throw new IOException("прямая загрузка подписки заблокирована политикой приватности");
+        }
+        HttpURLConnection conn = ColgramDohResolver.openProtectedHttpConnection(
+                current, Proxy.NO_PROXY, pinned, 8000, 10000);
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(10000);
+        conn.setInstanceFollowRedirects(false);
+        if (https && pinned != null && conn instanceof javax.net.ssl.HttpsURLConnection) {
+            conn = ColgramPinnedConnection.create(
+                    (javax.net.ssl.HttpsURLConnection) conn, current, pinned, Proxy.NO_PROXY);
+        }
+        return conn;
+    }
+
+    /** Provider fetches use DoH + explicit user SOCKS5 or active VPN only; never untrusted relays or Colgram UA. */
     private static String fetchSubscription(String link) {
         try {
+            boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+            boolean strict = ColgramConfig.isStrictProxySecurityEnabled();
+            boolean externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
+            Proxy userSocks = resolveExplicitUserSocks();
+            if (maxAnon && userSocks == null && !externalVpn) {
+                throw new IOException("в режиме максимальной анонимности для подписки требуется VPN или личный SOCKS5");
+            }
+            Proxy localDpiProxy = (userSocks == null && !externalVpn)
+                    ? resolveLocalDpiProxyIfAllowed(maxAnon)
+                    : null;
+
             URL current = new URL(link);
             for (int redirects = 0; redirects <= 3; redirects++) {
                 String scheme = current.getProtocol();
                 if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme))
                     throw new IOException("неподдерживаемая схема подписки");
-                HttpURLConnection connection = (HttpURLConnection) current.openConnection(Proxy.NO_PROXY);
+                HttpURLConnection connection = openSubscriptionConnection(
+                        current, userSocks, localDpiProxy, maxAnon, strict, externalVpn);
                 connection.setConnectTimeout(8000);
                 connection.setReadTimeout(10000);
                 connection.setInstanceFollowRedirects(false);
-                connection.setRequestProperty("User-Agent", "Colgram/Subscription");
+                connection.setRequestProperty("User-Agent", userAgent());
                 try {
                     int status = connection.getResponseCode();
                     if (status >= 300 && status < 400) {
@@ -170,14 +277,8 @@ public final class ColgramSubscriptionStore {
             }
             throw new IOException("слишком много перенаправлений");
         } catch (IOException failure) {
-            try {
-                ColgramHttp.Response resp = ColgramHttp.get(link);
-                if (resp != null && resp.code >= 200 && resp.code < 300
-                        && resp.body != null && !resp.body.trim().isEmpty()) {
-                    return resp.body;
-                }
-            } catch (Throwable ignored) {}
-            // Exception messages from URL/TLS stacks can contain the full paid link.
+            // Never fall back to ColgramHttp.get(link) (scraped proxies / Cloudflare Worker relays)
+            // for secret paid VPN subscription links, and never echo raw exception messages containing the URL.
             throw new IllegalArgumentException("сервер подписки недоступен или ответ не подходит");
         }
     }

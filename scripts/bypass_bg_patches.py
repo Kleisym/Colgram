@@ -1255,6 +1255,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
         "ConnectionsManager.java strip fake installer, normalize identity, and gate max-anonymity native_init overrides",
+        superseded_marker='            installer = "";\n            regId = "";',
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1470,6 +1471,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
         AndroidUtilities.runOnUIThread(() -> {""",
         "ConnectionsManager.java stub Play Integrity only under max-anonymity",
+        superseded_marker='if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled() || org.colgram.core.ColgramConfig.isCloakEnabled()) {\n            native_receivedIntegrityCheckClassic(',
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -3667,6 +3669,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
     }""",
         "MessagesController.java gated top-15 dialog custom emoji & Wi-Fi avatar prefetch",
+        superseded_marker="private void colgramPrefetchVisibleDialogsMediaAndEmojis(",
     )
 
     # 12. ChatActivity.java: restore immediate MODE_SCHEDULED probe, keep participants 350ms deferral, block sponsored reads.
@@ -4035,6 +4038,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     }
                     IntegrityManager integrityManager = IntegrityManagerFactory.create(getContext());""",
         "LoginActivity.java stub Play Integrity strictly under max-anonymity",
+        superseded_marker='if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled() || org.colgram.core.ColgramConfig.isCloakEnabled()) {\n                        resendCodeFromSafetyNet(params, res, "PLAYINTEGRITY_UNAVAILABLE");',
     )
     _patch_eol_variants(
         eol_patch_fn,

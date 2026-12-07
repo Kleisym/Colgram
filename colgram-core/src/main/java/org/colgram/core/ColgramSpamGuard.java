@@ -2,6 +2,7 @@ package org.colgram.core;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -116,10 +117,10 @@ public final class ColgramSpamGuard {
             new LexiconRule("\\bsteam\\b|\\bстим\\w*|пополнени\\w*|\\bбаланс\\w*|\\bпродаж[уеа]\\b|\\bзаказам\\b|открыт\\s+к\\s+заказам|всегда\\s+на\\s+связи|\\bгаранти[яию]\\b|\\bгифт\\w*|\\bpsn\\b|\\bxbox\\b|\\bcs2\\b|\\bcs:?go\\b|\\bvalorant\\b|\\bвалорант\\w*|\\bпополн(?:ю|яю|ить)\\b", 25, "gaming_topup", false)
     };
 
-    private static final Set<String> BUYER_BLOCKING_TOPICS = Set.of(
+    private static final Set<String> BUYER_BLOCKING_TOPICS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "earnings", "gambling", "adult", "fraud", "prize", "self_promo",
             "services", "crypto", "nft_gifts", "tg_goods", "sim_numbers"
-    );
+    )));
 
     private static final Pattern CARRIER_RE = p("\\b(?:билайн\\w*|мтс|мегафон\\w*|теле2|tele2|йота|yota|сб[-\\s]*моб\\w*|сбермоб\\w*|т[-\\s]*мобайл\\w*|тинькофф\\s*моб\\w*|ростелеком\\w*)\\b");
     private static final Pattern PROMO_RE = p("\\b(?:бонус\\w*|промокод\\w*|купон\\w*|к[еэ]шб[еэ]к\\w*|акци[яи]|скидк\\w*|бесплатн\\w*|халяв\\w*|розыгрыш\\w*|раздач\\w*|выигр\\w*|вывод\\w*|оптом|опт\\b)");

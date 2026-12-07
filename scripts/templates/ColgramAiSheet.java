@@ -93,6 +93,7 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Components.EditTextBoldCursor;
 import org.telegram.ui.Components.LayoutHelper;
 
 import java.io.File;
@@ -162,7 +163,7 @@ public final class ColgramAiSheet {
 
     private final LinearLayout messagesContainer;
     private final ScrollView scrollView;
-    private final EditText promptInput;
+    private final EditTextBoldCursor promptInput;
     private final TextView sessionTitleView;
     private final TextView statusLine;
     private final TextView contextPill;
@@ -382,6 +383,7 @@ public final class ColgramAiSheet {
         if (act == null) {
             throw new IllegalStateException("Parent activity required");
         }
+        ColgramAiChatStore.initAsync(act.getApplicationContext());
 
         this.pal = ColgramAeroStyler.Palette.resolve();
         this.isDark = pal.dark;
@@ -439,7 +441,7 @@ public final class ColgramAiSheet {
         final int hdrBtnDp = compactPortrait ? 31 : 34;
         final int hdrGapDp = compactPortrait ? 4 : 6;
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(hPadDp), dp(6), dp(hPadDp), dp(12) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(hPadDp), dp(6), dp(hPadDp), dp(12));
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
 
         // Top drag handle (ONLY swipe-to-dismiss surface)
@@ -697,7 +699,9 @@ public final class ColgramAiSheet {
 
         // Initialize STRICTLY ISOLATED session for this dialog (or independent session if opened from chat list)
         ColgramAiChatStore.init(act.getFilesDir());
-        final int initAccount = this.chatActivity != null ? this.chatActivity.getCurrentAccount() : UserConfig.selectedAccount;
+        final int initAccount = this.chatActivity != null
+                ? this.chatActivity.getCurrentAccount()
+                : (this.parentFragment != null ? this.parentFragment.getCurrentAccount() : UserConfig.selectedAccount);
         detectedUserLang = ColgramAiChatBridge.detectUserLanguage(initAccount, this.chatActivity);
         long openDialogId = this.chatActivity != null ? this.chatActivity.getDialogId() : 0L;
         String openChatTitle = this.chatActivity != null ? ColgramAiChatBridge.resolveChatTitle(this.chatActivity) : "";
@@ -750,10 +754,13 @@ public final class ColgramAiSheet {
         mediaBtn.setOnClickListener(v -> showAttachSourceMenu(act));
         inputRow.addView(mediaBtn, LayoutHelper.createLinear(38, 38, 0, 0, 4, 0));
 
-        promptInput = new EditText(act);
+        promptInput = new EditTextBoldCursor(act);
         promptInput.setHint("Спросите Koliti о чём угодно…");
         promptInput.setHintTextColor(cTextSecondary);
         promptInput.setTextColor(cTextPrimary);
+        promptInput.setCursorColor(pal.accentPrimary);
+        promptInput.setCursorSize(dp(18));
+        promptInput.setCursorWidth(1.6f);
         promptInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
         promptInput.setPadding(dp(6), dp(8), dp(6), dp(8));
         promptInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
@@ -976,7 +983,9 @@ public final class ColgramAiSheet {
         updateContextPillUi();
         updateVoiceOverPillUi(act);
         renderActiveSessionMessages();
-        int acct = chatActivity != null ? chatActivity.getCurrentAccount() : UserConfig.selectedAccount;
+        int acct = chatActivity != null
+                ? chatActivity.getCurrentAccount()
+                : (parentFragment != null ? parentFragment.getCurrentAccount() : UserConfig.selectedAccount);
         detectedUserLang = ColgramAiChatBridge.detectUserLanguage(acct, chatActivity);
         maybeSendWelcomeGreeting(act, true);
         statusLine.setText(ColgramAiEngine.getInstance().buildStatusSummary(act));
@@ -1061,7 +1070,7 @@ public final class ColgramAiSheet {
 
         LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(12), dp(16), dp(16) + AndroidUtilities.navigationBarHeight);
+        box.setPadding(dp(16), dp(12), dp(16), dp(16));
         ColgramAeroStyler.applyFlagshipSheetChrome(histSheet, box, pal);
 
         LinearLayout top = new LinearLayout(act);
@@ -1222,7 +1231,9 @@ public final class ColgramAiSheet {
         setOrbState(ColgramAiOrbView.State.THINKING);
         final long myReqSeq = ++activeRequestSeq;
 
-        final int account = chatActivity != null ? chatActivity.getCurrentAccount() : UserConfig.selectedAccount;
+        final int account = chatActivity != null
+                ? chatActivity.getCurrentAccount()
+                : (parentFragment != null ? parentFragment.getCurrentAccount() : UserConfig.selectedAccount);
         long dialogId = chatActivity != null ? chatActivity.getDialogId() : 0L;
         boolean linkThisChat = chatActivity != null && attachActiveChatContext;
 
@@ -1873,7 +1884,7 @@ public final class ColgramAiSheet {
     private void startDotPulse() {
         stopDotPulse();
         Context ctx = liveDot != null ? liveDot.getContext() : null;
-        if (org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
+        if (!ColgramMenuChrome.canRunRichMotion(ctx)
                 || org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
                 || ApplicationLoader.mainInterfacePaused) {
             if (liveDot != null) liveDot.setAlpha(1.0f);
@@ -1909,7 +1920,7 @@ public final class ColgramAiSheet {
         stopThinkingPulse();
         Context ctx = target != null ? target.getContext() : null;
         if (target == null
-                || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
+                || !ColgramMenuChrome.canRunRichMotion(ctx)
                 || org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
                 || ApplicationLoader.mainInterfacePaused) {
             if (target != null) target.setAlpha(1.0f);
@@ -3645,7 +3656,7 @@ public final class ColgramAiSheet {
 
         LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(10), dp(18), dp(18) + AndroidUtilities.navigationBarHeight);
+        box.setPadding(dp(18), dp(10), dp(18), dp(18));
         ColgramAeroStyler.applyFlagshipSheetChrome(infoSheet, box, pal);
 
         // Top handle
@@ -3766,15 +3777,17 @@ public final class ColgramAiSheet {
         addInfoSpecRow(specCard, "Движок CPU", nativeCpu, false);
         box.addView(specCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 14));
 
-        // Action Buttons
-        LinearLayout btns = new LinearLayout(act);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
+        // Action Buttons (adaptive horizontal / vertical)
         TextView studioOpenBtn = new TextView(act);
         studioOpenBtn.setText("Открыть Koliti Studio");
         studioOpenBtn.setGravity(Gravity.CENTER);
         studioOpenBtn.setTextColor(Color.WHITE);
         studioOpenBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
         studioOpenBtn.setTypeface(AndroidUtilities.bold());
+        studioOpenBtn.setMinHeight(dp(44));
+        studioOpenBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        studioOpenBtn.setMaxLines(2);
+        studioOpenBtn.setEllipsize(TextUtils.TruncateAt.END);
         GradientDrawable stBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{ACCENT_CRIMSON, ACCENT_CORAL});
         stBg.setCornerRadius(dp(14));
         studioOpenBtn.setBackground(stBg);
@@ -3786,7 +3799,6 @@ public final class ColgramAiSheet {
                 parentFragment.presentFragment(new ColgramAiActivity());
             }
         });
-        btns.addView(studioOpenBtn, LayoutHelper.createLinear(0, 44, 1.4f, 0, 0, 8, 0));
 
         TextView closeInfoBtn = new TextView(act);
         closeInfoBtn.setText("Закрыть");
@@ -3794,6 +3806,10 @@ public final class ColgramAiSheet {
         closeInfoBtn.setTextColor(cTextPrimary);
         closeInfoBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
         closeInfoBtn.setTypeface(AndroidUtilities.bold());
+        closeInfoBtn.setMinHeight(dp(44));
+        closeInfoBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        closeInfoBtn.setMaxLines(2);
+        closeInfoBtn.setEllipsize(TextUtils.TruncateAt.END);
         GradientDrawable clBg = new GradientDrawable();
         clBg.setColor(cChipBg);
         clBg.setCornerRadius(dp(14));
@@ -3801,7 +3817,8 @@ public final class ColgramAiSheet {
         closeInfoBtn.setBackground(clBg);
         ColgramMenuChrome.attachSpringPress(closeInfoBtn);
         closeInfoBtn.setOnClickListener(v -> infoSheet.dismiss());
-        btns.addView(closeInfoBtn, LayoutHelper.createLinear(0, 44, 1f));
+
+        LinearLayout btns = ColgramUiKit.buildAdaptiveActionButtons(act, closeInfoBtn, studioOpenBtn, 1f, 1.4f);
         box.addView(btns, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         infoSheet.setCustomView(box);
@@ -4127,16 +4144,23 @@ public final class ColgramAiSheet {
 
             speechRecognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {
-                    AndroidUtilities.runOnUIThread(() -> statusLine.setText("🎙 Говорите…"));
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (cleanedUp.get() || act.isFinishing() || act.isDestroyed()) return;
+                        statusLine.setText("🎙 Говорите…");
+                    });
                 }
                 @Override public void onBeginningOfSpeech() {}
                 @Override public void onRmsChanged(float rmsdB) {}
                 @Override public void onBufferReceived(byte[] buffer) {}
                 @Override public void onEndOfSpeech() {
-                    AndroidUtilities.runOnUIThread(() -> statusLine.setText("Распознаю речь…"));
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (cleanedUp.get() || act.isFinishing() || act.isDestroyed()) return;
+                        statusLine.setText("Распознаю речь…");
+                    });
                 }
                 @Override public void onError(int error) {
                     AndroidUtilities.runOnUIThread(() -> {
+                        if (cleanedUp.get() || act.isFinishing() || act.isDestroyed()) return;
                         stopVoiceRecognition();
                         statusLine.setText(ColgramAiEngine.getInstance().buildStatusSummary(act));
                         if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
@@ -4150,6 +4174,7 @@ public final class ColgramAiSheet {
                 @Override public void onResults(Bundle results) {
                     ArrayList<String> matches = results != null ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
                     AndroidUtilities.runOnUIThread(() -> {
+                        if (cleanedUp.get() || act.isFinishing() || act.isDestroyed()) return;
                         stopVoiceRecognition();
                         if (matches != null && !matches.isEmpty() && !TextUtils.isEmpty(matches.get(0))) {
                             onVoiceRecognizedResult(matches.get(0));
@@ -4163,6 +4188,7 @@ public final class ColgramAiSheet {
                     if (partial != null && !partial.isEmpty() && !TextUtils.isEmpty(partial.get(0))) {
                         String live = partial.get(0);
                         AndroidUtilities.runOnUIThread(() -> {
+                            if (cleanedUp.get() || act.isFinishing() || act.isDestroyed()) return;
                             promptInput.setText(live);
                             promptInput.setSelection(live.length());
                         });

@@ -1419,7 +1419,9 @@ public class ColgramProxyManager {
             if (!ColgramConfig.isBuiltinProxyEnabled()) {
                 initVerifiedPool();
             }
-            executor.execute(ColgramProxyManager::fastProbeCachedRelaysForL3);
+            if (!isBackgroundCellularCatalogSuppressed()) {
+                executor.execute(ColgramProxyManager::fastProbeCachedRelaysForL3);
+            }
         }
 
         // Optional source discovery waits until the first screen and cached route are ready, and skips
@@ -1427,6 +1429,7 @@ public class ColgramProxyManager {
         ColgramOptimizer.scheduleAfterStartup(() -> {
             try {
                 if (ColgramConfig.isBuiltinProxyEnabled()
+                        && !isBackgroundCellularCatalogSuppressed()
                         && (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false))) {
                     fetchAndVerifyAllSources();
                 }
@@ -2461,7 +2464,7 @@ public class ColgramProxyManager {
      */
     public static void sweepFast(final Runnable onDone) {
         if (appContext == null) return;
-        if (isProxySelectionPending()) {
+        if (isProxySelectionPending() || (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed())) {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
@@ -2499,7 +2502,7 @@ public class ColgramProxyManager {
             }
             sweeper.execute(() -> {
                 try {
-                    if (isProxySelectionPending()) return;
+                    if (isProxySelectionPending() || (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed())) return;
                     if ("127.0.0.1".equals(item.address)) {
                         int rtt = testProxy(item.address, item.port, SELECTION_TCP_TIMEOUT_MS);
                         item.tcpMs = rtt >= 0 ? rtt : -2;
@@ -4391,6 +4394,7 @@ public static void reportProxyFailure() {
     }
 
     private static void fetchAndVerifyAllSources(boolean foreground) {
+        if (!foreground && isBackgroundCellularCatalogSuppressed()) return;
         if (!foreground && !catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false)) return;
         if (!fetchingSources.compareAndSet(false, true)) return;
         try {
@@ -4417,7 +4421,7 @@ public static void reportProxyFailure() {
                 } else if (!isProxySelectionPending() && getSelectableProxies().size() < 10) {
                     scheduleBackgroundProxyCheck(250L);
                 }
-                if (!isProxySelectionPending()) sweepFast(null);
+                if (!isProxySelectionPending() && (foreground || !isBackgroundCellularCatalogSuppressed())) sweepFast(null);
             });
             if (!foreground && (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())
                     && harvestingRelays.compareAndSet(false, true)) {
@@ -4470,8 +4474,13 @@ public static void reportProxyFailure() {
     private static Runnable feedTask(SourceBatch batch, String url, int limit, SourceParser parser) {
         return () -> {
             try {
+                if (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed()) {
+                    batch.outcomes.put(url, "SKIPPED_BG_CELLULAR");
+                    return;
+                }
                 String body = httpGet(url);
                 if (Thread.currentThread().isInterrupted()) return;
+                if (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed()) return;
                 batch.available.incrementAndGet();
                 int count = parser.parse(url, body, limit);
                 if (count > 0) {
@@ -5250,7 +5259,7 @@ public static void reportProxyFailure() {
                     String req = "GET " + file + " HTTP/1.1\r\n"
                             + "Host: " + host + "\r\n"
                             + "User-Agent: " + ColgramSessionHygiene.getStableAndroidWebUa() + "\r\n"
-                            + "Accept-Encoding: identity\r\n"
+                            + "Accept-Encoding: gzip\r\n"
                             + "Connection: close\r\n\r\n";
                     out.write(req.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                     out.flush();
@@ -5292,6 +5301,7 @@ public static void reportProxyFailure() {
         }
         if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
         boolean chunked = false;
+        boolean gzip = false;
         long contentLength = -1L;
         for (int i = 1; i < lines.length; i++) {
             int colon = lines[i].indexOf(':');
@@ -5300,13 +5310,16 @@ public static void reportProxyFailure() {
             String val = lines[i].substring(colon + 1).trim();
             if ("transfer-encoding".equals(name) && val.toLowerCase(java.util.Locale.US).contains("chunked")) {
                 chunked = true;
+            } else if ("content-encoding".equals(name) && val.toLowerCase(java.util.Locale.US).contains("gzip")) {
+                gzip = true;
             } else if ("content-length".equals(name)) {
                 try { contentLength = Long.parseLong(val); } catch (NumberFormatException ignored) {}
             }
         }
         if (contentLength > maxBytes) throw new IOException("feed exceeds byte budget");
         if (!chunked) {
-            return ColgramProxyPolicy.readBounded(in, maxBytes, deadlineNanos);
+            java.io.InputStream bodyStream = gzip ? new java.util.zip.GZIPInputStream(in) : in;
+            return ColgramProxyPolicy.readBounded(bodyStream, maxBytes, deadlineNanos);
         }
         java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream(4096);
         byte[] buf = new byte[4096];
@@ -5335,7 +5348,25 @@ public static void reportProxyFailure() {
             }
             readAsciiLine(in, deadlineNanos);
         }
-        return body.toString(java.nio.charset.StandardCharsets.UTF_8.name());
+        return decodeFeedBytesMaybeGzip(body.toByteArray(), gzip, maxBytes);
+    }
+
+    static String decodeFeedBytesMaybeGzip(byte[] raw, boolean isGzip, int maxBytes) throws IOException {
+        if (raw == null || raw.length == 0) return "";
+        if (!isGzip) {
+            if (raw.length > maxBytes) throw new IOException("feed exceeds byte budget");
+            return new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+        }
+        try (java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(raw));
+             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(Math.min(maxBytes, Math.max(256, raw.length * 4)))) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gz.read(buf)) != -1) {
+                if (n > maxBytes - out.size()) throw new IOException("feed exceeds byte budget");
+                out.write(buf, 0, n);
+            }
+            return out.toString(java.nio.charset.StandardCharsets.UTF_8.name());
+        }
     }
 
     private static String readAsciiLine(java.io.InputStream in, long deadlineNanos) throws IOException {
@@ -5396,7 +5427,7 @@ public static void reportProxyFailure() {
                 connection.setReadTimeout(timeoutMs);
                 connection.setRequestProperty("Host", host);
                 connection.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
-                connection.setRequestProperty("Accept-Encoding", "identity");
+                connection.setRequestProperty("Accept-Encoding", "gzip");
                 connection.setRequestProperty("Connection", "close");
                 if (useSniSplit) {
                     try {
@@ -5444,7 +5475,12 @@ public static void reportProxyFailure() {
                 int status = connection.getResponseCode();
                 if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
                 if (connection.getContentLengthLong() > SOURCE_MAX_BYTES) throw new IOException("feed exceeds byte budget");
-                return ColgramProxyPolicy.readBounded(connection.getInputStream(), SOURCE_MAX_BYTES, deadline);
+                String ce = connection.getContentEncoding();
+                boolean isGzip = ce != null && ce.toLowerCase(java.util.Locale.US).contains("gzip");
+                java.io.InputStream bodyIn = isGzip
+                        ? new java.util.zip.GZIPInputStream(connection.getInputStream())
+                        : connection.getInputStream();
+                return ColgramProxyPolicy.readBounded(bodyIn, SOURCE_MAX_BYTES, deadline);
             } finally {
                 connection.disconnect();
             }
@@ -6202,6 +6238,25 @@ public static void reportProxyFailure() {
         return true;
     }
 
+    static boolean shouldSuppressBackgroundCellularCatalogWork(
+            boolean inForeground, boolean manualScan, boolean cellular,
+            boolean telegramConnected, boolean localDpiBound,
+            boolean strictL3, boolean autoProxyEnabled) {
+        return !inForeground && !manualScan && cellular
+                && telegramConnected && localDpiBound && !strictL3 && !autoProxyEnabled;
+    }
+
+    private static boolean isBackgroundCellularCatalogSuppressed() {
+        return shouldSuppressBackgroundCellularCatalogWork(
+                ColgramUiBridge.isAppInForeground(),
+                manualCatalogScanRequested,
+                ColgramDpiBypass.isCellularNetwork(),
+                isTelegramConnected(),
+                ColgramDpiBypass.isBound(),
+                ColgramDpiBypass.isStrictL3WhitelistDetected(),
+                ColgramConfig.isAutoProxyEnabled());
+    }
+
     private static boolean catalogChecksAllowed() {
         boolean l3RescueNeeded = isL3RelayRescueWorkNeeded();
         boolean catalogNeeded = catalogDiscoveryNeeded();
@@ -6210,6 +6265,7 @@ public static void reportProxyFailure() {
             return false;
         }
         if (!ColgramUiBridge.isAppInForeground() && !manualCatalogScanRequested) {
+            if (isBackgroundCellularCatalogSuppressed()) return false;
             if (scheduledCatalogCheck == null) return false;
             if (!catalogNeeded && ColgramDpiBypass.isBound()
                     && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
@@ -6291,6 +6347,9 @@ public static void reportProxyFailure() {
     public static void onAppBackgrounded() {
         lastBackgroundedAtMs = safeClockMs();
         healthyWatchdogTicks = 0;
+        if (isBackgroundCellularCatalogSuppressed()) {
+            sweepAgain.set(false);
+        }
         ColgramTelegramWsBridge.onBackgroundPause();
         ColgramDpiBypass.retuneLiveSocketsKeepalive(ColgramDpiBypass.isScreenInteractiveForKeepalive(), false);
         stopBackgroundFeedScraping();

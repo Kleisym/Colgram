@@ -506,8 +506,17 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
      * hands a filesystem path to a JSON decoder and reports a character offset in it.
      */
     private static String readProfile(String path) throws java.io.IOException {
-        byte[] raw = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path));
-        return new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.io.FileInputStream in = new java.io.FileInputStream(path)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+        }
+        return new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
     }
 
     /**

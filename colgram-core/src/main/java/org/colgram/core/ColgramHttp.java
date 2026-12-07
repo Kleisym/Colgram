@@ -71,6 +71,88 @@ public final class ColgramHttp {
     }
 
     /**
+     * True when an external anonymizing VPN (WARP, sing-box subscription VPN, or non-Colgram
+     * system VPN — explicitly NOT Colgram's local DPI VPN) is currently active.
+     */
+    public static boolean isExternalAnonymizingVpnActive() {
+        try {
+            if (ColgramWarpTunnel.isConnected() || ColgramWarpTunnel.isUp()) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        android.content.Context ctx = null;
+        try {
+            ctx = ColgramProxyManager.getAppContext();
+        } catch (Throwable ignored) {}
+        if (ctx == null) {
+            try {
+                ctx = ColgramPythonEngine.appContext();
+            } catch (Throwable ignored) {}
+        }
+        if (ctx != null) {
+            try {
+                Class<?> vpnCls = Class.forName("org.colgram.singbox.ColgramVpnService");
+                Object st = vpnCls.getMethod("status", String.class)
+                        .invoke(null, ColgramSubscriptionStore.profileLocation(ctx));
+                if ("running".equals(st)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+            try {
+                if (ColgramDpiBypass.activeSystemDpiVpn() == null
+                        && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                    android.net.ConnectivityManager cm =
+                            (android.net.ConnectivityManager) ctx.getSystemService(
+                                    android.content.Context.CONNECTIVITY_SERVICE);
+                    if (cm != null) {
+                        android.net.Network activeNet = cm.getActiveNetwork();
+                        if (activeNet != null) {
+                            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(activeNet);
+                            if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    /** True when a redirect downgrades from HTTPS to a non-HTTPS scheme. */
+    static boolean isRedirectDowngrade(URL from, URL to) {
+        return from != null && to != null
+                && "https".equalsIgnoreCase(from.getProtocol())
+                && !"https".equalsIgnoreCase(to.getProtocol());
+    }
+
+    /** True when both URLs match in scheme, host (case-insensitive), and effective port. */
+    static boolean isSameOrigin(URL a, URL b) {
+        if (a == null || b == null) return false;
+        String pa = a.getProtocol();
+        String pb = b.getProtocol();
+        if (pa == null || !pa.equalsIgnoreCase(pb)) return false;
+        String ha = a.getHost();
+        String hb = b.getHost();
+        if (ha == null || !ha.equalsIgnoreCase(hb)) return false;
+        int portA = a.getPort() > 0 ? a.getPort() : a.getDefaultPort();
+        int portB = b.getPort() > 0 ? b.getPort() : b.getDefaultPort();
+        return portA == portB;
+    }
+
+    /**
+     * Preserves {@code currentBearer} across an HTTP redirect ONLY when the target stays on the
+     * exact same origin and never downgrades from HTTPS; strips it otherwise.
+     */
+    static String bearerForRedirect(URL from, URL to, String currentBearer) {
+        if (currentBearer == null || currentBearer.isEmpty()) return null;
+        if (isRedirectDowngrade(from, to) || !isSameOrigin(from, to)) {
+            return null;
+        }
+        return currentBearer;
+    }
+
+    /**
      * GET a URL, routing through active proxy/DPI tunnel first when configured or strict mode is
      * active, falling back through relays or direct DoH-pinned route only when permitted.
      */
@@ -114,7 +196,7 @@ public final class ColgramHttp {
             if (tunneled != null) return tunneled;
         }
 
-        if (proxyFirst && !ColgramConfig.isMaxAnonymityEnabled()) {
+        if (proxyFirst && (!ColgramConfig.isMaxAnonymityEnabled() || isExternalAnonymizingVpnActive())) {
             try {
                 return open(urlStr, null, jsonBody, bearer);
             } catch (Throwable t) {
@@ -178,7 +260,7 @@ public final class ColgramHttp {
                 }
             }
         }
-        if (proxyFirst && !ColgramConfig.isMaxAnonymityEnabled()) {
+        if (proxyFirst && (!ColgramConfig.isMaxAnonymityEnabled() || isExternalAnonymizingVpnActive())) {
             try {
                 return openFast(urlStr, null);
             } catch (Throwable t) {
@@ -397,7 +479,7 @@ public final class ColgramHttp {
      * user-configured SOCKS5 proxy. Scraped public proxies are NEVER returned for Bot API tokens.
      */
     public static synchronized Proxy pickSafeBotApiProxy() {
-        if (ColgramDpiBypass.isBound()) {
+        if (!ColgramConfig.isMaxAnonymityEnabled() && ColgramDpiBypass.isBound()) {
             int port = ColgramDpiBypass.activePort();
             if (port > 0) {
                 return new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", port));
@@ -434,7 +516,7 @@ public final class ColgramHttp {
     private static List<ColgramProxyManager.ProxyItem> relayCandidatesForUrl(String urlStr) {
         if (ColgramSessionHygiene.isBotApiTokenUrl(urlStr)) {
             List<ColgramProxyManager.ProxyItem> safe = new ArrayList<>();
-            if (ColgramDpiBypass.isBound()) {
+            if (!ColgramConfig.isMaxAnonymityEnabled() && ColgramDpiBypass.isBound()) {
                 safe.add(new ColgramProxyManager.ProxyItem("127.0.0.1", ColgramDpiBypass.activePort(), "", 0));
             }
             ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
@@ -449,7 +531,7 @@ public final class ColgramHttp {
     private static List<ColgramProxyManager.ProxyItem> relayCandidates() {
         List<ColgramProxyManager.ProxyItem> out = new ArrayList<>();
         ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
-        if (ColgramDpiBypass.isBound()) {
+        if (!ColgramConfig.isMaxAnonymityEnabled() && ColgramDpiBypass.isBound()) {
             out.add(new ColgramProxyManager.ProxyItem("127.0.0.1", ColgramDpiBypass.activePort(), "", 0));
         }
         if (isThirdPartySocks(active)) out.add(active);
@@ -516,9 +598,21 @@ public final class ColgramHttp {
      */
     public static HttpURLConnection openBinaryStream(
             String urlStr, int connectTimeoutMs, int readTimeoutMs, boolean directOnly) throws IOException {
+        boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
         String socksHost = null;
         int socksPort = 0;
-        if (!directOnly) {
+        if (maxAnon) {
+            // Under Max Anonymity, never fall back to Proxy.NO_PROXY or local 127.0.0.1 DPI exit
+            // unless an external anonymizing VPN (WARP / sing-box / external system VPN) is active.
+            ColgramProxyManager.ProxyItem relay = ColgramProxyManager.getCurrentActiveProxy();
+            if (isThirdPartySocks(relay)) {
+                socksHost = relay.address;
+                socksPort = relay.port;
+            }
+            if (socksHost == null && !isExternalAnonymizingVpnActive()) {
+                throw new IOException("Прямая загрузка заблокирована режимом максимальной анонимности (требуется внешний SOCKS5 или VPN)");
+            }
+        } else if (!directOnly) {
             ColgramProxyManager.ProxyItem relay = ColgramProxyManager.getCurrentActiveProxy();
             if (relay != null && relay.type == 0) {
                 socksHost = relay.address;
@@ -564,10 +658,14 @@ public final class ColgramHttp {
                 if (loc == null || loc.isEmpty()) {
                     throw new IOException("Empty redirect location from " + hostOf(currentUrl));
                 }
-                URL nextUrl = new URL(new URL(currentUrl), loc);
+                URL prevUrl = new URL(currentUrl);
+                URL nextUrl = new URL(prevUrl, loc);
                 String proto = nextUrl.getProtocol();
                 if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
                     throw new IOException("Unsupported redirect scheme: " + proto);
+                }
+                if (isRedirectDowngrade(prevUrl, nextUrl)) {
+                    throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
                 }
                 currentUrl = nextUrl.toString();
                 continue;
@@ -652,6 +750,7 @@ public final class ColgramHttp {
                                  String jsonBody, String bearer) throws Exception {
         String currentUrl = urlStr;
         String methodBody = jsonBody;
+        String activeBearer = bearer;
         for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
             HttpURLConnection conn = openConfiguredConnection(
                     currentUrl, socksHost, socksPort, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
@@ -661,16 +760,16 @@ public final class ColgramHttp {
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
                 conn.setRequestProperty("Accept", "application/json");
-                if (bearer != null && !bearer.isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + bearer);
+                if (activeBearer != null && !activeBearer.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + activeBearer);
                 }
                 if (methodBody != null) {
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/json");
-                    java.io.OutputStream os = conn.getOutputStream();
-                    os.write(methodBody.getBytes("UTF-8"));
-                    os.close();
+                    try (java.io.OutputStream os = conn.getOutputStream()) {
+                        os.write(methodBody.getBytes("UTF-8"));
+                    }
                 }
                 int code = conn.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
@@ -678,11 +777,16 @@ public final class ColgramHttp {
                     if (loc == null || loc.isEmpty()) {
                         return new Response(code, "");
                     }
-                    URL nextUrl = new URL(new URL(currentUrl), loc);
+                    URL prevUrl = new URL(currentUrl);
+                    URL nextUrl = new URL(prevUrl, loc);
                     String proto = nextUrl.getProtocol();
                     if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
                         throw new IOException("Unsupported redirect scheme: " + proto);
                     }
+                    if (isRedirectDowngrade(prevUrl, nextUrl)) {
+                        throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
+                    }
+                    activeBearer = bearerForRedirect(prevUrl, nextUrl, activeBearer);
                     if (code == 303) {
                         methodBody = null;
                     }
@@ -693,11 +797,11 @@ public final class ColgramHttp {
                         ? conn.getInputStream() : conn.getErrorStream();
                 StringBuilder sb = new StringBuilder();
                 if (stream != null) {
-                    BufferedReader reader = new BufferedReader(
-                            new InputStreamReader(stream, Charset.forName("UTF-8")));
-                    String line;
-                    while ((line = reader.readLine()) != null) sb.append(line).append('\n');
-                    reader.close();
+                    try (BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(stream, Charset.forName("UTF-8")))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) sb.append(line).append('\n');
+                    }
                 }
                 return new Response(code, sb.toString());
             } finally {
@@ -734,14 +838,15 @@ public final class ColgramHttp {
         String path = url.getFile().isEmpty() ? "/" : url.getFile();
 
         java.net.Socket tunnel = new java.net.Socket();
-        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-        if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(proxyHost) && !sysVpn.protect(tunnel)) {
-            try { tunnel.close(); } catch (Throwable ignored) {}
-            throw new IOException("VPN socket protection failed");
-        }
-        tunnel.connect(new InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs);
-        tunnel.setSoTimeout(readTimeoutMs);
+        javax.net.ssl.SSLSocket ssl = null;
         try {
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(proxyHost) && !sysVpn.protect(tunnel)) {
+                throw new IOException("VPN socket protection failed");
+            }
+            tunnel.connect(new InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs);
+            tunnel.setSoTimeout(readTimeoutMs);
+
             java.io.OutputStream rawOut = tunnel.getOutputStream();
             rawOut.write(("CONNECT " + host + ":" + port + " HTTP/1.1\r\n"
                     + "Host: " + host + ":" + port + "\r\n"
@@ -756,7 +861,7 @@ public final class ColgramHttp {
             java.io.OutputStream out;
             InputStream in;
             if (tls) {
-                javax.net.ssl.SSLSocket ssl = (javax.net.ssl.SSLSocket)
+                ssl = (javax.net.ssl.SSLSocket)
                         ((javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault())
                                 .createSocket(tunnel, host, port, true);
                 ColgramDohResolver.hardenTlsSocket(ssl);
@@ -800,6 +905,9 @@ public final class ColgramHttp {
             byte[] rawBody = readHttpBody(in, chunked, MAX_CONNECT_BODY_BYTES);
             return new Response(code, new String(rawBody, Charset.forName("UTF-8")));
         } finally {
+            if (ssl != null) {
+                try { ssl.close(); } catch (Throwable ignored) {}
+            }
             try { tunnel.close(); } catch (Throwable ignored) {}
         }
     }

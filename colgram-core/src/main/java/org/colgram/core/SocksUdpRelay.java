@@ -74,6 +74,7 @@ final class SocksUdpRelay {
         }
 
         Socket ctrl = null;
+        DatagramSocket dgram = null;
         try {
             ctrl = new Socket();
             android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
@@ -103,7 +104,7 @@ final class SocksUdpRelay {
                 return null;
             }
 
-            DatagramSocket dgram = new DatagramSocket();
+            dgram = new DatagramSocket();
             if (protectSocket && !sysVpn.protect(dgram)) {
                 dgram.close();
                 ctrl.close();
@@ -158,6 +159,10 @@ final class SocksUdpRelay {
         } catch (Throwable t) {
             Log.i(TAG, "relay " + hp + " unusable: " + t.getClass().getSimpleName());
             try {
+                if (dgram != null) dgram.close();
+            } catch (Throwable ignored) {
+            }
+            try {
                 if (ctrl != null) ctrl.close();
             } catch (Throwable ignored) {
             }
@@ -165,22 +170,31 @@ final class SocksUdpRelay {
         }
     }
 
-    /** Wrap one datagram in the SOCKS5 UDP header and send it to the proxy. */
-    void sendTo(byte[] payload, int len, InetAddress to, int toPort) throws IOException {
+    /** Build an RFC 1928 SOCKS5 UDP request datagram (RSV(2), FRAG(1), ATYP(1), ADDR, PORT(2), DATA). */
+    static byte[] buildUdpPacket(byte[] payload, int payloadOffset, int len, InetAddress to, int toPort) {
         byte[] addr = to.getAddress();
-        byte[] pkt = new byte[10 + len];
-        pkt[3] = 0x00;
-        if (addr.length == 4) {
-            pkt[4] = 0x01;
-            System.arraycopy(addr, 0, pkt, 5, 4);
-        } else {
-            pkt[4] = 0x04;
-            System.arraycopy(addr, 0, pkt, 5, 16);
+        if (addr.length != 4 && addr.length != 16) {
+            throw new IllegalArgumentException("Unsupported InetAddress length: " + addr.length);
         }
-        int p = 5 + addr.length;
-        pkt[p++] = (byte) (toPort >> 8);
-        pkt[p++] = (byte) toPort;
-        System.arraycopy(payload, 0, pkt, p, len);
+        int hdrLen = 6 + addr.length;
+        byte[] pkt = new byte[hdrLen + len];
+        pkt[0] = 0x00;
+        pkt[1] = 0x00;
+        pkt[2] = 0x00;
+        pkt[3] = (byte) (addr.length == 4 ? 0x01 : 0x04);
+        System.arraycopy(addr, 0, pkt, 4, addr.length);
+        int p = 4 + addr.length;
+        pkt[p++] = (byte) ((toPort >>> 8) & 0xFF);
+        pkt[p++] = (byte) (toPort & 0xFF);
+        if (len > 0) {
+            System.arraycopy(payload, payloadOffset, pkt, p, len);
+        }
+        return pkt;
+    }
+
+    /** Wrap one datagram in the SOCKS5 UDP header and send it to the proxy. */
+    void sendTo(byte[] payload, int payloadOffset, int len, InetAddress to, int toPort) throws IOException {
+        byte[] pkt = buildUdpPacket(payload, payloadOffset, len, to, toPort);
 
         int c = bound.lastIndexOf(':');
         InetAddress bAddr = InetAddress.getByName(bound.substring(0, c));

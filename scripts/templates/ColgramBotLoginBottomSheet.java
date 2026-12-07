@@ -11,7 +11,6 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -30,6 +29,7 @@ import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Components.EditTextBoldCursor;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RadialProgressView;
 
@@ -60,7 +60,7 @@ public final class ColgramBotLoginBottomSheet {
         builder.setApplyTopPadding(false);
         LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(24), dp(14), dp(24), dp(22) + AndroidUtilities.navigationBarHeight);
+        content.setPadding(dp(24), dp(14), dp(24), dp(22));
 
         View handle = new View(context);
         handle.setBackground(fill(3, palette.handle));
@@ -94,12 +94,15 @@ public final class ColgramBotLoginBottomSheet {
         field.setStroke(dp(1), aeroPal.borderSubtle);
         card.setBackground(field);
 
-        final EditText input = new EditText(context);
+        final EditTextBoldCursor input = new EditTextBoldCursor(context);
         input.setTag("colgram_bot_token_input");
         input.setContentDescription(ru ? "Токен бота" : "Bot token");
         input.setHint(ru ? "ID:токен" : "ID:token");
         input.setHintTextColor(aeroPal.textSecondary);
         input.setTextColor(aeroPal.textPrimary);
+        input.setCursorColor(aeroPal.accentPrimary);
+        input.setCursorSize(dp(18));
+        input.setCursorWidth(1.6f);
         input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 14);
         input.setBackground(null);
         input.setSingleLine(true);
@@ -152,17 +155,17 @@ public final class ColgramBotLoginBottomSheet {
         buttonRow.setGravity(Gravity.CENTER);
         ImageView submitIcon = new ImageView(context);
         submitIcon.setImageResource(R.drawable.msg_bot);
-        submitIcon.setColorFilter(0xFFFFFFFF, PorterDuff.Mode.SRC_IN);
+        submitIcon.setColorFilter(aeroPal.onAccentPrimary, PorterDuff.Mode.SRC_IN);
         submitIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         buttonRow.addView(submitIcon, LayoutHelper.createLinear(18, 18, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
-        TextView buttonText = label(context, submitLabel, 15, 0xFFFFFFFF);
+        TextView buttonText = label(context, submitLabel, 15, aeroPal.onAccentPrimary);
         buttonText.setTypeface(AndroidUtilities.bold());
         buttonRow.addView(buttonText, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_VERTICAL));
         submit.addView(buttonRow, LayoutHelper.createFrame(-2, -2, Gravity.CENTER));
 
         RadialProgressView spinner = new RadialProgressView(context);
         spinner.setSize(dp(22));
-        spinner.setProgressColor(0xFFFFFFFF);
+        spinner.setProgressColor(aeroPal.onAccentPrimary);
         spinner.setVisibility(View.GONE);
         submit.addView(spinner, LayoutHelper.createFrame(32, 32, Gravity.CENTER));
         content.addView(submit, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 12));

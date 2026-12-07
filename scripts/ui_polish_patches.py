@@ -410,27 +410,72 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
         marker="floatingButton.progressView.setProgressColor(pal.onAccentPrimary);",
     )
 
-    # 5. openFragmentButton & resetAccountButton — replace stock blue Theme keys with Colgram palette
+    # 5. openFragmentButton & resetAccountButton — replace stock blue Theme keys with Colgram palette & contrast ink
     _patch_eol_variants(
         login_act,
         [
-            """                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));"""
+            """                ColgramAeroStyler.Palette colgramFragPal = ColgramAeroStyler.Palette.resolve();
+                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramFragPal.accentPrimary, colgramFragPal.accentSecondary));
+                openFragmentButton.setOnClickListener(v -> {
+                    try {
+                        getContext().startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                });
+                errorViewSwitcher.addView(openFragmentButton, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 52));
+
+                openFragmentImageView = new RLottieImageView(context);
+                openFragmentImageView.setAnimation(R.raw.fragment, 36, 36);
+                openFragmentButton.addView(openFragmentImageView, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 2, 0));
+
+                openFragmentButtonText = new TextView(context);
+                openFragmentButtonText.setText(getString(R.string.OpenFragment));
+                openFragmentButtonText.setTextColor(Color.WHITE);""",
+            """                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));
+                openFragmentButton.setOnClickListener(v -> {
+                    try {
+                        getContext().startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                });
+                errorViewSwitcher.addView(openFragmentButton, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 52));
+
+                openFragmentImageView = new RLottieImageView(context);
+                openFragmentImageView.setAnimation(R.raw.fragment, 36, 36);
+                openFragmentButton.addView(openFragmentImageView, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 2, 0));
+
+                openFragmentButtonText = new TextView(context);
+                openFragmentButtonText.setText(getString(R.string.OpenFragment));
+                openFragmentButtonText.setTextColor(Color.WHITE);""",
         ],
         """                ColgramAeroStyler.Palette colgramFragPal = ColgramAeroStyler.Palette.resolve();
-                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramFragPal.accentPrimary, colgramFragPal.accentSecondary));""",
-        "LoginActivity openFragmentButton Colgram palette",
+                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramFragPal.accentPrimary, colgramFragPal.accentSecondary));
+                openFragmentButton.setOnClickListener(v -> {
+                    try {
+                        getContext().startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                });
+                errorViewSwitcher.addView(openFragmentButton, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 52));
+
+                openFragmentImageView = new RLottieImageView(context);
+                openFragmentImageView.setAnimation(R.raw.fragment, 36, 36);
+                openFragmentButton.addView(openFragmentImageView, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 2, 0));
+
+                openFragmentButtonText = new TextView(context);
+                openFragmentButtonText.setText(getString(R.string.OpenFragment));
+                openFragmentButtonText.setTextColor(colgramFragPal.onAccentPrimary);""",
+        "LoginActivity openFragmentButton Colgram palette + contrast ink",
         eol_patch_fn=eol_patch_fn,
-        marker="colgramFragPal.accentPrimary",
+        marker="openFragmentButtonText.setTextColor(colgramFragPal.onAccentPrimary);",
     )
     _patch_eol_variants(
         login_act,
         [
-            """            if (currentType != AUTH_TYPE_FRAGMENT_SMS) {
-                problemText.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
-            }
-            wrongCode.setTextColor(Theme.getColor(Theme.key_text_RedBold));"""
-        ],
-        """            if (openFragmentButton != null) {
+            """            if (openFragmentButton != null) {
                 ColgramAeroStyler.Palette colgramSmsPal = ColgramAeroStyler.Palette.resolve();
                 openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramSmsPal.accentPrimary, colgramSmsPal.accentSecondary));
             }
@@ -438,20 +483,51 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
                 problemText.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
             }
             wrongCode.setTextColor(Theme.getColor(Theme.key_text_RedBold));""",
-        "LoginActivitySmsView.updateColors refresh openFragmentButton",
+            """            if (currentType != AUTH_TYPE_FRAGMENT_SMS) {
+                problemText.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
+            }
+            wrongCode.setTextColor(Theme.getColor(Theme.key_text_RedBold));""",
+        ],
+        """            if (openFragmentButton != null) {
+                ColgramAeroStyler.Palette colgramSmsPal = ColgramAeroStyler.Palette.resolve();
+                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramSmsPal.accentPrimary, colgramSmsPal.accentSecondary));
+                if (openFragmentButtonText != null) {
+                    openFragmentButtonText.setTextColor(colgramSmsPal.onAccentPrimary);
+                }
+            }
+            if (currentType != AUTH_TYPE_FRAGMENT_SMS) {
+                problemText.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
+            }
+            wrongCode.setTextColor(Theme.getColor(Theme.key_text_RedBold));""",
+        "LoginActivitySmsView.updateColors refresh openFragmentButton + contrast ink",
         eol_patch_fn=eol_patch_fn,
-        marker="colgramSmsPal.accentPrimary",
+        marker="openFragmentButtonText.setTextColor(colgramSmsPal.onAccentPrimary);",
     )
     _patch_eol_variants(
         login_act,
         [
-            """            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));"""
+            """            resetAccountButton.setPadding(AndroidUtilities.dp(34), 0, AndroidUtilities.dp(34), 0);
+            resetAccountButton.setTextColor(Color.WHITE);"""
+        ],
+        """            resetAccountButton.setPadding(AndroidUtilities.dp(34), 0, AndroidUtilities.dp(34), 0);
+            resetAccountButton.setTextColor(ColgramAeroStyler.Palette.resolve().onAccentPrimary);""",
+        "LoginActivity resetAccountButton initial contrast ink",
+        eol_patch_fn=eol_patch_fn,
+        marker="resetAccountButton.setTextColor(ColgramAeroStyler.Palette.resolve().onAccentPrimary);",
+    )
+    _patch_eol_variants(
+        login_act,
+        [
+            """            ColgramAeroStyler.Palette colgramResetPal = ColgramAeroStyler.Palette.resolve();
+            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramResetPal.accentPrimary, colgramResetPal.accentSecondary));""",
+            """            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));""",
         ],
         """            ColgramAeroStyler.Palette colgramResetPal = ColgramAeroStyler.Palette.resolve();
-            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramResetPal.accentPrimary, colgramResetPal.accentSecondary));""",
-        "LoginActivity resetAccountButton Colgram palette",
+            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramResetPal.accentPrimary, colgramResetPal.accentSecondary));
+            resetAccountButton.setTextColor(colgramResetPal.onAccentPrimary);""",
+        "LoginActivity resetAccountButton Colgram palette + contrast ink",
         eol_patch_fn=eol_patch_fn,
-        marker="colgramResetPal.accentPrimary",
+        marker="resetAccountButton.setTextColor(colgramResetPal.onAccentPrimary);",
     )
 
 

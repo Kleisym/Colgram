@@ -1,6 +1,8 @@
 package org.colgram.core;
 
 import java.text.Normalizer;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -47,7 +49,7 @@ public final class ColgramNotificationFilter {
     private static final Pattern JOIN_CTA = p("\\b(?:присоединяй(?:ся|тесь)|заход(?:и|ите)|вступ(?:ай|айте)|залета(?:й|те))\\b");
     private static final Pattern DESTINATION = p("(?:t\\.me|telegram\\.me)/([a-z0-9_+/-]+)");
 
-    private static final Set<String> SUPPORTED_PACKAGES = Set.of(
+    private static final Set<String> SUPPORTED_PACKAGES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "org.colgram.messenger.web",
             "org.colgram.messenger",
             "org.colgram.messenger.beta",
@@ -58,7 +60,7 @@ public final class ColgramNotificationFilter {
             "org.thunderdog.challegram",
             "com.radolyn.ayugram",
             "com.exteragram.messenger"
-    );
+    )));
 
     private ColgramNotificationFilter() {}
 

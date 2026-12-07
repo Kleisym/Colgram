@@ -698,7 +698,7 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
         self.assertIn("ColgramDesignConfig.isMenuEffectsEnabled()", shimmer_fn)
 
         # --- Bug D2: adaptive / multi-line CTA buttons & collision-free 360dp-412dp rows ---
-        cta_fn = _extract_method(uikit, "public static TextView makeCtaButton(")
+        cta_fn = _extract_method(uikit, "public static TextView makeCtaButton(Context ctx, ColgramAeroStyler.Palette pal,")
         self.assertIn("btn.setMaxLines(2);", cta_fn)
         self.assertNotIn("btn.setMaxLines(1);", cta_fn)
         self.assertIn("btn.setLineSpacing(0f, 1.05f);", cta_fn)
@@ -758,7 +758,7 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
         self.assertIn("tv.setMaxLines(2);", chip_fn)
 
         csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
-        self.assertIn("checkCell.setColgramWrapTitle(false);", csa)
+        self.assertIn("checkCell.setColgramWrapTitle(true);", csa)
         self.assertIn("menuEffectsRow", csa)
         self.assertIn('"Эффекты и волны в меню"', csa)
         self.assertIn(

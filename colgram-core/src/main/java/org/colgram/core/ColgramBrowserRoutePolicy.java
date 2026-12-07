@@ -90,4 +90,44 @@ public final class ColgramBrowserRoutePolicy {
                 return new Decision(Mode.CURRENT, null, 0, true, false, null);
         }
     }
+
+    /**
+     * True when the route carries traffic via a live system VPN TUN (WARP or subscription VPN),
+     * meaning {@code proxyRule == null} is expected and WebView ProxyController override should be cleared.
+     */
+    public static boolean usesSystemTunnel(Decision decision) {
+        return decision != null
+                && (decision.mode == Mode.WARP || decision.mode == Mode.VPN)
+                && decision.tunnelUp;
+    }
+
+    /**
+     * Fail-closed route admission check for both WebView ProxyController gating and {@code openConnection}.
+     * <ul>
+     *   <li>{@link Mode#WARP} / {@link Mode#VPN}: allowed iff {@code tunnelUp == true}; fails closed when down.</li>
+     *   <li>{@link Mode#SOCKS5}: allowed iff {@code tunnelUp && proxyRule != null}.</li>
+     *   <li>{@link Mode#LOCAL_DPI}: disallowed under Max Anonymity (exits from user ISP IP); under strict proxy
+     *       requires {@code tunnelUp && proxyRule != null}.</li>
+     *   <li>{@link Mode#CURRENT}: disallowed under Max Anonymity unless an external VPN is up.</li>
+     * </ul>
+     */
+    public static boolean isRouteAllowed(Decision decision, boolean strictProxySecurity, boolean maxAnonymity) {
+        if (decision == null) return false;
+        if (decision.mode == Mode.WARP || decision.mode == Mode.VPN) {
+            return decision.tunnelUp;
+        }
+        if (decision.mode == Mode.SOCKS5) {
+            return decision.tunnelUp && decision.proxyRule != null && !decision.proxyRule.isEmpty();
+        }
+        if (decision.mode == Mode.LOCAL_DPI) {
+            if (maxAnonymity) {
+                return false;
+            }
+            if (strictProxySecurity) {
+                return decision.tunnelUp && decision.proxyRule != null && !decision.proxyRule.isEmpty();
+            }
+            return true;
+        }
+        return !maxAnonymity;
+    }
 }

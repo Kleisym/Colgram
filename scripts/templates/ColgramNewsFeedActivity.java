@@ -1193,19 +1193,14 @@ public class ColgramNewsFeedActivity extends BaseFragment
     @Override
     public ArrayList<ThemeDescription> getThemeDescriptions() {
         ArrayList<ThemeDescription> list = new ArrayList<>();
-        ThemeDescription.ThemeDescriptionDelegate delegate = this::applyThemeToChrome;
+        ThemeDescription.ThemeDescriptionDelegate delegate = () -> {
+            applyThemeToChrome();
+            ColgramMenuChrome.styleActionBar(actionBar);
+        };
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, delegate, Theme.key_windowBackgroundGray));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_actionBarDefault));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultIcon));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultTitle));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_SELECTORCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultSelector));
+                null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
-                null, null, null, null, Theme.key_listSelector));
+                null, null, null, delegate, Theme.key_listSelector));
         return list;
     }
 }

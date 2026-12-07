@@ -891,12 +891,8 @@ public class ColgramBotSync {
         for (java.net.Proxy rung : withBestRungRetry(rungs)) {
             HttpURLConnection conn = null;
             try {
-                conn = rung == null || java.net.Proxy.NO_PROXY.equals(rung)
-                        ? (HttpURLConnection) url.openConnection()
-                        : (HttpURLConnection) url.openConnection(rung);
+                conn = openVia(url, rung, readTimeoutMs, connectTimeoutMs);
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(connectTimeoutMs);
-                conn.setReadTimeout(readTimeoutMs);
                 conn.connect();
                 lastWorkingBotRung = rung == null ? java.net.Proxy.NO_PROXY : rung;
                 lastWorkingBotRungAtMs = System.currentTimeMillis();
@@ -968,10 +964,32 @@ public class ColgramBotSync {
      *   5. a relay - the applied proxy first, then the harvested pool. Last, because it is
      *      someone else's machine, and on this network no public relay answers at all.
      */
+    private static boolean isLoopbackProxy(java.net.Proxy p) {
+        if (p == null || p.type() == java.net.Proxy.Type.DIRECT) return false;
+        if (p.address() instanceof java.net.InetSocketAddress) {
+            return ColgramDohResolver.isLoopbackHost(((java.net.InetSocketAddress) p.address()).getHostString());
+        }
+        return false;
+    }
+
     static java.util.List<java.net.Proxy> transportLadder(String host, int port) {
         java.util.List<java.net.Proxy> rungs = new java.util.ArrayList<>();
         java.net.Proxy cached = lastWorkingBotRung;
-        boolean strictOrMaxAnon = ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled();
+        boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+        boolean externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
+        if (maxAnon) {
+            // Under Max Anonymity, never route Bot API through local DPI (127.0.0.1), direct
+            // ColgramEndpoints.frontProxy(), or bare NO_PROXY unless an external VPN is active.
+            java.net.Proxy safeSocks = ColgramHttp.pickSafeBotApiProxy();
+            if (safeSocks != null && !isLoopbackProxy(safeSocks)) {
+                addRung(rungs, safeSocks);
+            }
+            if (externalVpn) {
+                addRung(rungs, java.net.Proxy.NO_PROXY);
+            }
+            return rungs;
+        }
+        boolean strictOrMaxAnon = ColgramConfig.isStrictProxySecurityEnabled();
         boolean preferProxyFirst = strictOrMaxAnon || ColgramDpiBypass.isBound()
                 || ColgramProxyManager.hasActiveRouteForUi();
         boolean cachedFresh = cached != null
@@ -990,7 +1008,7 @@ public class ColgramBotSync {
             if (front != null && ColgramEndpoints.select(host, port) != null) {
                 addRung(rungs, front);
             }
-            if (!ColgramConfig.isMaxAnonymityEnabled() && colgramShouldTryDirect()) {
+            if (colgramShouldTryDirect()) {
                 int ipv4Port = colgramIpv4ProxyPort();
                 if (ipv4Port > 0) {
                     addRung(rungs, new java.net.Proxy(java.net.Proxy.Type.HTTP,
@@ -1030,9 +1048,35 @@ public class ColgramBotSync {
     /** Build a connection for one rung of the ladder. Does not dial - the caller decides. */
     private static HttpURLConnection openVia(URL url, java.net.Proxy rung, int readTimeoutMs,
                                              int connectTimeoutMs) throws Exception {
-        HttpURLConnection conn = rung == null || java.net.Proxy.NO_PROXY.equals(rung)
-                ? (HttpURLConnection) url.openConnection()
-                : (HttpURLConnection) url.openConnection(rung);
+        boolean isDirect = rung == null || java.net.Proxy.NO_PROXY.equals(rung);
+        if (ColgramConfig.isMaxAnonymityEnabled()) {
+            boolean externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
+            if ((isDirect || isLoopbackProxy(rung)) && !externalVpn) {
+                throw new java.io.IOException("Blocked direct Bot API call under max-anonymity policy");
+            }
+        }
+        HttpURLConnection conn;
+        if (isDirect) {
+            java.net.InetAddress pinned = null;
+            try {
+                pinned = ColgramDohResolver.resolveOrNull(url.getHost());
+            } catch (Throwable ignored) {}
+            conn = ColgramDohResolver.openProtectedHttpConnection(
+                    url, java.net.Proxy.NO_PROXY, pinned, connectTimeoutMs, readTimeoutMs);
+            if ("https".equalsIgnoreCase(url.getProtocol()) && pinned != null
+                    && conn instanceof javax.net.ssl.HttpsURLConnection) {
+                conn = ColgramPinnedConnection.create(
+                        (javax.net.ssl.HttpsURLConnection) conn, url, pinned, java.net.Proxy.NO_PROXY);
+            }
+        } else {
+            conn = (HttpURLConnection) url.openConnection(rung);
+            if ("https".equalsIgnoreCase(url.getProtocol())
+                    && rung.type() == java.net.Proxy.Type.SOCKS
+                    && conn instanceof javax.net.ssl.HttpsURLConnection) {
+                conn = ColgramPinnedConnection.create(
+                        (javax.net.ssl.HttpsURLConnection) conn, url, null, rung);
+            }
+        }
         conn.setConnectTimeout(connectTimeoutMs);
         conn.setReadTimeout(readTimeoutMs);
         return conn;
@@ -1289,10 +1333,10 @@ public class ColgramBotSync {
             if (result == null) return false;
             String url = result.optString("url", "");
             int pending = result.optInt("pending_update_count", 0);
-            Log.i(TAG, "getWebhookInfo: url=" + (url.isEmpty() ? "(none)" : url) + " pending=" + pending);
+            Log.i(TAG, "getWebhookInfo: hasUrl=" + !url.isEmpty() + " pending=" + pending);
             return !url.isEmpty();
         } catch (Throwable t) {
-            Log.w(TAG, "getWebhookInfo failed: " + t.getMessage());
+            Log.w(TAG, "getWebhookInfo failed: " + ColgramSessionHygiene.redactBotToken(String.valueOf(t.getMessage())));
             return false;
         } finally {
             if (conn != null) {

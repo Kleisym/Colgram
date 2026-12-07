@@ -3,8 +3,18 @@
 
 def patch_call_helper(source):
     marker = "COLGRAM_PRIVATE_CALL_ROUTE_PREFLIGHT"
-    if marker in source:
+    group_marker = "COLGRAM_GROUP_CALL_ROUTE_PREFLIGHT"
+    if group_marker in source:
         return source
+    if marker in source:
+        legacy_cond = "\t\tif (user != null) {\n\t\t\t// COLGRAM_PRIVATE_CALL_ROUTE_PREFLIGHT"
+        upgraded_cond = "\t\tif (user != null || chat != null) {\n\t\t\t// COLGRAM_PRIVATE_CALL_ROUTE_PREFLIGHT\n\t\t\t// COLGRAM_GROUP_CALL_ROUTE_PREFLIGHT"
+        if source.count(legacy_cond) == 1:
+            return source.replace(legacy_cond, upgraded_cond, 1)
+        legacy_cond_crlf = legacy_cond.replace("\n", "\r\n")
+        if source.count(legacy_cond_crlf) == 1:
+            return source.replace(legacy_cond_crlf, upgraded_cond.replace("\n", "\r\n"), 1)
+        raise ValueError("Private-call preflight upgrade anchor did not match")
     start = source.index("\t\tif (ConnectionsManager.getInstance(UserConfig.selectedAccount).getConnectionState()")
     end = source.index("\n\t\tif (Build.VERSION.SDK_INT >= 23)", start)
     offline = source[start:end]
@@ -19,8 +29,9 @@ def patch_call_helper(source):
 		}'''
     replacement = '''		final int account = accountInstance == null ? UserConfig.selectedAccount : accountInstance.getCurrentAccount();
 		intent.putExtra("account", account);
-		if (user != null) {
+		if (user != null || chat != null) {
 			// COLGRAM_PRIVATE_CALL_ROUTE_PREFLIGHT
+			// COLGRAM_GROUP_CALL_ROUTE_PREFLIGHT
 			org.telegram.ui.ColgramCallRoutes.prepare(activity, (mode, ticket) -> {
 				if (mode == org.colgram.core.ColgramCallRoutePolicy.Mode.CURRENT
 						&& ConnectionsManager.getInstance(account).getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
@@ -74,24 +85,28 @@ def patch_call_activity_result(source):
 
 def patch_private_call_service(source):
     marker = "// COLGRAM_PRIVATE_CALL_ROUTE_SERVICE"
-    if marker in source:
-        return source
-    # Remove the old Java-only SOCKS argument: some pinned modern native
-    # implementations store that pointer but never route the media through it.
-    if "private Instance.Proxy colgramCallProxy()" in source:
-        begin = source.index("    private Instance.Proxy colgramCallProxy()")
-        end = source.index("\n    }", begin) + len("\n    }")
-        source = source[:begin] + source[end:]
-        source = source.replace("endpoints, colgramCallProxy(), getNetworkType()", "endpoints, null, getNetworkType()", 1)
+    group_watch_marker = "// COLGRAM_GROUP_CALL_ROUTE_WATCH"
+    eol = "\r\n" if "\r\n" in source else "\n"
 
     def replace(anchor, update):
         nonlocal source
-        if source.count(anchor) != 1:
+        a = anchor.replace("\n", eol)
+        u = update.replace("\n", eol)
+        if source.count(a) != 1:
             raise ValueError("Pinned call service anchor did not match: " + anchor)
-        source = source.replace(anchor, update, 1)
+        source = source.replace(a, u, 1)
 
-    anchor = "\t\tlong userID = intent.getLongExtra(\"user_id\", 0);"
-    replace(anchor, anchor + '''
+    if marker not in source:
+        # Remove the old Java-only SOCKS argument: some pinned modern native
+        # implementations store that pointer but never route the media through it.
+        if "private Instance.Proxy colgramCallProxy()" in source:
+            begin = source.index("    private Instance.Proxy colgramCallProxy()")
+            end = source.index(eol + "    }", begin) + len(eol + "    }")
+            source = source[:begin] + source[end:]
+            source = source.replace("endpoints, colgramCallProxy(), getNetworkType()", "endpoints, null, getNetworkType()", 1)
+
+        anchor = "\t\tlong userID = intent.getLongExtra(\"user_id\", 0);"
+        replace(anchor, anchor + '''
 		if (userID != 0) {
 			colgramRouteTicket = intent.getLongExtra(org.telegram.ui.ColgramCallRoutes.EXTRA_TICKET, 0L);
 			String chosen = intent.getStringExtra(org.telegram.ui.ColgramCallRoutes.EXTRA_MODE);
@@ -102,8 +117,8 @@ def patch_private_call_service(source):
 				return START_NOT_STICKY;
 			}
 		}''')
-    anchor = "\tprivate void initiateActualEncryptedCall() {"
-    replace(anchor, anchor + '''
+        anchor = "\tprivate void initiateActualEncryptedCall() {"
+        replace(anchor, anchor + '''
 		if (!colgramRequirePrivateCallRoute()) {
 			callFailed();
 			return;
@@ -112,8 +127,8 @@ def patch_private_call_service(source):
 		colgramCancelRouteWatch = org.telegram.ui.ColgramCallRoutes.watch(this, colgramPrivateCallRoute, () -> {
 			if (sharedInstance == this && !colgramRequirePrivateCallRoute()) callFailed();
 		});''')
-    anchor = "\tpublic void acceptIncomingCall() {"
-    replace(anchor, '''	public void acceptIncomingCall() {
+        anchor = "\tpublic void acceptIncomingCall() {"
+        replace(anchor, '''	public void acceptIncomingCall() {
 		if (user == null) {
 			colgramAcceptIncomingCall();
 			return;
@@ -138,13 +153,13 @@ def patch_private_call_service(source):
 	}
 
 	private void colgramAcceptIncomingCall() {''')
-    anchor = "\tpublic void onDestroy() {"
-    replace(anchor, anchor + '''
+        anchor = "\tpublic void onDestroy() {"
+        replace(anchor, anchor + '''
 		if (colgramCancelRouteWatch != null) colgramCancelRouteWatch.run();
 		org.telegram.ui.ColgramCallRoutes.release(colgramRouteTicket);
 		colgramRouteTicket = 0L;''')
-    close = source.rfind("}")
-    return source[:close] + f'''
+        close = source.rfind("}")
+        source = source[:close] + (f'''
     {marker}
     private long colgramRouteTicket;
     private Runnable colgramCancelRouteWatch;
@@ -159,4 +174,35 @@ def patch_private_call_service(source):
         org.telegram.ui.ColgramCallRoutes.reportFailure(this, verdict.failure);
         return false;
     }}
-''' + source[close:]
+'''.replace("\n", eol)) + source[close:]
+
+    if "if (userID == 0 && (chatID != 0 || intent.hasExtra(\"joinConference\")))" not in source:
+        chat_anchor = "\t\tlong chatID = intent.getLongExtra(\"chat_id\", 0);"
+        replace(chat_anchor, chat_anchor + '''
+		if (userID == 0 && (chatID != 0 || intent.hasExtra("joinConference"))) {
+			colgramRouteTicket = intent.getLongExtra(org.telegram.ui.ColgramCallRoutes.EXTRA_TICKET, 0L);
+			String chosen = intent.getStringExtra(org.telegram.ui.ColgramCallRoutes.EXTRA_MODE);
+			colgramPrivateCallRoute = chosen == null ? org.telegram.ui.ColgramCallRoutes.mode()
+					: org.colgram.core.ColgramCallRoutePolicy.fromPreference(chosen);
+			if (!colgramRequirePrivateCallRoute()) {
+				stopSelf();
+				return START_NOT_STICKY;
+			}
+		}''')
+
+    if group_watch_marker not in source:
+        group_anchor = "\tprivate void createGroupInstance(int type, boolean switchAccount, boolean isFirst) {"
+        replace(group_anchor, group_anchor + f'''
+		{group_watch_marker}
+		if (!colgramRequirePrivateCallRoute()) {{
+			hangUp();
+			return;
+		}}
+		if (colgramCancelRouteWatch != null) colgramCancelRouteWatch.run();
+		colgramCancelRouteWatch = org.telegram.ui.ColgramCallRoutes.watch(this, colgramPrivateCallRoute, () -> {{
+			if (sharedInstance == this && !colgramRequirePrivateCallRoute()) {{
+				hangUp();
+			}}
+		}});''')
+
+    return source

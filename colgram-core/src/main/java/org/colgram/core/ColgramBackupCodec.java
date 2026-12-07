@@ -565,7 +565,7 @@ public final class ColgramBackupCodec {
         raw[6] = (byte) (port & 0xFF);
         System.arraycopy(info.authKeyPerm, 0, raw, 7, 256);
         try {
-            return "1" + java.util.Base64.getUrlEncoder().encodeToString(raw);
+            return "1" + ColgramBase64.encodeUrl(raw);
         } finally {
             ColgramCryptoVault.zeroize(raw);
         }
@@ -586,7 +586,7 @@ public final class ColgramBackupCodec {
         }
         byte[] raw;
         try {
-            raw = java.util.Base64.getDecoder().decode(b64);
+            raw = ColgramBase64.decode(b64);
         } catch (IllegalArgumentException e) {
             return null;
         }
@@ -750,7 +750,7 @@ public final class ColgramBackupCodec {
         if (!ph.isEmpty()) tlUser.writeString(ph);
         if (isBot) tlUser.writeInt32(0); // bot_info_version
 
-        String userB64 = java.util.Base64.getEncoder().encodeToString(tlUser.toByteArray());
+        String userB64 = ColgramBase64.encodeToString(tlUser.toByteArray());
         int loginTimeSec = (int) (System.currentTimeMillis() / 1000L);
         StringBuilder xml = new StringBuilder(512);
         xml.append("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n");

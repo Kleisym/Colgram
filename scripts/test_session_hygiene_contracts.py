@@ -193,15 +193,31 @@ class SessionHygieneContractsTest(unittest.TestCase):
             cFingerprint = "";
             timezoneOffset = 0;
         }"""
+            cg28_patched_block = """        regId = org.colgram.core.ColgramSessionHygiene.sanitizeDeviceToken(regId);
+        systemVersion = org.colgram.core.ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
+        appVersion = org.colgram.core.ColgramSessionHygiene.stripColgramVersionPreservingBuild(appVersion);
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            packageId = "org.telegram.messenger";
+            installer = "";
+            regId = "";
+            cFingerprint = "";
+            timezoneOffset = 0;
+        } else if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
+            if (!installer.isEmpty() && !installer.startsWith("com.android.")) {
+                installer = "";
+            }
+        }"""
             zero10_block = """        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
             installer = "com.android.vending";
         }"""
-            if legacy_block in cm_raw:
+            if cg28_patched_block in cm_raw:
+                cm_path.write_text(cm_raw.replace(cg28_patched_block, zero10_block, 1), encoding="utf-8", newline="\n")
+            elif legacy_block in cm_raw:
                 cm_path.write_text(cm_raw.replace(legacy_block, zero10_block, 1), encoding="utf-8", newline="\n")
             elif already_patched_block in cm_raw:
                 cm_path.write_text(cm_raw.replace(already_patched_block, zero10_block, 1), encoding="utf-8", newline="\n")
             else:
-                self.fail("Neither legacy_block nor already_patched_block found in ConnectionsManager.java")
+                self.fail("Neither cg28_patched_block, legacy_block nor already_patched_block found in ConnectionsManager.java")
 
             old_id = os.environ.get("COLGRAM_API_ID")
             old_hash = os.environ.get("COLGRAM_API_HASH")

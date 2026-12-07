@@ -22,6 +22,8 @@ class CallRoutePatchesTest(unittest.TestCase):
 
     def test_outgoing_prepares_the_route_before_service_and_checks_account(self):
         for value in self.apply("ui/Components/voip/VoIPHelper.java", patch_call_helper):
+            self.assertIn("if (user != null || chat != null)", value)
+            self.assertIn("// COLGRAM_GROUP_CALL_ROUTE_PREFLIGHT", value)
             block = value.split("// COLGRAM_PRIVATE_CALL_ROUTE_PREFLIGHT", 1)[1]
             self.assertLess(block.index("ColgramCallRoutes.prepare"), block.index("activity.startService(intent)"))
             self.assertIn("ColgramCallRoutes.EXTRA_TICKET", block)
@@ -39,6 +41,9 @@ class CallRoutePatchesTest(unittest.TestCase):
             self.assertNotIn("colgramCallProxy()", value)
             media = value.split("private void initiateActualEncryptedCall()", 1)[1]
             self.assertLess(media.index("!colgramRequirePrivateCallRoute()"), media.index("Instance.makeInstance("))
+            group = value.split("private void createGroupInstance(int type, boolean switchAccount, boolean isFirst) {", 1)[1][:900]
+            self.assertIn("// COLGRAM_GROUP_CALL_ROUTE_WATCH", group)
+            self.assertIn("hangUp();", group)
 
     def test_picker_persists_mode_without_starting_tunnel(self):
         ui = (ROOT / "scripts/templates/ColgramCallRoutes.java").read_text(encoding="utf-8")

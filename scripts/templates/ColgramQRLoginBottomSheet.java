@@ -137,7 +137,7 @@ public class ColgramQRLoginBottomSheet {
         final LinearLayout container = new LinearLayout(context);
         container.setOrientation(LinearLayout.VERTICAL);
         container.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(14), AndroidUtilities.dp(24),
-                AndroidUtilities.dp(22) + AndroidUtilities.navigationBarHeight);
+                AndroidUtilities.dp(22));
 
         // Drag handle
         View pill = new View(context);
@@ -220,53 +220,22 @@ public class ColgramQRLoginBottomSheet {
         countdownView.setGravity(Gravity.CENTER_HORIZONTAL);
         container.addView(countdownView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
 
-        // Action buttons row: "Проверить сейчас" + explicit "Обновить QR"
-        final LinearLayout actionsRow = new LinearLayout(context);
-        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionsRow.setGravity(Gravity.CENTER);
-
-        final LinearLayout checkBtn = new LinearLayout(context);
-        checkBtn.setOrientation(LinearLayout.HORIZONTAL);
-        checkBtn.setGravity(Gravity.CENTER);
-        checkBtn.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(9), AndroidUtilities.dp(12), AndroidUtilities.dp(9));
-        ColgramMenuChrome.attachTactileFeedback(checkBtn, 20,
+        // Action buttons row: "Проверить сейчас" + explicit "Обновить QR" (adaptive horizontal / vertical)
+        final TextView checkBtn = ColgramUiKit.makeCtaButton(
+                context, pal,
+                isRu ? "Проверить сейчас" : "Check now",
                 (accentColor & 0x00FFFFFF) | 0x1A000000,
-                (accentColor & 0x00FFFFFF) | 0x55000000,
-                (accentColor & 0x00FFFFFF) | 0x33000000);
-        ImageView checkIcon = new ImageView(context);
-        checkIcon.setImageResource(R.drawable.msg_check_s);
-        checkIcon.setColorFilter(accentColor, PorterDuff.Mode.SRC_IN);
-        checkIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        checkBtn.addView(checkIcon, LayoutHelper.createLinear(16, 16, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
-        final TextView checkLabel = new TextView(context);
-        checkLabel.setText(isRu ? "Проверить сейчас" : "Check now");
-        checkLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
-        checkLabel.setTypeface(AndroidUtilities.bold());
-        checkLabel.setTextColor(accentColor);
-        checkLabel.setSingleLine(true);
-        checkBtn.addView(checkLabel, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
-        actionsRow.addView(checkBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.15f, 0, 0, 8, 0));
-
-        final LinearLayout refreshBtn = new LinearLayout(context);
-        refreshBtn.setOrientation(LinearLayout.HORIZONTAL);
-        refreshBtn.setGravity(Gravity.CENTER);
-        refreshBtn.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(9), AndroidUtilities.dp(12), AndroidUtilities.dp(9));
-        ColgramMenuChrome.attachTactileFeedback(refreshBtn, 20,
-                pal.chipSurface, pal.borderSubtle, pal.dark ? 0x26FFFFFF : 0x180F172A);
-        ImageView refreshIcon = new ImageView(context);
-        refreshIcon.setImageResource(R.drawable.msg_retry);
-        refreshIcon.setColorFilter(pal.textPrimary, PorterDuff.Mode.SRC_IN);
-        refreshIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        refreshBtn.addView(refreshIcon, LayoutHelper.createLinear(16, 16, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
-        final TextView refreshLabel = new TextView(context);
-        refreshLabel.setText(isRu ? "Обновить QR" : "Refresh QR");
-        refreshLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
-        refreshLabel.setTypeface(AndroidUtilities.bold());
-        refreshLabel.setTextColor(pal.textPrimary);
-        refreshLabel.setSingleLine(true);
-        refreshBtn.addView(refreshLabel, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
-        actionsRow.addView(refreshBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
-
+                accentColor,
+                true,
+                (accentColor & 0x00FFFFFF) | 0x55000000);
+        final TextView refreshBtn = ColgramUiKit.makeCtaButton(
+                context, pal,
+                isRu ? "Обновить QR" : "Refresh QR",
+                pal.chipSurface,
+                pal.textPrimary,
+                true,
+                pal.borderSubtle);
+        final LinearLayout actionsRow = ColgramUiKit.buildAdaptiveActionButtons(context, refreshBtn, checkBtn, 1f, 1.15f);
         container.addView(actionsRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
 
         // Cancel button

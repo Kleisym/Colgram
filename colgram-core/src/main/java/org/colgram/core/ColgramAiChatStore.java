@@ -122,6 +122,29 @@ public final class ColgramAiChatStore {
         }
     }
 
+    /** Pre-warms chat history store on the background I/O executor without blocking the UI thread. */
+    public static void initAsync(android.content.Context context) {
+        if (context == null) return;
+        final File dir;
+        try {
+            android.content.Context app = context.getApplicationContext();
+            dir = (app != null ? app : context).getFilesDir();
+        } catch (Throwable ignored) {
+            return;
+        }
+        initAsync(dir);
+    }
+
+    /** Pre-warms chat history store from {@code baseFilesDir} on the background I/O executor. */
+    public static void initAsync(final File baseFilesDir) {
+        if (baseFilesDir == null) return;
+        SAVE_EXEC.execute(() -> {
+            try {
+                init(baseFilesDir);
+            } catch (Throwable ignored) {}
+        });
+    }
+
     public static ChatSession getOrCreateActiveSession() {
         synchronized (LOCK) {
             for (ChatSession s : sessions) {

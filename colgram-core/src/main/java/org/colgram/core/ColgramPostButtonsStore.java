@@ -37,7 +37,9 @@ public final class ColgramPostButtonsStore {
     private static final String KEY_WRAPPED_IV = "wrapped_iv";
     private static final String KEY_FALLBACK_SALT = "fallback_salt";
     private static final String KEY_GLOBAL_BOT = "bot_record_global";
+    private static final String KEY_GLOBAL_BOT_SCOPED_PREFIX = "bot_record_global_u";
     private static final String KEY_CHANNEL_BOT_PREFIX = "bot_record_dialog_";
+    private static final String KEY_CHANNEL_BOT_SCOPED_PREFIX = "bot_record_dialog_u";
     private static final String KEY_SAVED_PRESETS = "saved_presets_v1";
 
     private static final Object VAULT_LOCK = new Object();
@@ -92,8 +94,28 @@ public final class ColgramPostButtonsStore {
         return "colgram_post_bot:global".getBytes(StandardCharsets.UTF_8);
     }
 
+    public static byte[] aadForGlobalBot(long userId) {
+        if (userId <= 0L) return aadForGlobalBot();
+        return ("colgram_post_bot:global:u" + userId).getBytes(StandardCharsets.UTF_8);
+    }
+
     public static byte[] aadForChannelBot(long dialogId) {
         return ("colgram_post_bot:dialog:" + dialogId).getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static byte[] aadForChannelBot(long userId, long dialogId) {
+        if (userId <= 0L) return aadForChannelBot(dialogId);
+        return ("colgram_post_bot:dialog:u" + userId + ":" + dialogId).getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static String globalBotKey(long userId) {
+        return userId > 0L ? (KEY_GLOBAL_BOT_SCOPED_PREFIX + userId) : KEY_GLOBAL_BOT;
+    }
+
+    public static String channelBotKey(long userId, long dialogId) {
+        return userId > 0L
+                ? (KEY_CHANNEL_BOT_SCOPED_PREFIX + userId + "_" + dialogId)
+                : (KEY_CHANNEL_BOT_PREFIX + dialogId);
     }
 
     public static String encodeBotRecordJson(BotRecord rec) {
@@ -173,9 +195,27 @@ public final class ColgramPostButtonsStore {
     // --- Android encrypted vault & preferences ---
 
     public static BotRecord getGlobalBot(Context context) {
+        return getGlobalBot(context, 0L, true);
+    }
+
+    public static BotRecord getGlobalBot(Context context, long userId) {
+        return getGlobalBot(context, userId, false);
+    }
+
+    public static BotRecord getGlobalBot(Context context, long userId, boolean allowLegacyFallback) {
         if (context == null) return null;
         try {
             SharedPreferences prefs = vaultPrefs(context);
+            if (userId > 0L) {
+                String scopedBlob = prefs.getString(globalBotKey(userId), null);
+                if (scopedBlob != null && !scopedBlob.isEmpty()) {
+                    byte[] key = getOrCreateMasterKey(context.getApplicationContext());
+                    return decryptBotRecord(key, scopedBlob, aadForGlobalBot(userId), false);
+                }
+                if (!allowLegacyFallback) {
+                    return null;
+                }
+            }
             String blob = prefs.getString(KEY_GLOBAL_BOT, null);
             if (blob == null || blob.isEmpty()) return null;
             byte[] key = getOrCreateMasterKey(context.getApplicationContext());
@@ -187,9 +227,27 @@ public final class ColgramPostButtonsStore {
     }
 
     public static BotRecord getChannelBot(Context context, long dialogId) {
+        return getChannelBot(context, 0L, dialogId, true);
+    }
+
+    public static BotRecord getChannelBot(Context context, long userId, long dialogId) {
+        return getChannelBot(context, userId, dialogId, false);
+    }
+
+    public static BotRecord getChannelBot(Context context, long userId, long dialogId, boolean allowLegacyFallback) {
         if (context == null || dialogId == 0L) return null;
         try {
             SharedPreferences prefs = vaultPrefs(context);
+            if (userId > 0L) {
+                String scopedBlob = prefs.getString(channelBotKey(userId, dialogId), null);
+                if (scopedBlob != null && !scopedBlob.isEmpty()) {
+                    byte[] key = getOrCreateMasterKey(context.getApplicationContext());
+                    return decryptBotRecord(key, scopedBlob, aadForChannelBot(userId, dialogId), true);
+                }
+                if (!allowLegacyFallback) {
+                    return null;
+                }
+            }
             String blob = prefs.getString(KEY_CHANNEL_BOT_PREFIX + dialogId, null);
             if (blob == null || blob.isEmpty()) return null;
             byte[] key = getOrCreateMasterKey(context.getApplicationContext());
@@ -201,28 +259,50 @@ public final class ColgramPostButtonsStore {
     }
 
     public static BotRecord resolveEffectiveBot(Context context, long dialogId) {
+        return resolveEffectiveBot(context, 0L, dialogId, true);
+    }
+
+    public static BotRecord resolveEffectiveBot(Context context, long userId, long dialogId) {
+        return resolveEffectiveBot(context, userId, dialogId, false);
+    }
+
+    public static BotRecord resolveEffectiveBot(Context context, long userId, long dialogId, boolean allowLegacyFallback) {
         if (context == null) return null;
         if (dialogId != 0L) {
-            BotRecord perChannel = getChannelBot(context, dialogId);
+            BotRecord perChannel = getChannelBot(context, userId, dialogId, allowLegacyFallback);
             if (perChannel != null && perChannel.hasValidToken()) {
                 return perChannel;
             }
         }
-        return getGlobalBot(context);
+        return getGlobalBot(context, userId, allowLegacyFallback);
     }
 
     public static boolean hasChannelOverride(Context context, long dialogId) {
+        return hasChannelOverride(context, 0L, dialogId);
+    }
+
+    public static boolean hasChannelOverride(Context context, long userId, long dialogId) {
         if (context == null || dialogId == 0L) return false;
-        String blob = vaultPrefs(context).getString(KEY_CHANNEL_BOT_PREFIX + dialogId, null);
+        SharedPreferences prefs = vaultPrefs(context);
+        if (userId > 0L) {
+            String scoped = prefs.getString(channelBotKey(userId, dialogId), null);
+            if (scoped != null && !scoped.isEmpty()) return true;
+            return false;
+        }
+        String blob = prefs.getString(KEY_CHANNEL_BOT_PREFIX + dialogId, null);
         return blob != null && !blob.isEmpty();
     }
 
     public static boolean saveGlobalBot(Context context, BotRecord record) {
+        return saveGlobalBot(context, 0L, record);
+    }
+
+    public static boolean saveGlobalBot(Context context, long userId, BotRecord record) {
         if (context == null || record == null || !record.hasValidToken()) return false;
         try {
             byte[] key = getOrCreateMasterKey(context.getApplicationContext());
-            String enc = encryptBotRecord(key, record.asChannelOverride(false), aadForGlobalBot());
-            vaultPrefs(context).edit().putString(KEY_GLOBAL_BOT, enc).apply();
+            String enc = encryptBotRecord(key, record.asChannelOverride(false), aadForGlobalBot(userId));
+            vaultPrefs(context).edit().putString(globalBotKey(userId), enc).apply();
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "saveGlobalBot failed: " + safeError(t));
@@ -231,11 +311,15 @@ public final class ColgramPostButtonsStore {
     }
 
     public static boolean saveChannelBot(Context context, long dialogId, BotRecord record) {
+        return saveChannelBot(context, 0L, dialogId, record);
+    }
+
+    public static boolean saveChannelBot(Context context, long userId, long dialogId, BotRecord record) {
         if (context == null || dialogId == 0L || record == null || !record.hasValidToken()) return false;
         try {
             byte[] key = getOrCreateMasterKey(context.getApplicationContext());
-            String enc = encryptBotRecord(key, record.asChannelOverride(true), aadForChannelBot(dialogId));
-            vaultPrefs(context).edit().putString(KEY_CHANNEL_BOT_PREFIX + dialogId, enc).apply();
+            String enc = encryptBotRecord(key, record.asChannelOverride(true), aadForChannelBot(userId, dialogId));
+            vaultPrefs(context).edit().putString(channelBotKey(userId, dialogId), enc).apply();
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "saveChannelBot failed: " + safeError(t));
@@ -244,13 +328,21 @@ public final class ColgramPostButtonsStore {
     }
 
     public static void clearGlobalBot(Context context) {
+        clearGlobalBot(context, 0L);
+    }
+
+    public static void clearGlobalBot(Context context, long userId) {
         if (context == null) return;
-        vaultPrefs(context).edit().remove(KEY_GLOBAL_BOT).apply();
+        vaultPrefs(context).edit().remove(globalBotKey(userId)).apply();
     }
 
     public static void clearChannelBot(Context context, long dialogId) {
+        clearChannelBot(context, 0L, dialogId);
+    }
+
+    public static void clearChannelBot(Context context, long userId, long dialogId) {
         if (context == null || dialogId == 0L) return;
-        vaultPrefs(context).edit().remove(KEY_CHANNEL_BOT_PREFIX + dialogId).apply();
+        vaultPrefs(context).edit().remove(channelBotKey(userId, dialogId)).apply();
     }
 
     // --- Non-secret presets storage ---
@@ -352,7 +444,7 @@ public final class ColgramPostButtonsStore {
                             .remove(KEY_WRAPPED_IV)
                             .remove(KEY_GLOBAL_BOT);
                     for (String k : prefs.getAll().keySet()) {
-                        if (k != null && k.startsWith(KEY_CHANNEL_BOT_PREFIX)) {
+                        if (k != null && (k.startsWith(KEY_CHANNEL_BOT_PREFIX) || k.startsWith(KEY_GLOBAL_BOT_SCOPED_PREFIX))) {
                             ed.remove(k);
                         }
                     }

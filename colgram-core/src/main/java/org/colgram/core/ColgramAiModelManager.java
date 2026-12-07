@@ -1280,17 +1280,26 @@ public final class ColgramAiModelManager {
         } catch (Throwable ignored) {
             // Host JVM unit tests without full native/Android stack stay direct
         }
-        boolean preferExternalProxy = active != null && active.type == 0 && !active.isLocalDpi();
+        boolean preferExternalProxy = active != null && active.type == 0
+                && !active.isLocalDpi() && !ColgramDohResolver.isLoopbackHost(active.address);
         boolean maxAnon = false;
+        boolean externalVpn = false;
         try {
             maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+            if (maxAnon) {
+                externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
+            }
         } catch (Throwable ignored) {}
         int[] order;
         if (maxAnon) {
-            if (!preferExternalProxy && !bypassBound) {
-                throw new IOException("Прямая загрузка заблокирована режимом максимальной анонимности");
+            // Local 127.0.0.1 DPI bypass exits from real ISP IP — require external SOCKS5 or active external VPN.
+            if (preferExternalProxy) {
+                order = new int[]{ROUTE_SOCKS5_DOMAIN};
+            } else if (externalVpn) {
+                order = new int[]{ROUTE_DIRECT_DOH};
+            } else {
+                throw new IOException("Прямая загрузка заблокирована режимом максимальной анонимности (требуется внешний SOCKS5 или VPN)");
             }
-            order = new int[]{ROUTE_SOCKS5_DOMAIN};
         } else if (preferExternalProxy) {
             order = new int[]{ROUTE_SOCKS5_DOMAIN, ROUTE_DIRECT_PLAIN, ROUTE_DIRECT_DOH};
         } else {
@@ -1375,10 +1384,15 @@ public final class ColgramAiModelManager {
                     socksPort = socksOverride.port;
                 } else {
                     ColgramProxyManager.ProxyItem relay = ColgramProxyManager.getCurrentActiveProxy();
-                    if (relay != null && relay.type == 0) {
+                    boolean maxAnon = false;
+                    try {
+                        maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+                    } catch (Throwable ignored) {}
+                    if (relay != null && relay.type == 0
+                            && (!maxAnon || (!relay.isLocalDpi() && !ColgramDohResolver.isLoopbackHost(relay.address)))) {
                         socksHost = relay.address;
                         socksPort = relay.port;
-                    } else if (ColgramDpiBypass.isBound()) {
+                    } else if (!maxAnon && ColgramDpiBypass.isBound()) {
                         socksHost = "127.0.0.1";
                         socksPort = ColgramDpiBypass.activePort();
                     } else {

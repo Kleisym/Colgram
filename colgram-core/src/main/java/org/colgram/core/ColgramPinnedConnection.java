@@ -171,21 +171,28 @@ final class ColgramPinnedConnection {
         int target = port > 0 ? port : url.getDefaultPort();
         Socket raw = proxy != null && proxy.type() == java.net.Proxy.Type.SOCKS
                 ? new Socket(proxy) : new Socket();
-        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-        if (sysVpn != null && !ColgramDohResolver.isLoopbackProxy(proxy) && !sysVpn.protect(raw)) {
-            try { raw.close(); } catch (IOException ignored) {}
-            throw new IOException("VPN socket protection failed");
+        boolean handoff = false;
+        try {
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null && !ColgramDohResolver.isLoopbackProxy(proxy) && !sysVpn.protect(raw)) {
+                throw new IOException("VPN socket protection failed");
+            }
+            InetSocketAddress remote = (proxy != null && proxy.type() == java.net.Proxy.Type.SOCKS)
+                    ? InetSocketAddress.createUnresolved(url.getHost(), target)
+                    : new InetSocketAddress(address, target);
+            raw.connect(remote, connectTimeoutMs);
+            raw.setSoTimeout(readTimeoutMs);
+            Socket wrapped = delegate.createSocket(raw, sniFor(url.getHost()), target, true);
+            if (wrapped instanceof javax.net.ssl.SSLSocket) {
+                ColgramDohResolver.hardenTlsSocket((javax.net.ssl.SSLSocket) wrapped);
+            }
+            handoff = true;
+            return wrapped;
+        } finally {
+            if (!handoff) {
+                try { raw.close(); } catch (IOException ignored) {}
+            }
         }
-        InetSocketAddress remote = (proxy != null && proxy.type() == java.net.Proxy.Type.SOCKS)
-                ? InetSocketAddress.createUnresolved(url.getHost(), target)
-                : new InetSocketAddress(address, target);
-        raw.connect(remote, connectTimeoutMs);
-        raw.setSoTimeout(readTimeoutMs);
-        Socket wrapped = delegate.createSocket(raw, sniFor(url.getHost()), target, true);
-        if (wrapped instanceof javax.net.ssl.SSLSocket) {
-            ColgramDohResolver.hardenTlsSocket((javax.net.ssl.SSLSocket) wrapped);
-        }
-        return wrapped;
     }
 
     /**

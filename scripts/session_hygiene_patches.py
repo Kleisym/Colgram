@@ -5,11 +5,13 @@ import os
 import re
 
 
-def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str) -> None:
+def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str, superseded_marker: str = "") -> None:
     """Apply an idempotent EOL-normalized patch matching whichever anchor state the target file holds."""
     if os.path.exists(filepath):
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             norm = f.read().replace("\r\n", "\n")
+        if superseded_marker and superseded_marker.replace("\r\n", "\n") in norm:
+            return
         if replacement.replace("\r\n", "\n").strip() in norm:
             eol_patch_fn(filepath, replacement, replacement, desc)
             return
@@ -480,6 +482,7 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
         }
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
         "ConnectionsManager.java sanitize device token, app/system version, and omit fake installer in init",
+        superseded_marker='            installer = "";\n            regId = "";',
     )
 
     _patch_eol_variants(
@@ -503,6 +506,7 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
             native_setRegId(a, pushString);
         }""",
         "ConnectionsManager.java sanitize pushString in setRegId",
+        superseded_marker='if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {\n            pushString = "";',
     )
 
     if "colgramShouldDropFirewallRequest" in cm_norm:

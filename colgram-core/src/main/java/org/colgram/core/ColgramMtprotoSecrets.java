@@ -1,7 +1,6 @@
 package org.colgram.core;
 
 import java.net.URLDecoder;
-import java.util.Base64;
 
 /** Decodes the same hex and base64url MTProxy secrets accepted by native tgnet. */
 public final class ColgramMtprotoSecrets {
@@ -55,7 +54,7 @@ public final class ColgramMtprotoSecrets {
                 }
                 return bytes;
             }
-            return Base64.getUrlDecoder().decode(secret.replace('+', '-').replace('/', '_'));
+            return ColgramBase64.decodeUrl(secret.replace('+', '-').replace('/', '_'));
         } catch (Exception invalid) {
             return null;
         }

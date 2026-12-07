@@ -30,6 +30,17 @@ public final class ColgramChatExport {
         try {
             Class<?> ucClass = Class.forName("org.telegram.messenger.UserConfig");
             int acct = ucClass.getField("selectedAccount").getInt(null);
+            return exportDialog(acct, dialogId);
+        } catch (Throwable t) {
+            Log.w(TAG, "export failed: " + t.getMessage());
+            return null;
+        }
+    }
+
+    /** @return the exported file for the explicit account, or null when nothing could be exported. */
+    public static File exportDialog(int account, long dialogId) {
+        try {
+            int acct = account;
             Class<?> mcClass = Class.forName("org.telegram.messenger.MessagesController");
             Object mc = mcClass.getMethod("getInstance", int.class).invoke(null, acct);
             Object dialogMessage = mcClass.getField("dialogMessage").get(mc);

@@ -750,8 +750,11 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
     msg_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger")
     mc_path = os.path.join(msg_dir, "MessagesController.java")
     ms_path = os.path.join(msg_dir, "MessagesStorage.java")
+    loc_path = os.path.join(msg_dir, "LocationController.java")
+    sec_path = os.path.join(msg_dir, "SecretChatHelper.java")
 
-    # 1. Shared helper on MessagesController to clamp synced dialogs ONLY while Ghost Read is ON + flush when OFF (S1: never short-circuit on local dialogs_read_inbox_max!)
+    # 1. Shared helper on MessagesController to clamp synced dialogs ONLY while Ghost Read is ON + flush when OFF
+    #    (CG28: clear watermark on permanent 400/403 errors + per-dialog exponential backoff on transient/flood errors)
     _upgrade_or_patch(
         mc_path,
         (
@@ -862,13 +865,96 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "        }\n"
                 "    }"
             ),
+            (
+                "    public ConcurrentHashMap<Long, Integer> dialogs_read_inbox_max = new ConcurrentHashMap<>(100, 1.0f, 2);\n"
+                "    private final java.util.Set<Long> colgramFlushingLocalReads = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());\n\n"
+                "    public void colgramFlushPendingLocalReadsIfGhostOff() {\n"
+                "        // Colgram S1: transmit pending Ghost-Read watermarks directly without dialogs_read_inbox_max short-circuit\n"
+                "        if (org.colgram.core.ColgramConfig.isGhostReadEnabled() || !getUserConfig().isClientActivated()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (!org.colgram.core.ColgramLocalReadStore.hasPendingWatermarks(ApplicationLoader.applicationContext, currentAccount)) {\n"
+                "            return;\n"
+                "        }\n"
+                "        Utilities.stageQueue.postRunnable(() -> {\n"
+                "            if (org.colgram.core.ColgramConfig.isGhostReadEnabled() || !getUserConfig().isClientActivated()) {\n"
+                "                return;\n"
+                "            }\n"
+                "            java.util.Map<Long, Integer> pending = org.colgram.core.ColgramLocalReadStore.getAccountWatermarksSnapshot(ApplicationLoader.applicationContext, currentAccount);\n"
+                "            for (java.util.Map.Entry<Long, Integer> e : pending.entrySet()) {\n"
+                "                final long did = e.getKey();\n"
+                "                final int wm = e.getValue() != null ? e.getValue() : 0;\n"
+                "                if (did == 0L || wm <= 0 || wm == Integer.MAX_VALUE || DialogObject.isEncryptedDialog(did)) {\n"
+                "                    continue;\n"
+                "                }\n"
+                "                if (!colgramFlushingLocalReads.add(did)) {\n"
+                "                    continue;\n"
+                "                }\n"
+                "                TLRPC.InputPeer inputPeer = getInputPeer(did);\n"
+                "                if (inputPeer == null || inputPeer instanceof TLRPC.TL_inputPeerEmpty) {\n"
+                "                    colgramFlushingLocalReads.remove(did);\n"
+                "                    continue;\n"
+                "                }\n"
+                "                TLObject req;\n"
+                "                if (inputPeer instanceof TLRPC.TL_inputPeerChannel) {\n"
+                "                    TLRPC.TL_channels_readHistory chReq = new TLRPC.TL_channels_readHistory();\n"
+                "                    chReq.channel = getInputChannel(-did);\n"
+                "                    chReq.max_id = wm;\n"
+                "                    req = chReq;\n"
+                "                } else {\n"
+                "                    TLRPC.TL_messages_readHistory msgReq = new TLRPC.TL_messages_readHistory();\n"
+                "                    msgReq.peer = inputPeer;\n"
+                "                    msgReq.max_id = wm;\n"
+                "                    req = msgReq;\n"
+                "                }\n"
+                "                getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+                "                    colgramFlushingLocalReads.remove(did);\n"
+                "                    if (error == null) {\n"
+                "                        org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, did, wm);\n"
+                "                        if (response instanceof TLRPC.TL_messages_affectedMessages) {\n"
+                "                            TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;\n"
+                "                            if (res.pts > 0) {\n"
+                "                                processNewDifferenceParams(-1, res.pts, -1, res.pts_count);\n"
+                "                            }\n"
+                "                        }\n"
+                "                    }\n"
+                "                });\n"
+                "            }\n"
+                "        });\n"
+                "    }\n\n"
+                "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
+                "        if (d == null || DialogObject.isEncryptedDialog(d.id)) {\n"
+                "            return;\n"
+                "        }\n"
+                "        int localMax = org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, d.id);\n"
+                "        if (localMax <= 0) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (d.read_inbox_max_id >= localMax) {\n"
+                "            org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, d.id, d.read_inbox_max_id);\n"
+                "            return;\n"
+                "        }\n"
+                "        if (!org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
+                "            colgramFlushPendingLocalReadsIfGhostOff();\n"
+                "            return;\n"
+                "        }\n"
+                "        d.read_inbox_max_id = localMax;\n"
+                "        if (d.top_message <= localMax) {\n"
+                "            d.unread_count = 0;\n"
+                "        } else {\n"
+                "            d.unread_count = Math.min(d.unread_count, Math.max(0, d.top_message - localMax));\n"
+                "        }\n"
+                "    }"
+            ),
         ),
         "    public ConcurrentHashMap<Long, Integer> dialogs_read_inbox_max = new ConcurrentHashMap<>(100, 1.0f, 2);",
         (
             "    public ConcurrentHashMap<Long, Integer> dialogs_read_inbox_max = new ConcurrentHashMap<>(100, 1.0f, 2);\n"
-            "    private final java.util.Set<Long> colgramFlushingLocalReads = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());\n\n"
+            "    private final java.util.Set<Long> colgramFlushingLocalReads = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());\n"
+            "    private final ConcurrentHashMap<Long, Long> colgramFlushRetryAfterMs = new ConcurrentHashMap<>();\n"
+            "    private final ConcurrentHashMap<Long, Integer> colgramFlushFailStreak = new ConcurrentHashMap<>();\n\n"
             "    public void colgramFlushPendingLocalReadsIfGhostOff() {\n"
-            "        // Colgram S1: transmit pending Ghost-Read watermarks directly without dialogs_read_inbox_max short-circuit\n"
+            "        // Colgram S1 + CG28: transmit pending Ghost-Read watermarks with permanent-error cleanup & exponential backoff\n"
             "        if (org.colgram.core.ColgramConfig.isGhostReadEnabled() || !getUserConfig().isClientActivated()) {\n"
             "            return;\n"
             "        }\n"
@@ -879,11 +965,16 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "            if (org.colgram.core.ColgramConfig.isGhostReadEnabled() || !getUserConfig().isClientActivated()) {\n"
             "                return;\n"
             "            }\n"
+            "            final long nowMs = SystemClock.elapsedRealtime();\n"
             "            java.util.Map<Long, Integer> pending = org.colgram.core.ColgramLocalReadStore.getAccountWatermarksSnapshot(ApplicationLoader.applicationContext, currentAccount);\n"
             "            for (java.util.Map.Entry<Long, Integer> e : pending.entrySet()) {\n"
             "                final long did = e.getKey();\n"
             "                final int wm = e.getValue() != null ? e.getValue() : 0;\n"
             "                if (did == 0L || wm <= 0 || wm == Integer.MAX_VALUE || DialogObject.isEncryptedDialog(did)) {\n"
+            "                    continue;\n"
+            "                }\n"
+            "                Long nextAllowed = colgramFlushRetryAfterMs.get(did);\n"
+            "                if (nextAllowed != null && nowMs < nextAllowed) {\n"
             "                    continue;\n"
             "                }\n"
             "                if (!colgramFlushingLocalReads.add(did)) {\n"
@@ -892,6 +983,9 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "                TLRPC.InputPeer inputPeer = getInputPeer(did);\n"
             "                if (inputPeer == null || inputPeer instanceof TLRPC.TL_inputPeerEmpty) {\n"
             "                    colgramFlushingLocalReads.remove(did);\n"
+            "                    int st = colgramFlushFailStreak.getOrDefault(did, 0) + 1;\n"
+            "                    colgramFlushFailStreak.put(did, st);\n"
+            "                    colgramFlushRetryAfterMs.put(did, SystemClock.elapsedRealtime() + Math.min(300_000L, 5_000L << Math.min(st, 6)));\n"
             "                    continue;\n"
             "                }\n"
             "                TLObject req;\n"
@@ -909,12 +1003,43 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "                getConnectionsManager().sendRequest(req, (response, error) -> {\n"
             "                    colgramFlushingLocalReads.remove(did);\n"
             "                    if (error == null) {\n"
+            "                        colgramFlushFailStreak.remove(did);\n"
+            "                        colgramFlushRetryAfterMs.remove(did);\n"
             "                        org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, did, wm);\n"
             "                        if (response instanceof TLRPC.TL_messages_affectedMessages) {\n"
             "                            TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;\n"
             "                            if (res.pts > 0) {\n"
             "                                processNewDifferenceParams(-1, res.pts, -1, res.pts_count);\n"
             "                            }\n"
+            "                        }\n"
+            "                    } else {\n"
+            "                        String errText = error.text != null ? error.text.toUpperCase(java.util.Locale.US) : \"\";\n"
+            "                        boolean permErr = (error.code == 400 || error.code == 403)\n"
+            "                                && (errText.contains(\"CHANNEL_PRIVATE\")\n"
+            "                                        || errText.contains(\"PEER_ID_INVALID\")\n"
+            "                                        || errText.contains(\"MSG_ID_INVALID\")\n"
+            "                                        || errText.contains(\"USER_DEACTIVATED\")\n"
+            "                                        || errText.contains(\"CHANNEL_INVALID\")\n"
+            "                                        || errText.contains(\"CHAT_ID_INVALID\")\n"
+            "                                        || errText.contains(\"USER_ID_INVALID\")\n"
+            "                                        || errText.contains(\"CHANNEL_PUBLIC_GROUP_NA\"));\n"
+            "                        if (permErr) {\n"
+            "                            colgramFlushFailStreak.remove(did);\n"
+            "                            colgramFlushRetryAfterMs.remove(did);\n"
+            "                            org.colgram.core.ColgramLocalReadStore.clearDialog(ApplicationLoader.applicationContext, currentAccount, did);\n"
+            "                        } else {\n"
+            "                            int st = colgramFlushFailStreak.getOrDefault(did, 0) + 1;\n"
+            "                            colgramFlushFailStreak.put(did, st);\n"
+            "                            long delayMs = Math.min(300_000L, 5_000L << Math.min(st, 6));\n"
+            "                            if (errText.startsWith(\"FLOOD_WAIT_\")) {\n"
+            "                                try {\n"
+            "                                    long fwSec = Long.parseLong(errText.substring(\"FLOOD_WAIT_\".length()).replaceAll(\"[^0-9].*\", \"\"));\n"
+            "                                    if (fwSec > 0L) {\n"
+            "                                        delayMs = Math.max(delayMs, Math.min(600_000L, (fwSec + 2L) * 1000L));\n"
+            "                                    }\n"
+            "                                } catch (Throwable ignored) {}\n"
+            "                            }\n"
+            "                            colgramFlushRetryAfterMs.put(did, SystemClock.elapsedRealtime() + delayMs);\n"
             "                        }\n"
             "                    }\n"
             "                });\n"
@@ -945,9 +1070,9 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "        }\n"
             "    }"
         ),
-        "MessagesController.colgramClampDialogLocalRead Ghost-gated helper & flush",
+        "MessagesController.colgramClampDialogLocalRead Ghost-gated helper & flush with permanent-error cleanup and backoff",
         eol_patch_fn,
-        marker="// Colgram S1: transmit pending Ghost-Read watermarks directly without dialogs_read_inbox_max short-circuit",
+        marker="colgramFlushRetryAfterMs",
     )
 
     # 2. markDialogAsRead: handle perf#3/legacy cleanly, record local watermark, update dialog/messages/topics
@@ -1169,6 +1294,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 5. Clamp in MessagesStorage.putDialogsInternal & TL_channelFull handler ONLY when Ghost Read is ON
+    #    (CG28: hole-aware unread_count clamping so uncached messages in messages_holes never collapse to 0/1)
     _upgrade_or_patch(
         ms_path,
         (
@@ -1180,6 +1306,39 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "                        if (dialog.read_inbox_max_id >= colgramLocalMax) {\n"
                 "                            org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, dialog.id, dialog.read_inbox_max_id);\n"
                 "                        } else {\n"
+                "                            dialog.read_inbox_max_id = colgramLocalMax;\n"
+                "                            if (dialog.top_message <= colgramLocalMax) {\n"
+                "                                dialog.unread_count = 0;\n"
+                "                            } else if (dialog.unread_count > 0) {\n"
+                "                                int colgramUnread = 0;\n"
+                "                                SQLiteCursor colgramUc = null;\n"
+                "                                try {\n"
+                '                                    colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", dialog.id, colgramLocalMax);\n'
+                "                                    if (colgramUc.next()) {\n"
+                "                                        colgramUnread = colgramUc.intValue(0);\n"
+                "                                    }\n"
+                "                                } finally {\n"
+                "                                    if (colgramUc != null) {\n"
+                "                                        colgramUc.dispose();\n"
+                "                                    }\n"
+                "                                }\n"
+                "                                dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
+                "                            }\n"
+                "                        }\n"
+                "                    }\n"
+                "                    state_dialogs.requery();\n"
+                "                    state_dialogs.bindLong(1, dialog.id);\n"
+                "                    state_dialogs.bindInteger(2, dialog instanceof TLRPC.TL_dialogCommunity ? dialog.last_message_date : messageDate);\n"
+                "                    state_dialogs.bindInteger(3, dialog.unread_count);"
+            ),
+            (
+                "                    int colgramLocalMax = !DialogObject.isEncryptedDialog(dialog.id)\n"
+                "                            ? org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, dialog.id)\n"
+                "                            : 0;\n"
+                "                    if (colgramLocalMax > 0) {\n"
+                "                        if (dialog.read_inbox_max_id >= colgramLocalMax) {\n"
+                "                            org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, dialog.id, dialog.read_inbox_max_id);\n"
+                "                        } else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
                 "                            dialog.read_inbox_max_id = colgramLocalMax;\n"
                 "                            if (dialog.top_message <= colgramLocalMax) {\n"
                 "                                dialog.unread_count = 0;\n"
@@ -1220,23 +1379,50 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "                        if (dialog.read_inbox_max_id >= colgramLocalMax) {\n"
             "                            org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, dialog.id, dialog.read_inbox_max_id);\n"
             "                        } else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
+            "                            int colgramServerReadMax = dialog.read_inbox_max_id;\n"
             "                            dialog.read_inbox_max_id = colgramLocalMax;\n"
             "                            if (dialog.top_message <= colgramLocalMax) {\n"
             "                                dialog.unread_count = 0;\n"
             "                            } else if (dialog.unread_count > 0) {\n"
-            "                                int colgramUnread = 0;\n"
-            "                                SQLiteCursor colgramUc = null;\n"
+            "                                boolean colgramHasHole = false;\n"
+            "                                SQLiteCursor colgramHc = null;\n"
             "                                try {\n"
-            '                                    colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", dialog.id, colgramLocalMax);\n'
-            "                                    if (colgramUc.next()) {\n"
-            "                                        colgramUnread = colgramUc.intValue(0);\n"
-            "                                    }\n"
+            '                                    colgramHc = database.queryFinalized("SELECT 1 FROM messages_holes WHERE uid = ? AND start <= ? AND end > ? LIMIT 1", dialog.id, dialog.top_message, colgramLocalMax);\n'
+            "                                    colgramHasHole = colgramHc.next();\n"
             "                                } finally {\n"
-            "                                    if (colgramUc != null) {\n"
-            "                                        colgramUc.dispose();\n"
+            "                                    if (colgramHc != null) {\n"
+            "                                        colgramHc.dispose();\n"
             "                                    }\n"
             "                                }\n"
-            "                                dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
+            "                                if (!colgramHasHole) {\n"
+            "                                    int colgramUnread = 0;\n"
+            "                                    SQLiteCursor colgramUc = null;\n"
+            "                                    try {\n"
+            '                                        colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", dialog.id, colgramLocalMax);\n'
+            "                                        if (colgramUc.next()) {\n"
+            "                                            colgramUnread = colgramUc.intValue(0);\n"
+            "                                        }\n"
+            "                                    } finally {\n"
+            "                                        if (colgramUc != null) {\n"
+            "                                            colgramUc.dispose();\n"
+            "                                        }\n"
+            "                                    }\n"
+            "                                    dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
+            "                                } else {\n"
+            "                                    int colgramLocallyRead = 0;\n"
+            "                                    SQLiteCursor colgramRc = null;\n"
+            "                                    try {\n"
+            '                                        colgramRc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND mid <= ? AND out = 0", dialog.id, colgramServerReadMax, colgramLocalMax);\n'
+            "                                        if (colgramRc.next()) {\n"
+            "                                            colgramLocallyRead = colgramRc.intValue(0);\n"
+            "                                        }\n"
+            "                                    } finally {\n"
+            "                                        if (colgramRc != null) {\n"
+            "                                            colgramRc.dispose();\n"
+            "                                        }\n"
+            "                                    }\n"
+            "                                    dialog.unread_count = Math.max(1, dialog.unread_count - colgramLocallyRead);\n"
+            "                                }\n"
             "                            }\n"
             "                        }\n"
             "                    }\n"
@@ -1245,9 +1431,9 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "                    state_dialogs.bindInteger(2, dialog instanceof TLRPC.TL_dialogCommunity ? dialog.last_message_date : messageDate);\n"
             "                    state_dialogs.bindInteger(3, dialog.unread_count);"
         ),
-        "MessagesStorage.putDialogsInternal Ghost-gated clamp against ColgramLocalReadStore",
+        "MessagesStorage.putDialogsInternal hole-aware Ghost-gated clamp against ColgramLocalReadStore",
         eol_patch_fn,
-        marker="} else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n                            dialog.read_inbox_max_id = colgramLocalMax;",
+        marker="boolean colgramHasHole = false;",
     )
     _upgrade_or_patch(
         ms_path,
@@ -1316,25 +1502,262 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
         marker="} else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n                            info.read_inbox_max_id = colgramChannelLocalMax;",
     )
 
-    # 6. Firewall hygiene: guard markPollVotesAsRead + guard res.pts > 0 before processNewDifferenceParams on read callbacks
-    _eol_replace(
-        mc_path,
-        (
-            "        getMessagesStorage().updateUnreadPollVotesCount(dialogId, topicId, 0);\n"
-            "        TLRPC.TL_messages_readPollVotes req = new TLRPC.TL_messages_readPollVotes();"
-        ),
-        (
-            "        getMessagesStorage().updateUnreadPollVotesCount(dialogId, topicId, 0);\n"
-            "        if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {\n"
-            "            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.updateInterfaces, UPDATE_MASK_REACTIONS_READ);\n"
-            "            return;\n"
-            "        }\n"
-            "        TLRPC.TL_messages_readPollVotes req = new TLRPC.TL_messages_readPollVotes();"
-        ),
-        "MessagesController.markPollVotesAsRead ghost guard",
-        eol_patch_fn,
-        marker="if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {\n            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.updateInterfaces, UPDATE_MASK_REACTIONS_READ);",
-    )
+    # 6. Firewall hygiene: guard markPollVotesAsRead (top-of-method, unique marker), LocationController res.pts > 0,
+    #    SecretChatHelper.sendMessagesReadMessage Ghost guard, and move TTL self-destruct tasks below Ghost Read early returns
+    _mc_hygiene_src = ""
+    if os.path.isfile(mc_path):
+        with open(mc_path, "r", encoding="utf-8", errors="ignore") as _f:
+            _mc_hygiene_src = _f.read().replace("\r\n", "\n")
+
+    if "public void markPollVotesAsRead(long dialogId, long topicId) {" in _mc_hygiene_src:
+        _upgrade_or_patch(
+            mc_path,
+            (
+                (
+                    "    public void markPollVotesAsRead(long dialogId, long topicId) {\n"
+                    "        if (topicId == 0) {\n"
+                    "            TLRPC.Dialog dialog = dialogs_dict.get(dialogId);\n"
+                    "            if (dialog != null) {\n"
+                    "                dialog.unread_poll_votes_count = 0;\n"
+                    "            }\n"
+                    "            if (isForum(dialogId) || isMonoForumWithManageRights(dialogId)) {\n"
+                    "                topicsController.markAllPollVotesAsRead(-dialogId);\n"
+                    "            }\n"
+                    "        } else {\n"
+                    "            topicsController.markAllPollVotesAsRead(-dialogId, topicId);\n"
+                    "        }\n"
+                    "        getMessagesStorage().updateUnreadPollVotesCount(dialogId, topicId, 0);\n"
+                    "        if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {\n"
+                    "            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.updateInterfaces, UPDATE_MASK_REACTIONS_READ);\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        TLRPC.TL_messages_readPollVotes req = new TLRPC.TL_messages_readPollVotes();"
+                ),
+            ),
+            (
+                "    public void markPollVotesAsRead(long dialogId, long topicId) {\n"
+                "        if (topicId == 0) {\n"
+                "            TLRPC.Dialog dialog = dialogs_dict.get(dialogId);\n"
+                "            if (dialog != null) {\n"
+                "                dialog.unread_poll_votes_count = 0;\n"
+                "            }\n"
+                "            if (isForum(dialogId) || isMonoForumWithManageRights(dialogId)) {\n"
+                "                topicsController.markAllPollVotesAsRead(-dialogId);\n"
+                "            }\n"
+                "        } else {\n"
+                "            topicsController.markAllPollVotesAsRead(-dialogId, topicId);\n"
+                "        }\n"
+                "        getMessagesStorage().updateUnreadPollVotesCount(dialogId, topicId, 0);\n"
+                "        TLRPC.TL_messages_readPollVotes req = new TLRPC.TL_messages_readPollVotes();"
+            ),
+            (
+                "    public void markPollVotesAsRead(long dialogId, long topicId) {\n"
+                "        if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {\n"
+                "            return; // colgram-ghost-read-poll-votes\n"
+                "        }\n"
+                "        if (topicId == 0) {\n"
+                "            TLRPC.Dialog dialog = dialogs_dict.get(dialogId);\n"
+                "            if (dialog != null) {\n"
+                "                dialog.unread_poll_votes_count = 0;\n"
+                "            }\n"
+                "            if (isForum(dialogId) || isMonoForumWithManageRights(dialogId)) {\n"
+                "                topicsController.markAllPollVotesAsRead(-dialogId);\n"
+                "            }\n"
+                "        } else {\n"
+                "            topicsController.markAllPollVotesAsRead(-dialogId, topicId);\n"
+                "        }\n"
+                "        getMessagesStorage().updateUnreadPollVotesCount(dialogId, topicId, 0);\n"
+                "        TLRPC.TL_messages_readPollVotes req = new TLRPC.TL_messages_readPollVotes();"
+            ),
+            "MessagesController.markPollVotesAsRead ghost guard",
+            eol_patch_fn,
+            marker="// colgram-ghost-read-poll-votes",
+        )
+    else:
+        _eol_replace(
+            mc_path,
+            (
+                "        getMessagesStorage().updateUnreadPollVotesCount(dialogId, topicId, 0);\n"
+                "        TLRPC.TL_messages_readPollVotes req = new TLRPC.TL_messages_readPollVotes();"
+            ),
+            (
+                "        getMessagesStorage().updateUnreadPollVotesCount(dialogId, topicId, 0);\n"
+                "        if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {\n"
+                "            return; // colgram-ghost-read-poll-votes\n"
+                "        }\n"
+                "        TLRPC.TL_messages_readPollVotes req = new TLRPC.TL_messages_readPollVotes();"
+            ),
+            "MessagesController.markPollVotesAsRead ghost guard",
+            eol_patch_fn,
+            marker="// colgram-ghost-read-poll-votes",
+        )
+    if os.path.isfile(loc_path):
+        _eol_replace(
+            loc_path,
+            (
+                "        getConnectionsManager().sendRequest(request, (response, error) -> {\n"
+                "            if (response instanceof TLRPC.TL_messages_affectedMessages) {\n"
+                "                TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;\n"
+                "                getMessagesController().processNewDifferenceParams(-1, res.pts, -1, res.pts_count);\n"
+                "            }\n"
+                "        });"
+            ),
+            (
+                "        getConnectionsManager().sendRequest(request, (response, error) -> {\n"
+                "            if (response instanceof TLRPC.TL_messages_affectedMessages) {\n"
+                "                TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;\n"
+                "                if (res.pts > 0) {\n"
+                "                    getMessagesController().processNewDifferenceParams(-1, res.pts, -1, res.pts_count);\n"
+                "                }\n"
+                "            }\n"
+                "        });"
+            ),
+            "LocationController readMessageContents res.pts > 0 guard",
+            eol_patch_fn,
+            marker="if (res.pts > 0) {\n                    getMessagesController().processNewDifferenceParams(-1, res.pts, -1, res.pts_count);",
+        )
+    if os.path.isfile(sec_path):
+        _eol_replace(
+            sec_path,
+            (
+                "    public void sendMessagesReadMessage(TLRPC.EncryptedChat encryptedChat, ArrayList<Long> random_ids, TLRPC.Message resendMessage) {\n"
+                "        if (!(encryptedChat instanceof TLRPC.TL_encryptedChat)) {\n"
+                "            return;\n"
+                "        }"
+            ),
+            (
+                "    public void sendMessagesReadMessage(TLRPC.EncryptedChat encryptedChat, ArrayList<Long> random_ids, TLRPC.Message resendMessage) {\n"
+                "        if (!(encryptedChat instanceof TLRPC.TL_encryptedChat)) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(DialogObject.makeEncryptedDialogId(encryptedChat.id))) {\n"
+                "            return; // colgram-ghost-read-secret\n"
+                "        }"
+            ),
+            "SecretChatHelper.sendMessagesReadMessage Ghost Read guard",
+            eol_patch_fn,
+            marker="// colgram-ghost-read-secret",
+        )
+    if "createTaskForMid(dialogId, mid, time, time, ttl, false);" in _mc_hygiene_src:
+        _eol_replace(
+            mc_path,
+            (
+                "        int time = getConnectionsManager().getCurrentTime();\n"
+                "        if (createDeleteTask) {\n"
+                "            getMessagesStorage().createTaskForMid(dialogId, mid, time, time, ttl, false);\n"
+                "        }\n"
+                "        if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {\n"
+                "            if (newTaskId != 0) {\n"
+                "                getMessagesStorage().removePendingTask(newTaskId);\n"
+                "            }\n"
+                "            return;\n"
+                "        }"
+            ),
+            (
+                "        if (org.colgram.core.ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {\n"
+                "            if (newTaskId != 0) {\n"
+                "                getMessagesStorage().removePendingTask(newTaskId);\n"
+                "            }\n"
+                "            return; // colgram-ghost-read-ttl-mid-order\n"
+                "        }\n"
+                "        int time = getConnectionsManager().getCurrentTime();\n"
+                "        if (createDeleteTask) {\n"
+                "            getMessagesStorage().createTaskForMid(dialogId, mid, time, time, ttl, false);\n"
+                "        }"
+            ),
+            "MessagesController.markMessageAsRead2 move createTaskForMid below Ghost Read early return",
+            eol_patch_fn,
+            marker="// colgram-ghost-read-ttl-mid-order",
+        )
+    if "createTaskForSecretChat(chat.id, maxDate, serverTime, 0, null);" in _mc_hygiene_src:
+        _eol_replace(
+            mc_path,
+            (
+                "                if (chat != null && chat.ttl > 0) {\n"
+                "                    int serverTime = Math.max(getConnectionsManager().getCurrentTime(), maxDate);\n"
+                "                    getMessagesStorage().createTaskForSecretChat(chat.id, maxDate, serverTime, 0, null);\n"
+                "                }\n"
+                "            }\n"
+                "        }\n\n"
+                "        final long monoForumPeerId;\n"
+                "        if (getMessagesStorage().isMonoForum(dialogId)) {\n"
+                "            monoForumPeerId = threadId;\n"
+                "        } else {\n"
+                "            monoForumPeerId = 0;\n"
+                "        }\n\n"
+                "        // colgram-ghost-read-no-optimistic-clear\n"
+                "        if (colgramGhostRead) {\n"
+                "            if (!DialogObject.isEncryptedDialog(dialogId) && threadId == 0 && colgramEffMaxId > 0) {\n"
+                "                org.colgram.core.ColgramLocalReadStore.recordLocalRead(ApplicationLoader.applicationContext, currentAccount, dialogId, colgramEffMaxId);\n"
+                "                TLRPC.Dialog ghostDlg = dialogs_dict.get(dialogId);\n"
+                "                if (ghostDlg != null && colgramEffMaxId > ghostDlg.read_inbox_max_id) {\n"
+                "                    ghostDlg.read_inbox_max_id = colgramEffMaxId;\n"
+                "                }\n"
+                "                ArrayList<MessageObject> dlgMsgs = dialogMessage.get(dialogId);\n"
+                "                if (dlgMsgs != null) {\n"
+                "                    for (int gi = 0; gi < dlgMsgs.size(); gi++) {\n"
+                "                        MessageObject gm = dlgMsgs.get(gi);\n"
+                "                        if (gm != null && !gm.isOut() && gm.getId() > 0 && gm.getId() <= colgramEffMaxId) {\n"
+                "                            gm.setIsRead();\n"
+                "                        }\n"
+                "                    }\n"
+                "                }\n"
+                "                final LongSparseIntArray localInboxMap = new LongSparseIntArray(1);\n"
+                "                localInboxMap.put(dialogId, colgramEffMaxId);\n"
+                "                AndroidUtilities.runOnUIThread(() -> {\n"
+                "                    getNotificationCenter().postNotificationName(NotificationCenter.messagesRead, localInboxMap, null);\n"
+                "                });\n"
+                "            }\n"
+                "            return;\n"
+                "        }"
+            ),
+            (
+                "            }\n"
+                "        }\n\n"
+                "        final long monoForumPeerId;\n"
+                "        if (getMessagesStorage().isMonoForum(dialogId)) {\n"
+                "            monoForumPeerId = threadId;\n"
+                "        } else {\n"
+                "            monoForumPeerId = 0;\n"
+                "        }\n\n"
+                "        // colgram-ghost-read-no-optimistic-clear\n"
+                "        if (colgramGhostRead) {\n"
+                "            if (!DialogObject.isEncryptedDialog(dialogId) && threadId == 0 && colgramEffMaxId > 0) {\n"
+                "                org.colgram.core.ColgramLocalReadStore.recordLocalRead(ApplicationLoader.applicationContext, currentAccount, dialogId, colgramEffMaxId);\n"
+                "                TLRPC.Dialog ghostDlg = dialogs_dict.get(dialogId);\n"
+                "                if (ghostDlg != null && colgramEffMaxId > ghostDlg.read_inbox_max_id) {\n"
+                "                    ghostDlg.read_inbox_max_id = colgramEffMaxId;\n"
+                "                }\n"
+                "                ArrayList<MessageObject> dlgMsgs = dialogMessage.get(dialogId);\n"
+                "                if (dlgMsgs != null) {\n"
+                "                    for (int gi = 0; gi < dlgMsgs.size(); gi++) {\n"
+                "                        MessageObject gm = dlgMsgs.get(gi);\n"
+                "                        if (gm != null && !gm.isOut() && gm.getId() > 0 && gm.getId() <= colgramEffMaxId) {\n"
+                "                            gm.setIsRead();\n"
+                "                        }\n"
+                "                    }\n"
+                "                }\n"
+                "                final LongSparseIntArray localInboxMap = new LongSparseIntArray(1);\n"
+                "                localInboxMap.put(dialogId, colgramEffMaxId);\n"
+                "                AndroidUtilities.runOnUIThread(() -> {\n"
+                "                    getNotificationCenter().postNotificationName(NotificationCenter.messagesRead, localInboxMap, null);\n"
+                "                });\n"
+                "            }\n"
+                "            return;\n"
+                "        }\n"
+                "        // colgram-ghost-read-ttl-secret-order\n"
+                "        if (threadId == 0 && DialogObject.isEncryptedDialog(dialogId)) {\n"
+                "            TLRPC.EncryptedChat colgramSecretChat = getEncryptedChat(DialogObject.getEncryptedChatId(dialogId));\n"
+                "            if (colgramSecretChat != null && colgramSecretChat.ttl > 0) {\n"
+                "                int serverTime = Math.max(getConnectionsManager().getCurrentTime(), maxDate);\n"
+                "                getMessagesStorage().createTaskForSecretChat(colgramSecretChat.id, maxDate, serverTime, 0, null);\n"
+                "            }\n"
+                "        }"
+            ),
+            "MessagesController.markDialogAsRead move createTaskForSecretChat below Ghost Read early return",
+            eol_patch_fn,
+            marker="// colgram-ghost-read-ttl-secret-order",
+        )
     _eol_replace(
         mc_path,
         (

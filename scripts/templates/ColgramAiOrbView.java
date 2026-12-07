@@ -233,12 +233,13 @@ public final class ColgramAiOrbView extends View {
     }
 
     private void syncAnimatorState() {
-        boolean powerSave = org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext());
-        // 100% static (0 invalidations/sec, 0.0% CPU/GPU) while IDLE with no active drag/flight wake;
-        // animates ONLY while Koliti is actively generating/searching/flying or being dragged!
+        // 100% static (0 invalidations/sec, 0.0% CPU/GPU) while IDLE with no active drag/flight wake,
+        // or when "Чистый Telegram", OS animator scale = 0, or Power Save disables rich motion.
         boolean activeMotion = (state != State.IDLE) || hasActiveWake();
         boolean shouldRun = !hostPaused && isAttachedToWindow() && windowVisible
-                && getVisibility() == VISIBLE && !powerSave && activeMotion;
+                && getVisibility() == VISIBLE
+                && ColgramMenuChrome.canRunRichMotion(getContext())
+                && activeMotion;
         if (shouldRun && orbAnimator == null) {
             orbAnimator = ValueAnimator.ofFloat(0f, 1f);
             orbAnimator.setDuration(durationForState(state));

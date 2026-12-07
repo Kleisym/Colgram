@@ -25,6 +25,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -102,6 +103,10 @@ public class ColgramEditHistorySheet {
         show(context, dialogId, messageId, null, null, null, false);
     }
 
+    public static void show(final Context context, final int account, final long dialogId, final int messageId) {
+        show(context, account, dialogId, messageId, null, null, null, false);
+    }
+
     public static void show(final Context context, final long dialogId, final int messageId,
                             final String currentText, final String currentMediaPath, final boolean currentIsVideo) {
         show(context, dialogId, messageId, currentText, null, currentMediaPath, currentIsVideo);
@@ -151,7 +156,7 @@ public class ColgramEditHistorySheet {
 
         final LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(8), dp(16), dp(18) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(16), dp(8), dp(16), dp(18));
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
 
         // Top handle zone (exclusive swipe-to-dismiss trigger)
@@ -270,9 +275,9 @@ public class ColgramEditHistorySheet {
         final Runnable[] reloadTimeline = new Runnable[1];
         reloadTimeline[0] = () -> THUMB_EXEC.execute(() -> {
             final List<org.colgram.core.ColgramDatabase.MessageEditEntry> history =
-                    org.colgram.core.ColgramHookHandler.getEditHistory(dialogId, messageId);
+                    org.colgram.core.ColgramHookHandler.getEditHistory(safeAccount, dialogId, messageId);
             final List<org.colgram.core.ColgramDatabase.MediaRevision> mediaRevisions =
-                    org.colgram.core.ColgramHookHandler.getMediaRevisions(dialogId, messageId);
+                    org.colgram.core.ColgramHookHandler.getMediaRevisions(safeAccount, dialogId, messageId);
             final boolean hasCurrentMedia = !TextUtils.isEmpty(currentMediaPath) && new File(currentMediaPath).isFile();
 
             AndroidUtilities.runOnUIThread(() -> {
@@ -429,7 +434,7 @@ public class ColgramEditHistorySheet {
         badge.setText(isRu ? "ТЕКУЩАЯ ВЕРСИЯ" : "CURRENT");
         badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
         badge.setTypeface(AndroidUtilities.bold());
-        badge.setTextColor(Color.WHITE);
+        badge.setTextColor(org.colgram.core.ColgramThemePolicy.contrastInkOn(accentColor));
         badge.setPadding(dp(9), dp(3), dp(9), dp(3));
         GradientDrawable badgeBg = new GradientDrawable();
         badgeBg.setColor(accentColor);
@@ -510,7 +515,11 @@ public class ColgramEditHistorySheet {
                         return;
                     }
                     iv.setImageBitmap(bmp);
-                    iv.animate().alpha(1f).setDuration(180L).start();
+                    if (ColgramMenuChrome.canRunRichMotion(context)) {
+                        iv.animate().alpha(1f).setDuration(180L).start();
+                    } else {
+                        iv.setAlpha(1f);
+                    }
                 });
             }
         });
@@ -786,9 +795,14 @@ public class ColgramEditHistorySheet {
 
         final int onAccentInk = org.colgram.core.ColgramThemePolicy.contrastInkOn(accentColor);
         if (rev.isRetrievable()) {
+            HorizontalScrollView btnScroll = new HorizontalScrollView(context);
+            btnScroll.setHorizontalScrollBarEnabled(false);
+            btnScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
             LinearLayout btnRow = new LinearLayout(context);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
-            card.addView(btnRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            btnScroll.addView(btnRow, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+            card.addView(btnScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             if (rev.isPhoto()) {
                 TextView previewBtn = makePillButton(context, isRu ? "Открыть фото" : "View photo", accentColor, onAccentInk);
@@ -924,7 +938,7 @@ public class ColgramEditHistorySheet {
                 String sandbox = org.colgram.core.ColgramHookHandler.colgramCopyRevisionFile(foundPath, rev.fileName);
                 if (sandbox != null) {
                     org.colgram.core.ColgramDatabase.getInstance(context.getApplicationContext())
-                            .updateMediaRevisionLocalPath(dialogId, messageId, rev.remoteId, sandbox, foundLen);
+                            .updateMediaRevisionLocalPath(account, dialogId, messageId, rev.remoteId, sandbox, foundLen);
                 }
                 AndroidUtilities.runOnUIThread(() -> {
                     if (reloadTimeline != null) reloadTimeline.run();
@@ -978,7 +992,7 @@ public class ColgramEditHistorySheet {
                                 resolved.getAbsolutePath(), rev.fileName);
                         if (sandbox != null) {
                             org.colgram.core.ColgramDatabase.getInstance(context.getApplicationContext())
-                                    .updateMediaRevisionLocalPath(dialogId, messageId, rev.remoteId, sandbox, resolved.length());
+                                    .updateMediaRevisionLocalPath(account, dialogId, messageId, rev.remoteId, sandbox, resolved.length());
                         }
                         AndroidUtilities.runOnUIThread(() -> {
                             ColgramUiKit.showNotice(context, isRu ? "Медиа восстановлено из Telegram" : "Media restored from Telegram", false);
@@ -1123,6 +1137,13 @@ public class ColgramEditHistorySheet {
     }
 
     private static void animateCard(View v, int idx) {
+        if (v == null) return;
+        if (!ColgramMenuChrome.canRunRichMotion(v.getContext())) {
+            v.animate().cancel();
+            v.setAlpha(1f);
+            v.setTranslationY(0f);
+            return;
+        }
         v.setAlpha(0f);
         v.setTranslationY(dp(8));
         v.animate().alpha(1f).translationY(0f).setStartDelay(Math.min(idx * 28L, 160L))

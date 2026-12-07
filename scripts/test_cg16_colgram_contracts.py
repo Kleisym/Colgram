@@ -120,14 +120,14 @@ class Cg16ColgramContractsTest(unittest.TestCase):
     def test_a2_ui_polish_and_proxylist_contracts(self):
         chrome = (TEMPLATES / "ColgramMenuChrome.java").read_text(encoding="utf-8")
         self.assertIn("public static void applyCheckIcon(TextCheckCell cell, int iconColor, int iconRes, boolean wrapTitle)", chrome)
-        self.assertIn("applyCheckIcon(cell, iconColor, iconRes, false);", chrome)
+        self.assertIn("applyCheckIcon(cell, iconColor, iconRes, true);", chrome)
         self.assertIn("setPadding(dp(12), dp(10), dp(12), dp(8));", chrome)
 
         uikit = (TEMPLATES / "ColgramUiKit.java").read_text(encoding="utf-8")
         self.assertIn("setPadding(dp(12), dp(6), dp(12), dp(8));", uikit)
 
         csa = (TEMPLATES / "ColgramSettingsActivity.java").read_text(encoding="utf-8")
-        self.assertIn("checkCell.setColgramWrapTitle(false);", csa)
+        self.assertIn("checkCell.setColgramWrapTitle(true);", csa)
 
         tcc = (TG_UI / "Cells" / "TextCheckCell.java").read_text(encoding="utf-8")
         self.assertIn("// colgram-textcheck-dynamic-layout-v2", tcc)

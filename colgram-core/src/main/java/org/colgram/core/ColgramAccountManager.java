@@ -784,24 +784,15 @@ public class ColgramAccountManager {
                 prefs.edit()
                         .putString(KEY_WRAPPED_MASTER, Base64.encodeToString(wrapped, Base64.NO_WRAP))
                         .putString(KEY_WRAPPED_IV, Base64.encodeToString(c.getIV(), Base64.NO_WRAP))
+                        .remove(KEY_FALLBACK_SALT)
                         .apply();
                 cachedMasterKey = fresh;
                 return cachedMasterKey;
             }
 
-            // Software fallback only when hardware KeyStore cannot initialize.
-            String saltB64 = prefs.getString(KEY_FALLBACK_SALT, null);
-            byte[] salt;
-            if (saltB64 == null) {
-                salt = ColgramCryptoVault.newSalt();
-                prefs.edit().putString(KEY_FALLBACK_SALT,
-                        Base64.encodeToString(salt, Base64.NO_WRAP)).apply();
-            } else {
-                salt = Base64.decode(saltB64, Base64.NO_WRAP);
-            }
-            String material = context.getPackageName() + "|colgram_vault_v1";
-            cachedMasterKey = ColgramCryptoVault.deriveKey(material.toCharArray(), salt);
-            return cachedMasterKey;
+            // Fail closed: never derive a vault master key from a public static package name string.
+            throw new java.security.GeneralSecurityException(
+                    "AndroidKeyStore unavailable for account vault; refusing weak static fallback key");
         }
     }
 
@@ -853,7 +844,7 @@ public class ColgramAccountManager {
                 obj.put("userId", entry.userId);
                 obj.put("name", entry.name);
                 obj.put("username", entry.username);
-                obj.put("phone", entry.phone);
+                // Omit plaintext phone from vault_index_v1; phone remains inside the AES-256-GCM vault bundle.
                 obj.put("isBot", entry.isBot);
                 obj.put("savedAt", entry.savedAt);
                 dst.put(obj);

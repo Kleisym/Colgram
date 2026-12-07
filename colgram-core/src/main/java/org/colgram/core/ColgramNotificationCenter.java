@@ -45,6 +45,14 @@ public final class ColgramNotificationCenter {
 
     private static volatile Context appContext;
     private static volatile long activeDialogId = 0L;
+    private static volatile int activeAccount = -1;
+    private static volatile Boolean testAppLockedOverride = null;
+    private static volatile boolean sharedConfigInitAttempted = false;
+    private static volatile java.lang.reflect.Field cachedAppLockedField = null;
+    private static final Object REFLECT_LOCK = new Object();
+
+    static final String REDACTED_TITLE = "Colgram";
+    static final String REDACTED_BODY = "Содержимое скрыто";
 
     private static final ConcurrentHashMap<Integer, Long> LAST_POST_MS_BY_CATEGORY = new ConcurrentHashMap<>();
     private static final AtomicInteger NEXT_ID_SEQ = new AtomicInteger(0);
@@ -65,10 +73,80 @@ public final class ColgramNotificationCenter {
 
     public static void setActiveDialogId(long dialogId) {
         activeDialogId = dialogId;
+        activeAccount = dialogId != 0L ? resolveSelectedAccount() : -1;
+    }
+
+    public static void setActiveDialog(int account, long dialogId) {
+        activeDialogId = dialogId;
+        activeAccount = dialogId != 0L ? normalizeAccount(account) : -1;
     }
 
     public static long getActiveDialogId() {
         return activeDialogId;
+    }
+
+    public static int getActiveAccount() {
+        return activeAccount;
+    }
+
+    static int normalizeAccount(int account) {
+        return account >= 0 && account < 16 ? account : resolveSelectedAccount();
+    }
+
+    static boolean isActiveDialogMatch(int eventAccount, long eventDialogId) {
+        if (activeDialogId == 0L || eventDialogId == 0L || eventDialogId != activeDialogId) {
+            return false;
+        }
+        int curAcc = activeAccount;
+        return curAcc < 0 || curAcc == normalizeAccount(eventAccount);
+    }
+
+    /** Exact Telegram Android DialogObject.isEncryptedDialog(long) bit layout check (pure-JVM safe). */
+    public static boolean isEncryptedDialog(long dialogId) {
+        return (dialogId & 0x4000000000000000L) != 0 && (dialogId & 0x8000000000000000L) == 0;
+    }
+
+    /** Returns true when Telegram Passcode Lock (SharedConfig.appLocked) is currently engaged. */
+    public static boolean isAppPasscodeLocked() {
+        Boolean override = testAppLockedOverride;
+        if (override != null) {
+            return override.booleanValue();
+        }
+        try {
+            if (!sharedConfigInitAttempted) {
+                synchronized (REFLECT_LOCK) {
+                    if (!sharedConfigInitAttempted) {
+                        try {
+                            Class<?> sc = Class.forName("org.telegram.messenger.SharedConfig");
+                            cachedAppLockedField = sc.getField("appLocked");
+                        } catch (Throwable ignored) {
+                        } finally {
+                            sharedConfigInitAttempted = true;
+                        }
+                    }
+                }
+            }
+            if (cachedAppLockedField != null) {
+                return cachedAppLockedField.getBoolean(null);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * Pure-JVM privacy redaction helper: strips contact title and message text whenever
+     * Telegram Passcode Lock is active or the dialog is an E2E Secret Chat.
+     */
+    static String[] redactForPrivacy(long dialogId, String title, String body, boolean appLocked) {
+        if (appLocked || isEncryptedDialog(dialogId)) {
+            return new String[]{REDACTED_TITLE, REDACTED_BODY};
+        }
+        return new String[]{title, body};
+    }
+
+    static String resolvePublicLockscreenTitle() {
+        return REDACTED_TITLE;
     }
 
     public static boolean areAndroidNotificationsEnabled(Context context) {
@@ -155,6 +233,18 @@ public final class ColgramNotificationCenter {
             boolean isSelfAction,
             String chatTitle,
             String preview) {
+        notifyDeletedMessage(resolveSelectedAccount(), dialogId, count, isMuted, isChannel, isSelfAction, chatTitle, preview);
+    }
+
+    public static void notifyDeletedMessage(
+            int account,
+            long dialogId,
+            int count,
+            boolean isMuted,
+            boolean isChannel,
+            boolean isSelfAction,
+            String chatTitle,
+            String preview) {
         try {
             int safeCount = Math.max(1, count);
             String cleanChat = cleanText(chatTitle);
@@ -180,6 +270,7 @@ public final class ColgramNotificationCenter {
                         : "Сообщение сохранено в анти-удалении Colgram";
             }
             dispatchInternal(
+                    account,
                     ColgramNotificationPrefs.CAT_DELETED,
                     false,
                     dialogId,
@@ -193,6 +284,18 @@ public final class ColgramNotificationCenter {
     }
 
     public static void notifyEditedMessage(
+            long dialogId,
+            boolean isMuted,
+            boolean isChannel,
+            boolean isSelfAction,
+            String chatTitle,
+            String oldPreview,
+            String newPreview) {
+        notifyEditedMessage(resolveSelectedAccount(), dialogId, isMuted, isChannel, isSelfAction, chatTitle, oldPreview, newPreview);
+    }
+
+    public static void notifyEditedMessage(
+            int account,
             long dialogId,
             boolean isMuted,
             boolean isChannel,
@@ -218,6 +321,7 @@ public final class ColgramNotificationCenter {
                 rawBody = "История правок сохранена в Colgram";
             }
             dispatchInternal(
+                    account,
                     ColgramNotificationPrefs.CAT_EDITED,
                     false,
                     dialogId,
@@ -239,6 +343,7 @@ public final class ColgramNotificationCenter {
                 safeDetails = critical ? "Обнаружена критичная проблема безопасности" : "Аудит безопасности завершён";
             }
             dispatchInternal(
+                    resolveSelectedAccount(),
                     ColgramNotificationPrefs.CAT_DEFENDER,
                     critical,
                     0L,
@@ -260,6 +365,7 @@ public final class ColgramNotificationCenter {
                 safeDetails = "Изменение состояния сетевого маршрута Colgram";
             }
             dispatchInternal(
+                    resolveSelectedAccount(),
                     ColgramNotificationPrefs.CAT_BYPASS,
                     critical,
                     0L,
@@ -281,6 +387,7 @@ public final class ColgramNotificationCenter {
                 safeDetails = critical ? "Кампания приостановлена из-за ограничения" : "Событие рассыльщика Colemailer";
             }
             dispatchInternal(
+                    resolveSelectedAccount(),
                     ColgramNotificationPrefs.CAT_COLEMAILER,
                     critical,
                     0L,
@@ -302,6 +409,7 @@ public final class ColgramNotificationCenter {
                 safeDetails = "Автоочистка кэша Colgram выполнена";
             }
             dispatchInternal(
+                    resolveSelectedAccount(),
                     ColgramNotificationPrefs.CAT_STORAGE,
                     false,
                     0L,
@@ -323,6 +431,7 @@ public final class ColgramNotificationCenter {
                 safeDetails = "Проверьте раздел обновлений в настройках Colgram";
             }
             dispatchInternal(
+                    resolveSelectedAccount(),
                     ColgramNotificationPrefs.CAT_OTA,
                     false,
                     0L,
@@ -368,18 +477,21 @@ public final class ColgramNotificationCenter {
             return postNotification(
                     ctx,
                     TEST_NOTIFICATION_ID,
+                    resolveSelectedAccount(),
                     0L,
                     "Тестовое уведомление Colgram",
                     body,
                     style,
                     sound,
-                    vib);
+                    vib,
+                    false);
         } catch (Throwable ignored) {
             return false;
         }
     }
 
     private static void dispatchInternal(
+            int account,
             int category,
             boolean critical,
             long dialogId,
@@ -395,9 +507,10 @@ public final class ColgramNotificationCenter {
         if (!areAndroidNotificationsEnabled(ctx) || !hasPostNotificationsPermission(ctx)) {
             return;
         }
+        final int resolvedAccount = normalizeAccount(account);
         final long nowMs = System.currentTimeMillis();
         final int hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-        final long currentActive = activeDialogId;
+        final long currentActive = isActiveDialogMatch(resolvedAccount, dialogId) ? dialogId : 0L;
 
         final ColgramNotificationPrefs.Decision[] holder = new ColgramNotificationPrefs.Decision[1];
         LAST_POST_MS_BY_CATEGORY.compute(category, (k, prevMs) -> {
@@ -422,30 +535,41 @@ public final class ColgramNotificationCenter {
             return;
         }
 
-        String finalBody = ColgramNotificationPrefs.redactBodyForPreview(
+        boolean appLocked = isAppPasscodeLocked();
+        boolean encrypted = isEncryptedDialog(dialogId);
+        String previewBody = ColgramNotificationPrefs.redactBodyForPreview(
                 category, rawBody, ColgramNotificationPrefs.isShowContentPreview());
+        String[] safePair = redactForPrivacy(dialogId, title, previewBody, appLocked);
+        String finalTitle = safePair[0];
+        String finalBody = safePair[1];
+        boolean forcePrivateLockscreen = appLocked || encrypted;
+
         int notificationId = EVENT_NOTIFICATION_ID_BASE
                 + Math.floorMod(NEXT_ID_SEQ.getAndIncrement(), EVENT_NOTIFICATION_ID_SPAN);
         postNotification(
                 ctx,
                 notificationId,
+                resolvedAccount,
                 dialogId,
-                title,
+                finalTitle,
                 finalBody,
                 decision.effectiveStyle,
                 decision.effectiveSound,
-                decision.effectiveVibrationMode);
+                decision.effectiveVibrationMode,
+                forcePrivateLockscreen);
     }
 
     private static boolean postNotification(
             Context ctx,
             int notificationId,
+            int account,
             long dialogId,
             String title,
             String body,
             int effectiveStyle,
             boolean effectiveSound,
-            int effectiveVibrationMode) {
+            int effectiveVibrationMode,
+            boolean forcePrivateLockscreen) {
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return false;
 
@@ -456,8 +580,10 @@ public final class ColgramNotificationCenter {
         }
 
         int smallIcon = resolveSmallIcon(ctx);
-        PendingIntent contentIntent = buildLaunchPendingIntent(ctx, notificationId, dialogId);
-        int lockscreenMode = ColgramNotificationPrefs.getLockscreenMode();
+        PendingIntent contentIntent = buildLaunchPendingIntent(ctx, notificationId, account, dialogId);
+        int lockscreenMode = forcePrivateLockscreen
+                ? ColgramNotificationPrefs.LOCKSCREEN_HIDDEN
+                : ColgramNotificationPrefs.getLockscreenMode();
         boolean groupEnabled = ColgramNotificationPrefs.isGroupNotifications();
 
         Notification.Builder builder = createBuilder(ctx, channelId);
@@ -555,7 +681,7 @@ public final class ColgramNotificationCenter {
             builder.setVisibility(Notification.VISIBILITY_PRIVATE);
             Notification.Builder pub = createBuilder(ctx, channelId);
             pub.setSmallIcon(smallIcon)
-                    .setContentTitle(title)
+                    .setContentTitle(resolvePublicLockscreenTitle())
                     .setContentText(ColgramNotificationPrefs.resolvePublicLockscreenText(lockscreenMode, body))
                     .setAutoCancel(true);
             builder.setPublicVersion(pub.build());
@@ -633,7 +759,7 @@ public final class ColgramNotificationCenter {
 
         NotificationChannel ch = new NotificationChannel(channelId, name, importance);
         ch.setGroup(CHANNEL_GROUP_ID);
-        ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        ch.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
 
         if (effectiveStyle == ColgramNotificationPrefs.STYLE_SILENT || !effectiveSound) {
             ch.setSound(null, null);
@@ -670,15 +796,22 @@ public final class ColgramNotificationCenter {
         return 0;
     }
 
-    private static PendingIntent buildLaunchPendingIntent(Context ctx, int requestCode, long dialogId) {
-        try {
-            Intent open = new Intent();
+    static Intent buildLaunchIntent(Context ctx, int account, long dialogId) {
+        Intent open = new Intent();
+        if (ctx != null) {
             open.setClassName(ctx.getPackageName(), "org.telegram.ui.LaunchActivity");
-            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            if (dialogId != 0L) {
-                open.putExtra("colgram_dialog_id", dialogId);
-                open.putExtra("currentAccount", resolveSelectedAccount());
-            }
+        }
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (dialogId != 0L) {
+            open.putExtra("colgram_dialog_id", dialogId);
+            open.putExtra("currentAccount", normalizeAccount(account));
+        }
+        return open;
+    }
+
+    private static PendingIntent buildLaunchPendingIntent(Context ctx, int requestCode, int account, long dialogId) {
+        try {
+            Intent open = buildLaunchIntent(ctx, account, dialogId);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= 23) {
                 flags |= PendingIntent.FLAG_IMMUTABLE;
@@ -716,10 +849,17 @@ public final class ColgramNotificationCenter {
         return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
     }
 
+    /** Test-only helper to simulate Telegram Passcode Lock state cleanly. */
+    static void setAppLockedForTest(Boolean locked) {
+        testAppLockedOverride = locked;
+    }
+
     /** Test-only helper to clear active dialog & cooldown timestamps cleanly. */
     static void resetForTest() {
         appContext = null;
         activeDialogId = 0L;
+        activeAccount = -1;
+        testAppLockedOverride = null;
         LAST_POST_MS_BY_CATEGORY.clear();
     }
 }

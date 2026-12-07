@@ -664,20 +664,17 @@ public class ColgramPluginsActivity extends BaseFragment {
     }
 
     private static String readTextFromUri(Context ctx, Uri uri) {
-        try {
-            java.io.InputStream in = ctx.getContentResolver().openInputStream(uri);
+        try (java.io.InputStream in = ctx.getContentResolver().openInputStream(uri)) {
             if (in == null) return null;
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int n;
             while ((n = in.read(buf)) != -1) {
                 if (bos.size() + n > 2 * 1024 * 1024) {
-                    in.close();
                     return null;
                 }
                 bos.write(buf, 0, n);
             }
-            in.close();
             return new String(bos.toByteArray(), "UTF-8");
         } catch (Throwable t) {
             Log.w(TAG, "readTextFromUri failed: " + t.getMessage());
@@ -1144,12 +1141,6 @@ public class ColgramPluginsActivity extends BaseFragment {
         ArrayList<ThemeDescription> list = new ArrayList<>();
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_actionBarDefault));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultIcon));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultTitle));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
                 null, null, null, null, Theme.key_listSelector));
         list.add(new ThemeDescription(listView, 0,
@@ -1182,6 +1173,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                     }
                 }
             }
+            ColgramMenuChrome.styleActionBar(actionBar);
         }, Theme.key_windowBackgroundWhite));
         return list;
     }

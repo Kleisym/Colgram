@@ -267,7 +267,8 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             self.assertIn("hookShouldPreventDeleteBatch(", ms)
             self.assertIn("isDialogMuted(dialogId, 0)", ms)
             self.assertIn("isDialogMuted(resolvedDid, 0)", ms)
-            self.assertIn("shouldPreserveDeletedForDialog(did, colgramDialogMuted)", ms)
+            self.assertIn("// colgram-cg28-allow-manual-clear", ms)
+            self.assertIn("unmarkDialogDeleted(currentAccount, did)", ms)
 
             login = snap1["TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java"].decode("utf-8")
             self.assertIn("ColgramConfig.isContactSyncOptInEnabled()", login)
@@ -289,7 +290,7 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             self.assertIn("showFieldPanelForReplyQuote(replyingMessageObject, replyingQuote);", chat)
             self.assertIn("showFieldPanelForReply(replyingMessageObject);", chat)
             self.assertIn("shouldPreserveDeletedForDialog(dialog_id, getMessagesController().isDialogMuted(dialog_id, 0))", chat)
-            self.assertIn("shouldPreserveDeletedForDialog(did, colgramClearMuted)", chat)
+            self.assertIn("// colgram-cg28-history-cleared-passthrough", chat)
 
             smh = snap1["TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java"].decode("utf-8")
             self.assertIn("colgramBuildDeletedReplyPayload(", smh)
@@ -333,7 +334,7 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
 
     def test_m1_m6_and_s3_database_hook_and_sheet_contracts(self) -> None:
         db = (CORE / "ColgramDatabase.java").read_text(encoding="utf-8").replace("\r\n", "\n")
-        self.assertIn("DATABASE_VERSION = 8;", db)
+        self.assertIn("DATABASE_VERSION = 9;", db)
         self.assertIn('COL_MEDIA_TL = "media_tl";', db)
         self.assertIn("updateMediaRevisionLocalPath(", db)
 

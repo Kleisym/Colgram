@@ -2823,18 +2823,28 @@ public final class ColgramTelegramWsBridge {
                 || (isIpv6BypassEnabledSafe() && (isProtected || !ColgramDpiBypass.isOverlayVpnActive()));
     }
 
+    static boolean shouldSkipBackgroundCellularBulkDnsRefresh(
+            boolean inForeground, boolean cellular, boolean hasCachedOrFallbackEndpoints) {
+        return !inForeground && cellular && hasCachedOrFallbackEndpoints;
+    }
+
     private static List<EdgeEndpoint> candidateEndpointsFor(int dcId, boolean media) {
         long now = System.currentTimeMillis();
-        if (now - resolvedAt > DNS_CACHE_TTL_MS && refreshInFlight.compareAndSet(false, true)) {
+        int bucket = bucketFor(dcId, media);
+        List<EdgeEndpoint> candidates = buildCandidateEndpoints(dcId, lastWorkingByDc.get(bucket), perHostIps,
+                activeDeprioritizedKeys(now), media, isIncludeIpv6Current());
+        boolean skipBgBulkRefresh = shouldSkipBackgroundCellularBulkDnsRefresh(
+                ColgramUiBridge.isAppInForeground(),
+                ColgramDpiBypass.isCellularNetwork(),
+                !candidates.isEmpty());
+        if (!skipBgBulkRefresh && now - resolvedAt > DNS_CACHE_TTL_MS && refreshInFlight.compareAndSet(false, true)) {
             try {
                 DNS_REFRESH_POOL.execute(ColgramTelegramWsBridge::refreshResolvedIps);
             } catch (Throwable rejected) {
                 refreshInFlight.set(false);
             }
         }
-        int bucket = bucketFor(dcId, media);
-        return buildCandidateEndpoints(dcId, lastWorkingByDc.get(bucket), perHostIps,
-                activeDeprioritizedKeys(now), media, isIncludeIpv6Current());
+        return candidates;
     }
 
     /**

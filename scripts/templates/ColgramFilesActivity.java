@@ -1281,15 +1281,7 @@ public class ColgramFilesActivity extends BaseFragment {
             }
         };
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, themeDelegate, Theme.key_windowBackgroundGray));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_actionBarDefault));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultIcon));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultTitle));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_SELECTORCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultSelector));
+                null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
                 null, null, null, null, Theme.key_listSelector));
         list.add(new ThemeDescription(listView, 0,
@@ -1311,16 +1303,7 @@ public class ColgramFilesActivity extends BaseFragment {
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{ColgramMenuChrome.HeroBannerCell.class}, null, null, () -> {
-            if (listView != null) {
-                for (int i = 0; i < listView.getChildCount(); i++) {
-                    View ch = listView.getChildAt(i);
-                    if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
-                        ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
-                    }
-                }
-            }
-        }, Theme.key_windowBackgroundWhite));
+                new Class[]{ColgramMenuChrome.HeroBannerCell.class}, null, null, themeDelegate, Theme.key_windowBackgroundWhite));
         return list;
     }
 }

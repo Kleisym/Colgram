@@ -187,6 +187,18 @@ public class ColgramQuickBarView extends FrameLayout {
                 h.morphAnim = null;
             }
         }
+        if (chipsRow != null) {
+            for (int i = 0, n = chipsRow.getChildCount(); i < n; i++) {
+                View child = chipsRow.getChildAt(i);
+                if (child != null) {
+                    child.animate().cancel();
+                    child.setAlpha(1f);
+                    child.setTranslationX(0f);
+                    child.setScaleX(1f);
+                    child.setScaleY(1f);
+                }
+            }
+        }
     }
 
     /** Subtle horizontal micro-stagger when the QuickBar strip expands into view (strictly gated). */
@@ -449,6 +461,7 @@ public class ColgramQuickBarView extends FrameLayout {
         if (ctx == null || hostFragment == null || anchor == null) return;
         dismissActivePopup();
         org.telegram.ui.Components.ItemOptions io = org.telegram.ui.Components.ItemOptions.makeOptions(hostFragment, anchor);
+        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
         List<String> enabledIds = ColgramConfig.getQuickBarItems();
         for (String id : enabledIds) {
             ActionDef def = findDef(id);
@@ -459,7 +472,7 @@ public class ColgramQuickBarView extends FrameLayout {
             io.add(iconRes, title, () -> executeAction(ctx, def.id));
             org.telegram.ui.ActionBar.ActionBarMenuSubItem last = io.getLast();
             if (last != null) {
-                last.setIconColor(active ? def.accentColor : (Theme.isCurrentThemeDark() ? 0xFFE2E8F0 : def.accentColor));
+                last.setIconColor(active ? def.accentColor : (pal.dark ? 0xFFE2E8F0 : def.accentColor));
             }
         }
         io.addGap();
@@ -775,7 +788,7 @@ public class ColgramQuickBarView extends FrameLayout {
         org.telegram.ui.ActionBar.BottomSheet sheet = new org.telegram.ui.ActionBar.BottomSheet(act, false);
         LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(10), dp(16), dp(16) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(16), dp(10), dp(16), dp(16));
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
 
         View handle = new View(act);

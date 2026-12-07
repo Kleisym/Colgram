@@ -161,6 +161,22 @@ class PostButtonsContractsTests(unittest.TestCase):
             self.assertIn("colgramSendTextWithPendingButtons(", enter)
             self.assertIn("takeDraftMarkupForBot(currentAccount, dialog_id)", enter)
             self.assertIn("R.drawable.msg_mini_customize", enter)
+            badge_init_block = enter.split("// colgram-post-buttons-badge-init", 1)[1].split(
+                "// colgram-post-buttons-badge-deferred", 1
+            )[0]
+            self.assertNotIn("colgramUpdatePostButtonsBadge()", badge_init_block)
+            badge_fn = enter.split("public void colgramUpdatePostButtonsBadge()", 1)[1].split(
+                "public void checkSendButton(boolean animated)", 1
+            )[0]
+            self.assertIn("slowModeButton != null", badge_fn)
+            self.assertLess(badge_fn.index("slowModeButton != null"), badge_fn.index("checkSendButton(false)"))
+            set_dlg_fn = enter.split("public void setDialogId(long id, int account)", 1)[1][:4000]
+            self.assertIn("currentAccount = account;", set_dlg_fn)
+            self.assertIn("// colgram-post-buttons-set-dialog", set_dlg_fn)
+            self.assertLess(
+                set_dlg_fn.index("currentAccount = account;"),
+                set_dlg_fn.index("// colgram-post-buttons-set-dialog"),
+            )
 
             chat = pass1[rel_targets[2]].decode("utf-8")
             self.assertIn("COLGRAM_REQ_PICK_POST_MEDIA = 9744;", chat)
@@ -706,9 +722,15 @@ public class ChatAttachAlert {
                 "checkUi_TopViewVisibility",
                 "calculateIslandTotalHeight",
                 "colgramUpdatePostButtonsBadge",
+                "// colgram-post-buttons-badge-deferred",
+                "slowModeButton != null",
                 "// colgram-post-buttons-premium-emoji-bypass",
             ):
                 self.assertIn(sym, enter_patched)
+            badge_init_clean = enter_patched.split("// colgram-post-buttons-badge-init", 1)[1].split(
+                "// colgram-post-buttons-badge-deferred", 1
+            )[0]
+            self.assertNotIn("colgramUpdatePostButtonsBadge()", badge_init_clean)
             for sym in (
                 "colgramPostButtonsItem",
                 "colgramUpdatePostButtonsHeaderItem",

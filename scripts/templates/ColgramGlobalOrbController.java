@@ -112,6 +112,9 @@ public final class ColgramGlobalOrbController {
         this.activity = activity;
         this.overlayHost = overlayHost;
         this.orbView = new ColgramAiOrbView(activity);
+        if (activity != null) {
+            org.colgram.core.ColgramAiChatStore.initAsync(activity.getApplicationContext());
+        }
 
         orbView.setOnOrbClickListener(this::openAssistantSheet);
         orbView.setOnOrbLongClickListener(() -> {
@@ -489,7 +492,7 @@ public final class ColgramGlobalOrbController {
 
     private void startSpringFlight() {
         if (detached) return;
-        if (hostPaused) {
+        if (hostPaused || !ValueAnimator.areAnimatorsEnabled()) {
             curX = targetX;
             curY = targetY;
             velX = 0f;

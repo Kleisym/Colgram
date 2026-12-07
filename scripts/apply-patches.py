@@ -2996,7 +2996,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -3899,7 +3899,7 @@ def inject_hooks(repo_path):
             selectedObjectGroup = null;
             selectedObjectToEditCaption = null;
             closeMenu(true);
-            org.telegram.ui.ColgramEditHistorySheet.show(getParentActivity(), histDid, histMsgId);
+            org.telegram.ui.ColgramEditHistorySheet.show(getParentActivity(), currentAccount, histDid, histMsgId);
             return;
         }
 """
@@ -8365,6 +8365,10 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramPostButtonsSheet.java",
         "ColgramForwardFolderSheet.java",
         "ColgramFolderForwarder.java",
+        "ColgramLocalProfileHelper.java",
+        "ColgramLocalProfileActivity.java",
+        "ColgramFakeChatListActivity.java",
+        "ColgramFakeChatActivity.java",
     ):
         if not koliti_enabled and name in koliti_stubbed_ui:
             continue
@@ -13773,7 +13777,9 @@ _PERFORMANCE_PATCH_SPECS = [
             '    private static boolean colgramCounterActiveValid;\n'
             '\n'
             '    private void drawCounterBackground(Canvas canvas, Paint paint, boolean drawBubble, boolean drawCounterMuted, boolean outline) {\n'
-            '        final boolean useAeroShader = !drawCounterMuted && currentDialogFolderId == 0 && !isTopic && paint.getShader() == null;\n'
+            '        final boolean useAeroShader = !drawCounterMuted && currentDialogFolderId == 0 && !isTopic && paint.getShader() == null\n'
+            '                && org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()\n'
+            '                && org.colgram.core.ColgramDesignConfig.getNeonIntensity() > 0;\n'
             '        if (useAeroShader) {\n'
             '            final Paint aeroPaint = org.telegram.ui.ColgramAeroStyler.getAeroBadgePaint(paint.getAlpha(), paint.getColorFilter());\n'
             '            final float cx = rect.centerX();\n'
@@ -13900,7 +13906,18 @@ _PERFORMANCE_PATCH_SPECS = [
         (
             '                } else if (!isTopic) {\n'
             '                    int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();\n'
-            '                    int activeBg = customAccent != 0 ? customAccent : Theme.dialogs_countPaint.getColor();\n'
+            '                    boolean useAeroBadgeBg = paint.getShader() == null\n'
+            '                            && org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()\n'
+            '                            && org.colgram.core.ColgramDesignConfig.getNeonIntensity() > 0;\n'
+            '                    int activeBg;\n'
+            '                    if (useAeroBadgeBg) {\n'
+            '                        activeBg = customAccent != 0\n'
+            '                                ? customAccent\n'
+            '                                : ((Theme.isCurrentThemeDark() && org.colgram.core.ColgramConfig.isCyberThemeEnabled())\n'
+            '                                        ? 0xFFFF2438 : 0xFFE11D48);\n'
+            '                    } else {\n'
+            '                        activeBg = Theme.dialogs_countPaint.getColor();\n'
+            '                    }\n'
             '                    int resolvedText;\n'
             '                    if (colgramCounterActiveValid && colgramCounterActiveBaseText == savedCountTextColor && colgramCounterActiveBg == activeBg) {\n'
             '                        resolvedText = colgramCounterActiveResolved;\n'
@@ -14519,7 +14536,10 @@ _SUPERSEDED_PERF_MARKERS = {
     "MessagesController.java perf #6": "// Colgram S2: overflow-only apply folder pins",
     "MessagesController.java perf #7": "// Colgram S2: clear local pin on server success",
     "MessagesController.java perf #9": "colgramTriggerHotMediaPrefetch(",
-    "MessagesStorage.java perf #1": 'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);',
+    "MessagesStorage.java perf #1": (
+        'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);',
+        "// colgram-cg28-allow-manual-clear",
+    ),
     "MessagesStorage.java perf #3": "colgramPositive",
     "ChatMessageCell.java perf #1": "colgramConsumePendingDeleteAnim(",
     "ChatMessageCell.java perf #2": "colgramHasPendingDeleteAnim(",
@@ -14597,6 +14617,8 @@ _SUPERSEDED_ATTACH_SPOOF_MARKERS = {
     "MessagesController.java alreadyDeletedPurge full DB purge": "if (colgramHasPositivePurge)",
     "AndroidUtilities.java safe colgram_inbox/sharing/sandbox exemption in isInternalUri": "// Allow user-selected external attachments staged safely in Colgram's inbox or sharing dir",
     "ChatActivity.java didSelectFiles null-safe fmessages & files": "// colgram-post-buttons-did-select-files",
+    "DialogCell.java perf #11": "private void drawCounterBackground(Canvas canvas, Paint paint, boolean drawBubble, boolean drawCounterMuted, boolean outline) {",
+    "DialogCell.java perf #13": "if (colgramCounterActiveValid && colgramCounterActiveBaseText == savedCountTextColor && colgramCounterActiveBg == activeBg) {",
 }
 
 
@@ -14605,7 +14627,9 @@ def _has_superseded_marker(filepath, label, marker_map):
     if not marker or not os.path.exists(filepath):
         return False
     with open(filepath, "r", encoding="utf-8", errors="ignore", newline="") as f:
-        return marker.replace("\r\n", "\n") in f.read().replace("\r\n", "\n")
+        norm = f.read().replace("\r\n", "\n")
+    markers = (marker,) if isinstance(marker, str) else marker
+    return any(m.replace("\r\n", "\n") in norm for m in markers)
 
 
 def inject_performance_patches(repo_path):
@@ -18393,7 +18417,7 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '        }\n'
             '        int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n'
             '        boolean colgramCyberActive = org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
-            '                && (customSurf == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf));\n'
+            '                && (customSurf != 0 ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf) : provider.isDark());\n'
             '        if (colgramCyberActive) {\n'
             '            // Delegate to the shared palette so this path and the\n'
             '            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n'
@@ -18409,7 +18433,7 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n'
             '        boolean effectiveDark = customSurf != 0\n'
             '                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n'
-            '                : (provider.isDark() || colgramHasDarkSurface());\n'
+            '                : provider.isDark();\n'
             '        if (resolved == 0 && effectiveDark) {\n'
             '            if (colgramNightHasKey(key)) {\n'
             '                resolved = colgramNightColor(key);\n'
@@ -19173,10 +19197,26 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
 ]
 
 
+_SUPERSEDED_CG24_THEME_MARKERS = {
+    "Theme.java CG24 #5 skip dark-foreground rewrite on Cyber scrims and unify customSurface polarity in getColor/getCurrentColor": (
+        "boolean effectiveDark = customSurf != 0"
+    ),
+    "Theme.java CG24 #8 unify light/dark customSurface polarity in colgramGuardImpl": (
+        "int bgKey = (key == key_dialogFloatingButton) ? key_dialogBackground : key_windowBackgroundWhite;\n"
+        "                int winBg = colgramEffectiveColor(bgKey, colgramCyber, provider);"
+    ),
+    "Theme.java CG24 #10 colgramCustomSurfaceOverride helper and colgramEffectiveColor light/dark support": (
+        "private static int colgramCustomSurfaceOverride(int key, int customSurface) {"
+    ),
+}
+
+
 def inject_cg24_theme_contrast_patches(repo_path):
     """Apply CG24 theme scrim, white-foreground, paint-cache, service-ink, and custom-surface polarity fixes."""
     for rel_path, label, target, replacement in _CG24_THEME_CONTRAST_PATCH_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
+        if _has_superseded_marker(full_path, label, _SUPERSEDED_CG24_THEME_MARKERS):
+            continue
         _patch_file_eol(full_path, target, replacement, label)
 
 
@@ -19192,7 +19232,7 @@ def inject_cg27_dialogs_ui_patches(repo_path):
         norm = raw.replace("\r\n", "\n")
         old_n = old_block.replace("\r\n", "\n")
         new_n = new_block.replace("\r\n", "\n")
-        if (marker and marker in norm) or (new_n and new_n in norm):
+        if (marker and marker in norm) or (not marker and new_n and new_n in norm):
             return False
         if old_n not in norm:
             PATCH_MISSES.append(label)
@@ -19851,6 +19891,320 @@ def inject_cg27_dialogs_ui_patches(repo_path):
     print(" [+] Applied CG27 DialogsActivity UI/QuickBar/Search/Forward-Folder patches")
 
 
+def inject_cg28_visual_ui_patches(repo_path):
+    """CG28: Fix Theme.java per-chat polarity leak + custom accent readability,
+    DialogCell Aero badge gating & contrast ink alignment, and DialogsActivity QuickBar live theme refresh."""
+    def _apply_cg28_eol(filepath, old_block, new_block, label, marker=None):
+        if not os.path.isfile(filepath):
+            return False
+        with open(filepath, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            raw = fh.read()
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        norm = raw.replace("\r\n", "\n")
+        old_n = old_block.replace("\r\n", "\n")
+        new_n = new_block.replace("\r\n", "\n")
+        if (marker and marker in norm) or (not marker and new_n and new_n in norm):
+            return False
+        if old_n not in norm:
+            PATCH_MISSES.append(label)
+            return False
+        updated = norm.replace(old_n, new_n, 1)
+        out = updated.replace("\n", eol) if eol == "\r\n" else updated
+        return write_text_if_changed(filepath, out, encoding="utf-8", newline="")
+
+    # 1. Theme.java (P0-2): per-chat polarity leak, customSurface/provider-aware isDarkOut, custom accent readability
+    theme_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar", "Theme.java"
+    )
+    _apply_cg28_eol(
+        theme_path,
+        """        int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();
+        boolean colgramCyberActive = org.colgram.core.ColgramConfig.isCyberThemeEnabled()
+                && (customSurf == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf));
+        if (colgramCyberActive) {
+            // Delegate to the shared palette so this path and the
+            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.
+            int colgramCyberColor = colgramCyberOverride(key);
+            if (colgramCyberColor != 0) {
+                if (colgramIsScrimOrOverlayBgKey(key)) {
+                    return colgramCyberColor;
+                }
+                return colgramGuard(key, colgramCyberColor, provider);
+            }
+        }
+        int resolved = provider.getColor(key);
+        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();
+        boolean effectiveDark = customSurf != 0
+                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)
+                : (provider.isDark() || colgramHasDarkSurface());""",
+        """        int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();
+        boolean colgramCyberActive = org.colgram.core.ColgramConfig.isCyberThemeEnabled()
+                && (customSurf != 0 ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf) : provider.isDark());
+        if (colgramCyberActive) {
+            // Delegate to the shared palette so this path and the
+            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.
+            int colgramCyberColor = colgramCyberOverride(key);
+            if (colgramCyberColor != 0) {
+                if (colgramIsScrimOrOverlayBgKey(key)) {
+                    return colgramCyberColor;
+                }
+                return colgramGuard(key, colgramCyberColor, provider);
+            }
+        }
+        int resolved = provider.getColor(key);
+        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();
+        boolean effectiveDark = customSurf != 0
+                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)
+                : provider.isDark();""",
+        "Theme.getColor(key, provider) per-chat polarity leak fix",
+        marker="        boolean effectiveDark = customSurf != 0\n                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n                : provider.isDark();",
+    )
+    _apply_cg28_eol(
+        theme_path,
+        """        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0
+                && (key == key_chat_outBubbleGradient1
+                        || key == key_chat_outBubbleGradient2
+                        || key == key_chat_outBubbleGradient3)
+                && colgramHasDarkSurface()) {
+            return key == key_chat_outBubbleGradient1 ? colgramCustomDarkOutBubble(customAccent) : 0;
+        }""",
+        """        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        boolean isDarkOutCur = customSurf != 0
+                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)
+                : (colgramCyberActive || colgramHasDarkSurface());
+        if (customAccent != 0
+                && (key == key_chat_outBubbleGradient1
+                        || key == key_chat_outBubbleGradient2
+                        || key == key_chat_outBubbleGradient3)
+                && isDarkOutCur) {
+            return key == key_chat_outBubbleGradient1 ? colgramCustomDarkOutBubble(customAccent) : 0;
+        }""",
+        "Theme.getCurrentColor customSurface-aware isDarkOut",
+        marker="boolean isDarkOutCur = customSurf != 0",
+    )
+    _apply_cg28_eol(
+        theme_path,
+        """        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0) {
+            if (key == key_actionBarTabActiveText
+                    || key == key_actionBarTabLine
+                    || key == key_chats_actionBackground
+                    || key == key_chats_unreadCounter
+                    || key == key_switchTrackChecked
+                    || key == key_switch2TrackChecked
+                    || key == key_checkbox
+                    || key == key_radioBackgroundChecked
+                    || key == key_windowBackgroundWhiteBlueText
+                    || key == key_windowBackgroundWhiteBlueText2
+                    || key == key_windowBackgroundWhiteBlueText4
+                    || key == key_windowBackgroundWhiteBlueHeader
+                    || key == key_windowBackgroundWhiteValueText
+                    || key == key_featuredStickers_addButton
+                    || key == key_dialogFloatingButton
+                    || key == key_chat_messagePanelSend
+                    || key == key_chat_goDownButtonCounterBackground
+                    || key == key_actionBarDefaultTitle) {
+                if (key == key_actionBarDefaultTitle) {
+                    if (org.colgram.core.ColgramConfig.isCyberThemeEnabled() || colgramHasDarkSurface()) {
+                        color = customAccent;
+                    }
+                } else {
+                    color = customAccent;
+                }
+            } else if (key == key_chat_outBubble || key == key_chat_outBubbleGradient1) {
+                boolean isDarkOut = org.colgram.core.ColgramConfig.isCyberThemeEnabled() || colgramHasDarkSurface();
+                if (isDarkOut) {
+                    color = colgramCustomDarkOutBubble(customAccent);
+                }
+            }
+        }
+        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();
+        if (customSurface != 0) {
+            int surfOv = colgramCustomSurfaceOverride(key, customSurface);
+            if (surfOv != 0) {
+                color = surfOv;
+            }
+        }
+        boolean colgramCyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled()
+                && (customSurface == 0 || org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface));
+        boolean colgramDarkSurface = customSurface != 0
+                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)
+                : (colgramCyber || (provider != null ? provider.isDark() : colgramHasDarkSurface()));""",
+        """        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();
+        boolean colgramCyber = org.colgram.core.ColgramConfig.isCyberThemeEnabled()
+                && (customSurface != 0
+                        ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)
+                        : (provider == null || provider.isDark()));
+        boolean colgramDarkSurface = customSurface != 0
+                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)
+                : (colgramCyber || (provider != null ? provider.isDark() : colgramHasDarkSurface()));
+        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0) {
+            if (key == key_actionBarTabActiveText
+                    || key == key_actionBarTabLine
+                    || key == key_chats_actionBackground
+                    || key == key_chats_unreadCounter
+                    || key == key_switchTrackChecked
+                    || key == key_switch2TrackChecked
+                    || key == key_checkbox
+                    || key == key_radioBackgroundChecked
+                    || key == key_featuredStickers_addButton
+                    || key == key_dialogFloatingButton
+                    || key == key_chat_messagePanelSend
+                    || key == key_chat_goDownButtonCounterBackground) {
+                int bgKey = (key == key_dialogFloatingButton) ? key_dialogBackground : key_windowBackgroundWhite;
+                int winBg = colgramEffectiveColor(bgKey, colgramCyber, provider);
+                color = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                        customAccent, winBg, 0xff7ec8ff, 0xff1565c0, 3.0);
+            } else if (key == key_windowBackgroundWhiteBlueText
+                    || key == key_windowBackgroundWhiteBlueText2
+                    || key == key_windowBackgroundWhiteBlueText4
+                    || key == key_windowBackgroundWhiteBlueHeader
+                    || key == key_windowBackgroundWhiteValueText) {
+                color = customAccent;
+            } else if (key == key_actionBarDefaultTitle) {
+                if (colgramDarkSurface) {
+                    color = customAccent;
+                }
+            } else if (key == key_chat_outBubble || key == key_chat_outBubbleGradient1) {
+                if (colgramDarkSurface) {
+                    color = colgramCustomDarkOutBubble(customAccent);
+                }
+            }
+        }
+        if (customSurface != 0) {
+            int surfOv = colgramCustomSurfaceOverride(key, customSurface);
+            if (surfOv != 0) {
+                color = surfOv;
+            }
+        }""",
+        "Theme.colgramGuardImpl accent readability & polarity-aware isDarkOut",
+        marker="int bgKey = (key == key_dialogFloatingButton) ? key_dialogBackground : key_windowBackgroundWhite;\n                int winBg = colgramEffectiveColor(bgKey, colgramCyber, provider);",
+    )
+    _apply_cg28_eol(
+        theme_path,
+        """        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0) {
+            if (key == key_chats_unreadCounter || key == key_chats_actionBackground
+                    || key == key_featuredStickers_addButton || key == key_dialogFloatingButton) {
+                return customAccent;
+            }
+            if ((key == key_chat_outBubble || key == key_chat_outBubbleGradient1)
+                    && (cyber || colgramHasDarkSurface())) {
+                return colgramCustomDarkOutBubble(customAccent);
+            }
+        }
+        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();""",
+        """        int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();
+        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0) {
+            if (key == key_chats_unreadCounter || key == key_chats_actionBackground
+                    || key == key_featuredStickers_addButton || key == key_dialogFloatingButton) {
+                int bgKey = (key == key_dialogFloatingButton) ? key_dialogBackground : key_windowBackgroundWhite;
+                int winBg = colgramEffectiveColor(bgKey, cyber, provider);
+                return org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                        customAccent, winBg, 0xff7ec8ff, 0xff1565c0, 3.0);
+            }
+            boolean darkOutEff = customSurface != 0
+                    ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)
+                    : (cyber || (provider != null ? provider.isDark() : colgramHasDarkSurface()));
+            if ((key == key_chat_outBubble || key == key_chat_outBubbleGradient1) && darkOutEff) {
+                return colgramCustomDarkOutBubble(customAccent);
+            }
+        }""",
+        "Theme.colgramEffectiveColor accent readability & polarity-aware darkOut",
+        marker="boolean darkOutEff = customSurface != 0",
+    )
+    _apply_cg28_eol(
+        theme_path,
+        """        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0 && (cyber || colgramHasDarkSurface())
+                && (key == key_chat_outBubbleGradient1 || key == key_chat_outBubbleGradient2 || key == key_chat_outBubbleGradient3)) {
+            return key == key_chat_outBubbleGradient1 ? colgramCustomDarkOutBubble(customAccent) : 0;
+        }""",
+        """        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0
+                && (key == key_chat_outBubbleGradient1 || key == key_chat_outBubbleGradient2 || key == key_chat_outBubbleGradient3)) {
+            int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();
+            boolean darkOutStop = customSurface != 0
+                    ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurface)
+                    : (cyber || (provider != null ? provider.isDark() : colgramHasDarkSurface()));
+            if (darkOutStop) {
+                return key == key_chat_outBubbleGradient1 ? colgramCustomDarkOutBubble(customAccent) : 0;
+            }
+        }""",
+        "Theme.colgramRawGradientStop polarity-aware darkOut",
+        marker="boolean darkOutStop = customSurface != 0",
+    )
+
+    # 2. DialogCell.java (P0-3): gate Aero badge gradient on menu effects + neon intensity and align drawCounter ink bg
+    dialog_cell_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells", "DialogCell.java"
+    )
+    _apply_cg28_eol(
+        dialog_cell_path,
+        """    private void drawCounterBackground(Canvas canvas, Paint paint, boolean drawBubble, boolean drawCounterMuted, boolean outline) {
+        final boolean useAeroShader = !drawCounterMuted && currentDialogFolderId == 0 && !isTopic && paint.getShader() == null;""",
+        """    private void drawCounterBackground(Canvas canvas, Paint paint, boolean drawBubble, boolean drawCounterMuted, boolean outline) {
+        final boolean useAeroShader = !drawCounterMuted && currentDialogFolderId == 0 && !isTopic && paint.getShader() == null
+                && org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                && org.colgram.core.ColgramDesignConfig.getNeonIntensity() > 0;""",
+        "DialogCell.drawCounterBackground gate Aero badge on menuEffects & neonIntensity",
+        marker="&& org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()\n                && org.colgram.core.ColgramDesignConfig.getNeonIntensity() > 0;",
+    )
+    _apply_cg28_eol(
+        dialog_cell_path,
+        """                } else if (!isTopic) {
+                    int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+                    int activeBg = customAccent != 0 ? customAccent : Theme.dialogs_countPaint.getColor();""",
+        """                } else if (!isTopic) {
+                    int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+                    boolean useAeroBadgeBg = paint.getShader() == null
+                            && org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                            && org.colgram.core.ColgramDesignConfig.getNeonIntensity() > 0;
+                    int activeBg;
+                    if (useAeroBadgeBg) {
+                        activeBg = customAccent != 0
+                                ? customAccent
+                                : ((Theme.isCurrentThemeDark() && org.colgram.core.ColgramConfig.isCyberThemeEnabled())
+                                        ? 0xFFFF2438 : 0xFFE11D48);
+                    } else {
+                        activeBg = Theme.dialogs_countPaint.getColor();
+                    }""",
+        "DialogCell.drawCounter align activeBg ink with Aero badge shader",
+        marker="boolean useAeroBadgeBg = paint.getShader() == null",
+    )
+
+    # 3. DialogsActivity.java (P0-6): register colgramQuickBarView in getThemeDescriptions()
+    dialogs_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "DialogsActivity.java"
+    )
+    _apply_cg28_eol(
+        dialogs_path,
+        """        if (activeGiftAuctionsHintCell != null) {
+            SimpleThemeDescription.add(arrayList, activeGiftAuctionsHintCell::updateColors, Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhiteBlackText, Theme.key_windowBackgroundWhiteGrayText, Theme.key_windowBackgroundWhiteValueText, Theme.key_text_RedBold);
+        }
+
+        return arrayList;""",
+        """        if (activeGiftAuctionsHintCell != null) {
+            SimpleThemeDescription.add(arrayList, activeGiftAuctionsHintCell::updateColors, Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhiteBlackText, Theme.key_windowBackgroundWhiteGrayText, Theme.key_windowBackgroundWhiteValueText, Theme.key_text_RedBold);
+        }
+        if (colgramQuickBarView != null) {
+            SimpleThemeDescription.add(arrayList, () -> {
+                if (colgramQuickBarView != null) {
+                    colgramQuickBarView.updatePillStatesInPlace();
+                }
+            }, Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundGray, Theme.key_actionBarDefault, Theme.key_chats_actionBackground);
+        }
+
+        return arrayList;""",
+        "DialogsActivity.getThemeDescriptions register colgramQuickBarView live refresh",
+        marker="if (colgramQuickBarView != null) {\n            SimpleThemeDescription.add(arrayList,",
+    )
+    print(" [+] Applied CG28 Visual/Theme/DialogCell/QuickBar patches")
+
+
 def strip_settings_activity_list_animation(repo_path):
     """Strip legacy ColgramMenuChrome.attachDynamicListAnimations(listView) from SettingsActivity (both consolidated & fresh)."""
     sa_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "SettingsActivity.java")
@@ -20006,6 +20360,15 @@ def main():
     inject_cg24_notifications_patches(target_repo, patch_file, _patch_file_eol)
     inject_cg24_theme_contrast_patches(target_repo)
     inject_cg27_dialogs_ui_patches(target_repo)
+    inject_cg28_visual_ui_patches(target_repo)
+    from patch_proxylist_warp import apply_voip_call_proxy as inject_cg28_group_call_routes
+    inject_cg28_group_call_routes(target_repo)
+    from cg28_privacy_protocol_patches import apply as inject_cg28_privacy_protocol_patches
+    inject_cg28_privacy_protocol_patches(target_repo, patch_file, _patch_file_eol)
+    from cg28_local_profile_patches import apply as inject_cg28_local_profile_patches
+    inject_cg28_local_profile_patches(target_repo, patch_file, _patch_file_eol)
+    from cg28_fake_chat_patches import apply as inject_cg28_fake_chat_patches
+    inject_cg28_fake_chat_patches(target_repo, patch_file, _patch_file_eol)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

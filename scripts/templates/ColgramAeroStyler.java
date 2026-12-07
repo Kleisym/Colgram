@@ -89,7 +89,11 @@ public final class ColgramAeroStyler {
         }
 
         public static Palette resolve() {
-            boolean dark = Theme.isCurrentThemeDark();
+            return resolve(null);
+        }
+
+        public static Palette resolve(Theme.ResourcesProvider rp) {
+            boolean dark = rp != null ? rp.isDark() : Theme.isCurrentThemeDark();
             boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
 
             int customSurface = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();
@@ -112,11 +116,11 @@ public final class ColgramAeroStyler {
                 accentPrimary = 0xFFFF3344; accentSecondary = 0xFFFF6B7A; accentSoft = 0x2AFF3344;
                 semanticEmerald = 0xFF34D399; semanticAmber = 0xFFFBBF24; semanticCyan = 0xFF38BDF8; semanticCrimson = 0xFFFF4D5E;
             } else if (dark) {
-                int tgGray = Theme.getColor(Theme.key_windowBackgroundGray);
-                int tgWhite = Theme.getColor(Theme.key_windowBackgroundWhite);
-                int tgDialog = Theme.getColor(Theme.key_dialogBackground);
-                int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
-                int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText);
+                int tgGray = Theme.getColor(Theme.key_windowBackgroundGray, rp);
+                int tgWhite = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
+                int tgDialog = Theme.getColor(Theme.key_dialogBackground, rp);
+                int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp);
+                int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp);
                 int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFF0B0E16;
                 int baseCard = (customSurface == 0 && (tgWhite >>> 24) >= 0xE0) ? (0xFF000000 | tgWhite) : 0xFF171C2A;
                 if (customSurface == 0 && baseCard == baseBg) {
@@ -135,11 +139,11 @@ public final class ColgramAeroStyler {
                 accentPrimary = 0xFFE11D48; accentSecondary = 0xFFFB7185; accentSoft = 0x24E11D48;
                 semanticEmerald = 0xFF34D399; semanticAmber = 0xFFFBBF24; semanticCyan = 0xFF38BDF8; semanticCrimson = 0xFFFB7185;
             } else {
-                int tgGray = Theme.getColor(Theme.key_windowBackgroundGray);
-                int tgWhite = Theme.getColor(Theme.key_windowBackgroundWhite);
-                int tgDialog = Theme.getColor(Theme.key_dialogBackground);
-                int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
-                int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText);
+                int tgGray = Theme.getColor(Theme.key_windowBackgroundGray, rp);
+                int tgWhite = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
+                int tgDialog = Theme.getColor(Theme.key_dialogBackground, rp);
+                int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp);
+                int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp);
                 int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFFF4F6FA;
                 int baseCard = (customSurface == 0 && (tgWhite >>> 24) >= 0xE0) ? (0xFF000000 | tgWhite) : 0xFFFFFFFF;
                 int baseDialog = (customSurface == 0 && (tgDialog >>> 24) >= 0xE0) ? (0xFF000000 | tgDialog) : baseCard;

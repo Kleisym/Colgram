@@ -24,7 +24,7 @@ import java.util.TreeSet;
 /**
  * Portable JSON backup and restore for Colgram settings (schema v2, {@code .colgram-settings}).
  * <p>
- * Covers all 11 portable configuration stores by default, supports opt-in network links
+ * Covers all 12 portable configuration stores by default, supports opt-in network links
  * (VPN subscription, manual proxies, MASQUE edge override), enforces per-store allowlists and
  * secret/path blocklists on both export and import, verifies SHA-256 integrity over canonical
  * {@code stores} JSON before mutating any preferences, and keeps full backward compatibility
@@ -49,6 +49,7 @@ public final class ColgramSettingsBackup {
     private static final String PREFS_POST_BUTTONS = "colgram_post_buttons_prefs";
     private static final String PREFS_TEMPMAIL = "colgram_tempmail";
     private static final String PREFS_FOLDER_META = "colgram_folder_meta";
+    private static final String PREFS_LOCAL_PROFILE = "colgram_local_profile";
 
     private static final String PREFS_SUBSCRIPTION = "colgram_subscription";
     private static final String PREFS_PROXIES = "colgram_proxies";
@@ -65,7 +66,8 @@ public final class ColgramSettingsBackup {
             PREFS_PLUGINS,
             PREFS_POST_BUTTONS,
             PREFS_TEMPMAIL,
-            PREFS_FOLDER_META
+            PREFS_FOLDER_META,
+            PREFS_LOCAL_PROFILE
     };
 
     public static final String[] OPT_IN_NETWORK_STORES = {
@@ -170,7 +172,7 @@ public final class ColgramSettingsBackup {
         }
     }
 
-    /** Exports all 11 portable Colgram settings stores (excluding VPN/proxy links) into v2 JSON. */
+    /** Exports all 12 portable Colgram settings stores (excluding VPN/proxy links) into v2 JSON. */
     public static String exportToJson(Context context) {
         return exportToJson(context, false);
     }
@@ -533,6 +535,9 @@ public final class ColgramSettingsBackup {
         } catch (Throwable ignored) {}
         try {
             ColgramFolderMetaStore.reloadFromDisk(ctx);
+        } catch (Throwable ignored) {}
+        try {
+            ColgramLocalProfileStore.reloadFromDisk(ctx);
         } catch (Throwable ignored) {}
     }
 

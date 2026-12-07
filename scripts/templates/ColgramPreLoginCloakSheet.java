@@ -75,7 +75,7 @@ public final class ColgramPreLoginCloakSheet {
         } catch (Throwable ignored) {}
 
         final boolean ru = isRuLocale();
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
 
         LinearLayout root = ColgramUiKit.makeSheetRoot(act, pal);
         root.addView(
@@ -169,12 +169,10 @@ public final class ColgramPreLoginCloakSheet {
 
         root.addView(toggleCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-        // 3. Quick actions row: Random Profile + Custom Model
-        LinearLayout quickRow = new LinearLayout(act);
-        quickRow.setOrientation(LinearLayout.HORIZONTAL);
-
+        // 3. Quick actions row: Random Profile + Custom Model (adaptive horizontal / vertical)
         TextView randomBtn = ColgramUiKit.makeCtaButton(
                 act,
+                pal,
                 ru ? "Случайный профиль" : "Random profile",
                 pal.cardSurface,
                 pal.accentPrimary,
@@ -183,14 +181,14 @@ public final class ColgramPreLoginCloakSheet {
         );
         TextView customBtn = ColgramUiKit.makeCtaButton(
                 act,
+                pal,
                 ru ? "Своя модель…" : "Custom model…",
                 pal.cardSurface,
                 pal.textPrimary,
                 true,
                 pal.borderSubtle
         );
-        quickRow.addView(randomBtn, LayoutHelper.createLinear(0, 42, 1f, 0, 0, 8, 0));
-        quickRow.addView(customBtn, LayoutHelper.createLinear(0, 42, 1f));
+        LinearLayout quickRow = ColgramUiKit.buildAdaptiveActionButtons(act, customBtn, randomBtn, 1f, 1f);
         root.addView(quickRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         // 4. Scrollable hardware preset list derived directly from ColgramCloak.getPresetProfiles()
@@ -426,15 +424,16 @@ public final class ColgramPreLoginCloakSheet {
 
         TextView doneBtn = ColgramUiKit.makeCtaButton(
                 act,
+                pal,
                 ru ? "Готово" : LocaleController.getString(R.string.Done),
                 pal.accentPrimary,
-                0xFFFFFFFF,
+                pal.onAccentPrimary,
                 false,
                 0
         );
         ctaBtnRef[0] = doneBtn;
         doneBtn.setOnClickListener(v -> sheet.dismiss());
-        root.addView(doneBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, ColgramUiKit.CTA_HEIGHT_DP));
+        root.addView(doneBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         refreshUi.run();
 

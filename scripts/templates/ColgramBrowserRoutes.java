@@ -8,6 +8,7 @@ import android.webkit.WebView;
 
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
+import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -251,10 +252,25 @@ public final class ColgramBrowserRoutes {
     private static void applyWebViewProxyOverride(WebView webView, Decision decision,
                                                   boolean strictOrAnon, boolean needsProxyRule) {
         if (webView == null) return;
+        boolean strict = ColgramConfig.isStrictProxySecurityEnabled();
+        boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+        boolean routeAllowed = ColgramBrowserRoutePolicy.isRouteAllowed(decision, strict, maxAnon);
+        boolean viaSystemTunnel = ColgramBrowserRoutePolicy.usesSystemTunnel(decision);
+        boolean mustFailClosed = !routeAllowed || (needsProxyRule && strictOrAnon && !viaSystemTunnel && TextUtils.isEmpty(decision.proxyRule));
         boolean asyncCallbackScheduled = false;
         try {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                if (!TextUtils.isEmpty(decision.proxyRule)) {
+            if (viaSystemTunnel) {
+                // Active WARP or subscription VPN carries WebView traffic via system TUN; clear any stale proxy override.
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                    ProxyController.getInstance().clearProxyOverride(Runnable::run,
+                            () -> completeProxyGate(webView, true));
+                    asyncCallbackScheduled = true;
+                } else {
+                    completeProxyGate(webView, true);
+                    asyncCallbackScheduled = true;
+                }
+            } else if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                if (!mustFailClosed && !TextUtils.isEmpty(decision.proxyRule)) {
                     ProxyConfig config = new ProxyConfig.Builder()
                             .addProxyRule(decision.proxyRule)
                             .addBypassRule("127.0.0.1")
@@ -263,10 +279,12 @@ public final class ColgramBrowserRoutes {
                     ProxyController.getInstance().setProxyOverride(config, Runnable::run,
                             () -> completeProxyGate(webView, true));
                     asyncCallbackScheduled = true;
-                } else if (needsProxyRule && strictOrAnon) {
+                } else if (mustFailClosed) {
                     notifyProxyOverrideIssue(webView,
                             "Встроенный браузер заблокирован",
-                            "Не удалось поднять прокси-маршрут WebView (" + decision.mode.label + ")",
+                            !TextUtils.isEmpty(decision.hint)
+                                    ? decision.hint
+                                    : "Не удалось поднять маршрут WebView (" + decision.mode.label + ")",
                             true);
                     ProxyController.getInstance().clearProxyOverride(Runnable::run,
                             () -> completeProxyGate(webView, false));
@@ -277,7 +295,7 @@ public final class ColgramBrowserRoutes {
                     asyncCallbackScheduled = true;
                 }
             } else {
-                boolean failClosed = needsProxyRule && strictOrAnon;
+                boolean failClosed = mustFailClosed || (needsProxyRule && strictOrAnon);
                 notifyProxyOverrideIssue(webView,
                         failClosed ? "Встроенный браузер заблокирован" : "Браузер открыт напрямую",
                         failClosed
@@ -290,7 +308,7 @@ public final class ColgramBrowserRoutes {
                 }
             }
         } catch (Throwable t) {
-            if (needsProxyRule && strictOrAnon) {
+            if (mustFailClosed || (needsProxyRule && strictOrAnon)) {
                 notifyProxyOverrideIssue(webView,
                         "Ошибка прокси WebView",
                         t.getClass().getSimpleName(),
@@ -300,7 +318,7 @@ public final class ColgramBrowserRoutes {
             }
         }
         if (!asyncCallbackScheduled) {
-            completeProxyGate(webView, !(needsProxyRule && strictOrAnon));
+            completeProxyGate(webView, !mustFailClosed);
         }
     }
 
@@ -314,26 +332,35 @@ public final class ColgramBrowserRoutes {
     private static void applyWebViewHardening(WebView webView, boolean strictFallback) {
         try {
             WebSettings settings = webView.getSettings();
+            boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
             boolean harden = strictFallback
                     || org.colgram.core.ColgramHookHandler.shouldHardenWebView()
-                    || ColgramConfig.isMaxAnonymityEnabled();
+                    || maxAnon;
             if (harden) {
                 settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
                 settings.setAllowFileAccess(false);
                 settings.setAllowFileAccessFromFileURLs(false);
                 settings.setAllowUniversalAccessFromFileURLs(false);
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    settings.setSafeBrowsingEnabled(true);
+                    // SafeBrowsing sends unproxied Google GMS URL lookups; disable under Max Anonymity.
+                    settings.setSafeBrowsingEnabled(!maxAnon);
                 }
             }
-            if (org.colgram.core.ColgramHookHandler.shouldBlockBotLocation() || ColgramConfig.isMaxAnonymityEnabled()) {
+            if (harden || org.colgram.core.ColgramConfig.isCloakEnabled()) {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(
+                            settings, java.util.Collections.emptySet());
+                }
+            }
+            if (org.colgram.core.ColgramHookHandler.shouldBlockBotLocation() || maxAnon) {
                 settings.setGeolocationEnabled(false);
             }
-            if (harden || ColgramConfig.isMaxAnonymityEnabled()) {
+            if (harden || maxAnon) {
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false);
             }
             if (org.colgram.core.ColgramConfig.isCloakEnabled()
-                    || org.colgram.core.ColgramHookHandler.shouldHardenWebView()) {
+                    || org.colgram.core.ColgramHookHandler.shouldHardenWebView()
+                    || maxAnon) {
                 String currentUa = settings.getUserAgentString();
                 if (currentUa != null) {
                     boolean isBotUa = currentUa.contains("Telegram-Android/");
@@ -357,7 +384,8 @@ public final class ColgramBrowserRoutes {
         if (webView == null) return;
         try {
             if (!org.colgram.core.ColgramConfig.isCloakEnabled()
-                    && !org.colgram.core.ColgramHookHandler.shouldHardenWebView()) {
+                    && !org.colgram.core.ColgramHookHandler.shouldHardenWebView()
+                    && !ColgramConfig.isMaxAnonymityEnabled()) {
                 return;
             }
             String js = org.colgram.core.ColgramHookHandler.buildWebViewSpoofJs();
@@ -369,15 +397,18 @@ public final class ColgramBrowserRoutes {
 
     /** Replaces/strips Chromium hardware Client Hint headers when forwarding WebView HTTP requests. */
     public static String filterRequestHeaderValue(String headerName, String headerValue) {
-        if (headerName == null || !org.colgram.core.ColgramConfig.isCloakEnabled()) {
+        if (headerName == null) {
             return headerValue;
         }
         String lower = headerName.toLowerCase(java.util.Locale.US);
-        if ("sec-ch-ua-model".equals(lower)) {
-            return "\"" + org.colgram.core.ColgramCloak.getEffectiveDeviceModel().replace("\"", "") + "\"";
-        }
-        if ("x-requested-with".equals(lower)) {
+        boolean cloak = org.colgram.core.ColgramConfig.isCloakEnabled();
+        boolean harden = cloak || org.colgram.core.ColgramHookHandler.shouldHardenWebView()
+                || ColgramConfig.isMaxAnonymityEnabled();
+        if ("x-requested-with".equals(lower) && harden) {
             return null;
+        }
+        if ("sec-ch-ua-model".equals(lower) && cloak) {
+            return "\"" + org.colgram.core.ColgramCloak.getEffectiveDeviceModel().replace("\"", "") + "\"";
         }
         return headerValue;
     }
@@ -401,17 +432,30 @@ public final class ColgramBrowserRoutes {
             return url.openConnection(Proxy.NO_PROXY);
         }
         Decision decision = evaluate(true);
+        boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+        if (decision.mode == Mode.WARP || decision.mode == Mode.VPN) {
+            if (!decision.tunnelUp) {
+                throw new IOException("Blocked direct connection: " + decision.mode.label + " tunnel is down");
+            }
+            return url.openConnection(Proxy.NO_PROXY);
+        }
         if (decision.mode == Mode.SOCKS5 && decision.strictHttpsOnly
                 && !"https".equalsIgnoreCase(url.getProtocol())) {
             throw new IOException("Blocked cleartext HTTP over third-party SOCKS5 proxy");
         }
         if (decision.mode == Mode.LOCAL_DPI || decision.mode == Mode.SOCKS5) {
+            if (decision.mode == Mode.LOCAL_DPI && maxAnon) {
+                if (org.colgram.core.ColgramHttp.isExternalAnonymizingVpnActive()) {
+                    return url.openConnection(Proxy.NO_PROXY);
+                }
+                throw new IOException("Blocked local DPI direct exit under max-anonymity policy");
+            }
             Relay relay = null;
             if (decision.mode == Mode.LOCAL_DPI && decision.localSocksPort > 0) {
                 relay = new Relay("127.0.0.1", decision.localSocksPort, true);
             } else if (decision.mode == Mode.SOCKS5) {
                 SocksEndpoint endpoint = resolveSelectedSocks();
-                if (endpoint == null && ColgramConfig.isStrictProxySecurityEnabled()) {
+                if (endpoint == null && (ColgramConfig.isStrictProxySecurityEnabled() || maxAnon)) {
                     throw new IOException("No usable SOCKS5 proxy configured for browser route");
                 }
                 if (endpoint != null) {
@@ -430,22 +474,38 @@ public final class ColgramBrowserRoutes {
                     return url.openConnection(new Proxy(Proxy.Type.SOCKS,
                             new InetSocketAddress(InetAddress.getLoopbackAddress(), decision.localSocksPort)));
                 }
-                if (decision.mode == Mode.SOCKS5 && ColgramConfig.isStrictProxySecurityEnabled()) {
+                if (decision.mode == Mode.SOCKS5 && (ColgramConfig.isStrictProxySecurityEnabled() || maxAnon)) {
                     throw new IOException("Failed to open loopback proxy front for SOCKS5");
                 }
             }
-            if (ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled()) {
+            if (ColgramConfig.isStrictProxySecurityEnabled() || maxAnon) {
                 throw new IOException("Blocked direct WebView fallback under strict privacy policy for mode=" + decision.mode);
             }
         }
-        if (ColgramConfig.isMaxAnonymityEnabled()) {
+        if (maxAnon) {
+            if (org.colgram.core.ColgramHttp.isExternalAnonymizingVpnActive()) {
+                return url.openConnection(Proxy.NO_PROXY);
+            }
             java.net.Proxy relayProxy = org.colgram.core.ColgramHttp.pickRelayProxy();
-            if (relayProxy != null) {
+            if (relayProxy != null && isExternalNonDpiProxy(relayProxy)) {
                 return url.openConnection(relayProxy);
             }
             throw new IOException("Blocked direct WebView connection under max-anonymity policy");
         }
         return url.openConnection(Proxy.NO_PROXY);
+    }
+
+    private static boolean isExternalNonDpiProxy(Proxy proxy) {
+        if (proxy == null || Proxy.NO_PROXY.equals(proxy) || proxy.type() == Proxy.Type.DIRECT) {
+            return false;
+        }
+        if (proxy.type() == Proxy.Type.SOCKS && proxy.address() instanceof InetSocketAddress) {
+            String host = ((InetSocketAddress) proxy.address()).getHostString();
+            if (ColgramDohResolver.isLoopbackHost(host)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static void showPicker(Activity activity, Runnable onChanged) {

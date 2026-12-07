@@ -2,9 +2,11 @@ package org.colgram.core;
 
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -59,7 +61,7 @@ public final class ColgramTempMailDiscovery {
     private static final Pattern MAIL_KEYWORD_PATTERN =
             Pattern.compile("(?i)(mail|inbox|guerrilla|disposable|trash|drop|temp|burner|secmail|pokemail|sharklasers|inbucket)");
 
-    private static final Set<String> NON_PROVIDER_HOSTS = Set.of(
+    private static final Set<String> NON_PROVIDER_HOSTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "github.com", "raw.githubusercontent.com", "api.github.com", "gist.github.com",
             "img.shields.io", "shields.io", "w3.org", "www.w3.org", "schema.org",
             "google.com", "www.google.com", "docs.google.com", "play.google.com",
@@ -67,7 +69,7 @@ public final class ColgramTempMailDiscovery {
             "t.me", "telegram.org", "core.telegram.org", "youtube.com", "youtu.be",
             "npmjs.com", "www.npmjs.com", "pypi.org", "opensource.org", "mit-license.org",
             "shields.io.", "avatars.githubusercontent.com", "user-images.githubusercontent.com"
-    );
+    )));
 
     public static final class ProviderSpec {
         public final String id;

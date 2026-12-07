@@ -296,8 +296,38 @@ public final class ColgramPostButtonsBridge {
 
     // --- Per-dialog draft, staged media & sending state management ---
 
+    private static long resolveClientUserId(int currentAccount) {
+        try {
+            return UserConfig.getInstance(currentAccount).getClientUserId();
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
     private static String draftKey(int currentAccount, long dialogId) {
-        return currentAccount + ":" + dialogId;
+        return currentAccount + ":" + resolveClientUserId(currentAccount) + ":" + dialogId;
+    }
+
+    public static void clearAllForAccount(int account) {
+        String prefix = account + ":";
+        for (String key : new ArrayList<>(DRAFTS.keySet())) {
+            if (key != null && key.startsWith(prefix)) {
+                ColgramPostButtonsModel.DraftState prev = DRAFTS.remove(key);
+                if (prev != null && prev.hasStagedMedia()) {
+                    deleteStagedMediaPathQuietly(prev.stagedMediaPath);
+                }
+            }
+        }
+        for (String key : new ArrayList<>(PENDING_BOT_MEDIA_MARKUP.keySet())) {
+            if (key != null && key.startsWith(prefix)) {
+                PENDING_BOT_MEDIA_MARKUP.remove(key);
+            }
+        }
+        for (String key : new ArrayList<>(PENDING_SENDING.keySet())) {
+            if (key != null && key.startsWith(prefix)) {
+                PENDING_SENDING.remove(key);
+            }
+        }
     }
 
     public static ColgramPostButtonsModel.DraftState getDraft(int currentAccount, long dialogId) {
@@ -970,6 +1000,18 @@ public final class ColgramPostButtonsBridge {
             final boolean savePerChannel,
             final Boolean isChannelHint,
             final BotVerifyCallback callback) {
+        verifyAndSavePosterBot(context, UserConfig.selectedAccount, rawToken, dialogId, savePerChannel, isChannelHint, callback);
+    }
+
+    public static void verifyAndSavePosterBot(
+            final Context context,
+            final int currentAccount,
+            final String rawToken,
+            final long dialogId,
+            final boolean savePerChannel,
+            final Boolean isChannelHint,
+            final BotVerifyCallback callback) {
+        final long ownerUserId = resolveClientUserId(currentAccount);
         final boolean ru = isRuLocale();
         final String token = ColgramBotApiPayload.extractToken(rawToken);
         if (!ColgramBotApiPayload.isValidBotToken(token)) {
@@ -997,8 +1039,8 @@ public final class ColgramPostButtonsBridge {
                         System.currentTimeMillis(), savePerChannel && dialogId != 0L);
 
                 boolean saved = (savePerChannel && dialogId != 0L)
-                        ? ColgramPostButtonsStore.saveChannelBot(context, dialogId, rec)
-                        : ColgramPostButtonsStore.saveGlobalBot(context, rec);
+                        ? ColgramPostButtonsStore.saveChannelBot(context, ownerUserId, dialogId, rec)
+                        : ColgramPostButtonsStore.saveGlobalBot(context, ownerUserId, rec);
                 if (!saved) {
                     MAIN_HANDLER.post(() -> {
                         if (callback != null) {
@@ -1109,7 +1151,8 @@ public final class ColgramPostButtonsBridge {
             return;
         }
 
-        ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
+        ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(
+                ctx, resolveClientUserId(currentAccount), dialogId, currentAccount == 0);
         if (bot == null || !bot.hasValidToken()) {
             if (callback != null) {
                 MAIN_HANDLER.post(() -> callback.onComplete(false, false, true, missingBotTokenNotice(ru)));
@@ -1735,7 +1778,8 @@ public final class ColgramPostButtonsBridge {
         }
 
         final Context ctx = ApplicationLoader.applicationContext;
-        final ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
+        final ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(
+                ctx, resolveClientUserId(currentAccount), dialogId, currentAccount == 0);
         if (bot == null || !bot.hasValidToken()) {
             ColgramUiKit.showNotice(chat, missingBotTokenNotice(ru), true);
             ColgramPostButtonsSheet.showForComposer(chat, null);
@@ -1776,6 +1820,11 @@ public final class ColgramPostButtonsBridge {
             setSending(currentAccount, dialogId, false);
             if (success) {
                 clearDraft(currentAccount, dialogId);
+            }
+            if (chat.isFinishing() || chat.getParentActivity() == null) {
+                return;
+            }
+            if (success) {
                 chat.colgramClearComposerAfterExternalSend(rawText);
                 ColgramUiKit.showNotice(chat, message, false);
             } else {
@@ -1816,6 +1865,9 @@ public final class ColgramPostButtonsBridge {
                 draft.options.hasSpoiler);
         publishPost(chat, rawText == null ? "" : rawText, f, draft.stagedMediaName, draft.stagedMediaMime,
                 draft.grid, opts, (success, notModified, needBotToken, message) -> {
+                    if (chat.isFinishing() || chat.getParentActivity() == null) {
+                        return;
+                    }
                     if (success) {
                         chat.colgramClearComposerAfterExternalSend(rawText);
                     }
@@ -1998,7 +2050,8 @@ public final class ColgramPostButtonsBridge {
         }
 
         final Context ctx = ApplicationLoader.applicationContext;
-        final ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
+        final ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(
+                ctx, resolveClientUserId(currentAccount), dialogId, currentAccount == 0);
         if (bot == null || !bot.hasValidToken()) {
             ColgramUiKit.showNotice(chat, missingBotTokenNotice(ru), true);
             ColgramPostButtonsSheet.showForComposer(chat, path);
@@ -2111,6 +2164,11 @@ public final class ColgramPostButtonsBridge {
             }
             if (success) {
                 clearDraft(currentAccount, dialogId);
+            }
+            if (chat.isFinishing() || chat.getParentActivity() == null) {
+                return;
+            }
+            if (success) {
                 chat.colgramClearComposerAfterExternalSend(clearTargetText);
                 ColgramUiKit.showNotice(chat, message, false);
             } else {
@@ -2234,7 +2292,8 @@ public final class ColgramPostButtonsBridge {
         }
 
         Context ctx = ApplicationLoader.applicationContext;
-        ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId);
+        ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.resolveEffectiveBot(
+                ctx, resolveClientUserId(currentAccount), dialogId, currentAccount == 0);
         if (bot == null || !bot.hasValidToken()) {
             if (callback != null) {
                 MAIN_HANDLER.post(() -> callback.onComplete(false, false, true, missingBotTokenNotice(ru)));

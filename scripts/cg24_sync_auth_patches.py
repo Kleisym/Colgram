@@ -1469,21 +1469,22 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
     )
 
     # Delete site 2: MessagesStorage.deleteDialog
-    _eol_replace(
-        ms_path,
-        (
-            "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
-            '                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "");'
-        ),
-        (
-            "                boolean colgramDialogMuted = MessagesController.getInstance(currentAccount).isDialogMuted(did, 0);\n"
-            "                if (messagesOnly == 1 && org.colgram.core.ColgramHookHandler.shouldPreserveDeletedForDialog(did, colgramDialogMuted)) {\n"
-            '                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "", colgramDialogMuted);'
-        ),
-        "MessagesStorage.deleteDialog respect shouldPreserveDeletedForDialog(did, isDialogMuted)",
-        eol_patch_fn,
-        marker='org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "", colgramDialogMuted);',
-    )
+    if not os.path.isfile(ms_path) or "// colgram-cg28-allow-manual-clear" not in open(ms_path, "r", encoding="utf-8", errors="ignore").read():
+        _eol_replace(
+            ms_path,
+            (
+                "                if (messagesOnly == 1 && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                '                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "");'
+            ),
+            (
+                "                boolean colgramDialogMuted = MessagesController.getInstance(currentAccount).isDialogMuted(did, 0);\n"
+                "                if (messagesOnly == 1 && org.colgram.core.ColgramHookHandler.shouldPreserveDeletedForDialog(did, colgramDialogMuted)) {\n"
+                '                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "", colgramDialogMuted);'
+            ),
+            "MessagesStorage.deleteDialog respect shouldPreserveDeletedForDialog(did, isDialogMuted)",
+            eol_patch_fn,
+            marker='org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "", colgramDialogMuted);',
+        )
 
     # Delete site 3: MessagesController.deleteMessages
     _eol_replace(
@@ -1521,27 +1522,28 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
     )
 
     # Delete site 4: ChatActivity historyCleared
-    _eol_replace(
-        chat_path,
-        (
-            "            if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
-            '                org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "");\n'
-            "                updateVisibleRows();\n"
-            "                return;\n"
-            "            }"
-        ),
-        (
-            "            boolean colgramClearMuted = getMessagesController().isDialogMuted(did, 0);\n"
-            "            if (org.colgram.core.ColgramHookHandler.shouldPreserveDeletedForDialog(did, colgramClearMuted)) {\n"
-            '                org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "", colgramClearMuted);\n'
-            "                updateVisibleRows();\n"
-            "                return;\n"
-            "            }"
-        ),
-        "ChatActivity historyCleared respect shouldPreserveDeletedForDialog",
-        eol_patch_fn,
-        marker="if (org.colgram.core.ColgramHookHandler.shouldPreserveDeletedForDialog(did, colgramClearMuted))",
-    )
+    if not os.path.isfile(chat_path) or "// colgram-cg28-history-cleared-passthrough" not in open(chat_path, "r", encoding="utf-8", errors="ignore").read():
+        _eol_replace(
+            chat_path,
+            (
+                "            if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                '                org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "");\n'
+                "                updateVisibleRows();\n"
+                "                return;\n"
+                "            }"
+            ),
+            (
+                "            boolean colgramClearMuted = getMessagesController().isDialogMuted(did, 0);\n"
+                "            if (org.colgram.core.ColgramHookHandler.shouldPreserveDeletedForDialog(did, colgramClearMuted)) {\n"
+                '                org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(did, "", colgramClearMuted);\n'
+                "                updateVisibleRows();\n"
+                "                return;\n"
+                "            }"
+            ),
+            "ChatActivity historyCleared respect shouldPreserveDeletedForDialog",
+            eol_patch_fn,
+            marker="if (org.colgram.core.ColgramHookHandler.shouldPreserveDeletedForDialog(did, colgramClearMuted))",
+        )
 
     # Delete site 5: ChatActivity live messagesDeleted UI row removal
     _eol_replace(
@@ -1626,8 +1628,67 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
     )
 
     # Mute UI Surface 2: AlertsCreator.createMuteAlert (used by DialogsActivity long-press mute & ChatActivity toggleMute)
-    _eol_replace(
+    _upgrade_or_patch(
         alerts_path,
+        [
+            (
+                "        long colgramSelfId = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId();\n"
+                "        if (dialog_id > 0 && dialog_id != colgramSelfId) {\n"
+                "            LinearLayout colgramMuteBox = new LinearLayout(fragment.getParentActivity());\n"
+                "            colgramMuteBox.setOrientation(LinearLayout.VERTICAL);\n"
+                "            final BottomSheet[] sheetRef = new BottomSheet[1];\n"
+                "            for (int idx = 0; idx < items.length; idx++) {\n"
+                "                final int which = idx;\n"
+                "                BottomSheet.BottomSheetCell itemCell = new BottomSheet.BottomSheetCell(fragment.getParentActivity(), 0, resourcesProvider);\n"
+                "                itemCell.setTextAndIcon(items[idx], 0, null, true);\n"
+                "                itemCell.setOnClickListener(v -> {\n"
+                "                    int setting;\n"
+                "                    if (which == 0) setting = NotificationsController.SETTING_MUTE_HOUR;\n"
+                "                    else if (which == 1) setting = NotificationsController.SETTING_MUTE_8_HOURS;\n"
+                "                    else if (which == 2) setting = NotificationsController.SETTING_MUTE_2_DAYS;\n"
+                "                    else setting = NotificationsController.SETTING_MUTE_FOREVER;\n"
+                "                    NotificationsController.getInstance(UserConfig.selectedAccount).setDialogNotificationsSettings(dialog_id, topicId, setting);\n"
+                "                    if (sheetRef[0] != null) sheetRef[0].dismiss();\n"
+                "                    if (BulletinFactory.canShowBulletin(fragment)) {\n"
+                "                        BulletinFactory.createMuteBulletin(fragment, setting, 0, resourcesProvider).show();\n"
+                "                    }\n"
+                "                });\n"
+                "                colgramMuteBox.addView(itemCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48));\n"
+                "            }\n"
+                "            final CheckBoxCell keepDelCell = new CheckBoxCell(fragment.getParentActivity(), 1, resourcesProvider);\n"
+                "            keepDelCell.setBackgroundDrawable(Theme.getSelectorDrawable(false));\n"
+                '            keepDelCell.setText("Сохранять удалённые (в муте)", "", org.colgram.core.ColgramConfig.isKeepDeletedForMutedDm(dialog_id), false);\n'
+                "            keepDelCell.setPadding(LocaleController.isRTL ? dp(16) : dp(12), 0, LocaleController.isRTL ? dp(12) : dp(16), 0);\n"
+                "            keepDelCell.setOnClickListener(v -> {\n"
+                "                boolean next = !org.colgram.core.ColgramConfig.isKeepDeletedForMutedDm(dialog_id);\n"
+                "                org.colgram.core.ColgramConfig.setKeepDeletedForMutedDm(dialog_id, next);\n"
+                "                keepDelCell.setChecked(next, true);\n"
+                "            });\n"
+                "            colgramMuteBox.addView(keepDelCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48));\n"
+                "            builder.setCustomView(colgramMuteBox);\n"
+                "            sheetRef[0] = builder.create();\n"
+                "            return sheetRef[0];\n"
+                "        }\n"
+                "        builder.setItems(items, (dialogInterface, i) -> {\n"
+                "                    int setting;\n"
+                "                    if (i == 0) {\n"
+                "                        setting = NotificationsController.SETTING_MUTE_HOUR;\n"
+                "                    } else if (i == 1) {\n"
+                "                        setting = NotificationsController.SETTING_MUTE_8_HOURS;\n"
+                "                    } else if (i == 2) {\n"
+                "                        setting = NotificationsController.SETTING_MUTE_2_DAYS;\n"
+                "                    } else {\n"
+                "                        setting = NotificationsController.SETTING_MUTE_FOREVER;\n"
+                "                    }\n"
+                "                    NotificationsController.getInstance(UserConfig.selectedAccount).setDialogNotificationsSettings(dialog_id, topicId, setting);\n"
+                "                    if (BulletinFactory.canShowBulletin(fragment)) {\n"
+                "                        BulletinFactory.createMuteBulletin(fragment, setting, 0, resourcesProvider).show();\n"
+                "                    }\n"
+                "                }\n"
+                "        );\n"
+                "        return builder.create();"
+            ),
+        ],
         (
             "        builder.setItems(items, (dialogInterface, i) -> {\n"
             "                    int setting;\n"
@@ -1649,7 +1710,8 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
             "        return builder.create();"
         ),
         (
-            "        long colgramSelfId = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId();\n"
+            "        final int colgramAcc = fragment.getCurrentAccount();\n"
+            "        long colgramSelfId = UserConfig.getInstance(colgramAcc).getClientUserId();\n"
             "        if (dialog_id > 0 && dialog_id != colgramSelfId) {\n"
             "            LinearLayout colgramMuteBox = new LinearLayout(fragment.getParentActivity());\n"
             "            colgramMuteBox.setOrientation(LinearLayout.VERTICAL);\n"
@@ -1664,7 +1726,7 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
             "                    else if (which == 1) setting = NotificationsController.SETTING_MUTE_8_HOURS;\n"
             "                    else if (which == 2) setting = NotificationsController.SETTING_MUTE_2_DAYS;\n"
             "                    else setting = NotificationsController.SETTING_MUTE_FOREVER;\n"
-            "                    NotificationsController.getInstance(UserConfig.selectedAccount).setDialogNotificationsSettings(dialog_id, topicId, setting);\n"
+            "                    NotificationsController.getInstance(colgramAcc).setDialogNotificationsSettings(dialog_id, topicId, setting);\n"
             "                    if (sheetRef[0] != null) sheetRef[0].dismiss();\n"
             "                    if (BulletinFactory.canShowBulletin(fragment)) {\n"
             "                        BulletinFactory.createMuteBulletin(fragment, setting, 0, resourcesProvider).show();\n"
@@ -1697,7 +1759,7 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
             "                    } else {\n"
             "                        setting = NotificationsController.SETTING_MUTE_FOREVER;\n"
             "                    }\n"
-            "                    NotificationsController.getInstance(UserConfig.selectedAccount).setDialogNotificationsSettings(dialog_id, topicId, setting);\n"
+            "                    NotificationsController.getInstance(colgramAcc).setDialogNotificationsSettings(dialog_id, topicId, setting);\n"
             "                    if (BulletinFactory.canShowBulletin(fragment)) {\n"
             "                        BulletinFactory.createMuteBulletin(fragment, setting, 0, resourcesProvider).show();\n"
             "                    }\n"
@@ -1705,9 +1767,9 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
             "        );\n"
             "        return builder.create();"
         ),
-        "AlertsCreator.createMuteAlert add CheckBoxCell Сохранять удалённые (в муте) for user DMs",
+        "AlertsCreator.createMuteAlert add CheckBoxCell Сохранять удалённые (в муте) for user DMs (account-scoped)",
         eol_patch_fn,
-        marker='keepDelCell.setText("Сохранять удалённые (в муте)"',
+        marker="final int colgramAcc = fragment.getCurrentAccount();",
     )
 
     # Mute UI Surface 3: ProfileActivity per-user DM row beside colgramMutePingsRow

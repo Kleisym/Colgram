@@ -481,7 +481,7 @@ public final class ColgramBottomBarConfig {
             checked[i] = isButtonAvailable(ALL_BUTTONS[i]) && current.contains(ALL_BUTTONS[i].id);
         }
 
-        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(hostFragment.getResourceProvider());
         final boolean dark = pal.dark;
         final int cTextPrimary = pal.textPrimary;
         final int cTextSecondary = pal.textSecondary;
@@ -491,7 +491,7 @@ public final class ColgramBottomBarConfig {
         final BottomSheet sheet = new BottomSheet(act, false, hostFragment.getResourceProvider());
         LinearLayout root = new LinearLayout(act);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(10), dp(16), dp(16) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(16), dp(10), dp(16), dp(16));
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
 
         View handle = new View(act);

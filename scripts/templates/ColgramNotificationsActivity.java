@@ -1028,15 +1028,7 @@ public class ColgramNotificationsActivity extends BaseFragment {
         };
 
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, delegate, Theme.key_windowBackgroundGray));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_actionBarDefault));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultIcon));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultTitle));
-        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_SELECTORCOLOR,
-                null, null, null, null, Theme.key_actionBarDefaultSelector));
+                null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
                 null, null, null, null, Theme.key_listSelector));
         list.add(new ThemeDescription(listView, 0,
@@ -1058,7 +1050,7 @@ public class ColgramNotificationsActivity extends BaseFragment {
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextInfoPrivacyCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText4));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
-                new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
+                new Class[]{View.class}, Theme.dividerPaint, null, delegate, Theme.key_divider));
         return list;
     }
 }

@@ -52,9 +52,11 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeDescription;
 import org.telegram.ui.Cells.HeaderCell;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
+import org.telegram.ui.Components.EditTextBoldCursor;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RecyclerListView;
 
@@ -215,6 +217,16 @@ public class ColgramGlobalSearchView extends FrameLayout {
 
         loadRecommendedChannels();
         rebuildRows();
+    }
+
+    public void refreshTheme() {
+        if (adapter != null) {
+            adapter.notifyDataSetChanged();
+        }
+        if (listView != null) {
+            listView.invalidateViews();
+            listView.invalidate();
+        }
     }
 
     public void onChannelRecommendationsLoaded() {
@@ -1045,6 +1057,8 @@ public class ColgramGlobalSearchView extends FrameLayout {
         private final AvatarDrawable avatarDrawable = new AvatarDrawable();
         private final TextView titleTv;
         private final ImageView verifiedIv;
+        private android.graphics.drawable.Drawable verifiedBgDrawable;
+        private android.graphics.drawable.Drawable verifiedCheckDrawable;
         private final TextView subTv;
 
         PeerResultCell(Context ctx) {
@@ -1080,11 +1094,14 @@ public class ColgramGlobalSearchView extends FrameLayout {
                 android.graphics.drawable.Drawable bg = androidx.core.content.ContextCompat.getDrawable(ctx, R.drawable.verified_area);
                 android.graphics.drawable.Drawable ck = androidx.core.content.ContextCompat.getDrawable(ctx, R.drawable.verified_check);
                 if (bg != null && ck != null) {
-                    bg = bg.mutate();
-                    ck = ck.mutate();
-                    bg.setColorFilter(new android.graphics.PorterDuffColorFilter(0xFF3390EC, PorterDuff.Mode.MULTIPLY));
-                    ck.setColorFilter(new android.graphics.PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.MULTIPLY));
-                    org.telegram.ui.Components.CombinedDrawable cd = new org.telegram.ui.Components.CombinedDrawable(bg, ck);
+                    verifiedBgDrawable = bg.mutate();
+                    verifiedCheckDrawable = ck.mutate();
+                    verifiedBgDrawable.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                            Theme.getColor(Theme.key_chats_verifiedBackground), PorterDuff.Mode.MULTIPLY));
+                    verifiedCheckDrawable.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                            Theme.getColor(Theme.key_chats_verifiedCheck), PorterDuff.Mode.MULTIPLY));
+                    org.telegram.ui.Components.CombinedDrawable cd = new org.telegram.ui.Components.CombinedDrawable(
+                            verifiedBgDrawable, verifiedCheckDrawable);
                     verifiedIv.setImageDrawable(cd);
                 } else {
                     verifiedIv.setImageResource(R.drawable.verified_profile);
@@ -1106,6 +1123,14 @@ public class ColgramGlobalSearchView extends FrameLayout {
             if (entry == null) return;
             titleTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
             subTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
+            if (verifiedBgDrawable != null) {
+                verifiedBgDrawable.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                        Theme.getColor(Theme.key_chats_verifiedBackground), PorterDuff.Mode.MULTIPLY));
+            }
+            if (verifiedCheckDrawable != null) {
+                verifiedCheckDrawable.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                        Theme.getColor(Theme.key_chats_verifiedCheck), PorterDuff.Mode.MULTIPLY));
+            }
 
             TLRPC.Chat chat = entry.chat;
             TLRPC.User user = entry.user;
@@ -1281,7 +1306,11 @@ public class ColgramGlobalSearchView extends FrameLayout {
     /** Standalone screen launching directly into native-grade Telegram Global & Local Search. */
     private static final class ColgramGlobalSearchActivity extends BaseFragment {
         private ColgramGlobalSearchView searchView;
-        private EditText searchInput;
+        private EditTextBoldCursor searchInput;
+        private LinearLayout rootLayout;
+        private GradientDrawable barBg;
+        private ImageView searchIcon;
+        private TextView clearBtn;
 
         @Override
         public View createView(Context context) {
@@ -1299,39 +1328,44 @@ public class ColgramGlobalSearchView extends FrameLayout {
                 }
             });
 
-            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
-            LinearLayout root = new LinearLayout(context);
-            root.setOrientation(LinearLayout.VERTICAL);
-            root.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
-            fragmentView = root;
+            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
+            rootLayout = new LinearLayout(context);
+            rootLayout.setOrientation(LinearLayout.VERTICAL);
+            rootLayout.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
+            fragmentView = rootLayout;
 
             LinearLayout bar = new LinearLayout(context);
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setGravity(Gravity.CENTER_VERTICAL);
+            bar.setMinimumHeight(dp(46));
             bar.setPadding(dp(12), dp(4), dp(10), dp(4));
-            GradientDrawable barBg = new GradientDrawable();
+            barBg = new GradientDrawable();
             barBg.setCornerRadius(dp(14));
             barBg.setColor(pal.chipSurface);
             barBg.setStroke(Math.max(1, dp(0.9f)), pal.borderSubtle);
             bar.setBackground(barBg);
 
-            ImageView icon = new ImageView(context);
-            icon.setImageResource(R.drawable.msg_search);
-            icon.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
-            bar.addView(icon, LayoutHelper.createLinear(18, 18, 0, 0, 8, 0));
+            searchIcon = new ImageView(context);
+            searchIcon.setImageResource(R.drawable.msg_search);
+            searchIcon.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
+            bar.addView(searchIcon, LayoutHelper.createLinear(18, 18, 0, 0, 8, 0));
 
-            searchInput = new EditText(context);
+            searchInput = new EditTextBoldCursor(context);
             searchInput.setBackground(null);
             searchInput.setHint("Глобальный поиск: каналы, боты, @username, #теги…");
             searchInput.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider));
             searchInput.setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourceProvider));
+            searchInput.setCursorColor(pal.accentPrimary);
+            searchInput.setCursorSize(dp(18));
+            searchInput.setCursorWidth(1.6f);
             searchInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
+            searchInput.setMinHeight(dp(38));
             searchInput.setSingleLine(true);
             searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
             searchInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-            bar.addView(searchInput, LayoutHelper.createLinear(0, 38, 1f));
+            bar.addView(searchInput, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
-            final TextView clearBtn = new TextView(context);
+            clearBtn = new TextView(context);
             clearBtn.setText("✕");
             clearBtn.setGravity(Gravity.CENTER);
             clearBtn.setTextColor(pal.textSecondary);
@@ -1346,8 +1380,8 @@ public class ColgramGlobalSearchView extends FrameLayout {
 
             FrameLayout barHolder = new FrameLayout(context);
             barHolder.setPadding(dp(12), dp(10), dp(12), dp(4));
-            barHolder.addView(bar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 46));
-            root.addView(barHolder, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            barHolder.addView(bar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            rootLayout.addView(barHolder, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             searchView = new ColgramGlobalSearchView(context, this);
             searchView.listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
@@ -1358,7 +1392,7 @@ public class ColgramGlobalSearchView extends FrameLayout {
                     }
                 }
             });
-            root.addView(searchView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));
+            rootLayout.addView(searchView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));
 
             searchInput.addTextChangedListener(new TextWatcher() {
                 @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -1381,6 +1415,46 @@ public class ColgramGlobalSearchView extends FrameLayout {
             });
 
             return fragmentView;
+        }
+
+        private void applyLiveTheme() {
+            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
+            if (rootLayout != null) {
+                rootLayout.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
+            }
+            if (barBg != null) {
+                barBg.setColor(pal.chipSurface);
+                barBg.setStroke(Math.max(1, dp(0.9f)), pal.borderSubtle);
+            }
+            if (searchIcon != null) {
+                searchIcon.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
+            }
+            if (searchInput != null) {
+                searchInput.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider));
+                searchInput.setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourceProvider));
+                searchInput.setCursorColor(pal.accentPrimary);
+            }
+            if (clearBtn != null) {
+                clearBtn.setTextColor(pal.textSecondary);
+            }
+            if (searchView != null) {
+                searchView.refreshTheme();
+            }
+            ColgramMenuChrome.styleActionBar(actionBar);
+        }
+
+        @Override
+        public ArrayList<ThemeDescription> getThemeDescriptions() {
+            ArrayList<ThemeDescription> list = new ArrayList<>();
+            if (searchView != null && searchView.listView != null) {
+                list.add(new ThemeDescription(searchView.listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR,
+                        new Class[]{HeaderCell.class}, null, null, null, Theme.key_windowBackgroundWhite));
+                list.add(new ThemeDescription(searchView.listView, ThemeDescription.FLAG_SELECTOR,
+                        null, null, null, null, Theme.key_listSelector));
+            }
+            list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
+                    null, null, null, this::applyLiveTheme, Theme.key_windowBackgroundWhite));
+            return list;
         }
 
         @Override

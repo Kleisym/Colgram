@@ -402,16 +402,19 @@ public final class ColgramAiChatBridge {
     }
 
     private static String extractMessageText(MessageObject m) {
+        if (m == null) return "";
         CharSequence txtSeq = !TextUtils.isEmpty(m.messageText) ? m.messageText : m.caption;
         String text = txtSeq != null ? txtSeq.toString().trim() : "";
-        if (text.isEmpty() && m.messageOwner.message != null) {
-            text = m.messageOwner.message.trim();
-        }
-        if (m.messageOwner.media instanceof TLRPC.TL_messageMediaWebPage) {
-            TLRPC.WebPage wp = m.messageOwner.media.webpage;
-            if (wp != null && (!TextUtils.isEmpty(wp.title) || !TextUtils.isEmpty(wp.description))) {
-                String wpInfo = (wp.title != null ? wp.title : "") + (wp.description != null ? " — " + wp.description : "");
-                text = text.isEmpty() ? wpInfo.trim() : (text + " [" + wpInfo.trim() + "]");
+        if (m.messageOwner != null) {
+            if (text.isEmpty() && m.messageOwner.message != null) {
+                text = m.messageOwner.message.trim();
+            }
+            if (m.messageOwner.media instanceof TLRPC.TL_messageMediaWebPage) {
+                TLRPC.WebPage wp = m.messageOwner.media.webpage;
+                if (wp != null && (!TextUtils.isEmpty(wp.title) || !TextUtils.isEmpty(wp.description))) {
+                    String wpInfo = (wp.title != null ? wp.title : "") + (wp.description != null ? " — " + wp.description : "");
+                    text = text.isEmpty() ? wpInfo.trim() : (text + " [" + wpInfo.trim() + "]");
+                }
             }
         }
         return text;
@@ -933,10 +936,11 @@ public final class ColgramAiChatBridge {
                 case "EXPORT_CHAT": {
                     ChatActivity active = resolveActiveChat(presenter);
                     if (active != null && activity != null) {
+                        final int exportAccount = active.getCurrentAccount();
                         final long did = active.getDialogId();
                         final WeakReference<Activity> actRef = new WeakReference<>(activity);
                         new Thread(() -> {
-                            File out = org.colgram.core.ColgramChatExport.exportDialog(did);
+                            File out = org.colgram.core.ColgramChatExport.exportDialog(exportAccount, did);
                             showSafeNotice(actRef,
                                     out != null ? R.drawable.msg_download : R.drawable.msg_info,
                                     out != null ? ("Экспорт готов: " + out.getName()) : "В кэше нет сообщений для экспорта",

@@ -711,8 +711,19 @@ public final class ColgramDohResolver {
      * Asynchronously pre-resolves critical Telegram WSS edges, Discord, YouTube, and GitHub hosts
      * so first connections resolve from cache in 0 ms. Rate-limited across calls.
      */
+    static boolean shouldSkipBulkPrefetchOnBackgroundCellular(
+            boolean inForeground, boolean cellular, boolean hasWarmCache) {
+        return !inForeground && cellular && hasWarmCache;
+    }
+
     public static void prefetchCriticalHosts() {
         if (!ColgramConfig.isDohEnabled()) return;
+        if (shouldSkipBulkPrefetchOnBackgroundCellular(
+                ColgramUiBridge.isAppInForeground(),
+                ColgramDpiBypass.isCellularNetwork(),
+                !cache.isEmpty())) {
+            return;
+        }
         long now = System.currentTimeMillis();
         long prev = lastCriticalPrefetchAt;
         if (prev > 0L && now - prev < CRITICAL_PREFETCH_COOLDOWN_MS) return;

@@ -215,10 +215,12 @@ public final class ColgramPostButtonsSheet {
         this.hostFragment = hostFragment;
         this.chatActivity = chatActivity;
         this.resourcesProvider = hostFragment != null ? hostFragment.getResourceProvider() : null;
-        this.pal = ColgramAeroStyler.Palette.resolve();
+        this.pal = ColgramAeroStyler.Palette.resolve(this.resourcesProvider);
         this.ru = ColgramPostButtonsBridge.isRuLocale();
         this.mode = mode;
-        this.currentAccount = chatActivity != null ? chatActivity.getCurrentAccount() : org.telegram.messenger.UserConfig.selectedAccount;
+        this.currentAccount = chatActivity != null
+                ? chatActivity.getCurrentAccount()
+                : (hostFragment != null ? hostFragment.getCurrentAccount() : org.telegram.messenger.UserConfig.selectedAccount);
         this.dialogId = chatActivity != null ? chatActivity.getDialogId() : 0L;
         this.editTargetMessage = editTargetMessage;
         this.deliveryMode = chatActivity != null
@@ -472,7 +474,7 @@ public final class ColgramPostButtonsSheet {
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(8), dp(16), dp(16) + AndroidUtilities.navigationBarHeight);
+        root.setPadding(dp(16), dp(8), dp(16), dp(16));
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
 
         // Drag handle zone (exclusive swipe-dismiss area)
@@ -783,24 +785,21 @@ public final class ColgramPostButtonsSheet {
         tokenInputRow.addView(pasteBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         botSetupCard.addView(tokenInputRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
-        LinearLayout botActions = new LinearLayout(activity);
-        botActions.setOrientation(LinearLayout.HORIZONTAL);
         botVerifyBtn = ColgramUiKit.makeCtaButton(
-                activity,
+                activity, pal,
                 ru ? "Проверить и сохранить" : "Verify & Save",
-                pal.accentPrimary, 0xFFFFFFFF, false, 0);
+                pal.accentPrimary, pal.onAccentPrimary, false, 0);
         botVerifyBtn.setMinHeight(dp(40));
         botVerifyBtn.setOnClickListener(v -> verifyAndSaveBot());
 
         botClearBtn = ColgramUiKit.makeCtaButton(
-                activity,
+                activity, pal,
                 ru ? "Удалить" : "Clear",
                 pal.cardSurface, pal.semanticCrimson, true, ColgramUiKit.withAlpha(pal.semanticCrimson, 0x44));
         botClearBtn.setMinHeight(dp(40));
         botClearBtn.setOnClickListener(v -> clearBotToken());
 
-        botActions.addView(botVerifyBtn, LayoutHelper.createLinear(0, 40, 1.4f, 0, 0, 8, 0));
-        botActions.addView(botClearBtn, LayoutHelper.createLinear(0, 40, 0.7f));
+        LinearLayout botActions = ColgramUiKit.buildAdaptiveActionButtons(activity, botClearBtn, botVerifyBtn, 0.7f, 1.4f);
         botSetupCard.addView(botActions, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         return botSetupCard;
@@ -1369,43 +1368,40 @@ public final class ColgramPostButtonsSheet {
     }
 
     private View buildBottomCtaBar() {
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-
         if (mode == MODE_GLOBAL_SETUP) {
+            LinearLayout bar = new LinearLayout(activity);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
             primaryCta = ColgramUiKit.makeCtaButton(
-                    activity, ru ? "Готово" : "Done",
-                    pal.accentPrimary, 0xFFFFFFFF, false, 0);
+                    activity, pal, ru ? "Готово" : "Done",
+                    pal.accentPrimary, pal.onAccentPrimary, false, 0);
             primaryCta.setOnClickListener(v -> dismissQuietly());
-            bar.addView(primaryCta, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, ColgramUiKit.CTA_HEIGHT_DP));
+            bar.addView(primaryCta, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
             return bar;
         }
 
         if (mode == MODE_EDIT_MESSAGE) {
             secondaryCta = ColgramUiKit.makeCtaButton(
-                    activity, ru ? "Очистить кнопки" : "Clear Buttons",
+                    activity, pal, ru ? "Очистить кнопки" : "Clear Buttons",
                     pal.cardSurface, pal.semanticCrimson, true, ColgramUiKit.withAlpha(pal.semanticCrimson, 0x44));
             secondaryCta.setOnClickListener(v -> submitEditButtons(true));
 
             primaryCta = ColgramUiKit.makeCtaButton(
-                    activity, ru ? "Сохранить кнопки" : "Save Buttons",
-                    pal.accentPrimary, 0xFFFFFFFF, false, 0);
+                    activity, pal, ru ? "Сохранить кнопки" : "Save Buttons",
+                    pal.accentPrimary, pal.onAccentPrimary, false, 0);
             primaryCta.setOnClickListener(v -> submitEditButtons(false));
         } else {
             secondaryCta = ColgramUiKit.makeCtaButton(
-                    activity, ru ? "В черновик" : "Attach Draft",
+                    activity, pal, ru ? "В черновик" : "Attach Draft",
                     pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
             secondaryCta.setOnClickListener(v -> saveDraftAndClose());
 
             primaryCta = ColgramUiKit.makeCtaButton(
-                    activity, ru ? "Опубликовать пост" : "Publish Post",
-                    pal.accentPrimary, 0xFFFFFFFF, false, 0);
+                    activity, pal, ru ? "Опубликовать пост" : "Publish Post",
+                    pal.accentPrimary, pal.onAccentPrimary, false, 0);
             primaryCta.setOnClickListener(v -> publishNow());
         }
 
-        bar.addView(secondaryCta, LayoutHelper.createLinear(0, ColgramUiKit.CTA_HEIGHT_DP, 1f, 0, 0, 10, 0));
-        bar.addView(primaryCta, LayoutHelper.createLinear(0, ColgramUiKit.CTA_HEIGHT_DP, 1.25f));
-        return bar;
+        return ColgramUiKit.buildAdaptiveActionButtons(activity, secondaryCta, primaryCta, 1f, 1.25f);
     }
 
     // --- Refresh & state sync ---

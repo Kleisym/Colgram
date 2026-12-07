@@ -193,36 +193,60 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         "org", "telegram", "ui", "Components", "ChatActivityEnterView.java",
     )
 
-    # 1. Draft badge view inside sendButtonContainer
-    _eol_replace(
+    # 1. Draft badge view inside sendButtonContainer (CG28: do NOT call colgramUpdatePostButtonsBadge before slowModeButton init)
+    clean_badge_init = (
+        "        sendButton.setOnLongClickListener(this::onSendLongClick);\n"
+        "        if (AndroidUtilities.isAccessibilityScreenReaderEnabled()) {\n"
+        "            sendButtonContainer.setOnLongClickListener(this::onSendLongClick);\n"
+        "        }"
+    )
+    cg17_badge_init = (
+        "        sendButton.setOnLongClickListener(this::onSendLongClick);\n"
+        "        if (AndroidUtilities.isAccessibilityScreenReaderEnabled()) {\n"
+        "            sendButtonContainer.setOnLongClickListener(this::onSendLongClick);\n"
+        "        }\n"
+        "        // colgram-post-buttons-badge-init\n"
+        "        colgramPostButtonsBadge = new android.widget.TextView(context);\n"
+        "        colgramPostButtonsBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f);\n"
+        "        colgramPostButtonsBadge.setTypeface(AndroidUtilities.bold());\n"
+        "        colgramPostButtonsBadge.setGravity(Gravity.CENTER);\n"
+        "        colgramPostButtonsBadge.setSingleLine(true);\n"
+        "        colgramPostButtonsBadge.setPadding(dp(5), dp(1), dp(5), dp(1));\n"
+        "        colgramPostButtonsBadge.setVisibility(GONE);\n"
+        "        colgramPostButtonsBadge.setOnClickListener(v -> {\n"
+        "            if (parentFragment != null) {\n"
+        "                parentFragment.colgramOpenPostButtonsSheet(null);\n"
+        "            }\n"
+        "        });\n"
+        "        sendButtonContainer.addView(colgramPostButtonsBadge, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 17, Gravity.RIGHT | Gravity.TOP, 0, 2, 2, 0));\n"
+        "        colgramUpdatePostButtonsBadge();"
+    )
+    cg28_badge_init = (
+        "        sendButton.setOnLongClickListener(this::onSendLongClick);\n"
+        "        if (AndroidUtilities.isAccessibilityScreenReaderEnabled()) {\n"
+        "            sendButtonContainer.setOnLongClickListener(this::onSendLongClick);\n"
+        "        }\n"
+        "        // colgram-post-buttons-badge-init\n"
+        "        colgramPostButtonsBadge = new android.widget.TextView(context);\n"
+        "        colgramPostButtonsBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f);\n"
+        "        colgramPostButtonsBadge.setTypeface(AndroidUtilities.bold());\n"
+        "        colgramPostButtonsBadge.setGravity(Gravity.CENTER);\n"
+        "        colgramPostButtonsBadge.setSingleLine(true);\n"
+        "        colgramPostButtonsBadge.setPadding(dp(5), dp(1), dp(5), dp(1));\n"
+        "        colgramPostButtonsBadge.setVisibility(GONE);\n"
+        "        colgramPostButtonsBadge.setOnClickListener(v -> {\n"
+        "            if (parentFragment != null) {\n"
+        "                parentFragment.colgramOpenPostButtonsSheet(null);\n"
+        "            }\n"
+        "        });\n"
+        "        sendButtonContainer.addView(colgramPostButtonsBadge, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 17, Gravity.RIGHT | Gravity.TOP, 0, 2, 2, 0));\n"
+        "        // colgram-post-buttons-badge-deferred"
+    )
+    _upgrade_any(
         enter,
-        (
-            "        sendButton.setOnLongClickListener(this::onSendLongClick);\n"
-            "        if (AndroidUtilities.isAccessibilityScreenReaderEnabled()) {\n"
-            "            sendButtonContainer.setOnLongClickListener(this::onSendLongClick);\n"
-            "        }"
-        ),
-        (
-            "        sendButton.setOnLongClickListener(this::onSendLongClick);\n"
-            "        if (AndroidUtilities.isAccessibilityScreenReaderEnabled()) {\n"
-            "            sendButtonContainer.setOnLongClickListener(this::onSendLongClick);\n"
-            "        }\n"
-            "        // colgram-post-buttons-badge-init\n"
-            "        colgramPostButtonsBadge = new android.widget.TextView(context);\n"
-            "        colgramPostButtonsBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f);\n"
-            "        colgramPostButtonsBadge.setTypeface(AndroidUtilities.bold());\n"
-            "        colgramPostButtonsBadge.setGravity(Gravity.CENTER);\n"
-            "        colgramPostButtonsBadge.setSingleLine(true);\n"
-            "        colgramPostButtonsBadge.setPadding(dp(5), dp(1), dp(5), dp(1));\n"
-            "        colgramPostButtonsBadge.setVisibility(GONE);\n"
-            "        colgramPostButtonsBadge.setOnClickListener(v -> {\n"
-            "            if (parentFragment != null) {\n"
-            "                parentFragment.colgramOpenPostButtonsSheet(null);\n"
-            "            }\n"
-            "        });\n"
-            "        sendButtonContainer.addView(colgramPostButtonsBadge, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 17, Gravity.RIGHT | Gravity.TOP, 0, 2, 2, 0));\n"
-            "        colgramUpdatePostButtonsBadge();"
-        ),
+        clean_badge_init,
+        (cg17_badge_init,),
+        cg28_badge_init,
         "ChatActivityEnterView.java post buttons draft badge init",
         eol_patch_fn,
         marker="// colgram-post-buttons-badge-init",
@@ -410,95 +434,145 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-post-buttons-preview-send-menu",
     )
 
-    # 3b. Draw/clipping + backgroundTop integration for colgramDraftButtonsBar
-    _eol_replace(
+    # 3b. Draw/clipping + backgroundTop integration for colgramDraftButtonsBar (CG28: null-safe LayoutParams)
+    clean_draw_bar = (
+        "    public int getBackgroundTop() {\n"
+        "        int t = getTop();\n"
+        "        if (topView != null && topView.getVisibility() == View.VISIBLE) {\n"
+        "            t += topView.getLayoutParams().height;\n"
+        "        }\n"
+        "        return t;\n"
+        "    }\n\n"
+        "    @Override\n"
+        "    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {\n"
+        "        boolean clip = child == topView || child == textFieldContainer;\n"
+        "        if (clip) {\n"
+        "            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+        "            canvas.save();\n"
+        "            if (child == textFieldContainer) {\n"
+        "                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());\n"
+        "            }\n"
+        "            if (child == topView) {\n"
+        "                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);\n"
+        "            }\n"
+        "        }"
+    )
+    cg17_draw_bar = (
+        "    // colgram-post-buttons-draw-bar\n"
+        "    public int getBackgroundTop() {\n"
+        "        int t = getTop();\n"
+        "        if (topView != null && topView.getVisibility() == View.VISIBLE) {\n"
+        "            t += topView.getLayoutParams().height;\n"
+        "        }\n"
+        "        if (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == View.VISIBLE) {\n"
+        "            t += colgramDraftButtonsBar.getLayoutParams().height;\n"
+        "        }\n"
+        "        return t;\n"
+        "    }\n\n"
+        "    @Override\n"
+        "    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {\n"
+        "        boolean clip = child == topView || child == textFieldContainer || child == colgramDraftButtonsBar;\n"
+        "        if (clip) {\n"
+        "            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+        "            canvas.save();\n"
+        "            if (child == textFieldContainer) {\n"
+        "                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());\n"
+        "            }\n"
+        "            if (child == topView || child == colgramDraftButtonsBar) {\n"
+        "                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);\n"
+        "            }\n"
+        "        }"
+    )
+    cg28_draw_bar = (
+        "    // colgram-post-buttons-draw-bar\n"
+        "    public int getBackgroundTop() {\n"
+        "        int t = getTop();\n"
+        "        if (topView != null && topView.getVisibility() == View.VISIBLE && topView.getLayoutParams() != null) {\n"
+        "            t += topView.getLayoutParams().height;\n"
+        "        }\n"
+        "        if (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == View.VISIBLE && colgramDraftButtonsBar.getLayoutParams() != null) {\n"
+        "            t += colgramDraftButtonsBar.getLayoutParams().height;\n"
+        "        }\n"
+        "        return t;\n"
+        "    }\n\n"
+        "    @Override\n"
+        "    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {\n"
+        "        boolean clip = child == topView || child == textFieldContainer || child == colgramDraftButtonsBar;\n"
+        "        if (clip) {\n"
+        "            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+        "            canvas.save();\n"
+        "            if (child == textFieldContainer) {\n"
+        "                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());\n"
+        "            }\n"
+        "            if (child == topView || child == colgramDraftButtonsBar) {\n"
+        "                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);\n"
+        "            }\n"
+        "        }"
+    )
+    _upgrade_any(
         enter,
-        (
-            "    public int getBackgroundTop() {\n"
-            "        int t = getTop();\n"
-            "        if (topView != null && topView.getVisibility() == View.VISIBLE) {\n"
-            "            t += topView.getLayoutParams().height;\n"
-            "        }\n"
-            "        return t;\n"
-            "    }\n\n"
-            "    @Override\n"
-            "    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {\n"
-            "        boolean clip = child == topView || child == textFieldContainer;\n"
-            "        if (clip) {\n"
-            "            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
-            "            canvas.save();\n"
-            "            if (child == textFieldContainer) {\n"
-            "                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());\n"
-            "            }\n"
-            "            if (child == topView) {\n"
-            "                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);\n"
-            "            }\n"
-            "        }"
-        ),
-        (
-            "    // colgram-post-buttons-draw-bar\n"
-            "    public int getBackgroundTop() {\n"
-            "        int t = getTop();\n"
-            "        if (topView != null && topView.getVisibility() == View.VISIBLE) {\n"
-            "            t += topView.getLayoutParams().height;\n"
-            "        }\n"
-            "        if (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == View.VISIBLE) {\n"
-            "            t += colgramDraftButtonsBar.getLayoutParams().height;\n"
-            "        }\n"
-            "        return t;\n"
-            "    }\n\n"
-            "    @Override\n"
-            "    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {\n"
-            "        boolean clip = child == topView || child == textFieldContainer || child == colgramDraftButtonsBar;\n"
-            "        if (clip) {\n"
-            "            final float separatorY = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
-            "            canvas.save();\n"
-            "            if (child == textFieldContainer) {\n"
-            "                canvas.clipRect(0, separatorY, getMeasuredWidth(), getMeasuredHeight());\n"
-            "            }\n"
-            "            if (child == topView || child == colgramDraftButtonsBar) {\n"
-            "                canvas.clipRect(0, 0, getMeasuredWidth(), separatorY);\n"
-            "            }\n"
-            "        }"
-        ),
+        clean_draw_bar,
+        (cg17_draw_bar,),
+        cg28_draw_bar,
         "ChatActivityEnterView.java getBackgroundTop and drawChild for draft buttons bar",
         eol_patch_fn,
         marker="// colgram-post-buttons-draw-bar",
     )
 
-    # 3c. resizeForTopView height accounting for colgramDraftButtonsBar
-    _eol_replace(
+    # 3c. resizeForTopView height accounting for colgramDraftButtonsBar (CG28: null-safe topView & LayoutParams)
+    clean_resize_bar = (
+        "    private boolean resizeForTopViewLastShow;\n"
+        "    private void resizeForTopView(boolean show) {\n"
+        "        if (resizeForTopViewLastShow == show) {\n"
+        "            return;\n"
+        "        }\n\n"
+        "        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();\n"
+        "        layoutParams.topMargin = (show ? topView.getLayoutParams().height : 0);\n"
+        "        layoutParams.topMargin += dp(9); // for prevent clipping\n"
+        "        textFieldContainer.setLayoutParams(layoutParams);\n\n"
+        "        resizeForTopViewLastShow = show;\n"
+        "        setMinimumHeight(dp(44) + (show ? topView.getLayoutParams().height : 0));"
+    )
+    cg17_resize_bar = (
+        "    // colgram-post-buttons-resize-bar\n"
+        "    private boolean resizeForTopViewLastShow;\n"
+        "    private void resizeForTopView(boolean show) {\n"
+        "        boolean colgramShowDraft = colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE;\n"
+        "        if (resizeForTopViewLastShow == show && colgramLastDraftBarShow == colgramShowDraft) {\n"
+        "            return;\n"
+        "        }\n\n"
+        "        int colgramDraftH = colgramShowDraft ? colgramDraftButtonsBar.getLayoutParams().height : 0;\n"
+        "        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();\n"
+        "        layoutParams.topMargin = (show ? topView.getLayoutParams().height : 0) + colgramDraftH;\n"
+        "        layoutParams.topMargin += dp(9); // for prevent clipping\n"
+        "        textFieldContainer.setLayoutParams(layoutParams);\n\n"
+        "        resizeForTopViewLastShow = show;\n"
+        "        colgramLastDraftBarShow = colgramShowDraft;\n"
+        "        setMinimumHeight(dp(44) + (show ? topView.getLayoutParams().height : 0) + colgramDraftH);"
+    )
+    cg28_resize_bar = (
+        "    // colgram-post-buttons-resize-bar\n"
+        "    private boolean resizeForTopViewLastShow;\n"
+        "    private void resizeForTopView(boolean show) {\n"
+        "        boolean colgramShowDraft = colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE;\n"
+        "        if (resizeForTopViewLastShow == show && colgramLastDraftBarShow == colgramShowDraft) {\n"
+        "            return;\n"
+        "        }\n\n"
+        "        int colgramTopH = (show && topView != null && topView.getLayoutParams() != null) ? topView.getLayoutParams().height : 0;\n"
+        "        int colgramDraftH = (colgramShowDraft && colgramDraftButtonsBar.getLayoutParams() != null) ? colgramDraftButtonsBar.getLayoutParams().height : 0;\n"
+        "        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();\n"
+        "        layoutParams.topMargin = colgramTopH + colgramDraftH;\n"
+        "        layoutParams.topMargin += dp(9); // for prevent clipping\n"
+        "        textFieldContainer.setLayoutParams(layoutParams);\n\n"
+        "        resizeForTopViewLastShow = show;\n"
+        "        colgramLastDraftBarShow = colgramShowDraft;\n"
+        "        setMinimumHeight(dp(44) + colgramTopH + colgramDraftH);"
+    )
+    _upgrade_any(
         enter,
-        (
-            "    private boolean resizeForTopViewLastShow;\n"
-            "    private void resizeForTopView(boolean show) {\n"
-            "        if (resizeForTopViewLastShow == show) {\n"
-            "            return;\n"
-            "        }\n\n"
-            "        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();\n"
-            "        layoutParams.topMargin = (show ? topView.getLayoutParams().height : 0);\n"
-            "        layoutParams.topMargin += dp(9); // for prevent clipping\n"
-            "        textFieldContainer.setLayoutParams(layoutParams);\n\n"
-            "        resizeForTopViewLastShow = show;\n"
-            "        setMinimumHeight(dp(44) + (show ? topView.getLayoutParams().height : 0));"
-        ),
-        (
-            "    // colgram-post-buttons-resize-bar\n"
-            "    private boolean resizeForTopViewLastShow;\n"
-            "    private void resizeForTopView(boolean show) {\n"
-            "        boolean colgramShowDraft = colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE;\n"
-            "        if (resizeForTopViewLastShow == show && colgramLastDraftBarShow == colgramShowDraft) {\n"
-            "            return;\n"
-            "        }\n\n"
-            "        int colgramDraftH = colgramShowDraft ? colgramDraftButtonsBar.getLayoutParams().height : 0;\n"
-            "        LayoutParams layoutParams = (LayoutParams) textFieldContainer.getLayoutParams();\n"
-            "        layoutParams.topMargin = (show ? topView.getLayoutParams().height : 0) + colgramDraftH;\n"
-            "        layoutParams.topMargin += dp(9); // for prevent clipping\n"
-            "        textFieldContainer.setLayoutParams(layoutParams);\n\n"
-            "        resizeForTopViewLastShow = show;\n"
-            "        colgramLastDraftBarShow = colgramShowDraft;\n"
-            "        setMinimumHeight(dp(44) + (show ? topView.getLayoutParams().height : 0) + colgramDraftH);"
-        ),
+        clean_resize_bar,
+        (cg17_resize_bar,),
+        cg28_resize_bar,
         "ChatActivityEnterView.java resizeForTopView height accounting for draft buttons bar",
         eol_patch_fn,
         marker="// colgram-post-buttons-resize-bar",
@@ -530,23 +604,93 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-post-buttons-channel-rights",
     )
 
-    # 4. Sync badge on setDialogId
-    _eol_replace(
-        enter,
-        (
-            "    public void setDialogId(long id, int account) {\n"
-            "        dialog_id = id;"
-        ),
-        (
-            "    public void setDialogId(long id, int account) {\n"
-            "        dialog_id = id;\n"
-            "        // colgram-post-buttons-set-dialog\n"
-            "        colgramUpdatePostButtonsBadge();"
-        ),
-        "ChatActivityEnterView.java sync badge in setDialogId",
-        eol_patch_fn,
-        marker="// colgram-post-buttons-set-dialog",
+    # 4. Sync badge on setDialogId (CG28: run AFTER currentAccount/accountInstance switch)
+    set_dialog_switch_block = (
+        "        if (currentAccount != account) {\n"
+        "            notificationsLocker.unlock();\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recordStarted);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recordPaused);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recordResumed);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recordStartError);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recordStopped);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recordProgressChanged);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.closeChats);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.audioDidSent);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.audioRouteChanged);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.messagePlayingProgressDidChanged);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.featuredStickersDidLoad);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.messageReceivedByServer2);\n"
+        "            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.sendingMessagesChanged);\n"
+        "            currentAccount = account;\n"
+        "            accountInstance = AccountInstance.getInstance(currentAccount);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recordStarted);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recordPaused);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recordResumed);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recordStartError);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recordStopped);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recordProgressChanged);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.closeChats);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.audioDidSent);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.audioRouteChanged);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.messagePlayingProgressDidChanged);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.featuredStickersDidLoad);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.messageReceivedByServer2);\n"
+        "            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.sendingMessagesChanged);\n"
+        "        }"
     )
+    clean_set_dialog = (
+        "    public void setDialogId(long id, int account) {\n"
+        "        dialog_id = id;\n"
+        + set_dialog_switch_block
+    )
+    cg17_set_dialog = (
+        "    public void setDialogId(long id, int account) {\n"
+        "        dialog_id = id;\n"
+        "        // colgram-post-buttons-set-dialog\n"
+        "        colgramUpdatePostButtonsBadge();\n"
+        + set_dialog_switch_block
+    )
+    cg28_set_dialog = (
+        "    public void setDialogId(long id, int account) {\n"
+        "        dialog_id = id;\n"
+        + set_dialog_switch_block + "\n"
+        "        // colgram-post-buttons-set-dialog\n"
+        "        colgramUpdatePostButtonsBadge();"
+    )
+    if os.path.isfile(enter):
+        with open(enter, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            enter_norm = fh.read().replace("\r\n", "\n")
+    else:
+        enter_norm = ""
+    if cg28_set_dialog in enter_norm:
+        pass
+    elif cg17_set_dialog in enter_norm or clean_set_dialog in enter_norm:
+        _upgrade_any(
+            enter,
+            clean_set_dialog,
+            (cg17_set_dialog,),
+            cg28_set_dialog,
+            "ChatActivityEnterView.java sync badge in setDialogId",
+            eol_patch_fn,
+            marker="// colgram-post-buttons-set-dialog",
+        )
+    else:
+        _eol_replace(
+            enter,
+            (
+                "    public void setDialogId(long id, int account) {\n"
+                "        dialog_id = id;"
+            ),
+            (
+                "    public void setDialogId(long id, int account) {\n"
+                "        dialog_id = id;\n"
+                "        // colgram-post-buttons-set-dialog\n"
+                "        colgramUpdatePostButtonsBadge();"
+            ),
+            "ChatActivityEnterView.java sync badge in setDialogId",
+            eol_patch_fn,
+            marker="// colgram-post-buttons-set-dialog",
+        )
 
     # 4b. Defer clearing messageEditText on normal Send until async Mode B / staged-media dispatch succeeds
     _eol_replace(
@@ -870,11 +1014,80 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         "        }\n"
         "        if (editingMessageObject != null || recordingAudioVideo) {"
     )
+    cg28_h7 = (
+        "    // colgram-post-buttons-badge-method\n"
+        "    private android.widget.TextView colgramPostButtonsBadge;\n"
+        "    private android.widget.FrameLayout colgramDraftButtonsBar;\n"
+        "    private ActionBarMenuSubItem colgramSendPopupButtonsItem;\n"
+        "    private boolean colgramDeferClearOnExternalSend;\n"
+        "    private boolean colgramLastDraftBarShow;\n"
+        "    private boolean colgramLastHasStagedMedia;\n"
+        "    private boolean colgramInsideUpdateBadge;\n\n"
+        "    public void colgramUpdatePostButtonsBadge() {\n"
+        "        if (colgramInsideUpdateBadge) {\n"
+        "            return;\n"
+        "        }\n"
+        "        colgramInsideUpdateBadge = true;\n"
+        "        try {\n"
+        "            boolean colgramCanShow = !isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons();\n"
+        "            boolean colgramHasBtns = colgramCanShow && parentFragment.colgramHasPendingPostButtons();\n"
+        "            boolean colgramHasMedia = colgramCanShow && parentFragment.colgramHasPendingStagedMedia();\n"
+        "            boolean colgramMediaChanged = colgramHasMedia != colgramLastHasStagedMedia;\n"
+        "            colgramLastHasStagedMedia = colgramHasMedia;\n"
+        "            boolean colgramBarVisChanged = false;\n"
+        "            if (colgramDraftButtonsBar != null) {\n"
+        "                boolean colgramShowBar = colgramHasBtns || colgramHasMedia;\n"
+        "                int targetBarVis = colgramShowBar ? VISIBLE : GONE;\n"
+        "                colgramBarVisChanged = colgramDraftButtonsBar.getVisibility() != targetBarVis;\n"
+        "                colgramDraftButtonsBar.setVisibility(targetBarVis);\n"
+        "                if (colgramShowBar) {\n"
+        "                    org.telegram.ui.ColgramPostButtonsBridge.bindDraftPreviewBar(parentFragment, colgramDraftButtonsBar);\n"
+        "                } else {\n"
+        "                    colgramDraftButtonsBar.removeAllViews();\n"
+        "                }\n"
+        "            }\n"
+        "            if (colgramPostButtonsBadge != null) {\n"
+        "                String badge = colgramCanShow ? parentFragment.colgramGetPendingPostButtonsBadge() : \"\";\n"
+        "                if (TextUtils.isEmpty(badge)) {\n"
+        "                    colgramPostButtonsBadge.setVisibility(GONE);\n"
+        "                } else {\n"
+        "                    int bg = getThemedColor(Theme.key_chat_messagePanelSend);\n"
+        "                    int fg = org.colgram.core.ColgramThemePolicy.contrastInkOn(bg);\n"
+        "                    android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();\n"
+        "                    gd.setColor(bg);\n"
+        "                    gd.setCornerRadius(dp(9));\n"
+        "                    gd.setStroke(Math.max(1, dp(1f)), getThemedColor(Theme.key_chat_messagePanelBackground));\n"
+        "                    colgramPostButtonsBadge.setBackground(gd);\n"
+        "                    colgramPostButtonsBadge.setTextColor(fg);\n"
+        "                    colgramPostButtonsBadge.setText(badge);\n"
+        "                    colgramPostButtonsBadge.setVisibility(VISIBLE);\n"
+        "                }\n"
+        "            }\n"
+        "            if (colgramBarVisChanged || colgramMediaChanged) {\n"
+        "                boolean topShown = animatorTopViewVisibility != null && animatorTopViewVisibility.getFloatValue() > 0;\n"
+        "                resizeForTopView(topShown);\n"
+        "                checkUi_TopViewVisibility();\n"
+        "                requestLayout();\n"
+        "                invalidate();\n"
+        "                if (slowModeButton != null && sendButton != null && audioVideoButtonContainer != null && cancelBotButton != null) {\n"
+        "                    checkSendButton(false);\n"
+        "                }\n"
+        "            }\n"
+        "        } finally {\n"
+        "            colgramInsideUpdateBadge = false;\n"
+        "        }\n"
+        "    }\n\n"
+        "    public void checkSendButton(boolean animated) {\n"
+        "        if (!colgramInsideUpdateBadge) {\n"
+        "            colgramUpdatePostButtonsBadge();\n"
+        "        }\n"
+        "        if (editingMessageObject != null || recordingAudioVideo) {"
+    )
     _upgrade_any(
         enter,
         clean_h7,
-        (cg14_h7, cg13_h7),
-        cg17_h7,
+        (cg17_h7, cg14_h7, cg13_h7),
+        cg28_h7,
         "ChatActivityEnterView.java draft bar, badge & checkSendButton sync",
         eol_patch_fn,
         marker="// colgram-post-buttons-badge-method",
@@ -923,60 +1136,94 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
     )
 
-    # 10. Island total height & Y positioning for colgramDraftButtonsBar right above topView
-    _eol_replace(
+    # 10. Island total height & Y positioning for colgramDraftButtonsBar right above topView (CG28: null-safe LayoutParams)
+    clean_island_h = (
+        "    private void checkUi_TopViewVisibility() {\n"
+        "        final float visibility = animatorTopViewVisibility.getFloatValue();\n\n"
+        "        if (topView != null) {\n"
+        "            final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n\n"
+        "            topView.setTranslationY(y - topView.getMeasuredHeight() * visibility);\n"
+        "            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);\n"
+        "        }\n\n"
+        "        resizeForTopView(visibility > 0);\n"
+        "    }\n\n\n\n"
+        "    private float calculateIslandTotalHeight(boolean target) {\n"
+        "        final float fieldHeight = target ?\n"
+        "            animatorInputFieldHeight.getToFactor():\n"
+        "            animatorInputFieldHeight.getFactor();\n\n"
+        "        final float topViewVisibility = target ?\n"
+        "            (animatorTopViewVisibility.getValue() ? 1 : 0):\n"
+        "            animatorTopViewVisibility.getFloatValue();\n\n"
+        "        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility;\n"
+        "    }"
+    )
+    cg17_island_h = (
+        "    // colgram-post-buttons-island-height\n"
+        "    private void checkUi_TopViewVisibility() {\n"
+        "        final float visibility = animatorTopViewVisibility.getFloatValue();\n"
+        "        final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+        "        final float colgramTopH = topView != null ? topView.getMeasuredHeight() * visibility : 0f;\n\n"
+        "        if (topView != null) {\n"
+        "            topView.setTranslationY(y - colgramTopH);\n"
+        "            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);\n"
+        "        }\n"
+        "        if (colgramDraftButtonsBar != null) {\n"
+        "            final int colgramDraftH = colgramDraftButtonsBar.getMeasuredHeight() > 0\n"
+        "                    ? colgramDraftButtonsBar.getMeasuredHeight()\n"
+        "                    : colgramDraftButtonsBar.getLayoutParams().height;\n"
+        "            colgramDraftButtonsBar.setTranslationY(y - colgramTopH - colgramDraftH);\n"
+        "        }\n\n"
+        "        resizeForTopView(visibility > 0);\n"
+        "    }\n\n\n\n"
+        "    private float calculateIslandTotalHeight(boolean target) {\n"
+        "        final float fieldHeight = target ?\n"
+        "            animatorInputFieldHeight.getToFactor():\n"
+        "            animatorInputFieldHeight.getFactor();\n\n"
+        "        final float topViewVisibility = target ?\n"
+        "            (animatorTopViewVisibility.getValue() ? 1 : 0):\n"
+        "            animatorTopViewVisibility.getFloatValue();\n\n"
+        "        final float colgramDraftH = (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE)\n"
+        "            ? (colgramDraftButtonsBar.getMeasuredHeight() > 0 ? colgramDraftButtonsBar.getMeasuredHeight() : colgramDraftButtonsBar.getLayoutParams().height)\n"
+        "            : 0f;\n\n"
+        "        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility + colgramDraftH;\n"
+        "    }"
+    )
+    cg28_island_h = (
+        "    // colgram-post-buttons-island-height\n"
+        "    private void checkUi_TopViewVisibility() {\n"
+        "        final float visibility = animatorTopViewVisibility.getFloatValue();\n"
+        "        final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
+        "        final float colgramTopH = topView != null ? topView.getMeasuredHeight() * visibility : 0f;\n\n"
+        "        if (topView != null) {\n"
+        "            topView.setTranslationY(y - colgramTopH);\n"
+        "            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);\n"
+        "        }\n"
+        "        if (colgramDraftButtonsBar != null) {\n"
+        "            final int colgramDraftH = colgramDraftButtonsBar.getMeasuredHeight() > 0\n"
+        "                    ? colgramDraftButtonsBar.getMeasuredHeight()\n"
+        "                    : (colgramDraftButtonsBar.getLayoutParams() != null ? colgramDraftButtonsBar.getLayoutParams().height : 0);\n"
+        "            colgramDraftButtonsBar.setTranslationY(y - colgramTopH - colgramDraftH);\n"
+        "        }\n\n"
+        "        resizeForTopView(visibility > 0);\n"
+        "    }\n\n\n\n"
+        "    private float calculateIslandTotalHeight(boolean target) {\n"
+        "        final float fieldHeight = target ?\n"
+        "            animatorInputFieldHeight.getToFactor():\n"
+        "            animatorInputFieldHeight.getFactor();\n\n"
+        "        final float topViewVisibility = target ?\n"
+        "            (animatorTopViewVisibility.getValue() ? 1 : 0):\n"
+        "            animatorTopViewVisibility.getFloatValue();\n\n"
+        "        final float colgramDraftH = (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE)\n"
+        "            ? (colgramDraftButtonsBar.getMeasuredHeight() > 0 ? colgramDraftButtonsBar.getMeasuredHeight() : (colgramDraftButtonsBar.getLayoutParams() != null ? colgramDraftButtonsBar.getLayoutParams().height : 0))\n"
+        "            : 0f;\n\n"
+        "        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility + colgramDraftH;\n"
+        "    }"
+    )
+    _upgrade_any(
         enter,
-        (
-            "    private void checkUi_TopViewVisibility() {\n"
-            "        final float visibility = animatorTopViewVisibility.getFloatValue();\n\n"
-            "        if (topView != null) {\n"
-            "            final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n\n"
-            "            topView.setTranslationY(y - topView.getMeasuredHeight() * visibility);\n"
-            "            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);\n"
-            "        }\n\n"
-            "        resizeForTopView(visibility > 0);\n"
-            "    }\n\n\n\n"
-            "    private float calculateIslandTotalHeight(boolean target) {\n"
-            "        final float fieldHeight = target ?\n"
-            "            animatorInputFieldHeight.getToFactor():\n"
-            "            animatorInputFieldHeight.getFactor();\n\n"
-            "        final float topViewVisibility = target ?\n"
-            "            (animatorTopViewVisibility.getValue() ? 1 : 0):\n"
-            "            animatorTopViewVisibility.getFloatValue();\n\n"
-            "        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility;\n"
-            "    }"
-        ),
-        (
-            "    // colgram-post-buttons-island-height\n"
-            "    private void checkUi_TopViewVisibility() {\n"
-            "        final float visibility = animatorTopViewVisibility.getFloatValue();\n"
-            "        final float y = getMeasuredHeight() - animatorInputFieldHeight.getFactor();\n"
-            "        final float colgramTopH = topView != null ? topView.getMeasuredHeight() * visibility : 0f;\n\n"
-            "        if (topView != null) {\n"
-            "            topView.setTranslationY(y - colgramTopH);\n"
-            "            topView.setVisibility(visibility > 0 ? VISIBLE : GONE);\n"
-            "        }\n"
-            "        if (colgramDraftButtonsBar != null) {\n"
-            "            final int colgramDraftH = colgramDraftButtonsBar.getMeasuredHeight() > 0\n"
-            "                    ? colgramDraftButtonsBar.getMeasuredHeight()\n"
-            "                    : colgramDraftButtonsBar.getLayoutParams().height;\n"
-            "            colgramDraftButtonsBar.setTranslationY(y - colgramTopH - colgramDraftH);\n"
-            "        }\n\n"
-            "        resizeForTopView(visibility > 0);\n"
-            "    }\n\n\n\n"
-            "    private float calculateIslandTotalHeight(boolean target) {\n"
-            "        final float fieldHeight = target ?\n"
-            "            animatorInputFieldHeight.getToFactor():\n"
-            "            animatorInputFieldHeight.getFactor();\n\n"
-            "        final float topViewVisibility = target ?\n"
-            "            (animatorTopViewVisibility.getValue() ? 1 : 0):\n"
-            "            animatorTopViewVisibility.getFloatValue();\n\n"
-            "        final float colgramDraftH = (colgramDraftButtonsBar != null && colgramDraftButtonsBar.getVisibility() == VISIBLE)\n"
-            "            ? (colgramDraftButtonsBar.getMeasuredHeight() > 0 ? colgramDraftButtonsBar.getMeasuredHeight() : colgramDraftButtonsBar.getLayoutParams().height)\n"
-            "            : 0f;\n\n"
-            "        return fieldHeight + (topView != null ? topView.getMeasuredHeight() : 0) * topViewVisibility + colgramDraftH;\n"
-            "    }"
-        ),
+        clean_island_h,
+        (cg17_island_h,),
+        cg28_island_h,
         "ChatActivityEnterView.java island positioning & height for draft buttons bar",
         eol_patch_fn,
         marker="// colgram-post-buttons-island-height",
