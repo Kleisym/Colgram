@@ -22,6 +22,25 @@ public final class ColgramUpdatePolicy {
     private static final Pattern LOCAL_SUFFIX_PATTERN = Pattern.compile("-colgram\\.local$", Pattern.CASE_INSENSITIVE);
     private static final Pattern TRAILING_BUILD_PATTERN = Pattern.compile("(?:[._-]ci|[-_])(\\d+)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern SHA256_PATTERN = Pattern.compile("(?:^|[^0-9a-fA-F])([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])");
+    private static final Pattern ATOM_ENTRY_PATTERN = Pattern.compile("<entry\\b[^>]*>(.*?)</entry>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+    private static final Pattern ATOM_TITLE_PATTERN = Pattern.compile("<title\\b[^>]*>(.*?)</title>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+    private static final Pattern ATOM_UPDATED_PATTERN = Pattern.compile("<updated\\b[^>]*>(.*?)</updated>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+    private static final Pattern ATOM_ID_PATTERN = Pattern.compile("<id\\b[^>]*>(.*?)</id>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+    private static final Pattern ATOM_LINK_HREF_PATTERN = Pattern.compile("<link\\b[^>]*\\bhref\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+
+    public static final class AtomReleaseEntry {
+        public final String tag;
+        public final String title;
+        public final String updatedDate;
+        public final String htmlUrl;
+
+        public AtomReleaseEntry(String tag, String title, String updatedDate, String htmlUrl) {
+            this.tag = tag == null ? "" : tag;
+            this.title = title == null ? "" : title;
+            this.updatedDate = updatedDate == null ? "" : updatedDate;
+            this.htmlUrl = htmlUrl == null ? "" : htmlUrl;
+        }
+    }
 
     public static final class ApkAsset {
         public final String name;
@@ -256,6 +275,157 @@ public final class ColgramUpdatePolicy {
             }
         }
         return universal != null ? universal : firstValid;
+    }
+
+    /**
+     * Parses GitHub Atom feed XML ({@code releases.atom} or {@code tags.atom}) into ordered
+     * release/tag entries without relying on {@code api.github.com} (which enforces a 60 req/hr
+     * unauthenticated rate limit per exit IP). Pure JVM, zero external XML dependencies.
+     */
+    public static List<AtomReleaseEntry> parseGithubAtomEntries(String xml) {
+        java.util.ArrayList<AtomReleaseEntry> out = new java.util.ArrayList<>();
+        if (xml == null || xml.isEmpty()) {
+            return out;
+        }
+        java.util.LinkedHashSet<String> seenTags = new java.util.LinkedHashSet<>();
+        Matcher entryMatcher = ATOM_ENTRY_PATTERN.matcher(xml);
+        while (entryMatcher.find()) {
+            String block = entryMatcher.group(1);
+            if (block == null || block.isEmpty()) continue;
+
+            String htmlUrl = "";
+            String tag = "";
+            Matcher linkMatcher = ATOM_LINK_HREF_PATTERN.matcher(block);
+            while (linkMatcher.find()) {
+                String href = unescapeXmlEntities(linkMatcher.group(1)).trim();
+                if (href.isEmpty()) continue;
+                if (htmlUrl.isEmpty()) {
+                    htmlUrl = href;
+                }
+                int tagMarker = href.indexOf("/releases/tag/");
+                if (tagMarker >= 0) {
+                    htmlUrl = href;
+                    tag = urlDecodeTagSegment(href.substring(tagMarker + "/releases/tag/".length()));
+                    break;
+                }
+            }
+
+            String title = "";
+            Matcher titleMatcher = ATOM_TITLE_PATTERN.matcher(block);
+            if (titleMatcher.find()) {
+                title = stripXmlTagsAndDecode(titleMatcher.group(1)).trim();
+            }
+
+            if (tag.isEmpty()) {
+                Matcher idMatcher = ATOM_ID_PATTERN.matcher(block);
+                if (idMatcher.find()) {
+                    String idVal = stripXmlTagsAndDecode(idMatcher.group(1)).trim();
+                    int slash = idVal.lastIndexOf('/');
+                    if (slash >= 0 && slash + 1 < idVal.length()) {
+                        String tail = idVal.substring(slash + 1).trim();
+                        if (!tail.isEmpty() && !tail.contains(":")) {
+                            tag = urlDecodeTagSegment(tail);
+                        }
+                    }
+                }
+            }
+            if (tag.isEmpty() && !title.isEmpty()) {
+                tag = title;
+            }
+            if (tag.isEmpty() || !seenTags.add(tag)) {
+                continue;
+            }
+
+            String updatedDate = "";
+            Matcher updatedMatcher = ATOM_UPDATED_PATTERN.matcher(block);
+            if (updatedMatcher.find()) {
+                String rawDate = stripXmlTagsAndDecode(updatedMatcher.group(1)).trim();
+                updatedDate = rawDate.length() >= 10 ? rawDate.substring(0, 10) : rawDate;
+            }
+
+            out.add(new AtomReleaseEntry(tag, title.isEmpty() ? tag : title, updatedDate, htmlUrl));
+        }
+        return out;
+    }
+
+    /** Returns true when a Colgram release tag looks like an installable app build (not model-pack tags). */
+    public static boolean isColgramAppReleaseTag(String tag) {
+        if (tag == null) return false;
+        String clean = tag.trim();
+        if (clean.isEmpty()) return false;
+        String low = clean.toLowerCase(Locale.US);
+        if (low.contains("models")) return false;
+        return DOTTED_VERSION_PATTERN.matcher(clean).find();
+    }
+
+    /** Computes the canonical Colgram APK asset filename for a release tag and edition. */
+    public static String expectedReleaseApkName(String tag, boolean kolitiEnabled) {
+        String baseVer = extractDottedVersion(tag);
+        if (baseVer == null || baseVer.isEmpty()) {
+            return kolitiEnabled ? "Colgram-Koliti.apk" : "Colgram.apk";
+        }
+        return kolitiEnabled
+                ? ("Colgram-" + baseVer + "-Koliti.apk")
+                : ("Colgram-" + baseVer + ".apk");
+    }
+
+    /** Builds a deterministic GitHub release asset download URL for fallback when API JSON is unavailable. */
+    public static String buildGithubReleaseAssetUrl(String repo, String tag, String assetName) {
+        if (repo == null || repo.trim().isEmpty() || tag == null || tag.trim().isEmpty()
+                || assetName == null || assetName.trim().isEmpty()) {
+            return "";
+        }
+        String cleanRepo = repo.trim();
+        while (cleanRepo.startsWith("/")) cleanRepo = cleanRepo.substring(1);
+        while (cleanRepo.endsWith("/")) cleanRepo = cleanRepo.substring(0, cleanRepo.length() - 1);
+        return "https://github.com/" + cleanRepo + "/releases/download/"
+                + urlEncodeTagSegment(tag.trim()) + "/" + assetName.trim();
+    }
+
+    private static String extractDottedVersion(String text) {
+        if (text == null) return null;
+        Matcher m = DOTTED_VERSION_PATTERN.matcher(text.trim());
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String stripXmlTagsAndDecode(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String noCdata = raw.replace("<![CDATA[", "").replace("]]>", "");
+        String noTags = noCdata.replaceAll("<[^>]+>", "");
+        return unescapeXmlEntities(noTags);
+    }
+
+    private static String unescapeXmlEntities(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return s.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'");
+    }
+
+    private static String urlDecodeTagSegment(String seg) {
+        if (seg == null) return "";
+        String clean = seg;
+        int q = clean.indexOf('?');
+        if (q >= 0) clean = clean.substring(0, q);
+        int h = clean.indexOf('#');
+        if (h >= 0) clean = clean.substring(0, h);
+        try {
+            return java.net.URLDecoder.decode(clean, "UTF-8").trim();
+        } catch (Exception e) {
+            return clean.trim();
+        }
+    }
+
+    private static String urlEncodeTagSegment(String seg) {
+        if (seg == null) return "";
+        try {
+            return java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20");
+        } catch (Exception e) {
+            return seg;
+        }
     }
 
     private static int parsePositiveIntBounded(String s) {

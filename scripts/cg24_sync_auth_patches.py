@@ -50,8 +50,10 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
     cm_path = os.path.join(tgnet_dir, "ConnectionsManager.java")
     mc_path = os.path.join(msg_dir, "MessagesController.java")
 
-    # 1. Include ALL 10 read RPCs + 5 fast sync/emoji metadata RPCs in colgramIsInstantSendRequest
-    #    so paused/background reads and cold-start chats/premium-emojis never stall behind stageQueue
+    # 1. Include fast interactive read RPCs in colgramIsInstantSendRequest, keeping
+    #    sync/history/dialog/emoji fetches serialized on Utilities.stageQueue (CG29 fix:
+    #    bypassing stageQueue for getDifference/getDialogs/getHistory raced cancel/state
+    #    transitions and spammed checkConnection(), causing infinite "Updating...").
     _upgrade_or_patch(
         cm_path,
         [
@@ -76,7 +78,12 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
                 "                || object instanceof TLRPC.TL_messages_readMentions\n"
                 "                || object instanceof TLRPC.TL_messages_readReactions\n"
                 "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
-                "                || object instanceof TLRPC.TL_messages_readEncryptedHistory;\n"
+                "                || object instanceof TLRPC.TL_messages_readEncryptedHistory\n"
+                "                || object instanceof TLRPC.TL_messages_getCustomEmojiDocuments\n"
+                "                || object instanceof TLRPC.TL_messages_getDialogs\n"
+                "                || object instanceof TLRPC.TL_messages_getPinnedDialogs\n"
+                "                || object instanceof TLRPC.TL_updates_getDifference\n"
+                "                || object instanceof TLRPC.TL_messages_getHistory;\n"
                 "    }"
             ),
         ],
@@ -115,17 +122,12 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
             "                || object instanceof TLRPC.TL_messages_readMentions\n"
             "                || object instanceof TLRPC.TL_messages_readReactions\n"
             "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
-            "                || object instanceof TLRPC.TL_messages_readEncryptedHistory\n"
-            "                || object instanceof TLRPC.TL_messages_getCustomEmojiDocuments\n"
-            "                || object instanceof TLRPC.TL_messages_getDialogs\n"
-            "                || object instanceof TLRPC.TL_messages_getPinnedDialogs\n"
-            "                || object instanceof TLRPC.TL_updates_getDifference\n"
-            "                || object instanceof TLRPC.TL_messages_getHistory;\n"
+            "                || object instanceof TLRPC.TL_messages_readEncryptedHistory;\n"
             "    }"
         ),
-        "ConnectionsManager.colgramIsInstantSendRequest include read + instant sync/emoji RPCs",
+        "ConnectionsManager.colgramIsInstantSendRequest keep interactive sends/reads only (CG29)",
         eol_patch_fn,
-        marker="|| object instanceof TLRPC.TL_messages_getHistory;",
+        marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory;\n    }",
     )
 
     # 2. Complete Ghost Read firewall coverage (include TL_messages_readDiscussion & TL_messages_readEncryptedHistory)

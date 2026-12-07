@@ -1,0 +1,445 @@
+"""CG29 Real-Device Bugfix Patches:
+1. ConnectionsManager.java: debounce instant-wake checkConnection() calls (>= 4s cooldown) so
+   reconnect bursts never spam native_setNetworkAvailable.
+2. MessagesController.java:
+   - Fix resetDialogs(true, ...) RPC error wedge (clear resetingDialogs, gettingDifference, and
+     setIsUpdating(false) on error with delayed retry instead of hanging forever in "Updating...").
+   - Add 35s hung-gettingDifference recovery watchdog in updateTimerProc() that cancels stuck
+     getDifference requests and cleanly recovers from ConnectionStateUpdating wedges.
+   - Add 2s backoff on loadCurrentState() non-401 error instead of tight recursion.
+3. ProxyListActivity.java:
+   - Call ColgramProxyManager.hydrateStockProxyListNow() synchronously on onFragmentCreate() and
+     onResume() before updateRows(true) so re-entering Connection Settings never resets or hides
+     working proxies.
+"""
+from __future__ import annotations
+
+import os
+
+
+def _read_norm(path: str) -> tuple[str, str]:
+    with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        raw = fh.read()
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    return raw.replace("\r\n", "\n"), eol
+
+
+def _write_if_changed(path: str, old_norm: str, new_norm: str, eol: str) -> bool:
+    if new_norm == old_norm:
+        return False
+    out = new_norm.replace("\n", eol)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(out)
+    return True
+
+
+def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn=None, marker: str = "") -> bool:
+    if not os.path.isfile(path):
+        return False
+    norm, eol = _read_norm(path)
+    new_norm = new.replace("\r\n", "\n")
+    old_norm = old.replace("\r\n", "\n")
+    if (marker and marker in norm) or (new_norm and new_norm in norm):
+        return False
+    if old_norm not in norm:
+        if eol_patch_fn is not None:
+            return bool(eol_patch_fn(path, old, new, label))
+        raise RuntimeError(f"cg29_fixes_patches: anchor missing for {label} in {path}")
+    if eol_patch_fn is not None:
+        return bool(eol_patch_fn(path, old, new, label))
+    return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+
+
+def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> None:
+    cm_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"
+    )
+    if not os.path.isfile(cm_path):
+        return
+
+    _eol_replace(
+        cm_path,
+        "    private AtomicInteger lastRequestToken = new AtomicInteger(1);",
+        (
+            "    private AtomicInteger lastRequestToken = new AtomicInteger(1);\n"
+            "    private volatile long colgramLastInstantConnCheckMs;"
+        ),
+        "ConnectionsManager add colgramLastInstantConnCheckMs field",
+        eol_patch_fn=eol_patch_fn,
+        marker="private volatile long colgramLastInstantConnCheckMs;",
+    )
+
+    _eol_replace(
+        cm_path,
+        (
+            "            if (colgramInstantWake) {\n"
+            "                final boolean colgramNeedConnCheck = colgramIsRawDisconnected();\n"
+            "                final boolean colgramNeedBypassWake = org.colgram.core.ColgramHookHandler.canAutoRestartDpiBypass()\n"
+            "                        && !org.colgram.core.ColgramDpiBypass.isBound();\n"
+            "                if (colgramNeedConnCheck || colgramNeedBypassWake) {\n"
+            "                    Utilities.globalQueue.postRunnable(() -> {\n"
+            "                        if (colgramNeedConnCheck) {\n"
+            "                            checkConnection();\n"
+            "                        }\n"
+            "                        if (colgramNeedBypassWake) {\n"
+            "                            try {\n"
+            "                                org.colgram.core.ColgramDpiBypass.restartIfDead();\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                        }\n"
+            "                    });\n"
+            "                }\n"
+            "            }"
+        ),
+        (
+            "            if (colgramInstantWake) {\n"
+            "                final long colgramWakeNow = android.os.SystemClock.elapsedRealtime();\n"
+            "                final boolean colgramNeedConnCheck = colgramIsRawDisconnected()\n"
+            "                        && (colgramLastInstantConnCheckMs == 0L || colgramWakeNow - colgramLastInstantConnCheckMs >= 4_000L);\n"
+            "                if (colgramNeedConnCheck) {\n"
+            "                    colgramLastInstantConnCheckMs = colgramWakeNow;\n"
+            "                }\n"
+            "                final boolean colgramNeedBypassWake = org.colgram.core.ColgramHookHandler.canAutoRestartDpiBypass()\n"
+            "                        && !org.colgram.core.ColgramDpiBypass.isBound();\n"
+            "                if (colgramNeedConnCheck || colgramNeedBypassWake) {\n"
+            "                    Utilities.globalQueue.postRunnable(() -> {\n"
+            "                        if (colgramNeedConnCheck) {\n"
+            "                            checkConnection();\n"
+            "                        }\n"
+            "                        if (colgramNeedBypassWake) {\n"
+            "                            try {\n"
+            "                                org.colgram.core.ColgramDpiBypass.restartIfDead();\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                        }\n"
+            "                    });\n"
+            "                }\n"
+            "            }"
+        ),
+        "ConnectionsManager debounce instant-wake checkConnection >= 4s (CG29)",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramWakeNow - colgramLastInstantConnCheckMs >= 4_000L",
+    )
+
+
+def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
+    mc_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
+    )
+    if not os.path.isfile(mc_path):
+        return
+
+    # 1. Track active getDifference start time & request token for hung-Updating recovery
+    _eol_replace(
+        mc_path,
+        "    public boolean gettingDifference;",
+        (
+            "    public boolean gettingDifference;\n"
+            "    private volatile long colgramGettingDifferenceSinceMs;\n"
+            "    private volatile int colgramGetDifferenceReqId;"
+        ),
+        "MessagesController add colgramGettingDifferenceSinceMs & colgramGetDifferenceReqId fields",
+        eol_patch_fn=eol_patch_fn,
+        marker="private volatile long colgramGettingDifferenceSinceMs;",
+    )
+
+    # 2. Clear tracking fields in cleanup()
+    _eol_replace(
+        mc_path,
+        (
+            "            gettingDifference = false;\n"
+            "            resetDialogsPinned = null;\n"
+            "            resetDialogsAll = null;"
+        ),
+        (
+            "            gettingDifference = false;\n"
+            "            colgramGettingDifferenceSinceMs = 0L;\n"
+            "            colgramGetDifferenceReqId = 0;\n"
+            "            resetDialogsPinned = null;\n"
+            "            resetDialogsAll = null;"
+        ),
+        "MessagesController.cleanup clear colgramGettingDifferenceSinceMs",
+        eol_patch_fn=eol_patch_fn,
+        marker="            gettingDifference = false;\n            colgramGettingDifferenceSinceMs = 0L;",
+    )
+
+    # 3. 35s hung-gettingDifference recovery watchdog in updateTimerProc()
+    _eol_replace(
+        mc_path,
+        (
+            "            for (int a = 0; a < 3; a++) {\n"
+            "                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 500) {\n"
+            "                    if (BuildVars.LOGS_ENABLED) {\n"
+            "                        FileLog.d(a + \" QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE\");\n"
+            "                    }\n"
+            "                    processUpdatesQueue(a, 0);\n"
+            "                }\n"
+            "            }\n"
+            "        }"
+        ),
+        (
+            "            for (int a = 0; a < 3; a++) {\n"
+            "                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 500) {\n"
+            "                    if (BuildVars.LOGS_ENABLED) {\n"
+            "                        FileLog.d(a + \" QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE\");\n"
+            "                    }\n"
+            "                    processUpdatesQueue(a, 0);\n"
+            "                }\n"
+            "            }\n"
+            "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
+            "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating\n"
+            "                    && SystemClock.elapsedRealtime() - colgramGettingDifferenceSinceMs >= 35_000L) {\n"
+            "                int staleReqId = colgramGetDifferenceReqId;\n"
+            "                colgramGetDifferenceReqId = 0;\n"
+            "                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                gettingDifference = false;\n"
+            "                if (staleReqId != 0) {\n"
+            "                    getConnectionsManager().cancelRequest(staleReqId, true);\n"
+            "                }\n"
+            "                getConnectionsManager().setIsUpdating(false);\n"
+            "                FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");\n"
+            "                Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
+            "            }\n"
+            "        }"
+        ),
+        "MessagesController.updateTimerProc recover stalled getDifference (>35s)",
+        eol_patch_fn=eol_patch_fn,
+        marker="recovered stalled getDifference (>35s in Updating)",
+    )
+
+    # 4. Fix resetDialogs(true, ...) error wedge so failed pinned/dialogs RPC never freezes Updating forever
+    _eol_replace(
+        mc_path,
+        (
+            "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
+            "            getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+            "                if (response != null) {\n"
+            "                    resetDialogsPinned = (TLRPC.TL_messages_peerDialogs) response;\n"
+            "                    for (int a = 0; a < resetDialogsPinned.dialogs.size(); a++) {\n"
+            "                        TLRPC.Dialog d = resetDialogsPinned.dialogs.get(a);\n"
+            "                        d.pinned = true;\n"
+            "                    }\n"
+            "                    resetDialogs(false, seq, newPts, date, qts);\n"
+            "                }\n"
+            "            });\n"
+            "            TLRPC.TL_messages_getDialogs req2 = new TLRPC.TL_messages_getDialogs();\n"
+            "            req2.limit = 100;\n"
+            "            req2.exclude_pinned = true;\n"
+            "            req2.offset_peer = new TLRPC.TL_inputPeerEmpty();\n"
+            "            getConnectionsManager().sendRequest(req2, (response, error) -> {\n"
+            "                if (error == null) {\n"
+            "                    resetDialogsAll = (TLRPC.messages_Dialogs) response;\n"
+            "                    resetDialogs(false, seq, newPts, date, qts);\n"
+            "                }\n"
+            "            });"
+        ),
+        (
+            "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
+            "            getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+            "                if (response != null) {\n"
+            "                    resetDialogsPinned = (TLRPC.TL_messages_peerDialogs) response;\n"
+            "                    for (int a = 0; a < resetDialogsPinned.dialogs.size(); a++) {\n"
+            "                        TLRPC.Dialog d = resetDialogsPinned.dialogs.get(a);\n"
+            "                        d.pinned = true;\n"
+            "                    }\n"
+            "                    resetDialogs(false, seq, newPts, date, qts);\n"
+            "                } else {\n"
+            "                    resetingDialogs = false;\n"
+            "                    resetDialogsPinned = null;\n"
+            "                    resetDialogsAll = null;\n"
+            "                    gettingDifference = false;\n"
+            "                    colgramGettingDifferenceSinceMs = 0L;\n"
+            "                    colgramGetDifferenceReqId = 0;\n"
+            "                    getConnectionsManager().setIsUpdating(false);\n"
+            "                    if (error == null || error.code != 401) {\n"
+            "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+            "                    }\n"
+            "                }\n"
+            "            });\n"
+            "            TLRPC.TL_messages_getDialogs req2 = new TLRPC.TL_messages_getDialogs();\n"
+            "            req2.limit = 100;\n"
+            "            req2.exclude_pinned = true;\n"
+            "            req2.offset_peer = new TLRPC.TL_inputPeerEmpty();\n"
+            "            getConnectionsManager().sendRequest(req2, (response, error) -> {\n"
+            "                if (error == null && response != null) {\n"
+            "                    resetDialogsAll = (TLRPC.messages_Dialogs) response;\n"
+            "                    resetDialogs(false, seq, newPts, date, qts);\n"
+            "                } else {\n"
+            "                    resetingDialogs = false;\n"
+            "                    resetDialogsPinned = null;\n"
+            "                    resetDialogsAll = null;\n"
+            "                    gettingDifference = false;\n"
+            "                    colgramGettingDifferenceSinceMs = 0L;\n"
+            "                    colgramGetDifferenceReqId = 0;\n"
+            "                    getConnectionsManager().setIsUpdating(false);\n"
+            "                    if (error == null || error.code != 401) {\n"
+            "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+            "                    }\n"
+            "                }\n"
+            "            });"
+        ),
+        "MessagesController.resetDialogs clear Updating state on pinned/dialogs RPC error (CG29)",
+        eol_patch_fn=eol_patch_fn,
+        marker="resetDialogsPinned = null;\n                    resetDialogsAll = null;\n                    gettingDifference = false;",
+    )
+
+    # 5. Backoff loadCurrentState() retry on non-401 error so it cannot spin-hammer tgnet
+    _eol_replace(
+        mc_path,
+        (
+            "                if (error.code != 401 && !isBotInvalid) {\n"
+            "                    loadCurrentState();\n"
+            "                }"
+        ),
+        (
+            "                if (error.code != 401 && !isBotInvalid) {\n"
+            "                    Utilities.stageQueue.postRunnable(this::loadCurrentState, 2000);\n"
+            "                }"
+        ),
+        "MessagesController.loadCurrentState backoff 2s on transient RPC error (CG29)",
+        eol_patch_fn=eol_patch_fn,
+        marker="Utilities.stageQueue.postRunnable(this::loadCurrentState, 2000);",
+    )
+
+    # 6. Record getDifference start timestamp + reqId and clear them on completion/empty/error
+    _eol_replace(
+        mc_path,
+        (
+            "        gettingDifference = true;\n"
+            "        TLRPC.TL_updates_getDifference req = new TLRPC.TL_updates_getDifference();"
+        ),
+        (
+            "        gettingDifference = true;\n"
+            "        colgramGettingDifferenceSinceMs = SystemClock.elapsedRealtime();\n"
+            "        TLRPC.TL_updates_getDifference req = new TLRPC.TL_updates_getDifference();"
+        ),
+        "MessagesController.getDifference record colgramGettingDifferenceSinceMs",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramGettingDifferenceSinceMs = SystemClock.elapsedRealtime();",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "        getConnectionsManager().setIsUpdating(true);\n"
+            "        getConnectionsManager().sendRequest(req, (response, error) -> {"
+        ),
+        (
+            "        getConnectionsManager().setIsUpdating(true);\n"
+            "        colgramGetDifferenceReqId = getConnectionsManager().sendRequest(req, (response, error) -> {"
+        ),
+        "MessagesController.getDifference record colgramGetDifferenceReqId",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramGetDifferenceReqId = getConnectionsManager().sendRequest(req, (response, error) -> {",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "                            if (res instanceof TLRPC.TL_updates_difference) {\n"
+            "                                gettingDifference = false;"
+        ),
+        (
+            "                            if (res instanceof TLRPC.TL_updates_difference) {\n"
+            "                                gettingDifference = false;\n"
+            "                                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                                colgramGetDifferenceReqId = 0;"
+        ),
+        "MessagesController.getDifference clear timer on TL_updates_difference",
+        eol_patch_fn=eol_patch_fn,
+        marker="if (res instanceof TLRPC.TL_updates_difference) {\n                                gettingDifference = false;\n                                colgramGettingDifferenceSinceMs = 0L;",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "                            } else if (res instanceof TLRPC.TL_updates_differenceEmpty) {\n"
+            "                                gettingDifference = false;"
+        ),
+        (
+            "                            } else if (res instanceof TLRPC.TL_updates_differenceEmpty) {\n"
+            "                                gettingDifference = false;\n"
+            "                                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                                colgramGetDifferenceReqId = 0;"
+        ),
+        "MessagesController.getDifference clear timer on TL_updates_differenceEmpty",
+        eol_patch_fn=eol_patch_fn,
+        marker="} else if (res instanceof TLRPC.TL_updates_differenceEmpty) {\n                                gettingDifference = false;\n                                colgramGettingDifferenceSinceMs = 0L;",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "            } else {\n"
+            "                gettingDifference = false;\n"
+            "                getConnectionsManager().setIsUpdating(false);\n"
+            "                FileLog.d(\"received: isUpdating = false\");\n"
+            "            }"
+        ),
+        (
+            "            } else {\n"
+            "                gettingDifference = false;\n"
+            "                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                colgramGetDifferenceReqId = 0;\n"
+            "                getConnectionsManager().setIsUpdating(false);\n"
+            "                FileLog.d(\"received: isUpdating = false\");\n"
+            "            }"
+        ),
+        "MessagesController.getDifference clear timer on RPC error",
+        eol_patch_fn=eol_patch_fn,
+        marker="gettingDifference = false;\n                colgramGettingDifferenceSinceMs = 0L;\n                colgramGetDifferenceReqId = 0;\n                getConnectionsManager().setIsUpdating(false);",
+    )
+
+
+def _patch_proxy_list_activity(repo_path: str, eol_patch_fn=None) -> None:
+    pl_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProxyListActivity.java"
+    )
+    if not os.path.isfile(pl_path):
+        return
+
+    _eol_replace(
+        pl_path,
+        (
+            "        SharedConfig.loadProxyList();\n"
+            "        currentConnectionState = ConnectionsManager.getInstance(currentAccount).getConnectionState();"
+        ),
+        (
+            "        SharedConfig.loadProxyList();\n"
+            "        org.colgram.core.ColgramProxyManager.hydrateStockProxyListNow();\n"
+            "        currentConnectionState = ConnectionsManager.getInstance(currentAccount).getConnectionState();"
+        ),
+        "ProxyListActivity.onFragmentCreate hydrate working proxies immediately (CG29)",
+        eol_patch_fn=eol_patch_fn,
+        marker="SharedConfig.loadProxyList();\n        org.colgram.core.ColgramProxyManager.hydrateStockProxyListNow();",
+    )
+
+    _eol_replace(
+        pl_path,
+        (
+            "        super.onResume();\n"
+            "        org.colgram.core.ColgramProxyManager.ensureCatalogPopulated();\n"
+            "        colgramSeedLastRouteState();\n"
+            "        colgramRouteHandler.removeCallbacks(colgramRouteRefresh);\n"
+            "        colgramRouteHandler.postDelayed(colgramRouteRefresh, 1000L);\n"
+            "        if (listAdapter != null) {\n"
+            "            listAdapter.notifyDataSetChanged();\n"
+            "        }"
+        ),
+        (
+            "        super.onResume();\n"
+            "        org.colgram.core.ColgramProxyManager.ensureCatalogPopulated();\n"
+            "        org.colgram.core.ColgramProxyManager.hydrateStockProxyListNow();\n"
+            "        colgramSeedLastRouteState();\n"
+            "        colgramRouteHandler.removeCallbacks(colgramRouteRefresh);\n"
+            "        colgramRouteHandler.postDelayed(colgramRouteRefresh, 1000L);\n"
+            "        updateRows(true);"
+        ),
+        "ProxyListActivity.onResume hydrate working proxies and refresh rows immediately (CG29)",
+        eol_patch_fn=eol_patch_fn,
+        marker="org.colgram.core.ColgramProxyManager.ensureCatalogPopulated();\n        org.colgram.core.ColgramProxyManager.hydrateStockProxyListNow();",
+    )
+
+
+def apply_cg29_fixes_patches(repo_path: str, eol_patch_fn=None) -> None:
+    _patch_connections_manager(repo_path, eol_patch_fn)
+    _patch_messages_controller(repo_path, eol_patch_fn)
+    _patch_proxy_list_activity(repo_path, eol_patch_fn)

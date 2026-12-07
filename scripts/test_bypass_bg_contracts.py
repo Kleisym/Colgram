@@ -100,7 +100,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("persistWssTransportPreferred(", dpi)
         self.assertIn("speculativeWsByRawSocket", dpi)
         self.assertIn("public static boolean hasLiveEstablishedMainDcSession()", dpi)
-        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;", dpi)
+        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;", dpi)
         self.assertIn("wsSession.forcePatchDc = ((call == null || call.systemWide) && !wsEdgeHost && signedDc != 0);", dpi)
 
         close_all = extract_method(dpi, "public static int closeAllActiveSessions()")
@@ -241,7 +241,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
 
         wd = extract_method(pm, "private static void connectionWatchdogTick()")
         self.assertIn("mainDcStallTimedOut", wd)
-        self.assertIn(">= 16_000L", wd)
+        self.assertIn(">= 25_000L", wd)
         self.assertIn("hasRecentMainDcRxWithin(16_000L)", wd)
         self.assertIn("hasRecentMainDcRxWithin(45_000L)", wd)
         self.assertIn("hasLiveEstablishedMainDcSession()", wd)
@@ -617,7 +617,7 @@ public class ImageLoader {
 
             cm_pass1 = read_text(tmp_path / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
             self.assertNotIn("colgramIsDirectSendResponseSafe", cm_pass1)
-            self.assertIn("colgramNeedConnCheck = colgramIsRawDisconnected();", cm_pass1)
+            self.assertIn("colgramNeedConnCheck = colgramIsRawDisconnected()", cm_pass1)
             self.assertIn("ColgramHookHandler.canAutoRestartDpiBypass()", cm_pass1)
 
             sm_pass1 = read_text(tmp_path / "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")

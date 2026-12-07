@@ -198,15 +198,18 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 check=True,
             )
             ap.PATCH_MISSES.clear()
+            import cg29_fixes_patches
             with contextlib.redirect_stdout(io.StringIO()):
                 bypass_bg_patches.apply(str(t010), ap.patch_file, ap._patch_file_eol)
                 koliti_split_patches._configure_proxy_list_telemetry(str(t010), ap._patch_file_eol)
+                cg29_fixes_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010 pass 1 misses: {ap.PATCH_MISSES}")
             pass1_010 = p010.read_text(encoding="utf-8")
             ap.PATCH_MISSES.clear()
             with contextlib.redirect_stdout(io.StringIO()):
                 bypass_bg_patches.apply(str(t010), ap.patch_file, ap._patch_file_eol)
                 koliti_split_patches._configure_proxy_list_telemetry(str(t010), ap._patch_file_eol)
+                cg29_fixes_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010 pass 2 misses: {ap.PATCH_MISSES}")
             pass2_010 = p010.read_text(encoding="utf-8")
             self.assertEqual(pass1_010, pass2_010)
@@ -223,11 +226,13 @@ class Cg16ColgramContractsTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 bypass_bg_patches.apply(str(t206), ap.patch_file, ap._patch_file_eol)
                 koliti_split_patches._configure_proxy_list_telemetry(str(t206), ap._patch_file_eol)
+                cg29_fixes_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci206 pass 1 misses: {ap.PATCH_MISSES}")
             pass1_206 = p206.read_text(encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 bypass_bg_patches.apply(str(t206), ap.patch_file, ap._patch_file_eol)
                 koliti_split_patches._configure_proxy_list_telemetry(str(t206), ap._patch_file_eol)
+                cg29_fixes_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci206 pass 2 misses: {ap.PATCH_MISSES}")
             self.assertEqual(pass1_206, p206.read_text(encoding="utf-8"))
             self.assertEqual(pass1_206, live_text)

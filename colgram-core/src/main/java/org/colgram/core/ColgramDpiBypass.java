@@ -539,8 +539,9 @@ public class ColgramDpiBypass {
     private static final long MAX_ACTIVE_UPLOAD_UNREPLIED_MS = 60_000L;
     static final long MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 256L;
     static final long MIN_ESTABLISHED_PENDING_REAP_MS = 45_000L;
-    static final long LIVE_MAIN_DC_RX_FRESHNESS_MS = 30_000L;
-    static final long LIVE_MAIN_DC_MAX_PENDING_TX_MS = 8_000L;
+    static final long LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;
+    static final long LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;
+    static final long MAIN_DC_STALLED_REAP_QUIET_RX_MS = 15_000L;
     static volatile java.util.function.Predicate<java.io.Closeable> tcpStallProbeForTest;
 
     static void setTcpStallProbeForTest(java.util.function.Predicate<java.io.Closeable> probe) {
@@ -812,12 +813,20 @@ public class ColgramDpiBypass {
     }
 
     public static int reapStalledTcpSessions(boolean[] outReapedMainDc) {
+        return reapStalledTcpSessionsAt(safeElapsedRealtime(), outReapedMainDc);
+    }
+
+    static int reapStalledTcpSessionsAt(long nowMs, boolean[] outReapedMainDc) {
         int reaped = 0;
         boolean reapedMain = false;
         for (ActiveSession s : ACTIVE_SESSIONS) {
             if (s == null) continue;
             boolean deadClient = s.client != null && s.client.isClosed();
             boolean tcpStalled = !deadClient && isSessionUpstreamTcpStalled(s);
+            if (tcpStalled && s.mainDc && s.hasReceivedUpstreamRx
+                    && (nowMs - s.lastRxAtMs) < MAIN_DC_STALLED_REAP_QUIET_RX_MS) {
+                tcpStalled = false;
+            }
             if (deadClient || tcpStalled) {
                 if (s.closeNow()) {
                     reaped++;
@@ -2624,7 +2633,9 @@ public class ColgramDpiBypass {
                 }
                 sysNonTgSlotHeld = true;
             }
-            boolean isCatalogProbeSession = (call == null) && (proxyHop || (!isTelegramTarget && atyp == 3));
+            // Only proxy-catalog probes (proxyHop) belong in the bounded catalog pool; never
+            // starve first-party HTTPS hosts (api.github.com, github.com, browser) behind scans.
+            boolean isCatalogProbeSession = (call == null) && proxyHop;
             if (isCatalogProbeSession) {
                 if (!acquireCatalogBypassSlot(!catalogBypassManualMode, 1_500L)) {
                     out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
@@ -3513,10 +3524,10 @@ public class ColgramDpiBypass {
         return KEEPALIVE_MODE_ECO;
     }
 
-    static final int ACTIVE_KEEPALIVE_IDLE_SEC = 18;
-    static final int ACTIVE_KEEPALIVE_INTVL_SEC = 3;
-    static final int ACTIVE_KEEPALIVE_CNT = 3;
-    static final int ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;
+    static final int ACTIVE_KEEPALIVE_IDLE_SEC = 28;
+    static final int ACTIVE_KEEPALIVE_INTVL_SEC = 5;
+    static final int ACTIVE_KEEPALIVE_CNT = 4;
+    static final int ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;
     static final int ECO_KEEPALIVE_IDLE_SEC = 40;
     static final int ECO_KEEPALIVE_INTVL_SEC = 10;
     static final int ECO_KEEPALIVE_CNT = 3;
@@ -3525,10 +3536,10 @@ public class ColgramDpiBypass {
     static final int DOZE_KEEPALIVE_INTVL_SEC = 15;
     static final int DOZE_KEEPALIVE_CNT = 3;
     static final int DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int WIFI_KEEPALIVE_IDLE_SEC = 18;
-    static final int WIFI_KEEPALIVE_INTVL_SEC = 3;
-    static final int WIFI_KEEPALIVE_CNT = 3;
-    static final int WIFI_KEEPALIVE_USER_TIMEOUT_MS = 12_000;
+    static final int WIFI_KEEPALIVE_IDLE_SEC = 28;
+    static final int WIFI_KEEPALIVE_INTVL_SEC = 5;
+    static final int WIFI_KEEPALIVE_CNT = 4;
+    static final int WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;
 
     static int[] activeKeepaliveParamsForTest() {
         return new int[]{

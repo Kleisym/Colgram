@@ -160,13 +160,45 @@ public final class ColgramHttp {
         return executeWithRelays(urlStr, null, null);
     }
 
+    static String acceptHeaderForUrl(String urlStr, String explicitAccept) {
+        if (explicitAccept != null && !explicitAccept.isEmpty()) return explicitAccept;
+        if (urlStr != null) {
+            String host = hostOf(urlStr).toLowerCase(java.util.Locale.US);
+            if ("api.github.com".equals(host)) {
+                return "application/vnd.github+json";
+            }
+            String low = urlStr.toLowerCase(java.util.Locale.US);
+            if (low.endsWith(".atom") || low.contains(".atom?") || low.endsWith(".xml") || low.contains(".xml?")) {
+                return "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8";
+            }
+        }
+        return "application/json";
+    }
+
+    private static boolean isRateLimitedGithubApi(String urlStr, Response r) {
+        if (r == null || (r.code != 403 && r.code != 429)) return false;
+        return "api.github.com".equalsIgnoreCase(hostOf(urlStr));
+    }
+
     private static Response executeWithRelays(String urlStr, String jsonBody, String bearer) throws IOException {
         List<String> attempts = new ArrayList<>();
         boolean botTokenUrl = ColgramSessionHygiene.isBotApiTokenUrl(urlStr);
+        if (!ColgramConfig.isMaxAnonymityEnabled()
+                && ColgramConfig.isDpiBypassEnabled()
+                && !ColgramDpiBypass.wasExplicitlyStopped()
+                && !ColgramDpiBypass.isBound()) {
+            try {
+                ColgramDpiBypass.startImmediately();
+            } catch (Throwable ignored) {}
+        }
         boolean proxyFirst = preferProxyFirst();
+        Response rateLimitedFallback = null;
         if (!proxyFirst && !ColgramConfig.isMaxAnonymityEnabled()) {
             try {
-                return open(urlStr, null, jsonBody, bearer);
+                Response directResp = open(urlStr, null, jsonBody, bearer);
+                if (!isRateLimitedGithubApi(urlStr, directResp)) return directResp;
+                rateLimitedFallback = directResp;
+                attempts.add("напрямую: HTTP " + directResp.code);
             } catch (Throwable t) {
                 attempts.add("напрямую: " + ColgramSessionHygiene.redactBotToken(reason(t)));
             }
@@ -174,7 +206,10 @@ public final class ColgramHttp {
 
         if (!botTokenUrl) {
             Response configured = viaConfiguredRelay(urlStr, jsonBody, bearer, attempts);
-            if (configured != null) return configured;
+            if (configured != null) {
+                if (!isRateLimitedGithubApi(urlStr, configured)) return configured;
+                if (rateLimitedFallback == null) rateLimitedFallback = configured;
+            }
         }
 
         List<ColgramProxyManager.ProxyItem> relays = relayCandidatesForUrl(urlStr);
@@ -183,6 +218,11 @@ public final class ColgramHttp {
             if (used++ >= MAX_RELAY_ATTEMPTS) break;
             try {
                 Response r = open(urlStr, relay, jsonBody, bearer);
+                if (isRateLimitedGithubApi(urlStr, r)) {
+                    if (rateLimitedFallback == null) rateLimitedFallback = r;
+                    attempts.add(relay.address + ":" + relay.port + " -> HTTP " + r.code);
+                    continue;
+                }
                 Log.i(TAG, "fetched " + hostOf(urlStr) + " through relay " + relay.address
                         + ":" + relay.port);
                 return r;
@@ -193,15 +233,24 @@ public final class ColgramHttp {
         }
         if (!botTokenUrl) {
             Response tunneled = viaConnectRelays(urlStr, jsonBody, bearer, attempts);
-            if (tunneled != null) return tunneled;
+            if (tunneled != null) {
+                if (!isRateLimitedGithubApi(urlStr, tunneled)) return tunneled;
+                if (rateLimitedFallback == null) rateLimitedFallback = tunneled;
+            }
         }
 
         if (proxyFirst && (!ColgramConfig.isMaxAnonymityEnabled() || isExternalAnonymizingVpnActive())) {
             try {
-                return open(urlStr, null, jsonBody, bearer);
+                Response directResp = open(urlStr, null, jsonBody, bearer);
+                if (!isRateLimitedGithubApi(urlStr, directResp)) return directResp;
+                if (rateLimitedFallback == null) rateLimitedFallback = directResp;
+                attempts.add("напрямую: HTTP " + directResp.code);
             } catch (Throwable t) {
                 attempts.add("напрямую: " + ColgramSessionHygiene.redactBotToken(reason(t)));
             }
+        }
+        if (rateLimitedFallback != null) {
+            return rateLimitedFallback;
         }
         if (relays.isEmpty() && attempts.isEmpty()) {
             attempts.add("нет доступного прокси/релея");
@@ -724,18 +773,31 @@ public final class ColgramHttp {
                     && !"https".equalsIgnoreCase(url.getProtocol())) {
                 throw new IOException("в строгом режиме через чужой прокси разрешён только HTTPS");
             }
-            Proxy socksProxy = new Proxy(Proxy.Type.SOCKS,
-                    new InetSocketAddress(socksHost, socksPort));
             if ("https".equalsIgnoreCase(url.getProtocol())) {
-                conn = (HttpURLConnection) url.openConnection(socksProxy);
-                conn.setConnectTimeout(safeConnectMs);
-                conn.setReadTimeout(safeReadMs);
-                conn.setInstanceFollowRedirects(false);
-                if (conn instanceof javax.net.ssl.HttpsURLConnection) {
-                    conn = ColgramPinnedConnection.create(
-                            (javax.net.ssl.HttpsURLConnection) conn, url, null, socksProxy);
+                int connectFrontPort = ColgramProxyChain.openProxyFront(
+                        new ColgramProxyChain.Relay(socksHost, socksPort, true));
+                if (connectFrontPort > 0) {
+                    Proxy httpConnectProxy = new Proxy(Proxy.Type.HTTP,
+                            new InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), connectFrontPort));
+                    conn = (HttpURLConnection) url.openConnection(httpConnectProxy);
+                    conn.setConnectTimeout(safeConnectMs);
+                    conn.setReadTimeout(safeReadMs);
+                    conn.setInstanceFollowRedirects(false);
+                } else {
+                    Proxy socksProxy = new Proxy(Proxy.Type.SOCKS,
+                            new InetSocketAddress(socksHost, socksPort));
+                    conn = (HttpURLConnection) url.openConnection(socksProxy);
+                    conn.setConnectTimeout(safeConnectMs);
+                    conn.setReadTimeout(safeReadMs);
+                    conn.setInstanceFollowRedirects(false);
+                    if (conn instanceof javax.net.ssl.HttpsURLConnection) {
+                        conn = ColgramPinnedConnection.create(
+                                (javax.net.ssl.HttpsURLConnection) conn, url, null, socksProxy);
+                    }
                 }
             } else {
+                Proxy socksProxy = new Proxy(Proxy.Type.SOCKS,
+                        new InetSocketAddress(socksHost, socksPort));
                 conn = ColgramDohResolver.openProtectedHttpConnection(
                         url, socksProxy, null, safeConnectMs, safeReadMs);
                 conn.setConnectTimeout(safeConnectMs);
@@ -748,67 +810,306 @@ public final class ColgramHttp {
 
     private static Response open(String urlStr, String socksHost, int socksPort,
                                  String jsonBody, String bearer) throws Exception {
+        if (socksHost != null) {
+            return openViaSocks5(urlStr, socksHost, socksPort, jsonBody, bearer,
+                    CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+        }
         String currentUrl = urlStr;
         String methodBody = jsonBody;
         String activeBearer = bearer;
         for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-            HttpURLConnection conn = openConfiguredConnection(
-                    currentUrl, socksHost, socksPort, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
             try {
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
-                conn.setInstanceFollowRedirects(false);
-                conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
-                conn.setRequestProperty("Accept", "application/json");
-                if (activeBearer != null && !activeBearer.isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + activeBearer);
-                }
-                if (methodBody != null) {
-                    conn.setRequestMethod("POST");
-                    conn.setDoOutput(true);
-                    conn.setRequestProperty("Content-Type", "application/json");
-                    try (java.io.OutputStream os = conn.getOutputStream()) {
-                        os.write(methodBody.getBytes("UTF-8"));
+                HttpURLConnection conn = openConfiguredConnection(
+                        currentUrl, null, 0, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+                try {
+                    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                    conn.setReadTimeout(READ_TIMEOUT_MS);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
+                    conn.setRequestProperty("Accept", acceptHeaderForUrl(currentUrl, null));
+                    if (activeBearer != null && !activeBearer.isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + activeBearer);
                     }
-                }
-                int code = conn.getResponseCode();
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                    String loc = conn.getHeaderField("Location");
-                    if (loc == null || loc.isEmpty()) {
-                        return new Response(code, "");
+                    if (methodBody != null) {
+                        conn.setRequestMethod("POST");
+                        conn.setDoOutput(true);
+                        conn.setRequestProperty("Content-Type", "application/json");
+                        try (java.io.OutputStream os = conn.getOutputStream()) {
+                            os.write(methodBody.getBytes("UTF-8"));
+                        }
                     }
-                    URL prevUrl = new URL(currentUrl);
-                    URL nextUrl = new URL(prevUrl, loc);
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        if (loc == null || loc.isEmpty()) {
+                            return new Response(code, "");
+                        }
+                        URL prevUrl = new URL(currentUrl);
+                        URL nextUrl = new URL(prevUrl, loc);
+                        String proto = nextUrl.getProtocol();
+                        if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
+                            throw new IOException("Unsupported redirect scheme: " + proto);
+                        }
+                        if (isRedirectDowngrade(prevUrl, nextUrl)) {
+                            throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
+                        }
+                        activeBearer = bearerForRedirect(prevUrl, nextUrl, activeBearer);
+                        if (code == 303) {
+                            methodBody = null;
+                        }
+                        currentUrl = nextUrl.toString();
+                        continue;
+                    }
+                    InputStream stream = (code >= 200 && code < 300)
+                            ? conn.getInputStream() : conn.getErrorStream();
+                    StringBuilder sb = new StringBuilder();
+                    if (stream != null) {
+                        try (BufferedReader reader = new BufferedReader(
+                                new InputStreamReader(stream, Charset.forName("UTF-8")))) {
+                            String line;
+                            while ((line = reader.readLine()) != null) sb.append(line).append('\n');
+                        }
+                    }
+                    return new Response(code, sb.toString());
+                } finally {
+                    conn.disconnect();
+                }
+            } catch (IOException directErr) {
+                if (!ColgramConfig.isMaxAnonymityEnabled()
+                        && currentUrl.toLowerCase(java.util.Locale.US).startsWith("https://")
+                        && ColgramNativeDesync.isAvailable()) {
+                    try {
+                        return openDirectWithNativeDesync(
+                                currentUrl, methodBody, activeBearer, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+                    } catch (Throwable ignored) {}
+                }
+                throw directErr;
+            }
+        }
+        throw new IOException("Too many redirects (>" + MAX_REDIRECT_HOPS + ")");
+    }
+
+    /**
+     * Speaks RFC 1928 SOCKS5 CONNECT directly (always ATYP=3 remote hostname, bypassing Android
+     * OkHttp's broken Proxy.Type.SOCKS local-DNS quirk) so requests through local DPI bypass
+     * (127.0.0.1:9876) and SOCKS5 relays get DoH + ByeDPI SNI-split cleanly with full TLS
+     * hostname verification and safe redirect following.
+     */
+    private static Response openViaSocks5(String urlStr, String socksHost, int socksPort,
+                                          String jsonBody, String bearer,
+                                          int connectTimeoutMs, int readTimeoutMs) throws Exception {
+        String currentUrl = urlStr;
+        String methodBody = jsonBody;
+        String activeBearer = bearer;
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            URL url = new URL(currentUrl);
+            boolean tls = "https".equalsIgnoreCase(url.getProtocol());
+            if (ColgramConfig.isStrictProxySecurityEnabled()
+                    && !tls && !ColgramDohResolver.isLoopbackHost(socksHost)) {
+                throw new IOException("в строгом режиме через чужой прокси разрешён только HTTPS");
+            }
+            int port = url.getPort() > 0 ? url.getPort() : (tls ? 443 : 80);
+            String host = url.getHost();
+            String path = url.getFile().isEmpty() ? "/" : url.getFile();
+
+            java.net.Socket tunnel = new java.net.Socket(Proxy.NO_PROXY);
+            javax.net.ssl.SSLSocket ssl = null;
+            try {
+                tunnel.setTcpNoDelay(true);
+                android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                if (sysVpn != null && !ColgramDohResolver.isLoopbackHost(socksHost) && !sysVpn.protect(tunnel)) {
+                    throw new IOException("VPN socket protection failed");
+                }
+                tunnel.connect(new InetSocketAddress(socksHost, socksPort), connectTimeoutMs);
+                tunnel.setSoTimeout(readTimeoutMs);
+                if (!ColgramSocks5Codec.requestConnectHost(
+                        tunnel.getOutputStream(), tunnel.getInputStream(), host, port, null, null)) {
+                    throw new IOException("SOCKS5 CONNECT failed for " + host + ":" + port);
+                }
+
+                java.io.OutputStream out;
+                InputStream in;
+                if (tls) {
+                    javax.net.ssl.SSLSocketFactory factory = ColgramNativeDesync.createEngineSslSocketFactory();
+                    ssl = (javax.net.ssl.SSLSocket) factory.createSocket(tunnel, host, port, true);
+                    ssl.setSoTimeout(readTimeoutMs);
+                    ColgramDohResolver.hardenTlsSocket(ssl);
+                    ssl.startHandshake();
+                    if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                            .verify(host, ssl.getSession())) {
+                        throw new IOException("сертификат не для " + host);
+                    }
+                    out = ssl.getOutputStream();
+                    in = ssl.getInputStream();
+                } else {
+                    out = tunnel.getOutputStream();
+                    in = tunnel.getInputStream();
+                }
+
+                writeHttp11Request(out, host, path, currentUrl, methodBody, activeBearer);
+                HttpParsedResult parsed = readHttp11Response(in, MAX_CONNECT_BODY_BYTES);
+                if (parsed.code == 301 || parsed.code == 302 || parsed.code == 303
+                        || parsed.code == 307 || parsed.code == 308) {
+                    if (parsed.location == null || parsed.location.isEmpty()) {
+                        return new Response(parsed.code, "");
+                    }
+                    URL nextUrl = new URL(url, parsed.location);
                     String proto = nextUrl.getProtocol();
                     if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
                         throw new IOException("Unsupported redirect scheme: " + proto);
                     }
-                    if (isRedirectDowngrade(prevUrl, nextUrl)) {
+                    if (isRedirectDowngrade(url, nextUrl)) {
                         throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
                     }
-                    activeBearer = bearerForRedirect(prevUrl, nextUrl, activeBearer);
-                    if (code == 303) {
+                    activeBearer = bearerForRedirect(url, nextUrl, activeBearer);
+                    if (parsed.code == 303) {
                         methodBody = null;
                     }
                     currentUrl = nextUrl.toString();
                     continue;
                 }
-                InputStream stream = (code >= 200 && code < 300)
-                        ? conn.getInputStream() : conn.getErrorStream();
-                StringBuilder sb = new StringBuilder();
-                if (stream != null) {
-                    try (BufferedReader reader = new BufferedReader(
-                            new InputStreamReader(stream, Charset.forName("UTF-8")))) {
-                        String line;
-                        while ((line = reader.readLine()) != null) sb.append(line).append('\n');
-                    }
-                }
-                return new Response(code, sb.toString());
+                return new Response(parsed.code, parsed.body);
             } finally {
-                conn.disconnect();
+                if (ssl != null) {
+                    try { ssl.close(); } catch (Throwable ignored) {}
+                }
+                try { tunnel.close(); } catch (Throwable ignored) {}
             }
         }
         throw new IOException("Too many redirects (>" + MAX_REDIRECT_HOPS + ")");
+    }
+
+    /**
+     * Direct HTTPS fallback with DoH resolution + native ByeDPI multi-split SNI ClientHello
+     * when loopback DPI is unavailable and plain direct TLS was reset/dropped by ISP TSPU.
+     */
+    private static Response openDirectWithNativeDesync(String urlStr, String jsonBody, String bearer,
+                                                       int connectTimeoutMs, int readTimeoutMs) throws Exception {
+        String currentUrl = urlStr;
+        String methodBody = jsonBody;
+        String activeBearer = bearer;
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            URL url = new URL(currentUrl);
+            if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                throw new IOException("Native desync direct fallback requires HTTPS");
+            }
+            int port = url.getPort() > 0 ? url.getPort() : 443;
+            String host = url.getHost();
+            String path = url.getFile().isEmpty() ? "/" : url.getFile();
+
+            java.net.InetAddress resolved = ColgramDohResolver.resolveOrNull(host);
+            if (resolved == null) {
+                resolved = java.net.InetAddress.getByName(host);
+            }
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            ColgramNativeDesync.FdProtector prot = sysVpn != null ? sysVpn::protect : null;
+            ColgramNativeDesync.NativeSocket raw = ColgramNativeDesync.connect(
+                    resolved.getHostAddress(), port, connectTimeoutMs, 0, 0, prot);
+            javax.net.ssl.SSLSocket ssl = null;
+            try {
+                raw.setSoTimeout(readTimeoutMs);
+                java.net.Socket desyncSock = ColgramNativeDesync.wrapForFirstTlsHello(
+                        raw, ColgramNativeDesync.MODE_MULTI_SPLIT_SNI, 0, true, 0);
+                javax.net.ssl.SSLSocketFactory factory = ColgramNativeDesync.createEngineSslSocketFactory();
+                ssl = (javax.net.ssl.SSLSocket) factory.createSocket(desyncSock, host, port, true);
+                ssl.setSoTimeout(readTimeoutMs);
+                ColgramDohResolver.hardenTlsSocket(ssl);
+                ssl.startHandshake();
+                if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                        .verify(host, ssl.getSession())) {
+                    throw new IOException("сертификат не для " + host);
+                }
+                writeHttp11Request(ssl.getOutputStream(), host, path, currentUrl, methodBody, activeBearer);
+                HttpParsedResult parsed = readHttp11Response(ssl.getInputStream(), MAX_CONNECT_BODY_BYTES);
+                if (parsed.code == 301 || parsed.code == 302 || parsed.code == 303
+                        || parsed.code == 307 || parsed.code == 308) {
+                    if (parsed.location == null || parsed.location.isEmpty()) {
+                        return new Response(parsed.code, "");
+                    }
+                    URL nextUrl = new URL(url, parsed.location);
+                    if (!"https".equalsIgnoreCase(nextUrl.getProtocol())) {
+                        throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
+                    }
+                    activeBearer = bearerForRedirect(url, nextUrl, activeBearer);
+                    if (parsed.code == 303) {
+                        methodBody = null;
+                    }
+                    currentUrl = nextUrl.toString();
+                    continue;
+                }
+                return new Response(parsed.code, parsed.body);
+            } finally {
+                if (ssl != null) {
+                    try { ssl.close(); } catch (Throwable ignored) {}
+                }
+                try { raw.close(); } catch (Throwable ignored) {}
+            }
+        }
+        throw new IOException("Too many redirects (>" + MAX_REDIRECT_HOPS + ")");
+    }
+
+    private static final class HttpParsedResult {
+        final int code;
+        final String location;
+        final String body;
+
+        HttpParsedResult(int code, String location, String body) {
+            this.code = code;
+            this.location = location;
+            this.body = body;
+        }
+    }
+
+    private static void writeHttp11Request(java.io.OutputStream out, String host, String path,
+                                           String fullUrl, String jsonBody, String bearer) throws IOException {
+        StringBuilder req = new StringBuilder();
+        req.append(jsonBody != null ? "POST " : "GET ").append(path).append(" HTTP/1.1\r\n");
+        req.append("Host: ").append(host).append("\r\n");
+        req.append("User-Agent: ").append(ColgramSessionHygiene.getStableAndroidWebUa()).append("\r\n");
+        req.append("Accept: ").append(acceptHeaderForUrl(fullUrl, null)).append("\r\n");
+        req.append("Accept-Encoding: identity\r\n");
+        if (bearer != null && !bearer.isEmpty()) {
+            req.append("Authorization: Bearer ").append(bearer).append("\r\n");
+        }
+        if (jsonBody != null) {
+            byte[] body = jsonBody.getBytes("UTF-8");
+            req.append("Content-Type: application/json\r\n");
+            req.append("Content-Length: ").append(body.length).append("\r\n");
+            req.append("Connection: close\r\n\r\n");
+            out.write(req.toString().getBytes("UTF-8"));
+            out.write(body);
+        } else {
+            req.append("Connection: close\r\n\r\n");
+            out.write(req.toString().getBytes("UTF-8"));
+        }
+        out.flush();
+    }
+
+    private static HttpParsedResult readHttp11Response(InputStream in, int maxBytes) throws IOException {
+        String statusLine = readLine(in);
+        if (statusLine == null) throw new IOException("пустой ответ из туннеля");
+        int code = parseCode(statusLine);
+        boolean chunked = false;
+        String location = null;
+        String line;
+        while ((line = readLine(in)) != null && !line.isEmpty()) {
+            int colon = line.indexOf(':');
+            if (colon > 0) {
+                String k = line.substring(0, colon).trim();
+                String v = line.substring(colon + 1).trim();
+                if ("Transfer-Encoding".equalsIgnoreCase(k)
+                        && v.toLowerCase(java.util.Locale.US).contains("chunked")) {
+                    chunked = true;
+                } else if ("Location".equalsIgnoreCase(k) && !v.isEmpty()) {
+                    location = v;
+                }
+            }
+        }
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+            return new HttpParsedResult(code, location, "");
+        }
+        byte[] rawBody = readHttpBody(in, chunked, maxBytes);
+        return new HttpParsedResult(code, location, new String(rawBody, Charset.forName("UTF-8")));
     }
 
     /**

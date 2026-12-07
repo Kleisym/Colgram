@@ -163,18 +163,18 @@ public final class ColgramCg27SpeedBypassTest {
         try {
             // Healthy recent RX, no pending TX, not TCP-stalled
             check(ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 10_000L),
-                    "fresh established Main DC (<30s RX) must be live");
+                    "fresh established Main DC (<45s RX) must be live");
 
-            // Tightened freshness ceiling: >= 30s without RX must return false (was 90s!)
-            check(!ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 31_000L),
-                    "Main DC with >=30s since last RX must NOT report live");
+            // Freshness ceiling: >= 45s without RX must return false
+            check(!ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 46_000L),
+                    "Main DC with >=45s since last RX must NOT report live");
 
-            // Pending unreplied TX >= 8s must return false even with recent RX (<15s)
+            // Pending unreplied TX >= 20s must return false even with recent RX
             main.onClientTx(t0 + 2_000L, 128);
-            check(ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 9_500L),
-                    "Main DC with 7.5s pending TX (<8s) may still be live");
-            check(!ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 10_500L),
-                    "Main DC with >=8s unreplied TX must NOT report live");
+            check(ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 18_500L),
+                    "Main DC with 16.5s pending TX (<20s) may still be live");
+            check(!ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 22_500L),
+                    "Main DC with >=20s unreplied TX must NOT report live");
 
             // TCP_INFO stalled must return false immediately even 100ms after RX
             main.onUpstreamRx(t0 + 11_000L);
@@ -189,12 +189,12 @@ public final class ColgramCg27SpeedBypassTest {
 
     private static void testForegroundKeepaliveAndUserTimeoutTightening() {
         int[] wifi = ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
-        check(Arrays.equals(wifi, new int[]{18, 3, 3, 12_000}),
-                "Wi-Fi active keepalive must be (18, 3, 3, 12_000), got " + Arrays.toString(wifi));
+        check(Arrays.equals(wifi, new int[]{28, 5, 4, 30_000}),
+                "Wi-Fi active keepalive must be (28, 5, 4, 30_000), got " + Arrays.toString(wifi));
 
         int[] cellActive = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
-        check(Arrays.equals(cellActive, new int[]{18, 3, 3, 15_000}),
-                "Cellular ACTIVE keepalive must be (18, 3, 3, 15_000), got " + Arrays.toString(cellActive));
+        check(Arrays.equals(cellActive, new int[]{28, 5, 4, 35_000}),
+                "Cellular ACTIVE keepalive must be (28, 5, 4, 35_000), got " + Arrays.toString(cellActive));
 
         int[] cellEco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
         check(Arrays.equals(cellEco, new int[]{40, 10, 3, 35_000}),

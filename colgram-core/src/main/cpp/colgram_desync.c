@@ -273,7 +273,8 @@ static jboolean is_fd_tcp_stalled(int fd) {
         }
         const socklen_t need_len = (socklen_t)(offsetof(struct tcp_info, tcpi_unacked)
                 + sizeof(ti.tcpi_unacked));
-        if (ilen >= need_len && ti.tcpi_unacked > 0 && ti.tcpi_retransmits >= 3) {
+        if (ilen >= need_len && ti.tcpi_unacked > 0
+                && (ti.tcpi_retransmits >= 6 || ti.tcpi_backoff >= 4)) {
             return JNI_TRUE;
         }
     }

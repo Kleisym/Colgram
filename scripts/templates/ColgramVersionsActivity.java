@@ -517,14 +517,19 @@ public class ColgramVersionsActivity extends BaseFragment {
                 }
                 return true;
             });
+            boolean success = ok;
+            if (!success) {
+                found.clear();
+                success = fetchReleasesFromAtomFallback(repo, found);
+            }
             final List<ReleaseInfo> result = found;
-            final boolean success = ok;
+            final boolean finalSuccess = success;
             mainHandler.post(() -> {
                 if (destroyed) return;
                 releases.clear();
                 releases.addAll(result);
                 releasesLoading = false;
-                releasesFailed = !success;
+                releasesFailed = !finalSuccess;
                 rebuildRows();
             });
         })) {
@@ -547,14 +552,19 @@ public class ColgramVersionsActivity extends BaseFragment {
                 }
                 return true;
             });
+            boolean success = ok;
+            if (!success) {
+                found.clear();
+                success = fetchUpstreamTagsFromAtomFallback(found);
+            }
             final List<String> result = found;
-            final boolean success = ok;
+            final boolean finalSuccess = success;
             mainHandler.post(() -> {
                 if (destroyed) return;
                 upstreamTags.clear();
                 upstreamTags.addAll(result);
                 tagsLoading = false;
-                tagsFailed = !success;
+                tagsFailed = !finalSuccess;
                 rebuildRows();
             });
         })) {
@@ -600,6 +610,33 @@ public class ColgramVersionsActivity extends BaseFragment {
             org.colgram.core.ColgramBotSync.applyIpv4Policy();
         } catch (Throwable ignored) {}
 
+        // Primary path: ColgramHttp routes via RFC 1928 ATYP=3 SOCKS5 to local DPI bypass
+        // (127.0.0.1:9876 -> DoH IPv4 + native ByeDPI SNI-split) or direct native desync without VPN.
+        Throwable primaryErr = null;
+        try {
+            ColgramHttp.Response resp = ColgramHttp.get(urlStr);
+            if (resp.code >= 200 && resp.code < 300 && resp.body != null) {
+                String trimmed = resp.body.trim();
+                if (trimmed.isEmpty()) {
+                    return null;
+                }
+                if (trimmed.startsWith("[")) {
+                    return new JSONArray(trimmed);
+                }
+                if (trimmed.startsWith("{")) {
+                    JSONObject obj = new JSONObject(trimmed);
+                    if (obj.has("message")) {
+                        Log.w(TAG, "GitHub API: " + obj.optString("message"));
+                    }
+                    return null;
+                }
+            }
+            primaryErr = new HttpStatusException(resp.code, "HTTP " + resp.code + " for " + urlStr);
+        } catch (Throwable t) {
+            primaryErr = t;
+        }
+
+        // Secondary fallback: Browser route connection (supports explicit WARP/SOCKS5/WebView proxy).
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) ColgramBrowserRoutes.openConnection(new URL(urlStr));
@@ -618,7 +655,7 @@ public class ColgramVersionsActivity extends BaseFragment {
             while ((line = r.readLine()) != null) sb.append(line);
             r.close();
             if (code < 200 || code >= 300) {
-                Log.w(TAG, "getJsonArray: HTTP " + code + " for " + urlStr);
+                Log.w(TAG, "getJsonArray fallback: HTTP " + code + " for " + urlStr);
                 throw new HttpStatusException(code, "HTTP " + code + " for " + urlStr);
             }
             String body = sb.toString().trim();
@@ -633,30 +670,84 @@ public class ColgramVersionsActivity extends BaseFragment {
                 return null;
             }
             return new JSONArray(body);
-        } catch (HttpStatusException hse) {
-            if (hse.code >= 400 && hse.code < 500 && hse.code != 408 && hse.code != 429) {
-                throw hse;
-            }
-            return fetchJsonArrayViaHttpRelay(urlStr, hse);
-        } catch (Throwable primaryErr) {
-            return fetchJsonArrayViaHttpRelay(urlStr, primaryErr);
+        } catch (Throwable fallbackErr) {
+            if (primaryErr instanceof Exception) throw (Exception) primaryErr;
+            if (fallbackErr instanceof Exception) throw (Exception) fallbackErr;
+            throw new java.io.IOException(fallbackErr);
         } finally {
             if (conn != null) conn.disconnect();
         }
     }
 
-    private JSONArray fetchJsonArrayViaHttpRelay(String urlStr, Throwable cause) throws Exception {
+    private String fetchTextResilient(String urlStr) {
         try {
             ColgramHttp.Response resp = ColgramHttp.get(urlStr);
-            if (resp.code >= 200 && resp.code < 300 && resp.body != null) {
-                String trimmed = resp.body.trim();
-                if (trimmed.startsWith("[")) {
-                    return new JSONArray(trimmed);
-                }
+            if (resp.code >= 200 && resp.code < 300 && resp.body != null && !resp.body.trim().isEmpty()) {
+                return resp.body;
             }
         } catch (Throwable ignored) {}
-        if (cause instanceof Exception) throw (Exception) cause;
-        throw new java.io.IOException(cause);
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) ColgramBrowserRoutes.openConnection(new URL(urlStr));
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("Accept", "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8");
+            conn.setRequestProperty("User-Agent", org.colgram.core.ColgramPolymorphicStealth.pickBrowserUserAgent());
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                    return sb.toString();
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private boolean fetchReleasesFromAtomFallback(String repo, List<ReleaseInfo> out) {
+        String xml = fetchTextResilient("https://github.com/" + repo + "/releases.atom");
+        if (xml == null || xml.isEmpty()) return false;
+        List<ColgramUpdatePolicy.AtomReleaseEntry> entries = ColgramUpdatePolicy.parseGithubAtomEntries(xml);
+        if (entries.isEmpty()) return false;
+        for (ColgramUpdatePolicy.AtomReleaseEntry entry : entries) {
+            if (!ColgramUpdatePolicy.isColgramAppReleaseTag(entry.tag)) continue;
+            String apkName = ColgramUpdatePolicy.expectedReleaseApkName(
+                    entry.tag, ColgramBuildFlags.KOLITI_ENABLED);
+            String apkUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(repo, entry.tag, apkName);
+            if (apkUrl.isEmpty()) continue;
+            String shaUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(repo, entry.tag, apkName + ".sha256");
+            StringBuilder sub = new StringBuilder();
+            if (ColgramUpdater.isNewerTag(entry.tag, BuildVars.BUILD_VERSION_STRING)) {
+                sub.append("новее текущей • ");
+            }
+            sub.append(entry.updatedDate.isEmpty() ? entry.tag : entry.updatedDate);
+            sub.append(" • SHA-256");
+            out.add(new ReleaseInfo(
+                    entry.title.isEmpty() ? entry.tag : entry.title,
+                    sub.toString(),
+                    apkUrl,
+                    null,
+                    shaUrl,
+                    entry.htmlUrl));
+        }
+        return !out.isEmpty();
+    }
+
+    private boolean fetchUpstreamTagsFromAtomFallback(List<String> out) {
+        String xml = fetchTextResilient("https://github.com/" + UPSTREAM_REPO + "/tags.atom");
+        if (xml == null || xml.isEmpty()) return false;
+        List<ColgramUpdatePolicy.AtomReleaseEntry> entries = ColgramUpdatePolicy.parseGithubAtomEntries(xml);
+        for (ColgramUpdatePolicy.AtomReleaseEntry entry : entries) {
+            if (!entry.tag.isEmpty()) {
+                out.add(entry.tag);
+            }
+        }
+        return !out.isEmpty();
     }
 
     /**

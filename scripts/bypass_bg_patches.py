@@ -1543,6 +1543,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         } catch (Exception e) {""",
         "ConnectionsManager.java offload checkConnection and bypass restart guarded by canAutoRestartDpiBypass",
+        superseded_marker="colgramWakeNow - colgramLastInstantConnCheckMs >= 4_000L",
     )
     _patch_eol_variants(
         eol_patch_fn,

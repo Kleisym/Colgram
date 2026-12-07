@@ -1062,7 +1062,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         for sym in (
             "L3_PIN_MONITOR",
             "compareRelaysByStability",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
             "SYSTEM_WIDE_SESSIONS",
             "MAX_SYSTEM_WIDE_SESSIONS = 384",
             "systemWideWorkerPool",
@@ -1230,7 +1230,7 @@ class Cg19FixLocksTest(unittest.TestCase):
             "onClientTx(long",
             "txBytesSinceReply",
             "flushSystemDpiDnsCache(",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
             "ECO_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
         ):
             self.assertIn(sym, dpi, sym)
@@ -1941,7 +1941,7 @@ class Cg25FixLocksTest(unittest.TestCase):
             "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 256L;",
             "CONNECT_FAILURE_BASE_DELAY_MS = 400L;",
             "CONNECT_FAILURE_MAX_DELAY_MS = 4000L;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
             "private static boolean ownsListener(ServerSocket listener, long generation)",
         ):
             self.assertIn(sym, dpi, sym)
@@ -2169,10 +2169,10 @@ class Cg26FixLocksTest(unittest.TestCase):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
             "keepaliveParamsForMode(",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
             "ECO_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
             "DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
-            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 12_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -2269,10 +2269,10 @@ class Cg27FixLocksTest(unittest.TestCase):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
             "reapStalledTcpSessions(",
-            "LIVE_MAIN_DC_RX_FRESHNESS_MS = 30_000L;",
-            "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 8_000L;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 15_000;",
-            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 12_000;",
+            "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
+            "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
             "clearConnectionFailureBackoff(boolean wipePersistedHints, boolean runWsWarmup)",
         ):
             self.assertIn(sym, dpi, sym)
@@ -2688,6 +2688,140 @@ class Cg28FixLocksTest(unittest.TestCase):
 
             nc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java")
             self.assertIn("messageObject.getDocument().size <= 128L * 1024L", nc)
+
+
+class Cg29FixLocksTest(unittest.TestCase):
+    """CG29 real-device bugfix locks:
+    1. Infinite 'Updating...' fix (native TCP_INFO retransmit threshold >=6/backoff>=4, resilient
+       keepalive & Main DC stall quiet window, stageQueue serialization for sync RPCs, 4s
+       checkConnection debounce, MessagesController resetDialogs error recovery + 35s watchdog).
+    2. Default bottom bar hides Calls + Contacts by default (clean 4-tab layout, toggleable ON).
+    3. VPN-less Telegram & Colgram versions loading (RFC 1928 ATYP=3 SOCKS5 in ColgramHttp,
+       direct native multi-split SNI fallback, no catalog-slot starvation for non-proxyHop HTTPS,
+       GitHub releases.atom & tags.atom zero-rate-limit fallbacks).
+    4. Proxy list working-proxy persistence (no lastCheckAt=0 wipe on transient link events,
+       no proxyListLoaded=false runtime wipe, synchronous hydrateStockProxyListNow on open/resume)."""
+
+    def test_cg29_infinite_updating_and_connectivity_locks(self):
+        c_src = _read(ROOT / "colgram-core/src/main/cpp/colgram_desync.c")
+        self.assertIn("ti.tcpi_retransmits >= 6 || ti.tcpi_backoff >= 4", c_src)
+        self.assertNotIn("ti.tcpi_retransmits >= 3", c_src)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 28;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
+            "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
+            "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;",
+            "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 15_000L;",
+            "boolean isCatalogProbeSession = (call == null) && proxyHop;",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        cg24 = _read(SCRIPTS / "cg24_sync_auth_patches.py")
+        self.assertIn(
+            'marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory;\\n    }"',
+            cg24,
+        )
+
+        cg29 = _read(SCRIPTS / "cg29_fixes_patches.py")
+        for sym in (
+            "colgramLastInstantConnCheckMs",
+            "colgramGettingDifferenceSinceMs",
+            "recovered stalled getDifference (>35s in Updating)",
+            "hydrateStockProxyListNow()",
+        ):
+            self.assertIn(sym, cg29, sym)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertIn("cg29_fixes_patches", ap)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            cm = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
+            self.assertIn("colgramWakeNow - colgramLastInstantConnCheckMs >= 4_000L", cm)
+            inst_fn = _extract_method(cm, "private static boolean colgramIsInstantSendRequest(")
+            self.assertNotIn("TL_updates_getDifference", inst_fn)
+            self.assertNotIn("TL_messages_getDialogs", inst_fn)
+
+            mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
+            self.assertIn("recovered stalled getDifference (>35s in Updating)", mc)
+            self.assertIn("Utilities.stageQueue.postRunnable(this::loadCurrentState, 2000);", mc)
+
+    def test_cg29_bottom_bar_calls_and_contacts_default_off_locks(self):
+        pol = _read(CORE / "ColgramBottomBarPolicy.java")
+        for sym in (
+            "DEFAULT_DISABLED_NATIVE_KEYS_SERIALIZED = KEY_CONTACTS + \",\" + KEY_CALLS;",
+            "DEFAULT_DISABLED_NATIVE_KEYS;",
+            "public static boolean isDefaultDisabled(String key)",
+        ):
+            self.assertIn(sym, pol, sym)
+
+        cfg = _read(TEMPLATES / "ColgramBottomBarConfig.java")
+        for sym in (
+            "ColgramBottomBarPolicy.DEFAULT_DISABLED_NATIVE_KEYS",
+            "bottom_bar_user_customized",
+            "bottom_bar_cg29_default_migrated",
+            "Стандартно · Чаты, Новости, Настройки, Профиль",
+        ):
+            self.assertIn(sym, cfg, sym)
+
+    def test_cg29_vpnless_versions_and_proxy_persistence_locks(self):
+        http = _read(CORE / "ColgramHttp.java")
+        for sym in (
+            "openViaSocks5(",
+            "openDirectWithNativeDesync(",
+            "acceptHeaderForUrl(",
+            "application/vnd.github+json",
+            "ColgramSocks5Codec.requestConnectHost(",
+            "ColgramNativeDesync.createEngineSslSocketFactory()",
+            "isRateLimitedGithubApi(",
+        ):
+            self.assertIn(sym, http, sym)
+
+        up_pol = _read(CORE / "ColgramUpdatePolicy.java")
+        for sym in (
+            "parseGithubAtomEntries(",
+            "isColgramAppReleaseTag(",
+            "expectedReleaseApkName(",
+            "buildGithubReleaseAssetUrl(",
+        ):
+            self.assertIn(sym, up_pol, sym)
+
+        upd = _read(CORE / "ColgramUpdater.java")
+        for sym in ("/releases.atom", "/tags.atom", "parseGithubAtomEntries("):
+            self.assertIn(sym, upd, sym)
+
+        ver = _read(TEMPLATES / "ColgramVersionsActivity.java")
+        for sym in (
+            "fetchReleasesFromAtomFallback(",
+            "fetchUpstreamTagsFromAtomFallback(",
+            "/releases.atom",
+            "/tags.atom",
+        ):
+            self.assertIn(sym, ver, sym)
+
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "public static void hydrateStockProxyListNow()",
+            "hydrateExistingStockRuntimeStatus(",
+            "REMEMBERED_VALID_MS = 1_800_000L;",
+            "proxy.catalogProtocolAt = 0L;",
+        ):
+            self.assertIn(sym, pm, sym)
+        upd_sc = _extract_method(pm, "private static void updateSharedConfigProxyState(")
+        self.assertNotIn("loaded.setBoolean(null, false);", upd_sc)
+
+        if os.name == "nt":
+            for tpl_name in ("ColgramBottomBarConfig.java", "ColgramVersionsActivity.java"):
+                raw = (TEMPLATES / tpl_name).read_bytes()
+                crlf = raw.count(b"\r\n")
+                lf_only = raw.count(b"\n") - crlf
+                self.assertTrue(crlf == 0 or lf_only == 0, f"mixed EOL in {tpl_name}")
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            pl = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ProxyListActivity.java")
+            self.assertIn("org.colgram.core.ColgramProxyManager.hydrateStockProxyListNow();", pl)
 
 
 if __name__ == "__main__":

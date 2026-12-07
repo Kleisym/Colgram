@@ -1222,8 +1222,14 @@ public class ColgramProxyManager {
                     && (proxy == active || proxy.nativeVerified)) {
                 continue;
             }
+            if (!manual && !transportSwitched && !networkSwitched && proxy.nativeVerified && proxy.isAvailable) {
+                // Keep fresh protocol-verified proxies visible and selectable across transient
+                // link-property wobbles; mark catalogProtocolAt=0 so background checks refresh in place.
+                proxy.catalogProtocolAt = 0L;
+                continue;
+            }
             if (!manual && !transportSwitched && proxy.nativeVerified && proxy.isAvailable) {
-                proxy.lastCheckAt = 0L;
+                proxy.catalogProtocolAt = 0L;
                 continue;
             }
             proxy.isAvailable = false;
@@ -1713,18 +1719,18 @@ public class ColgramProxyManager {
             if (mainDcStallSinceMs == 0L) {
                 mainDcStallSinceMs = nowElapsed;
             }
-            boolean mainDcStallTimedOut = (nowElapsed - mainDcStallSinceMs) >= 16_000L;
+            boolean mainDcStallTimedOut = (nowElapsed - mainDcStallSinceMs) >= 25_000L;
             if (reaped > 0) {
                 Log.i(TAG, "reaped " + reaped + " half-open local DPI sessions while state=" + state);
             }
             if (state == TG_STATE_UPDATING) {
                 localBaseUnconnectedTicks = 0;
-                int updatingLimit = ColgramPowerGuard.isThermalThrottled(ctx) ? 3 : 2;
+                int updatingLimit = ColgramPowerGuard.isThermalThrottled(ctx) ? 4 : 3;
                 if (++localBaseUpdatingTicks >= updatingLimit && mainDcStallTimedOut) {
                     localBaseUpdatingTicks = 0;
                     if (!localBaseSoftResumed) {
                         localBaseSoftResumed = true;
-                        Log.i(TAG, "TG_STATE_UPDATING quiet >=16s (no main-DC RX); trying soft native_resumeNetwork first");
+                        Log.i(TAG, "TG_STATE_UPDATING quiet >=25s (no main-DC RX); trying soft native_resumeNetwork first");
                         ColgramDpiBypass.clearTransientCooldowns();
                         tgnetSoftResume("local base updating soft-resume");
                         requestFreshDcAddresses("local base updating soft-resume");
@@ -2434,12 +2440,15 @@ public class ColgramProxyManager {
 
     /** Called when user opens the proxy screen: ensures catalog fills up if fewer than 10 live proxies exist. */
     public static void ensureCatalogPopulated() {
+        hydrateStockProxyListNow();
         if (appContext == null || !ColgramConfig.isBuiltinProxyEnabled() || isProxySelectionPending()) return;
         if (getSelectableProxies().size() >= 10) return;
         lastHealthyCatalogCheckAtMs = 0L;
         lastCatalogCycleFinishedAtMs = 0L;
         manualCatalogScanRequested = true;
-        if (verifiedPool.isEmpty() || lastSourceFetchAt == 0L) {
+        long now = SystemClock.elapsedRealtime();
+        boolean feedsFresh = lastSourceFetchAt > 0L && (now - lastSourceFetchAt) < 10L * 60_000L;
+        if (verifiedPool.isEmpty() || !feedsFresh) {
             executor.execute(() -> fetchAndVerifyAllSources(true));
         }
         startProber();
@@ -3666,8 +3675,8 @@ public class ColgramProxyManager {
         } catch (Throwable ignored) {}
     }
 
-    /** How long a remembered verdict is trusted before the prober re-checks it. */
-    private static final long REMEMBERED_VALID_MS = 900_000L;
+    /** How long a remembered verdict is trusted before the prober re-checks it (30 min). */
+    private static final long REMEMBERED_VALID_MS = 1_800_000L;
 
     private static final java.util.Map<ProxyItem, Object> nativeProbeOwners =
             java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
@@ -7948,15 +7957,35 @@ public static void reportProxyFailure() {
     private static volatile ProxyItem lastPublishedActive = null;
     private static final Runnable deferredPublishPoolRunnable = ColgramProxyManager::publishPoolToStock;
 
-    private static void publishPoolToStock() {
+    /**
+     * Synchronously projects all currently verified working proxies (with live green availability
+     * and ping) onto {@code SharedConfig.proxyList} without hitting the 6s/10s background publish
+     * debounce. Called on Connection Settings create/resume so re-entering the screen never shows
+     * a zeroed or stale-red proxy list.
+     */
+    public static void hydrateStockProxyListNow() {
         Context ctx = appContext;
         if (ctx == null) return;
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post(ColgramProxyManager::publishPoolToStock);
+            mainHandler.post(ColgramProxyManager::hydrateStockProxyListNow);
+            return;
+        }
+        publishPoolToStockInternal(true);
+    }
+
+    private static void publishPoolToStock() {
+        publishPoolToStockInternal(false);
+    }
+
+    private static void publishPoolToStockInternal(boolean forceImmediate) {
+        Context ctx = appContext;
+        if (ctx == null) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> publishPoolToStockInternal(forceImmediate));
             return;
         }
         long now = SystemClock.elapsedRealtime();
-        if (backgroundProxySelection != null && lastPublishedAt > 0 && now - lastPublishedAt < 6_000L) {
+        if (!forceImmediate && backgroundProxySelection != null && lastPublishedAt > 0 && now - lastPublishedAt < 6_000L) {
             mainHandler.removeCallbacks(deferredPublishPoolRunnable);
             mainHandler.postDelayed(deferredPublishPoolRunnable, Math.max(300L, 6_000L - (now - lastPublishedAt)));
             return;
@@ -7976,8 +8005,9 @@ public static void reportProxyFailure() {
                 }
             }
         }
-        if (lastPublishedAt > 0 && now - lastPublishedAt < 10_000L
+        if (!forceImmediate && lastPublishedAt > 0 && now - lastPublishedAt < 10_000L
                 && signature == lastPublishedSignature && currentActiveProxy == lastPublishedActive) {
+            hydrateExistingStockRuntimeStatus(selectable);
             return;
         }
         lastPublishedSignature = signature;
@@ -8037,6 +8067,44 @@ public static void reportProxyFailure() {
         } catch (Throwable error) {
             Log.e(TAG, "publishPoolToStock error", error);
         }
+    }
+
+    /** Re-applies live verified availability/ping onto existing SharedConfig.proxyList objects without disk I/O. */
+    private static void hydrateExistingStockRuntimeStatus(List<ProxyItem> selectable) {
+        if (selectable == null || selectable.isEmpty()) return;
+        try {
+            Class<?> scClass = Class.forName("org.telegram.messenger.SharedConfig");
+            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+            Object listObj = scClass.getDeclaredField("proxyList").get(null);
+            if (!(listObj instanceof List)) return;
+            java.util.HashMap<String, ProxyItem> byKey = new java.util.HashMap<>(selectable.size() * 2);
+            for (ProxyItem p : selectable) {
+                if (p == null || !isPubliclySelectable(p)) continue;
+                byKey.putIfAbsent(p.type + "|" + p.address + "|" + p.port, p);
+            }
+            if (byKey.isEmpty()) return;
+            Field availField = piClass.getField("available");
+            Field checkingField = piClass.getField("checking");
+            Field pingField = piClass.getField("ping");
+            Field checkTimeField = piClass.getField("availableCheckTime");
+            long now = SystemClock.elapsedRealtime();
+            List<?> stockList = (List<?>) listObj;
+            synchronized (stockList) {
+                for (Object info : stockList) {
+                    ProxyItem parsed = itemFromProxyInfo(info);
+                    if (parsed == null) continue;
+                    ProxyItem verified = byKey.get(parsed.type + "|" + parsed.address + "|" + parsed.port);
+                    if (verified != null) {
+                        availField.setBoolean(info, true);
+                        checkingField.setBoolean(info, false);
+                        if (verified.pingMs > 0) {
+                            pingField.setLong(info, verified.pingMs);
+                        }
+                        checkTimeField.setLong(info, Math.max(1L, verified.lastCheckAt > 0L ? verified.lastCheckAt : now));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void sortStockProxyListAscendingByPing(Class<?> scClass, Class<?> piClass) {
@@ -8216,9 +8284,8 @@ public static void reportProxyFailure() {
             Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
             Class<?> psClass = Class.forName("org.telegram.utils.proxy.ProxySettings");
 
-            Field loaded = scClass.getDeclaredField("proxyListLoaded");
-            loaded.setAccessible(true);
-            loaded.setBoolean(null, false);
+            // Preserve in-memory SharedConfig.proxyList runtime availability/ping fields instead
+            // of forcing proxyListLoaded=false (which cleared all ProxyInfo verdicts to red Unavailable).
             scClass.getDeclaredMethod("loadProxyList").invoke(null);
             removeInternalLoopbackProxies(scClass);
 
@@ -8231,12 +8298,21 @@ public static void reportProxyFailure() {
                     Field current = scClass.getDeclaredField("currentProxy");
                     current.setAccessible(true);
                     current.set(null, info);
+                    if (proxy != null && proxy.isAvailable && proxy.pingMs > 0) {
+                        try {
+                            info.getClass().getField("available").setBoolean(info, true);
+                            info.getClass().getField("checking").setBoolean(info, false);
+                            info.getClass().getField("ping").setLong(info, proxy.pingMs);
+                            info.getClass().getField("availableCheckTime").setLong(info, SystemClock.elapsedRealtime());
+                        } catch (Throwable ignored) {}
+                    }
                 }
             } else if (isInternalLoopbackEndpoint(proxy)) {
                 Field current = scClass.getDeclaredField("currentProxy");
                 current.setAccessible(true);
                 current.set(null, null);
             }
+            hydrateExistingStockRuntimeStatus(getSelectableProxies());
             scClass.getDeclaredMethod("saveProxyList").invoke(null);
             if (isInternalLoopbackEndpoint(proxy) || proxy == dcRemapItem) {
                 disableStockRotation(appContext);

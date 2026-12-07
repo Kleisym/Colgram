@@ -23,6 +23,9 @@ public final class ColgramBottomBarPolicy {
     public static final String KEY_SETTINGS = "settings";
     public static final String KEY_PROFILE = "profile";
     public static final String UNKNOWN_PREFIX = "native_";
+    /** By default, Contacts and Calls are hidden at the bottom (clean 4-tab bar: Chats, News, Settings, Profile). */
+    public static final String DEFAULT_DISABLED_NATIVE_KEYS_SERIALIZED = KEY_CONTACTS + "," + KEY_CALLS;
+    public static final Set<String> DEFAULT_DISABLED_NATIVE_KEYS;
 
     public static final class NativeTabDescriptor {
         public final String key;
@@ -211,6 +214,18 @@ public final class ColgramBottomBarPolicy {
             map.put(d.key, d);
         }
         KNOWN_BY_KEY = Collections.unmodifiableMap(map);
+
+        Set<String> defaultDisabled = new LinkedHashSet<>();
+        defaultDisabled.add(KEY_CONTACTS);
+        defaultDisabled.add(KEY_CALLS);
+        DEFAULT_DISABLED_NATIVE_KEYS = Collections.unmodifiableSet(defaultDisabled);
+    }
+
+    public static boolean isDefaultDisabled(String key) {
+        if (key == null) {
+            return false;
+        }
+        return DEFAULT_DISABLED_NATIVE_KEYS.contains(key.trim().toLowerCase(Locale.ROOT));
     }
 
     private ColgramBottomBarPolicy() {

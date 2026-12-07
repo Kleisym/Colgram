@@ -51,6 +51,8 @@ public final class ColgramBottomBarConfig {
     private static final String KEY_EXTRA_BUTTONS = "bottom_bar_extra_buttons";
     private static final String KEY_DISABLED_NATIVE_TABS = "bottom_bar_disabled_native_tabs";
     private static final String KEY_DISCOVERED_NATIVE_TABS = "bottom_bar_discovered_native_tabs";
+    private static final String KEY_USER_CUSTOMIZED = "bottom_bar_user_customized";
+    private static final String KEY_DEFAULT_CG29_MIGRATED = "bottom_bar_cg29_default_migrated";
 
     public static final class ButtonDef {
         public final String id;
@@ -135,8 +137,23 @@ public final class ColgramBottomBarConfig {
             return cached;
         }
         SharedPreferences prefs = getPrefs();
-        String raw = prefs != null ? prefs.getString(KEY_DISABLED_NATIVE_TABS, "") : "";
-        Set<String> parsed = Collections.unmodifiableSet(ColgramBottomBarPolicy.parseDisabledKeys(raw));
+        Set<String> parsed;
+        if (prefs == null || !prefs.contains(KEY_DISABLED_NATIVE_TABS)) {
+            parsed = ColgramBottomBarPolicy.DEFAULT_DISABLED_NATIVE_KEYS;
+        } else {
+            String raw = prefs.getString(KEY_DISABLED_NATIVE_TABS, "");
+            if (!prefs.getBoolean(KEY_USER_CUSTOMIZED, false)
+                    && !prefs.getBoolean(KEY_DEFAULT_CG29_MIGRATED, false)
+                    && (raw == null || raw.trim().isEmpty())) {
+                parsed = ColgramBottomBarPolicy.DEFAULT_DISABLED_NATIVE_KEYS;
+                prefs.edit()
+                        .putString(KEY_DISABLED_NATIVE_TABS, ColgramBottomBarPolicy.DEFAULT_DISABLED_NATIVE_KEYS_SERIALIZED)
+                        .putBoolean(KEY_DEFAULT_CG29_MIGRATED, true)
+                        .apply();
+            } else {
+                parsed = Collections.unmodifiableSet(ColgramBottomBarPolicy.parseDisabledKeys(raw));
+            }
+        }
         cachedDisabledNativeKeys = parsed;
         return parsed;
     }
@@ -180,9 +197,11 @@ public final class ColgramBottomBarConfig {
         cachedDisabledNativeKeys = normalized;
         SharedPreferences prefs = getPrefs();
         if (prefs != null) {
-            prefs.edit().putString(
-                    KEY_DISABLED_NATIVE_TABS,
-                    ColgramBottomBarPolicy.serializeDisabledKeys(normalized)).apply();
+            prefs.edit()
+                    .putString(KEY_DISABLED_NATIVE_TABS, ColgramBottomBarPolicy.serializeDisabledKeys(normalized))
+                    .putBoolean(KEY_USER_CUSTOMIZED, true)
+                    .putBoolean(KEY_DEFAULT_CG29_MIGRATED, true)
+                    .apply();
         }
         notifyListeners();
     }
@@ -290,6 +309,8 @@ public final class ColgramBottomBarConfig {
             prefs.edit()
                     .putString(KEY_DISABLED_NATIVE_TABS, ColgramBottomBarPolicy.serializeDisabledKeys(normalizedDisabled))
                     .putString(KEY_EXTRA_BUTTONS, TextUtils.join(",", normalizedIds))
+                    .putBoolean(KEY_USER_CUSTOMIZED, true)
+                    .putBoolean(KEY_DEFAULT_CG29_MIGRATED, true)
                     .apply();
         }
         notifyListeners();
@@ -323,9 +344,13 @@ public final class ColgramBottomBarConfig {
 
     public static String getSummaryText() {
         int extraCount = getEnabledIds().size();
-        int hiddenNative = getDisabledNativeKeys().size();
+        Set<String> disabled = getDisabledNativeKeys();
+        int hiddenNative = disabled.size();
+        if (extraCount <= 0 && disabled.equals(ColgramBottomBarPolicy.DEFAULT_DISABLED_NATIVE_KEYS)) {
+            return "Стандартно · Чаты, Новости, Настройки, Профиль";
+        }
         if (extraCount <= 0 && hiddenNative <= 0) {
-            return "Стандартно · все вкладки";
+            return "Все вкладки включены";
         }
         StringBuilder sb = new StringBuilder();
         if (hiddenNative > 0) {
@@ -716,7 +741,10 @@ public final class ColgramBottomBarConfig {
         }
 
         resetQuickBtn.setOnClickListener(v -> {
-            Arrays.fill(nativeEnabled, true);
+            for (int i = 0; i < nativeEntries.size(); i++) {
+                ColgramBottomBarPolicy.SettingsTabEntry entry = nativeEntries.get(i);
+                nativeEnabled[i] = entry.lockedOn || !ColgramBottomBarPolicy.isDefaultDisabled(entry.key);
+            }
             for (Runnable r : nativeSyncs) if (r != null) r.run();
             Arrays.fill(checked, false);
             for (Runnable r : rowSyncs) if (r != null) r.run();
@@ -783,9 +811,11 @@ public final class ColgramBottomBarConfig {
             sheet.dismiss();
             ColgramUiKit.showNotice(act, R.drawable.msg_check_s,
                     selected.isEmpty()
-                            ? (disabledNative.isEmpty()
-                                    ? "Нижняя панель: все вкладки включены"
-                                    : "Нижняя панель: скрыто вкладок — " + disabledNative.size())
+                            ? (disabledNative.equals(ColgramBottomBarPolicy.DEFAULT_DISABLED_NATIVE_KEYS)
+                                    ? "Нижняя панель: стандартный набор вкладок"
+                                    : (disabledNative.isEmpty()
+                                            ? "Нижняя панель: все вкладки включены"
+                                            : "Нижняя панель: скрыто вкладок — " + disabledNative.size()))
                             : "Нижняя панель: +" + selected.size() + " доп. (" + getPageCount() + " стр.)",
                     false);
         });

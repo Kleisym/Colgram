@@ -20369,6 +20369,8 @@ def main():
     inject_cg28_local_profile_patches(target_repo, patch_file, _patch_file_eol)
     from cg28_fake_chat_patches import apply as inject_cg28_fake_chat_patches
     inject_cg28_fake_chat_patches(target_repo, patch_file, _patch_file_eol)
+    from cg29_fixes_patches import apply_cg29_fixes_patches as inject_cg29_fixes_patches
+    inject_cg29_fixes_patches(target_repo, _patch_file_eol)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

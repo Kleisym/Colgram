@@ -147,37 +147,85 @@ public class ColgramUpdater {
         executor.execute(() -> {
             try {
                 String repo = ColgramConfig.getUpdateRepo();
-                ColgramHttp.Response resp = ColgramHttp.get(
-                        "https://api.github.com/repos/" + repo + "/releases/latest");
-
                 JSONObject release = null;
-                if (resp.code == 200) {
-                    JSONObject cand = new JSONObject(resp.body);
-                    if (hasMatchingEditionApkAsset(cand.optJSONArray("assets"))) {
-                        release = cand;
+                int lastHttpCode = 0;
+                try {
+                    ColgramHttp.Response resp = ColgramHttp.get(
+                            "https://api.github.com/repos/" + repo + "/releases/latest");
+                    lastHttpCode = resp.code;
+                    if (resp.code == 200 && resp.body != null) {
+                        JSONObject cand = new JSONObject(resp.body);
+                        if (hasMatchingEditionApkAsset(cand.optJSONArray("assets"))) {
+                            release = cand;
+                        }
                     }
-                } else if (resp.code != 404 && resp.code != 403) {
-                    final int code = resp.code;
-                    postToMain(() -> callback.onError("Server returned code " + code));
-                    return;
-                }
+                } catch (Throwable ignored) {}
                 if (release == null) {
-                    ColgramHttp.Response listResp = ColgramHttp.get(
-                            "https://api.github.com/repos/" + repo + "/releases?per_page=10");
-                    if (listResp.code == 200) {
-                        JSONArray arr = new JSONArray(listResp.body);
-                        for (int i = 0; i < arr.length(); i++) {
-                            JSONObject cand = arr.optJSONObject(i);
-                            if (cand == null) continue;
-                            JSONArray assets = cand.optJSONArray("assets");
-                            if (assets != null && hasMatchingEditionApkAsset(assets)) {
-                                release = cand;
-                                break;
+                    try {
+                        ColgramHttp.Response listResp = ColgramHttp.get(
+                                "https://api.github.com/repos/" + repo + "/releases?per_page=10");
+                        lastHttpCode = listResp.code;
+                        if (listResp.code == 200 && listResp.body != null) {
+                            JSONArray arr = new JSONArray(listResp.body);
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject cand = arr.optJSONObject(i);
+                                if (cand == null) continue;
+                                JSONArray assets = cand.optJSONArray("assets");
+                                if (assets != null && hasMatchingEditionApkAsset(assets)) {
+                                    release = cand;
+                                    break;
+                                }
                             }
                         }
-                    } else {
-                        final int listCode = listResp.code;
-                        postToMain(() -> callback.onError("Server returned code " + listCode));
+                    } catch (Throwable ignored) {}
+                }
+                if (release == null) {
+                    // Fallback to GitHub releases.atom (no 60 req/hr api.github.com rate limit; works via DPI bypass without VPN)
+                    try {
+                        ColgramHttp.Response atomResp = ColgramHttp.get(
+                                "https://github.com/" + repo + "/releases.atom");
+                        if (atomResp.code >= 200 && atomResp.code < 300 && atomResp.body != null) {
+                            List<ColgramUpdatePolicy.AtomReleaseEntry> entries =
+                                    ColgramUpdatePolicy.parseGithubAtomEntries(atomResp.body);
+                            for (ColgramUpdatePolicy.AtomReleaseEntry entry : entries) {
+                                if (!ColgramUpdatePolicy.isColgramAppReleaseTag(entry.tag)) continue;
+                                String apkName = ColgramUpdatePolicy.expectedReleaseApkName(
+                                        entry.tag, ColgramBuildFlags.KOLITI_ENABLED);
+                                String apkUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(
+                                        repo, entry.tag, apkName);
+                                if (apkUrl.isEmpty()) continue;
+                                if (isNewerTag(entry.tag, currentVersion)) {
+                                    String shaUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(
+                                            repo, entry.tag, apkName + ".sha256");
+                                    String expectedSha = resolveExpectedSha256(shaUrl, "", apkName);
+                                    if (expectedSha == null) {
+                                        String sumsUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(
+                                                repo, entry.tag, "SHA256SUMS.txt");
+                                        expectedSha = resolveExpectedSha256(sumsUrl, "", apkName);
+                                    }
+                                    if (expectedSha != null) {
+                                        EXPECTED_SHA256_BY_URL.put(apkUrl, expectedSha);
+                                    }
+                                    pendingUpdate = new PendingUpdate(entry.tag, entry.title, apkUrl, expectedSha);
+                                    ColgramNotificationCenter.notifyOtaEvent(
+                                            "Доступно обновление Colgram " + entry.tag,
+                                            "Нажмите, чтобы открыть Colgram и установить новую версию.");
+                                    final String fTag = entry.tag;
+                                    final String fTitle = entry.title;
+                                    final String fApkUrl = apkUrl;
+                                    postToMain(() -> callback.onUpdateAvailable(fTag, fTitle, fApkUrl));
+                                } else {
+                                    postToMain(callback::onUpToDate);
+                                }
+                                return;
+                            }
+                            postToMain(callback::onUpToDate);
+                            return;
+                        }
+                    } catch (Throwable ignored) {}
+                    if (lastHttpCode != 0 && lastHttpCode != 200 && lastHttpCode != 404) {
+                        final int errCode = lastHttpCode;
+                        postToMain(() -> callback.onError("Server returned code " + errCode));
                         return;
                     }
                 }
@@ -246,27 +294,51 @@ public class ColgramUpdater {
         if (callback == null) return;
         executor.execute(() -> {
             try {
-                ColgramHttp.Response resp = ColgramHttp.get(
-                        "https://api.github.com/repos/" + UPSTREAM_REPO + "/tags?per_page=15");
-                if (resp.code >= 200 && resp.code < 300 && resp.body != null) {
-                    JSONArray arr = new JSONArray(resp.body);
-                    String bestTag = null;
-                    for (int i = 0; i < arr.length(); i++) {
-                        JSONObject item = arr.optJSONObject(i);
-                        if (item == null) continue;
-                        String tag = item.optString("name", "").trim();
-                        if (ColgramUpdatePolicy.parseSemver(tag).length >= 2) {
-                            if (bestTag == null || ColgramUpdatePolicy.compareSemver(tag, bestTag) > 0) {
-                                bestTag = tag;
+                String bestTag = null;
+                int lastCode = 0;
+                try {
+                    ColgramHttp.Response resp = ColgramHttp.get(
+                            "https://api.github.com/repos/" + UPSTREAM_REPO + "/tags?per_page=15");
+                    lastCode = resp.code;
+                    if (resp.code >= 200 && resp.code < 300 && resp.body != null) {
+                        JSONArray arr = new JSONArray(resp.body);
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject item = arr.optJSONObject(i);
+                            if (item == null) continue;
+                            String tag = item.optString("name", "").trim();
+                            if (ColgramUpdatePolicy.parseSemver(tag).length >= 2) {
+                                if (bestTag == null || ColgramUpdatePolicy.compareSemver(tag, bestTag) > 0) {
+                                    bestTag = tag;
+                                }
                             }
                         }
                     }
-                    boolean newer = bestTag != null && ColgramUpdatePolicy.isUpstreamTelegramNewer(currentVersion, bestTag);
+                } catch (Throwable ignored) {}
+                if (bestTag == null) {
+                    ColgramHttp.Response atomResp = ColgramHttp.get(
+                            "https://github.com/" + UPSTREAM_REPO + "/tags.atom");
+                    lastCode = atomResp.code;
+                    if (atomResp.code >= 200 && atomResp.code < 300 && atomResp.body != null) {
+                        List<ColgramUpdatePolicy.AtomReleaseEntry> entries =
+                                ColgramUpdatePolicy.parseGithubAtomEntries(atomResp.body);
+                        for (ColgramUpdatePolicy.AtomReleaseEntry entry : entries) {
+                            String tag = entry.tag.trim();
+                            if (ColgramUpdatePolicy.parseSemver(tag).length >= 2) {
+                                if (bestTag == null || ColgramUpdatePolicy.compareSemver(tag, bestTag) > 0) {
+                                    bestTag = tag;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (bestTag != null) {
+                    final boolean newer = ColgramUpdatePolicy.isUpstreamTelegramNewer(currentVersion, bestTag);
                     final String found = bestTag;
                     postToMain(() -> callback.onResult(found, newer, null));
                 } else {
-                    final int code = resp.code;
-                    postToMain(() -> callback.onResult(null, false, "HTTP " + code));
+                    final int code = lastCode;
+                    postToMain(() -> callback.onResult(null, false,
+                            code > 0 ? ("HTTP " + code) : "Не удалось загрузить версии Telegram"));
                 }
             } catch (Exception e) {
                 final String msg = e.getMessage() != null ? e.getMessage() : e.toString();

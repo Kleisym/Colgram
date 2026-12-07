@@ -241,8 +241,8 @@ public final class ColgramCg25SpeedBypassTest {
 
     private static void testWave2ActiveCellularKeepaliveAndWidenedConnectBackoff() throws Exception {
         int[] ka = ColgramDpiBypass.activeKeepaliveParamsForTest();
-        check(Arrays.equals(ka, new int[]{18, 3, 3, 15_000}),
-                "Active foreground keepalive must detect silent drops within 15s: (18, 3, 3, 15_000)");
+        check(Arrays.equals(ka, new int[]{28, 5, 4, 35_000}),
+                "Active foreground keepalive must use resilient CG29 thresholds: (28, 5, 4, 35_000)");
 
         Field cfField = ColgramDpiBypass.class.getDeclaredField("connectFailures");
         cfField.setAccessible(true);
