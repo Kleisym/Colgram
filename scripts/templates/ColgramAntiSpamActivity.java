@@ -195,7 +195,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         rows.add(new RowItem(TYPE_HEADER, 0, "Антиспам-щит и фильтр пингов", null, false, null));
         rows.add(new RowItem(TYPE_CHECK, CHK_SPAM_GUARD, "3-уровневый детектор спам-пингов", null, ColgramConfig.isSpamGuardEnabled(), null));
         rows.add(new RowItem(TYPE_CHECK, CHK_STRANGER_BIG_GROUPS, "Анти-пинг в группах (без звука и @)", null, ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled(), null));
-        rows.add(new RowItem(TYPE_CHECK, CHK_COLLAPSE_SPAM_PINGS, "Скрывать текст пинг-сообщений", null, ColgramShieldConfig.isCollapseSpamPingsEnabled(), null));
+        rows.add(new RowItem(TYPE_CHECK, CHK_COLLAPSE_SPAM_PINGS, "Скрывать текст спам-пингов", null, ColgramShieldConfig.isCollapseSpamPingsEnabled(), null));
         rows.add(new RowItem(TYPE_CHECK, CHK_AUTO_CLEAR_SERVER_MENTIONS, "Авто-сброс бейджа @ на сервере (даже в Ghost)", null, ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled(), null));
         rows.add(new RowItem(TYPE_SETTING, ACT_CLEAR_SPAM_PINGS_NOW, "Очистить спам-пинги сейчас", "В 1 нажатие", false, null));
         rows.add(new RowItem(TYPE_CHECK, CHK_NOTIF_FILTER, "Автоочистка спам-уведомлений (Android)", null, ColgramConfig.isNotificationAdFilterEnabled(), null));
@@ -206,7 +206,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 formatMuteMode(ColgramConfig.getDefaultMuteMode()), false, null));
         rows.add(new RowItem(TYPE_SETTING, ACT_TEST_DETECTOR, "Проверить текст в детекторе (песочница)", "Скоринг", false, null));
         rows.add(new RowItem(TYPE_INFO, 0,
-                "Анти-пинг по умолчанию глушит звук и значок «@» от незнакомцев в группах, оставляя текст сообщений видимым сразу. Сворачивание текста за плашку «Показать» выключено по умолчанию. Контакты, белый список, 1-на-1 ЛС и ответы на ваши сообщения не затрагиваются.",
+                "Анти-пинг по умолчанию глушит звук и значок «@» от незнакомцев в группах, оставляя текст сообщений видимым сразу. Опция «Скрывать текст спам-пингов» (выкл. по умолчанию) сворачивает за плашку «Показать» только реальные спам-, рекламные и скрытые пинги в ваш адрес — обычные сообщения в группах и чистые упоминания не скрываются. Контакты, белый список, 1-на-1 ЛС и ответы на ваши сообщения не затрагиваются.",
                 null, false, null));
 
         rows.add(new RowItem(TYPE_HEADER, 0, "Муты, белый список и .тишина", null, false, null));

@@ -2111,6 +2111,14 @@ public class ColgramHookHandler {
         }
     }
 
+    public static void clearCollapsedSpamHistory() {
+        expandedSpamSessionKeys.clear();
+        if (appContext == null) return;
+        try {
+            ColgramDatabase.getInstance(appContext).clearAllCollapsedSpam();
+        } catch (Throwable ignored) {}
+    }
+
     public static void recordOutgoingUserInteraction(long userId) {
         ColgramSpamGuard.recordOutgoingInteraction(userId);
     }

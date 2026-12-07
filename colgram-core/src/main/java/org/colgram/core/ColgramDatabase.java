@@ -1416,6 +1416,14 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         } catch (Throwable ignored) {}
     }
 
+    /** Purges all rows in collapsed_spam_messages (used by one-time false-positive cleanup migration). */
+    public void clearAllCollapsedSpam() {
+        collapsedSpamByDialog.clear();
+        try {
+            getWritableDatabase().delete(TABLE_COLLAPSED_SPAM, null, null);
+        } catch (Throwable ignored) {}
+    }
+
     public void upsertShadowMessage(long dialogId, int messageId, long senderId, int dateSec,
                                     int mediaType, long mediaSize, String metaJson,
                                     String previewPath, boolean dehydrated) {

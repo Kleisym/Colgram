@@ -26,6 +26,7 @@ public final class ColgramShieldConfig {
     private static final String KEY_SHIELD_SINGULAR_V5_MIGRATED = "colgram_shield_singular_v5_migrated";
     private static final String KEY_SHIELD_SINGULAR_V6_MIGRATED = "colgram_shield_singular_v6_migrated";
     private static final String KEY_CG27_SILENT_ANTIPING_MIGRATED = "shield_cg27_silent_antiping_v1";
+    private static final String KEY_CG27_PURGE_FALSE_COLLAPSED = "shield_cg27_purge_false_collapsed_v1";
 
     public static final int DEFAULT_STORAGE_HARD_CAP_MB = 512;
     public static final int DEFAULT_AUTODOWNLOAD_MOBILE_MB = 15;
@@ -379,6 +380,18 @@ public final class ColgramShieldConfig {
                 sp.edit()
                         .putBoolean(KEY_COLLAPSE_SPAM_PINGS, false)
                         .putBoolean(KEY_CG27_SILENT_ANTIPING_MIGRATED, true)
+                        .apply();
+            }
+            // One-time CG27 false-positive collapsed-spam cleanup: purges legacy non-ping / hyperlink
+            // / clean-stranger rows so enabling "Скрывать текст спам-пингов" starts clean.
+            if (!sp.getBoolean(KEY_CG27_PURGE_FALSE_COLLAPSED, false)) {
+                if (appCtx != null) {
+                    try {
+                        ColgramDatabase.getInstance(appCtx).clearAllCollapsedSpam();
+                    } catch (Throwable ignored) {}
+                }
+                sp.edit()
+                        .putBoolean(KEY_CG27_PURGE_FALSE_COLLAPSED, true)
                         .apply();
             }
         } catch (Throwable ignored) {}

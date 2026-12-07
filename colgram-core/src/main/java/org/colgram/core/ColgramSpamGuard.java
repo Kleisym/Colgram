@@ -428,7 +428,8 @@ public final class ColgramSpamGuard {
                         || (!HAS_LETTER_RE.matcher(slice).find() && !HAS_DIGIT_RE.matcher(slice).find())) {
                     return true;
                 }
-            } else {
+            } else if (ent.targetUrl.isEmpty()) {
+                // Only plain @mention entities count as mentions; regular https:// TextUrl hyperlinks are NOT mentions.
                 totalMentions++;
             }
         }
@@ -535,7 +536,7 @@ public final class ColgramSpamGuard {
             return new SpamReport(100, true, true, true, false, false, "sent_via_inline_bot",
                     Collections.singletonList("inline_bot"), combined.flags, combined.normalized);
         }
-        if (STRICT_GHOST_RE.matcher(text).find() || (isPing && hasInvisibleGhostChars(text))) {
+        if ((isPing && STRICT_GHOST_RE.matcher(text).find()) || (isPing && hasInvisibleGhostChars(text))) {
             return new SpamReport(100, true, true, true, false, false, "invisible_ghost_ping",
                     Collections.singletonList("zero_width_ghost_chars"), combined.flags, combined.normalized);
         }
@@ -909,6 +910,19 @@ public final class ColgramSpamGuard {
         if (participantsCount < 50) return false;
         if (isContact || isWhitelisted || isGenuineReplyToSelf) return false;
         return !hasRecentInteraction(senderId, nowMs);
+    }
+
+    /**
+     * Strict collapse gate for the optional "Скрывать текст спам-пингов" toggle:
+     * NEVER hides non-ping group messages and NEVER hides ordinary clean stranger mentions (score < 65).
+     * Collapses ONLY verified spam/ad/stealth/mass-mention pings actually directed at the user.
+     */
+    public static boolean shouldCollapseAsSpamPing(boolean isPing, String pingKind,
+                                                   boolean hiddenOrMassEntity, SpamReport report) {
+        if (!isPing || report == null || report.isLead) return false;
+        if (report.isHardSpam || report.isExplicitAd) return true;
+        if (PING_STEALTH.equals(pingKind) || hiddenOrMassEntity) return true;
+        return report.isSpam && report.score >= 65;
     }
 
     public static void resetInteractionsForTest() {

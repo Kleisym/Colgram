@@ -2219,7 +2219,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_bot);
                         checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndValueAndCheck("Команды ColeMailer (!инструкция)",
-                                "Обрабатывает исходящие команды !инструкция / !рассылка в чатах",
+                                "Обрабатывает исходящие команды !инструкция / !рассылка в «Избранном»",
                                 ColgramConfig.isColemailerCommandsEnabled(), true, true);
                     } else if (position == antiPingBigGroupsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_block);
@@ -2230,8 +2230,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                     } else if (position == collapseSpamPingsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_clear);
                         checkCell.setColgramWrapTitle(true);
-                        checkCell.setTextAndValueAndCheck("Скрывать текст пинг-сообщений",
-                                "Сворачивает текст длинных спам-пингов (по умолчанию выключено)",
+                        checkCell.setTextAndValueAndCheck("Скрывать текст спам-пингов",
+                                "Сворачивает только спам- и скрытые пинги в ваш адрес (обычные сообщения не трогает)",
                                 ColgramShieldConfig.isCollapseSpamPingsEnabled(), true, true);
                     } else if (position == autoClearMentionsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_check_s);

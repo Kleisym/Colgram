@@ -2300,10 +2300,22 @@ class Cg27FixLocksTest(unittest.TestCase):
         for sym in (
             "DEFAULT_COLLAPSE_SPAM_PINGS = false;",
             "shield_cg27_silent_antiping_v1",
+            "shield_cg27_purge_false_collapsed_v1",
             "resolveEffectiveGroupParticipants(",
             "reloadFromDisk(Context",
         ):
             self.assertIn(sym, sc, sym)
+
+        sg = _read(CORE / "ColgramSpamGuard.java")
+        self.assertIn("shouldCollapseAsSpamPing(", sg)
+        self.assertIn("else if (ent.targetUrl.isEmpty())", sg)
+
+        db = _read(CORE / "ColgramDatabase.java")
+        self.assertIn("public void clearAllCollapsedSpam()", db)
+
+        br = _read(TEMPLATES / "ColgramNativeColemailerBridge.java")
+        self.assertIn("shouldCollapseAsSpamPing(", br)
+        self.assertIn('url.toLowerCase(Locale.ROOT).contains("tg://user?id=")', br)
 
         cfg = _read(CORE / "ColgramConfig.java")
         self.assertIn("colemailerCommandsEnabled = true;", cfg)
@@ -2368,7 +2380,7 @@ class Cg27FixLocksTest(unittest.TestCase):
             "Включить подписку VPN и ручные прокси",
             "colemailerCommandsRow",
             "Анти-пинг в группах (без звука и @)",
-            "Скрывать текст пинг-сообщений",
+            "Скрывать текст спам-пингов",
         ):
             self.assertIn(sym, csa, sym)
 

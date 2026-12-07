@@ -2545,7 +2545,7 @@ public final class ColgramNativeColemailerBridge {
                 return false;
             }
             if (senderId != 0L && engine.getMuteActionFor(senderId, dialogId) != null) {
-                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "mute_rule");
+                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "mute_rule", msg.mentioned);
                 return true;
             }
             if (!ColgramConfig.isSpamGuardEnabled()) return false;
@@ -2603,7 +2603,8 @@ public final class ColgramNativeColemailerBridge {
 
             String reason = strangerPing ? "stranger_big_group_ping"
                     : (!TextUtils.isEmpty(report.primaryTrigger) ? report.primaryTrigger : "spam_ping");
-            clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason);
+            boolean shouldCollapse = ColgramSpamGuard.shouldCollapseAsSpamPing(isPing, pingKind, hiddenEntity, report);
+            clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason, shouldCollapse);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -2636,18 +2637,24 @@ public final class ColgramNativeColemailerBridge {
 
     private static void clearMentionFlagsAndEnqueueClear(int account, long dialogId,
                                                          TLRPC.Message msg, long senderId, String reason) {
+        clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason, false);
+    }
+
+    private static void clearMentionFlagsAndEnqueueClear(int account, long dialogId,
+                                                         TLRPC.Message msg, long senderId, String reason,
+                                                         boolean allowCollapse) {
         boolean hadMention = msg.mentioned || msg.media_unread;
         msg.mentioned = false;
         msg.media_unread = false;
         // CG27 Silent Anti-Ping: do NOT mutate msg.unread = false so chat/topic unread counters stay accurate
-        // and the message stays readable inline without hiding text unless collapse_spam_pings is explicitly ON.
+        // and collapse ONLY verified spam/ad/stealth pings when collapse_spam_pings is explicitly ON.
         String cacheKey = msg.id > 0 ? (account + ":" + dialogId + ":" + msg.id) : null;
         if (cacheKey != null) {
             synchronized (recentSuppressVerdicts) {
                 recentSuppressVerdicts.put(cacheKey, Boolean.TRUE);
             }
         }
-        if (ColgramShieldConfig.isCollapseSpamPingsEnabled() && msg.id > 0) {
+        if (allowCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled() && msg.id > 0) {
             ColgramHookHandler.recordCollapsedSpam(dialogId, msg.id, senderId, reason);
         }
         if (hadMention && msg.id > 0 && ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
@@ -3026,15 +3033,19 @@ public final class ColgramNativeColemailerBridge {
             String trigger = strangerBigGroup ? "stranger_big_group_ping" : report.primaryTrigger;
             engine.recordPingRpc(dialogId, "incoming_spam", true,
                     "score=" + report.score + " trigger=" + trigger);
-            if (ColgramShieldConfig.isCollapseSpamPingsEnabled()) {
+            boolean shouldCollapse = ColgramSpamGuard.shouldCollapseAsSpamPing(isPing, pingKind, hiddenEntity, report);
+            if (shouldCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled()) {
                 ColgramHookHandler.recordCollapsedSpam(dialogId, msg.id, senderId, trigger);
             }
             if (isPing) {
-                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, trigger);
+                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, trigger, shouldCollapse);
             }
-            // CG27: NEVER permanently mute/block non-spam strangers via TABLE_BLOCKED_USERS for mere
-            // big-group silent anti-ping; only apply mute action on verified spam!
-            if (report.isSpam) {
+            // CG27: NEVER permanently mute/block non-spam strangers or ordinary non-ping group chatters
+            // via TABLE_BLOCKED_USERS; mute only verified high-confidence spam pings or explicit ads.
+            boolean muteWorthy = isPing
+                    ? (report.isHardSpam || report.isExplicitAd || (report.isSpam && report.score >= 65))
+                    : (report.isExplicitAd || (report.isSpam && report.score >= 85));
+            if (muteWorthy) {
                 applyMuteAction(account, dialogId, senderId, msg.id, ColgramConfig.getDefaultMuteMode());
             }
         }
@@ -3113,9 +3124,10 @@ public final class ColgramNativeColemailerBridge {
                 String pingKind = classifyMessagePing(account, m, selfId, ownUname, own, targets);
                 String txt = m.message == null ? "" : m.message;
                 boolean allowLeads = dialogId < 0 && ColgramConfig.isSaveLeadsEnabled();
+                boolean hiddenEntity = ColgramSpamGuard.hasHiddenOrMassMentionEntity(txt, targets);
                 ColgramSpamGuard.SpamReport report = ColgramSpamGuard.diagnose(
                         txt, "", pingKind, true, m.via_bot_id != 0, isVisualMedia(m),
-                        ColgramSpamGuard.hasHiddenOrMassMentionEntity(txt, targets),
+                        hiddenEntity,
                         allowLeads, own, hasInlineUrlButtons(m), isForwardedFromChannel(m),
                         countCustomEmojiEntities(m), hasAnyUrlEntity(m));
                 if (report.isLead && allowLeads) {
@@ -3132,9 +3144,11 @@ public final class ColgramNativeColemailerBridge {
                 if (forced != null || strangerPing || ColgramSpamGuard.PING_STEALTH.equals(pingKind)
                         || report.shouldAutoRead || report.isSpam) {
                     spamIds.add(m.id);
-                    if (ColgramShieldConfig.isCollapseSpamPingsEnabled()) {
+                    boolean shouldCollapse = forced != null
+                            || ColgramSpamGuard.shouldCollapseAsSpamPing(true, pingKind, hiddenEntity, report);
+                    if (shouldCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled()) {
                         ColgramHookHandler.recordCollapsedSpam(dialogId, m.id, sender,
-                                strangerPing ? "stranger_big_group_ping" : report.primaryTrigger);
+                                forced != null ? "mute_rule" : report.primaryTrigger);
                     }
                 }
             }
@@ -3498,8 +3512,10 @@ public final class ColgramNativeColemailerBridge {
                 out.add(new ColgramSpamGuard.MentionTarget(
                         ((TLRPC.TL_messageEntityMentionName) ent).user_id, "", ent.offset, ent.length));
             } else if (ent instanceof TLRPC.TL_messageEntityTextUrl) {
-                out.add(new ColgramSpamGuard.MentionTarget(
-                        0L, ((TLRPC.TL_messageEntityTextUrl) ent).url, ent.offset, ent.length));
+                String url = ((TLRPC.TL_messageEntityTextUrl) ent).url;
+                if (url != null && url.toLowerCase(Locale.ROOT).contains("tg://user?id=")) {
+                    out.add(new ColgramSpamGuard.MentionTarget(0L, url, ent.offset, ent.length));
+                }
             } else if (ent instanceof TLRPC.TL_messageEntityMention) {
                 out.add(new ColgramSpamGuard.MentionTarget(0L, "", ent.offset, ent.length));
             }
@@ -3544,28 +3560,24 @@ public final class ColgramNativeColemailerBridge {
             boolean isTopicRootReply = msg.reply_to.forum_topic
                     && msg.reply_to.reply_to_msg_id == msg.reply_to.reply_to_top_id
                     && msg.reply_to.reply_to_top_id != 0;
-            if (!isTopicRootReply) {
-                if (msg.replyMessage != null && msg.replyMessage.from_id != null) {
-                    long replyAuthor = MessageObject.getPeerId(msg.replyMessage.from_id);
-                    if (selfId != 0L && replyAuthor == selfId) {
-                        return ColgramSpamGuard.PING_REPLY;
-                    }
-                    return ColgramSpamGuard.PING_UNKNOWN;
-                }
-                return ColgramSpamGuard.PING_REPLY;
+            if (isTopicRootReply) {
+                // Normal messages posted inside a forum topic you created carry msg.mentioned=true;
+                // never misclassify them as hard-spam PING_STEALTH.
+                return ColgramSpamGuard.PING_UNKNOWN;
             }
+            if (msg.replyMessage != null && msg.replyMessage.from_id != null) {
+                long replyAuthor = MessageObject.getPeerId(msg.replyMessage.from_id);
+                if (selfId != 0L && replyAuthor == selfId) {
+                    return ColgramSpamGuard.PING_REPLY;
+                }
+                return ColgramSpamGuard.PING_UNKNOWN;
+            }
+            return ColgramSpamGuard.PING_REPLY;
         }
         if (msg.mentioned) {
-            boolean hasPlainAtMention = false;
-            if (targets != null) {
-                for (ColgramSpamGuard.MentionTarget t : targets) {
-                    if (t != null && t.targetUserId == 0L && TextUtils.isEmpty(t.targetUrl)) {
-                        hasPlainAtMention = true;
-                        break;
-                    }
-                }
-            }
-            return hasPlainAtMention ? ColgramSpamGuard.PING_UNKNOWN : ColgramSpamGuard.PING_STEALTH;
+            return ColgramSpamGuard.hasInvisibleGhostChars(txt)
+                    ? ColgramSpamGuard.PING_STEALTH
+                    : ColgramSpamGuard.PING_UNKNOWN;
         }
         return null;
     }

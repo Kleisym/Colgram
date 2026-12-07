@@ -329,6 +329,56 @@ public final class ColgramCg27PremFeatTest {
                 "whitelisted user remains exempt");
         check(!ColgramSpamGuard.isUnsolicitedStrangerBigGroupPing(77777L, effMegagroup, false, false, true, true, now),
                 "genuine reply to self remains exempt");
+
+        // Regular https:// TextUrl hyperlinks MUST NOT count as mass mentions!
+        List<ColgramSpamGuard.MentionTarget> threeLinks = Arrays.asList(
+                new ColgramSpamGuard.MentionTarget(0L, "https://github.com/a", 0, 5),
+                new ColgramSpamGuard.MentionTarget(0L, "https://youtube.com/b", 6, 5),
+                new ColgramSpamGuard.MentionTarget(0L, "https://example.com/c", 12, 5));
+        check(!ColgramSpamGuard.hasHiddenOrMassMentionEntity("link1 link2 link3", threeLinks),
+                "3 regular https:// TextUrl hyperlinks must NOT trigger hasHiddenOrMassMentionEntity");
+
+        // Stray \u200b zero-width char on a non-ping group message must NOT trigger invisible_ghost_ping
+        ColgramSpamGuard.SpamReport nonPingZwsp = ColgramSpamGuard.diagnose(
+                "Привет\u200b ребята, как дела?", "", null, false, false, false, false, false, Collections.emptyList());
+        check(!nonPingZwsp.isSpam && !nonPingZwsp.isHardSpam,
+                "stray \\u200b in non-ping message must NOT trigger hard spam");
+        ColgramSpamGuard.SpamReport pingZwsp = ColgramSpamGuard.diagnose(
+                "Привет\u200b @user", "", ColgramSpamGuard.PING_USERNAME, true, false, false, false, false, Collections.emptyList());
+        check(pingZwsp.isHardSpam && "invisible_ghost_ping".equals(pingZwsp.primaryTrigger),
+                "\\u200b in actual ping still triggers invisible_ghost_ping");
+
+        // shouldCollapseAsSpamPing strict gate: NEVER collapses non-ping or clean stranger mentions
+        ColgramSpamGuard.SpamReport hardAd = new ColgramSpamGuard.SpamReport(
+                90, true, true, false, true, false, "ad_disclosure", Collections.emptyList(), Collections.emptySet(), "");
+        ColgramSpamGuard.SpamReport cleanReport = new ColgramSpamGuard.SpamReport(
+                0, false, false, false, false, false, "low_score", Collections.emptyList(), Collections.emptySet(), "");
+        ColgramSpamGuard.SpamReport mildReport = new ColgramSpamGuard.SpamReport(
+                55, true, true, false, false, false, "topic_gaming_topup", Collections.emptyList(), Collections.emptySet(), "");
+        ColgramSpamGuard.SpamReport strongSpam = new ColgramSpamGuard.SpamReport(
+                75, true, true, false, false, false, "seller_price_catalogue", Collections.emptyList(), Collections.emptySet(), "");
+        ColgramSpamGuard.SpamReport leadReport = new ColgramSpamGuard.SpamReport(
+                0, false, false, false, false, true, "genuine_buyer_question", Collections.emptyList(), Collections.emptySet(), "");
+        check(!ColgramSpamGuard.shouldCollapseAsSpamPing(false, null, false, hardAd),
+                "non-ping message must NEVER be collapsed by Anti-Ping");
+        check(!ColgramSpamGuard.shouldCollapseAsSpamPing(false, null, true, pingZwsp),
+                "non-ping message must NEVER be collapsed even with hard flags");
+        check(!ColgramSpamGuard.shouldCollapseAsSpamPing(true, ColgramSpamGuard.PING_USERNAME, false, cleanReport),
+                "clean stranger @mention (score=0) must NOT be collapsed");
+        check(!ColgramSpamGuard.shouldCollapseAsSpamPing(true, ColgramSpamGuard.PING_USERNAME, false, mildReport),
+                "mild non-ad score=55 mention must NOT be collapsed");
+        check(!ColgramSpamGuard.shouldCollapseAsSpamPing(true, ColgramSpamGuard.PING_USERNAME, false, leadReport),
+                "genuine buyer lead must NOT be collapsed");
+        check(ColgramSpamGuard.shouldCollapseAsSpamPing(true, ColgramSpamGuard.PING_STEALTH, false, cleanReport),
+                "real stealth ping MUST be collapsible");
+        check(ColgramSpamGuard.shouldCollapseAsSpamPing(true, ColgramSpamGuard.PING_USERNAME, true, cleanReport),
+                "real mass/hidden mention ping MUST be collapsible");
+        check(ColgramSpamGuard.shouldCollapseAsSpamPing(true, ColgramSpamGuard.PING_USERNAME, false, hardAd),
+                "explicit ad ping MUST be collapsible");
+        check(ColgramSpamGuard.shouldCollapseAsSpamPing(true, ColgramSpamGuard.PING_USERNAME, false, strongSpam),
+                "high-confidence spam ping (score>=65) MUST be collapsible");
+        check(Boolean.TRUE.equals(legacyStore.get("shield_cg27_purge_false_collapsed_v1")),
+                "CG27 false-collapsed purge migration flag persisted");
         ColgramShieldConfig.resetForTest();
     }
 
