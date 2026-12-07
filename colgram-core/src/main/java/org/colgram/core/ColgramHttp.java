@@ -1048,7 +1048,7 @@ public final class ColgramHttp {
         throw new IOException("Too many redirects (>" + MAX_REDIRECT_HOPS + ")");
     }
 
-    private static final class HttpParsedResult {
+    static final class HttpParsedResult {
         final int code;
         final String location;
         final String body;
@@ -1060,14 +1060,14 @@ public final class ColgramHttp {
         }
     }
 
-    private static void writeHttp11Request(java.io.OutputStream out, String host, String path,
-                                           String fullUrl, String jsonBody, String bearer) throws IOException {
+    static void writeHttp11Request(java.io.OutputStream out, String host, String path,
+                                   String fullUrl, String jsonBody, String bearer) throws IOException {
         StringBuilder req = new StringBuilder();
         req.append(jsonBody != null ? "POST " : "GET ").append(path).append(" HTTP/1.1\r\n");
         req.append("Host: ").append(host).append("\r\n");
         req.append("User-Agent: ").append(ColgramSessionHygiene.getStableAndroidWebUa()).append("\r\n");
         req.append("Accept: ").append(acceptHeaderForUrl(fullUrl, null)).append("\r\n");
-        req.append("Accept-Encoding: identity\r\n");
+        req.append("Accept-Encoding: gzip\r\n");
         if (bearer != null && !bearer.isEmpty()) {
             req.append("Authorization: Bearer ").append(bearer).append("\r\n");
         }
@@ -1085,11 +1085,12 @@ public final class ColgramHttp {
         out.flush();
     }
 
-    private static HttpParsedResult readHttp11Response(InputStream in, int maxBytes) throws IOException {
+    static HttpParsedResult readHttp11Response(InputStream in, int maxBytes) throws IOException {
         String statusLine = readLine(in);
         if (statusLine == null) throw new IOException("пустой ответ из туннеля");
         int code = parseCode(statusLine);
         boolean chunked = false;
+        boolean gzip = false;
         String location = null;
         String line;
         while ((line = readLine(in)) != null && !line.isEmpty()) {
@@ -1100,6 +1101,9 @@ public final class ColgramHttp {
                 if ("Transfer-Encoding".equalsIgnoreCase(k)
                         && v.toLowerCase(java.util.Locale.US).contains("chunked")) {
                     chunked = true;
+                } else if ("Content-Encoding".equalsIgnoreCase(k)
+                        && v.toLowerCase(java.util.Locale.US).contains("gzip")) {
+                    gzip = true;
                 } else if ("Location".equalsIgnoreCase(k) && !v.isEmpty()) {
                     location = v;
                 }
@@ -1109,7 +1113,42 @@ public final class ColgramHttp {
             return new HttpParsedResult(code, location, "");
         }
         byte[] rawBody = readHttpBody(in, chunked, maxBytes);
-        return new HttpParsedResult(code, location, new String(rawBody, Charset.forName("UTF-8")));
+        byte[] decoded = maybeDecodeGzipBody(rawBody, gzip, maxBytes);
+        return new HttpParsedResult(code, location, new String(decoded, Charset.forName("UTF-8")));
+    }
+
+    /**
+     * Decodes a gzip-compressed HTTP response body when {@code Content-Encoding: gzip} was signaled,
+     * falling back safely to raw bytes if the payload is uncompressed or not valid gzip.
+     */
+    static byte[] maybeDecodeGzipBody(byte[] rawBody, boolean contentEncodingGzip, int maxBytes) throws IOException {
+        if (rawBody == null) return new byte[0];
+        if (!contentEncodingGzip || rawBody.length < 2) return rawBody;
+        if ((rawBody[0] & 0xFF) != 0x1F || (rawBody[1] & 0xFF) != 0x8B) {
+            return rawBody;
+        }
+        int cap = Math.max(1024, maxBytes);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
+                Math.min(cap, Math.max(256, rawBody.length * 2)));
+        try (java.util.zip.GZIPInputStream gis = new java.util.zip.GZIPInputStream(
+                new java.io.ByteArrayInputStream(rawBody))) {
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = gis.read(buf)) > 0) {
+                if (total + n > cap) {
+                    throw new IOException("тело ответа превысило лимит " + cap + " байт");
+                }
+                out.write(buf, 0, n);
+                total += n;
+            }
+            return out.toByteArray();
+        } catch (IOException ioe) {
+            if (ioe.getMessage() != null && ioe.getMessage().contains("превысило лимит")) {
+                throw ioe;
+            }
+            return rawBody;
+        }
     }
 
     /**
@@ -1183,6 +1222,7 @@ public final class ColgramHttp {
             req.append("Host: ").append(host).append("\r\n");
             req.append("User-Agent: ").append(ColgramSessionHygiene.getStableAndroidWebUa()).append("\r\n");
             req.append("Accept: application/json\r\n");
+            req.append("Accept-Encoding: gzip\r\n");
             if (bearer != null && !bearer.isEmpty()) {
                 req.append("Authorization: Bearer ").append(bearer).append("\r\n");
             }
@@ -1199,12 +1239,8 @@ public final class ColgramHttp {
             }
             out.flush();
 
-            String statusLine = readLine(in);
-            if (statusLine == null) throw new IOException("пустой ответ из туннеля");
-            int code = parseCode(statusLine);
-            boolean chunked = readHeadersDetectChunked(in);
-            byte[] rawBody = readHttpBody(in, chunked, MAX_CONNECT_BODY_BYTES);
-            return new Response(code, new String(rawBody, Charset.forName("UTF-8")));
+            HttpParsedResult parsed = readHttp11Response(in, MAX_CONNECT_BODY_BYTES);
+            return new Response(parsed.code, parsed.body);
         } finally {
             if (ssl != null) {
                 try { ssl.close(); } catch (Throwable ignored) {}

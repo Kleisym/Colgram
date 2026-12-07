@@ -1000,7 +1000,7 @@ public class ColgramNotificationsActivity extends BaseFragment {
                     cell.setTextAndValue("Системные каналы Android", "Открыть", true);
                 } else if (position == telegramNotificationsRow) {
                     ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_unmute, ColgramMenuChrome.COLOR_CYAN);
-                    cell.setTextAndValue("Уведомления Telegram", "Настройки", true);
+                    cell.setTextAndValue("Уведомления Telegram", ColgramNotificationPrefs.formatAccountsSummary(), true);
                 } else if (position == antiSpamRow) {
                     ColgramMenuChrome.applySettingIcon(cell, R.drawable.msg_block, ColgramMenuChrome.COLOR_VIOLET);
                     cell.setTextAndValue("Фильтр рекламы", "Антиспам", true);

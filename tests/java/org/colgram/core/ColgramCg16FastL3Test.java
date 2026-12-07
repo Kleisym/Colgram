@@ -311,13 +311,13 @@ public final class ColgramCg16FastL3Test {
         int prev = streakField.getInt(null);
         try {
             streakField.setInt(null, 0);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 3_000L, "streak=0 cooldown must be 3000ms");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 15_000L, "streak=0 cooldown must be 15000ms");
             streakField.setInt(null, 1);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 8_000L, "streak=1 cooldown must be 8000ms");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "streak=1 cooldown must be 60000ms");
             streakField.setInt(null, 2);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 20_000L, "streak=2 cooldown must be 20000ms");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 180_000L, "streak=2 cooldown must be 180000ms");
             streakField.setInt(null, 3);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "streak>=3 cooldown must cap at 60000ms");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 600_000L, "streak>=3 cooldown must cap at 600000ms");
         } finally {
             streakField.setInt(null, prev);
         }

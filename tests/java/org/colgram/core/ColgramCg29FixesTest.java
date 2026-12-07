@@ -36,8 +36,8 @@ public final class ColgramCg29FixesTest {
 
     private static void testResilientKeepaliveAndMainDcStallGuard() throws Exception {
         int[] active = ColgramDpiBypass.activeKeepaliveParamsForTest();
-        check(active[0] == 28, "ACTIVE_KEEPALIVE_IDLE_SEC should be 28s, got " + active[0]);
-        check(active[1] == 5, "ACTIVE_KEEPALIVE_INTVL_SEC should be 5s, got " + active[1]);
+        check(active[0] == 45, "ACTIVE_KEEPALIVE_IDLE_SEC should be 45s, got " + active[0]);
+        check(active[1] == 10, "ACTIVE_KEEPALIVE_INTVL_SEC should be 10s, got " + active[1]);
         check(active[2] == 4, "ACTIVE_KEEPALIVE_CNT should be 4, got " + active[2]);
         check(active[3] == 35_000, "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS should be 35000ms, got " + active[3]);
 
@@ -74,11 +74,15 @@ public final class ColgramCg29FixesTest {
             check(!mainClosed[0] && !reapedMain[0],
                     "Healthy Main DC with recent RX (<15s) must NOT be killed on transient TCP stall hint");
 
-            // Once Main DC has gone quiet >= 15s AND kernel reports TCP stall, reap it cleanly.
+            // CG30 raised MAIN_DC_STALLED_REAP_QUIET_RX_MS to 20s: at 16s quiet (26s) Main DC stays alive,
+            // and once Main DC has gone quiet >= 20s (31s) AND kernel reports TCP stall, reap it cleanly.
             reapedMain[0] = false;
             int reapedAt26s = ColgramDpiBypass.reapStalledTcpSessionsAt(26_000L, reapedMain);
-            check(reapedAt26s == 1 && mainClosed[0] && reapedMain[0],
-                    "Quiet Main DC (>=15s no RX) + TCP stall must reap cleanly");
+            check(reapedAt26s == 0 && !mainClosed[0] && !reapedMain[0],
+                    "Main DC quiet 16s (<20s CG30 guard) must stay alive on transient TCP stall hint");
+            int reapedAt31s = ColgramDpiBypass.reapStalledTcpSessionsAt(31_000L, reapedMain);
+            check(reapedAt31s == 1 && mainClosed[0] && reapedMain[0],
+                    "Quiet Main DC (>=20s no RX) + TCP stall must reap cleanly");
         } finally {
             ColgramDpiBypass.setTcpStallProbeForTest(null);
             ColgramDpiBypass.closeAllActiveSessions();

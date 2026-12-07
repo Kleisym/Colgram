@@ -584,6 +584,24 @@ def _patch_file_load_operation(repo_path: str, eol_patch_fn=None) -> None:
         eol_patch_fn=eol_patch_fn,
         marker="&& !org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled();",
     )
+    _patch_eol_variants(
+        path,
+        [
+            """        } else if (experimental && !forceSmallChunk) {
+            downloadChunkSize = 1024 * 32;
+            downloadChunkSizeBig = 1024 * 512;
+            maxDownloadRequests = 8;
+            maxDownloadRequestsBig = 8;""",
+        ],
+        """        } else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {
+            downloadChunkSize = 1024 * 32;
+            downloadChunkSizeBig = 1024 * 512;
+            maxDownloadRequests = 8;
+            maxDownloadRequestsBig = 8;""",
+        "FileLoadOperation.updateParams restrict 512KB/8-req experimental branch to Wi-Fi only",
+        eol_patch_fn=eol_patch_fn,
+        marker="} else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {",
+    )
 
 
 def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:

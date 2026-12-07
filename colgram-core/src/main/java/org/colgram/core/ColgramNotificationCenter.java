@@ -16,6 +16,8 @@ import android.os.Build;
 import android.provider.Settings;
 
 import java.util.Calendar;
+import java.util.Iterator;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -47,14 +49,21 @@ public final class ColgramNotificationCenter {
     private static volatile long activeDialogId = 0L;
     private static volatile int activeAccount = -1;
     private static volatile Boolean testAppLockedOverride = null;
+    private static volatile Integer testSelectedAccountOverride = null;
     private static volatile boolean sharedConfigInitAttempted = false;
     private static volatile java.lang.reflect.Field cachedAppLockedField = null;
+    private static volatile boolean userConfigReflectAttempted = false;
+    private static volatile java.lang.reflect.Field cachedUcSelectedAccountField = null;
+    private static volatile java.lang.reflect.Method cachedUcGetInstanceMethod = null;
+    private static volatile java.lang.reflect.Method cachedUcGetClientUserIdMethod = null;
     private static final Object REFLECT_LOCK = new Object();
 
     static final String REDACTED_TITLE = "Colgram";
     static final String REDACTED_BODY = "Содержимое скрыто";
 
     private static final ConcurrentHashMap<Integer, Long> LAST_POST_MS_BY_CATEGORY = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Integer> POSTED_ACCOUNT_BY_NOTIF_ID = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Long> TEST_ACCOUNT_USER_IDS = new ConcurrentHashMap<>();
     private static final AtomicInteger NEXT_ID_SEQ = new AtomicInteger(0);
 
     private ColgramNotificationCenter() {
@@ -508,6 +517,9 @@ public final class ColgramNotificationCenter {
             return;
         }
         final int resolvedAccount = normalizeAccount(account);
+        if (!isCategoryAllowedForAccount(category, resolvedAccount)) {
+            return;
+        }
         final long nowMs = System.currentTimeMillis();
         final int hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         final long currentActive = isActiveDialogMatch(resolvedAccount, dialogId) ? dialogId : 0L;
@@ -612,6 +624,9 @@ public final class ColgramNotificationCenter {
         }
 
         nm.notify(notificationId, builder.build());
+        if (notificationId != TEST_NOTIFICATION_ID) {
+            POSTED_ACCOUNT_BY_NOTIF_ID.put(notificationId, account);
+        }
 
         if (Build.VERSION.SDK_INT >= 20) {
             if (groupEnabled) {
@@ -621,6 +636,44 @@ public final class ColgramNotificationCenter {
             }
         }
         return true;
+    }
+
+    /**
+     * Cancels all active ColgramNotificationCenter notifications previously posted for {@code account},
+     * and cancels the summary notification if no tracked notifications remain active.
+     */
+    public static void cancelNotificationsForAccount(Context ctx, int account) {
+        if (account < 0) return;
+        try {
+            Context resolved = resolveContext(ctx);
+            NotificationManager nm = resolved != null
+                    ? (NotificationManager) resolved.getSystemService(Context.NOTIFICATION_SERVICE)
+                    : null;
+            boolean removedAny = false;
+            for (Iterator<Map.Entry<Integer, Integer>> it = POSTED_ACCOUNT_BY_NOTIF_ID.entrySet().iterator();
+                 it.hasNext(); ) {
+                Map.Entry<Integer, Integer> entry = it.next();
+                Integer acct = entry.getValue();
+                if (acct != null && acct.intValue() == account) {
+                    int notifId = entry.getKey().intValue();
+                    it.remove();
+                    removedAny = true;
+                    if (nm != null) {
+                        try {
+                            nm.cancel(notifId);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+            if (removedAny && nm != null && POSTED_ACCOUNT_BY_NOTIF_ID.isEmpty()) {
+                try {
+                    nm.cancel(SUMMARY_NOTIFICATION_ID);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -784,16 +837,74 @@ public final class ColgramNotificationCenter {
         nm.createNotificationChannel(ch);
     }
 
+    private static void initUserConfigReflect() {
+        if (userConfigReflectAttempted) return;
+        synchronized (REFLECT_LOCK) {
+            if (userConfigReflectAttempted) return;
+            try {
+                Class<?> uc = Class.forName("org.telegram.messenger.UserConfig");
+                cachedUcSelectedAccountField = uc.getField("selectedAccount");
+                cachedUcGetInstanceMethod = uc.getMethod("getInstance", int.class);
+                cachedUcGetClientUserIdMethod = uc.getMethod("getClientUserId");
+            } catch (Throwable ignored) {
+            } finally {
+                userConfigReflectAttempted = true;
+            }
+        }
+    }
+
     static int resolveSelectedAccount() {
+        Integer override = testSelectedAccountOverride;
+        if (override != null) {
+            int acc = override.intValue();
+            return acc >= 0 && acc < 16 ? acc : 0;
+        }
         try {
-            Class<?> uc = Class.forName("org.telegram.messenger.UserConfig");
-            int acc = uc.getField("selectedAccount").getInt(null);
-            if (acc >= 0 && acc < 16) {
-                return acc;
+            initUserConfigReflect();
+            if (cachedUcSelectedAccountField != null) {
+                int acc = cachedUcSelectedAccountField.getInt(null);
+                if (acc >= 0 && acc < 16) {
+                    return acc;
+                }
             }
         } catch (Throwable ignored) {
         }
         return 0;
+    }
+
+    static long resolveAccountUserId(int account) {
+        if (account < 0 || account >= 16) {
+            return 0L;
+        }
+        Long testUid = TEST_ACCOUNT_USER_IDS.get(account);
+        if (testUid != null) {
+            return testUid.longValue();
+        }
+        try {
+            initUserConfigReflect();
+            if (cachedUcGetInstanceMethod != null && cachedUcGetClientUserIdMethod != null) {
+                Object uc = cachedUcGetInstanceMethod.invoke(null, account);
+                if (uc != null) {
+                    Object id = cachedUcGetClientUserIdMethod.invoke(uc);
+                    if (id instanceof Long) {
+                        return ((Long) id).longValue();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    static boolean isCategoryAllowedForAccount(int category, int account) {
+        if (!ColgramNotificationPrefs.isChatCategory(category)) {
+            return true;
+        }
+        int resolvedAcc = normalizeAccount(account);
+        return ColgramNotificationPrefs.shouldAllowAccountNotifications(
+                resolvedAcc,
+                resolveSelectedAccount(),
+                resolveAccountUserId(resolvedAcc));
     }
 
     static Intent buildLaunchIntent(Context ctx, int account, long dialogId) {
@@ -854,12 +965,42 @@ public final class ColgramNotificationCenter {
         testAppLockedOverride = locked;
     }
 
+    /** Test-only helper to simulate selected account without Android UserConfig. */
+    static void setSelectedAccountForTest(Integer account) {
+        testSelectedAccountOverride = account;
+    }
+
+    /** Test-only helper to map an account slot to a stable userId. */
+    static void setAccountUserIdForTest(int account, long userId) {
+        if (userId <= 0L) {
+            TEST_ACCOUNT_USER_IDS.remove(account);
+        } else {
+            TEST_ACCOUNT_USER_IDS.put(account, userId);
+        }
+    }
+
+    /** Test-only helpers to inspect and seed tracked OS notification IDs per account. */
+    static void recordPostedNotificationForTest(int notificationId, int account) {
+        POSTED_ACCOUNT_BY_NOTIF_ID.put(notificationId, account);
+    }
+
+    static int getTrackedPostedCountForTest() {
+        return POSTED_ACCOUNT_BY_NOTIF_ID.size();
+    }
+
+    static boolean isNotificationTrackedForTest(int notificationId) {
+        return POSTED_ACCOUNT_BY_NOTIF_ID.containsKey(notificationId);
+    }
+
     /** Test-only helper to clear active dialog & cooldown timestamps cleanly. */
     static void resetForTest() {
         appContext = null;
         activeDialogId = 0L;
         activeAccount = -1;
         testAppLockedOverride = null;
+        testSelectedAccountOverride = null;
         LAST_POST_MS_BY_CATEGORY.clear();
+        POSTED_ACCOUNT_BY_NOTIF_ID.clear();
+        TEST_ACCOUNT_USER_IDS.clear();
     }
 }

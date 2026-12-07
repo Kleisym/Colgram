@@ -160,7 +160,7 @@ public final class ColgramBypassStabilityRegressionTest {
     }
 
     private static void testDialRacePoolIsolatedAndResponsive() throws Exception {
-        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 384, "workerPool cap expected 384");
+        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 96, "workerPool cap expected 96");
         check(ColgramDpiBypass.MAX_ACTIVE_SESSIONS == 160, "MAX_ACTIVE_SESSIONS expected 160");
 
         CountDownLatch latch = new CountDownLatch(1);

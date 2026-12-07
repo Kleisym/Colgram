@@ -85,7 +85,24 @@ public final class ColgramSecurityDefender {
 
     private ColgramSecurityDefender() {}
 
-    /** Runs initial startup protection audit safely off the critical UI startup path. */
+    static boolean isBackgroundDefenderTrigger(String trigger) {
+        if (trigger == null) return false;
+        return trigger.contains("bg")
+                || trigger.contains("background")
+                || trigger.startsWith("auto-startup")
+                || trigger.startsWith("scheduled");
+    }
+
+    static boolean shouldProbeL3InDefender(boolean l3Detected,
+                                           boolean autoClose,
+                                           boolean inForeground,
+                                           boolean powerThrottled,
+                                           String trigger) {
+        if (!l3Detected || !autoClose || !inForeground || powerThrottled) return false;
+        return !isBackgroundDefenderTrigger(trigger);
+    }
+
+    /** Runs initial startup protection audit safely off the critical UI startup path (+20s). */
     public static void runStartupAutoHeal(final Context context) {
         if (context == null) return;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
@@ -426,9 +443,12 @@ public final class ColgramSecurityDefender {
         }
 
         // 9. Stale strictL3WhitelistDetected Probe & System-DPI LocalDnsProxy Liveness
+        // Never reset L3 cache or fire 25-45 SYN probes in background/idle; probe only on explicit foreground audits.
         boolean l3Detected = ColgramDpiBypass.isStrictL3WhitelistDetected();
         boolean l3Cleared = false;
-        if (l3Detected && autoClose && app != null && !ColgramPowerGuard.shouldThrottle(app)) {
+        if (app != null && shouldProbeL3InDefender(
+                l3Detected, autoClose, ColgramUiBridge.isAppInForeground(),
+                ColgramPowerGuard.shouldThrottle(app), trigger)) {
             try {
                 ColgramDpiBypass.resetL3WhitelistCache();
                 l3Detected = ColgramDpiBypass.probeStrictL3WhitelistStatus();
@@ -546,24 +566,18 @@ public final class ColgramSecurityDefender {
                 autoFixed++;
             }
         }
+        // Respect the user's alwaysBackgroundEnabled toggle: NEVER force-enable background mode.
+        // Treat alwaysBackgroundEnabled == false as an intentional eco/battery choice (STATUS_SEALED).
         boolean bgOn = ColgramConfig.isAlwaysBackgroundEnabled();
-        boolean fixedBg = false;
-        if (!bgOn && autoClose) {
-            ColgramConfig.setAlwaysBackgroundEnabled(true);
-            bgOn = true;
-            fixedBg = true;
-            if (app != null) {
-                if (ColgramUiBridge.isAppInForeground() || ColgramPowerGuard.isBatteryExemptionGranted(app)) {
-                    ColgramForegroundService.start(app);
-                }
-                ColgramBootJobService.schedule(app);
-            }
-            autoFixed++;
-        }
         int missingJobs = countMissingScheduledJobs(app);
         boolean fixedJobs = false;
         if (missingJobs > 0 && app != null && autoClose) {
-            ColgramBootJobService.schedule(app);
+            if (bgOn) {
+                ColgramBootJobService.schedule(app);
+            } else {
+                ColgramBootJobService.scheduleStorageOptimize(app);
+                ColgramBootJobService.scheduleDefenderHeal(app);
+            }
             int afterMissing = countMissingScheduledJobs(app);
             if (afterMissing < missingJobs) {
                 fixedJobs = true;
@@ -579,18 +593,18 @@ public final class ColgramSecurityDefender {
         String nativeNote = nativeSigReady ? "нативный обработчик активен" : "нативный обработчик не загружен на этом ABI";
         String fgNote = ColgramForegroundService.isServiceRunning() ? "активен" : "готов к запуску";
 
-        if (!crashGuardReady || !bgOn) {
+        if (!crashGuardReady) {
             findings.add(new ColgramSecurityPolicy.AuditFinding(
                     "background_watchdog", "Фоновый страж / CrashGuard",
-                    !crashGuardReady ? "CrashGuard не инициализирован" : "Фоновый страж 24/7 отключён",
-                    "CrashGuard=" + (crashGuardReady ? "ok" : "выкл") + ", фон 24/7=" + (bgOn ? "вкл" : "выкл")
+                    "CrashGuard не инициализирован",
+                    "CrashGuard=выкл, фон 24/7=" + (bgOn ? "вкл" : "эко-режим (выкл)")
                             + ", " + nativeNote + ".",
                     ColgramSecurityPolicy.STATUS_WARNING));
-        } else if (fixedCrashGuard || fixedBg || fixedJobs || redactedCount > 0) {
+        } else if (fixedCrashGuard || fixedJobs || redactedCount > 0) {
             findings.add(new ColgramSecurityPolicy.AuditFinding(
                     "background_watchdog", "Фоновый страж / CrashGuard",
-                    "Восстановлен фоновый страж и CrashGuard",
-                    "Сервис: " + fgNote + "; " + nativeNote
+                    "Восстановлен CrashGuard и системные задачи",
+                    (bgOn ? "Сервис: " + fgNote : "Эко-режим фона (выкл пользователем)") + "; " + nativeNote
                             + (fixedJobs ? "; перепланированы системные JobScheduler-задачи" : "")
                             + (redactedCount > 0 ? "; очищено логов от секретов: " + redactedCount : "") + ".",
                     ColgramSecurityPolicy.STATUS_AUTO_FIXED));
@@ -598,8 +612,14 @@ public final class ColgramSecurityDefender {
             findings.add(new ColgramSecurityPolicy.AuditFinding(
                     "background_watchdog", "Фоновый страж / CrashGuard",
                     "Отсутствуют фоновые задачи JobScheduler (" + missingJobs + ")",
-                    "Система сбросила часть периодических задач (8802/8803/8804); запустите авто-лечение.",
+                    "Система сбросила часть периодических задач; запустите авто-лечение.",
                     ColgramSecurityPolicy.STATUS_WARNING));
+        } else if (!bgOn) {
+            findings.add(new ColgramSecurityPolicy.AuditFinding(
+                    "background_watchdog", "Фоновый страж / CrashGuard",
+                    "Эко-режим фона активен (CrashGuard в норме)",
+                    "Фон 24/7 отключён пользователем для экономии батареи; " + nativeNote + ".",
+                    ColgramSecurityPolicy.STATUS_SEALED));
         } else {
             findings.add(new ColgramSecurityPolicy.AuditFinding(
                     "background_watchdog", "Фоновый страж / CrashGuard",
@@ -814,9 +834,11 @@ public final class ColgramSecurityDefender {
                         : (report.warningCount + report.needsUserActionCount > 0
                                 ? "требуют внимания: " + (report.warningCount + report.needsUserActionCount)
                                 : "утечек не обнаружено.")));
-        Log.i(TAG, "audit trigger=" + trigger + " allowFix=" + autoClose
-                + " score=" + report.scorePercent + "% fixedNow=" + autoFixed
-                + " warn=" + report.warningCount + " userAction=" + report.needsUserActionCount);
+        try {
+            Log.i(TAG, "audit trigger=" + trigger + " allowFix=" + autoClose
+                    + " score=" + report.scorePercent + "% fixedNow=" + autoFixed
+                    + " warn=" + report.warningCount + " userAction=" + report.needsUserActionCount);
+        } catch (Throwable ignored) {}
 
         int issuesFound = report.warningCount + report.needsUserActionCount;
         int issuesFixed = report.autoFixedNow;
@@ -978,7 +1000,10 @@ public final class ColgramSecurityDefender {
             JobScheduler js = (JobScheduler) app.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             if (js == null) return 0;
             int missing = 0;
-            if (js.getPendingJob(ColgramBootJobService.PROXY_REFRESH_JOB_ID) == null) missing++;
+            boolean needProxyJob = ColgramConfig.isAlwaysBackgroundEnabled()
+                    || ColgramConfig.isAutoProxyEnabled()
+                    || ColgramDpiBypass.isStrictL3WhitelistDetected();
+            if (needProxyJob && js.getPendingJob(ColgramBootJobService.PROXY_REFRESH_JOB_ID) == null) missing++;
             if (js.getPendingJob(ColgramBootJobService.STORAGE_OPTIMIZE_JOB_ID) == null) missing++;
             if (ColgramConfig.isDefenderEnabled()
                     && ColgramConfig.isDefenderBackgroundHealEnabled()

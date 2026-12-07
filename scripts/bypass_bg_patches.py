@@ -2376,8 +2376,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 4;
             maxDownloadRequestsBig = 4;
             maxDownloadRequestsAnimation = 4;""",
-        ],
-        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -2391,7 +2390,33 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 8;
             maxDownloadRequestsBig = 8;
             maxDownloadRequestsAnimation = 8;""",
-        "FileLoadOperation.java 64KB small/emoji/avatar chunks and 8/8/8 pipelined request depth",
+        ],
+        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        if (boost && !forceSmallChunk) {
+            if (colgramWifi) {
+                downloadChunkSize = isSmallOrThumbOrAvatar
+                        ? (totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64)
+                        : 1024 * 128;
+                downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;
+                maxDownloadRequests = 8;
+                maxDownloadRequestsBig = 8;
+                maxDownloadRequestsAnimation = 8;
+            } else {
+                downloadChunkSize = isSmallOrThumbOrAvatar
+                        ? (totalBytesCount > 64 * 1024 ? 1024 * 64 : 1024 * 32)
+                        : 1024 * 64;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;
+                maxDownloadRequestsBig = 4;
+                maxDownloadRequestsAnimation = 4;
+            }""",
+        "FileLoadOperation.java transport-tiered chunks and pipelined request depth (Wi-Fi 8/8/8+512KB, cellular 2/3/4+32/64/128KB)",
     )
     eol_patch_fn(
         file_load_op,
@@ -2416,32 +2441,116 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         file_load_op,
         [
+            """    private boolean isCdn;
+    private byte[] cdnIv;""",
+        ],
+        """    private static volatile long colgramCdnFailedUntilMs;
+    private static volatile int colgramCdnFailedNetType = -1;
+
+    private static boolean colgramIsCdnAllowed() {
+        long until = colgramCdnFailedUntilMs;
+        if (until <= 0L) {
+            return true;
+        }
+        int netType = ApplicationLoader.getAutodownloadNetworkType();
+        if (colgramCdnFailedNetType != netType) {
+            colgramCdnFailedUntilMs = 0L;
+            colgramCdnFailedNetType = -1;
+            return true;
+        }
+        return android.os.SystemClock.elapsedRealtime() >= until;
+    }
+
+    private static void colgramMarkCdnFailedOnCurrentNetwork() {
+        colgramCdnFailedNetType = ApplicationLoader.getAutodownloadNetworkType();
+        colgramCdnFailedUntilMs = android.os.SystemClock.elapsedRealtime() + 180_000L;
+    }
+
+    private boolean isCdn;
+    private byte[] cdnIv;""",
+        "FileLoadOperation.java per-network CDN DC 203 fallback-on-error tracker",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        file_load_op,
+        [
+            """                    req.cdn_supported = !org.colgram.core.ColgramDpiBypass.isBound();""",
             """                    req.cdn_supported = !(org.colgram.core.ColgramDpiBypass.isBound()
                             && org.colgram.core.ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork());""",
             """                    req.cdn_supported = true;""",
         ],
-        """                    req.cdn_supported = !org.colgram.core.ColgramDpiBypass.isBound();""",
-        "FileLoadOperation.java bypass CDN DC 203 when local DPI bypass bound",
+        """                    req.cdn_supported = colgramIsCdnAllowed();""",
+        "FileLoadOperation.java enable CDN DC 203 with fallback-on-error instead of unconditional disable",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         file_load_op,
-        """                    } else if (request instanceof TLRPC.TL_upload_getCdnFile) {
-                        if (error.text.equals("FILE_TOKEN_INVALID")) {""",
-        """                    } else if (request instanceof TLRPC.TL_upload_getCdnFile) {
+        [
+            """                    } else if (request instanceof TLRPC.TL_upload_getCdnFile) {
+                        if (error.text.equals("FILE_TOKEN_INVALID")) {
+                            isCdn = false;
+                            clearOperation(requestInfo, false, false);
+                            startDownloadRequest(connectionType);
+                            return;
+                        }
+                    }""",
+            """                    } else if (request instanceof TLRPC.TL_upload_getCdnFile) {
                         if (error.code < 0 || error.text.equals("FILE_TOKEN_INVALID")
                                 || error.text.equals("REQUEST_TOKEN_INVALID")
-                                || error.text.startsWith("CDN_")) {""",
-        "FileLoadOperation.java CDN getCdnFile fallback to origin DC",
+                                || error.text.startsWith("CDN_")) {
+                            isCdn = false;
+                            clearOperation(requestInfo, false, false);
+                            startDownloadRequest(connectionType);
+                            return;
+                        }
+                    }""",
+        ],
+        """                    } else if (request instanceof TLRPC.TL_upload_getCdnFile) {
+                        if (error.code < 0 || "FILE_TOKEN_INVALID".equals(error.text)
+                                || "REQUEST_TOKEN_INVALID".equals(error.text)
+                                || (error.text != null && error.text.startsWith("CDN_"))) {
+                            if (error.code < 0 || (error.text != null && error.text.startsWith("CDN_"))) {
+                                colgramMarkCdnFailedOnCurrentNetwork();
+                            }
+                            isCdn = false;
+                            clearOperation(requestInfo, false, false);
+                            startDownloadRequest(connectionType);
+                            return;
+                        }
+                    }""",
+        "FileLoadOperation.java CDN getCdnFile fallback to origin DC with network cooldown",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         file_load_op,
-        """                            } else if (error1 != null) {
-                                if (error1.text.equals("FILE_TOKEN_INVALID") || error1.text.equals("REQUEST_TOKEN_INVALID")) {""",
-        """                            } else if (error1 != null) {
+        [
+            """                            } else if (error1 != null) {
+                                if (error1.text.equals("FILE_TOKEN_INVALID") || error1.text.equals("REQUEST_TOKEN_INVALID")) {
+                                    isCdn = false;
+                                    clearOperation(requestInfo, false, false);
+                                    startDownloadRequest(connectionType);
+                                } else {""",
+            """                            } else if (error1 != null) {
                                 if (error1.code < 0 || error1.text.equals("FILE_TOKEN_INVALID")
                                         || error1.text.equals("REQUEST_TOKEN_INVALID")
-                                        || error1.text.startsWith("CDN_")) {""",
-        "FileLoadOperation.java CDN reupload fallback to origin DC",
+                                        || error1.text.startsWith("CDN_")) {
+                                    isCdn = false;
+                                    clearOperation(requestInfo, false, false);
+                                    startDownloadRequest(connectionType);
+                                } else {""",
+        ],
+        """                            } else if (error1 != null) {
+                                if (error1.code < 0 || "FILE_TOKEN_INVALID".equals(error1.text)
+                                        || "REQUEST_TOKEN_INVALID".equals(error1.text)
+                                        || (error1.text != null && error1.text.startsWith("CDN_"))) {
+                                    if (error1.code < 0 || (error1.text != null && error1.text.startsWith("CDN_"))) {
+                                        colgramMarkCdnFailedOnCurrentNetwork();
+                                    }
+                                    isCdn = false;
+                                    clearOperation(requestInfo, false, false);
+                                    startDownloadRequest(connectionType);
+                                } else {""",
+        "FileLoadOperation.java CDN reupload fallback to origin DC with network cooldown",
     )
 
     # 8. FileLoader.java: stop blanket priority = PRIORITY_HIGH and gate setForceRequest(true) on PRIORITY_VALUE_NORMAL_UP.
@@ -2481,7 +2590,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             if (cacheType != 10 && operation.isPreloadVideoOperation()) {
                 operation.setIsPreloadVideoOperation(false);
             }
-            if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX) {
+            if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_NORMAL_UP) {
                 operation.setForceRequest(true);
             }""",
             """        if (operation != null) {
@@ -2494,10 +2603,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             if (cacheType != 10 && operation.isPreloadVideoOperation()) {
                 operation.setIsPreloadVideoOperation(false);
             }
-            if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_NORMAL_UP) {
+            if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX) {
                 operation.setForceRequest(true);
             }""",
-        "FileLoader.java gate queued setForceRequest on PRIORITY_VALUE_NORMAL_UP",
+        "FileLoader.java gate queued setForceRequest strictly on PRIORITY_VALUE_MAX (avatars/emojis only)",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2505,7 +2614,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             """        loadOperationPaths.put(finalFileName, operation);
         operation.setPriority(priority);
-        if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX) {
+        if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_NORMAL_UP) {
             operation.setForceRequest(true);
         }
         if (stream == null) {""",
@@ -2515,17 +2624,22 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         ],
         """        loadOperationPaths.put(finalFileName, operation);
         operation.setPriority(priority);
-        if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_NORMAL_UP) {
+        if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX) {
             operation.setForceRequest(true);
         }
         if (stream == null) {""",
-        "FileLoader.java restore setForceRequest(true) on new PRIORITY_VALUE_NORMAL_UP ops",
+        "FileLoader.java gate new setForceRequest(true) strictly on PRIORITY_VALUE_MAX (avatars/emojis only)",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         file_loader,
-        "        if (operation.totalBytesCount > 20 * 1024 * 1024 || isStory) {",
-        "        if (operation.totalBytesCount > 2 * 1024 * 1024 || isStory) {",
-        "FileLoader.java split smallFilesQueue vs largeFilesQueue at 2MB for instant avatars",
+        [
+            "        if (operation.totalBytesCount > 2 * 1024 * 1024 || isStory) {",
+            "        if (operation.totalBytesCount > 20 * 1024 * 1024 || isStory) {",
+        ],
+        "        long colgramLargeQueueThreshold = ApplicationLoader.isConnectedToWiFi() ? (2L * 1024L * 1024L) : (20L * 1024L * 1024L);\n"
+        "        if (operation.totalBytesCount > colgramLargeQueueThreshold || isStory) {",
+        "FileLoader.java keep largeFilesQueue threshold at 20MB on cellular and 2MB on Wi-Fi",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2559,6 +2673,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         prio_queue,
         [
+            """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()
+                ? (type == TYPE_SMALL ? 0 : 8)
+                : 20;
+        workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);""",
             """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 8 : 20;
         workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);""",
             """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 1 : 20;
@@ -2566,23 +2684,28 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             """        workerQueue.postRunnable(checkOperationsRunnable, 20);""",
         ],
         """        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()
-                ? (type == TYPE_SMALL ? 0 : 8)
+                ? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)
                 : 20;
         workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);""",
-        "FileLoaderPriorityQueue.java zero checkDelayMs for boosted smallFilesQueue",
+        "FileLoaderPriorityQueue.java restore scroll-coalescing checkDelayMs (16ms cellular, 10ms Wi-Fi)",
     )
     _patch_eol_variants(
         eol_patch_fn,
         prio_queue,
         [
+            """            boolean colgramThrottleSmall = org.colgram.core.ColgramDpiBypass.isCellularNetwork()
+                    || org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
+            max = Math.max(max, type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16));""",
             "            max = Math.max(max, type == TYPE_LARGE ? 3 : 6);",
             "            max = Math.max(max, type == TYPE_LARGE ? 3 : 12);",
             "            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);",
         ],
-        """            boolean colgramThrottleSmall = org.colgram.core.ColgramDpiBypass.isCellularNetwork()
-                    || org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
-            max = Math.max(max, type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16));""",
-        "FileLoaderPriorityQueue.java raise boosted concurrent cap to 4/16 (12 on cellular/throttled)",
+        """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
+                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
+            max = Math.max(max, colgramWifiQueue
+                    ? (type == TYPE_LARGE ? 4 : 8)
+                    : (type == TYPE_LARGE ? 2 : 4));""",
+        "FileLoaderPriorityQueue.java transport-tiered concurrency (cellular 2/4, Wi-Fi 4/8)",
     )
 
     # 10. ImageLoader.java: cacheOutQueue/cacheThumbOutQueue threads (3/2) + dedicated Lottie queue.
@@ -2641,24 +2764,6 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 1);""",
             """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
-    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
-    private static final Object colgramLottiePrecacheLock = new Object();
-
-    private static RLottieDrawable colgramCreateRLottieDrawable(
-            File file, boolean compressed, int w, int h,
-            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
-            int fitzModifier, boolean isSingleChannel) {
-        String json = compressed ? decompressGzip(file) : null;
-        if (cacheOptions != null) {
-            synchronized (colgramLottiePrecacheLock) {
-                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
-            }
-        }
-        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
-    }""",
-        ],
-        """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
-    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
     private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 2);
     private static final Object[] colgramLottiePrecacheLocks = colgramCreatePrecacheLocks(8);
 
@@ -2689,7 +2794,90 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
         return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
     }""",
-        "ImageLoader.java queue thread count (3/2), 2-thread Lottie queue, and striped per-path precache locks",
+            """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
+    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
+    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
+    private static final Object colgramLottiePrecacheLock = new Object();
+
+    private static RLottieDrawable colgramCreateRLottieDrawable(
+            File file, boolean compressed, int w, int h,
+            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
+            int fitzModifier, boolean isSingleChannel) {
+        String json = compressed ? decompressGzip(file) : null;
+        if (cacheOptions != null) {
+            synchronized (colgramLottiePrecacheLock) {
+                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
+            }
+        }
+        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
+    }""",
+        ],
+        """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 2);
+    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 1);
+    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
+    private static final Object[] colgramLottiePrecacheLocks = colgramCreatePrecacheLocks(8);
+
+    private static Object[] colgramCreatePrecacheLocks(int count) {
+        Object[] locks = new Object[count];
+        for (int i = 0; i < count; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private static Object colgramLottiePrecacheLockFor(File file) {
+        if (file == null) return colgramLottiePrecacheLocks[0];
+        int h = file.getAbsolutePath().hashCode();
+        return colgramLottiePrecacheLocks[(h & 0x7fffffff) % colgramLottiePrecacheLocks.length];
+    }
+
+    private static RLottieDrawable colgramCreateRLottieDrawable(
+            File file, boolean compressed, int w, int h,
+            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
+            int fitzModifier, boolean isSingleChannel) {
+        String json = compressed ? decompressGzip(file) : null;
+        if (cacheOptions != null) {
+            final Object colgramLottiePrecacheLock = colgramLottiePrecacheLockFor(file);
+            synchronized (colgramLottiePrecacheLock) {
+                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
+            }
+        }
+        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
+    }""",
+        "ImageLoader.java cap decode threads (2/1/1 = 4 total) with striped per-path Lottie precache locks",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        image_loader,
+        [
+            "        while (currentHttpTasksCount < 12 && !httpTasks.isEmpty()) {",
+            "        while (currentHttpTasksCount < 4 && !httpTasks.isEmpty()) {",
+        ],
+        "        int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;\n"
+        "        while (currentHttpTasksCount < colgramHttpTaskCap && !httpTasks.isEmpty()) {",
+        "ImageLoader.java cap HTTP image tasks to 4 on cellular / 8 on Wi-Fi",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        image_loader,
+        [
+            "        while (currentArtworkTasksCount < 12 && !artworkTasks.isEmpty()) {",
+            "        while (currentArtworkTasksCount < 4 && !artworkTasks.isEmpty()) {",
+        ],
+        "        int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;\n"
+        "        while (currentArtworkTasksCount < colgramArtworkTaskCap && !artworkTasks.isEmpty()) {",
+        "ImageLoader.java cap HTTP artwork tasks to 4 on cellular / 6 on Wi-Fi",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        image_loader,
+        [
+            "            while (currentHttpFileLoadTasksCount < 6 && !httpFileLoadTasks.isEmpty()) {",
+            "            while (currentHttpFileLoadTasksCount < 2 && !httpFileLoadTasks.isEmpty()) {",
+        ],
+        "            int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 4 : 2;\n"
+        "            while (currentHttpFileLoadTasksCount < colgramHttpFileTaskCap && !httpFileLoadTasks.isEmpty()) {",
+        "ImageLoader.java cap HTTP file load tasks to 2 on cellular / 4 on Wi-Fi",
     )
     eol_patch_fn(
         image_loader,
@@ -3118,8 +3306,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 }
             })));
         }""",
-        ],
-        """        private void processDatabaseResult(ArrayList<Object> documents, HashSet<Long> loadFromServerIds) {
+            """        private void processDatabaseResult(ArrayList<Object> documents, HashSet<Long> loadFromServerIds) {
             if (Thread.currentThread() == Looper.getMainLooper().getThread()) {
                 processDocumentsAndLoadMore(documents, loadFromServerIds);
             } else {
@@ -3203,7 +3390,92 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 }
             }));
         }""",
-        "AnimatedEmojiDrawable.java remove doOnIdle delay, stagger >100 chunks 50ms, and add bounded retry",
+        ],
+        """        private void processDatabaseResult(ArrayList<Object> documents, HashSet<Long> loadFromServerIds) {
+            if (Thread.currentThread() == Looper.getMainLooper().getThread()) {
+                processDocumentsAndLoadMore(documents, loadFromServerIds);
+            } else {
+                NotificationCenter.getInstance(currentAccount).doOnIdle(() -> AndroidUtilities.runOnUIThread(() -> processDocumentsAndLoadMore(documents, loadFromServerIds)));
+            }
+        }
+
+        private void loadFromServer(ArrayList<Long> loadFromServerIds) {
+            if (loadFromServerIds.isEmpty()) {
+                return;
+            }
+            if (loadFromServerIds.size() > 100) {
+                for (int start = 0; start < loadFromServerIds.size(); start += 100) {
+                    int end = Math.min(loadFromServerIds.size(), start + 100);
+                    final ArrayList<Long> chunk = new ArrayList<>(loadFromServerIds.subList(start, end));
+                    if (start == 0) {
+                        loadFromServer(chunk);
+                    } else {
+                        AndroidUtilities.runOnUIThread(() -> loadFromServer(chunk), (start / 100L) * 50L);
+                    }
+                }
+                return;
+            }
+            TLRPC.User colgramSelf = org.telegram.messenger.UserConfig.getInstance(currentAccount).getCurrentUser();
+            if (colgramSelf != null && colgramSelf.bot) {
+                org.colgram.core.ColgramBotSync.fetchCustomEmojiForBot(
+                        org.telegram.messenger.ApplicationLoader.applicationContext,
+                        currentAccount,
+                        new ArrayList<>(loadFromServerIds),
+                        objects -> NotificationCenter.getInstance(currentAccount).doOnIdle(() -> AndroidUtilities.runOnUIThread(() -> {
+                            if (objects != null && !objects.isEmpty()) {
+                                ArrayList<Long> loadedIds = new ArrayList<>();
+                                for (int i = 0; i < objects.size(); i++) {
+                                    if (objects.get(i) instanceof TLRPC.Document) {
+                                        loadedIds.add(((TLRPC.Document) objects.get(i)).id);
+                                    }
+                                }
+                                colgramClearSuccessIds(loadedIds);
+                                putToStorage(objects);
+                                processDocuments(objects);
+                            } else {
+                                colgramScheduleRetryOrClear(loadFromServerIds);
+                            }
+                        })));
+                return;
+            }
+            final TLRPC.TL_messages_getCustomEmojiDocuments req = new TLRPC.TL_messages_getCustomEmojiDocuments();
+            req.document_id = loadFromServerIds;
+            ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> NotificationCenter.getInstance(currentAccount).doOnIdle(() -> AndroidUtilities.runOnUIThread(() -> {
+                HashSet<Long> loadedFromServer = new HashSet<>(loadFromServerIds);
+                if (res instanceof Vector) {
+                    ArrayList<Object> objects = ((Vector) res).objects;
+                    ArrayList<Long> succeededIds = new ArrayList<>();
+                    for (int i = 0; i < objects.size(); i++) {
+                        if (objects.get(i) instanceof TLRPC.Document) {
+                            TLRPC.Document document = (TLRPC.Document) objects.get(i);
+                            loadedFromServer.remove(document.id);
+                            succeededIds.add(document.id);
+                        }
+                    }
+                    colgramClearSuccessIds(succeededIds);
+                    putToStorage(objects);
+                    processDocuments(objects);
+
+                    if (!loadedFromServer.isEmpty() && loadedFromServer.size() < loadFromServerIds.size()) {
+                        loadFromServer(new ArrayList<>(loadedFromServer));
+                    } else if (!loadedFromServer.isEmpty() && loadingDocuments != null) {
+                        for (Long missingId : loadedFromServer) {
+                            loadingDocuments.remove(missingId);
+                        }
+                    }
+                } else {
+                    boolean nonTransient = err != null && "BOT_METHOD_INVALID".equals(err.text);
+                    if (!nonTransient) {
+                        colgramScheduleRetryOrClear(loadFromServerIds);
+                    } else if (loadingDocuments != null) {
+                        for (int i = 0; i < loadFromServerIds.size(); i++) {
+                            loadingDocuments.remove(loadFromServerIds.get(i));
+                        }
+                    }
+                }
+            })));
+        }""",
+        "AnimatedEmojiDrawable.java restore doOnIdle wrapping, stagger >100 chunks 50ms, and keep bounded retry",
     )
     _patch_eol_variants(
         eol_patch_fn,

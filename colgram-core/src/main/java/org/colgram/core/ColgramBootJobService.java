@@ -28,10 +28,10 @@ public class ColgramBootJobService extends JobService {
     static final int PROXY_REFRESH_JOB_ID = 8802;
     static final int STORAGE_OPTIMIZE_JOB_ID = 8803;
     static final int DEFENDER_HEAL_JOB_ID = 8804;
-    static final long PROXY_REFRESH_INTERVAL_MS = 15L * 60L * 1000L;
+    static final long PROXY_REFRESH_INTERVAL_MS = 60L * 60L * 1000L;
     static final long STORAGE_OPTIMIZE_INTERVAL_MS = 6L * 60L * 60L * 1000L;
-    static final long DEFENDER_HEAL_INTERVAL_MS = 6L * 60L * 60L * 1000L;
-    private static final long BG_DEFENDER_COOLDOWN_MS = 30L * 60L * 1000L;
+    static final long DEFENDER_HEAL_INTERVAL_MS = 24L * 60L * 60L * 1000L;
+    private static final long BG_DEFENDER_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
 
     private static volatile long lastBgDefenderRunMs = 0L;
 
@@ -71,7 +71,7 @@ public class ColgramBootJobService extends JobService {
         }
     }
 
-    /** Register a battery-safe 6-hour periodic Defender self-heal job (honors opt-out toggle). */
+    /** Register a battery-safe 24-hour idle periodic Defender self-heal job (honors opt-out toggle). */
     public static void scheduleDefenderHeal(Context context) {
         if (context == null) return;
         try {
@@ -82,25 +82,30 @@ public class ColgramBootJobService extends JobService {
                 js.cancel(DEFENDER_HEAL_JOB_ID);
                 return;
             }
-            if (android.os.Build.VERSION.SDK_INT >= 24 && js.getPendingJob(DEFENDER_HEAL_JOB_ID) != null) {
-                return;
+            if (android.os.Build.VERSION.SDK_INT >= 24) {
+                JobInfo existing = js.getPendingJob(DEFENDER_HEAL_JOB_ID);
+                if (existing != null && existing.getIntervalMillis() == DEFENDER_HEAL_INTERVAL_MS
+                        && existing.isRequireDeviceIdle()) {
+                    return;
+                }
             }
             JobInfo.Builder builder = new JobInfo.Builder(DEFENDER_HEAL_JOB_ID,
                     new ComponentName(context.getPackageName(), ColgramBootJobService.class.getName()))
                     .setPeriodic(DEFENDER_HEAL_INTERVAL_MS)
+                    .setRequiresDeviceIdle(true)
                     .setPersisted(true);
             if (android.os.Build.VERSION.SDK_INT >= 26) {
                 builder.setRequiresBatteryNotLow(true);
             }
             int result = js.schedule(builder.build());
-            Log.i(TAG, "persistent defender self-heal job scheduled (6h): "
+            Log.i(TAG, "persistent defender self-heal job scheduled (24h idle): "
                     + (result == JobScheduler.RESULT_SUCCESS ? "ok" : "REJECTED"));
         } catch (Throwable t) {
             Log.w(TAG, "could not schedule defender self-heal job: " + t.getMessage());
         }
     }
 
-    /** Register a persistent 6-hour background storage cap / deduplication / compression job. */
+    /** Register a persistent 6-hour idle/charging-aware background storage cap / deduplication / compression job. */
     public static void scheduleStorageOptimize(Context context) {
         if (context == null) return;
         try {
@@ -111,42 +116,72 @@ public class ColgramBootJobService extends JobService {
             JobInfo existing = android.os.Build.VERSION.SDK_INT >= 24
                     ? js.getPendingJob(STORAGE_OPTIMIZE_JOB_ID)
                     : null;
-            if (existing != null && existing.isRequireCharging() == !capEnabled) {
+            boolean wantIdle = capEnabled;
+            boolean wantCharging = !capEnabled;
+            if (existing != null
+                    && existing.isRequireCharging() == wantCharging
+                    && existing.isRequireDeviceIdle() == wantIdle) {
                 return;
             }
             JobInfo.Builder builder = new JobInfo.Builder(STORAGE_OPTIMIZE_JOB_ID,
                     new ComponentName(context.getPackageName(), ColgramBootJobService.class.getName()))
                     .setPeriodic(STORAGE_OPTIMIZE_INTERVAL_MS)
                     .setPersisted(true);
-            // When hard 1 GB cap is active, never deadlock behind charger-only gate.
-            if (!capEnabled) {
+            if (wantCharging) {
                 builder.setRequiresCharging(true);
+            } else {
+                // Idle + battery-not-low prevents storage sweeps from waking an active phone on battery.
+                builder.setRequiresDeviceIdle(true);
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                builder.setRequiresBatteryNotLow(true);
             }
             int result = js.schedule(builder.build());
-            Log.i(TAG, "persistent storage optimizer job scheduled (6h, cap=" + capEnabled + "): "
+            Log.i(TAG, "persistent storage optimizer job scheduled (6h, cap=" + capEnabled + ", idle=" + wantIdle + "): "
                     + (result == JobScheduler.RESULT_SUCCESS ? "ok" : "REJECTED"));
         } catch (Throwable t) {
             Log.w(TAG, "could not schedule persistent storage optimizer: " + t.getMessage());
         }
     }
 
-    /** Register a persistent network-constrained refresh even when the app process is stopped. */
+    static boolean shouldAllowMeteredProxyRefreshJob(boolean autoProxyEnabled, boolean strictL3, boolean hasBots) {
+        return autoProxyEnabled || strictL3 || hasBots;
+    }
+
+    /** Register a >=60m proxy refresh job; skips metered LTE unless autoProxyEnabled || strictL3 || hasBots. */
     public static void scheduleProxyRefresh(Context context) {
         if (context == null) return;
         try {
+            ColgramConfig.init(context);
             JobScheduler js = (JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             if (js == null) return;
-            if (android.os.Build.VERSION.SDK_INT >= 24 && js.getPendingJob(PROXY_REFRESH_JOB_ID) != null) {
+            boolean allowMetered = shouldAllowMeteredProxyRefreshJob(
+                    ColgramConfig.isAutoProxyEnabled(),
+                    ColgramDpiBypass.isStrictL3WhitelistDetected(),
+                    ColgramForegroundService.hasConfiguredBotTokens(context));
+            if (!allowMetered && !ColgramConfig.isAlwaysBackgroundEnabled()) {
+                js.cancel(PROXY_REFRESH_JOB_ID);
                 return;
             }
-            JobInfo job = new JobInfo.Builder(PROXY_REFRESH_JOB_ID,
+            int requiredNet = allowMetered ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_UNMETERED;
+            if (android.os.Build.VERSION.SDK_INT >= 24) {
+                JobInfo existing = js.getPendingJob(PROXY_REFRESH_JOB_ID);
+                if (existing != null
+                        && existing.getIntervalMillis() == PROXY_REFRESH_INTERVAL_MS
+                        && existing.getNetworkType() == requiredNet) {
+                    return;
+                }
+            }
+            JobInfo.Builder builder = new JobInfo.Builder(PROXY_REFRESH_JOB_ID,
                     new ComponentName(context.getPackageName(), ColgramBootJobService.class.getName()))
                     .setPeriodic(PROXY_REFRESH_INTERVAL_MS)
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setPersisted(true)
-                    .build();
-            int result = js.schedule(job);
-            Log.i(TAG, "persistent proxy refresh scheduled (15m minimum): "
+                    .setRequiredNetworkType(requiredNet)
+                    .setPersisted(true);
+            if (android.os.Build.VERSION.SDK_INT >= 26 && !allowMetered) {
+                builder.setRequiresBatteryNotLow(true);
+            }
+            int result = js.schedule(builder.build());
+            Log.i(TAG, "persistent proxy refresh scheduled (60m, metered=" + allowMetered + "): "
                     + (result == JobScheduler.RESULT_SUCCESS ? "ok" : "REJECTED"));
         } catch (Throwable t) {
             Log.w(TAG, "could not schedule persistent proxy refresh: " + t.getMessage());
@@ -224,18 +259,25 @@ public class ColgramBootJobService extends JobService {
                     boolean throttled = ColgramPowerGuard.shouldThrottle(app);
                     boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
                     boolean hasBots = ColgramForegroundService.hasConfiguredBotTokens();
+                    boolean cellularNow = ColgramDpiBypass.isCellularNetwork();
+                    boolean autoProxy = ColgramConfig.isAutoProxyEnabled();
+                    boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected();
+                    boolean inForeground = ColgramUiBridge.isAppInForeground();
                     boolean suppressBgCellularCatalog = shouldSuppressBackgroundCellularCatalog(
-                            ColgramUiBridge.isAppInForeground(),
-                            ColgramDpiBypass.isCellularNetwork(),
+                            inForeground,
+                            cellularNow,
                             localHealthy,
                             telegramConnected,
-                            ColgramConfig.isAutoProxyEnabled());
+                            autoProxy);
+                    // On metered cellular in background, skip catalog refresh completely unless autoProxy || strictL3.
+                    boolean skipMeteredCatalog = !inForeground && cellularNow && !autoProxy && !strictL3;
                     boolean needCatalogDiscovery = ColgramProxyManager.catalogDiscoveryNeeded()
                             && !throttled
-                            && !suppressBgCellularCatalog;
+                            && !suppressBgCellularCatalog
+                            && !skipMeteredCatalog;
                     boolean recentRx = ColgramDpiBypass.hasRecentRxWithin(180_000L);
                     boolean canSkipInBackground = shouldSkipBackgroundJob(
-                            ColgramUiBridge.isAppInForeground(),
+                            inForeground,
                             hasBots,
                             alwaysBg,
                             localHealthy,
@@ -245,13 +287,18 @@ public class ColgramBootJobService extends JobService {
                             screenInteractive,
                             recentRx);
                     if (canSkipInBackground) {
-                        maybeRunBackgroundDefenderHeal(app, "periodic-idle-bg");
                         return;
                     }
                     if (!telegramConnected && alwaysBg && !throttled) {
                         ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
                         ColgramForegroundService.kickActiveHumanAccounts(false, false);
                         ColgramProxyManager.tgnetSoftResume("boot-job-bg-recovery");
+                    }
+                    if (skipMeteredCatalog) {
+                        if (hasBots && alwaysBg) {
+                            ColgramBotSync.ensureAllAccountsSynced(app, "periodic-job");
+                        }
+                        return;
                     }
                     Log.i(TAG, "persistent proxy refresh job running");
                     asyncCallbackOwned = true;
@@ -266,12 +313,8 @@ public class ColgramBootJobService extends JobService {
                                     ColgramBotSync.ensureAllAccountsSynced(app, "periodic-job");
                                 }
                             }
-                            if (ColgramConfig.isDefenderEnabled()) {
-                                if (ColgramUiBridge.isAppInForeground()) {
-                                    ColgramSecurityDefender.runFullAuditAndHeal(app, "periodic-job");
-                                } else {
-                                    maybeRunBackgroundDefenderHeal(app, "periodic-bg");
-                                }
+                            if (ColgramConfig.isDefenderEnabled() && ColgramUiBridge.isAppInForeground()) {
+                                ColgramSecurityDefender.runFullAuditAndHeal(app, "periodic-job");
                             }
                             ColgramUnlimitedMemory.trimTransientMemoryIfNeeded(app);
                         } catch (Throwable ignored) {

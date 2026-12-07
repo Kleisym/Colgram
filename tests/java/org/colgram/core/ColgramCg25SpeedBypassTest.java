@@ -177,12 +177,14 @@ public final class ColgramCg25SpeedBypassTest {
         }
         ColgramTelegramWsBridge.setCellularNetwork(true);
         ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.TRUE);
-        for (int dc : new int[]{2, 4}) {
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1,
-                    "Cellular control effectivePrewarmCapFor(" + dc + ",false) == 1");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, true) == 2,
-                    "Cellular foreground media effectivePrewarmCapFor(" + dc + ",true) == 2");
-        }
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1,
+                "Cellular control effectivePrewarmCapFor(2,false) == 1");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
+                "Cellular foreground media effectivePrewarmCapFor(2,true) == 1 (CG30 lean {2,-2} x 1 cap)");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 0,
+                "Cellular DC4 control effectivePrewarmCapFor(4,false) == 0 (CG30 lean {2,-2} cap)");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0,
+                "Cellular DC4 media effectivePrewarmCapFor(4,true) == 0 (CG30 lean {2,-2} cap)");
         ColgramTelegramWsBridge.setForegroundOverrideForTest(null);
         ColgramTelegramWsBridge.setCellularNetwork(false);
 
@@ -241,8 +243,8 @@ public final class ColgramCg25SpeedBypassTest {
 
     private static void testWave2ActiveCellularKeepaliveAndWidenedConnectBackoff() throws Exception {
         int[] ka = ColgramDpiBypass.activeKeepaliveParamsForTest();
-        check(Arrays.equals(ka, new int[]{28, 5, 4, 35_000}),
-                "Active foreground keepalive must use resilient CG29 thresholds: (28, 5, 4, 35_000)");
+        check(Arrays.equals(ka, new int[]{45, 10, 4, 35_000}),
+                "Active foreground keepalive must use resilient CG30 thresholds: (45, 10, 4, 35_000)");
 
         Field cfField = ColgramDpiBypass.class.getDeclaredField("connectFailures");
         cfField.setAccessible(true);

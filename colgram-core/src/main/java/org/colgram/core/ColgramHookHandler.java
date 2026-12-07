@@ -36,6 +36,11 @@ public class ColgramHookHandler {
             android.util.Log.w("ColgramHookHandler", "ColgramConfig init failed", t);
         }
         try {
+            ColgramNotificationPrefs.init(appContext);
+        } catch (Throwable t) {
+            android.util.Log.w("ColgramHookHandler", "ColgramNotificationPrefs init failed", t);
+        }
+        try {
             ColgramShieldConfig.init(appContext);
         } catch (Throwable t) {
             android.util.Log.w("ColgramHookHandler", "ColgramShieldConfig init failed", t);
@@ -601,12 +606,25 @@ public class ColgramHookHandler {
      * notification-style toast with the dialog it came from. Outgoing messages are skipped:
      * the point is to catch other people talking about the things you watch for.
      */
+    static boolean shouldDispatchKeywordAlert(int account, long selfUserId, String text, boolean isOut) {
+        if (isOut || !ColgramConfig.isKeywordAlertsEnabled()) return false;
+        int acct = resolveAccountOrSelected(account);
+        if (!ColgramNotificationPrefs.shouldAllowAccountNotifications(acct, resolveSelectedAccount(), selfUserId)) {
+            return false;
+        }
+        return ColgramConfig.keywordAlertMatches(text);
+    }
+
     private static void colgramKeywordAlerts(int account, long dialogId, String text, boolean isOut) {
         if (isOut || !ColgramConfig.isKeywordAlertsEnabled()) return;
+        final int acct = resolveAccountOrSelected(account);
+        final long selfUserId = resolveSelfUserId(acct);
+        if (!ColgramNotificationPrefs.shouldAllowAccountNotifications(acct, resolveSelectedAccount(), selfUserId)) {
+            return;
+        }
         if (!ColgramConfig.keywordAlertMatches(text)) return;
         final String message = text == null ? "" : text;
         final long dialog = dialogId;
-        final int acct = account >= 0 ? account : resolveSelectedAccount();
         hookIoExecutor.execute(() -> {
             String title = "🔔 Ключевое слово";
             String who = Long.toString(dialog);

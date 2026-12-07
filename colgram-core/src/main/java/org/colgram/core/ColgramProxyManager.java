@@ -306,6 +306,10 @@ public class ColgramProxyManager {
     private static volatile Method tgNcGetGlobalInstance;
     private static volatile Field tgNcProxyChangedId;
     private static volatile Method tgNcPostNotificationName;
+    private static volatile Method tgMcGetInstance;
+    private static volatile Method tgMcGetDifference;
+    private static volatile Field tgUtilitiesStageQueue;
+    private static volatile Method tgStageQueuePostRunnable;
 
     private static void ensureTgReflection() {
         if (tgReflectInitDone) return;
@@ -345,6 +349,20 @@ public class ColgramProxyManager {
                 try { tgNcProxyChangedId = nc.getDeclaredField("proxySettingsChanged"); tgNcProxyChangedId.setAccessible(true); } catch (Throwable ignored) {}
                 try { tgNcPostNotificationName = nc.getDeclaredMethod("postNotificationName", int.class, Object[].class); tgNcPostNotificationName.setAccessible(true); } catch (Throwable ignored) {}
             } catch (Throwable ignored) {}
+            try {
+                Class<?> mc = Class.forName("org.telegram.messenger.MessagesController");
+                try { tgMcGetInstance = mc.getMethod("getInstance", int.class); } catch (Throwable ignored) {}
+                try { tgMcGetDifference = mc.getMethod("getDifference"); } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+            try {
+                Class<?> util = Class.forName("org.telegram.messenger.Utilities");
+                Field sqField = util.getField("stageQueue");
+                Object sq = sqField.get(null);
+                if (sq != null) {
+                    tgStageQueuePostRunnable = sq.getClass().getMethod("postRunnable", Runnable.class);
+                    tgUtilitiesStageQueue = sqField;
+                }
+            } catch (Throwable ignored) {}
             tgReflectInitDone = true;
         }
     }
@@ -377,6 +395,14 @@ public class ColgramProxyManager {
     private static volatile long lastCapInvalidateAtMs = 0L;
     private static volatile long lastLinkInvalidateAtMs = 0L;
     private static volatile long mainDcStallSinceMs = 0L;
+    static final long UPDATING_SOFT_RECOVERY_MS = 40_000L;
+    static final long UPDATING_HARD_STALL_MS = 75_000L;
+    static final int UPDATING_WATCHDOG_NONE = 0;
+    static final int UPDATING_WATCHDOG_SOFT_RECOVER = 1;
+    static final int UPDATING_WATCHDOG_HARD_REFRESH = 2;
+    private static volatile long tgUpdatingSinceElapsedMs = 0L;
+    private static volatile boolean tgUpdatingSoftRecovered = false;
+    static final long COLD_START_SWEEP_GRACE_MS = 8_000L;
     private static volatile boolean localWatchScheduledForForeground = false;
     private static volatile boolean localWatchScheduledForScreenOn = true;
     private static final int TRANSPORT_NONE = 0;
@@ -442,6 +468,15 @@ public class ColgramProxyManager {
     private static final java.util.concurrent.atomic.AtomicLong networkProbeEpoch =
             new java.util.concurrent.atomic.AtomicLong();
     private static volatile long lastSourceFetchAt;
+    private static volatile long lastSourceFetchAttemptAt = 0L;
+    private static volatile int consecutiveEmptySourceFetches = 0;
+    static final long[] CELLULAR_EMPTY_SOURCE_BACKOFF_MS = {
+        2L * 60_000L,
+        5L * 60_000L,
+        15L * 60_000L,
+        30L * 60_000L
+    };
+    static final long WIFI_EMPTY_SOURCE_BACKOFF_MS = 2L * 60_000L;
     private static volatile int sourceRound;
     private static volatile SourceBatch lastSourceBatch;
     private static final AtomicBoolean harvestingRelays = new AtomicBoolean(false);
@@ -593,6 +628,22 @@ public class ColgramProxyManager {
     private static java.util.concurrent.ScheduledFuture<?> watchdogTask;
     private static java.util.concurrent.ScheduledFuture<?> feedRefreshTask;
 
+    private static ProxyItem loadStartupSavedProxy(Context ctx) {
+        if (ctx == null) return null;
+        try {
+            SharedPreferences startupPrefs = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
+            if (startupPrefs.getBoolean("proxy_enabled", false) && !startupPrefs.getBoolean("proxy_auto_applied", false)) {
+                return findSavedProxy(startupPrefs);
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static boolean hasExternalSavedStartupProxy(ProxyItem saved) {
+        return !ColgramConfig.isWarpEnabled() && !isUserProxyDisabled()
+                && saved != null && !isInternalLoopbackEndpoint(saved);
+    }
+
     /**
      * Main entry point — called from ColgramHookHandler.init() on app startup.
      */
@@ -603,14 +654,29 @@ public class ColgramProxyManager {
         // Handed to the MASQUE client so its availability probe can answer from the package without
         // loading the library into this process - see ColgramMasqueNative.isAvailableForProbe().
         ColgramMasqueNative.setProbeContext(appContext);
+        // Bind 127.0.0.1:9876 synchronously (<2ms loopback ServerSocket bind) and resolve any saved
+        // external proxy BEFORE ConnectionsManager.init() so tgnet never dials blocked direct DC IPs
+        // or tears down sessions twice on cold start.
+        try { ColgramDpiBypass.setAppContext(appContext); } catch (Throwable t) { Log.e(TAG, "DPI setAppContext failed", t); }
+        try { ColgramDpiBypass.startImmediately(); } catch (Throwable t) { Log.e(TAG, "Sync DPI startImmediately failed", t); }
+        ProxyItem savedAtBoot = loadStartupSavedProxy(appContext);
+        startupSavedProxy = savedAtBoot;
+        if (!hasExternalSavedStartupProxy(savedAtBoot) && !ColgramConfig.isWarpEnabled() && ColgramDpiBypass.isBound()) {
+            try { ensureLocalBaseRoute(appContext); } catch (Throwable t) { Log.e(TAG, "Sync ensureLocalBaseRoute failed", t); }
+        }
         scheduleBackgroundProxyCheck(PROXY_START_DELAY_MS);
         executor.execute(() -> {
             try { ColgramDpiBypass.setAppContext(appContext); } catch (Throwable t) { Log.e(TAG, "DPI setAppContext failed", t); }
             try { registerNetworkCallback(appContext); } catch (Throwable t) { Log.e(TAG, "registerNetworkCallback failed", t); }
             try { ColgramTelegramDcAddresses.init(appContext); } catch (Throwable t) { Log.e(TAG, "DcAddresses init failed", t); }
             try {
-                ColgramDpiBypass.startImmediately();
-                if (ColgramDpiBypass.awaitReady(500L)) {
+                if (!ColgramDpiBypass.isBound()) {
+                    ColgramDpiBypass.startImmediately();
+                }
+                if (ColgramDpiBypass.awaitReady(500L)
+                        && !hasExternalSavedStartupProxy(startupSavedProxy)
+                        && !ColgramConfig.isWarpEnabled()
+                        && currentActiveProxy == null) {
                     if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(appContext));
                     else ensureLocalBaseRoute(appContext);
                 }
@@ -620,9 +686,8 @@ public class ColgramProxyManager {
             try { ColgramDohResolver.prefetchCriticalHosts(); } catch (Throwable ignored) {}
             try { ColgramTelegramWsBridge.warmUp(); } catch (Throwable ignored) {}
             try {
-                SharedPreferences startupPrefs = appContext.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
-                if (startupPrefs.getBoolean("proxy_enabled", false) && !startupPrefs.getBoolean("proxy_auto_applied", false)) {
-                    startupSavedProxy = findSavedProxy(startupPrefs);
+                if (startupSavedProxy == null) {
+                    startupSavedProxy = loadStartupSavedProxy(appContext);
                 }
             } catch (Throwable ignored) {}
             try { ColgramBootJobService.scheduleProxyRefresh(appContext); } catch (Throwable ignored) {}
@@ -1309,6 +1374,9 @@ public class ColgramProxyManager {
         final boolean connected = !networkSwitched && isTelegramConnected();
         if (manual || networkSwitched) {
             lastCatalogCycleFinishedAtMs = 0L;
+            lastCatalogCycleCooldownMs = 0L;
+            lastSourceFetchAttemptAt = 0L;
+            consecutiveEmptySourceFetches = 0;
         }
         if (mainHandler != null) {
             mainHandler.post(() -> {
@@ -1401,12 +1469,38 @@ public class ColgramProxyManager {
     /** Fast settle window before checking persisted built-in proxy config on startup. */
     private static final long STARTUP_ACTIVATION_DELAY_MS = 150L;
 
+    static boolean shouldDeferColdStartSweep(boolean telegramConnected, long processStartMs, long nowMs) {
+        if (telegramConnected) return false;
+        return processStartMs > 0L && nowMs >= processStartMs
+                && (nowMs - processStartMs) < COLD_START_SWEEP_GRACE_MS;
+    }
+
+    private static void runOrDeferColdStartCatalogWork() {
+        long now = safeClockMs();
+        if (shouldDeferColdStartSweep(isTelegramConnected(), processActivationAtElapsedMs, now)) {
+            long waitMs = Math.max(1_000L, COLD_START_SWEEP_GRACE_MS - (now - processActivationAtElapsedMs));
+            scheduler.schedule(ColgramProxyManager::runOrDeferColdStartCatalogWork, waitMs, TimeUnit.MILLISECONDS);
+            return;
+        }
+        if (ColgramConfig.isBuiltinProxyEnabled()
+                && !isBackgroundCellularCatalogSuppressed()
+                && (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false))) {
+            sweepFast(null);
+        }
+        if (ColgramDpiBypass.isCellularNetwork() && !ColgramConfig.isWarpEnabled()) {
+            if (!ColgramConfig.isBuiltinProxyEnabled()) {
+                initVerifiedPool();
+            }
+            if (!isBackgroundCellularCatalogSuppressed()
+                    && (ColgramDpiBypass.isStrictL3WhitelistDetected() || ColgramConfig.isAutoProxyEnabled())) {
+                executor.execute(ColgramProxyManager::fastProbeCachedRelaysForL3);
+            }
+        }
+    }
+
     private static void activateBuiltinProxyNow(long startupEpoch) {
         if (startupSavedProxy == null && appContext != null) {
-            SharedPreferences startupPrefs = appContext.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
-            if (startupPrefs.getBoolean("proxy_enabled", false) && !startupPrefs.getBoolean("proxy_auto_applied", false)) {
-                startupSavedProxy = findSavedProxy(startupPrefs);
-            }
+            startupSavedProxy = loadStartupSavedProxy(appContext);
         }
         ColgramDpiBypass.startImmediately();
         mainHandler.post(() -> ColgramRouteEpoch.runIfCurrent(startupEpoch, () -> {
@@ -1419,16 +1513,11 @@ public class ColgramProxyManager {
         if (ColgramConfig.isBuiltinProxyEnabled()) {
             initVerifiedPool();
             populateSharedConfigProxies();
-            sweepFast(null);
         }
-        if (ColgramDpiBypass.isCellularNetwork() && !ColgramConfig.isWarpEnabled()) {
-            if (!ColgramConfig.isBuiltinProxyEnabled()) {
-                initVerifiedPool();
-            }
-            if (!isBackgroundCellularCatalogSuppressed()) {
-                executor.execute(ColgramProxyManager::fastProbeCachedRelaysForL3);
-            }
-        }
+        // Defer cold-start sweepFast(null) and fastProbeCachedRelaysForL3() until Telegram connects
+        // OR >= 8s cold-start grace elapses so 127.0.0.1:9876 stays 100% dedicated to Main-DC connect
+        // and updates.getDifference().
+        runOrDeferColdStartCatalogWork();
 
         // Optional source discovery waits until the first screen and cached route are ready, and skips
         // scraping/probing altogether once direct Layer-1 bypass or an active route is connected.
@@ -1495,14 +1584,34 @@ public class ColgramProxyManager {
         }
     }
 
+    static boolean shouldRunPeriodicSweep(boolean inForeground,
+                                          boolean throttled,
+                                          boolean localDpiBound,
+                                          boolean telegramConnected,
+                                          boolean proxyScreenVisible,
+                                          boolean autoProxyEnabled,
+                                          boolean strictL3) {
+        if (!inForeground || throttled) return false;
+        if (localDpiBound && telegramConnected && !proxyScreenVisible && !autoProxyEnabled && !strictL3) {
+            return false;
+        }
+        return true;
+    }
+
     private static void ensurePeriodicSchedulersRunning() {
         if (!ColgramUiBridge.isAppInForeground()) return;
         synchronized (periodicTasksLock) {
             if (poolSweepTask == null || poolSweepTask.isCancelled() || poolSweepTask.isDone()) {
                 poolSweepTask = scheduler.scheduleWithFixedDelay(() -> {
                     try {
-                        if (!ColgramUiBridge.isAppInForeground()
-                                || ColgramPowerGuard.shouldThrottle(appContext)
+                        if (!shouldRunPeriodicSweep(
+                                ColgramUiBridge.isAppInForeground(),
+                                ColgramPowerGuard.shouldThrottle(appContext),
+                                ColgramDpiBypass.isBound(),
+                                isTelegramConnected(),
+                                isProxyScreenVisible(),
+                                ColgramConfig.isAutoProxyEnabled(),
+                                ColgramDpiBypass.isStrictL3WhitelistDetected())
                                 || (!catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false))) {
                             return;
                         }
@@ -1655,6 +1764,61 @@ public class ColgramProxyManager {
         colgramResetProxySignatureCached();
     }
 
+    static int evaluateUpdatingWatchdog(int state, long nowElapsedMs) {
+        if (state != TG_STATE_UPDATING) {
+            tgUpdatingSinceElapsedMs = 0L;
+            tgUpdatingSoftRecovered = false;
+            return UPDATING_WATCHDOG_NONE;
+        }
+        if (tgUpdatingSinceElapsedMs == 0L || nowElapsedMs < tgUpdatingSinceElapsedMs) {
+            tgUpdatingSinceElapsedMs = nowElapsedMs;
+            tgUpdatingSoftRecovered = false;
+            return UPDATING_WATCHDOG_NONE;
+        }
+        long continuousMs = nowElapsedMs - tgUpdatingSinceElapsedMs;
+        if (continuousMs >= UPDATING_HARD_STALL_MS) {
+            tgUpdatingSinceElapsedMs = nowElapsedMs;
+            tgUpdatingSoftRecovered = false;
+            return UPDATING_WATCHDOG_HARD_REFRESH;
+        }
+        if (continuousMs >= UPDATING_SOFT_RECOVERY_MS && !tgUpdatingSoftRecovered) {
+            tgUpdatingSoftRecovered = true;
+            return UPDATING_WATCHDOG_SOFT_RECOVER;
+        }
+        return UPDATING_WATCHDOG_NONE;
+    }
+
+    static void resetUpdatingWatchdogForTest() {
+        tgUpdatingSinceElapsedMs = 0L;
+        tgUpdatingSoftRecovered = false;
+    }
+
+    static long getTgUpdatingSinceElapsedMsForTest() {
+        return tgUpdatingSinceElapsedMs;
+    }
+
+    private static void triggerMessagesControllerDifferenceRecovery() {
+        try {
+            ensureTgReflection();
+            if (tgMcGetInstance == null || tgMcGetDifference == null) return;
+            final int account = selectedAccountSlot();
+            Runnable diffTask = () -> {
+                try {
+                    Object mc = tgMcGetInstance.invoke(null, account);
+                    if (mc != null) tgMcGetDifference.invoke(mc);
+                } catch (Throwable ignored) {}
+            };
+            if (tgUtilitiesStageQueue != null && tgStageQueuePostRunnable != null) {
+                Object sq = tgUtilitiesStageQueue.get(null);
+                if (sq != null) {
+                    tgStageQueuePostRunnable.invoke(sq, diffTask);
+                    return;
+                }
+            }
+            executor.execute(diffTask);
+        } catch (Throwable ignored) {}
+    }
+
     private static void connectionWatchdogTick() {
         Context ctx = appContext;
         if (ctx == null || ColgramConfig.isWarpEnabled() || !ColgramUiBridge.isAppInForeground()) return;
@@ -1665,6 +1829,9 @@ public class ColgramProxyManager {
         } else {
             tgConnectedSinceElapsedMs = 0L;
         }
+        // Track continuous TG_STATE_UPDATING monotonically so ConnectionTypePush pings never mask
+        // a permanently wedged Updating... state forever.
+        final int updatingAction = evaluateUpdatingWatchdog(state, nowElapsed);
         updateReconnectCircuitBreaker(state, nowElapsed);
         ProxyItem applied = currentActiveProxy;
         if (applied != null && applied.isLocalDpi()) {
@@ -1705,7 +1872,9 @@ public class ColgramProxyManager {
                 return;
             }
             healthyWatchdogTicks = 0;
-            boolean liveForState = (state == TG_STATE_UPDATING) ? updatingAlive : recentRxTraffic;
+            boolean liveForState = (state == TG_STATE_UPDATING)
+                    ? (updatingAlive && updatingAction == UPDATING_WATCHDOG_NONE)
+                    : recentRxTraffic;
             if (liveForState) {
                 mainDcStallSinceMs = nowElapsed;
                 localBaseSoftResumed = false;
@@ -1713,6 +1882,25 @@ public class ColgramProxyManager {
                 applied.failedVerdicts = 0;
                 localBaseUnconnectedTicks = 0;
                 localBaseUpdatingTicks = 0;
+                return;
+            }
+            if (state == TG_STATE_UPDATING && updatingAction == UPDATING_WATCHDOG_SOFT_RECOVER) {
+                Log.w(TAG, "TG_STATE_UPDATING continuous >=40s (push traffic masked stall); triggering difference recovery + soft-resume");
+                ColgramDpiBypass.clearTransientCooldowns();
+                triggerMessagesControllerDifferenceRecovery();
+                tgnetSoftResume("continuous updating >=40s recovery");
+                requestFreshDcAddresses("continuous updating >=40s recovery");
+                return;
+            }
+            if (state == TG_STATE_UPDATING && updatingAction == UPDATING_WATCHDOG_HARD_REFRESH) {
+                Log.w(TAG, "TG_STATE_UPDATING continuous >=75s; refreshing bypass after local stall and reconnecting");
+                localBaseSoftResumed = false;
+                mainDcStallSinceMs = nowElapsed;
+                refreshBypassAfterLocalStall();
+                triggerMessagesControllerDifferenceRecovery();
+                tgnetForceReconnect("continuous updating >=75s stall");
+                requestFreshDcAddresses("continuous updating >=75s stall");
+                if (ColgramConfig.isAutoProxyEnabled()) autoConnectIfBlocked();
                 return;
             }
             int reaped = ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
@@ -2428,23 +2616,31 @@ public class ColgramProxyManager {
 
     /** Manual "check now": a parallel TCP sweep + full source & catalog refresh. */
     public static void checkPoolNow() {
+        markProxyScreenActive();
         lastHealthyCatalogCheckAtMs = 0L;
         lastCatalogCycleFinishedAtMs = 0L;
+        lastCatalogCycleCooldownMs = 0L;
+        lastSourceFetchAttemptAt = 0L;
+        consecutiveEmptySourceFetches = 0;
         manualCatalogScanRequested = true;
         if (appContext != null) {
             executor.execute(() -> fetchAndVerifyAllSources(true));
         }
         scheduleBackgroundProxyCheck(0L);
-        sweepFast(null);
+        if (backgroundProxySelection == null) {
+            sweepFast(null);
+        }
     }
 
     /** Called when user opens the proxy screen: ensures catalog fills up if fewer than 10 live proxies exist. */
     public static void ensureCatalogPopulated() {
+        markProxyScreenActive();
         hydrateStockProxyListNow();
         if (appContext == null || !ColgramConfig.isBuiltinProxyEnabled() || isProxySelectionPending()) return;
         if (getSelectableProxies().size() >= 10) return;
         lastHealthyCatalogCheckAtMs = 0L;
         lastCatalogCycleFinishedAtMs = 0L;
+        lastCatalogCycleCooldownMs = 0L;
         manualCatalogScanRequested = true;
         long now = SystemClock.elapsedRealtime();
         boolean feedsFresh = lastSourceFetchAt > 0L && (now - lastSourceFetchAt) < 10L * 60_000L;
@@ -2462,6 +2658,14 @@ public class ColgramProxyManager {
         checkPoolNow();
     }
 
+    static final int MAX_CELLULAR_SWEEP_CANDIDATES = 32;
+    private static final java.util.concurrent.Semaphore SWEEP_BYPASS_SLOTS =
+            new java.util.concurrent.Semaphore(2);
+
+    static int maxSweepCandidates(boolean cellular, boolean manualScan) {
+        return cellular ? MAX_CELLULAR_SWEEP_CANDIDATES : Integer.MAX_VALUE;
+    }
+
     /**
      * Parallel reachability sweep: every pool entry gets a plain TCP connect on its own thread
      * (1.2 s budget), and every entry the blocklist hides gets one attempt through a relay.
@@ -2473,7 +2677,8 @@ public class ColgramProxyManager {
      */
     public static void sweepFast(final Runnable onDone) {
         if (appContext == null) return;
-        if (isProxySelectionPending() || (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed())) {
+        if (backgroundProxySelection != null || isProxySelectionPending()
+                || (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed())) {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
@@ -2485,6 +2690,8 @@ public class ColgramProxyManager {
         }
         final List<ProxyItem> snapshot = new ArrayList<>(verifiedPool);
         final List<ColgramProxyChain.Relay> relaySnapshot = new ArrayList<>(relayPool);
+        final boolean manualSweep = manualCatalogScanRequested;
+        final int candidateCap = maxSweepCandidates(ColgramDpiBypass.isCellularNetwork(), manualSweep);
 
         // Each pass re-checks what this pass has not seen. The flag used to be set once for the life
         // of the process, so a node that failed during the harvest was never asked again -- which is
@@ -2497,21 +2704,30 @@ public class ColgramProxyManager {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        final java.util.concurrent.atomic.AtomicInteger remaining =
-                new java.util.concurrent.atomic.AtomicInteger(snapshot.size());
-        final java.util.concurrent.atomic.AtomicInteger doneCount =
-                new java.util.concurrent.atomic.AtomicInteger(0);
+        final List<ProxyItem> eligible = new ArrayList<>(Math.min(snapshot.size(), candidateCap));
         for (final ProxyItem item : snapshot) {
             if (item.type == 2 || item.isLocalDpi()
                     || (isBackgroundCatalogCandidate(item) && item != currentActiveProxy
                         && ((!catalogDiscoveryNeeded() && !ColgramConfig.isAutoProxyEnabled())
                             || isFreshProtocolVerified(item)))) {
-                if (remaining.decrementAndGet() == 0) finishSweep(onDone);
                 continue;
             }
+            eligible.add(item);
+            if (eligible.size() >= candidateCap) break;
+        }
+        if (eligible.isEmpty()) {
+            finishSweep(onDone);
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicInteger remaining =
+                new java.util.concurrent.atomic.AtomicInteger(eligible.size());
+        final java.util.concurrent.atomic.AtomicInteger doneCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        for (final ProxyItem item : eligible) {
             sweeper.execute(() -> {
                 try {
-                    if (isProxySelectionPending() || (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed())) return;
+                    if (backgroundProxySelection != null || isProxySelectionPending()
+                            || (!manualCatalogScanRequested && isBackgroundCellularCatalogSuppressed())) return;
                     if ("127.0.0.1".equals(item.address)) {
                         int rtt = testProxy(item.address, item.port, SELECTION_TCP_TIMEOUT_MS);
                         item.tcpMs = rtt >= 0 ? rtt : -2;
@@ -2521,7 +2737,7 @@ public class ColgramProxyManager {
                         return;
                     }
                     int rtt = testProxy(item.address, item.port, Math.min(1_000, SELECTION_TCP_TIMEOUT_MS));
-                    if (isProxySelectionPending()) return;
+                    if (backgroundProxySelection != null || isProxySelectionPending()) return;
                     if (rtt >= 0) {
                         item.reachability = ProxyItem.Reachability.DIRECT;
                         item.tcpMs = rtt;
@@ -2529,18 +2745,38 @@ public class ColgramProxyManager {
                         // A live mimic front IS this node's route; the sweep must not wipe it.
                         if (!item.mimicActive) item.chainPort = 0;
                     } else {
-                        int bypassRtt = (allowLocalBypassInCurrentCatalogScan()
-                                && canUseLocalBypassForProxy(appContext, item.address))
-                                ? testProxyViaLocalBypass(item.address, item.port, 2_500) : -1;
-                        if (isProxySelectionPending()) return;
-                        if (bypassRtt >= 0) {
-                            item.reachability = ProxyItem.Reachability.VIA_LOCAL_BYPASS;
-                            item.tcpMs = bypassRtt;
-                            item.chainRelay = null;
-                            if (!item.mimicActive) item.chainPort = 0;
-                            item.tcpCheckedAt = SystemClock.elapsedRealtime();
-                            int finished = doneCount.incrementAndGet();
-                            if (finished % 10 == 0) postSweepProgress();
+                        // Never run testProxyViaLocalBypass during passive background sweeps or when
+                        // catalog/selection probes are active; cap manual bypass probes to 2 slots so
+                        // sweepFast can never starve CATALOG_BYPASS_SLOTS or falsely mark items DEAD.
+                        boolean tryBypassProbe = manualSweep && manualCatalogScanRequested
+                                && backgroundProxySelection == null && !isProxySelectionPending()
+                                && allowLocalBypassInCurrentCatalogScan()
+                                && canUseLocalBypassForProxy(appContext, item.address);
+                        if (tryBypassProbe) {
+                            if (!SWEEP_BYPASS_SLOTS.tryAcquire()) {
+                                // Bypass slots busy — skip without clobbering candidate state as DEAD.
+                                return;
+                            }
+                            int bypassRtt;
+                            try {
+                                bypassRtt = testProxyViaLocalBypass(item.address, item.port, 2_500);
+                            } finally {
+                                SWEEP_BYPASS_SLOTS.release();
+                            }
+                            if (backgroundProxySelection != null || isProxySelectionPending()) return;
+                            if (bypassRtt >= 0) {
+                                item.reachability = ProxyItem.Reachability.VIA_LOCAL_BYPASS;
+                                item.tcpMs = bypassRtt;
+                                item.chainRelay = null;
+                                if (!item.mimicActive) item.chainPort = 0;
+                                item.tcpCheckedAt = SystemClock.elapsedRealtime();
+                                int finished = doneCount.incrementAndGet();
+                                if (finished % 10 == 0) postSweepProgress();
+                                return;
+                            }
+                        } else if (!manualSweep && canUseLocalBypassForProxy(appContext, item.address)) {
+                            // Passive background sweep skipped bypass probe to avoid traffic/slot burn;
+                            // do NOT clobber candidate as DEAD when bypass could still reach it.
                             return;
                         }
                         item.tcpMs = -2;
@@ -2646,7 +2882,7 @@ public class ColgramProxyManager {
      * <p>Widened rather than replaced -- the checker is still serial underneath, so raising this
      * queues more requests at once instead of leaving the machine idle on one timeout.
      */
-    private static final int FAST_NATIVE_PARALLEL = 16;
+    private static final int FAST_NATIVE_PARALLEL = 4;
     private static final AtomicBoolean fastNativeRunning = new AtomicBoolean(false);
     private static int fastNativeInFlight;
 
@@ -3015,18 +3251,40 @@ public class ColgramProxyManager {
         setDpiBypassEnabled(appContext, true);
     }
 
-    /** Live UI refresh while the sweep runs, so the pool screen counts up instead of freezing. */
+    private static final long PROXY_SCREEN_ACTIVE_WINDOW_MS = 30_000L;
+    private static final long SWEEP_PROGRESS_DEBOUNCE_MS = 1_000L;
+    private static volatile long lastProxyScreenInteractionAtMs = 0L;
+    private static volatile long lastSweepProgressPostAtMs = 0L;
+
+    public static void markProxyScreenActive() {
+        lastProxyScreenInteractionAtMs = safeClockMs();
+    }
+
+    static boolean isProxyScreenVisible() {
+        if (manualCatalogScanRequested || isProxySelectionPending()) return true;
+        long last = lastProxyScreenInteractionAtMs;
+        if (last <= 0L) return false;
+        long now = safeClockMs();
+        return now >= last && (now - last) <= PROXY_SCREEN_ACTIVE_WINDOW_MS;
+    }
+
+    static boolean shouldPostSweepProgress(boolean proxyScreenVisible, long nowMs, long lastPostMs) {
+        if (!proxyScreenVisible) return false;
+        return lastPostMs <= 0L || nowMs < lastPostMs || (nowMs - lastPostMs) >= SWEEP_PROGRESS_DEBOUNCE_MS;
+    }
+
+    /** Live UI refresh while the sweep runs, debounced >=1000ms and skipped when ProxyListActivity is not visible. */
     private static void postSweepProgress() {
-        mainHandler.post(() -> {
-            try {
-                Class<?> ncClass = Class.forName("org.telegram.messenger.NotificationCenter");
-                Object nc = ncClass.getMethod("getGlobalInstance").invoke(null);
-                int id = ncClass.getField("proxySettingsChanged").getInt(null);
-                ncClass.getMethod("postNotificationName", int.class, Object[].class)
-                        .invoke(nc, id, new Object[0]);
-            } catch (Throwable ignored) {
-            }
-        });
+        long now = safeClockMs();
+        if (!shouldPostSweepProgress(isProxyScreenVisible(), now, lastSweepProgressPostAtMs)) {
+            return;
+        }
+        lastSweepProgressPostAtMs = now;
+        if (mainHandler != null) {
+            mainHandler.post(ColgramProxyManager::dispatchProxySettingsChanged);
+        } else {
+            dispatchProxySettingsChanged();
+        }
     }
 
     /** Best relay for a blocked entry: alive, not dead, lowest measured RTT. */
@@ -3717,8 +3975,10 @@ public class ColgramProxyManager {
         final boolean eligibleForBypass = !isInternalLoopbackEndpoint(item)
                 && item.type != 2 && item.chainPort == 0 && item.baseFront == null;
         final boolean forceBypass = eligibleForBypass
-                && (viaBypassRetry || item.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS)
-                && canUseLocalBypassForProxy(appContext, item.address);
+                && canUseLocalBypassForProxy(appContext, item.address)
+                && (viaBypassRetry
+                    || item.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS
+                    || ColgramDpiBypass.isBound());
         ColgramLocalTcpFront openedFront = null;
         if (forceBypass) {
             try {
@@ -4397,6 +4657,46 @@ public static void reportProxyFailure() {
         return availableFeedsCount > 0;
     }
 
+    static long computeEmptySourceFetchBackoffMs(int emptyStreak, boolean cellular) {
+        if (emptyStreak <= 0) return 0L;
+        if (!cellular) return WIFI_EMPTY_SOURCE_BACKOFF_MS;
+        int idx = Math.min(emptyStreak - 1, CELLULAR_EMPTY_SOURCE_BACKOFF_MS.length - 1);
+        return CELLULAR_EMPTY_SOURCE_BACKOFF_MS[idx];
+    }
+
+    static boolean isSourceFetchAttemptRateLimited(long lastAttemptAtMs, long nowMs,
+                                                   int emptyStreak, boolean cellular, boolean foreground) {
+        if (foreground || lastAttemptAtMs <= 0L || nowMs < lastAttemptAtMs) return false;
+        long minGap = emptyStreak > 0
+                ? computeEmptySourceFetchBackoffMs(emptyStreak, cellular)
+                : 60_000L;
+        return (nowMs - lastAttemptAtMs) < minGap;
+    }
+
+    static void recordSourceFetchAttemptOutcomeForTest(int availableFeedsCount, long nowMs) {
+        lastSourceFetchAttemptAt = nowMs;
+        if (shouldStampLastSourceFetchAt(availableFeedsCount)) {
+            lastSourceFetchAt = nowMs;
+            consecutiveEmptySourceFetches = 0;
+        } else {
+            consecutiveEmptySourceFetches = Math.min(8, consecutiveEmptySourceFetches + 1);
+        }
+    }
+
+    static void resetSourceFetchBackoffForTest() {
+        lastSourceFetchAt = 0L;
+        lastSourceFetchAttemptAt = 0L;
+        consecutiveEmptySourceFetches = 0;
+    }
+
+    static long getLastSourceFetchAttemptAtForTest() {
+        return lastSourceFetchAttemptAt;
+    }
+
+    static int getConsecutiveEmptySourceFetchesForTest() {
+        return consecutiveEmptySourceFetches;
+    }
+
     /** Harvest public routes, then let Telegram verify candidates before any auto-connect. */
     private static void fetchAndVerifyAllSources() {
         fetchAndVerifyAllSources(false);
@@ -4409,6 +4709,10 @@ public static void reportProxyFailure() {
         try {
             long now = SystemClock.elapsedRealtime();
             if (lastSourceFetchAt != 0 && now - lastSourceFetchAt < (foreground ? 5_000L : 60_000L)) return;
+            if (isSourceFetchAttemptRateLimited(lastSourceFetchAttemptAt, now, consecutiveEmptySourceFetches,
+                    ColgramDpiBypass.isCellularNetwork(), foreground)) {
+                return;
+            }
             if (appContext != null) {
                 SharedPreferences prefs = appContext.getSharedPreferences("colgram_sources", Context.MODE_PRIVATE);
                 sourceRound = prefs.getInt("round", 0);
@@ -4416,12 +4720,18 @@ public static void reportProxyFailure() {
             }
             final int before = verifiedPool.size();
             fetchSourceFeedsConcurrently();
-            if (shouldStampLastSourceFetchAt(lastSourceBatch.available.get())) {
-                lastSourceFetchAt = SystemClock.elapsedRealtime();
+            long finishedAt = SystemClock.elapsedRealtime();
+            lastSourceFetchAttemptAt = finishedAt;
+            int availableFeeds = lastSourceBatch.available.get();
+            if (shouldStampLastSourceFetchAt(availableFeeds)) {
+                lastSourceFetchAt = finishedAt;
+                consecutiveEmptySourceFetches = 0;
+            } else {
+                consecutiveEmptySourceFetches = Math.min(8, consecutiveEmptySourceFetches + 1);
             }
             Log.i(TAG, "proxy harvest: " + before + " -> " + verifiedPool.size()
-                    + " unverified candidates; HTTPS feeds=" + lastSourceBatch.available.get()
-                    + "/" + lastSourceBatch.total);
+                    + " unverified candidates; HTTPS feeds=" + availableFeeds
+                    + "/" + lastSourceBatch.total + " emptyStreak=" + consecutiveEmptySourceFetches);
             mainHandler.post(() -> {
                 startProber();
                 publishPoolToStock();
@@ -4430,7 +4740,8 @@ public static void reportProxyFailure() {
                 } else if (!isProxySelectionPending() && getSelectableProxies().size() < 10) {
                     scheduleBackgroundProxyCheck(250L);
                 }
-                if (!isProxySelectionPending() && (foreground || !isBackgroundCellularCatalogSuppressed())) sweepFast(null);
+                if (backgroundProxySelection == null && !isProxySelectionPending()
+                        && (foreground || !isBackgroundCellularCatalogSuppressed())) sweepFast(null);
             });
             if (!foreground && (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())
                     && harvestingRelays.compareAndSet(false, true)) {
@@ -4654,11 +4965,14 @@ public static void reportProxyFailure() {
 
         final List<String> feedUrls = new ArrayList<>();
         final List<Boolean> feedIsSocks = new ArrayList<>();
-        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_SOCKS.length, MAX_STARTUP_RELAY_FEEDS, waveRound)) {
+        // Cap strict-L3 relay harvest to the 3 fastest feeds (2 SOCKS + 1 HTTP) and max 20 relays/pass.
+        final int socksFeedCap = Math.min(2, MAX_STARTUP_RELAY_FEEDS);
+        final int httpFeedCap = Math.min(1, MAX_STARTUP_RELAY_FEEDS);
+        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_SOCKS.length, socksFeedCap, waveRound)) {
             feedUrls.add(RELAY_SOURCES_SOCKS[index]);
             feedIsSocks.add(Boolean.TRUE);
         }
-        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_HTTP.length, MAX_STARTUP_RELAY_FEEDS, waveRound)) {
+        for (int index : ColgramProxyPolicy.feedIndices(RELAY_SOURCES_HTTP.length, httpFeedCap, waveRound)) {
             feedUrls.add(RELAY_SOURCES_HTTP[index]);
             feedIsSocks.add(Boolean.FALSE);
         }
@@ -4703,7 +5017,7 @@ public static void reportProxyFailure() {
                         if (liveFound.get() >= 4) break;
                         if (relay == null || isRelayDead(relay.host, relay.port)) continue;
                         if (!seenCandidates.add(relay.key())) continue;
-                        if (probedCount.incrementAndGet() > 80) break;
+                        if (probedCount.incrementAndGet() > MAX_L3_HARVEST_RELAYS_PER_PASS) break;
                         activeTasks.incrementAndGet();
                         l3RelayProbers.execute(() -> {
                             try {
@@ -5204,7 +5518,7 @@ public static void reportProxyFailure() {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1_200, budgetMs));
         IOException lastErr = null;
         int triedIps = 0;
-        int maxIps = fastMode ? 2 : 3;
+        int maxIps = 2;
         for (java.net.InetAddress addr : addrs) {
             if (addr == null) continue;
             if (addr instanceof java.net.Inet6Address && !allowV6) continue;
@@ -5213,11 +5527,9 @@ public static void reportProxyFailure() {
             int remainingMs = (int) Math.max(800L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
             if (remainingMs <= 900 && triedIps > 1) break;
             final String sni = host;
-            // 3-mode fallback mini-ladder: native MODE_MULTI_SPLIT_SNI -> native MODE_DISORDER -> 2-rec Java TLS split
+            // Bounded 2-mode mini-ladder (2 IPs x 2 modes = max 4 attempts): native MODE_MULTI_SPLIT_SNI -> Java TLS split
             final int[] nativeModes = nativeAvailable
-                    ? (fastMode
-                        ? new int[]{ColgramNativeDesync.MODE_MULTI_SPLIT_SNI, -1}
-                        : new int[]{ColgramNativeDesync.MODE_MULTI_SPLIT_SNI, ColgramNativeDesync.MODE_DISORDER, -1})
+                    ? new int[]{ColgramNativeDesync.MODE_MULTI_SPLIT_SNI, -1}
                     : new int[]{-1};
             for (int mode : nativeModes) {
                 int stepRemMs = (int) TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
@@ -5708,7 +6020,9 @@ public static void reportProxyFailure() {
             socket.setTcpNoDelay(true);
             boolean loopback = isLoopbackHost(host);
             android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-            if (!loopback && sysVpn != null && !sysVpn.protect(socket)) return -1;
+            if (!loopback && sysVpn != null && !sysVpn.protect(socket)) {
+                Log.d(TAG, "testProxy protect(Socket) returned false on self-excluded app; continuing");
+            }
             java.net.InetAddress targetAddr = null;
             if (loopback || ColgramDohResolver.isIpLiteral(host)) {
                 targetAddr = java.net.InetAddress.getByName(host);
@@ -6050,15 +6364,19 @@ public static void reportProxyFailure() {
     private static final int SELECTION_TCP_TIMEOUT_MS = 1_800;
     private static final int CELLULAR_SELECTION_TCP_TIMEOUT_MS = 2_000;
     private static final int MAX_BACKGROUND_TCP_CHECKS = 120;
-    private static final int MAX_CELLULAR_BACKGROUND_TCP_CHECKS = 60;
+    private static final int MAX_CELLULAR_BACKGROUND_TCP_CHECKS = 15;
     private static final int MAX_BACKGROUND_GUEST_CHECKS = 60;
+    private static final int MAX_CELLULAR_BACKGROUND_GUEST_CHECKS = 10;
     private static final int AUTO_CATALOG_STOP_TARGET = 5;
     private static final int AUTO_CATALOG_FAST_TARGET = 3;
     private static final int BACKGROUND_PROXY_TARGET_COUNT = 12;
     private static final long BACKGROUND_PROXY_CHECK_WINDOW_MS = 24_000L;
     private static final long MANUAL_CATALOG_CHECK_WINDOW_MS = 25_000L;
+    private static final long BACKGROUND_PROXY_GRACE_DRAIN_MS = 6_000L;
     private static final long AUTO_CATALOG_COOLDOWN_WIFI_MS = 10L * 60_000L;
     private static final long AUTO_CATALOG_COOLDOWN_CELLULAR_MS = 20L * 60_000L;
+    private static final long AUTO_CATALOG_EMPTY_BACKOFF_WIFI_MS = 60_000L;
+    private static final long AUTO_CATALOG_EMPTY_BACKOFF_CELLULAR_MS = 90_000L;
     private static final long BACKGROUND_PROXY_BUSY_RETRY_MS = 4_000L;
     private static final long BACKGROUND_PROXY_IDLE_MS = 10L * 60_000L;
     private static final long BACKGROUND_PROXY_READY_MS = 10L * 60_000L;
@@ -6087,18 +6405,48 @@ public static void reportProxyFailure() {
 
     private static volatile long lastHealthyCatalogCheckAtMs = 0L;
     private static volatile long lastCatalogCycleFinishedAtMs = 0L;
+    private static volatile long lastCatalogCycleCooldownMs = 0L;
+
+    static long computeAutoCatalogCooldownMs(boolean cellular, int selectableCount) {
+        if (selectableCount <= 0) {
+            return cellular ? AUTO_CATALOG_EMPTY_BACKOFF_CELLULAR_MS : AUTO_CATALOG_EMPTY_BACKOFF_WIFI_MS;
+        }
+        return cellular ? AUTO_CATALOG_COOLDOWN_CELLULAR_MS : AUTO_CATALOG_COOLDOWN_WIFI_MS;
+    }
+
+    static int backgroundTcpCheckLimit(boolean cellular, boolean manualScan) {
+        return (cellular && !manualScan) ? MAX_CELLULAR_BACKGROUND_TCP_CHECKS : MAX_BACKGROUND_TCP_CHECKS;
+    }
+
+    static int backgroundGuestCheckLimit(boolean cellular, boolean manualScan) {
+        return (cellular && !manualScan) ? MAX_CELLULAR_BACKGROUND_GUEST_CHECKS : MAX_BACKGROUND_GUEST_CHECKS;
+    }
+
+    static boolean shouldAllowAutoGuestProbeSpawn(boolean manualScan,
+                                                  boolean selectionPending,
+                                                  boolean autoProxyEnabled,
+                                                  boolean strictL3,
+                                                  boolean localDpiBound,
+                                                  boolean telegramConnected) {
+        if (manualScan || selectionPending || autoProxyEnabled || strictL3) return true;
+        return !(localDpiBound && telegramConnected);
+    }
+
+    static boolean shouldExtendBackgroundGraceDrain(long nowMs, long deadlineMs, boolean alreadyExtended,
+                                                    int guestInFlight, int selectableCount) {
+        return !alreadyExtended && nowMs >= deadlineMs && guestInFlight > 0 && selectableCount == 0;
+    }
 
     private static long autoCatalogCooldownMs() {
-        return ColgramDpiBypass.isCellularNetwork()
-                ? AUTO_CATALOG_COOLDOWN_CELLULAR_MS
-                : AUTO_CATALOG_COOLDOWN_WIFI_MS;
+        return computeAutoCatalogCooldownMs(ColgramDpiBypass.isCellularNetwork(), getSelectableProxies().size());
     }
 
     private static boolean isInAutoCatalogCooldown() {
         long finishedAt = lastCatalogCycleFinishedAtMs;
         if (finishedAt <= 0L) return false;
         long now = safeClockMs();
-        return now >= finishedAt && (now - finishedAt) < autoCatalogCooldownMs();
+        long cooldown = lastCatalogCycleCooldownMs > 0L ? lastCatalogCycleCooldownMs : autoCatalogCooldownMs();
+        return now >= finishedAt && (now - finishedAt) < cooldown;
     }
 
     private static int countFastSelectableProxies(List<ProxyItem> selectable) {
@@ -6375,6 +6723,7 @@ public static void reportProxyFailure() {
                 mainHandler.removeCallbacks(bg.tick);
                 backgroundProxySelection = null;
             }
+            ColgramGuestProxyProbe.releaseIdleConnection();
             finishScheduledCatalogCheck(true);
         });
     }
@@ -6384,6 +6733,11 @@ public static void reportProxyFailure() {
         ColgramDpiBypass.retuneLiveSocketsKeepalive(false, ColgramUiBridge.isAppInForeground());
         ColgramTelegramWsBridge.drainPrewarmedPool();
         ensureLocalWatchSchedulerRunning();
+    }
+
+    static long computeWakeIdleReapThresholdMs(boolean connected, long awayMs) {
+        if (connected) return 0L;
+        return awayMs >= 45_000L ? 180_000L : 120_000L;
     }
 
     /** Called by ScreenReceiver on ACTION_SCREEN_ON to recycle strictly dead/idle carrier sockets without dropping connected sessions. */
@@ -6402,10 +6756,11 @@ public static void reportProxyFailure() {
             ColgramTelegramWsBridge.clearCooldowns();
             boolean[] reapedMainDc = new boolean[1];
             if (isTelegramConnected()) {
-                long maxIdleMs = ColgramDpiBypass.isCellularNetwork() ? 45_000L : 120_000L;
-                ColgramDpiBypass.reapStaleSessionsReportMainDc(45_000L, maxIdleMs, reapedMainDc);
+                // Never reap healthy connected Main-DC sockets on 45s quiet RX; reap only stalled sockets.
+                ColgramDpiBypass.reapStalledTcpSessions(reapedMainDc);
             } else {
-                ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, 45_000L, reapedMainDc);
+                long disconnectedIdleMs = ColgramDpiBypass.isCellularNetwork() ? 180_000L : 120_000L;
+                ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, disconnectedIdleMs, reapedMainDc);
             }
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
@@ -6445,12 +6800,11 @@ public static void reportProxyFailure() {
                 int preState = tgnetConnectionState();
                 boolean[] reapedMainDc = new boolean[1];
                 if (preState != TG_STATE_CONNECTED) {
-                    ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, 45_000L, reapedMainDc);
-                } else if (awayMs >= 20_000L && ColgramDpiBypass.isCellularNetwork()) {
-                    ColgramDpiBypass.reapStaleSessionsReportMainDc(45_000L, 45_000L, reapedMainDc);
-                } else if (awayMs >= 45_000L) {
-                    ColgramDpiBypass.reapStaleSessionsReportMainDc(45_000L, 120_000L, reapedMainDc);
+                    long idleReapMs = computeWakeIdleReapThresholdMs(false, awayMs);
+                    long disconnectedIdleMs = awayMs >= 45_000L ? Math.max(180_000L, idleReapMs) : 120_000L;
+                    ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, disconnectedIdleMs, reapedMainDc);
                 } else {
+                    // Never reap healthy connected Main-DC sockets on 45s quiet RX; reap only kernel-stalled sockets.
                     ColgramDpiBypass.reapStalledTcpSessions(reapedMainDc);
                 }
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
@@ -6479,8 +6833,14 @@ public static void reportProxyFailure() {
                 mainHandler.postDelayed(postWakeVerifyRunner, 6_500L);
             }
             if (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false)) {
-                startProber();
-                scheduleBackgroundProxyCheck(1_500L);
+                long fgNow = safeClockMs();
+                if (shouldDeferColdStartSweep(curState == TG_STATE_CONNECTED, processActivationAtElapsedMs, fgNow)) {
+                    long deferMs = Math.max(1_500L, COLD_START_SWEEP_GRACE_MS - (fgNow - processActivationAtElapsedMs));
+                    scheduleBackgroundProxyCheck(deferMs);
+                } else {
+                    startProber();
+                    scheduleBackgroundProxyCheck(1_500L);
+                }
             }
         });
     }
@@ -6488,7 +6848,8 @@ public static void reportProxyFailure() {
     private static final class ProxySelection {
         final long token;
         final long routeEpoch;
-        final long deadline;
+        long deadline;
+        boolean graceDrainExtended = false;
         final long network = networkProbeEpoch.get();
         final long started = SystemClock.elapsedRealtime();
         final ProxyItem requested;
@@ -6521,7 +6882,10 @@ public static void reportProxyFailure() {
             this.routeEpoch = routeEpoch;
             this.requested = requested;
             this.deadline = started + PROXY_SELECTION_TIMEOUT_MS;
-            this.guestEligible = explicitPreLogin() && (requested == null || requested.type != 2);
+            // Allow isolated 5-lane :colgram_proxy_probe (with true IPC CANCEL + bypass-first)
+            // for MTProto/SOCKS5 selection even when logged in so selectPublicProxy never piles
+            // uncancelled native checks onto tgnet's 4 physical check sockets.
+            this.guestEligible = (requested == null || requested.type != 2);
             this.catalogOnly = false;
         }
 
@@ -6540,9 +6904,13 @@ public static void reportProxyFailure() {
         return selection != null && selectionIsCurrent(selection);
     }
 
-    public static String getProxySelectionStatus() { return proxySelectionStatus; }
+    public static String getProxySelectionStatus() {
+        markProxyScreenActive();
+        return proxySelectionStatus;
+    }
 
     public static String getBackgroundProxyStatus() {
+        markProxyScreenActive();
         if (!ColgramConfig.isBuiltinProxyEnabled()) return "Фоновая проверка отключена";
         SourceBatch batch = lastSourceBatch;
         return backgroundProxyStatus + " · Доступно: " + getSelectableProxies().size()
@@ -6556,6 +6924,7 @@ public static void reportProxyFailure() {
         if (old != null && old.timeout != null) mainHandler.removeCallbacks(old.timeout);
         if (old != null && old.tick != null) mainHandler.removeCallbacks(old.tick);
         if (old != null) {
+            ColgramGuestProxyProbe.releaseIdleConnection();
             proxySelectionStatus = "Проверка прокси отменена";
             mainHandler.post(ColgramProxyManager::notifyProxySettingsChanged);
             scheduleBackgroundProxyCheck(BACKGROUND_PROXY_BUSY_RETRY_MS);
@@ -6608,6 +6977,16 @@ public static void reportProxyFailure() {
             scheduleBackgroundProxyCheck(settleWaitMs);
             return;
         }
+        if (!shouldAllowAutoGuestProbeSpawn(
+                manualCatalogScanRequested || isProxyScreenVisible(),
+                isProxySelectionPending(),
+                ColgramConfig.isAutoProxyEnabled(),
+                ColgramDpiBypass.isStrictL3WhitelistDetected(),
+                ColgramDpiBypass.isBound(),
+                isTelegramConnected())) {
+            finishScheduledCatalogCheck(true);
+            return;
+        }
         if (backgroundProxySelection != null) return;
         if (verifiedPool.isEmpty()) initVerifiedPool();
         releaseQuarantine();
@@ -6616,8 +6995,11 @@ public static void reportProxyFailure() {
         selection.tick = () -> backgroundProxyTick(selection);
         Log.i(TAG, "PROXY_BACKGROUND_START network=" + selection.network
                 + " proxy_enabled=" + isProxyEnabled(context));
-        if (lastSourceFetchAt == 0 || verifiedPool.size() < 40 || manualCatalogScanRequested
-                || selection.started - lastSourceFetchAt >= BACKGROUND_PROXY_FEED_INTERVAL_MS) {
+        boolean sourceRateLimited = isSourceFetchAttemptRateLimited(
+                lastSourceFetchAttemptAt, selection.started, consecutiveEmptySourceFetches,
+                ColgramDpiBypass.isCellularNetwork(), manualCatalogScanRequested);
+        if (!sourceRateLimited && (lastSourceFetchAt == 0 || verifiedPool.size() < 40 || manualCatalogScanRequested
+                || selection.started - lastSourceFetchAt >= BACKGROUND_PROXY_FEED_INTERVAL_MS)) {
             executor.execute(() -> fetchAndVerifyAllSources(manualCatalogScanRequested));
         }
         backgroundProxyTick(selection);
@@ -6713,6 +7095,15 @@ public static void reportProxyFailure() {
         }
         final long now = SystemClock.elapsedRealtime();
         if (now >= selection.deadline) {
+            if (shouldExtendBackgroundGraceDrain(now, selection.deadline, selection.graceDrainExtended,
+                    selection.guestInFlight, getSelectableProxies().size())) {
+                selection.graceDrainExtended = true;
+                selection.deadline = now + BACKGROUND_PROXY_GRACE_DRAIN_MS;
+                Log.i(TAG, "PROXY_BACKGROUND grace drain +" + BACKGROUND_PROXY_GRACE_DRAIN_MS
+                        + "ms for " + selection.guestInFlight + " in-flight probes");
+                mainHandler.postDelayed(selection.tick, 500L);
+                return;
+            }
             finishBackgroundProxyCheck(selection, BACKGROUND_PROXY_IDLE_MS);
             return;
         }
@@ -6758,6 +7149,15 @@ public static void reportProxyFailure() {
                     }
                     long tickNow = SystemClock.elapsedRealtime();
                     if (tickNow >= selection.deadline) {
+                        if (shouldExtendBackgroundGraceDrain(tickNow, selection.deadline, selection.graceDrainExtended,
+                                selection.guestInFlight, getSelectableProxies().size())) {
+                            selection.graceDrainExtended = true;
+                            selection.deadline = tickNow + BACKGROUND_PROXY_GRACE_DRAIN_MS;
+                            Log.i(TAG, "PROXY_BACKGROUND grace drain +" + BACKGROUND_PROXY_GRACE_DRAIN_MS
+                                    + "ms for " + selection.guestInFlight + " in-flight probes");
+                            mainHandler.postDelayed(selection.tick, 500L);
+                            return;
+                        }
                         finishBackgroundProxyCheck(selection, BACKGROUND_PROXY_IDLE_MS);
                         return;
                     }
@@ -6767,17 +7167,30 @@ public static void reportProxyFailure() {
                         finishBackgroundProxyCheck(selection, autoCatalogCooldownMs());
                         return;
                     }
-                    scheduleSelectionTcp(selection, candidates);
+                    if (!selection.graceDrainExtended) {
+                        scheduleSelectionTcp(selection, candidates);
+                    }
                     // On cellular without strict L3 whitelist: prioritize FakeTLS MTProto (~75% MTProto / 25% SOCKS5)
                     // with guestInFlight up to MAX_PARALLEL (5). Keep SOCKS5 priority when strict L3 whitelist IS detected.
                     boolean l3Blocked = ColgramDpiBypass.isStrictL3WhitelistDetected();
                     boolean launchedAnyThisTick = false;
                     boolean cellularNow = ColgramDpiBypass.isCellularNetwork();
+                    boolean allowGuestSpawn = !selection.graceDrainExtended && shouldAllowAutoGuestProbeSpawn(
+                            manualCatalogScanRequested || isProxyScreenVisible(),
+                            isProxySelectionPending(),
+                            ColgramConfig.isAutoProxyEnabled(),
+                            l3Blocked,
+                            ColgramDpiBypass.isBound(),
+                            isTelegramConnected());
                     int maxGuestLanes = isPassiveCatalogThrottled()
                             ? PASSIVE_GUEST_PROBE_CONCURRENCY : ColgramGuestProxyProbe.MAX_PARALLEL;
-                    while (selection.guestInFlight < ColgramGuestProxyProbe.MAX_PARALLEL
+                    int effectiveGuestBudget = Math.min(MAX_BACKGROUND_GUEST_CHECKS,
+                            backgroundGuestCheckLimit(cellularNow, manualCatalogScanRequested));
+                    while (allowGuestSpawn
+                            && selection.guestInFlight < ColgramGuestProxyProbe.MAX_PARALLEL
                             && selection.guestInFlight < maxGuestLanes
                             && selection.guestAttempts < MAX_BACKGROUND_GUEST_CHECKS
+                            && selection.guestAttempts < effectiveGuestBudget
                             && selection.deadline - tickNow >= 2_500L) {
                         int preferredType;
                         if (l3Blocked) {
@@ -6852,12 +7265,22 @@ public static void reportProxyFailure() {
     private static volatile long directMtprotoBypassEpoch = -1L;
     private static volatile int consecutiveDirectMtprotoDpiResets = 0;
 
-    static boolean shouldPreferBypassForBackgroundProbe(ProxyItem candidate, long probeNetworkEpoch) {
+    static boolean shouldPreferBypassForProtocolProbe(ProxyItem candidate,
+                                                      long probeNetworkEpoch,
+                                                      boolean localBypassReady) {
         if (candidate == null) return false;
         if (candidate.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS) return true;
-        return candidate.type == 1
-                && directMtprotoBypassEpoch == probeNetworkEpoch
+        if (candidate.type != 0 && candidate.type != 1) return false;
+        if (localBypassReady && !isInternalLoopbackEndpoint(candidate)) return true;
+        return directMtprotoBypassEpoch == probeNetworkEpoch
                 && consecutiveDirectMtprotoDpiResets >= DIRECT_MTPROTO_BYPASS_PREFER_THRESHOLD;
+    }
+
+    static boolean shouldPreferBypassForBackgroundProbe(ProxyItem candidate, long probeNetworkEpoch) {
+        if (candidate == null) return false;
+        boolean localBypassReady = ColgramDpiBypass.isBound()
+                && canUseLocalBypassForProxy(appContext, candidate.address);
+        return shouldPreferBypassForProtocolProbe(candidate, probeNetworkEpoch, localBypassReady);
     }
 
     static void recordDirectMtprotoProbeOutcome(long probeNetworkEpoch, boolean hadDirectTcp,
@@ -6889,7 +7312,7 @@ public static void reportProxyFailure() {
                     if (preflightIsCurrent(selection) && selection.network == networkProbeEpoch.get()
                             && source != currentActiveProxy && endpoint.equals(probeEndpoint(candidate))) {
                         boolean alive = time >= 0;
-                        if (candidate.type == 1) {
+                        if (candidate.type == 1 || candidate.type == 0) {
                             recordDirectMtprotoProbeOutcome(selection.network, hadDirectTcp, preferBypass, alive, viaLocalBypass);
                         }
                         ProxyItem measured = source;
@@ -6975,9 +7398,12 @@ public static void reportProxyFailure() {
         long finishedNow = SystemClock.elapsedRealtime();
         lastCatalogCycleFinishedAtMs = finishedNow;
         int freshCount = getSelectableProxies().size();
+        long cycleCooldown = computeAutoCatalogCooldownMs(ColgramDpiBypass.isCellularNetwork(), freshCount);
+        lastCatalogCycleCooldownMs = cycleCooldown;
         if (freshCount >= AUTO_CATALOG_STOP_TARGET) {
             lastHealthyCatalogCheckAtMs = finishedNow;
         }
+        ColgramGuestProxyProbe.releaseIdleConnection();
         rememberRelays();
         if (!ColgramDpiBypass.isCellularNetwork() && !ColgramPowerGuard.shouldThrottle(appContext)) {
             prewarmWifiSocksRelaysAsync();
@@ -6990,19 +7416,21 @@ public static void reportProxyFailure() {
         notifyProxySettingsChanged();
         finishScheduledCatalogCheck(true);
         if (ColgramUiBridge.isAppInForeground()) {
-            long nextDelay = Math.max(delayMs, autoCatalogCooldownMs());
+            long nextDelay = freshCount <= 0 ? cycleCooldown : Math.max(delayMs, cycleCooldown);
             scheduleBackgroundProxyCheck(nextDelay);
         }
     }
 
     /** Explicit public-proxy mode: no endpoint reaches JNI until its protocol check succeeds. */
     public static void selectPublicProxy(Context context) {
+        markProxyScreenActive();
         selectUserProxyForEpoch(context, null, ColgramRouteEpoch.next(), true);
     }
 
     /** A saved/manual entry stays saved on failure, but is not installed without a verdict. */
     public static void selectUserProxy(Context context, String address, int port, String secret,
                                        int type, String user, String password) {
+        markProxyScreenActive();
         ProxyItem requested = new ProxyItem(address, port, secret, type, user, password);
         ProxyItem pooled = findPoolCandidate(requested);
         if (pooled != null) {
@@ -7208,7 +7636,9 @@ public static void reportProxyFailure() {
                 try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
                     socket.setTcpNoDelay(true);
                     android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-                    if (sysVpn != null && !sysVpn.protect(socket)) continue;
+                    if (sysVpn != null && !sysVpn.protect(socket)) {
+                        Log.d(TAG, "probePublicCandidateTcp protect(Socket) returned false on self-excluded app; continuing");
+                    }
                     socket.connect(new InetSocketAddress(address, candidate.port), Math.min(directConnectBudget, remaining));
                     String numeric = address.getHostAddress();
                     int rtt = (int) (SystemClock.elapsedRealtime() - started);
@@ -7259,7 +7689,9 @@ public static void reportProxyFailure() {
             try {
                 sock = new Socket(java.net.Proxy.NO_PROXY);
                 sock.setTcpNoDelay(true);
-                if (sysVpn != null && !sysVpn.protect(sock)) continue;
+                if (sysVpn != null && !sysVpn.protect(sock)) {
+                    Log.d(TAG, "probeRelayViaWssOverSocks protect(Socket) returned false on self-excluded app; continuing");
+                }
                 sock.connect(new InetSocketAddress(relayAddr, relayPort), Math.min(1_800, rem));
                 sock.setSoTimeout(Math.min(2_200, remainingDeadline(started, budgetMs)));
                 if (!ColgramSocks5Codec.requestConnectHost(
@@ -7309,7 +7741,7 @@ public static void reportProxyFailure() {
         // Reserve slots for fresh feed rows even if old endpoints refuse immediately.
         final boolean cellular = ColgramDpiBypass.isCellularNetwork();
         int budget = selection.catalogOnly
-                ? (cellular ? MAX_CELLULAR_BACKGROUND_TCP_CHECKS : MAX_BACKGROUND_TCP_CHECKS)
+                ? backgroundTcpCheckLimit(cellular, manualCatalogScanRequested)
                 : MAX_SELECTION_TCP_CHECKS;
         // Allow up to 10 concurrent TCP slots on cellular when discovering proxies; on cellular
         // without strict L3 whitelist prioritize FakeTLS MTProto (~75% MTProto / 25% SOCKS5).
@@ -7494,10 +7926,11 @@ public static void reportProxyFailure() {
         if (!selection.guestEligible || selection.guestInFlight >= ColgramGuestProxyProbe.MAX_PARALLEL
                 || selection.guestAttempts >= MAX_SELECTION_GUEST_CHECKS
                 || selection.guestAttempted.contains(candidate)
-                || selection.deadline - SystemClock.elapsedRealtime() < ColgramGuestProxyProbe.CHECK_TIMEOUT_MS
+                || selection.deadline - SystemClock.elapsedRealtime() < 3_500L
                 || candidate.type == 2) return false;
         final String endpoint = probeEndpoint(candidate);
-        boolean preferBypass = candidate.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS;
+        final boolean hadDirectTcp = candidate.reachability == ProxyItem.Reachability.DIRECT;
+        final boolean preferBypass = shouldPreferBypassForBackgroundProbe(candidate, selection.network);
         boolean started = ColgramGuestProxyProbe.checkThroughBase(appContext, candidate.address, candidate.port,
                 candidate.user, candidate.password, candidate.secret, selection.requested == null, preferBypass,
                 (time, reason, viaLocalBypass) -> mainHandler.post(() -> {
@@ -7506,6 +7939,9 @@ public static void reportProxyFailure() {
                     selection.guestInFlight--;
                     selection.guestPending = selection.guestInFlight > 0;
                     boolean alive = time >= 0 && endpoint.equals(probeEndpoint(candidate));
+                    if (candidate.type == 1 || candidate.type == 0) {
+                        recordDirectMtprotoProbeOutcome(selection.network, hadDirectTcp, preferBypass, alive, viaLocalBypass);
+                    }
                     selection.guestResult = alive ? "verified" : reason;
                     if (alive) {
                         candidate.pingMs = (int) Math.min(Integer.MAX_VALUE, time);
@@ -7634,10 +8070,12 @@ public static void reportProxyFailure() {
             mainHandler.removeCallbacks(selection.timeout);
             mainHandler.removeCallbacks(selection.tick);
             proxySelection = null;
+            ColgramGuestProxyProbe.releaseIdleConnection();
             scheduleBackgroundProxyCheck(BACKGROUND_PROXY_BUSY_RETRY_MS);
             notifyProxySettingsChanged();
             startFastNativeChecks();
-            if (selection.requested == null && ColgramConfig.isBuiltinProxyEnabled()) sweepFast(null);
+            if (selection.requested == null && ColgramConfig.isBuiltinProxyEnabled()
+                    && backgroundProxySelection == null) sweepFast(null);
         });
     }
 
@@ -7964,6 +8402,12 @@ public static void reportProxyFailure() {
      * a zeroed or stale-red proxy list.
      */
     public static void hydrateStockProxyListNow() {
+        markProxyScreenActive();
+        if (getSelectableProxies().isEmpty()) {
+            lastCatalogCycleFinishedAtMs = 0L;
+            lastCatalogCycleCooldownMs = 0L;
+            lastHealthyCatalogCheckAtMs = 0L;
+        }
         Context ctx = appContext;
         if (ctx == null) return;
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -8570,7 +9014,9 @@ public static void reportProxyFailure() {
         return c;
     }
 
-    private static final long L3_RELAY_REFRESH_COOLDOWN_MS = 60_000L;
+    static final int MAX_L3_HARVEST_FEEDS_PER_PASS = 3;
+    static final int MAX_L3_HARVEST_RELAYS_PER_PASS = 20;
+    private static final long L3_RELAY_REFRESH_COOLDOWN_MS = 10L * 60_000L;
     private static final long DEAD_RELAY_TTL_MS = 180_000L;
     private static final long L3_EMERGENCY_WARP_COOLDOWN_MS = 120_000L;
     private static final int TIER2_RELAY_RTT_OFFSET_MS = 600;
@@ -8810,9 +9256,9 @@ public static void reportProxyFailure() {
 
     static long l3RelayRefreshCooldownMs() {
         int streak = l3ZeroRelayStreak;
-        if (streak <= 0) return 3_000L;
-        if (streak == 1) return 8_000L;
-        if (streak == 2) return 20_000L;
+        if (streak <= 0) return 15_000L;
+        if (streak == 1) return 60_000L;
+        if (streak == 2) return 3L * 60_000L;
         return L3_RELAY_REFRESH_COOLDOWN_MS;
     }
 
@@ -8857,6 +9303,7 @@ public static void reportProxyFailure() {
 
     /** Fast parallel TCP+SOCKS5 probe of cached/remembered relays when L3 blocking is detected. */
     private static void fastProbeCachedRelaysForL3() {
+        final int maxTargets = ColgramDpiBypass.isCellularNetwork() ? 12 : 20;
         final List<ProxyItem> socksTargets = new ArrayList<>();
         synchronized (verifiedPool) {
             for (ProxyItem p : verifiedPool) {
@@ -8865,7 +9312,7 @@ public static void reportProxyFailure() {
                 if (isRelayDead(p.address, p.port)) continue;
                 if (p.socksGreetedOk && p.socksConnectOk) continue;
                 socksTargets.add(p);
-                if (socksTargets.size() >= 24) break;
+                if (socksTargets.size() >= maxTargets) break;
             }
         }
         for (final ProxyItem item : socksTargets) {
@@ -8897,8 +9344,10 @@ public static void reportProxyFailure() {
         synchronized (relayPool) {
             relaySnap = new ArrayList<>(relayPool);
         }
+        int probedRelays = 0;
         for (final ColgramProxyChain.Relay relay : relaySnap) {
             if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
+            if (++probedRelays > maxTargets) break;
             l3RelayProbers.execute(() -> {
                 int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
                 relay.rttMs = rtt;

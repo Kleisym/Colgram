@@ -4231,8 +4231,15 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         eol_patch_fn,
         marker="final boolean qualityFull = MessagesController.getInstance(currentAccount).storyQualityFull;\n        if (true || UserConfig.getInstance(currentAccount).isPremium())",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         mc_path,
+        [
+            (
+                "    public boolean isStoryQualityFullOnAccount() {\n"
+                "        return storyQualityFull;\n"
+                "    }"
+            ),
+        ],
         (
             "    public boolean isStoryQualityFullOnAccount() {\n"
             "        return getUserConfig().isPremium() && storyQualityFull;\n"
@@ -4240,12 +4247,12 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         ),
         (
             "    public boolean isStoryQualityFullOnAccount() {\n"
-            "        return storyQualityFull;\n"
+            "        return storyQualityFull && ApplicationLoader.isConnectedToWiFi();\n"
             "    }"
         ),
-        "MessagesController.java CG27 unlock local Stories HD playback quality",
+        "MessagesController.java CG30 gate local Stories HD playback quality to Wi-Fi",
         eol_patch_fn,
-        marker="public boolean isStoryQualityFullOnAccount() {\n        return storyQualityFull;",
+        marker="public boolean isStoryQualityFullOnAccount() {\n        return storyQualityFull && ApplicationLoader.isConnectedToWiFi();",
     )
 
     # 3d. Allow installing emoji packs (for Saved Messages tags & local folder titles)

@@ -96,6 +96,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int quickBarRow;
     private int bottomBarRow;
     private int colgramNotificationsRow;
+    private int antiReactionsRow;
     private int maxAnonymityRow;
     private int ghostReadRow;
     private int ghostTypingRow;
@@ -146,14 +147,20 @@ public class ColgramSettingsActivity extends BaseFragment {
                 + "|" + isAndroidVpnActive();
     }
 
+    private static final long NETWORK_STATE_POLL_INTERVAL_MS = 3000L;
+
     private final Runnable refreshVisibleNetworkState = new Runnable() {
         @Override
         public void run() {
             if (!screenVisible) return;
+            Context pollCtx = getParentActivity();
+            if (pollCtx != null && org.colgram.core.ColgramPowerGuard.isPowerSaveMode(pollCtx)) {
+                return;
+            }
             String state = buildVisibleNetworkState();
             if (!state.equals(lastVisibleNetworkState)) {
                 lastVisibleNetworkState = state;
-                if (listAdapter != null && getParentActivity() != null) {
+                if (listAdapter != null && pollCtx != null) {
                     int[] rowsToUpdate = {
                             heroBannerRow, directConnectionRow, publicProxyRow, cloudflareWarpRow,
                             subscriptionRow, subscriptionNodeRow, currentProxyRow,
@@ -174,7 +181,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     }
                 }
             }
-            uiHandler.postDelayed(this, 1500L);
+            uiHandler.postDelayed(this, NETWORK_STATE_POLL_INTERVAL_MS);
         }
     };
 
@@ -246,6 +253,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         ColgramPremiumConfig.init(getParentActivity());
         org.colgram.core.ColgramLocalProfileStore.init(getParentActivity());
         org.colgram.core.ColgramNotificationPrefs.init(getParentActivity());
+        org.colgram.core.ColgramAntiReactionsStore.init(getParentActivity());
         updateRows();
         return true;
     }
@@ -313,6 +321,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         quickBarRow = rowCount++;
         bottomBarRow = rowCount++;
         colgramNotificationsRow = rowCount++;
+        antiReactionsRow = rowCount++;
         maxAnonymityRow = rowCount++;
         ghostReadRow = rowCount++;
         ghostTypingRow = rowCount++;
@@ -688,6 +697,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                 });
             } else if (position == colgramNotificationsRow) {
                 presentFragment(new ColgramNotificationsActivity());
+            } else if (position == antiReactionsRow) {
+                ColgramAntiReactionsHelper.showAntiReactionsSettingsSheet(this, () -> {
+                    if (listAdapter != null && antiReactionsRow >= 0) {
+                        listAdapter.notifyItemChanged(antiReactionsRow);
+                    }
+                });
             } else if (position == maxAnonymityRow) {
                 boolean val = !ColgramConfig.isMaxAnonymityEnabled();
                 ColgramConfig.setMaxAnonymityEnabled(val);
@@ -1011,6 +1026,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             if (localProfileRow >= 0) listAdapter.notifyItemChanged(localProfileRow);
             if (fakeChatToggleRow >= 0) listAdapter.notifyItemChanged(fakeChatToggleRow);
             if (fakeChatListRow >= 0) listAdapter.notifyItemChanged(fakeChatListRow);
+            if (antiReactionsRow >= 0) listAdapter.notifyItemChanged(antiReactionsRow);
         }
         uiHandler.removeCallbacks(refreshVisibleNetworkState);
         uiHandler.postDelayed(refreshVisibleNetworkState, 400L);
@@ -2076,7 +2092,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             int position = holder.getAdapterPosition();
             return position == cloakEnabledRow || position == cloakModelRow || position == sessionHygieneRow ||
                    position == antiDeleteRow || position == antiDeleteSelfRow || position == antiDeleteHighlightRow || position == antiDeleteWipeRow || position == preserveMediaRow || position == editHistoryRow || position == autoHidePhoneRow || position == saveOneTimeMediaRow || position == hideScreenshotNotifyRow || position == forwardNoQuoteRow || position == showMessageSecondsRow || position == showMessageIdRow ||
-                   position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
+                   position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == antiReactionsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
                    position == sandboxStorageRow || position == sandboxFilesRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == menuEffectsRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
@@ -2107,7 +2123,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == directConnectionRow || position == publicProxyRow || position == cloudflareWarpRow
                     || position == subscriptionRow || position == subscriptionNodeRow
                     || position == callsRow || position == browserRow
-                    || position == bottomBarRow || position == colgramNotificationsRow || position == premiumRow || position == localProfileRow || position == fakeChatListRow || position == filesHubRow || position == storageCapRow
+                    || position == bottomBarRow || position == colgramNotificationsRow || position == antiReactionsRow || position == premiumRow || position == localProfileRow || position == fakeChatListRow || position == filesHubRow || position == storageCapRow
                     || position == liveWallpaperRow || position == settingsBackupRow || position == pluginsRow
                     || position == autoReplyRow || position == botTestRow || position == dataSettingsRow) {
                 return 7; // TextDetailSettingsCell (two-line wrap-safe layout)
@@ -2507,6 +2523,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Уведомления Colgram",
                                 org.colgram.core.ColgramNotificationPrefs.formatSummary(),
                                 R.drawable.msg_notifications, ColgramMenuChrome.COLOR_BLUE, true);
+                    } else if (position == antiReactionsRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Анти-реакции (чаты и папки)",
+                                ColgramAntiReactionsHelper.getSettingsSummary(currentAccount),
+                                R.drawable.msg_reactions, ColgramMenuChrome.COLOR_ROSE, true);
                     } else if (position == premiumRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Colgram Premium+",
                                 "Теги в Избранном, 0 рекламы, локальный STT и переводчик",

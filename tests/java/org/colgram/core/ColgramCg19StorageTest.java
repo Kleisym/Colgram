@@ -56,13 +56,13 @@ public final class ColgramCg19StorageTest {
     private static void testDefaultsAndSettingsContracts() {
         ColgramConfig.resetForTest();
         ColgramShieldConfig.resetForTest();
-        check(ColgramShieldConfig.DEFAULT_STORAGE_HARD_CAP_MB == 512,
-                "Default cap must be 512 MB");
+        check(ColgramShieldConfig.DEFAULT_STORAGE_HARD_CAP_MB == 1536,
+                "Default cap must be 1536 MB");
         check(ColgramStorageCapEnforcer.isSingularInfiniteModeEnabled(),
                 "Singular Infinite Mode must be ON by default");
         String subtitle = ColgramStorageCapEnforcer.formatSingularSettingsSubtitle(null);
-        check(subtitle != null && subtitle.contains("512") && subtitle.contains("∞"),
-                "Singular settings subtitle must mention 512 and Cloud infinity, got: " + subtitle);
+        check(subtitle != null && subtitle.contains("1536") && subtitle.contains("∞"),
+                "Singular settings subtitle must mention 1536 and Cloud infinity, got: " + subtitle);
     }
 
     private static void testPhaseABloatsAndDiskBreakdown() throws Exception {

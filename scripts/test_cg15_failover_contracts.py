@@ -205,7 +205,8 @@ class Cg15FailoverContractsTest(unittest.TestCase):
 
         wd = _extract_method(pm, "private static void connectionWatchdogTick()")
         self.assertNotIn("resetL3WhitelistCache()", wd)
-        self.assertEqual(wd.count("refreshBypassAfterLocalStall();"), 2)
+        # 3 call sites: CG30 >=75s continuous TG_STATE_UPDATING watchdog + zero main-DC RX >=16s + stalled local base
+        self.assertEqual(wd.count("refreshBypassAfterLocalStall();"), 3)
 
         recheck = _extract_method(pm, "public static void recheckBypassListener()")
         self.assertIn("ColgramDpiBypass.probeStrictL3WhitelistStatus()", recheck)

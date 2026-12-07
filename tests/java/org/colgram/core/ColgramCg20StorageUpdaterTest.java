@@ -153,26 +153,26 @@ public final class ColgramCg20StorageUpdaterTest {
     }
 
     private static void testShieldConfigV6Migration() {
-        // Case 1: CG18 upgrader stuck on 1024 MB default with v5=true -> migrates cleanly to 512 MB!
+        // Case 1: Legacy upgrader above CG30 default (2048 MB > 1536 MB) with v5=true -> migrates cleanly to 1536 MB!
         ColgramConfig.resetForTest();
         ColgramShieldConfig.resetForTest();
         MemorySharedPreferences spUpgrade = new MemorySharedPreferences();
         spUpgrade.data.put("colgram_shield_singular_v5_migrated", true);
         spUpgrade.data.put("storage_cap_enabled", true);
-        spUpgrade.data.put("storage_hard_cap_mb", 1024);
+        spUpgrade.data.put("storage_hard_cap_mb", 2048);
         ColgramShieldConfig.initForTest(spUpgrade);
-        check(ColgramShieldConfig.getStorageHardCapMb() == 512,
-                "CG18 1024 MB default must migrate down to 512 MB on v6, got=" + ColgramShieldConfig.getStorageHardCapMb());
+        check(ColgramShieldConfig.getStorageHardCapMb() == 1536,
+                "Legacy 2048 MB over-default cap must migrate down to 1536 MB on v6, got=" + ColgramShieldConfig.getStorageHardCapMb());
         check(ColgramShieldConfig.isStorageCapEnabled(),
                 "Storage cap must remain enabled after v6 migration");
         check(ColgramShieldConfig.consumeNeedsInitialSingularVacuum(),
-                "v6 migration from 1024->512 must flag initial singular vacuum");
+                "v6 migration from 2048->1536 must flag initial singular vacuum");
 
-        // Case 2: Subsequent explicit 1024 MB choice after v6 is migrated -> preserved!
-        spUpgrade.data.put("storage_hard_cap_mb", 1024);
+        // Case 2: Subsequent explicit 2048 MB choice after v6 is migrated -> preserved!
+        spUpgrade.data.put("storage_hard_cap_mb", 2048);
         ColgramShieldConfig.initForTest(spUpgrade);
-        check(ColgramShieldConfig.getStorageHardCapMb() == 1024,
-                "Post-v6 user choice 1024 MB must be preserved");
+        check(ColgramShieldConfig.getStorageHardCapMb() == 2048,
+                "Post-v6 user choice 2048 MB must be preserved");
     }
 
     private static void testStorageCapOtaProtectionAndBreakdown() throws Exception {

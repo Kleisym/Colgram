@@ -133,16 +133,20 @@ public final class ColgramCg27SpeedBypassTest {
                     "healthy Main DC session must stay untouched");
 
             // Also test reapStaleSessionsAt bypassing 256B / 45s blind spot on TCP_INFO stall
+            // while respecting CG30 unified MAIN_DC_STALLED_REAP_QUIET_RX_MS (20s) guard on fresh Main DC RX.
             DummySocket stalled2Client = new DummySocket();
             DummyCloseable stalled2Upstream = new DummyCloseable();
             ColgramDpiBypass.ActiveSession stalled2 =
                     ColgramDpiBypass.registerActiveSessionAt(stalled2Client, stalled2Upstream, true, true, t0);
             stalled2.onUpstreamRx(t0 + 100L);
-            stalled2.onClientTx(t0 + 200L, 48); // < 256B, only 3s elapsed
+            stalled2.onClientTx(t0 + 200L, 48); // < 256B
             ColgramDpiBypass.setTcpStallProbeForTest(u -> u == stalled2Upstream);
             boolean[] reapedMain2 = new boolean[1];
-            int reaped2 = ColgramDpiBypass.reapStaleSessionsAt(t0 + 3_200L, 45_000L, 0L, reapedMain2);
-            check(reaped2 == 1, "reapStaleSessionsAt must immediately reap TCP-stalled session even at 48B/3s");
+            int reaped2Early = ColgramDpiBypass.reapStaleSessionsAt(t0 + 3_200L, 45_000L, 0L, reapedMain2);
+            check(reaped2Early == 0 && !reapedMain2[0] && !stalled2Upstream.closed.get(),
+                    "reapStaleSessionsAt must spare established Main DC with fresh RX (<20s) on transient stall hint");
+            int reaped2 = ColgramDpiBypass.reapStaleSessionsAt(t0 + 20_200L, 45_000L, 0L, reapedMain2);
+            check(reaped2 == 1, "reapStaleSessionsAt must reap TCP-stalled quiet Main DC (>=20s RX) even at 48B/<45s");
             check(reapedMain2[0], "reapStaleSessionsAt must report reapedMainDc=true when Main DC stalled");
             check(stalled2Upstream.closed.get(), "stalled2 upstream must be closed");
         } finally {
@@ -176,11 +180,14 @@ public final class ColgramCg27SpeedBypassTest {
             check(!ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 22_500L),
                     "Main DC with >=20s unreplied TX must NOT report live");
 
-            // TCP_INFO stalled must return false immediately even 100ms after RX
+            // TCP_INFO stalled: CG30 unified isSessionEffectivelyStalled suppresses transient hint <20s after RX,
+            // then reports NOT live once quiet >=20s (still well below 45s freshness ceiling)
             main.onUpstreamRx(t0 + 11_000L);
             ColgramDpiBypass.setTcpStallProbeForTest(u -> u == upstream);
-            check(!ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 11_100L),
-                    "TCP-stalled Main DC must NEVER report live");
+            check(ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 11_100L),
+                    "Established Main DC 100ms after RX stays live under transient TCP stall hint");
+            check(!ColgramDpiBypass.hasLiveEstablishedMainDcSessionAt(t0 + 31_100L),
+                    "TCP-stalled quiet Main DC (>=20s since RX) must NOT report live");
         } finally {
             ColgramDpiBypass.setTcpStallProbeForTest(null);
             ColgramDpiBypass.closeAllActiveSessions();
@@ -193,16 +200,16 @@ public final class ColgramCg27SpeedBypassTest {
                 "Wi-Fi active keepalive must be (28, 5, 4, 30_000), got " + Arrays.toString(wifi));
 
         int[] cellActive = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
-        check(Arrays.equals(cellActive, new int[]{28, 5, 4, 35_000}),
-                "Cellular ACTIVE keepalive must be (28, 5, 4, 35_000), got " + Arrays.toString(cellActive));
+        check(Arrays.equals(cellActive, new int[]{45, 10, 4, 35_000}),
+                "Cellular ACTIVE keepalive must be (45, 10, 4, 35_000), got " + Arrays.toString(cellActive));
 
         int[] cellEco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
-        check(Arrays.equals(cellEco, new int[]{40, 10, 3, 35_000}),
-                "Cellular ECO keepalive must remain battery-friendly (40, 10, 3, 35_000)");
+        check(Arrays.equals(cellEco, new int[]{75, 15, 3, 35_000}),
+                "Cellular ECO keepalive must remain battery-friendly (75, 15, 3, 35_000)");
 
         int[] cellDoze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
-        check(Arrays.equals(cellDoze, new int[]{55, 15, 3, 45_000}),
-                "Cellular DOZE keepalive must remain battery-friendly (55, 15, 3, 45_000)");
+        check(Arrays.equals(cellDoze, new int[]{120, 20, 3, 45_000}),
+                "Cellular DOZE keepalive must remain battery-friendly (120, 20, 3, 45_000)");
     }
 
     @SuppressWarnings("unchecked")
@@ -290,20 +297,22 @@ public final class ColgramCg27SpeedBypassTest {
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 2,
                     "Wi-Fi media DC -4 cap must be 2");
 
-            // Active foreground cellular caps
+            // Active foreground cellular caps (CG30 lean {2, -2} x 1/bucket)
             ColgramDpiBypass.setCellularNetwork(true);
             ColgramTelegramWsBridge.setCellularNetwork(true);
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 2,
-                    "Active foreground cellular media DC -2 cap must be 2");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 2,
-                    "Active foreground cellular media DC -5 cap must be 2");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
+                    "Cellular media DC -2 cap must be 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0,
+                    "Cellular media DC -5 cap must be 0 under CG30 lean {2,-2} cap");
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1,
                     "Cellular generic DC 2 cap must remain 1");
 
-            // Background cellular drops back to 1 for battery conservation
+            // Background cellular keeps lean {2, -2} cap (DC -5 stays 0, DC -2 stays 1)
             ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.FALSE);
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 1,
-                    "Background cellular media DC -5 cap must drop to 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0,
+                    "Background cellular media DC -5 cap must remain 0");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
+                    "Background cellular media DC -2 cap must remain 1");
             ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.TRUE);
 
             // DataSaver gate

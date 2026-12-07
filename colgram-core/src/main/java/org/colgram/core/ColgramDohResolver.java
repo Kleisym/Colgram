@@ -716,6 +716,23 @@ public final class ColgramDohResolver {
         return !inForeground && cellular && hasWarmCache;
     }
 
+    static boolean isModeACatalogPrefetchHost(String key) {
+        if (key == null) return false;
+        String k = key.toLowerCase(java.util.Locale.ROOT);
+        return "github.com".equals(k)
+                || "raw.githubusercontent.com".equals(k)
+                || "cdn.jsdelivr.net".equals(k);
+    }
+
+    static boolean shouldPrefetchCriticalHost(String key, boolean allowNonTelegramPrefetch) {
+        if (key == null || key.isEmpty()) return false;
+        String k = key.toLowerCase(java.util.Locale.ROOT);
+        if (allowNonTelegramPrefetch) return true;
+        return k.endsWith(".telegram.org")
+                || k.endsWith(".telegram.dog")
+                || isModeACatalogPrefetchHost(k);
+    }
+
     public static void prefetchCriticalHosts() {
         if (!ColgramConfig.isDohEnabled()) return;
         if (shouldSkipBulkPrefetchOnBackgroundCellular(
@@ -733,13 +750,23 @@ public final class ColgramDohResolver {
             String key = host.toLowerCase(java.util.Locale.ROOT);
             if (!allowNonTelegramPrefetch
                     && !key.endsWith(".telegram.org")
-                    && !key.endsWith(".telegram.dog")) {
+                    && !key.endsWith(".telegram.dog")
+                    && !isModeACatalogPrefetchHost(key)) {
                 continue;
             }
             boolean[] needsRefresh = new boolean[1];
             InetAddress[] hit = getCachedEntryWithSwr(cache, key, now, needsRefresh);
             if (hit != null && hit.length > 0 && !needsRefresh[0]) continue;
             prefetch(host);
+        }
+        if (!allowNonTelegramPrefetch) {
+            // Warm primary catalog feed host in Mode A too so first catalog scan never hits cold DoH discovery.
+            String modeAFeedHost = "raw.githubusercontent.com";
+            boolean[] needsRefresh = new boolean[1];
+            InetAddress[] hit = getCachedEntryWithSwr(cache, modeAFeedHost, now, needsRefresh);
+            if (hit == null || hit.length == 0 || needsRefresh[0]) {
+                prefetch(modeAFeedHost);
+            }
         }
     }
 

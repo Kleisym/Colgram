@@ -40,6 +40,11 @@ public final class ColgramLocalProfileStore {
     public static final String RARITY_EPIC = "epic";
     public static final String RARITY_LEGENDARY = "legendary";
 
+    public static final String SOURCE_CATALOG = "catalog";
+    public static final String SOURCE_COLLECTIBLE = "collectible";
+    public static final String SOURCE_STICKER = "sticker";
+    public static final String SOURCE_OFFLINE = "offline";
+
     public static final int MIN_GIFT_NUM = 1;
     public static final int MAX_GIFT_NUM = 999999;
 
@@ -57,6 +62,7 @@ public final class ColgramLocalProfileStore {
     private static final ConcurrentHashMap<Integer, Boolean> enabledCache = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, CosmeticsSpec> cosmeticsCache = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, List<LocalGiftSpec>> giftsCache = new ConcurrentHashMap<>();
+    private static final CosmeticsSpec EMPTY_COSMETICS_READ_ONLY = new CosmeticsSpec();
 
     /** Authentic Telegram Star Gift collectible backdrop preset (24-bit RGB channels). */
     public static final class BackdropPreset {
@@ -137,6 +143,53 @@ public final class ColgramLocalProfileStore {
             new FallbackModelPreset("star_fill",         "Nova Emblem",      "Solid Star",       3)
     ));
 
+    /** Authentic Telegram-style Collectible NFT showcase starter templates. */
+    public static final class CollectibleShowcasePreset {
+        public final String title;
+        public final String modelName;
+        public final String fallbackRawKey;
+        public final int backdropId;
+        public final int sampleNum;
+        public final int availabilityIssued;
+        public final int availabilityTotal;
+        public final long starsCost;
+        public final String rarityKind;
+        public final int modelRarityPermille;
+        public final int backdropRarityPermille;
+
+        public CollectibleShowcasePreset(String title, String modelName, String fallbackRawKey,
+                                         int backdropId, int sampleNum, int availabilityIssued,
+                                         int availabilityTotal, long starsCost, String rarityKind,
+                                         int modelRarityPermille, int backdropRarityPermille) {
+            this.title = title;
+            this.modelName = modelName;
+            this.fallbackRawKey = fallbackRawKey;
+            this.backdropId = backdropId;
+            this.sampleNum = sampleNum;
+            this.availabilityIssued = availabilityIssued;
+            this.availabilityTotal = availabilityTotal;
+            this.starsCost = starsCost;
+            this.rarityKind = rarityKind;
+            this.modelRarityPermille = modelRarityPermille;
+            this.backdropRarityPermille = backdropRarityPermille;
+        }
+    }
+
+    public static final List<CollectibleShowcasePreset> COLLECTIBLE_SHOWCASE_PRESETS = Collections.unmodifiableList(Arrays.asList(
+            new CollectibleShowcasePreset("Astral Shard",     "Obsidian Prism",   "gift_upgrade",      9,  1,    2140, 3000,  5000L,  RARITY_PERMILLE, 5,  15),
+            new CollectibleShowcasePreset("Plush Pepe",       "Onyx Frog",        "msg_emoji_cat",     4,  7,    1950, 2000,  10000L, RARITY_LEGENDARY, 5, 10),
+            new CollectibleShowcasePreset("Durov's Cap",      "Midnight Silk",    "star_fill",         1,  42,   4800, 5000,  2500L,  RARITY_EPIC,     10, 15),
+            new CollectibleShowcasePreset("Eternal Rose",     "Crimson Bloom",    "email_setup_heart", 8,  777,  14200,20000, 500L,   RARITY_PERMILLE, 15, 20),
+            new CollectibleShowcasePreset("Golden Vault",     "Pure Bullion",     "stars_topup",       12, 1337, 8500, 10000, 1000L,  RARITY_RARE,     10, 15),
+            new CollectibleShowcasePreset("Ion Gem",          "Sapphire Core",    "emoji_stars",       2,  88,   3200, 5000,  1500L,  RARITY_PERMILLE, 8,  12),
+            new CollectibleShowcasePreset("Eternal Flame",    "Amber Blaze",      "fire_on",           6,  101,  6400, 10000, 750L,   RARITY_PERMILLE, 12, 18),
+            new CollectibleShowcasePreset("Loot Bag",         "Emerald Stash",    "premium_gift",      7,  555,  11000,15000, 1000L,  RARITY_PERMILLE, 15, 20),
+            new CollectibleShowcasePreset("Star Nova",        "Radiant Crown",    "star_premium_2",    3,  99,   4100, 5000,  2000L,  RARITY_EPIC,     10, 15),
+            new CollectibleShowcasePreset("Comet Trail",      "Turquoise Spark",  "stars_send",        13, 2025, 9200, 12000, 500L,   RARITY_UNCOMMON, 20, 25),
+            new CollectibleShowcasePreset("Royal Cake",       "Rose Velvet",      "cake",              11, 365,  18500,25000, 250L,   RARITY_PERMILLE, 25, 20),
+            new CollectibleShowcasePreset("Vintage Box",      "Bronze Edition",   "gift",              23, 12,   7500, 10000, 100L,   RARITY_PERMILLE, 20, 25)
+    ));
+
     /** Per-account local visual profile customization specification. */
     public static final class CosmeticsSpec {
         public boolean premiumBadge;
@@ -188,6 +241,7 @@ public final class ColgramLocalProfileStore {
         public boolean isUnique = true;
         public long catalogGiftId;
         public String title = "Classic Gift";
+        public String slug = "";
         public String modelName = "Gift Box";
         public long modelDocId;
         public String modelDocB64 = "";
@@ -195,6 +249,7 @@ public final class ColgramLocalProfileStore {
         public int num = 1;
         public int availabilityIssued = 1000;
         public int availabilityTotal = 10000;
+        public long starsCost = 50L;
         public int backdropId = 1;
         public String backdropName = "Midnight Blue";
         public int centerRgb = 0x5B7DA6;
@@ -206,12 +261,18 @@ public final class ColgramLocalProfileStore {
         public String patternDocB64 = "";
         public String rarityKind = RARITY_PERMILLE;
         public int rarityPermille = 15;
+        public int backdropRarityPermille = 15;
+        public int patternRarityPermille = 15;
         public boolean limited = true;
         public boolean senderAnonymous = true;
         public String senderName = "";
+        public long senderUserId;
         public String message = "";
         public int dateSec;
         public boolean pinnedToTop;
+        public boolean wearAsTheme;
+        public boolean hiddenOnProfile;
+        public String sourceKind = SOURCE_OFFLINE;
         public int orderIndex;
 
         public LocalGiftSpec() {}
@@ -222,6 +283,7 @@ public final class ColgramLocalProfileStore {
             g.isUnique = this.isUnique;
             g.catalogGiftId = this.catalogGiftId;
             g.title = nonNull(this.title);
+            g.slug = nonNull(this.slug);
             g.modelName = nonNull(this.modelName);
             g.modelDocId = this.modelDocId;
             g.modelDocB64 = nonNull(this.modelDocB64);
@@ -229,6 +291,7 @@ public final class ColgramLocalProfileStore {
             g.num = clampInt(this.num, MIN_GIFT_NUM, MAX_GIFT_NUM);
             g.availabilityIssued = Math.max(1, this.availabilityIssued);
             g.availabilityTotal = Math.max(g.availabilityIssued, this.availabilityTotal);
+            g.starsCost = Math.max(0L, this.starsCost);
             g.backdropId = this.backdropId;
             g.backdropName = nonNull(this.backdropName);
             g.centerRgb = this.centerRgb & 0x00FFFFFF;
@@ -240,12 +303,18 @@ public final class ColgramLocalProfileStore {
             g.patternDocB64 = nonNull(this.patternDocB64);
             g.rarityKind = sanitizeRarityKind(this.rarityKind);
             g.rarityPermille = clampInt(this.rarityPermille, 1, 1000);
+            g.backdropRarityPermille = clampInt(this.backdropRarityPermille > 0 ? this.backdropRarityPermille : g.rarityPermille, 1, 1000);
+            g.patternRarityPermille = clampInt(this.patternRarityPermille > 0 ? this.patternRarityPermille : g.rarityPermille, 1, 1000);
             g.limited = this.limited;
             g.senderAnonymous = this.senderAnonymous;
             g.senderName = nonNull(this.senderName);
+            g.senderUserId = Math.max(0L, this.senderUserId);
             g.message = nonNull(this.message);
             g.dateSec = this.dateSec;
             g.pinnedToTop = this.pinnedToTop;
+            g.wearAsTheme = this.wearAsTheme;
+            g.hiddenOnProfile = this.hiddenOnProfile;
+            g.sourceKind = sanitizeSourceKind(this.sourceKind);
             g.orderIndex = Math.max(0, this.orderIndex);
             return g;
         }
@@ -258,6 +327,28 @@ public final class ColgramLocalProfileStore {
             this.edgeRgb = preset.edgeRgb;
             this.patternRgb = preset.patternRgb;
             this.textRgb = preset.textRgb;
+        }
+
+        public void applyShowcasePreset(CollectibleShowcasePreset preset) {
+            if (preset == null) return;
+            this.isUnique = true;
+            this.catalogGiftId = 0L;
+            this.modelDocId = 0L;
+            this.modelDocB64 = "";
+            this.title = preset.title;
+            this.modelName = preset.modelName;
+            this.fallbackRawKey = sanitizeFallbackKey(preset.fallbackRawKey);
+            this.num = clampInt(preset.sampleNum, MIN_GIFT_NUM, MAX_GIFT_NUM);
+            this.availabilityIssued = Math.max(1, preset.availabilityIssued);
+            this.availabilityTotal = Math.max(this.availabilityIssued, preset.availabilityTotal);
+            this.starsCost = Math.max(0L, preset.starsCost);
+            this.rarityKind = sanitizeRarityKind(preset.rarityKind);
+            this.rarityPermille = clampInt(preset.modelRarityPermille, 1, 1000);
+            this.backdropRarityPermille = clampInt(preset.backdropRarityPermille, 1, 1000);
+            this.patternRarityPermille = clampInt(preset.backdropRarityPermille, 1, 1000);
+            this.limited = true;
+            this.sourceKind = SOURCE_COLLECTIBLE;
+            applyBackdropPreset(findBackdropById(preset.backdropId));
         }
     }
 
@@ -387,6 +478,16 @@ public final class ColgramLocalProfileStore {
     // Cosmetics Spec CRUD
     // -------------------------------------------------------------------------
 
+    /**
+     * Zero-allocation read-only snapshot for hot UI bind/draw paths ({@code DialogCell},
+     * {@code ProfileActivity}). Callers MUST NOT mutate the returned instance; use
+     * {@link #getCosmetics(int)} when a mutable copy is needed.
+     */
+    public static CosmeticsSpec getCosmeticsReadOnly(int account) {
+        CosmeticsSpec spec = cosmeticsCache.get(normAccount(account));
+        return spec != null ? spec : EMPTY_COSMETICS_READ_ONLY;
+    }
+
     public static CosmeticsSpec getCosmetics(int account) {
         CosmeticsSpec spec = cosmeticsCache.get(normAccount(account));
         return spec != null ? spec.copy() : new CosmeticsSpec();
@@ -396,8 +497,13 @@ public final class ColgramLocalProfileStore {
         int acc = normAccount(account);
         CosmeticsSpec safe = spec != null ? spec.copy() : new CosmeticsSpec();
         synchronized (LOCK) {
+            CosmeticsSpec prev = cosmeticsCache.get(acc);
+            long prevWornId = prev != null ? prev.emojiStatusCollectibleGiftId : 0L;
             cosmeticsCache.put(acc, safe);
             persistCosmeticsLocked(acc, safe);
+            if (prevWornId != safe.emojiStatusCollectibleGiftId) {
+                syncGiftWearFlagsFromCosmeticsLocked(acc, safe.emojiStatusCollectibleGiftId);
+            }
         }
     }
 
@@ -439,7 +545,7 @@ public final class ColgramLocalProfileStore {
             }
             List<LocalGiftSpec> out = new ArrayList<>();
             for (LocalGiftSpec g : list) {
-                if (g != null && g.pinnedToTop) {
+                if (g != null && g.pinnedToTop && !g.hiddenOnProfile) {
                     out.add(g.copy());
                 }
             }
@@ -455,6 +561,50 @@ public final class ColgramLocalProfileStore {
             for (LocalGiftSpec g : list) {
                 if (g != null && g.localId == localId) {
                     return g.copy();
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Zero-copy read-only lookup for hot UI render paths. Callers MUST NOT mutate returned spec. */
+    public static LocalGiftSpec getGiftByIdReadOnly(int account, long localId) {
+        if (localId <= 0L) return null;
+        synchronized (LOCK) {
+            List<LocalGiftSpec> list = giftsCache.get(normAccount(account));
+            if (list == null) return null;
+            for (LocalGiftSpec g : list) {
+                if (g != null && g.localId == localId) {
+                    return g;
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Returns a copy of the currently worn collectible gift (wearAsTheme=true), or null if none. */
+    public static LocalGiftSpec getWornThemeGift(int account) {
+        LocalGiftSpec g = getWornThemeGiftReadOnly(account);
+        return g != null ? g.copy() : null;
+    }
+
+    /** Zero-copy lookup of the currently worn collectible gift. Callers MUST NOT mutate returned spec. */
+    public static LocalGiftSpec getWornThemeGiftReadOnly(int account) {
+        int acc = normAccount(account);
+        synchronized (LOCK) {
+            List<LocalGiftSpec> list = giftsCache.get(acc);
+            if (list == null || list.isEmpty()) return null;
+            for (LocalGiftSpec g : list) {
+                if (g != null && g.wearAsTheme) {
+                    return g;
+                }
+            }
+            CosmeticsSpec cos = cosmeticsCache.get(acc);
+            if (cos != null && cos.emojiStatusCollectibleGiftId > 0L) {
+                for (LocalGiftSpec g : list) {
+                    if (g != null && g.localId == cos.emojiStatusCollectibleGiftId) {
+                        return g;
+                    }
                 }
             }
             return null;
@@ -494,9 +644,17 @@ public final class ColgramLocalProfileStore {
                 item.localId = maxId + 1L;
             }
             item.orderIndex = list.size();
+            if (item.wearAsTheme) {
+                for (LocalGiftSpec existing : list) {
+                    if (existing != null) existing.wearAsTheme = false;
+                }
+            }
             list.add(item);
             normalizeGiftOrder(list);
             persistGiftsLocked(acc, list);
+            if (item.wearAsTheme) {
+                syncCosmeticsWornGiftLocked(acc, item.localId, item.modelDocId);
+            }
             return item.copy();
         }
     }
@@ -515,9 +673,21 @@ public final class ColgramLocalProfileStore {
                     if (updated.dateSec <= 0) {
                         updated.dateSec = cur.dateSec > 0 ? cur.dateSec : (int) (System.currentTimeMillis() / 1000L);
                     }
+                    if (updated.wearAsTheme) {
+                        for (LocalGiftSpec other : list) {
+                            if (other != null && other.localId != updated.localId) {
+                                other.wearAsTheme = false;
+                            }
+                        }
+                    }
                     list.set(i, updated);
                     normalizeGiftOrder(list);
                     persistGiftsLocked(acc, list);
+                    if (updated.wearAsTheme) {
+                        syncCosmeticsWornGiftLocked(acc, updated.localId, updated.modelDocId);
+                    } else if (cur.wearAsTheme) {
+                        clearCosmeticsWornGiftIfMatchesLocked(acc, updated.localId);
+                    }
                     return true;
                 }
             }
@@ -537,15 +707,164 @@ public final class ColgramLocalProfileStore {
                     list.remove(i);
                     normalizeGiftOrder(list);
                     persistGiftsLocked(acc, list);
-                    CosmeticsSpec cos = cosmeticsCache.get(acc);
-                    if (cos != null && cos.emojiStatusCollectibleGiftId == localId) {
-                        cos.emojiStatusCollectibleGiftId = 0L;
-                        persistCosmeticsLocked(acc, cos);
+                    clearCosmeticsWornGiftIfMatchesLocked(acc, localId);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public static LocalGiftSpec duplicateGift(int account, long localId) {
+        LocalGiftSpec orig = getGiftById(account, localId);
+        if (orig == null) return null;
+        orig.localId = 0L;
+        orig.wearAsTheme = false;
+        orig.num = clampInt(orig.num + 1, MIN_GIFT_NUM, MAX_GIFT_NUM);
+        orig.dateSec = (int) (System.currentTimeMillis() / 1000L);
+        return addGift(account, orig);
+    }
+
+    public static void clearGifts(int account) {
+        int acc = normAccount(account);
+        synchronized (LOCK) {
+            giftsCache.remove(acc);
+            SharedPreferences sp = prefs;
+            if (sp != null) {
+                internalWrite = true;
+                try {
+                    sp.edit().remove(PREFIX_GIFTS + acc).apply();
+                } finally {
+                    internalWrite = false;
+                }
+            }
+            CosmeticsSpec cos = cosmeticsCache.get(acc);
+            if (cos != null && cos.emojiStatusCollectibleGiftId > 0L) {
+                CosmeticsSpec updated = cos.copy();
+                updated.emojiStatusCollectibleGiftId = 0L;
+                cosmeticsCache.put(acc, updated);
+                persistCosmeticsLocked(acc, updated);
+            }
+        }
+    }
+
+    public static boolean setWearAsTheme(int account, long localId, boolean wear) {
+        if (localId <= 0L) return false;
+        int acc = normAccount(account);
+        synchronized (LOCK) {
+            List<LocalGiftSpec> list = giftsCache.get(acc);
+            if (list == null) return false;
+            LocalGiftSpec target = null;
+            for (LocalGiftSpec g : list) {
+                if (g != null && g.localId == localId) {
+                    target = g;
+                    break;
+                }
+            }
+            if (target == null) return false;
+            for (LocalGiftSpec g : list) {
+                if (g != null) {
+                    g.wearAsTheme = wear && g.localId == localId;
+                }
+            }
+            persistGiftsLocked(acc, list);
+            if (wear) {
+                syncCosmeticsWornGiftLocked(acc, localId, target.modelDocId);
+            } else {
+                clearCosmeticsWornGiftIfMatchesLocked(acc, localId);
+            }
+            return true;
+        }
+    }
+
+    public static boolean toggleWearAsTheme(int account, long localId) {
+        if (localId <= 0L) return false;
+        int acc = normAccount(account);
+        synchronized (LOCK) {
+            LocalGiftSpec worn = getWornThemeGiftReadOnly(acc);
+            boolean nextWear = worn == null || worn.localId != localId;
+            setWearAsTheme(acc, localId, nextWear);
+            return nextWear;
+        }
+    }
+
+    public static boolean setHidden(int account, long localId, boolean hidden) {
+        if (localId <= 0L) return false;
+        int acc = normAccount(account);
+        synchronized (LOCK) {
+            List<LocalGiftSpec> list = giftsCache.get(acc);
+            if (list == null) return false;
+            for (LocalGiftSpec cur : list) {
+                if (cur != null && cur.localId == localId) {
+                    if (cur.hiddenOnProfile != hidden) {
+                        cur.hiddenOnProfile = hidden;
+                        if (hidden) {
+                            cur.pinnedToTop = false;
+                        }
+                        persistGiftsLocked(acc, list);
                     }
                     return true;
                 }
             }
             return false;
+        }
+    }
+
+    public static boolean toggleHidden(int account, long localId) {
+        if (localId <= 0L) return false;
+        int acc = normAccount(account);
+        synchronized (LOCK) {
+            List<LocalGiftSpec> list = giftsCache.get(acc);
+            if (list == null) return false;
+            for (LocalGiftSpec cur : list) {
+                if (cur != null && cur.localId == localId) {
+                    cur.hiddenOnProfile = !cur.hiddenOnProfile;
+                    if (cur.hiddenOnProfile) {
+                        cur.pinnedToTop = false;
+                    }
+                    persistGiftsLocked(acc, list);
+                    return cur.hiddenOnProfile;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static void syncCosmeticsWornGiftLocked(int acc, long localId, long modelDocId) {
+        CosmeticsSpec cur = cosmeticsCache.get(acc);
+        CosmeticsSpec next = cur != null ? cur.copy() : new CosmeticsSpec();
+        next.emojiStatusCollectibleGiftId = localId;
+        if (modelDocId != 0L) {
+            next.emojiStatusDocId = modelDocId;
+        }
+        cosmeticsCache.put(acc, next);
+        persistCosmeticsLocked(acc, next);
+    }
+
+    private static void clearCosmeticsWornGiftIfMatchesLocked(int acc, long localId) {
+        CosmeticsSpec cur = cosmeticsCache.get(acc);
+        if (cur != null && cur.emojiStatusCollectibleGiftId == localId) {
+            CosmeticsSpec updated = cur.copy();
+            updated.emojiStatusCollectibleGiftId = 0L;
+            cosmeticsCache.put(acc, updated);
+            persistCosmeticsLocked(acc, updated);
+        }
+    }
+
+    private static void syncGiftWearFlagsFromCosmeticsLocked(int acc, long wornLocalId) {
+        List<LocalGiftSpec> list = giftsCache.get(acc);
+        if (list == null || list.isEmpty()) return;
+        boolean changed = false;
+        for (LocalGiftSpec g : list) {
+            if (g == null) continue;
+            boolean shouldWear = wornLocalId > 0L && g.localId == wornLocalId;
+            if (g.wearAsTheme != shouldWear) {
+                g.wearAsTheme = shouldWear;
+                changed = true;
+            }
+        }
+        if (changed) {
+            persistGiftsLocked(acc, list);
         }
     }
 
@@ -558,6 +877,9 @@ public final class ColgramLocalProfileStore {
             for (LocalGiftSpec cur : list) {
                 if (cur != null && cur.localId == localId) {
                     cur.pinnedToTop = !cur.pinnedToTop;
+                    if (cur.pinnedToTop) {
+                        cur.hiddenOnProfile = false;
+                    }
                     persistGiftsLocked(acc, list);
                     return cur.pinnedToTop;
                 }
@@ -574,8 +896,12 @@ public final class ColgramLocalProfileStore {
             if (list == null) return false;
             for (LocalGiftSpec cur : list) {
                 if (cur != null && cur.localId == localId) {
-                    if (cur.pinnedToTop != pinned) {
+                    boolean changed = cur.pinnedToTop != pinned || (pinned && cur.hiddenOnProfile);
+                    if (changed) {
                         cur.pinnedToTop = pinned;
+                        if (pinned) {
+                            cur.hiddenOnProfile = false;
+                        }
                         persistGiftsLocked(acc, list);
                     }
                     return true;
@@ -900,10 +1226,14 @@ public final class ColgramLocalProfileStore {
 
     private static Map<String, Object> giftToMap(LocalGiftSpec g) {
         Map<String, Object> m = new LinkedHashMap<>();
+        int baseRarity = clampInt(g.rarityPermille, 1, 1000);
+        int bdRarity = clampInt(g.backdropRarityPermille > 0 ? g.backdropRarityPermille : baseRarity, 1, 1000);
+        int patRarity = clampInt(g.patternRarityPermille > 0 ? g.patternRarityPermille : baseRarity, 1, 1000);
         m.put("localId", Long.valueOf(g.localId));
         m.put("isUnique", Boolean.valueOf(g.isUnique));
         m.put("catalogGiftId", Long.valueOf(g.catalogGiftId));
         m.put("title", nonNull(g.title));
+        m.put("slug", nonNull(g.slug));
         m.put("modelName", nonNull(g.modelName));
         m.put("modelDocId", Long.valueOf(g.modelDocId));
         m.put("modelDocB64", nonNull(g.modelDocB64));
@@ -911,6 +1241,7 @@ public final class ColgramLocalProfileStore {
         m.put("num", Long.valueOf(clampInt(g.num, MIN_GIFT_NUM, MAX_GIFT_NUM)));
         m.put("availabilityIssued", Long.valueOf(Math.max(1, g.availabilityIssued)));
         m.put("availabilityTotal", Long.valueOf(Math.max(Math.max(1, g.availabilityIssued), g.availabilityTotal)));
+        m.put("starsCost", Long.valueOf(Math.max(0L, g.starsCost)));
         m.put("backdropId", Long.valueOf(g.backdropId));
         m.put("backdropName", nonNull(g.backdropName));
         m.put("centerRgb", Long.valueOf(g.centerRgb & 0x00FFFFFF));
@@ -921,13 +1252,19 @@ public final class ColgramLocalProfileStore {
         m.put("patternDocId", Long.valueOf(g.patternDocId));
         m.put("patternDocB64", nonNull(g.patternDocB64));
         m.put("rarityKind", sanitizeRarityKind(g.rarityKind));
-        m.put("rarityPermille", Long.valueOf(clampInt(g.rarityPermille, 1, 1000)));
+        m.put("rarityPermille", Long.valueOf(baseRarity));
+        m.put("backdropRarityPermille", Long.valueOf(bdRarity));
+        m.put("patternRarityPermille", Long.valueOf(patRarity));
         m.put("limited", Boolean.valueOf(g.limited));
         m.put("senderAnonymous", Boolean.valueOf(g.senderAnonymous));
         m.put("senderName", nonNull(g.senderName));
+        m.put("senderUserId", Long.valueOf(Math.max(0L, g.senderUserId)));
         m.put("message", nonNull(g.message));
         m.put("dateSec", Long.valueOf(g.dateSec));
         m.put("pinnedToTop", Boolean.valueOf(g.pinnedToTop));
+        m.put("wearAsTheme", Boolean.valueOf(g.wearAsTheme));
+        m.put("hiddenOnProfile", Boolean.valueOf(g.hiddenOnProfile));
+        m.put("sourceKind", sanitizeSourceKind(g.sourceKind));
         m.put("orderIndex", Long.valueOf(Math.max(0, g.orderIndex)));
         return m;
     }
@@ -936,33 +1273,48 @@ public final class ColgramLocalProfileStore {
         LocalGiftSpec g = new LocalGiftSpec();
         if (m == null) return g;
         g.localId = asLong(m.get("localId"), 0L);
-        g.isUnique = asBool(m.get("isUnique"), true);
-        g.catalogGiftId = asLong(m.get("catalogGiftId"), 0L);
+        g.isUnique = asBool(m.containsKey("isUnique") ? m.get("isUnique") : m.get("uniqueCollectible"), true);
+        g.catalogGiftId = asLong(m.containsKey("catalogGiftId") ? m.get("catalogGiftId") : m.get("giftId"), 0L);
         g.title = asString(m.get("title"), "Classic Gift");
+        g.slug = asString(m.get("slug"), "");
         g.modelName = asString(m.get("modelName"), "Gift Box");
-        g.modelDocId = asLong(m.get("modelDocId"), 0L);
+        g.modelDocId = asLong(m.containsKey("modelDocId") ? m.get("modelDocId") : m.get("stickerDocId"), 0L);
         g.modelDocB64 = asString(m.get("modelDocB64"), "");
         g.fallbackRawKey = sanitizeFallbackKey(asString(m.get("fallbackRawKey"), "gift"));
-        g.num = clampInt(asInt(m.get("num"), 1), MIN_GIFT_NUM, MAX_GIFT_NUM);
+        g.num = clampInt(asInt(m.containsKey("num") ? m.get("num") : m.get("collectibleNum"), 1), MIN_GIFT_NUM, MAX_GIFT_NUM);
         g.availabilityIssued = Math.max(1, asInt(m.get("availabilityIssued"), 1000));
-        g.availabilityTotal = Math.max(g.availabilityIssued, asInt(m.get("availabilityTotal"), 10000));
+        g.availabilityTotal = Math.max(g.availabilityIssued, asInt(
+                m.containsKey("availabilityTotal") ? m.get("availabilityTotal") : m.get("totalIssued"), 10000));
+        g.starsCost = Math.max(0L, asLong(m.get("starsCost"), 50L));
         g.backdropId = asInt(m.get("backdropId"), 1);
         g.backdropName = asString(m.get("backdropName"), "Midnight Blue");
-        g.centerRgb = asInt(m.get("centerRgb"), 0x5B7DA6) & 0x00FFFFFF;
-        g.edgeRgb = asInt(m.get("edgeRgb"), 0x344B6E) & 0x00FFFFFF;
-        g.patternRgb = asInt(m.get("patternRgb"), 0x162640) & 0x00FFFFFF;
-        g.textRgb = asInt(m.get("textRgb"), 0xD5E6FA) & 0x00FFFFFF;
+        g.centerRgb = asInt(m.containsKey("centerRgb") ? m.get("centerRgb") : m.get("backdropCenterColor"), 0x5B7DA6) & 0x00FFFFFF;
+        g.edgeRgb = asInt(m.containsKey("edgeRgb") ? m.get("edgeRgb") : m.get("backdropEdgeColor"), 0x344B6E) & 0x00FFFFFF;
+        g.patternRgb = asInt(m.containsKey("patternRgb") ? m.get("patternRgb") : m.get("backdropPatternColor"), 0x162640) & 0x00FFFFFF;
+        g.textRgb = asInt(m.containsKey("textRgb") ? m.get("textRgb") : m.get("backdropTextColor"), 0xD5E6FA) & 0x00FFFFFF;
         g.patternName = asString(m.get("patternName"), "");
         g.patternDocId = asLong(m.get("patternDocId"), 0L);
         g.patternDocB64 = asString(m.get("patternDocB64"), "");
         g.rarityKind = sanitizeRarityKind(asString(m.get("rarityKind"), RARITY_PERMILLE));
-        g.rarityPermille = clampInt(asInt(m.get("rarityPermille"), 15), 1, 1000);
+        g.rarityPermille = clampInt(asInt(m.containsKey("rarityPermille") ? m.get("rarityPermille") : m.get("modelRarityPermille"), 15), 1, 1000);
+        g.backdropRarityPermille = clampInt(asInt(m.get("backdropRarityPermille"), g.rarityPermille), 1, 1000);
+        g.patternRarityPermille = clampInt(asInt(m.get("patternRarityPermille"), g.rarityPermille), 1, 1000);
         g.limited = asBool(m.get("limited"), true);
-        g.senderAnonymous = asBool(m.get("senderAnonymous"), true);
+        g.senderAnonymous = asBool(m.containsKey("senderAnonymous") ? m.get("senderAnonymous") : m.get("anonymous"), true);
         g.senderName = asString(m.get("senderName"), "");
+        g.senderUserId = Math.max(0L, asLong(m.get("senderUserId"), 0L));
         g.message = asString(m.get("message"), "");
         g.dateSec = asInt(m.get("dateSec"), 0);
         g.pinnedToTop = asBool(m.get("pinnedToTop"), false);
+        g.wearAsTheme = asBool(m.get("wearAsTheme"), false);
+        g.hiddenOnProfile = asBool(m.get("hiddenOnProfile"), false);
+        String rawSource = asString(m.get("sourceKind"), "");
+        if (rawSource.isEmpty()) {
+            if (g.catalogGiftId != 0L) rawSource = SOURCE_CATALOG;
+            else if (g.modelDocId > 0L || !g.modelDocB64.isEmpty()) rawSource = SOURCE_STICKER;
+            else rawSource = SOURCE_OFFLINE;
+        }
+        g.sourceKind = sanitizeSourceKind(rawSource);
         g.orderIndex = Math.max(0, asInt(m.get("orderIndex"), 0));
         return g;
     }
@@ -1022,6 +1374,13 @@ public final class ColgramLocalProfileStore {
         if (RARITY_EPIC.equals(kind)) return RARITY_EPIC;
         if (RARITY_LEGENDARY.equals(kind)) return RARITY_LEGENDARY;
         return RARITY_PERMILLE;
+    }
+
+    private static String sanitizeSourceKind(String kind) {
+        if (SOURCE_CATALOG.equals(kind)) return SOURCE_CATALOG;
+        if (SOURCE_COLLECTIBLE.equals(kind)) return SOURCE_COLLECTIBLE;
+        if (SOURCE_STICKER.equals(kind)) return SOURCE_STICKER;
+        return SOURCE_OFFLINE;
     }
 
     private static String sanitizeFallbackKey(String key) {

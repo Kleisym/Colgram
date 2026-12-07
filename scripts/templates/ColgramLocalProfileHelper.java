@@ -9,6 +9,7 @@ import org.colgram.core.ColgramLocalProfileStore;
 import org.colgram.core.ColgramLocalProfileStore.CosmeticsSpec;
 import org.colgram.core.ColgramLocalProfileStore.LocalGiftSpec;
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
@@ -27,6 +28,8 @@ import org.telegram.ui.Stars.StarGiftSheet;
 import org.telegram.ui.Stars.StarsController;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -45,7 +48,18 @@ public final class ColgramLocalProfileHelper {
     public static final String LOCAL_PREVIEW_TAG = "Локальный предпросмотр · видите только вы";
 
     private static final ConcurrentHashMap<String, TLRPC.Document> DOC_B64_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, CachedPeerColor> PEER_COLOR_CACHE = new ConcurrentHashMap<>();
     private static volatile MessagesController.PeerColors fallbackProfilePeerColors;
+
+    private static final class CachedPeerColor {
+        final String key;
+        final MessagesController.PeerColor peerColor;
+
+        CachedPeerColor(String key, MessagesController.PeerColor peerColor) {
+            this.key = key;
+            this.peerColor = peerColor;
+        }
+    }
 
     private ColgramLocalProfileHelper() {}
 
@@ -145,7 +159,7 @@ public final class ColgramLocalProfileHelper {
 
     public static boolean shouldShowProfileMenuShortcut(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return false;
-        return ColgramLocalProfileStore.getCosmetics(account).showProfileMenuShortcut;
+        return ColgramLocalProfileStore.getCosmeticsReadOnly(account).showProfileMenuShortcut;
     }
 
     // -------------------------------------------------------------------------
@@ -154,12 +168,12 @@ public final class ColgramLocalProfileHelper {
 
     public static boolean getLocalPremiumBadge(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return false;
-        return ColgramLocalProfileStore.getCosmetics(account).premiumBadge;
+        return ColgramLocalProfileStore.getCosmeticsReadOnly(account).premiumBadge;
     }
 
     public static String getLocalVerifiedMode(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return ColgramLocalProfileStore.VERIFIED_NONE;
-        return ColgramLocalProfileStore.getCosmetics(account).verifiedMode;
+        return ColgramLocalProfileStore.getCosmeticsReadOnly(account).verifiedMode;
     }
 
     public static boolean isLocalOfficialVerified(int account, long userId) {
@@ -168,21 +182,21 @@ public final class ColgramLocalProfileHelper {
 
     public static long getLocalCustomBadgeDocId(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return 0L;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
         if (!ColgramLocalProfileStore.VERIFIED_CUSTOM.equals(c.verifiedMode)) return 0L;
         return c.customBadgeDocId;
     }
 
     public static String getLocalCustomBadgeText(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return "";
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
         if (!ColgramLocalProfileStore.VERIFIED_CUSTOM.equals(c.verifiedMode)) return "";
         return c.customBadgeText;
     }
 
     public static TL_bots.botVerification getLocalBotVerification(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return null;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
         if (!ColgramLocalProfileStore.VERIFIED_CUSTOM.equals(c.verifiedMode)) return null;
         if (TextUtils.isEmpty(c.customBadgeText)) return null;
         TL_bots.botVerification bv = new TL_bots.botVerification();
@@ -194,17 +208,15 @@ public final class ColgramLocalProfileHelper {
 
     public static long getLocalEmojiStatusDocumentId(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return 0L;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
-        if (c.emojiStatusCollectibleGiftId > 0L) {
-            LocalGiftSpec g = ColgramLocalProfileStore.getGiftById(account, c.emojiStatusCollectibleGiftId);
-            if (g != null) {
-                TLRPC.Document doc = resolveGiftDocument(account, g);
-                if (doc != null && doc.id != 0L) {
-                    return doc.id;
-                }
-                if (g.modelDocId != 0L) {
-                    return g.modelDocId;
-                }
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
+        LocalGiftSpec worn = ColgramLocalProfileStore.getWornThemeGiftReadOnly(account);
+        if (worn != null) {
+            TLRPC.Document doc = resolveGiftDocument(account, worn);
+            if (doc != null && doc.id != 0L) {
+                return doc.id;
+            }
+            if (worn.modelDocId != 0L) {
+                return worn.modelDocId;
             }
         }
         return c.emojiStatusDocId;
@@ -212,9 +224,8 @@ public final class ColgramLocalProfileHelper {
 
     public static TLRPC.TL_emojiStatusCollectible getLocalCollectibleEmojiStatus(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return null;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
-        if (c.emojiStatusCollectibleGiftId <= 0L) return null;
-        LocalGiftSpec g = ColgramLocalProfileStore.getGiftById(account, c.emojiStatusCollectibleGiftId);
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
+        LocalGiftSpec g = ColgramLocalProfileStore.getWornThemeGiftReadOnly(account);
         if (g == null) return null;
         long docId = 0L;
         TLRPC.Document doc = resolveGiftDocument(account, g);
@@ -254,20 +265,28 @@ public final class ColgramLocalProfileHelper {
 
     public static boolean hasAnyLocalStatusOrPremiumOverride(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return false;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
-        return c.premiumBadge || c.emojiStatusDocId != 0L || c.emojiStatusCollectibleGiftId > 0L;
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
+        return c.premiumBadge || c.emojiStatusDocId != 0L || c.emojiStatusCollectibleGiftId > 0L
+                || ColgramLocalProfileStore.getWornThemeGiftReadOnly(account) != null;
     }
 
     public static int getLocalProfileColorId(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return ColgramLocalProfileStore.PROFILE_COLOR_UNSET;
-        return ColgramLocalProfileStore.getCosmetics(account).profileColorId;
+        return ColgramLocalProfileStore.getCosmeticsReadOnly(account).profileColorId;
     }
 
     public static long getLocalProfileEmojiId(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return 0L;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
+        LocalGiftSpec worn = ColgramLocalProfileStore.getWornThemeGiftReadOnly(account);
+        if (worn != null && worn.wearAsTheme && worn.patternDocId != 0L) {
+            return worn.patternDocId;
+        }
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
         if (c.profilePatternDocId != 0L) {
             return c.profilePatternDocId;
+        }
+        if (worn != null && worn.patternDocId != 0L) {
+            return worn.patternDocId;
         }
         TLRPC.TL_emojiStatusCollectible col = getLocalCollectibleEmojiStatus(account, userId);
         return col != null ? col.pattern_document_id : 0L;
@@ -275,12 +294,12 @@ public final class ColgramLocalProfileHelper {
 
     public static int getLocalAccentColorId(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return ColgramLocalProfileStore.ACCENT_COLOR_UNSET;
-        return ColgramLocalProfileStore.getCosmetics(account).accentColorId;
+        return ColgramLocalProfileStore.getCosmeticsReadOnly(account).accentColorId;
     }
 
     public static long getLocalAccentEmojiId(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return 0L;
-        return ColgramLocalProfileStore.getCosmetics(account).accentPatternDocId;
+        return ColgramLocalProfileStore.getCosmeticsReadOnly(account).accentPatternDocId;
     }
 
     public static TLRPC.TL_peerColor buildLocalPeerColor(int colorId, long patternDocId) {
@@ -298,9 +317,16 @@ public final class ColgramLocalProfileHelper {
 
     public static MessagesController.PeerColor getLocalProfilePeerColor(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return null;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
+        LocalGiftSpec worn = ColgramLocalProfileStore.getWornThemeGiftReadOnly(account);
+        if (worn != null && worn.wearAsTheme) {
+            long patDocId = worn.patternDocId != 0L ? worn.patternDocId : c.profilePatternDocId;
+            return getOrBuildCachedCollectiblePeerColor(
+                    account, worn.centerRgb, worn.edgeRgb, worn.patternRgb, worn.textRgb, patDocId);
+        }
         if (c.profileColorId == ColgramLocalProfileStore.PROFILE_COLOR_CUSTOM) {
-            return buildCustomRgbPeerColor(c.profileCustomCenterRgb, c.profileCustomEdgeRgb, c.profilePatternDocId);
+            return getOrBuildCachedCustomPeerColor(
+                    account, c.profileCustomCenterRgb, c.profileCustomEdgeRgb, c.profilePatternDocId);
         }
         if (c.profileColorId >= 0) {
             MessagesController.PeerColors colors = MessagesController.getInstance(account).profilePeerColors;
@@ -310,11 +336,109 @@ public final class ColgramLocalProfileHelper {
             }
             if (resolved != null) return resolved;
         }
-        TLRPC.TL_emojiStatusCollectible col = getLocalCollectibleEmojiStatus(account, userId);
-        if (col != null) {
-            return MessagesController.PeerColor.fromCollectible(col);
+        if (worn != null) {
+            long patDocId = worn.patternDocId != 0L ? worn.patternDocId : c.profilePatternDocId;
+            return getOrBuildCachedCollectiblePeerColor(
+                    account, worn.centerRgb, worn.edgeRgb, worn.patternRgb, worn.textRgb, patDocId);
         }
         return null;
+    }
+
+    private static MessagesController.PeerColor getOrBuildCachedCustomPeerColor(
+            int account, int centerRgb, int edgeRgb, long patternDocId) {
+        String key = "C:" + (centerRgb & 0xFFFFFF) + ":" + (edgeRgb & 0xFFFFFF) + ":" + patternDocId;
+        CachedPeerColor cached = PEER_COLOR_CACHE.get(account);
+        if (cached != null && key.equals(cached.key)) {
+            return cached.peerColor;
+        }
+        MessagesController.PeerColor built = buildCustomRgbPeerColor(centerRgb, edgeRgb, patternDocId);
+        PEER_COLOR_CACHE.put(account, new CachedPeerColor(key, built));
+        return built;
+    }
+
+    private static MessagesController.PeerColor getOrBuildCachedCollectiblePeerColor(
+            int account, int centerRgb, int edgeRgb, int patternRgb, int textRgb, long patternDocId) {
+        int cRgb = centerRgb & 0x00FFFFFF;
+        int eRgb = edgeRgb & 0x00FFFFFF;
+        int pRgb = patternRgb & 0x00FFFFFF;
+        int tRgb = textRgb & 0x00FFFFFF;
+        String key = "G:" + cRgb + ":" + eRgb + ":" + pRgb + ":" + tRgb + ":" + patternDocId;
+        CachedPeerColor cached = PEER_COLOR_CACHE.get(account);
+        if (cached != null && key.equals(cached.key)) {
+            return cached.peerColor;
+        }
+        TLRPC.TL_emojiStatusCollectible synth = new TLRPC.TL_emojiStatusCollectible();
+        synth.center_color = cRgb != 0 ? cRgb : 0x5B7DA6;
+        synth.edge_color = eRgb != 0 ? eRgb : darkenRgb(synth.center_color, 0.65f);
+        synth.pattern_color = pRgb != 0 ? pRgb : darkenRgb(synth.edge_color, 0.55f);
+        synth.text_color = tRgb != 0 ? tRgb : lightenRgb(synth.center_color, 0.72f);
+        synth.pattern_document_id = patternDocId;
+        MessagesController.PeerColor built = MessagesController.PeerColor.fromCollectible(synth);
+        PEER_COLOR_CACHE.put(account, new CachedPeerColor(key, built));
+        return built;
+    }
+
+    /** Returns true if the given local gift is currently worn as profile theme/collectible status. */
+    public static boolean isLocalGiftWorn(int account, TL_stars.StarGift gift) {
+        if (!isLocalGift(gift)) return false;
+        long localId = extractLocalId(gift);
+        if (localId <= 0L) return false;
+        LocalGiftSpec worn = ColgramLocalProfileStore.getWornThemeGiftReadOnly(account);
+        return worn != null && worn.localId == localId;
+    }
+
+    /** Toggles wearing a local gift purely locally (zero server RPCs) and returns new worn state. */
+    public static boolean toggleLocalGiftWear(int account, TL_stars.StarGift gift) {
+        if (!isLocalGift(gift)) return false;
+        long localId = extractLocalId(gift);
+        if (localId <= 0L) return false;
+        boolean nowWorn = ColgramLocalProfileStore.toggleWearAsTheme(account, localId);
+        if (nowWorn && !ColgramLocalProfileStore.isEnabled(account)) {
+            ColgramLocalProfileStore.setEnabled(account, true);
+        }
+        PEER_COLOR_CACHE.remove(account);
+        notifyProfileUpdated(account);
+        return nowWorn;
+    }
+
+    /** Toggles hiddenOnProfile for a local gift purely locally (zero server RPCs) and returns new hidden state. */
+    public static boolean toggleLocalGiftHidden(int account, TL_stars.SavedStarGift saved) {
+        if (!isLocalGift(saved)) return false;
+        long localId = extractLocalId(saved);
+        if (localId <= 0L) return false;
+        boolean hidden = ColgramLocalProfileStore.toggleHidden(account, localId);
+        saved.unsaved = hidden;
+        if (hidden) {
+            saved.flags |= TLObject.FLAG_5;
+            saved.pinned_to_top = false;
+            saved.flags &= ~TLObject.FLAG_12;
+        } else {
+            saved.flags &= ~TLObject.FLAG_5;
+        }
+        notifyProfileUpdated(account);
+        return hidden;
+    }
+
+    /** Resolves backdrop center ARGB color for any local gift (including regular pinned gifts). */
+    public static int getLocalGiftBackdropColor(int account, TL_stars.StarGift gift) {
+        long localId = extractLocalId(gift);
+        if (localId > 0L) {
+            LocalGiftSpec spec = ColgramLocalProfileStore.getGiftByIdReadOnly(account, localId);
+            if (spec != null) {
+                return (spec.centerRgb & 0x00FFFFFF) | 0xFF000000;
+            }
+        }
+        return 0xFF5B7DA6;
+    }
+
+    /** Visual fingerprint for ProfileGiftsView so editing a pinned gift refreshes its floating icon immediately. */
+    public static String getLocalGiftVisualKey(int account, TL_stars.StarGift gift) {
+        if (gift == null) return "";
+        TLRPC.Document doc = gift.getDocument();
+        long docId = doc != null ? doc.id : 0L;
+        int color = getLocalGiftBackdropColor(account, gift);
+        String fb = isLocalGift(gift) ? resolveFallbackKeyForGift(account, gift) : "";
+        return docId + ":" + color + ":" + (doc != null ? 1 : 0) + ":" + fb;
     }
 
     public static MessagesController.PeerColors getFallbackProfilePeerColors() {
@@ -346,7 +470,7 @@ public final class ColgramLocalProfileHelper {
 
     public static TL_stars.Tl_starsRating getLocalStarRating(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return null;
-        CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(account);
+        CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
         if (!c.starRatingEnabled) return null;
         TL_stars.Tl_starsRating rating = new TL_stars.Tl_starsRating();
         rating.flags = TLObject.FLAG_0;
@@ -360,7 +484,7 @@ public final class ColgramLocalProfileHelper {
 
     public static String getLocalBioOverride(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return null;
-        String bio = ColgramLocalProfileStore.getCosmetics(account).bioOverride;
+        String bio = ColgramLocalProfileStore.getCosmeticsReadOnly(account).bioOverride;
         return TextUtils.isEmpty(bio) ? null : bio;
     }
 
@@ -486,15 +610,20 @@ public final class ColgramLocalProfileHelper {
                     if (found == null) {
                         found = findCatalogDocument(sc.sortedGifts, spec.catalogGiftId);
                     }
+                    if (found == null) {
+                        found = findCatalogDocument(sc.birthdaySortedGifts, spec.catalogGiftId);
+                    }
                     if (found != null) return found;
                 }
             } catch (Throwable ignored) {}
         }
-        // Tier 2: custom emoji / animated sticker document
+        // Tier 2: custom emoji / installed sticker set / recent sticker document
         if (spec.modelDocId > 0L) {
             try {
                 TLRPC.Document doc = AnimatedEmojiDrawable.findDocument(account, spec.modelDocId);
                 if (doc != null) return doc;
+                TLRPC.Document installed = findInstalledStickerOrEmojiDoc(account, spec.modelDocId);
+                if (installed != null) return installed;
                 AnimatedEmojiDrawable.getDocumentFetcher(account).fetchDocument(spec.modelDocId, fetched -> {
                     if (fetched != null) {
                         notifyProfileUpdated(account);
@@ -516,6 +645,8 @@ public final class ColgramLocalProfileHelper {
             try {
                 TLRPC.Document doc = AnimatedEmojiDrawable.findDocument(account, spec.patternDocId);
                 if (doc != null) return doc;
+                TLRPC.Document installed = findInstalledStickerOrEmojiDoc(account, spec.patternDocId);
+                if (installed != null) return installed;
                 AnimatedEmojiDrawable.getDocumentFetcher(account).fetchDocument(spec.patternDocId, fetched -> {
                     if (fetched != null) {
                         notifyProfileUpdated(account);
@@ -523,6 +654,44 @@ public final class ColgramLocalProfileHelper {
                 });
             } catch (Throwable ignored) {}
         }
+        return null;
+    }
+
+    public static TLRPC.Document findInstalledStickerOrEmojiDoc(int account, long docId) {
+        if (docId == 0L) return null;
+        try {
+            MediaDataController mdc = MediaDataController.getInstance(account);
+            if (mdc == null) return null;
+            int[] types = {MediaDataController.TYPE_EMOJIPACKS, MediaDataController.TYPE_IMAGE, MediaDataController.TYPE_MASK};
+            for (int t : types) {
+                ArrayList<TLRPC.TL_messages_stickerSet> sets = mdc.getStickerSets(t);
+                if (sets == null) continue;
+                for (int i = 0, n = sets.size(); i < n; i++) {
+                    TLRPC.TL_messages_stickerSet set = sets.get(i);
+                    if (set == null || set.documents == null) continue;
+                    for (int j = 0, m = set.documents.size(); j < m; j++) {
+                        TLRPC.Document d = set.documents.get(j);
+                        if (d != null && d.id == docId) {
+                            return d;
+                        }
+                    }
+                }
+            }
+            ArrayList<TLRPC.Document> faves = mdc.getRecentStickersNoCopy(MediaDataController.TYPE_FAVE);
+            if (faves != null) {
+                for (int i = 0, n = faves.size(); i < n; i++) {
+                    TLRPC.Document d = faves.get(i);
+                    if (d != null && d.id == docId) return d;
+                }
+            }
+            ArrayList<TLRPC.Document> recents = mdc.getRecentStickersNoCopy(MediaDataController.TYPE_IMAGE);
+            if (recents != null) {
+                for (int i = 0, n = recents.size(); i < n; i++) {
+                    TLRPC.Document d = recents.get(i);
+                    if (d != null && d.id == docId) return d;
+                }
+            }
+        } catch (Throwable ignored) {}
         return null;
     }
 
@@ -560,7 +729,7 @@ public final class ColgramLocalProfileHelper {
     public static String resolveFallbackKeyForGift(int account, TL_stars.StarGift gift) {
         long localId = extractLocalId(gift);
         if (localId > 0L) {
-            LocalGiftSpec spec = ColgramLocalProfileStore.getGiftById(account, localId);
+            LocalGiftSpec spec = ColgramLocalProfileStore.getGiftByIdReadOnly(account, localId);
             if (spec != null && !TextUtils.isEmpty(spec.fallbackRawKey)) {
                 return spec.fallbackRawKey;
             }
@@ -630,7 +799,12 @@ public final class ColgramLocalProfileHelper {
     // -------------------------------------------------------------------------
 
     public static TL_stars.StarGiftAttributeRarity buildRarity(LocalGiftSpec spec) {
-        String kind = spec != null ? spec.rarityKind : ColgramLocalProfileStore.RARITY_PERMILLE;
+        return buildRarity(
+                spec != null ? spec.rarityKind : ColgramLocalProfileStore.RARITY_PERMILLE,
+                spec != null ? spec.rarityPermille : 15);
+    }
+
+    public static TL_stars.StarGiftAttributeRarity buildRarity(String kind, int permille) {
         if (ColgramLocalProfileStore.RARITY_UNCOMMON.equals(kind)) {
             return new TL_stars.TL_starGiftAttributeRarityUncommon();
         }
@@ -644,7 +818,7 @@ public final class ColgramLocalProfileHelper {
             return new TL_stars.TL_starGiftAttributeRarityLegendary();
         }
         TL_stars.TL_starGiftAttributeRarity r = new TL_stars.TL_starGiftAttributeRarity();
-        r.permille = spec != null ? Math.max(1, Math.min(1000, spec.rarityPermille)) : 15;
+        r.permille = Math.max(1, Math.min(1000, permille));
         return r;
     }
 
@@ -663,18 +837,21 @@ public final class ColgramLocalProfileHelper {
         saved.flags = 2048; // FLAG_11 (saved_id) only; explicitly zero FLAG 8 (msg_id)
         saved.drop_original_details_stars = -1L; // CRITICAL: prevents StarGiftSheet:4311 delete button RPC trap
         saved.date = spec.dateSec > 0 ? spec.dateSec : (int) (System.currentTimeMillis() / 1000L);
-        saved.pinned_to_top = spec.pinnedToTop;
+        saved.unsaved = spec.hiddenOnProfile;
+        if (saved.unsaved) {
+            saved.flags |= TLObject.FLAG_5;
+        }
+        saved.pinned_to_top = spec.pinnedToTop && !spec.hiddenOnProfile;
         if (saved.pinned_to_top) {
             saved.flags |= TLObject.FLAG_12;
         }
-        saved.unsaved = false;
         saved.refunded = false;
         saved.can_upgrade = false;
         saved.convert_stars = 0L;
         saved.upgrade_stars = 0L;
         saved.gift_num = spec.num;
 
-        // Always mark name_hidden=true on TL level so GiftCell:1891 shows pin badge and never looks up fake userId
+        // Always mark name_hidden=true on TL level so GiftCell shows pin badge cleanly and never crashes on fake userId
         saved.name_hidden = true;
         saved.flags |= 1;
 
@@ -685,6 +862,10 @@ public final class ColgramLocalProfileHelper {
         }
 
         TLRPC.Document modelDoc = resolveGiftDocument(account, spec);
+        int modelPermille = Math.max(1, Math.min(1000, spec.rarityPermille));
+        int backdropPermille = spec.backdropRarityPermille > 0 ? Math.max(1, Math.min(1000, spec.backdropRarityPermille)) : modelPermille;
+        int patternPermille = spec.patternRarityPermille > 0 ? Math.max(1, Math.min(1000, spec.patternRarityPermille)) : modelPermille;
+
         if (spec.isUnique) {
             TL_stars.TL_starGiftUnique unique = new TL_stars.TL_starGiftUnique();
             unique.id = synthId;
@@ -694,6 +875,7 @@ public final class ColgramLocalProfileHelper {
             unique.num = Math.max(1, spec.num);
             unique.availability_issued = Math.max(1, spec.availabilityIssued);
             unique.availability_total = Math.max(unique.availability_issued, spec.availabilityTotal);
+            unique.stars = Math.max(0L, spec.starsCost);
             unique.limited = spec.limited;
             if (selfId > 0L) {
                 TLRPC.TL_peerUser ownerPeer = new TLRPC.TL_peerUser();
@@ -709,7 +891,7 @@ public final class ColgramLocalProfileHelper {
             TL_stars.starGiftAttributeModel modelAttr = new TL_stars.starGiftAttributeModel();
             modelAttr.name = TextUtils.isEmpty(spec.modelName) ? unique.title : spec.modelName;
             modelAttr.document = modelDoc;
-            modelAttr.rarity = buildRarity(spec);
+            modelAttr.rarity = buildRarity(spec.rarityKind, modelPermille);
             unique.attributes.add(modelAttr);
 
             // ALWAYS include starGiftAttributeBackdrop (ProfileGiftsView:178 NPEs without it!)
@@ -720,7 +902,7 @@ public final class ColgramLocalProfileHelper {
             backdropAttr.edge_color = spec.edgeRgb & 0x00FFFFFF;
             backdropAttr.pattern_color = spec.patternRgb & 0x00FFFFFF;
             backdropAttr.text_color = spec.textRgb & 0x00FFFFFF;
-            backdropAttr.rarity = buildRarity(spec);
+            backdropAttr.rarity = buildRarity(spec.rarityKind, backdropPermille);
             unique.attributes.add(backdropAttr);
 
             // Optional starGiftAttributePattern
@@ -729,19 +911,33 @@ public final class ColgramLocalProfileHelper {
                 TL_stars.starGiftAttributePattern patternAttr = new TL_stars.starGiftAttributePattern();
                 patternAttr.name = TextUtils.isEmpty(spec.patternName) ? "Узор" : spec.patternName;
                 patternAttr.document = patternDoc;
-                patternAttr.rarity = buildRarity(spec);
+                patternAttr.rarity = buildRarity(spec.rarityKind, patternPermille);
                 unique.attributes.add(patternAttr);
             }
 
-            // Optional starGiftAttributeOriginalDetails (without sender_id flag so StarGiftSheet never opens fake user)
-            if (!TextUtils.isEmpty(spec.message) && selfId > 0L) {
+            // Authentic Telegram Original Details card (shows date + optional caption + optional verified local sender)
+            if (selfId > 0L && (saved.date > 0 || !TextUtils.isEmpty(spec.message))) {
                 TL_stars.starGiftAttributeOriginalDetails orig = new TL_stars.starGiftAttributeOriginalDetails();
                 TLRPC.TL_peerUser recipientPeer = new TLRPC.TL_peerUser();
                 recipientPeer.user_id = selfId;
                 orig.recipient_id = recipientPeer;
                 orig.date = saved.date;
-                orig.message = saved.message;
-                orig.flags = 2;
+                orig.flags = 0;
+                if (!spec.senderAnonymous && spec.senderUserId > 0L) {
+                    try {
+                        TLRPC.User senderUser = MessagesController.getInstance(account).getUser(spec.senderUserId);
+                        if (senderUser != null) {
+                            TLRPC.TL_peerUser senderPeer = new TLRPC.TL_peerUser();
+                            senderPeer.user_id = spec.senderUserId;
+                            orig.sender_id = senderPeer;
+                            orig.flags |= 1;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (saved.message != null) {
+                    orig.message = saved.message;
+                    orig.flags |= 2;
+                }
                 unique.attributes.add(orig);
             }
 
@@ -756,7 +952,7 @@ public final class ColgramLocalProfileHelper {
             regular.limited = spec.limited;
             regular.availability_total = Math.max(1, spec.availabilityTotal);
             regular.availability_remains = Math.max(0, regular.availability_total - Math.max(1, spec.availabilityIssued));
-            regular.stars = 50L;
+            regular.stars = Math.max(1L, spec.starsCost);
             regular.convert_stars = 0L;
             saved.gift = regular;
         }
@@ -764,10 +960,22 @@ public final class ColgramLocalProfileHelper {
         return saved;
     }
 
+    public static long getLocalGiftSenderUserId(int account, TL_stars.SavedStarGift saved) {
+        long localId = extractLocalId(saved);
+        if (localId <= 0L) return 0L;
+        LocalGiftSpec spec = ColgramLocalProfileStore.getGiftByIdReadOnly(account, localId);
+        if (spec == null || spec.senderAnonymous || spec.senderUserId <= 0L) return 0L;
+        try {
+            return MessagesController.getInstance(account).getUser(spec.senderUserId) != null ? spec.senderUserId : 0L;
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
     public static String getLocalGiftSenderLabel(int account, TL_stars.SavedStarGift saved) {
         long localId = extractLocalId(saved);
         if (localId <= 0L) return null;
-        LocalGiftSpec spec = ColgramLocalProfileStore.getGiftById(account, localId);
+        LocalGiftSpec spec = ColgramLocalProfileStore.getGiftByIdReadOnly(account, localId);
         if (spec == null) return "Анонимно";
         if (spec.senderAnonymous || TextUtils.isEmpty(spec.senderName)) {
             return "Анонимно";
@@ -807,7 +1015,7 @@ public final class ColgramLocalProfileHelper {
                 gifts.remove(i);
             }
         }
-        if (!hasLocalGifts(account, dialogId) || !includeSaved) {
+        if (!hasLocalGifts(account, dialogId) || (!includeSaved && !includeUnsaved)) {
             return 0;
         }
 
@@ -819,6 +1027,11 @@ public final class ColgramLocalProfileHelper {
         for (int i = 0; i < specs.size(); i++) {
             LocalGiftSpec spec = specs.get(i);
             if (spec == null) continue;
+            if (spec.hiddenOnProfile) {
+                if (!includeUnsaved) continue;
+            } else {
+                if (!includeSaved) continue;
+            }
             if (spec.isUnique) {
                 if (!includeUnique) continue;
             } else if (spec.limited) {
@@ -833,6 +1046,21 @@ public final class ColgramLocalProfileHelper {
             } else {
                 regularLocal.add(built);
             }
+        }
+
+        if (sortByValue && regularLocal.size() > 1) {
+            Collections.sort(regularLocal, new Comparator<TL_stars.SavedStarGift>() {
+                @Override
+                public int compare(TL_stars.SavedStarGift a, TL_stars.SavedStarGift b) {
+                    long va = a != null && a.gift != null ? a.gift.stars : 0L;
+                    long vb = b != null && b.gift != null ? b.gift.stars : 0L;
+                    if (va != vb) return Long.compare(vb, va);
+                    boolean ua = a != null && a.gift instanceof TL_stars.TL_starGiftUnique;
+                    boolean ub = b != null && b.gift instanceof TL_stars.TL_starGiftUnique;
+                    if (ua != ub) return ub ? 1 : -1;
+                    return Integer.compare(b != null ? b.date : 0, a != null ? a.date : 0);
+                }
+            });
         }
 
         if (!pinnedLocal.isEmpty()) {
@@ -868,13 +1096,15 @@ public final class ColgramLocalProfileHelper {
     }
 
     public static void notifyProfileUpdated(int account) {
+        PEER_COLOR_CACHE.remove(account);
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 long selfId = UserConfig.getInstance(account).getClientUserId();
                 if (selfId > 0L) {
                     StarsController sc = StarsController.getInstance(account);
                     if (sc != null) {
-                        StarsController.GiftsList list = sc.getProfileGiftsList(selfId, false);
+                        boolean hasLocal = hasLocalGifts(account, selfId);
+                        StarsController.GiftsList list = sc.getProfileGiftsList(selfId, hasLocal);
                         if (list != null) {
                             int localCount = mergeIntoGiftsList(
                                     account, selfId, list.gifts,

@@ -206,19 +206,19 @@ public final class ColgramCg26SysVpnBgTest {
     }
 
     private static void testCatalogBypassBoundedSlotsAndPredicates() {
-        check(ColgramDpiBypass.CATALOG_BYPASS_PASSIVE_CAP == 4, "Passive catalog bypass cap is 4");
-        check(ColgramDpiBypass.CATALOG_BYPASS_MANUAL_CAP == 8, "Manual catalog bypass cap is 8");
+        check(ColgramDpiBypass.CATALOG_BYPASS_PASSIVE_CAP == 6, "Passive catalog bypass cap is 6");
+        check(ColgramDpiBypass.CATALOG_BYPASS_MANUAL_CAP == 12, "Manual catalog bypass cap is 12");
         int acquiredPassive = 0;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 8; i++) {
             if (ColgramDpiBypass.acquireCatalogBypassSlot(true, 10L)) acquiredPassive++;
         }
-        check(acquiredPassive == 4, "Passive mode grants exactly 4 permits, got " + acquiredPassive);
-        // Manual mode can still claim the remaining 4 permits up to 8 total
+        check(acquiredPassive == 6, "Passive mode grants exactly 6 permits, got " + acquiredPassive);
+        // Manual mode can still claim the remaining 6 permits up to 12 total
         int acquiredManualExtra = 0;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 8; i++) {
             if (ColgramDpiBypass.acquireCatalogBypassSlot(false, 10L)) acquiredManualExtra++;
         }
-        check(acquiredManualExtra == 4, "Manual mode raises total active permits to 8, got extra=" + acquiredManualExtra);
+        check(acquiredManualExtra == 6, "Manual mode raises total active permits to 12, got extra=" + acquiredManualExtra);
         for (int i = 0; i < acquiredPassive + acquiredManualExtra; i++) {
             ColgramDpiBypass.releaseCatalogBypassSlot();
         }
@@ -404,11 +404,11 @@ public final class ColgramCg26SysVpnBgTest {
 
     private static void testCgnatKeepalivesAndBackgroundPolicies() {
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE),
-                new int[]{28, 5, 4, 35_000}), "Cellular ACTIVE keepalive is (28, 5, 4, 35_000)");
+                new int[]{45, 10, 4, 35_000}), "Cellular ACTIVE keepalive is (45, 10, 4, 35_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
-                new int[]{40, 10, 3, 35_000}), "Cellular ECO keepalive is (40, 10, 3, 35_000)");
+                new int[]{75, 15, 3, 35_000}), "Cellular ECO keepalive is (75, 15, 3, 35_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE),
-                new int[]{55, 15, 3, 45_000}), "Cellular DOZE keepalive is (55, 15, 3, 45_000)");
+                new int[]{120, 20, 3, 45_000}), "Cellular DOZE keepalive is (120, 20, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
                 new int[]{28, 5, 4, 30_000}), "Wi-Fi keepalive is (28, 5, 4, 30_000)");
 

@@ -53,7 +53,7 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
             "public static void invalidateSystemVpnCache()",
             "public static void onSystemDpiTransition(final boolean active)",
             "boolean loopback = isLoopbackHost(host);",
-            "if (!loopback && sysVpn != null && !sysVpn.protect(socket)) return -1;",
+            "if (!loopback && sysVpn != null && !sysVpn.protect(socket)) {",
             "if (targetAddr == null && sysVpn == null && !ColgramConfig.isStrictProxySecurityEnabled()) {",
             '"stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(context))',
         ):

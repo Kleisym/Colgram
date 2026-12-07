@@ -140,12 +140,44 @@ public class ColgramBotSync {
     private static final java.util.Set<Integer> mtprotoDialogRefreshPending =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
 
+    private static volatile Class<?> cachedUserConfigClass;
+    private static volatile Method cachedUcGetInstance;
+    private static volatile Method cachedUcGetCurrentUser;
+    private static volatile Field cachedUserBotField;
+
+    private static boolean ensureUserConfigHandles() {
+        if (cachedUcGetInstance != null && cachedUcGetCurrentUser != null) {
+            return true;
+        }
+        try {
+            Class<?> ucClass = Class.forName("org.telegram.messenger.UserConfig");
+            Method getInst = ucClass.getMethod("getInstance", int.class);
+            Method getUser = ucClass.getMethod("getCurrentUser");
+            cachedUserConfigClass = ucClass;
+            cachedUcGetInstance = getInst;
+            cachedUcGetCurrentUser = getUser;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean isMtprotoBotAccount(int account) {
         try {
-            Class<?> userConfig = Class.forName("org.telegram.messenger.UserConfig");
-            Object config = userConfig.getMethod("getInstance", int.class).invoke(null, account);
-            Object user = userConfig.getMethod("getCurrentUser").invoke(config);
-            return user != null && user.getClass().getField("bot").getBoolean(user);
+            if (!ensureUserConfigHandles()) {
+                return false;
+            }
+            Object config = cachedUcGetInstance.invoke(null, account);
+            Object user = cachedUcGetCurrentUser.invoke(config);
+            if (user == null) {
+                return false;
+            }
+            Field botField = cachedUserBotField;
+            if (botField == null || !botField.getDeclaringClass().isInstance(user)) {
+                botField = user.getClass().getField("bot");
+                cachedUserBotField = botField;
+            }
+            return botField.getBoolean(user);
         } catch (Throwable t) {
             return false;
         }
@@ -1731,15 +1763,8 @@ public class ColgramBotSync {
 
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
-                        // Check if current user is still a bot on this account
-                        Class<?> ucClass = Class.forName("org.telegram.messenger.UserConfig");
-                        Object uc = ucClass.getMethod("getInstance", int.class).invoke(null, account);
-                        Object currentUser = ucClass.getMethod("getCurrentUser").invoke(uc);
-                        if (currentUser == null) {
-                            break;
-                        }
-                        boolean isBot = currentUser.getClass().getField("bot").getBoolean(currentUser);
-                        if (!isBot) {
+                        // Check if current user is still a bot on this account (cached reflection handles)
+                        if (!isMtprotoBotAccount(account)) {
                             break;
                         }
 

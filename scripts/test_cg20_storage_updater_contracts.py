@@ -208,8 +208,9 @@ class Cg20StorageUpdaterContractsTest(unittest.TestCase):
 
     def test_storage_cap_v6_and_files_ui_bugfixes(self):
         shield = _read(CORE / "ColgramShieldConfig.java")
-        self.assertIn("DEFAULT_STORAGE_HARD_CAP_MB = 512;", shield)
+        self.assertIn("DEFAULT_STORAGE_HARD_CAP_MB = 1536;", shield)
         self.assertIn("colgram_shield_singular_v6_migrated", shield)
+        self.assertIn("colgram_shield_cg30_cap_1536_v1", shield)
 
         enf = _read(CORE / "ColgramStorageCapEnforcer.java")
         self.assertIn("BG_OVERCAP_YOUNG_GRACE_MS = 15L * 1000L;", enf)

@@ -3,7 +3,10 @@ package org.colgram.core;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.Collections;
 import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * ColgramNotificationPrefs — Volatile-cached, pure-JVM-testable policy & settings store
@@ -70,8 +73,11 @@ public final class ColgramNotificationPrefs {
     private static final String KEY_QUIET_START_HOUR = "quiet_start_hour";
     private static final String KEY_QUIET_END_HOUR = "quiet_end_hour";
     private static final String KEY_QUIET_SUPPRESS_COMPLETELY = "quiet_suppress_completely";
+    public static final String KEY_ALL_ACCOUNTS_NOTIFICATIONS = "all_accounts_notifications";
+    public static final String KEY_MUTED_ACCOUNT_KEYS = "muted_account_keys";
 
     private static final int MAX_PREVIEW_CHARS = 280;
+    private static final Object MUTED_ACCOUNTS_LOCK = new Object();
 
     private static volatile SharedPreferences prefs;
     private static volatile Object prefChangeListener;
@@ -103,6 +109,9 @@ public final class ColgramNotificationPrefs {
     private static volatile int quietStartHour = 23;
     private static volatile int quietEndHour = 8;
     private static volatile boolean quietSuppressCompletely = false;
+    private static volatile boolean allAccountsNotifications = true;
+    private static volatile boolean allAccountsExplicitlySet = false;
+    private static volatile Set<String> mutedAccountKeys = Collections.emptySet();
 
     /** Immutable result of evaluating a candidate notification against all active rules. */
     public static final class Decision {
@@ -221,6 +230,9 @@ public final class ColgramNotificationPrefs {
         quietStartHour = clampHour(p.getInt(KEY_QUIET_START_HOUR, 23));
         quietEndHour = clampHour(p.getInt(KEY_QUIET_END_HOUR, 8));
         quietSuppressCompletely = p.getBoolean(KEY_QUIET_SUPPRESS_COMPLETELY, false);
+        allAccountsNotifications = p.getBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
+        allAccountsExplicitlySet = p.contains(KEY_ALL_ACCOUNTS_NOTIFICATIONS);
+        mutedAccountKeys = parseMutedAccountKeys(p.getString(KEY_MUTED_ACCOUNT_KEYS, ""));
     }
 
     private static void updateKey(SharedPreferences p, String key) {
@@ -296,6 +308,13 @@ public final class ColgramNotificationPrefs {
                 break;
             case KEY_QUIET_SUPPRESS_COMPLETELY:
                 quietSuppressCompletely = p.getBoolean(KEY_QUIET_SUPPRESS_COMPLETELY, false);
+                break;
+            case KEY_ALL_ACCOUNTS_NOTIFICATIONS:
+                allAccountsNotifications = p.getBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
+                allAccountsExplicitlySet = p.contains(KEY_ALL_ACCOUNTS_NOTIFICATIONS);
+                break;
+            case KEY_MUTED_ACCOUNT_KEYS:
+                mutedAccountKeys = parseMutedAccountKeys(p.getString(KEY_MUTED_ACCOUNT_KEYS, ""));
                 break;
             default:
                 break;
@@ -596,6 +615,166 @@ public final class ColgramNotificationPrefs {
         putBool(KEY_QUIET_SUPPRESS_COMPLETELY, suppress);
     }
 
+    private static Set<String> parseMutedAccountKeys(String csv) {
+        if (csv == null) {
+            return Collections.emptySet();
+        }
+        String trimmed = csv.trim();
+        if (trimmed.isEmpty()) {
+            return Collections.emptySet();
+        }
+        TreeSet<String> out = new TreeSet<>();
+        String[] parts = trimmed.split(",");
+        for (String part : parts) {
+            String token = part == null ? "" : part.trim();
+            if (!token.isEmpty()) {
+                out.add(token);
+            }
+        }
+        return out.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(out);
+    }
+
+    private static String serializeMutedAccountKeys(Set<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return "";
+        }
+        TreeSet<String> sorted = new TreeSet<>();
+        for (String k : keys) {
+            if (k != null) {
+                String t = k.trim();
+                if (!t.isEmpty()) {
+                    sorted.add(t);
+                }
+            }
+        }
+        if (sorted.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (String k : sorted) {
+            if (!first) {
+                sb.append(',');
+            }
+            sb.append(k);
+            first = false;
+        }
+        return sb.toString();
+    }
+
+    public static boolean isAllAccountsNotificationsEnabled() {
+        return allAccountsNotifications;
+    }
+
+    public static void setAllAccountsNotificationsEnabled(boolean enabled) {
+        synchronized (ColgramNotificationPrefs.class) {
+            allAccountsNotifications = enabled;
+            allAccountsExplicitlySet = true;
+            putBool(KEY_ALL_ACCOUNTS_NOTIFICATIONS, enabled);
+        }
+    }
+
+    /**
+     * One-time migration from legacy Telegram Notifications.xml "AllAccounts" key.
+     * Imports legacy value only if {@link #KEY_ALL_ACCOUNTS_NOTIFICATIONS} has never been stored.
+     */
+    public static void syncAllAccountsFromLegacy(boolean legacyAllAccounts) {
+        synchronized (ColgramNotificationPrefs.class) {
+            SharedPreferences sp = prefs;
+            if (sp != null) {
+                if (!sp.contains(KEY_ALL_ACCOUNTS_NOTIFICATIONS)) {
+                    allAccountsNotifications = legacyAllAccounts;
+                    allAccountsExplicitlySet = true;
+                    sp.edit().putBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, legacyAllAccounts).apply();
+                } else {
+                    allAccountsNotifications = sp.getBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
+                    allAccountsExplicitlySet = true;
+                }
+            } else if (!allAccountsExplicitlySet) {
+                allAccountsNotifications = legacyAllAccounts;
+                allAccountsExplicitlySet = true;
+            }
+        }
+    }
+
+    public static boolean isAccountNotificationsEnabled(long userId, int slot) {
+        String key = ColgramAccountVaultPolicy.stableAccountKey(userId, slot);
+        return !mutedAccountKeys.contains(key);
+    }
+
+    public static void setAccountNotificationsEnabled(long userId, int slot, boolean enabled) {
+        String key = ColgramAccountVaultPolicy.stableAccountKey(userId, slot);
+        synchronized (MUTED_ACCOUNTS_LOCK) {
+            TreeSet<String> next = new TreeSet<>(mutedAccountKeys);
+            if (enabled) {
+                next.remove(key);
+                if (userId > 0L) {
+                    next.remove(ColgramAccountVaultPolicy.stableAccountKey(0L, slot));
+                }
+            } else {
+                next.add(key);
+            }
+            Set<String> immutable = next.isEmpty()
+                    ? Collections.emptySet()
+                    : Collections.unmodifiableSet(next);
+            mutedAccountKeys = immutable;
+            SharedPreferences sp = prefs;
+            if (sp != null) {
+                String serialized = serializeMutedAccountKeys(immutable);
+                if (serialized.isEmpty()) {
+                    sp.edit().remove(KEY_MUTED_ACCOUNT_KEYS).apply();
+                } else {
+                    sp.edit().putString(KEY_MUTED_ACCOUNT_KEYS, serialized).apply();
+                }
+            }
+        }
+    }
+
+    public static Set<String> getMutedAccountKeys() {
+        return mutedAccountKeys;
+    }
+
+    public static int getMutedAccountsCount() {
+        return mutedAccountKeys.size();
+    }
+
+    /**
+     * Pure-JVM account notification policy evaluator:
+     * individual OFF always wins (strict mute); otherwise allowed when AllAccounts is ON
+     * or this account is the currently selected account.
+     */
+    public static boolean isAccountAllowedToNotify(
+            boolean allAccountsEnabled,
+            boolean isSelectedAccount,
+            boolean accountIndividuallyEnabled) {
+        if (!accountIndividuallyEnabled) {
+            return false;
+        }
+        return allAccountsEnabled || isSelectedAccount;
+    }
+
+    /** Evaluates whether notifications are permitted for {@code account} against stored preferences. */
+    public static boolean shouldAllowAccountNotifications(
+            int account,
+            int selectedAccount,
+            long accountUserId) {
+        boolean isSelected = account == selectedAccount;
+        boolean accountEnabled = isAccountNotificationsEnabled(accountUserId, account);
+        return isAccountAllowedToNotify(allAccountsNotifications, isSelected, accountEnabled);
+    }
+
+    /** Concise Russian multi-account notification summary for settings screens. */
+    public static String formatAccountsSummary() {
+        int muted = getMutedAccountsCount();
+        if (!allAccountsNotifications) {
+            return muted > 0 ? ("Только текущий · откл: " + muted) : "Только текущий";
+        }
+        if (muted > 0) {
+            return "Откл: " + muted;
+        }
+        return "Все аккаунты";
+    }
+
     /**
      * Pure-JVM helper checking if {@code hourOfDay} (0..23) falls within the quiet-hours window
      * [startHour, endHour). Handles midnight wraparound (start > end), same-day (start < end),
@@ -822,13 +1001,45 @@ public final class ColgramNotificationPrefs {
 
         SharedPreferences sp = prefs;
         if (sp != null) {
-            sp.edit().clear().apply();
+            sp.edit()
+                    .remove(KEY_MASTER_ENABLED)
+                    .remove(KEY_CAT_DELETED)
+                    .remove(KEY_CAT_EDITED)
+                    .remove(KEY_CAT_DEFENDER)
+                    .remove(KEY_CAT_BYPASS)
+                    .remove(KEY_CAT_COLEMAILER)
+                    .remove(KEY_CAT_STORAGE)
+                    .remove(KEY_CAT_OTA)
+                    .remove(KEY_DISPLAY_STYLE)
+                    .remove(KEY_SOUND_ENABLED)
+                    .remove(KEY_VIBRATION_MODE)
+                    .remove(KEY_LOCKSCREEN_MODE)
+                    .remove(KEY_SHOW_CONTENT_PREVIEW)
+                    .remove(KEY_CHAT_SCOPE)
+                    .remove(KEY_IGNORE_MUTED_CHATS)
+                    .remove(KEY_SUPPRESS_ACTIVE_CHAT)
+                    .remove(KEY_IGNORE_SELF_ACTIONS)
+                    .remove(KEY_DEFENDER_CRITICAL_ONLY)
+                    .remove(KEY_GROUP_NOTIFICATIONS)
+                    .remove(KEY_COOLDOWN_SECONDS)
+                    .remove(KEY_QUIET_HOURS_ENABLED)
+                    .remove(KEY_QUIET_START_HOUR)
+                    .remove(KEY_QUIET_END_HOUR)
+                    .remove(KEY_QUIET_SUPPRESS_COMPLETELY)
+                    .apply();
         }
     }
 
     /** Test-only reset detaching SharedPreferences and restoring default volatile state. */
     public static void resetForTest() {
-        prefs = null;
+        synchronized (ColgramNotificationPrefs.class) {
+            prefs = null;
+            allAccountsNotifications = true;
+            allAccountsExplicitlySet = false;
+        }
+        synchronized (MUTED_ACCOUNTS_LOCK) {
+            mutedAccountKeys = Collections.emptySet();
+        }
         resetToDefaults();
     }
 }

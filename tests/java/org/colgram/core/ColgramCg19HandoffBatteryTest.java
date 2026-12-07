@@ -347,14 +347,14 @@ public final class ColgramCg19HandoffBatteryTest {
             check(ColgramDpiBypass.isScreenInteractiveForKeepalive(),
                     "retuneLiveSocketsKeepalive(true, true) must restore interactive=true");
 
-            // 3) Verify cellular prewarm constants & TTL expiration vs 45s refresh cadence
+            // 3) Verify cellular prewarm constants & TTL expiration vs 120s refresh cadence
             Field ttlF = ColgramTelegramWsBridge.class.getDeclaredField("CELLULAR_PREWARM_TTL_MS");
             ttlF.setAccessible(true);
-            check(ttlF.getLong(null) == 25_000L, "CELLULAR_PREWARM_TTL_MS must stay 25_000L");
+            check(ttlF.getLong(null) == 90_000L, "CELLULAR_PREWARM_TTL_MS must be 90_000L");
 
             Field refreshF = ColgramTelegramWsBridge.class.getDeclaredField("CELLULAR_PREWARM_REFRESH_MS");
             refreshF.setAccessible(true);
-            check(refreshF.getLong(null) == 45_000L, "CELLULAR_PREWARM_REFRESH_MS must be raised to 45_000L");
+            check(refreshF.getLong(null) == 120_000L, "CELLULAR_PREWARM_REFRESH_MS must be 120_000L");
 
             ColgramTelegramWsBridge.setPrewarmEnabledForTest(true);
             ColgramTelegramWsBridge.setCellularNetwork(true);
@@ -367,7 +367,7 @@ public final class ColgramCg19HandoffBatteryTest {
             ColgramTelegramWsBridge.offerPrewarmedForTest(fresh, now - 10_000L, false);
             check(ColgramTelegramWsBridge.prewarmedPoolSizeForTest() == 1, "10s-old prewarmed entry offered");
             check(!ColgramTelegramWsBridge.needsForegroundRefreshForTest(2, false, false, now),
-                    "10s-old cellular prewarm must not refresh yet under 25s TTL / 45s refresh");
+                    "10s-old cellular prewarm must not refresh yet under 90s TTL / 120s refresh");
 
             ColgramTelegramWsBridge.resetNetworkState(false);
             check(dummySock.isClosed(), "resetNetworkState(false) must close pooled sockets immediately");

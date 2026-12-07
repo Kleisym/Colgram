@@ -48,7 +48,10 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         )
         self.assertIn("private static boolean ownsListener(ServerSocket listener, long generation)", dpi)
         for const_pattern in (
-            r"MAX_WORKER_POOL_THREADS\s*=\s*384\b",
+            r"MAX_WORKER_POOL_THREADS\s*=\s*96\b",
+            r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*48\b",
+            r"MAX_DIAL_RACE_THREADS\s*=\s*48\b",
+            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*192\b",
             r"SYSTEM_WIDE_CLIENT_CAP\s*=\s*256\b",
             r"HANDSHAKE_SLOTS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*96\s*\)",
             r"DIAL_GROUPS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*28\s*\)",
@@ -225,7 +228,7 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
         load_int = extract_method(fl, "private FileLoadOperation loadFileInternal(")
         self.assertNotIn("priority = PRIORITY_HIGH;", load_int)
         self.assertNotIn("operation.setForceRequest(priority > 0);", load_int)
-        self.assertIn("if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_NORMAL_UP)", load_int)
+        self.assertIn("if (priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX)", load_int)
         self.assertIn("operation.setForceRequest(true);", load_int)
 
         ir = read_text(MSG / "ImageReceiver.java")
@@ -239,23 +242,28 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
         self.assertIn("return FileLoader.PRIORITY_HIGH;", get_prio)
 
         fpq = read_text(MSG / "FileLoaderPriorityQueue.java")
-        self.assertIn("type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16)", fpq)
-        self.assertIn("? (type == TYPE_SMALL ? 0 : 8)", fpq)
+        self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
+        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
+        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
+        self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
     def test_image_loader_parallel_decode_and_http_concurrency(self):
         il = read_text(MSG / "ImageLoader.java")
-        self.assertIn('new DispatchQueuePriority("cacheOutQueue", 3)', il)
-        self.assertIn('new DispatchQueuePriority("cacheThumbOutQueue", 2)', il)
-        self.assertIn('new DispatchQueuePriority("colgramLottieOutQueue", 2)', il)
+        self.assertIn('new DispatchQueuePriority("cacheOutQueue", 2)', il)
+        self.assertIn('new DispatchQueuePriority("cacheThumbOutQueue", 1)', il)
+        self.assertIn('new DispatchQueuePriority("colgramLottieOutQueue", 1)', il)
         self.assertIn("colgramLottiePrecacheLock", il)
         self.assertIn("cacheThumbOutQueue.postRunnable(task, task.cacheImage.priority)", il)
         self.assertIn("cacheThumbOutQueue.postRunnable(img.cacheTask, img.priority)", il)
         self.assertIn("ThreadLocal<byte[]> header = new ThreadLocal<>()", il)
         self.assertIn("ThreadLocal<byte[]> headerThumb = new ThreadLocal<>()", il)
         self.assertIn("public synchronized SparseArray<File> createMediaPaths()", il)
-        self.assertIn("currentHttpTasksCount < 12", il)
-        self.assertIn("currentArtworkTasksCount < 12", il)
-        self.assertIn("currentHttpFileLoadTasksCount < 6", il)
+        self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;", il)
+        self.assertIn("currentHttpTasksCount < colgramHttpTaskCap", il)
+        self.assertIn("int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;", il)
+        self.assertIn("currentArtworkTasksCount < colgramArtworkTaskCap", il)
+        self.assertIn("int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 4 : 2;", il)
+        self.assertIn("currentHttpFileLoadTasksCount < colgramHttpFileTaskCap", il)
         self.assertIn("new byte[1024 * 64]", il)
         self.assertNotIn("new byte[1024 * 32]", il)
         self.assertIn("setConnectTimeout(3500)", il)

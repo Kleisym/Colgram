@@ -53,7 +53,13 @@ public final class ColgramStorageCapEnforcer {
     public static final long TEXT_COMPRESS_MIN_BYTES = 32L * 1024L;
     public static final long CACHE_HOG_THRESHOLD_BYTES = 10L * MB;
     public static final long YOUNG_FILE_GRACE_MS = 5L * 60L * 1000L;
+    /** Extended cellular grace window (30 min) prevents LTE cache-thrash re-downloads of recently viewed media. */
+    public static final long CELLULAR_YOUNG_FILE_GRACE_MS = 30L * 60L * 1000L;
     public static final long BG_OVERCAP_YOUNG_GRACE_MS = 15L * 1000L;
+
+    public static long effectiveYoungFileGraceMs(boolean cellular) {
+        return cellular ? CELLULAR_YOUNG_FILE_GRACE_MS : YOUNG_FILE_GRACE_MS;
+    }
     public static final long SINGULAR_VACUUM_YOUNG_GRACE_MS = 30L * 1000L;
     public static final long PHASE_B_SETTLE_MS = 30L * 1000L;
     public static final long MIN_ENFORCE_COOLDOWN_MS = 5L * 60L * 1000L;
@@ -293,7 +299,10 @@ public final class ColgramStorageCapEnforcer {
             return;
         }
         lastBgEnforceAtMs = now;
-        final long youngGraceOverride = overCap ? BG_OVERCAP_YOUNG_GRACE_MS : YOUNG_FILE_GRACE_MS;
+        final boolean cellularNow = ColgramDpiBypass.isCellularNetwork();
+        final long youngGraceOverride = overCap
+                ? (cellularNow ? YOUNG_FILE_GRACE_MS : BG_OVERCAP_YOUNG_GRACE_MS)
+                : effectiveYoungFileGraceMs(cellularNow);
         try {
             getExecutor().execute(() -> {
                 try {
@@ -339,7 +348,7 @@ public final class ColgramStorageCapEnforcer {
     }
 
     public static boolean enforceIfNeeded(Context context, boolean force) {
-        return enforceIfNeeded(context, force, YOUNG_FILE_GRACE_MS);
+        return enforceIfNeeded(context, force, effectiveYoungFileGraceMs(ColgramDpiBypass.isCellularNetwork()));
     }
 
     private static boolean enforceIfNeeded(Context context, boolean force, long youngGraceMs) {

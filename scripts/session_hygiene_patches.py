@@ -275,6 +275,7 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
         // AndroidUtilities must be initialized before FileLog
         final String helloWorld = AndroidUtilities.getHelloWorld();""",
         "ApplicationLoader.java unconditional eager ColgramConfig.init outside LOGS_ENABLED",
+        superseded_marker="ColgramNotificationPrefs.init(",
     )
     _patch_eol_variants(
         eol_patch_fn,

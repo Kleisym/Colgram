@@ -101,13 +101,13 @@ public final class ColgramProfileBuilder {
 
     private static String assemble(JSONArray outbounds) {
         try {
-            // Direct last, so a subscription whose every node is blocked leaves the phone
-            // reachable instead of offline with no way back.
-            outbounds.put(new JSONObject().put("type", "direct").put("tag", "direct"));
             JSONArray members = new JSONArray();
             for (int i = 0; i < outbounds.length(); i++) {
                 members.put(outbounds.getJSONObject(i).getString("tag"));
             }
+            // Keep "direct" as a declared outbound for sing-box rules, but exclude it from the
+            // urltest group so a fast direct probe on a blocked ISP cannot hijack subscription traffic.
+            outbounds.put(new JSONObject().put("type", "direct").put("tag", "direct"));
             // A urltest group, because a subscription is rarely one server and the point of
             // holding several is that the engine moves on when the first is blocked. Without it
             // the tunnel happily binds to a dead node and stays there.
@@ -115,9 +115,9 @@ public final class ColgramProfileBuilder {
                     .put("type", "urltest")
                     .put("tag", "auto")
                     .put("outbounds", members)
-                    .put("interval", "3m")
-                    .put("tolerance", 50)
-                    .put("interrupt_exist_connections", true));
+                    .put("interval", "10m")
+                    .put("tolerance", 150)
+                    .put("interrupt_exist_connections", false));
 
             // Everything through the group: that is what the user paid for. Without this rule
             // the TUN comes up and routes nothing, which looks exactly like a broken subscription.

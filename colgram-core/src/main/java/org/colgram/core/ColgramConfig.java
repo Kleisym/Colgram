@@ -2439,6 +2439,15 @@ public class ColgramConfig {
         if (prefs != null) {
             prefs.edit().putBoolean(KEY_ALWAYS_BACKGROUND, enabled).apply();
         }
+        Context ctx = appContextRef;
+        if (ctx != null) {
+            try {
+                if (!enabled) {
+                    ColgramForegroundService.cancelDozeKeepalive(ctx);
+                }
+                ColgramBootJobService.scheduleProxyRefresh(ctx);
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static long getLastAutoUpdateCheckMs() {

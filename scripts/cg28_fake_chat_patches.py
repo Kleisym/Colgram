@@ -214,5 +214,115 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
     )
 
 
+def _patch_profile_activity(repo_path: str, eol_patch_fn) -> None:
+    profile = _join(
+        repo_path,
+        "TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java",
+    )
+    if not os.path.isfile(profile):
+        return
+
+    # 1. Menu ID 199 in ProfileActivity
+    _patch_first_matching(
+        profile,
+        [
+            (
+                "    private final static int colgram_local_profile = 198;",
+                "    private final static int colgram_local_profile = 198;\n"
+                "    private final static int colgram_open_fake_chat = 199;",
+            ),
+            (
+                "    private final static int disable_no_forwards = 47;",
+                "    private final static int disable_no_forwards = 47;\n"
+                "    private final static int colgram_open_fake_chat = 199;",
+            ),
+        ],
+        "ProfileActivity.java colgram_open_fake_chat = 199 constant",
+        eol_patch_fn,
+        marker="colgram_open_fake_chat = 199;",
+    )
+
+    # 2. Click handler in ActionBarMenuOnItemClick
+    _patch_first_matching(
+        profile,
+        [
+            (
+                "                } else if (id == colgram_local_profile) {\n"
+                "                    presentFragment(new ColgramLocalProfileActivity());",
+                "                } else if (id == colgram_local_profile) {\n"
+                "                    presentFragment(new ColgramLocalProfileActivity());\n"
+                "                } else if (id == colgram_open_fake_chat) {\n"
+                "                    if (userId != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                "                        presentFragment(ColgramFakeChatActivity.openForUser(userId));\n"
+                "                    }",
+            ),
+            (
+                "                    presentFragment(new PeerColorActivity(0).startOnProfile().setOnApplied(ProfileActivity.this));",
+                "                    presentFragment(new PeerColorActivity(0).startOnProfile().setOnApplied(ProfileActivity.this));\n"
+                "                } else if (id == colgram_open_fake_chat) {\n"
+                "                    if (userId != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                "                        presentFragment(ColgramFakeChatActivity.openForUser(userId));\n"
+                "                    }",
+            ),
+        ],
+        "ProfileActivity.java actionBar click colgram_open_fake_chat",
+        eol_patch_fn,
+        marker="id == colgram_open_fake_chat",
+    )
+
+    # 3. 3-dot menu shortcut for non-self real users (strictly HIDDEN when opened from ColgramFakeChatActivity!)
+    _patch_first_matching(
+        profile,
+        [
+            (
+                "                if (!isBot && getContactsController().contactsDict.get(userId) != null) {\n"
+                "                    otherItem.addSubItem(add_shortcut, R.drawable.msg_home, LocaleController.getString(R.string.AddShortcut));\n"
+                "                }",
+                "                if (!isBot && getContactsController().contactsDict.get(userId) != null) {\n"
+                "                    otherItem.addSubItem(add_shortcut, R.drawable.msg_home, LocaleController.getString(R.string.AddShortcut));\n"
+                "                }\n"
+                "                // colgram-fake-chat-profile-menu\n"
+                "                boolean colgramFromFakeChat = parentLayout != null\n"
+                "                        && parentLayout.getFragmentStack() != null\n"
+                "                        && parentLayout.getFragmentStack().size() >= 2\n"
+                "                        && parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 2) instanceof ColgramFakeChatActivity;\n"
+                "                if (!colgramFromFakeChat\n"
+                "                        && org.colgram.core.ColgramConfig.isFakeChatEnabled()\n"
+                "                        && !isBot\n"
+                "                        && currentEncryptedChat == null\n"
+                "                        && userId != UserObject.VERIFY\n"
+                "                        && userId != UserObject.REPLY_BOT) {\n"
+                "                    otherItem.addSubItem(colgram_open_fake_chat, R.drawable.msg_secret, \"Открыть в фейк-чате\");\n"
+                "                }",
+            ),
+        ],
+        "ProfileActivity.java 3-dot menu item colgram_open_fake_chat (stealth-hidden from fake chat)",
+        eol_patch_fn,
+        marker="// colgram-fake-chat-profile-menu",
+    )
+
+    # 4. Seamless return back to ColgramFakeChatActivity when pressing "Message" inside real ProfileActivity
+    _patch_first_matching(
+        profile,
+        [
+            (
+                "    private boolean finishFragmentIfPreviousIsChatActivity() {\n"
+                "        if (playProfileAnimation != 0 && parentLayout != null && parentLayout.getFragmentStack() != null && parentLayout.getFragmentStack().size() >= 2 && parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 2) instanceof ChatActivity) {",
+                "    private boolean finishFragmentIfPreviousIsChatActivity() {\n"
+                "        // colgram-fake-chat-profile-return\n"
+                "        if (parentLayout != null && parentLayout.getFragmentStack() != null && parentLayout.getFragmentStack().size() >= 2 && parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 2) instanceof ColgramFakeChatActivity) {\n"
+                "            finishFragment();\n"
+                "            return true;\n"
+                "        }\n"
+                "        if (playProfileAnimation != 0 && parentLayout != null && parentLayout.getFragmentStack() != null && parentLayout.getFragmentStack().size() >= 2 && parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 2) instanceof ChatActivity) {",
+            ),
+        ],
+        "ProfileActivity.java return to ColgramFakeChatActivity on Message tap",
+        eol_patch_fn,
+        marker="// colgram-fake-chat-profile-return",
+    )
+
+
 def apply(repo_path: str, patch_file, _patch_file_eol) -> None:
     _patch_chat_activity(repo_path, _patch_file_eol)
+    _patch_profile_activity(repo_path, _patch_file_eol)

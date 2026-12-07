@@ -25,10 +25,11 @@ public final class ColgramShieldConfig {
     private static final String KEY_DATA_SAVER_MODE = "data_saver_mode_enabled";
     private static final String KEY_SHIELD_SINGULAR_V5_MIGRATED = "colgram_shield_singular_v5_migrated";
     private static final String KEY_SHIELD_SINGULAR_V6_MIGRATED = "colgram_shield_singular_v6_migrated";
+    private static final String KEY_SHIELD_CG30_CAP_1536_MIGRATED = "colgram_shield_cg30_cap_1536_v1";
     private static final String KEY_CG27_SILENT_ANTIPING_MIGRATED = "shield_cg27_silent_antiping_v1";
     private static final String KEY_CG27_PURGE_FALSE_COLLAPSED = "shield_cg27_purge_false_collapsed_v1";
 
-    public static final int DEFAULT_STORAGE_HARD_CAP_MB = 512;
+    public static final int DEFAULT_STORAGE_HARD_CAP_MB = 1536;
     public static final int DEFAULT_AUTODOWNLOAD_MOBILE_MB = 15;
     public static final int DEFAULT_AUTODOWNLOAD_WIFI_MB = 50;
     public static final boolean DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS = true;
@@ -359,8 +360,8 @@ public final class ColgramShieldConfig {
                 }
                 ed.apply();
             }
-            // One-time v6 CG20 Singular 512 MB cap alignment: migrates CG18 1024 MB defaults
-            // down to 512 MB unless the user explicitly opted into uncapped local storage.
+            // One-time v6 alignment + CG30 1536 MB cache-thrash prevention migration:
+            // upgrades legacy 512 MB default to 1536 MB once so viewed media isn't evicted and re-downloaded over LTE.
             if (!sp.getBoolean(KEY_SHIELD_SINGULAR_V6_MIGRATED, false)) {
                 boolean explicitUncappedV5 = ColgramConfig.isExplicitUncappedLocalV5();
                 int curMb = sp.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
@@ -372,6 +373,16 @@ public final class ColgramShieldConfig {
                     needsInitialSingularVacuum = true;
                 }
                 edV6.apply();
+            }
+            if (!sp.getBoolean(KEY_SHIELD_CG30_CAP_1536_MIGRATED, false)) {
+                boolean explicitUncappedV5 = ColgramConfig.isExplicitUncappedLocalV5();
+                int curMb = sp.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                SharedPreferences.Editor edCg30 = sp.edit()
+                        .putBoolean(KEY_SHIELD_CG30_CAP_1536_MIGRATED, true);
+                if (!explicitUncappedV5 && curMb == 512) {
+                    edCg30.putInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                }
+                edCg30.apply();
             }
             // One-time CG27 Silent Anti-Ping migration: legacy builds defaulted collapse_spam_pings
             // to true, hiding message text behind tap-to-reveal. Reset to false once while keeping

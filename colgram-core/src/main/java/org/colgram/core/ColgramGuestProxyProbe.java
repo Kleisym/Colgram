@@ -23,8 +23,16 @@ public final class ColgramGuestProxyProbe {
     public static final int MAX_PARALLEL = 5;
     public static final String TIMEOUT = "TG_CONFIG_TIMEOUT";
     private static final String SERVICE = "org.telegram.tgnet.ColgramGuestProxyService";
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final Handler MAIN = createMainHandler();
     private static final ColgramProbeLanes LANES = new ColgramProbeLanes(MAX_PARALLEL);
+
+    private static Handler createMainHandler() {
+        try {
+            return new Handler(Looper.getMainLooper());
+        } catch (LinkageError | RuntimeException unavailable) {
+            return null;
+        }
+    }
 
     private ColgramGuestProxyProbe() { }
 
@@ -41,10 +49,16 @@ public final class ColgramGuestProxyProbe {
                 (timeMs, reason, viaLocalBypass) -> result.complete(timeMs, reason));
     }
 
+    /** Pure-JVM helper: determines whether guest protocol probe should prefer local DPI bypass directly. */
+    static boolean shouldPreferLocalBypass(boolean callerPreferBypass, boolean bypassEligible) {
+        return bypassEligible && callerPreferBypass;
+    }
+
     /**
-     * Checks a proxy through {@link ColgramLocalTcpFront}: probes directly first (unless
-     * {@code preferLocalBypassOnly} is set) and automatically retries via local DPI bypass on
-     * failure for non-loopback targets when no system/overlay VPN is active.
+     * Checks a proxy through {@link ColgramLocalTcpFront}: when {@code preferLocalBypassOnly} is set
+     * and local bypass is eligible (Mode A or Mode B without third-party VPN), routes protocol
+     * verification directly through {@code ColgramLocalTcpFront(host, port, true)} instead of burning
+     * {@link #DIRECT_FIRST_PROBE_TIMEOUT_MS} on a doomed direct attempt first.
      */
     public static boolean checkThroughBase(Context context, String host, int port,
                                            String user, String pass, String secret, boolean publicOnly,
@@ -62,7 +76,7 @@ public final class ColgramGuestProxyProbe {
                 && ColgramDpiBypass.isBound()
                 && !ColgramProxyManager.hasExternalSystemVpn(context)
                 && !ColgramDpiBypass.isOverlayVpnActive();
-        if (preferLocalBypassOnly && bypassEligible) {
+        if (shouldPreferLocalBypass(preferLocalBypassOnly, bypassEligible)) {
             final ColgramLocalTcpFront bypassFront;
             try { bypassFront = new ColgramLocalTcpFront(host, port, true); }
             catch (java.io.IOException | IllegalArgumentException unavailable) { return false; }
@@ -134,9 +148,20 @@ public final class ColgramGuestProxyProbe {
         target.putString("secret", secret);
         target.putBoolean("publicOnly", publicOnly);
         long boundedTimeout = timeoutMs > 0 ? Math.min(CHECK_TIMEOUT_MS, timeoutMs) : CHECK_TIMEOUT_MS;
+        if (MAIN == null) {
+            LANES.release(ticket);
+            return false;
+        }
         Attempt attempt = new Attempt(context.getApplicationContext(), target, boundedTimeout, result, ticket);
         MAIN.post(attempt::bind);
         return true;
+    }
+
+    /** Unbinds and stops `:colgram_proxy_probe` cleanly once all in-flight probes drain. */
+    public static void releaseIdleConnection() {
+        if (MAIN != null) {
+            MAIN.post(Attempt.sharedIdleUnbind);
+        }
     }
 
     private static final class Attempt implements ServiceConnection {
@@ -156,7 +181,7 @@ public final class ColgramGuestProxyProbe {
         Messenger remoteMessenger;
 
         private static final Object BIND_LOCK = new Object();
-        private static final long SHARED_UNBIND_IDLE_MS = 25_000L;
+        private static final long SHARED_UNBIND_IDLE_MS = 5_000L;
         private static Context sharedApp;
         private static Messenger sharedRemote;
         private static boolean sharedBound;
@@ -201,14 +226,21 @@ public final class ColgramGuestProxyProbe {
             }
         };
         private static final Runnable sharedIdleUnbind = () -> {
+            Context toStop = null;
             synchronized (BIND_LOCK) {
                 if (sharedActiveAttempts > 0 || !sharedWaiting.isEmpty() || !sharedBound) return;
+                toStop = sharedApp;
                 if (sharedApp != null) {
                     try { sharedApp.unbindService(SHARED_CONN); } catch (Throwable ignored) {}
                 }
                 sharedBound = false;
                 sharedConnecting = false;
                 sharedRemote = null;
+            }
+            if (toStop != null) {
+                try {
+                    toStop.stopService(new Intent().setClassName(toStop, SERVICE));
+                } catch (Throwable ignored) {}
             }
         };
 

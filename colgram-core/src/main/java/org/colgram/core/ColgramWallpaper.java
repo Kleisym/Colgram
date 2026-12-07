@@ -25,28 +25,61 @@ public final class ColgramWallpaper {
     /** Grid pitch. The motif alternates per cell and the rows are staggered by half a pitch. */
     private static final int CELL = 96;
 
+    /** Half-resolution scale factor for screen-sized wallpaper masks (4x fewer pixels, 16x less RAM with ALPHA_8). */
+    public static final float PATTERN_SCALE = 0.5f;
+
     private static final float HEX_RADIUS = 17f;
     private static final float DIAMOND_RADIUS = 13f;
     private static final float DOT_RADIUS = 3.4f;
     private static final float STROKE_WIDTH = 2.2f;
 
-    public static Bitmap create(int width, int height) {
-        return create(width, height, Color.WHITE);
+    /** Computes the scaled pattern mask dimension (minimum 1 px) for the requested viewport axis. */
+    public static int scaledDimension(int size, int defaultSize) {
+        int safe = size > 0 ? size : defaultSize;
+        return Math.max(1, Math.round(safe * PATTERN_SCALE));
     }
 
     /**
-     * @param geometry the colour to draw the motif in. The live background passes white and lets
-     *                 Telegram's SRC_IN filter tint it; the wallpaper thumbnail and the theme
-     *                 previews draw the bitmap straight onto a canvas, so they need the colour
-     *                 already applied.
+     * Generates a {@code 0.5f}-scaled {@link Bitmap.Config#ALPHA_8} pattern mask for
+     * {@code MotionBackgroundDrawable.setPatternBitmap} (~0.65 MB at 1080x2400 vs ~10.4 MB ARGB_8888,
+     * 16x lower RAM/bandwidth and zero extra {@code extractAlpha()} copy in {@code MotionBackgroundPaint}).
      */
-    public static Bitmap create(int width, int height, int geometry) {
-        int w = width > 0 ? width : 720;
-        int h = height > 0 ? height : 1280;
-        Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    public static Bitmap create(int width, int height) {
+        int logicalW = width > 0 ? width : 720;
+        int logicalH = height > 0 ? height : 1280;
+        int bmpW = scaledDimension(width, 720);
+        int bmpH = scaledDimension(height, 1280);
+        Bitmap bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ALPHA_8);
         Canvas canvas = new Canvas(bitmap);
         canvas.drawColor(Color.TRANSPARENT);
+        canvas.scale((float) bmpW / (float) logicalW, (float) bmpH / (float) logicalH);
+        drawMotif(canvas, logicalW, logicalH, Color.WHITE);
+        return bitmap;
+    }
 
+    /**
+     * @param geometry the colour to draw the motif in. The live background uses {@link #create(int, int)}
+     *                 (ALPHA_8 mask tinted by Telegram's SRC_IN filter / MotionBackgroundPaint);
+     *                 the wallpaper thumbnail and the theme previews draw the bitmap straight onto
+     *                 a canvas, so they need the colour already applied in ARGB_8888.
+     */
+    public static Bitmap create(int width, int height, int geometry) {
+        int logicalW = width > 0 ? width : 720;
+        int logicalH = height > 0 ? height : 1280;
+        boolean downscale = logicalW > 400 || logicalH > 400;
+        int bmpW = downscale ? scaledDimension(width, 720) : logicalW;
+        int bmpH = downscale ? scaledDimension(height, 1280) : logicalH;
+        Bitmap bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.drawColor(Color.TRANSPARENT);
+        if (downscale) {
+            canvas.scale((float) bmpW / (float) logicalW, (float) bmpH / (float) logicalH);
+        }
+        drawMotif(canvas, logicalW, logicalH, geometry);
+        return bitmap;
+    }
+
+    private static void drawMotif(Canvas canvas, int w, int h, int geometry) {
         Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         stroke.setStyle(Paint.Style.STROKE);
         stroke.setStrokeWidth(STROKE_WIDTH);
@@ -81,7 +114,6 @@ public final class ColgramWallpaper {
                 }
             }
         }
-        return bitmap;
     }
 
     private static void hexagon(Canvas canvas, Paint paint, float cx, float cy, float r) {

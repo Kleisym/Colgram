@@ -222,8 +222,8 @@ public final class ColgramChannelAndStorageRegressionTest {
                 "v5 Singular rescue must clear legacy unlimited_memory_enabled=true");
         check(ColgramShieldConfig.isStorageCapEnabled(),
                 "v5 Singular rescue must enable storage_cap_enabled=true");
-        check(ColgramShieldConfig.getStorageHardCapBytes() == 512L * MB,
-                "v5 Singular rescue must default rescued cap to 512 MB, got=" + ColgramShieldConfig.getStorageHardCapBytes());
+        check(ColgramShieldConfig.getStorageHardCapBytes() == 1536L * MB,
+                "v5 Singular rescue must default rescued cap to 1536 MB, got=" + ColgramShieldConfig.getStorageHardCapBytes());
         check(ColgramShieldConfig.consumeNeedsInitialSingularVacuum(),
                 "v5 Singular rescue must flag initial vacuum needed on legacy unlimited upgrade");
 
@@ -238,8 +238,8 @@ public final class ColgramChannelAndStorageRegressionTest {
         check(!ColgramConfig.wasPreV4UnlimitedOptIn(), "fresh install must have preV4UnlimitedOptIn=false");
         check(!ColgramConfig.isUnlimitedMemoryEnabled(), "fresh install must have unlimitedMemoryEnabled=false");
         check(ColgramShieldConfig.isStorageCapEnabled(), "fresh install must have storageCapEnabled=true");
-        check(ColgramShieldConfig.getStorageHardCapBytes() == 512L * MB,
-                "fresh install default hard cap must be 512 MB");
+        check(ColgramShieldConfig.getStorageHardCapBytes() == 1536L * MB,
+                "fresh install default hard cap must be 1536 MB");
 
         // Case C: Explicit post-v5 uncapped choice persists across simulated restarts
         ColgramConfig.setUnlimitedMemoryEnabled(true);

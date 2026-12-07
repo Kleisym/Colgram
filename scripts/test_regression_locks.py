@@ -74,7 +74,7 @@ class Ci194HardPreservationLocksTest(unittest.TestCase):
 
     def test_04_dpi_bypass_daemon_explicit_stop_and_transport_vpn(self):
         dpi = _read(CORE / "ColgramDpiBypass.java")
-        for token in ("setDaemon(true)", "stoppedExplicitly", "MAX_WORKER_POOL_THREADS = 384", "MAX_ACTIVE_SESSIONS = 160", "NetworkCapabilities.TRANSPORT_VPN"):
+        for token in ("setDaemon(true)", "stoppedExplicitly", "MAX_WORKER_POOL_THREADS = 96", "MAX_ACTIVE_SESSIONS = 160", "NetworkCapabilities.TRANSPORT_VPN"):
             self.assertIn(token, dpi)
         hh = _read(CORE / "ColgramHookHandler.java")
         auto_restart = _extract_method(hh, "public static boolean canAutoRestartDpiBypass()")
@@ -219,7 +219,7 @@ class Cg12FixLocksTest(unittest.TestCase):
 
         fl = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java")
         fl_internal = fl.split("private FileLoadOperation loadFileInternal(", 1)[1].split("\n    public static boolean canSaveAsFile(", 1)[0]
-        self.assertIn("priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_NORMAL_UP", fl_internal)
+        self.assertIn("priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX", fl_internal)
 
         il = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
         self.assertIn("512 * 512 * 2 * 4 * 5", il)
@@ -1076,7 +1076,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
         self.assertIn("applyAdaptiveWsKeepalive(", wss)
         self.assertIn("PREWARM_TTL_MS = 75_000L;", wss)
-        self.assertIn("25_000L", wss)
+        self.assertIn("CELLULAR_PREWARM_TTL_MS = 90_000L;", wss)
 
         pc = _read(CORE / "ColgramProxyChain.java")
         for sym in ("compareRelaysByStability", "successfulSessions", "dropCount", "activeSystemDpiVpn()"):
@@ -1252,7 +1252,7 @@ class Cg19FixLocksTest(unittest.TestCase):
 
     def test_workstream_b_cg19_singular_storage_locks(self):
         sc = _read(CORE / "ColgramShieldConfig.java")
-        self.assertIn("DEFAULT_STORAGE_HARD_CAP_MB = 512;", sc)
+        self.assertIn("DEFAULT_STORAGE_HARD_CAP_MB = 1536;", sc)
 
         cfg = _read(CORE / "ColgramConfig.java")
         self.assertIn("colgram_singular_storage_v5_migrated", cfg)
@@ -1537,7 +1537,7 @@ class Cg22FixLocksTest(unittest.TestCase):
             "public static void invalidateSystemVpnCache()",
             "public static void onSystemDpiTransition(final boolean active)",
             "boolean loopback = isLoopbackHost(host);",
-            "if (!loopback && sysVpn != null && !sysVpn.protect(socket)) return -1;",
+            "if (!loopback && sysVpn != null && !sysVpn.protect(socket)) {",
             "if (targetAddr == null && sysVpn == null && !ColgramConfig.isStrictProxySecurityEnabled()) {",
         ):
             self.assertIn(sym, pm, sym)
@@ -2137,8 +2137,8 @@ class Cg26FixLocksTest(unittest.TestCase):
         for sym in (
             "catalogBypassPool",
             "CATALOG_BYPASS_SLOTS",
-            "CATALOG_BYPASS_PASSIVE_CAP = 4;",
-            "CATALOG_BYPASS_MANUAL_CAP = 8;",
+            "CATALOG_BYPASS_PASSIVE_CAP = 6;",
+            "CATALOG_BYPASS_MANUAL_CAP = 12;",
             "relaySocks5MultiStageDesync(",
             "sendSocks5ConnectDesynced(",
             "isSocks5Greeting(",
@@ -2250,8 +2250,8 @@ class Cg27FixLocksTest(unittest.TestCase):
             "nativeApplyFdKeepalive",
             "is_fd_tcp_stalled(",
             "monotonic_ms(",
-            "int keepidle = 30;",
-            "int user_timeout = 15000;",
+            "int keepidle = 45;",
+            "int user_timeout = 35000;",
         ):
             self.assertIn(sym, c_src, sym)
 
@@ -2704,17 +2704,17 @@ class Cg29FixLocksTest(unittest.TestCase):
 
     def test_cg29_infinite_updating_and_connectivity_locks(self):
         c_src = _read(ROOT / "colgram-core/src/main/cpp/colgram_desync.c")
-        self.assertIn("ti.tcpi_retransmits >= 6 || ti.tcpi_backoff >= 4", c_src)
+        self.assertIn("((ti.tcpi_retransmits >= 6 && ti.tcpi_backoff >= 6) || ti.tcpi_retransmits >= 7)", c_src)
         self.assertNotIn("ti.tcpi_retransmits >= 3", c_src)
 
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 28;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 45;",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
             "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
             "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
             "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;",
-            "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 15_000L;",
+            "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
             "boolean isCatalogProbeSession = (call == null) && proxyHop;",
         ):
             self.assertIn(sym, dpi, sym)
@@ -2822,6 +2822,255 @@ class Cg29FixLocksTest(unittest.TestCase):
         if (TG_SRC / "TMessagesProj").is_dir():
             pl = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ProxyListActivity.java")
             self.assertIn("org.colgram.core.ColgramProxyManager.hydrateStockProxyListNow();", pl)
+
+
+class Cg30FixLocksTest(unittest.TestCase):
+    """CG30 permanent regression locks covering all 7 pillars:
+    1. Transport / SOCKS5 framing / native desync / urltest & gzip HTTP.
+    2. Mode-A bypass-first proxy discovery / Updating watchdog / Defender / 1536 MB cap / background power.
+    3. Wallpaper ALPHA_8 / SpamGuard LRU / LTE-tiered media concurrency & story Wi-Fi gate.
+    4. Archive-escape elimination / per-folder local pins (f0/f1) / resetDialogs sync recovery.
+    5. Active-only & per-account notification policy + zero-phone UI.
+    6. 1:1 Stealth FakeChats + 3-dot overflow stealth sender switch.
+    7. 1:1 Local Profile Gifts + StarGiftSheet local-only actions.
+    """
+
+    def test_cg30_pillar1_transport_socks5_desync_urltest_locks(self):
+        c_src = _read(ROOT / "colgram-core/src/main/cpp/colgram_desync.c")
+        for sym in (
+            "((ti.tcpi_retransmits >= 6 && ti.tcpi_backoff >= 6) || ti.tcpi_retransmits >= 7)",
+            "int keepidle = 45;",
+            "int keepintvl = 10;",
+            "int keepcnt = 4;",
+            "int user_timeout = 35000;",
+        ):
+            self.assertIn(sym, c_src, sym)
+
+        ipr = _read(CORE / "ColgramInitialPacketReader.java")
+        for sym in ("isCompleteSocks5Frame(", "nonTlsShortIdleMs"):
+            self.assertIn(sym, ipr, sym)
+
+        dpi = _read(CORE / "ColgramDpiBypass.java")
+        for sym in (
+            "isSessionEffectivelyStalled(",
+            "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
+            "MAX_WORKER_POOL_THREADS = 96;",
+            "MAX_HANDSHAKE_POOL_THREADS = 48;",
+            "MAX_DIAL_RACE_THREADS = 48;",
+            "MAX_SYSTEM_WIDE_WORKER_THREADS = 192;",
+            "CATALOG_BYPASS_PASSIVE_CAP = 6;",
+            "CATALOG_BYPASS_MANUAL_CAP = 12;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 45;",
+            "ECO_KEEPALIVE_IDLE_SEC = 75;",
+            "DOZE_KEEPALIVE_IDLE_SEC = 120;",
+            "resolveHandoffHeaderDc(",
+            "selectRawMtprotoReplayLanes(",
+        ):
+            self.assertIn(sym, dpi, sym)
+
+        wss = _read(CORE / "ColgramTelegramWsBridge.java")
+        for sym in (
+            "CELLULAR_PREWARM_TTL_MS = 90_000L;",
+            "CELLULAR_PREWARM_REFRESH_MS = 120_000L;",
+            "CELLULAR_PREWARM_TARGET_DCS = {2, -2};",
+            "CELLULAR_PRIMARY_EDGE_HOSTS",
+            "isSocketTcpStalled(",
+        ):
+            self.assertIn(sym, wss, sym)
+
+        pb = _read(CORE / "ColgramProfileBuilder.java")
+        for sym in ('"10m"', "150", "interrupt_exist_connections"):
+            self.assertIn(sym, pb, sym)
+
+        http = _read(CORE / "ColgramHttp.java")
+        for sym in ("Accept-Encoding", "gzip", "GZIPInputStream"):
+            self.assertIn(sym, http, sym)
+
+    def test_cg30_pillar2_mode_a_bypass_watchdog_defender_bg_locks(self):
+        pm = _read(CORE / "ColgramProxyManager.java")
+        for sym in (
+            "shouldPreferBypassForProtocolProbe(",
+            "shouldPreferBypassForBackgroundProbe(",
+            "shouldExtendBackgroundGraceDrain(",
+            "computeAutoCatalogCooldownMs(",
+            "evaluateUpdatingWatchdog(",
+            "COLD_START_SWEEP_GRACE_MS",
+            "SWEEP_BYPASS_SLOTS",
+        ):
+            self.assertIn(sym, pm, sym)
+
+        gpp = _read(CORE / "ColgramGuestProxyProbe.java")
+        for sym in ("shouldPreferLocalBypass(", "releaseIdleConnection()"):
+            self.assertIn(sym, gpp, sym)
+
+        sd = _read(CORE / "ColgramSecurityDefender.java")
+        self.assertIn("shouldProbeL3InDefender(", sd)
+
+        fgs = _read(CORE / "ColgramForegroundService.java")
+        for sym in (
+            "SCREEN_OFF_HEARTBEAT_MS = 600_000L;",
+            "HUMAN_DOZE_KEEPALIVE_INTERVAL_MS = 60L * 60L * 1000L;",
+            "cancelDozeKeepalive(",
+        ):
+            self.assertIn(sym, fgs, sym)
+
+        sc = _read(CORE / "ColgramShieldConfig.java")
+        for sym in ("DEFAULT_STORAGE_HARD_CAP_MB = 1536;", "colgram_shield_cg30_cap_1536_v1"):
+            self.assertIn(sym, sc, sym)
+
+        ce = _read(CORE / "ColgramStorageCapEnforcer.java")
+        for sym in ("CELLULAR_YOUNG_FILE_GRACE_MS", "effectiveYoungFileGraceMs("):
+            self.assertIn(sym, ce, sym)
+
+    def test_cg30_pillar3_wallpaper_spamguard_lte_media_locks(self):
+        wp = _read(CORE / "ColgramWallpaper.java")
+        self.assertIn("ALPHA_8", wp)
+
+        br = _read(TEMPLATES / "ColgramNativeColemailerBridge.java")
+        self.assertIn("recordSenderBurstVerdict(", br)
+
+        p30 = _read(SCRIPTS / "cg30_perf_battery_patches.py")
+        for sym in ("def apply_cg30_perf_battery_patches(", "setIndeterminateAnimation(false)"):
+            self.assertIn(sym, p30, sym)
+
+        uip = _read(SCRIPTS / "ui_premium_patches.py")
+        for sym in ("isStoryQualityFullOnAccount", "ApplicationLoader.isConnectedToWiFi()"):
+            self.assertIn(sym, uip, sym)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertIn("cg30_perf_battery_patches", ap)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            flo = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java")
+            self.assertIn("req.cdn_supported = colgramIsCdnAllowed();", flo)
+            self.assertIn("boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", flo)
+            fl = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java")
+            self.assertIn("long colgramLargeQueueThreshold = ApplicationLoader.isConnectedToWiFi() ? (2L * 1024L * 1024L) : (20L * 1024L * 1024L);", fl)
+            fpq = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
+            self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
+            il = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
+            self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;", il)
+            theme = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java")
+            self.assertIn("setIndeterminateAnimation(false)", theme)
+
+    def test_cg30_pillar4_archive_pins_and_reset_dialogs_locks(self):
+        arc = _read(SCRIPTS / "cg30_archive_pin_patches.py")
+        for sym in (
+            "def apply_cg30_archive_pin_patches(",
+            "colgramLocalPins_f0",
+            "colgramLocalPins_f1",
+            "colgramLocalPinsMigratedV2",
+            "colgramClearLocalPin(",
+            "colgramReapplyLocalPinsForFolder(",
+            "colgramServerPinCap(",
+            "isUnknownDialog(",
+            "colgramRecoverResetDialogsStorageError()",
+        ):
+            self.assertIn(sym, arc, sym)
+
+        cg29 = _read(SCRIPTS / "cg29_fixes_patches.py")
+        for sym in ("colgramResetDialogsSinceMs", "colgramResetDialogsGen", "colgramRecoverResetDialogsStorageError"):
+            self.assertIn(sym, cg29, sym)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertIn("cg30_archive_pin_patches", ap)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
+            for sym in ("colgramLocalPins_f0", "colgramLocalPins_f1", "colgramClearLocalPin(", "colgramRecoverResetDialogsStorageError()"):
+                self.assertIn(sym, mc, sym)
+            ms = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java")
+            self.assertIn("public boolean isUnknownDialog(long dialogId)", ms)
+
+    def test_cg30_pillar5_multi_account_notifications_locks(self):
+        np = _read(CORE / "ColgramNotificationPrefs.java")
+        for sym in (
+            "KEY_ALL_ACCOUNTS_NOTIFICATIONS",
+            "KEY_MUTED_ACCOUNT_KEYS",
+            "syncAllAccountsFromLegacy(",
+            "shouldAllowAccountNotifications(",
+            "formatAccountsSummary()",
+        ):
+            self.assertIn(sym, np, sym)
+
+        nc_core = _read(CORE / "ColgramNotificationCenter.java")
+        for sym in ("cancelNotificationsForAccount(", "POSTED_ACCOUNT_BY_NOTIF_ID"):
+            self.assertIn(sym, nc_core, sym)
+
+        n30 = _read(SCRIPTS / "cg30_account_notifications_patches.py")
+        for sym in (
+            "def apply_cg30_account_notifications_patches(",
+            "isAccountNotificationAllowed(",
+            "syncAllAccountsNotificationsState()",
+        ):
+            self.assertIn(sym, n30, sym)
+
+        ap = _read(SCRIPTS / "apply-patches.py")
+        self.assertIn("cg30_account_notifications_patches", ap)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            nc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java")
+            self.assertIn("public static boolean isAccountNotificationAllowed(int account)", nc)
+            self.assertIn("public static void syncAllAccountsNotificationsState()", nc)
+
+    def test_cg30_pillar6_stealth_fakechat_and_3dot_switch_locks(self):
+        store = _read(CORE / "ColgramFakeChatStore.java")
+        for sym in (
+            "isStealthModeEnabled(",
+            "isDirectorMenuItemEnabled(",
+            "shouldUseSyntheticProfile()",
+            "exportThreadToJson(",
+        ):
+            self.assertIn(sym, store, sym)
+
+        act = _read(TEMPLATES / "ColgramFakeChatActivity.java")
+        for sym in (
+            "SUB_TOGGLE_SENDER",
+            "SUB_AUTO_REPLY",
+            "SUB_STATUS_PROFILE",
+            "SUB_EVENT_CALL",
+            "SUB_DIRECTOR_TOGGLE",
+            "toggleActiveSenderStealthily(",
+            "addColoredGap()",
+        ):
+            self.assertIn(sym, act, sym)
+
+        fp = _read(SCRIPTS / "cg28_fake_chat_patches.py")
+        for sym in ("colgram_open_fake_chat", "colgramFromFakeChat"):
+            self.assertIn(sym, fp, sym)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            pa = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java")
+            self.assertIn("colgram_open_fake_chat", pa)
+            self.assertIn("colgramFromFakeChat", pa)
+
+    def test_cg30_pillar7_local_profile_gifts_and_stargiftsheet_locks(self):
+        store = _read(CORE / "ColgramLocalProfileStore.java")
+        for sym in (
+            "COLLECTIBLE_SHOWCASE_PRESETS",
+            "getCosmeticsReadOnly(",
+            "getWornThemeGiftReadOnly(",
+            "setWearAsTheme(",
+            "setHidden(",
+            "duplicateGift(",
+        ):
+            self.assertIn(sym, store, sym)
+
+        helper = _read(TEMPLATES / "ColgramLocalProfileHelper.java")
+        for sym in ("PEER_COLOR_CACHE", "toggleLocalGiftWear(", "toggleLocalGiftHidden(", "getLocalGiftVisualKey("):
+            self.assertIn(sym, helper, sym)
+
+        act = _read(TEMPLATES / "ColgramLocalProfileActivity.java")
+        self.assertIn("showLiveTelegramCatalogSheet", act)
+
+        lp = _read(SCRIPTS / "cg28_local_profile_patches.py")
+        for sym in ("StarGiftSheet.java", "colgramVisualKey", "ProfileGiftsContainer.java"):
+            self.assertIn(sym, lp, sym)
+
+        if (TG_SRC / "TMessagesProj").is_dir():
+            sgs = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java")
+            self.assertIn("toggleLocalGiftWear", sgs)
+            self.assertIn("toggleLocalGiftHidden", sgs)
 
 
 if __name__ == "__main__":

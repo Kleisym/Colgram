@@ -69,6 +69,10 @@ public final class ColgramSocketConnectRace {
         try { socket.setSendBufferSize(SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
     }
 
+    static int primaryHeadStartMs(boolean cellular) {
+        return cellular ? 180 : 35;
+    }
+
     /** Keep a reachable primary; give it part, not all, of the shared deadline. */
     public static Socket connectPreferred(InetSocketAddress primary, InetSocketAddress[] alternatives, int timeoutMs) {
         if (primary == null || timeoutMs <= 0) return null;
@@ -77,7 +81,7 @@ public final class ColgramSocketConnectRace {
             if (address != null && !address.equals(primary) && address.getPort() > 0) distinct.add(address);
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        int primaryHeadStartMs = ColgramDpiBypass.isCellularNetwork() ? 65 : 35;
+        int primaryHeadStartMs = primaryHeadStartMs(ColgramDpiBypass.isCellularNetwork());
         if (distinct.isEmpty()) {
             Socket socket = new Socket(Proxy.NO_PROXY);
             try {
@@ -133,7 +137,7 @@ public final class ColgramSocketConnectRace {
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         int safeMss = (mssClamp > 0 && mssClamp < 88) ? 88 : mssClamp;
-        int primaryHeadStartMs = ColgramDpiBypass.isCellularNetwork() ? 65 : 35;
+        int primaryHeadStartMs = primaryHeadStartMs(ColgramDpiBypass.isCellularNetwork());
         if (distinct.isEmpty()) {
             if (nativeOk) {
                 return connectNativeWithFallback(extractIpLiteral(primary), primary, timeoutMs,

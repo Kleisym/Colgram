@@ -50,6 +50,32 @@ def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn=None, m
     return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
 
 
+def _upgrade_or_patch(
+    path: str,
+    legacy_variants,
+    raw_old: str,
+    new: str,
+    label: str,
+    eol_patch_fn=None,
+    marker: str = "",
+) -> bool:
+    if not os.path.isfile(path):
+        return False
+    norm, eol = _read_norm(path)
+    new_norm = new.replace("\r\n", "\n")
+    if (marker and marker in norm) or (new_norm and new_norm in norm):
+        return False
+    for legacy in legacy_variants:
+        if not legacy:
+            continue
+        leg_norm = legacy.replace("\r\n", "\n")
+        if leg_norm in norm:
+            if eol_patch_fn is not None:
+                return bool(eol_patch_fn(path, legacy, new, label))
+            return _write_if_changed(path, norm, norm.replace(leg_norm, new_norm, 1), eol)
+    return _eol_replace(path, raw_old, new, label, eol_patch_fn=eol_patch_fn, marker=marker)
+
+
 def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> None:
     cm_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"
@@ -141,9 +167,33 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
         marker="private volatile long colgramGettingDifferenceSinceMs;",
     )
 
-    # 2. Clear tracking fields in cleanup()
     _eol_replace(
         mc_path,
+        "    private boolean resetingDialogs;",
+        (
+            "    private volatile boolean resetingDialogs;\n"
+            "    private volatile long colgramResetDialogsSinceMs;\n"
+            "    private volatile int colgramResetDialogsGen;\n"
+            "    private volatile int colgramResetPinnedReqId;\n"
+            "    private volatile int colgramResetAllReqId;"
+        ),
+        "MessagesController make resetingDialogs volatile & add resetDialogs tracking fields (CG30)",
+        eol_patch_fn=eol_patch_fn,
+        marker="private volatile boolean resetingDialogs;",
+    )
+
+    # 2. Clear tracking fields in cleanup() (upgrades both raw stock and legacy CG29)
+    _upgrade_or_patch(
+        mc_path,
+        [
+            (
+                "            gettingDifference = false;\n"
+                "            colgramGettingDifferenceSinceMs = 0L;\n"
+                "            colgramGetDifferenceReqId = 0;\n"
+                "            resetDialogsPinned = null;\n"
+                "            resetDialogsAll = null;"
+            ),
+        ],
         (
             "            gettingDifference = false;\n"
             "            resetDialogsPinned = null;\n"
@@ -153,40 +203,65 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "            gettingDifference = false;\n"
             "            colgramGettingDifferenceSinceMs = 0L;\n"
             "            colgramGetDifferenceReqId = 0;\n"
+            "            colgramResetDialogsGen++;\n"
+            "            colgramResetDialogsSinceMs = 0L;\n"
+            "            colgramResetPinnedReqId = 0;\n"
+            "            colgramResetAllReqId = 0;\n"
             "            resetDialogsPinned = null;\n"
             "            resetDialogsAll = null;"
         ),
-        "MessagesController.cleanup clear colgramGettingDifferenceSinceMs",
+        "MessagesController.cleanup clear getDifference & resetDialogs tracking fields (CG29/CG30)",
         eol_patch_fn=eol_patch_fn,
-        marker="            gettingDifference = false;\n            colgramGettingDifferenceSinceMs = 0L;",
+        marker="            colgramResetDialogsGen++;\n            colgramResetDialogsSinceMs = 0L;",
     )
 
-    # 3. 35s hung-gettingDifference recovery watchdog in updateTimerProc()
-    _eol_replace(
+    # 3. 35s hung-gettingDifference + 45s hung-resetingDialogs recovery watchdogs in updateTimerProc()
+    _upgrade_or_patch(
         mc_path,
+        [
+            (
+                '                        FileLog.d(a + " QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE");\n'
+                "                    }\n"
+                "                    processUpdatesQueue(a, 0);\n"
+                "                }\n"
+                "            }\n"
+                "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
+                "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating\n"
+                "                    && SystemClock.elapsedRealtime() - colgramGettingDifferenceSinceMs >= 35_000L) {\n"
+                "                int staleReqId = colgramGetDifferenceReqId;\n"
+                "                colgramGetDifferenceReqId = 0;\n"
+                "                colgramGettingDifferenceSinceMs = 0L;\n"
+                "                gettingDifference = false;\n"
+                "                if (staleReqId != 0) {\n"
+                "                    getConnectionsManager().cancelRequest(staleReqId, true);\n"
+                "                }\n"
+                "                getConnectionsManager().setIsUpdating(false);\n"
+                '                FileLog.w("colgram: recovered stalled getDifference (>35s in Updating)");\n'
+                "                Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
+                "            }\n"
+                "        }\n"
+                "        int currentServerTime = getConnectionsManager().getCurrentTime();"
+            ),
+        ],
         (
-            "            for (int a = 0; a < 3; a++) {\n"
-            "                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 500) {\n"
-            "                    if (BuildVars.LOGS_ENABLED) {\n"
-            "                        FileLog.d(a + \" QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE\");\n"
+            '                        FileLog.d(a + " QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE");\n'
             "                    }\n"
             "                    processUpdatesQueue(a, 0);\n"
             "                }\n"
             "            }\n"
-            "        }"
+            "        }\n"
+            "        int currentServerTime = getConnectionsManager().getCurrentTime();"
         ),
         (
-            "            for (int a = 0; a < 3; a++) {\n"
-            "                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 500) {\n"
-            "                    if (BuildVars.LOGS_ENABLED) {\n"
-            "                        FileLog.d(a + \" QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE\");\n"
+            '                        FileLog.d(a + " QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE");\n'
             "                    }\n"
             "                    processUpdatesQueue(a, 0);\n"
             "                }\n"
             "            }\n"
+            "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
             "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
             "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating\n"
-            "                    && SystemClock.elapsedRealtime() - colgramGettingDifferenceSinceMs >= 35_000L) {\n"
+            "                    && colgramWatchNow - colgramGettingDifferenceSinceMs >= 35_000L) {\n"
             "                int staleReqId = colgramGetDifferenceReqId;\n"
             "                colgramGetDifferenceReqId = 0;\n"
             "                colgramGettingDifferenceSinceMs = 0L;\n"
@@ -195,20 +270,120 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "                    getConnectionsManager().cancelRequest(staleReqId, true);\n"
             "                }\n"
             "                getConnectionsManager().setIsUpdating(false);\n"
-            "                FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");\n"
+            '                FileLog.w("colgram: recovered stalled getDifference (>35s in Updating)");\n'
             "                Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
             "            }\n"
-            "        }"
+            "            if (resetingDialogs && colgramResetDialogsSinceMs > 0L\n"
+            "                    && colgramWatchNow - colgramResetDialogsSinceMs >= 45_000L) {\n"
+            "                colgramResetDialogsGen++;\n"
+            "                int stalePinnedReq = colgramResetPinnedReqId;\n"
+            "                int staleAllReq = colgramResetAllReqId;\n"
+            "                int staleDiffReq = colgramGetDifferenceReqId;\n"
+            "                colgramResetPinnedReqId = 0;\n"
+            "                colgramResetAllReqId = 0;\n"
+            "                colgramResetDialogsSinceMs = 0L;\n"
+            "                colgramGetDifferenceReqId = 0;\n"
+            "                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                resetDialogsPinned = null;\n"
+            "                resetDialogsAll = null;\n"
+            "                resetingDialogs = false;\n"
+            "                gettingDifference = false;\n"
+            "                if (stalePinnedReq != 0) {\n"
+            "                    getConnectionsManager().cancelRequest(stalePinnedReq, true);\n"
+            "                }\n"
+            "                if (staleAllReq != 0) {\n"
+            "                    getConnectionsManager().cancelRequest(staleAllReq, true);\n"
+            "                }\n"
+            "                if (staleDiffReq != 0) {\n"
+            "                    getConnectionsManager().cancelRequest(staleDiffReq, true);\n"
+            "                }\n"
+            "                getConnectionsManager().setIsUpdating(false);\n"
+            '                FileLog.w("colgram: recovered stalled resetDialogs (>45s in Updating)");\n'
+            "                Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
+            "            }\n"
+            "        }\n"
+            "        int currentServerTime = getConnectionsManager().getCurrentTime();"
         ),
-        "MessagesController.updateTimerProc recover stalled getDifference (>35s)",
+        "MessagesController.updateTimerProc recover stalled getDifference (>35s) & resetDialogs (>45s)",
         eol_patch_fn=eol_patch_fn,
-        marker="recovered stalled getDifference (>35s in Updating)",
+        marker="recovered stalled resetDialogs (>45s in Updating)",
     )
 
-    # 4. Fix resetDialogs(true, ...) error wedge so failed pinned/dialogs RPC never freezes Updating forever
+    # 4. Harden resetDialogs(true, ...) with generation guard, reqId tracking, sibling RPC cancel, and error recovery
     _eol_replace(
         mc_path,
         (
+            "        if (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot) {\n"
+            "            resetingDialogs = false;\n"
+            "            gettingDifference = false;"
+        ),
+        (
+            "        if (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot) {\n"
+            "            resetingDialogs = false;\n"
+            "            colgramResetDialogsSinceMs = 0L;\n"
+            "            gettingDifference = false;\n"
+            "            colgramGettingDifferenceSinceMs = 0L;\n"
+            "            colgramGetDifferenceReqId = 0;"
+        ),
+        "MessagesController.resetDialogs bot path clear reset/diff timers (CG30)",
+        eol_patch_fn=eol_patch_fn,
+        marker="resetingDialogs = false;\n            colgramResetDialogsSinceMs = 0L;\n            gettingDifference = false;",
+    )
+
+    _upgrade_or_patch(
+        mc_path,
+        [
+            (
+                "            getUserConfig().setPinnedDialogsLoaded(1, false);\n"
+                "            resetingDialogs = true;\n"
+                "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
+                "            getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+                "                if (response != null) {\n"
+                "                    resetDialogsPinned = (TLRPC.TL_messages_peerDialogs) response;\n"
+                "                    for (int a = 0; a < resetDialogsPinned.dialogs.size(); a++) {\n"
+                "                        TLRPC.Dialog d = resetDialogsPinned.dialogs.get(a);\n"
+                "                        d.pinned = true;\n"
+                "                    }\n"
+                "                    resetDialogs(false, seq, newPts, date, qts);\n"
+                "                } else {\n"
+                "                    resetingDialogs = false;\n"
+                "                    resetDialogsPinned = null;\n"
+                "                    resetDialogsAll = null;\n"
+                "                    gettingDifference = false;\n"
+                "                    colgramGettingDifferenceSinceMs = 0L;\n"
+                "                    colgramGetDifferenceReqId = 0;\n"
+                "                    getConnectionsManager().setIsUpdating(false);\n"
+                "                    if (error == null || error.code != 401) {\n"
+                "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+                "                    }\n"
+                "                }\n"
+                "            });\n"
+                "            TLRPC.TL_messages_getDialogs req2 = new TLRPC.TL_messages_getDialogs();\n"
+                "            req2.limit = 100;\n"
+                "            req2.exclude_pinned = true;\n"
+                "            req2.offset_peer = new TLRPC.TL_inputPeerEmpty();\n"
+                "            getConnectionsManager().sendRequest(req2, (response, error) -> {\n"
+                "                if (error == null && response != null) {\n"
+                "                    resetDialogsAll = (TLRPC.messages_Dialogs) response;\n"
+                "                    resetDialogs(false, seq, newPts, date, qts);\n"
+                "                } else {\n"
+                "                    resetingDialogs = false;\n"
+                "                    resetDialogsPinned = null;\n"
+                "                    resetDialogsAll = null;\n"
+                "                    gettingDifference = false;\n"
+                "                    colgramGettingDifferenceSinceMs = 0L;\n"
+                "                    colgramGetDifferenceReqId = 0;\n"
+                "                    getConnectionsManager().setIsUpdating(false);\n"
+                "                    if (error == null || error.code != 401) {\n"
+                "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+                "                    }\n"
+                "                }\n"
+                "            });"
+            ),
+        ],
+        (
+            "            getUserConfig().setPinnedDialogsLoaded(1, false);\n"
+            "            resetingDialogs = true;\n"
             "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
             "            getConnectionsManager().sendRequest(req, (response, error) -> {\n"
             "                if (response != null) {\n"
@@ -232,8 +407,18 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "            });"
         ),
         (
+            "            getUserConfig().setPinnedDialogsLoaded(1, false);\n"
+            "            resetingDialogs = true;\n"
+            "            colgramResetDialogsSinceMs = SystemClock.elapsedRealtime();\n"
+            "            final int resetGen = ++colgramResetDialogsGen;\n"
+            "            resetDialogsPinned = null;\n"
+            "            resetDialogsAll = null;\n"
             "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
-            "            getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+            "            colgramResetPinnedReqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+            "                if (resetGen != colgramResetDialogsGen) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                colgramResetPinnedReqId = 0;\n"
             "                if (response != null) {\n"
             "                    resetDialogsPinned = (TLRPC.TL_messages_peerDialogs) response;\n"
             "                    for (int a = 0; a < resetDialogsPinned.dialogs.size(); a++) {\n"
@@ -242,7 +427,14 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "                    }\n"
             "                    resetDialogs(false, seq, newPts, date, qts);\n"
             "                } else {\n"
+            "                    colgramResetDialogsGen++;\n"
+            "                    int siblingReq = colgramResetAllReqId;\n"
+            "                    colgramResetAllReqId = 0;\n"
+            "                    if (siblingReq != 0) {\n"
+            "                        getConnectionsManager().cancelRequest(siblingReq, true);\n"
+            "                    }\n"
             "                    resetingDialogs = false;\n"
+            "                    colgramResetDialogsSinceMs = 0L;\n"
             "                    resetDialogsPinned = null;\n"
             "                    resetDialogsAll = null;\n"
             "                    gettingDifference = false;\n"
@@ -258,12 +450,23 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "            req2.limit = 100;\n"
             "            req2.exclude_pinned = true;\n"
             "            req2.offset_peer = new TLRPC.TL_inputPeerEmpty();\n"
-            "            getConnectionsManager().sendRequest(req2, (response, error) -> {\n"
+            "            colgramResetAllReqId = getConnectionsManager().sendRequest(req2, (response, error) -> {\n"
+            "                if (resetGen != colgramResetDialogsGen) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                colgramResetAllReqId = 0;\n"
             "                if (error == null && response != null) {\n"
             "                    resetDialogsAll = (TLRPC.messages_Dialogs) response;\n"
             "                    resetDialogs(false, seq, newPts, date, qts);\n"
             "                } else {\n"
+            "                    colgramResetDialogsGen++;\n"
+            "                    int siblingReq = colgramResetPinnedReqId;\n"
+            "                    colgramResetPinnedReqId = 0;\n"
+            "                    if (siblingReq != 0) {\n"
+            "                        getConnectionsManager().cancelRequest(siblingReq, true);\n"
+            "                    }\n"
             "                    resetingDialogs = false;\n"
+            "                    colgramResetDialogsSinceMs = 0L;\n"
             "                    resetDialogsPinned = null;\n"
             "                    resetDialogsAll = null;\n"
             "                    gettingDifference = false;\n"
@@ -276,9 +479,66 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "                }\n"
             "            });"
         ),
-        "MessagesController.resetDialogs clear Updating state on pinned/dialogs RPC error (CG29)",
+        "MessagesController.resetDialogs generation guard, sibling cancel & Updating recovery (CG29/CG30)",
         eol_patch_fn=eol_patch_fn,
-        marker="resetDialogsPinned = null;\n                    resetDialogsAll = null;\n                    gettingDifference = false;",
+        marker="final int resetGen = ++colgramResetDialogsGen;",
+    )
+
+    # 4b. Clear diff/reset timers in completeDialogsReset() & add storage-error recovery helper
+    _eol_replace(
+        mc_path,
+        (
+            "    protected void completeDialogsReset(final TLRPC.messages_Dialogs dialogsRes, int messagesCount, int seq, int newPts, int date, int qts, LongSparseArray<TLRPC.Dialog> new_dialogs_dict, LongSparseArray<ArrayList<MessageObject>> new_dialogMessage, TLRPC.Message lastMessage) {\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            gettingDifference = false;\n"
+            "            getMessagesStorage().setLastPtsValue(newPts);"
+        ),
+        (
+            "    protected void colgramRecoverResetDialogsStorageError() {\n"
+            "        AndroidUtilities.runOnUIThread(() -> {\n"
+            "            resetingDialogs = false;\n"
+            "            colgramResetDialogsSinceMs = 0L;\n"
+            "            gettingDifference = false;\n"
+            "            colgramGettingDifferenceSinceMs = 0L;\n"
+            "            colgramGetDifferenceReqId = 0;\n"
+            "            getConnectionsManager().setIsUpdating(false);\n"
+            "        });\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            colgramResetDialogsGen++;\n"
+            "            int stalePinnedReq = colgramResetPinnedReqId;\n"
+            "            int staleAllReq = colgramResetAllReqId;\n"
+            "            colgramResetPinnedReqId = 0;\n"
+            "            colgramResetAllReqId = 0;\n"
+            "            colgramResetDialogsSinceMs = 0L;\n"
+            "            resetDialogsPinned = null;\n"
+            "            resetDialogsAll = null;\n"
+            "            resetingDialogs = false;\n"
+            "            gettingDifference = false;\n"
+            "            colgramGettingDifferenceSinceMs = 0L;\n"
+            "            colgramGetDifferenceReqId = 0;\n"
+            "            if (stalePinnedReq != 0) {\n"
+            "                getConnectionsManager().cancelRequest(stalePinnedReq, true);\n"
+            "            }\n"
+            "            if (staleAllReq != 0) {\n"
+            "                getConnectionsManager().cancelRequest(staleAllReq, true);\n"
+            "            }\n"
+            "            getConnectionsManager().setIsUpdating(false);\n"
+            "            Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+            "        });\n"
+            "    }\n\n"
+            "    protected void completeDialogsReset(final TLRPC.messages_Dialogs dialogsRes, int messagesCount, int seq, int newPts, int date, int qts, LongSparseArray<TLRPC.Dialog> new_dialogs_dict, LongSparseArray<ArrayList<MessageObject>> new_dialogMessage, TLRPC.Message lastMessage) {\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            gettingDifference = false;\n"
+            "            colgramGettingDifferenceSinceMs = 0L;\n"
+            "            colgramGetDifferenceReqId = 0;\n"
+            "            colgramResetDialogsSinceMs = 0L;\n"
+            "            colgramResetPinnedReqId = 0;\n"
+            "            colgramResetAllReqId = 0;\n"
+            "            getMessagesStorage().setLastPtsValue(newPts);"
+        ),
+        "MessagesController.completeDialogsReset clear diff/reset timers & add storage-error recovery (CG30)",
+        eol_patch_fn=eol_patch_fn,
+        marker="protected void colgramRecoverResetDialogsStorageError()",
     )
 
     # 5. Backoff loadCurrentState() retry on non-401 error so it cannot spin-hammer tgnet

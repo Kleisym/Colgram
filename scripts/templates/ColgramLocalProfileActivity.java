@@ -9,8 +9,10 @@ import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -27,6 +29,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramLocalProfileStore;
 import org.colgram.core.ColgramLocalProfileStore.BackdropPreset;
+import org.colgram.core.ColgramLocalProfileStore.CollectibleShowcasePreset;
 import org.colgram.core.ColgramLocalProfileStore.CosmeticsSpec;
 import org.colgram.core.ColgramLocalProfileStore.FallbackModelPreset;
 import org.colgram.core.ColgramLocalProfileStore.LocalGiftSpec;
@@ -35,6 +38,7 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.DocumentObject;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.ImageLocation;
+import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
@@ -62,7 +66,9 @@ import org.telegram.ui.Components.RLottieDrawable;
 import org.telegram.ui.Components.RecyclerListView;
 import org.telegram.ui.Stars.StarsController;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -96,6 +102,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
     private SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow activeEmojiPopup;
     private long pendingEditGiftId;
     private Runnable pendingCatalogRefresh;
+    private Runnable pendingStickersRefresh;
 
     private int rowCount;
     private int previewRow;
@@ -104,9 +111,12 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
     private int menuShortcutRow;
     private int openOwnProfileRow;
     private int sectionGiftsRow;
+    private int catalogQuickAddRow;
     private int addGiftRow;
+    private int stickerGiftRow;
     private int giftsStartRow;
     private int giftsEndRow;
+    private int clearAllGiftsRow;
     private int emptyGiftsInfoRow;
     private int sectionCosmeticsRow;
     private int premiumBadgeRow;
@@ -143,10 +153,17 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             ColgramLocalProfileStore.init(ctx);
         }
         NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.starGiftsLoaded);
+        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.stickersDidLoad);
+        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recentDocumentsDidLoad);
         try {
             StarsController sc = StarsController.getInstance(currentAccount);
             if (sc != null && sc.gifts.isEmpty() && !sc.giftsLoading) {
                 sc.loadStarGifts();
+            }
+            MediaDataController mdc = MediaDataController.getInstance(currentAccount);
+            if (mdc != null) {
+                mdc.checkStickers(MediaDataController.TYPE_IMAGE);
+                mdc.checkStickers(MediaDataController.TYPE_EMOJIPACKS);
             }
         } catch (Throwable ignored) {}
         updateRows();
@@ -157,7 +174,10 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
     public void onFragmentDestroy() {
         dismissActiveEmojiPopup();
         pendingCatalogRefresh = null;
+        pendingStickersRefresh = null;
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.starGiftsLoaded);
+        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.stickersDidLoad);
+        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recentDocumentsDidLoad);
         super.onFragmentDestroy();
     }
 
@@ -165,6 +185,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
     public void clearViews() {
         dismissActiveEmojiPopup();
         pendingCatalogRefresh = null;
+        pendingStickersRefresh = null;
         super.clearViews();
         listView = null;
         adapter = null;
@@ -177,6 +198,10 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 pendingCatalogRefresh.run();
             }
             refreshList();
+        } else if (id == NotificationCenter.stickersDidLoad || id == NotificationCenter.recentDocumentsDidLoad) {
+            if (pendingStickersRefresh != null) {
+                pendingStickersRefresh.run();
+            }
         }
     }
 
@@ -200,15 +225,19 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         openOwnProfileRow = rowCount++;
 
         sectionGiftsRow = rowCount++;
+        catalogQuickAddRow = rowCount++;
         addGiftRow = rowCount++;
+        stickerGiftRow = rowCount++;
         if (cachedGifts.isEmpty()) {
             giftsStartRow = -1;
             giftsEndRow = -1;
+            clearAllGiftsRow = -1;
             emptyGiftsInfoRow = rowCount++;
         } else {
             giftsStartRow = rowCount;
             rowCount += cachedGifts.size();
             giftsEndRow = rowCount;
+            clearAllGiftsRow = rowCount++;
             emptyGiftsInfoRow = -1;
         }
 
@@ -315,12 +344,27 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 args.putBoolean("my_profile", true);
                 presentFragment(new ProfileActivity(args));
             }
+        } else if (position == catalogQuickAddRow) {
+            showLiveTelegramCatalogSheet();
         } else if (position == addGiftRow) {
-            showGiftEditorSheet(null);
+            showGiftEditorSheet(null, 1);
+        } else if (position == stickerGiftRow) {
+            showGiftEditorSheet(null, 2);
+        } else if (position == clearAllGiftsRow) {
+            ColgramUiKit.showConfirmSheet(
+                    act, getResourceProvider(), R.drawable.msg_delete,
+                    "Очистить все локальные подарки?",
+                    "Будут удалены все " + cachedGifts.size() + " локальных подарков. Остальные настройки профиля сохранятся.",
+                    "Удалить все", true,
+                    () -> {
+                        ColgramLocalProfileStore.clearGifts(currentAccount);
+                        applyAndRefresh();
+                        ColgramUiKit.showNotice(this, "Все локальные подарки удалены", false);
+                    }, "Отмена", null);
         } else if (giftsStartRow >= 0 && position >= giftsStartRow && position < giftsEndRow) {
             int idx = position - giftsStartRow;
             if (idx >= 0 && idx < cachedGifts.size()) {
-                showGiftEditorSheet(cachedGifts.get(idx));
+                showGiftEditorSheet(cachedGifts.get(idx), -1);
             }
         } else if (position == premiumBadgeRow) {
             CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(currentAccount);
@@ -408,26 +452,256 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
     }
 
     // -------------------------------------------------------------------------
-    // 3-Tab Gift Creator / Editor Sheet
+    // Live Telegram Star Gifts Catalog Browser (1-Tap Add Regular / NFT / Customize)
+    // -------------------------------------------------------------------------
+
+    private ArrayList<TL_stars.StarGift> collectLiveCatalogGifts() {
+        ArrayList<TL_stars.StarGift> catalog = new ArrayList<>();
+        try {
+            StarsController sc = StarsController.getInstance(currentAccount);
+            if (sc != null) {
+                if (!sc.sortedGifts.isEmpty()) catalog.addAll(sc.sortedGifts);
+                else if (!sc.gifts.isEmpty()) catalog.addAll(sc.gifts);
+                if (catalog.isEmpty() && !sc.giftsLoading) {
+                    sc.loadStarGifts();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return catalog;
+    }
+
+    private void applyCatalogGiftToDraft(TL_stars.StarGift cg, LocalGiftSpec draft) {
+        if (cg == null || draft == null) return;
+        TLRPC.Document doc = cg.getDocument();
+        draft.catalogGiftId = cg.id;
+        draft.sourceKind = ColgramLocalProfileStore.SOURCE_CATALOG;
+        if (!TextUtils.isEmpty(cg.title)) {
+            draft.title = cg.title;
+            draft.modelName = cg.title;
+        }
+        if (doc != null) {
+            draft.modelDocId = doc.id;
+            draft.modelDocB64 = ColgramLocalProfileHelper.serializeDocumentB64(doc);
+        }
+        draft.limited = cg.limited;
+        if (cg.stars > 0L) {
+            draft.starsCost = cg.stars;
+        }
+        if (cg.availability_total > 0) {
+            draft.availabilityTotal = cg.availability_total;
+            int issued = Math.max(1, cg.availability_total - Math.max(0, cg.availability_remains));
+            draft.availabilityIssued = Math.min(issued, cg.availability_total);
+        }
+    }
+
+    private void showLiveTelegramCatalogSheet() {
+        final Activity act = getParentActivity();
+        if (act == null || act.isFinishing()) return;
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+
+        final LinearLayout content = new LinearLayout(act);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        final EditTextBoldCursor searchIn = ColgramUiKit.makeStyledEditText(
+                act, getResourceProvider(), pal, "Поиск по названию или звёздам (например 50, Bear, Rose)...", "",
+                InputType.TYPE_CLASS_TEXT, true);
+        content.addView(ColgramUiKit.makeInputContainer(act, pal, searchIn, false),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        final TextView countLabel = makeSectionLabel(act, pal, "Загрузка каталога Telegram...");
+        content.addView(countLabel, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        final LinearLayout gridHost = new LinearLayout(act);
+        gridHost.setOrientation(LinearLayout.VERTICAL);
+        content.addView(gridHost, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        final BottomSheet[] sheetRef = new BottomSheet[1];
+        final Runnable renderGrid = () -> {
+            gridHost.removeAllViews();
+            ArrayList<TL_stars.StarGift> all = collectLiveCatalogGifts();
+            String q = searchIn.getText() != null ? searchIn.getText().toString().trim().toLowerCase(Locale.US) : "";
+            ArrayList<TL_stars.StarGift> filtered = new ArrayList<>();
+            for (int i = 0; i < all.size(); i++) {
+                TL_stars.StarGift g = all.get(i);
+                if (g == null) continue;
+                if (!q.isEmpty()) {
+                    String title = g.title != null ? g.title.toLowerCase(Locale.US) : "";
+                    String starsStr = String.valueOf(g.stars);
+                    String idStr = String.valueOf(g.id);
+                    if (!title.contains(q) && !starsStr.contains(q) && !idStr.contains(q)) {
+                        continue;
+                    }
+                }
+                filtered.add(g);
+            }
+            if (filtered.isEmpty()) {
+                countLabel.setText(all.isEmpty()
+                        ? "Каталог Telegram загружается или недоступен офлайн"
+                        : "По запросу «" + q + "» ничего не найдено");
+                LinearLayout emptyBox = ColgramUiKit.makeCard(act, pal, false);
+                TextView tv = new TextView(act);
+                tv.setText(all.isEmpty()
+                        ? "Нажмите «Обновить каталог» или откройте «Конструктор NFT» / «Стикеры и эмодзи»."
+                        : "Попробуйте очистить поиск или выбрать любой стикер в конструкторе.");
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+                tv.setTextColor(pal.textSecondary);
+                emptyBox.addView(tv);
+                gridHost.addView(emptyBox, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                return;
+            }
+            countLabel.setText("Подарков Telegram: " + filtered.size() + " · нажмите на любой для добавления");
+
+            final int cols = 3;
+            LinearLayout row = null;
+            for (int i = 0; i < filtered.size(); i++) {
+                if (i % cols == 0) {
+                    row = new LinearLayout(act);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    gridHost.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+                }
+                final TL_stars.StarGift cg = filtered.get(i);
+                final TLRPC.Document doc = cg.getDocument();
+                String title = !TextUtils.isEmpty(cg.title) ? cg.title : ("Подарок #" + (i + 1));
+                String priceTag = (cg.stars > 0 ? ("★ " + cg.stars) : "Подарок") + (cg.limited ? " · Lim" : "");
+                LinearLayout card = makeCatalogGridCard(act, pal, doc, title, priceTag, cg.can_upgrade);
+                card.setOnClickListener(v -> showCatalogGiftQuickActionSheet(cg, sheetRef[0]));
+                row.addView(card, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, i % cols == 0 ? 0 : 6, 0, 0, 0));
+            }
+            if (row != null && filtered.size() % cols != 0) {
+                int rem = cols - (filtered.size() % cols);
+                for (int k = 0; k < rem; k++) {
+                    View spacer = new View(act);
+                    row.addView(spacer, LayoutHelper.createLinear(0, 1, 1f, 6, 0, 0, 0));
+                }
+            }
+        };
+
+        searchIn.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { renderGrid.run(); }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+
+        pendingCatalogRefresh = renderGrid;
+        renderGrid.run();
+
+        sheetRef[0] = ColgramUiKit.showCustomViewSheet(
+                act, getResourceProvider(), R.drawable.menu_stars_gift,
+                "Каталог подарков Telegram",
+                "Все живые подарки из каталога Telegram · добавление в 1 тап",
+                content,
+                "Обновить каталог",
+                s -> {
+                    try {
+                        StarsController sc = StarsController.getInstance(currentAccount);
+                        if (sc != null) sc.invalidateStarGifts();
+                    } catch (Throwable ignored) {}
+                    ColgramUiKit.showNotice(ColgramLocalProfileActivity.this, "Обновление каталога подарков Telegram...", false);
+                    return false;
+                },
+                "Открыть конструктор",
+                s -> {
+                    s.dismiss();
+                    showGiftEditorSheet(null, 0);
+                    return true;
+                },
+                "Закрыть",
+                true, false
+        );
+        if (sheetRef[0] != null) {
+            sheetRef[0].setOnDismissListener(d -> pendingCatalogRefresh = null);
+        }
+    }
+
+    private void showCatalogGiftQuickActionSheet(final TL_stars.StarGift cg, final BottomSheet catalogSheet) {
+        final Activity act = getParentActivity();
+        if (act == null || act.isFinishing() || cg == null) return;
+        String giftTitle = !TextUtils.isEmpty(cg.title) ? cg.title : ("Подарок #" + cg.id);
+        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Добавить как коллекционный NFT (1 тап)",
+                "С градиентным фоном, #номером, редкостью и закреплением в шапке",
+                R.drawable.menu_stars_gift));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Добавить как обычный подарок (1 тап)",
+                "Оригинальный вид Telegram · ★ " + Math.max(1L, cg.stars) + (cg.limited ? " · лимитированный" : ""),
+                R.drawable.menu_gift));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Настроить в конструкторе NFT",
+                "Выбрать 3D-модель апгрейда, фон, узор, номер, отправителя и подпись",
+                R.drawable.msg_customize));
+
+        ColgramUiKit.showChoiceSheet(act, getResourceProvider(), R.drawable.menu_gift,
+                giftTitle, "Выберите способ добавления в ваш локальный профиль", items, idx -> {
+                    LocalGiftSpec draft = new LocalGiftSpec();
+                    applyCatalogGiftToDraft(cg, draft);
+                    int nextNum = Math.min(ColgramLocalProfileStore.MAX_GIFT_NUM,
+                            1 + ColgramLocalProfileStore.getGiftCount(currentAccount) * 111 + (int) (Math.abs(cg.id) % 77));
+                    draft.num = nextNum;
+                    draft.dateSec = (int) (System.currentTimeMillis() / 1000L);
+                    int bpIdx = (int) (Math.abs(cg.id + ColgramLocalProfileStore.getGiftCount(currentAccount))
+                            % ColgramLocalProfileStore.BACKDROP_PRESETS.size());
+                    draft.applyBackdropPreset(ColgramLocalProfileStore.BACKDROP_PRESETS.get(bpIdx));
+
+                    if (idx == 0) {
+                        draft.isUnique = true;
+                        draft.pinnedToTop = true;
+                        draft.rarityPermille = 15;
+                        draft.backdropRarityPermille = 15;
+                        draft.patternRarityPermille = 15;
+                        ColgramLocalProfileStore.addGift(currentAccount, draft);
+                        ensureEnabledIfCosmeticChanged(true);
+                        applyAndRefresh();
+                        ColgramUiKit.showNotice(ColgramLocalProfileActivity.this,
+                                "NFT «" + draft.title + " #" + draft.num + "» добавлен и закреплён", false);
+                    } else if (idx == 1) {
+                        draft.isUnique = false;
+                        draft.pinnedToTop = false;
+                        ColgramLocalProfileStore.addGift(currentAccount, draft);
+                        ensureEnabledIfCosmeticChanged(true);
+                        applyAndRefresh();
+                        ColgramUiKit.showNotice(ColgramLocalProfileActivity.this,
+                                "Подарок «" + draft.title + "» добавлен в профиль", false);
+                    } else if (idx == 2) {
+                        if (catalogSheet != null) {
+                            try { catalogSheet.dismiss(); } catch (Throwable ignored) {}
+                        }
+                        draft.isUnique = true;
+                        draft.pinnedToTop = ColgramLocalProfileStore.getPinnedGifts(currentAccount).size() < 12;
+                        showGiftEditorSheet(draft, 0);
+                    }
+                });
+    }
+
+    // -------------------------------------------------------------------------
+    // 4-Source Gift Creator / Editor Studio (Catalog / NFT Gallery / Stickers / Offline)
     // -------------------------------------------------------------------------
 
     private void showGiftEditorSheet(final LocalGiftSpec existing) {
+        showGiftEditorSheet(existing, -1);
+    }
+
+    private void showGiftEditorSheet(final LocalGiftSpec existing, final int initialTabOverride) {
         final Activity act = getParentActivity();
         if (act == null || act.isFinishing()) return;
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
 
         final boolean isEdit = existing != null && existing.localId > 0L;
-        final LocalGiftSpec draft = isEdit ? existing.copy() : new LocalGiftSpec();
+        final LocalGiftSpec draft = existing != null ? existing.copy() : new LocalGiftSpec();
         if (!isEdit) {
-            draft.num = Math.min(ColgramLocalProfileStore.MAX_GIFT_NUM, 100 + ColgramLocalProfileStore.getGiftCount(currentAccount) * 7 + 1);
-            draft.pinnedToTop = ColgramLocalProfileStore.getPinnedGifts(currentAccount).size() < 6;
-            draft.dateSec = (int) (System.currentTimeMillis() / 1000L);
+            if (existing == null) {
+                draft.num = Math.min(ColgramLocalProfileStore.MAX_GIFT_NUM, 100 + ColgramLocalProfileStore.getGiftCount(currentAccount) * 7 + 1);
+                draft.pinnedToTop = ColgramLocalProfileStore.getPinnedGifts(currentAccount).size() < 6;
+            }
+            if (draft.dateSec <= 0) {
+                draft.dateSec = (int) (System.currentTimeMillis() / 1000L);
+            }
         }
 
         final LinearLayout content = new LinearLayout(act);
         content.setOrientation(LinearLayout.VERTICAL);
 
-        // Live Gift Preview Card
+        // Live Gift Preview Card (tap to preview real Telegram StarGiftSheet!)
         final LinearLayout previewCard = new LinearLayout(act);
         previewCard.setOrientation(LinearLayout.HORIZONTAL);
         previewCard.setGravity(Gravity.CENTER_VERTICAL);
@@ -454,16 +728,26 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         previewSub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
         previewMeta.addView(previewSub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
+        final TextView previewHint = new TextView(act);
+        previewHint.setText("Нажмите для предпросмотра карточки Telegram 1:1");
+        previewHint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
+        previewMeta.addView(previewHint, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 3, 0, 0));
+
         final Runnable updatePreview = () -> {
             GradientDrawable bg = new GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
-                    new int[]{0xFF000000 | draft.centerRgb, 0xFF000000 | draft.edgeRgb}
+                    draft.isUnique
+                            ? new int[]{0xFF000000 | draft.centerRgb, 0xFF000000 | draft.edgeRgb}
+                            : new int[]{pal.cardElevated, pal.cardSurface}
             );
             bg.setCornerRadius(dp(14));
+            if (!draft.isUnique) {
+                bg.setStroke(dp(1), pal.borderSubtle);
+            }
             previewCard.setBackground(bg);
 
             GradientDrawable badgeBg = new GradientDrawable();
-            badgeBg.setColor(0x28FFFFFF);
+            badgeBg.setColor(draft.isUnique ? 0x28FFFFFF : ColgramUiKit.withAlpha(pal.accentPrimary, 0x1E));
             badgeBg.setCornerRadius(dp(12));
             thumbWrap.setBackground(badgeBg);
 
@@ -474,26 +758,35 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 thumbImage.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(draft.fallbackRawKey, dp(44)));
             }
 
-            int ink = ColgramThemePolicy.contrastInkOn(0xFF000000 | draft.centerRgb);
+            int ink = draft.isUnique ? ColgramThemePolicy.contrastInkOn(0xFF000000 | draft.centerRgb) : pal.textPrimary;
             String titleStr = TextUtils.isEmpty(draft.title) ? "Подарок" : draft.title;
-            previewTitle.setText(draft.isUnique ? (titleStr + " #" + draft.num) : titleStr);
+            previewTitle.setText(draft.isUnique ? (titleStr + " #" + draft.num) : (titleStr + " · ★ " + Math.max(1L, draft.starsCost)));
             previewTitle.setTextColor(ink);
-            String kindStr = draft.isUnique ? ("Коллекционный · " + draft.backdropName) : (draft.limited ? "Лимитированный" : "Обычный");
-            previewSub.setText(kindStr + (draft.pinnedToTop ? " · Закреплён в шапке" : ""));
+            StringBuilder sub = new StringBuilder();
+            sub.append(draft.isUnique ? ("NFT · " + draft.backdropName) : (draft.limited ? "Лимитированный" : "Обычный"));
+            if (draft.pinnedToTop) sub.append(" · Закреплён");
+            if (draft.wearAsTheme) sub.append(" · Тема шапки");
+            if (draft.hiddenOnProfile) sub.append(" · Скрыт");
+            previewSub.setText(sub.toString());
             previewSub.setTextColor(ColgramUiKit.withAlpha(ink, 0xCC));
+            previewHint.setTextColor(ColgramUiKit.withAlpha(ink, 0x99));
         };
 
-        // 3-Tab Model Source Selector
-        content.addView(makeSectionLabel(act, pal, "Модель подарка (3 источника)"),
+        // 4-Tab Model Source Selector
+        content.addView(makeSectionLabel(act, pal, "Источник модели подарка (4 режима)"),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 6));
 
-        final int[] activeTab = {draft.catalogGiftId != 0L ? 0 : (draft.modelDocId > 0L ? 1 : 2)};
+        int defaultTab = initialTabOverride >= 0 && initialTabOverride <= 3
+                ? initialTabOverride
+                : (draft.catalogGiftId != 0L ? 0 : (draft.modelDocId > 0L || !TextUtils.isEmpty(draft.modelDocB64) ? 2 : 1));
+        final int[] activeTab = {defaultTab};
+        final int[] selectedStickerPackIdx = {0};
         final LinearLayout tabBar = new LinearLayout(act);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         content.addView(tabBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
-        final TextView[] tabButtons = new TextView[3];
-        final String[] tabLabels = {"Каталог TG", "Коллекции", "Офлайн (12)"};
+        final TextView[] tabButtons = new TextView[4];
+        final String[] tabLabels = {"Каталог", "NFT", "Стикеры", "Офлайн"};
 
         final FrameLayout tabContentHost = new FrameLayout(act);
         content.addView(tabContentHost, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
@@ -514,6 +807,9 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         final EditTextBoldCursor totalInput = ColgramUiKit.makeStyledEditText(
                 act, getResourceProvider(), pal, "Всего тираж", String.valueOf(draft.availabilityTotal),
                 InputType.TYPE_CLASS_NUMBER, true);
+        final EditTextBoldCursor starsInput = ColgramUiKit.makeStyledEditText(
+                act, getResourceProvider(), pal, "Цена в звёздах (⭐️)", String.valueOf(Math.max(1L, draft.starsCost)),
+                InputType.TYPE_CLASS_NUMBER, true);
         final EditTextBoldCursor senderInput = ColgramUiKit.makeStyledEditText(
                 act, getResourceProvider(), pal, "Имя отправителя (пусто = Анонимно)",
                 draft.senderAnonymous ? "" : draft.senderName,
@@ -522,9 +818,33 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 act, getResourceProvider(), pal, "Подпись к подарку (необязательно)", draft.message,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, false);
 
+        final Runnable syncDraftFromInputs = () -> {
+            String t = titleInput.getText() != null ? titleInput.getText().toString().trim() : "";
+            draft.title = TextUtils.isEmpty(t) ? "Подарок" : t;
+            String m = modelInput.getText() != null ? modelInput.getText().toString().trim() : "";
+            draft.modelName = TextUtils.isEmpty(m) ? draft.title : m;
+            draft.num = parseIntClamped(numInput.getText(), 1, ColgramLocalProfileStore.MIN_GIFT_NUM, ColgramLocalProfileStore.MAX_GIFT_NUM);
+            draft.availabilityIssued = parseIntClamped(issuedInput.getText(), 1000, 1, 10000000);
+            draft.availabilityTotal = parseIntClamped(totalInput.getText(), 10000, draft.availabilityIssued, 10000000);
+            draft.starsCost = parseLongClamped(starsInput.getText(), 50L, 1L, 10000000L);
+            String sn = senderInput.getText() != null ? senderInput.getText().toString().trim() : "";
+            draft.senderAnonymous = TextUtils.isEmpty(sn);
+            draft.senderName = sn;
+            draft.message = msgInput.getText() != null ? msgInput.getText().toString().trim() : "";
+        };
+
+        previewCard.setOnClickListener(v -> {
+            syncDraftFromInputs.run();
+            TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, draft);
+            if (built != null) {
+                ColgramLocalProfileHelper.openLocalGiftSheet(ColgramLocalProfileActivity.this, currentAccount, built);
+            }
+        });
+
+        final Runnable[] renderBackdrops = new Runnable[1];
         final Runnable[] renderTabContent = new Runnable[1];
         renderTabContent[0] = () -> {
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 4; i++) {
                 boolean sel = activeTab[0] == i;
                 int fill = sel ? pal.accentPrimary : pal.cardSurface;
                 int txt = sel ? ColgramThemePolicy.contrastInkOn(fill) : pal.textSecondary;
@@ -534,85 +854,79 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             tabContentHost.removeAllViews();
 
             if (activeTab[0] == 0) {
-                // Tab 0: Real Telegram Star Gifts Catalog
-                StarsController sc = StarsController.getInstance(currentAccount);
-                ArrayList<TL_stars.StarGift> catalog = new ArrayList<>();
-                if (sc != null) {
-                    if (!sc.sortedGifts.isEmpty()) catalog.addAll(sc.sortedGifts);
-                    else if (!sc.gifts.isEmpty()) catalog.addAll(sc.gifts);
-                    if (catalog.isEmpty() && !sc.giftsLoading) {
-                        sc.loadStarGifts();
-                    }
-                }
+                // Tab 0: Real Telegram Star Gifts Catalog (live, ALL items + search)
+                LinearLayout catBox = new LinearLayout(act);
+                catBox.setOrientation(LinearLayout.VERTICAL);
+
+                ArrayList<TL_stars.StarGift> catalog = collectLiveCatalogGifts();
                 if (catalog.isEmpty()) {
                     LinearLayout emptyBox = ColgramUiKit.makeCard(act, pal, false);
                     TextView tv = new TextView(act);
-                    tv.setText("Каталог подарков Telegram загружается или недоступен офлайн. Можно переключиться на «Офлайн (12)» или выбрать свой эмодзи во вкладке «Коллекции».");
+                    tv.setText("Каталог подарков Telegram загружается или недоступен офлайн. Вы можете выбрать шаблон в «NFT», любой стикер в «Стикеры» или модель в «Офлайн».");
                     tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
                     tv.setTextColor(pal.textSecondary);
                     emptyBox.addView(tv);
-                    tabContentHost.addView(emptyBox, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                    catBox.addView(emptyBox, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
                 } else {
                     HorizontalScrollView hsv = new HorizontalScrollView(act);
                     hsv.setHorizontalScrollBarEnabled(false);
                     LinearLayout row = new LinearLayout(act);
                     row.setOrientation(LinearLayout.HORIZONTAL);
-                    int limit = Math.min(catalog.size(), 48);
-                    for (int i = 0; i < limit; i++) {
+                    for (int i = 0; i < catalog.size(); i++) {
                         final TL_stars.StarGift cg = catalog.get(i);
                         if (cg == null) continue;
                         final TLRPC.Document doc = cg.getDocument();
                         boolean selected = draft.catalogGiftId == cg.id && cg.id != 0L;
-                        LinearLayout card = makeModelChipCard(act, pal, selected, doc, null,
-                                !TextUtils.isEmpty(cg.title) ? cg.title : ("#" + cg.id));
+                        String chipTitle = !TextUtils.isEmpty(cg.title) ? cg.title : ("★" + cg.stars);
+                        LinearLayout card = makeModelChipCard(act, pal, selected, doc, null, chipTitle);
                         card.setOnClickListener(v -> {
-                            draft.catalogGiftId = cg.id;
-                            if (!TextUtils.isEmpty(cg.title)) {
-                                draft.title = cg.title;
-                                titleInput.setText(cg.title);
-                            }
-                            if (doc != null) {
-                                draft.modelDocId = doc.id;
-                                draft.modelDocB64 = ColgramLocalProfileHelper.serializeDocumentB64(doc);
-                            }
-                            if (cg.availability_total > 0) {
-                                draft.availabilityTotal = cg.availability_total;
-                                totalInput.setText(String.valueOf(cg.availability_total));
-                            }
+                            applyCatalogGiftToDraft(cg, draft);
+                            titleInput.setText(draft.title);
+                            modelInput.setText(draft.modelName);
+                            totalInput.setText(String.valueOf(draft.availabilityTotal));
+                            issuedInput.setText(String.valueOf(draft.availabilityIssued));
+                            starsInput.setText(String.valueOf(Math.max(1L, draft.starsCost)));
                             updatePreview.run();
                             renderTabContent[0].run();
                         });
                         row.addView(card, LayoutHelper.createLinear(76, 88, 0, 0, 8, 0));
                     }
                     hsv.addView(row);
-                    tabContentHost.addView(hsv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                    catBox.addView(hsv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
                 }
+                tabContentHost.addView(catBox, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
             } else if (activeTab[0] == 1) {
-                // Tab 1: Collectible Models (starGiftUpgradePreview + Any Custom Emoji)
+                // Tab 1: Collectible NFT Showcase Presets + Real Telegram Upgrade Models
                 LinearLayout colBox = new LinearLayout(act);
                 colBox.setOrientation(LinearLayout.VERTICAL);
 
-                LinearLayout actions = new LinearLayout(act);
-                actions.setOrientation(LinearLayout.HORIZONTAL);
-
-                TextView pickEmojiBtn = ColgramUiKit.makeCtaButton(act, "Выбрать стикер/эмодзи",
-                        pal.accentPrimary, pal.onAccentPrimary, false, 0);
-                pickEmojiBtn.setOnClickListener(v -> showInlineEmojiPicker(act, pickEmojiBtn, (docId, doc) -> {
-                    if (docId != null && docId != 0L) {
-                        draft.modelDocId = docId;
-                        draft.catalogGiftId = 0L;
-                        if (doc != null) {
-                            draft.modelDocB64 = ColgramLocalProfileHelper.serializeDocumentB64(doc);
-                        } else {
-                            TLRPC.Document fetched = AnimatedEmojiDrawable.findDocument(currentAccount, docId);
-                            draft.modelDocB64 = fetched != null ? ColgramLocalProfileHelper.serializeDocumentB64(fetched) : "";
-                        }
+                HorizontalScrollView presetScroll = new HorizontalScrollView(act);
+                presetScroll.setHorizontalScrollBarEnabled(false);
+                LinearLayout presetRow = new LinearLayout(act);
+                presetRow.setOrientation(LinearLayout.HORIZONTAL);
+                for (int i = 0; i < ColgramLocalProfileStore.COLLECTIBLE_SHOWCASE_PRESETS.size(); i++) {
+                    final CollectibleShowcasePreset sp = ColgramLocalProfileStore.COLLECTIBLE_SHOWCASE_PRESETS.get(i);
+                    boolean sel = sp.title.equals(draft.title) && sp.fallbackRawKey.equals(draft.fallbackRawKey) && draft.modelDocId == 0L;
+                    LinearLayout card = makeModelChipCard(act, pal, sel, null, sp.fallbackRawKey, sp.title);
+                    card.setOnClickListener(v -> {
+                        draft.applyShowcasePreset(sp);
+                        titleInput.setText(draft.title);
+                        modelInput.setText(draft.modelName);
+                        numInput.setText(String.valueOf(draft.num));
+                        issuedInput.setText(String.valueOf(draft.availabilityIssued));
+                        totalInput.setText(String.valueOf(draft.availabilityTotal));
+                        starsInput.setText(String.valueOf(Math.max(1L, draft.starsCost)));
                         updatePreview.run();
-                    }
-                }));
+                        if (renderBackdrops[0] != null) renderBackdrops[0].run();
+                        renderTabContent[0].run();
+                    });
+                    presetRow.addView(card, LayoutHelper.createLinear(80, 88, 0, 0, 8, 0));
+                }
+                presetScroll.addView(presetRow);
+                colBox.addView(presetScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
-                TextView loadPreviewBtn = ColgramUiKit.makeCtaButton(act, "Модели апгрейда TG",
-                        pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
+                TextView loadPreviewBtn = ColgramUiKit.makeCtaButton(act, "Загрузить 3D-модели апгрейда TG",
+                        pal.cardSurface, pal.accentPrimary, true, ColgramUiKit.withAlpha(pal.accentPrimary, 0x55));
                 final LinearLayout previewModelsHost = new LinearLayout(act);
                 previewModelsHost.setOrientation(LinearLayout.VERTICAL);
 
@@ -630,12 +944,15 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                     }
                     if (probeGiftId == 0L || sc == null) {
                         ColgramUiKit.showNotice(ColgramLocalProfileActivity.this,
-                                "Сначала выберите подарок в «Каталог TG» или используйте выбор эмодзи", false);
+                                "Сначала выберите улучшаемый подарок в «Каталог» или выберите стикер во вкладке «Стикеры»", false);
                         return;
                     }
                     sc.getStarGiftPreview(probeGiftId, preview -> {
                         ArrayList<TL_stars.starGiftAttributeModel> models = (preview != null && preview.sample_attributes != null)
                                 ? StarsController.findAttributes(preview.sample_attributes, TL_stars.starGiftAttributeModel.class)
+                                : null;
+                        ArrayList<TL_stars.starGiftAttributeBackdrop> sampleBackdrops = (preview != null && preview.sample_attributes != null)
+                                ? StarsController.findAttributes(preview.sample_attributes, TL_stars.starGiftAttributeBackdrop.class)
                                 : null;
                         if (isFinishing() || models == null || models.isEmpty()) {
                             ColgramUiKit.showNotice(ColgramLocalProfileActivity.this,
@@ -647,17 +964,32 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         hsv.setHorizontalScrollBarEnabled(false);
                         LinearLayout row = new LinearLayout(act);
                         row.setOrientation(LinearLayout.HORIZONTAL);
-                        int lim = Math.min(models.size(), 36);
+                        int lim = Math.min(models.size(), 48);
                         for (int i = 0; i < lim; i++) {
                             final TL_stars.starGiftAttributeModel m = models.get(i);
                             if (m == null || m.document == null) continue;
                             boolean sel = draft.modelDocId == m.document.id;
                             LinearLayout card = makeModelChipCard(act, pal, sel, m.document, null, m.name);
+                            final TL_stars.starGiftAttributeBackdrop matchedBackdrop =
+                                    (sampleBackdrops != null && !sampleBackdrops.isEmpty())
+                                            ? sampleBackdrops.get(i % sampleBackdrops.size())
+                                            : null;
                             card.setOnClickListener(vv -> {
+                                draft.isUnique = true;
+                                draft.sourceKind = ColgramLocalProfileStore.SOURCE_COLLECTIBLE;
                                 draft.modelName = m.name != null ? m.name : draft.modelName;
                                 modelInput.setText(draft.modelName);
                                 draft.modelDocId = m.document.id;
                                 draft.modelDocB64 = ColgramLocalProfileHelper.serializeDocumentB64(m.document);
+                                if (matchedBackdrop != null) {
+                                    draft.backdropId = matchedBackdrop.backdrop_id;
+                                    draft.backdropName = !TextUtils.isEmpty(matchedBackdrop.name) ? matchedBackdrop.name : draft.backdropName;
+                                    draft.centerRgb = matchedBackdrop.center_color & 0x00FFFFFF;
+                                    draft.edgeRgb = matchedBackdrop.edge_color & 0x00FFFFFF;
+                                    draft.patternRgb = matchedBackdrop.pattern_color & 0x00FFFFFF;
+                                    draft.textRgb = matchedBackdrop.text_color & 0x00FFFFFF;
+                                    if (renderBackdrops[0] != null) renderBackdrops[0].run();
+                                }
                                 updatePreview.run();
                             });
                             row.addView(card, LayoutHelper.createLinear(76, 88, 0, 0, 8, 0));
@@ -667,12 +999,96 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                     });
                 });
 
-                LinearLayout btnPair = ColgramUiKit.buildAdaptiveActionButtons(act, loadPreviewBtn, pickEmojiBtn, 1f, 1.1f);
-                colBox.addView(btnPair, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                colBox.addView(loadPreviewBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
                 colBox.addView(previewModelsHost, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
                 tabContentHost.addView(colBox, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            } else if (activeTab[0] == 2) {
+                // Tab 2: ANY Installed Sticker Pack / Custom Emoji Pack / Premium Emoji Dialog!
+                LinearLayout stBox = new LinearLayout(act);
+                stBox.setOrientation(LinearLayout.VERTICAL);
+
+                TextView pickEmojiBtn = ColgramUiKit.makeCtaButton(act, "Выбрать любой премиум-эмодзи (все наборы)",
+                        pal.accentPrimary, pal.onAccentPrimary, false, 0);
+                pickEmojiBtn.setOnClickListener(v -> showInlineEmojiPicker(act, pickEmojiBtn, (docId, doc) -> {
+                    if (docId != null && docId != 0L) {
+                        draft.modelDocId = docId;
+                        draft.catalogGiftId = 0L;
+                        draft.sourceKind = ColgramLocalProfileStore.SOURCE_STICKER;
+                        TLRPC.Document resolved = doc != null ? doc : AnimatedEmojiDrawable.findDocument(currentAccount, docId);
+                        if (resolved == null) {
+                            resolved = ColgramLocalProfileHelper.findInstalledStickerOrEmojiDoc(currentAccount, docId);
+                        }
+                        draft.modelDocB64 = resolved != null ? ColgramLocalProfileHelper.serializeDocumentB64(resolved) : "";
+                        updatePreview.run();
+                        renderTabContent[0].run();
+                    }
+                }));
+                stBox.addView(pickEmojiBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+                List<StickerPackSource> packs = collectInstalledStickerAndEmojiPacks();
+                if (packs.isEmpty()) {
+                    LinearLayout emptyBox = ColgramUiKit.makeCard(act, pal, false);
+                    TextView tv = new TextView(act);
+                    tv.setText("Установленные стикерпаки загружаются. Используйте кнопку «Выбрать любой премиум-эмодзи» выше или дождитесь подгрузки наборов.");
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+                    tv.setTextColor(pal.textSecondary);
+                    emptyBox.addView(tv);
+                    stBox.addView(emptyBox, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                } else {
+                    if (selectedStickerPackIdx[0] < 0 || selectedStickerPackIdx[0] >= packs.size()) {
+                        selectedStickerPackIdx[0] = 0;
+                    }
+                    HorizontalScrollView packBarScroll = new HorizontalScrollView(act);
+                    packBarScroll.setHorizontalScrollBarEnabled(false);
+                    LinearLayout packBar = new LinearLayout(act);
+                    packBar.setOrientation(LinearLayout.HORIZONTAL);
+                    for (int i = 0; i < packs.size(); i++) {
+                        final int pIdx = i;
+                        final StickerPackSource ps = packs.get(i);
+                        TextView chip = makeToggleChip(act, pal, ps.title, pIdx == selectedStickerPackIdx[0]);
+                        chip.setOnClickListener(v -> {
+                            selectedStickerPackIdx[0] = pIdx;
+                            renderTabContent[0].run();
+                        });
+                        packBar.addView(chip, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+                    }
+                    packBarScroll.addView(packBar);
+                    stBox.addView(packBarScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+                    final StickerPackSource curPack = packs.get(selectedStickerPackIdx[0]);
+                    HorizontalScrollView docsScroll = new HorizontalScrollView(act);
+                    docsScroll.setHorizontalScrollBarEnabled(false);
+                    LinearLayout docsRow = new LinearLayout(act);
+                    docsRow.setOrientation(LinearLayout.HORIZONTAL);
+                    int docLimit = Math.min(curPack.documents.size(), 64);
+                    for (int i = 0; i < docLimit; i++) {
+                        final TLRPC.Document d = curPack.documents.get(i);
+                        if (d == null) continue;
+                        boolean sel = draft.modelDocId == d.id && d.id != 0L;
+                        final String label = curPack.shortLabel + " #" + (i + 1);
+                        LinearLayout card = makeModelChipCard(act, pal, sel, d, null, label);
+                        card.setOnClickListener(v -> {
+                            draft.modelDocId = d.id;
+                            draft.modelDocB64 = ColgramLocalProfileHelper.serializeDocumentB64(d);
+                            draft.catalogGiftId = 0L;
+                            draft.sourceKind = ColgramLocalProfileStore.SOURCE_STICKER;
+                            if (TextUtils.isEmpty(draft.title) || "Classic Gift".equals(draft.title)) {
+                                draft.title = curPack.shortLabel;
+                                titleInput.setText(draft.title);
+                            }
+                            draft.modelName = label;
+                            modelInput.setText(draft.modelName);
+                            updatePreview.run();
+                            renderTabContent[0].run();
+                        });
+                        docsRow.addView(card, LayoutHelper.createLinear(74, 86, 0, 0, 8, 0));
+                    }
+                    docsScroll.addView(docsRow);
+                    stBox.addView(docsScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                }
+                tabContentHost.addView(stBox, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
             } else {
-                // Tab 2: 12 Built-In Offline Lottie Models
+                // Tab 3: 12 Built-In Offline Lottie Models
                 HorizontalScrollView hsv = new HorizontalScrollView(act);
                 hsv.setHorizontalScrollBarEnabled(false);
                 LinearLayout row = new LinearLayout(act);
@@ -687,6 +1103,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         draft.catalogGiftId = 0L;
                         draft.modelDocId = 0L;
                         draft.modelDocB64 = "";
+                        draft.sourceKind = ColgramLocalProfileStore.SOURCE_OFFLINE;
                         draft.title = preset.title;
                         draft.modelName = preset.modelName;
                         titleInput.setText(preset.title);
@@ -694,6 +1111,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         if (preset.defaultBackdropIndex >= 0
                                 && preset.defaultBackdropIndex < ColgramLocalProfileStore.BACKDROP_PRESETS.size()) {
                             draft.applyBackdropPreset(ColgramLocalProfileStore.BACKDROP_PRESETS.get(preset.defaultBackdropIndex));
+                            if (renderBackdrops[0] != null) renderBackdrops[0].run();
                         }
                         updatePreview.run();
                         renderTabContent[0].run();
@@ -705,24 +1123,30 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             }
         };
 
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             final int tabIdx = i;
             TextView tb = new TextView(act);
             tb.setText(tabLabels[i]);
-            tb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            tb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
             tb.setTypeface(AndroidUtilities.bold());
             tb.setGravity(Gravity.CENTER);
-            tb.setPadding(dp(8), dp(8), dp(8), dp(8));
+            tb.setPadding(dp(6), dp(8), dp(6), dp(8));
+            tb.setSingleLine(true);
             tb.setOnClickListener(v -> {
                 activeTab[0] = tabIdx;
                 renderTabContent[0].run();
             });
             tabButtons[i] = tb;
-            tabBar.addView(tb, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, i == 0 ? 0 : 6, 0, 0, 0));
+            tabBar.addView(tb, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, i == 0 ? 0 : 5, 0, 0, 0));
         }
 
         pendingCatalogRefresh = () -> {
             if (activeTab[0] == 0) {
+                renderTabContent[0].run();
+            }
+        };
+        pendingStickersRefresh = () -> {
+            if (activeTab[0] == 2) {
                 renderTabContent[0].run();
             }
         };
@@ -738,7 +1162,6 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         backdropScroll.addView(backdropRow);
         content.addView(backdropScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-        final Runnable[] renderBackdrops = new Runnable[1];
         renderBackdrops[0] = () -> {
             backdropRow.removeAllViews();
             for (int i = 0; i < ColgramLocalProfileStore.BACKDROP_PRESETS.size(); i++) {
@@ -768,27 +1191,56 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             backdropRow.addView(hexChip, LayoutHelper.createLinear(66, LayoutHelper.WRAP_CONTENT));
         };
 
-        // Pattern + Rarity + Type chips
-        final TextView uniquePill = makeToggleChip(act, pal, "Коллекционный", draft.isUnique);
+        // Pattern + Rarity + Type + Wear + Date chips
+        final TextView uniquePill = makeToggleChip(act, pal, "Коллекционный NFT", draft.isUnique);
         final TextView pinPill = makeToggleChip(act, pal, "Закрепить в шапке", draft.pinnedToTop);
+        final TextView wearPill = makeToggleChip(act, pal, "Оформить шапку", draft.wearAsTheme);
         final TextView limitedPill = makeToggleChip(act, pal, "Лимитированный", draft.limited);
+        final TextView hiddenPill = makeToggleChip(act, pal, "Скрыт", draft.hiddenOnProfile);
         final TextView patternPill = makeToggleChip(act, pal,
                 draft.patternDocId != 0L ? "Узор: выбран" : "Выбрать узор", draft.patternDocId != 0L);
         final TextView rarityPill = makeToggleChip(act, pal, "Редкость: " + formatRarityLabel(draft), true);
+        final TextView datePill = makeToggleChip(act, pal, "Дата: " + formatDateShort(draft.dateSec), false);
 
         uniquePill.setOnClickListener(v -> {
             draft.isUnique = !draft.isUnique;
-            styleToggleChip(uniquePill, pal, "Коллекционный", draft.isUnique);
+            if (!draft.isUnique) {
+                draft.wearAsTheme = false;
+                styleToggleChip(wearPill, pal, "Оформить шапку", false);
+            }
+            styleToggleChip(uniquePill, pal, "Коллекционный NFT", draft.isUnique);
             updatePreview.run();
         });
         pinPill.setOnClickListener(v -> {
             draft.pinnedToTop = !draft.pinnedToTop;
+            if (draft.pinnedToTop) {
+                draft.hiddenOnProfile = false;
+                styleToggleChip(hiddenPill, pal, "Скрыт", false);
+            }
             styleToggleChip(pinPill, pal, "Закрепить в шапке", draft.pinnedToTop);
+            updatePreview.run();
+        });
+        wearPill.setOnClickListener(v -> {
+            draft.wearAsTheme = !draft.wearAsTheme;
+            if (draft.wearAsTheme) {
+                draft.isUnique = true;
+                styleToggleChip(uniquePill, pal, "Коллекционный NFT", true);
+            }
+            styleToggleChip(wearPill, pal, "Оформить шапку", draft.wearAsTheme);
             updatePreview.run();
         });
         limitedPill.setOnClickListener(v -> {
             draft.limited = !draft.limited;
             styleToggleChip(limitedPill, pal, "Лимитированный", draft.limited);
+            updatePreview.run();
+        });
+        hiddenPill.setOnClickListener(v -> {
+            draft.hiddenOnProfile = !draft.hiddenOnProfile;
+            if (draft.hiddenOnProfile) {
+                draft.pinnedToTop = false;
+                styleToggleChip(pinPill, pal, "Закрепить в шапке", false);
+            }
+            styleToggleChip(hiddenPill, pal, "Скрыт", draft.hiddenOnProfile);
             updatePreview.run();
         });
         patternPill.setOnClickListener(v -> showInlineEmojiPicker(act, patternPill, (docId, doc) -> {
@@ -810,6 +1262,8 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         }));
         rarityPill.setOnClickListener(v -> showRarityPickerSheet(draft, () ->
                 styleToggleChip(rarityPill, pal, "Редкость: " + formatRarityLabel(draft), true)));
+        datePill.setOnClickListener(v -> showDatePresetSheet(draft, () ->
+                styleToggleChip(datePill, pal, "Дата: " + formatDateShort(draft.dateSec), false)));
 
         HorizontalScrollView chipsScroll = new HorizontalScrollView(act);
         chipsScroll.setHorizontalScrollBarEnabled(false);
@@ -817,9 +1271,12 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         chipsRow.setOrientation(LinearLayout.HORIZONTAL);
         chipsRow.addView(uniquePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
         chipsRow.addView(pinPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+        chipsRow.addView(wearPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
         chipsRow.addView(limitedPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+        chipsRow.addView(hiddenPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
         chipsRow.addView(patternPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-        chipsRow.addView(rarityPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+        chipsRow.addView(rarityPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+        chipsRow.addView(datePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         chipsScroll.addView(chipsRow);
         content.addView(chipsScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
 
@@ -839,6 +1296,8 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         content.addView(numRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
+        content.addView(ColgramUiKit.makeInputContainer(act, pal, starsInput, false),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
         content.addView(ColgramUiKit.makeInputContainer(act, pal, senderInput, false),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
         content.addView(ColgramUiKit.makeInputContainer(act, pal, msgInput, false),
@@ -850,23 +1309,12 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
 
         BottomSheet sheet = ColgramUiKit.showCustomViewSheet(
                 act, getResourceProvider(), R.drawable.menu_gift,
-                isEdit ? "Редактировать подарок" : "Добавить локальный подарок",
-                "Видите только вы · без отправки на сервер Telegram",
+                isEdit ? "Редактировать подарок" : "Конструктор подарков 1:1",
+                "Видите только вы · открывается нативная карточка Telegram",
                 content,
-                isEdit ? "Сохранить" : "Добавить",
+                isEdit ? "Сохранить" : "Добавить в профиль",
                 s -> {
-                    String t = titleInput.getText() != null ? titleInput.getText().toString().trim() : "";
-                    draft.title = TextUtils.isEmpty(t) ? "Подарок" : t;
-                    String m = modelInput.getText() != null ? modelInput.getText().toString().trim() : "";
-                    draft.modelName = TextUtils.isEmpty(m) ? draft.title : m;
-                    draft.num = parseIntClamped(numInput.getText(), 1, ColgramLocalProfileStore.MIN_GIFT_NUM, ColgramLocalProfileStore.MAX_GIFT_NUM);
-                    draft.availabilityIssued = parseIntClamped(issuedInput.getText(), 1000, 1, 10000000);
-                    draft.availabilityTotal = parseIntClamped(totalInput.getText(), 10000, draft.availabilityIssued, 10000000);
-                    String sn = senderInput.getText() != null ? senderInput.getText().toString().trim() : "";
-                    draft.senderAnonymous = TextUtils.isEmpty(sn);
-                    draft.senderName = sn;
-                    draft.message = msgInput.getText() != null ? msgInput.getText().toString().trim() : "";
-
+                    syncDraftFromInputs.run();
                     if (isEdit) {
                         ColgramLocalProfileStore.updateGift(currentAccount, draft);
                     } else {
@@ -880,20 +1328,188 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                             isEdit ? "Подарок обновлён" : "Локальный подарок добавлен", false);
                     return true;
                 },
-                isEdit ? "Предпросмотр карточки" : null,
-                isEdit ? s -> {
+                "Карточка Telegram (Предпросмотр)",
+                s -> {
+                    syncDraftFromInputs.run();
                     TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, draft);
                     if (built != null) {
                         ColgramLocalProfileHelper.openLocalGiftSheet(ColgramLocalProfileActivity.this, currentAccount, built);
                     }
                     return false;
-                } : null,
+                },
                 "Отмена",
                 true, false
         );
         if (sheet != null) {
-            sheet.setOnDismissListener(d -> pendingCatalogRefresh = null);
+            sheet.setOnDismissListener(d -> {
+                pendingCatalogRefresh = null;
+                pendingStickersRefresh = null;
+            });
         }
+    }
+
+    private static final class StickerPackSource {
+        final String title;
+        final String shortLabel;
+        final ArrayList<TLRPC.Document> documents;
+
+        StickerPackSource(String title, String shortLabel, ArrayList<TLRPC.Document> documents) {
+            this.title = title;
+            this.shortLabel = shortLabel;
+            this.documents = documents;
+        }
+    }
+
+    private List<StickerPackSource> collectInstalledStickerAndEmojiPacks() {
+        List<StickerPackSource> out = new ArrayList<>();
+        try {
+            MediaDataController mdc = MediaDataController.getInstance(currentAccount);
+            if (mdc == null) return out;
+
+            ArrayList<TLRPC.Document> faves = mdc.getRecentStickersNoCopy(MediaDataController.TYPE_FAVE);
+            if (faves != null && !faves.isEmpty()) {
+                out.add(new StickerPackSource("Избранные (" + faves.size() + ")", "Стикер", new ArrayList<>(faves)));
+            }
+            ArrayList<TLRPC.Document> recents = mdc.getRecentStickersNoCopy(MediaDataController.TYPE_IMAGE);
+            if (recents != null && !recents.isEmpty()) {
+                out.add(new StickerPackSource("Недавние (" + recents.size() + ")", "Стикер", new ArrayList<>(recents)));
+            }
+
+            int[] types = {MediaDataController.TYPE_IMAGE, MediaDataController.TYPE_EMOJIPACKS};
+            for (int type : types) {
+                ArrayList<TLRPC.TL_messages_stickerSet> sets = mdc.getStickerSets(type);
+                if (sets == null || sets.isEmpty()) {
+                    mdc.checkStickers(type);
+                    continue;
+                }
+                for (int i = 0; i < sets.size() && out.size() < 40; i++) {
+                    TLRPC.TL_messages_stickerSet ss = sets.get(i);
+                    if (ss == null || ss.documents == null || ss.documents.isEmpty()) continue;
+                    String rawTitle = (ss.set != null && !TextUtils.isEmpty(ss.set.title))
+                            ? ss.set.title
+                            : (type == MediaDataController.TYPE_EMOJIPACKS ? "Эмодзи-пак" : "Стикерпак");
+                    String chipTitle = rawTitle.length() > 18 ? (rawTitle.substring(0, 17) + "…") : rawTitle;
+                    out.add(new StickerPackSource(chipTitle, rawTitle, new ArrayList<>(ss.documents)));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private void showDatePresetSheet(LocalGiftSpec draft, Runnable onChanged) {
+        Activity act = getParentActivity();
+        if (act == null || act.isFinishing()) return;
+        final int now = (int) (System.currentTimeMillis() / 1000L);
+        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
+        items.add(ColgramUiKit.ChoiceItem.of("Сейчас", formatDateShort(now), R.drawable.msg_calendar2));
+        items.add(ColgramUiKit.ChoiceItem.of("Вчера", formatDateShort(now - 86400), R.drawable.msg_calendar2));
+        items.add(ColgramUiKit.ChoiceItem.of("Неделю назад", formatDateShort(now - 7 * 86400), R.drawable.msg_calendar2));
+        items.add(ColgramUiKit.ChoiceItem.of("Месяц назад", formatDateShort(now - 30 * 86400), R.drawable.msg_calendar2));
+        items.add(ColgramUiKit.ChoiceItem.of("Год назад", formatDateShort(now - 365 * 86400), R.drawable.msg_calendar2));
+        items.add(ColgramUiKit.ChoiceItem.of("Ввести дату (ДД.ММ.ГГГГ)", "Задать точную дату получения подарка", R.drawable.msg_edit));
+
+        ColgramUiKit.showChoiceSheet(act, getResourceProvider(), R.drawable.msg_calendar2,
+                "Дата получения подарка", "Отображается в карточке Telegram", items, idx -> {
+                    if (idx == 0) draft.dateSec = now;
+                    else if (idx == 1) draft.dateSec = now - 86400;
+                    else if (idx == 2) draft.dateSec = now - 7 * 86400;
+                    else if (idx == 3) draft.dateSec = now - 30 * 86400;
+                    else if (idx == 4) draft.dateSec = now - 365 * 86400;
+                    else if (idx == 5) {
+                        ColgramUiKit.showInputSheet(act, getResourceProvider(), R.drawable.msg_calendar2,
+                                "Точная дата (ДД.ММ.ГГГГ)", "Например 14.08.2025",
+                                "14.08.2025", formatDateShort(draft.dateSec > 0 ? draft.dateSec : now),
+                                InputType.TYPE_CLASS_TEXT, false, false, true, "Применить",
+                                val -> {
+                                    try {
+                                        SimpleDateFormat fmt = new SimpleDateFormat("dd.MM.yyyy", Locale.US);
+                                        Date parsed = fmt.parse(val != null ? val.trim() : "");
+                                        if (parsed != null) {
+                                            draft.dateSec = (int) (parsed.getTime() / 1000L);
+                                            if (onChanged != null) onChanged.run();
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }, null, null);
+                        return;
+                    }
+                    if (onChanged != null) onChanged.run();
+                });
+    }
+
+    private void showGiftItemActionsSheet(final LocalGiftSpec spec, final int index, final int total) {
+        Activity act = getParentActivity();
+        if (act == null || act.isFinishing() || spec == null) return;
+        String t = TextUtils.isEmpty(spec.title) ? "Подарок" : spec.title;
+        String fullTitle = spec.isUnique ? (t + " #" + spec.num) : t;
+        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
+        items.add(ColgramUiKit.ChoiceItem.of("Открыть карточку Telegram (1:1)", "Посмотреть как в реальном Telegram", R.drawable.msg_view_file));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                spec.pinnedToTop ? "Открепить из шапки профиля" : "Закрепить в шапке профиля",
+                spec.pinnedToTop ? "Убрать из орбиты вокруг аватара" : "Будет парить вокруг аватара и вверху вкладки",
+                spec.pinnedToTop ? R.drawable.msg_unpin : R.drawable.msg_pin));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                spec.wearAsTheme ? "Снять оформление шапки" : "Оформить шапку этим подарком",
+                spec.wearAsTheme ? "Убрать градиент и узор с шапки профиля" : "Применит фон, узор и коллекционный статус к шапке",
+                spec.wearAsTheme ? R.drawable.filled_crown_off : R.drawable.filled_crown_on));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                spec.hiddenOnProfile ? "Показать в профиле" : "Скрыть из профиля",
+                spec.hiddenOnProfile ? "Сделать видимым во вкладке «Подарки»" : "Отметит скрытым (замочек в списке)",
+                R.drawable.msg_secret));
+        items.add(ColgramUiKit.ChoiceItem.of("Редактировать подарок", "Изменить модель, фон, номер, редкость и подпись", R.drawable.msg_edit));
+        items.add(ColgramUiKit.ChoiceItem.of("Дублировать подарок", "Создаст копию со следующим номером #" + Math.min(ColgramLocalProfileStore.MAX_GIFT_NUM, spec.num + 1), R.drawable.msg_copy));
+        items.add(ColgramUiKit.ChoiceItem.of("Переместить выше", index > 0 ? "Поднять в списке подарков" : "Уже в начале списка", R.drawable.msg_go_up));
+        items.add(ColgramUiKit.ChoiceItem.of("Переместить ниже", index < total - 1 ? "Опустить в списке подарков" : "Уже в конце списка", R.drawable.msg_go_down));
+        items.add(ColgramUiKit.ChoiceItem.destructive("Удалить локальный подарок", "Убрать из вашего локального профиля", R.drawable.msg_delete));
+
+        ColgramUiKit.showChoiceSheet(act, getResourceProvider(), R.drawable.menu_gift,
+                fullTitle, "Действия с локальным подарком", items, idx -> {
+                    if (idx == 0) {
+                        TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, spec);
+                        if (built != null) {
+                            ColgramLocalProfileHelper.openLocalGiftSheet(this, currentAccount, built);
+                        }
+                    } else if (idx == 1) {
+                        ColgramLocalProfileStore.togglePin(currentAccount, spec.localId);
+                        ensureEnabledIfCosmeticChanged(true);
+                        applyAndRefresh();
+                    } else if (idx == 2) {
+                        boolean worn = ColgramLocalProfileStore.toggleWearAsTheme(currentAccount, spec.localId);
+                        ensureEnabledIfCosmeticChanged(worn);
+                        applyAndRefresh();
+                        ColgramUiKit.showNotice(this, worn
+                                ? "Шапка оформлена подарком «" + fullTitle + "»"
+                                : "Оформление подарка снято с шапки", false);
+                    } else if (idx == 3) {
+                        boolean hidden = ColgramLocalProfileStore.toggleHidden(currentAccount, spec.localId);
+                        applyAndRefresh();
+                        ColgramUiKit.showNotice(this, hidden ? "Подарок скрыт в профиле" : "Подарок снова виден в профиле", false);
+                    } else if (idx == 4) {
+                        showGiftEditorSheet(spec, -1);
+                    } else if (idx == 5) {
+                        LocalGiftSpec dup = ColgramLocalProfileStore.duplicateGift(currentAccount, spec.localId);
+                        if (dup != null) {
+                            applyAndRefresh();
+                            ColgramUiKit.showNotice(this, "Создана копия #" + dup.num, false);
+                        }
+                    } else if (idx == 6) {
+                        if (index > 0 && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, -1)) {
+                            applyAndRefresh();
+                        }
+                    } else if (idx == 7) {
+                        if (index < total - 1 && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, +1)) {
+                            applyAndRefresh();
+                        }
+                    } else if (idx == 8) {
+                        ColgramUiKit.showConfirmSheet(act, getResourceProvider(), R.drawable.msg_delete,
+                                "Удалить локальный подарок?",
+                                "Удалить «" + fullTitle + "» из вашего локального профиля?",
+                                "Удалить", true,
+                                () -> {
+                                    ColgramLocalProfileStore.removeGift(currentAccount, spec.localId);
+                                    applyAndRefresh();
+                                }, "Отмена", null);
+                    }
+                });
     }
 
     private void showRarityPickerSheet(LocalGiftSpec draft, Runnable onChanged) {
@@ -915,14 +1531,33 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 "Редкость атрибутов", "Отображается в таблице карточки подарка", items, idx -> {
                     if (idx == 0) {
                         draft.rarityKind = ColgramLocalProfileStore.RARITY_PERMILLE;
-                        ColgramUiKit.showInputSheet(act, getResourceProvider(), R.drawable.msg_customize,
-                                "Промилле (1–1000)", "10 = 1.0%, 15 = 1.5%, 5 = 0.5%",
-                                "15", String.valueOf(draft.rarityPermille),
-                                InputType.TYPE_CLASS_NUMBER, false, false, true, "Применить",
-                                val -> {
-                                    draft.rarityPermille = parseIntClamped(val, 15, 1, 1000);
+                        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+                        LinearLayout rBox = new LinearLayout(act);
+                        rBox.setOrientation(LinearLayout.VERTICAL);
+                        EditTextBoldCursor mIn = ColgramUiKit.makeStyledEditText(act, getResourceProvider(), pal,
+                                "Модель (‰, 5 = 0.5%, 15 = 1.5%)", String.valueOf(draft.rarityPermille),
+                                InputType.TYPE_CLASS_NUMBER, true);
+                        EditTextBoldCursor bIn = ColgramUiKit.makeStyledEditText(act, getResourceProvider(), pal,
+                                "Фон (‰)", String.valueOf(draft.backdropRarityPermille > 0 ? draft.backdropRarityPermille : draft.rarityPermille),
+                                InputType.TYPE_CLASS_NUMBER, true);
+                        EditTextBoldCursor pIn = ColgramUiKit.makeStyledEditText(act, getResourceProvider(), pal,
+                                "Узор (‰)", String.valueOf(draft.patternRarityPermille > 0 ? draft.patternRarityPermille : draft.rarityPermille),
+                                InputType.TYPE_CLASS_NUMBER, true);
+                        rBox.addView(ColgramUiKit.makeInputContainer(act, pal, mIn, false),
+                                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+                        rBox.addView(ColgramUiKit.makeInputContainer(act, pal, bIn, false),
+                                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+                        rBox.addView(ColgramUiKit.makeInputContainer(act, pal, pIn, false),
+                                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                        ColgramUiKit.showCustomViewSheet(act, getResourceProvider(), R.drawable.msg_customize,
+                                "Проценты редкости (‰)", "10 = 1.0%, 15 = 1.5%, 5 = 0.5%",
+                                rBox, "Применить", s -> {
+                                    draft.rarityPermille = parseIntClamped(mIn.getText(), 15, 1, 1000);
+                                    draft.backdropRarityPermille = parseIntClamped(bIn.getText(), draft.rarityPermille, 1, 1000);
+                                    draft.patternRarityPermille = parseIntClamped(pIn.getText(), draft.rarityPermille, 1, 1000);
                                     if (onChanged != null) onChanged.run();
-                                }, null, null);
+                                    return true;
+                                }, null, null, "Отмена", true, false);
                     } else if (idx == 1) {
                         draft.rarityKind = ColgramLocalProfileStore.RARITY_UNCOMMON;
                         if (onChanged != null) onChanged.run();
@@ -1052,15 +1687,15 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         List<LocalGiftSpec> gifts = ColgramLocalProfileStore.getGifts(currentAccount);
         List<LocalGiftSpec> wearable = new ArrayList<>();
         for (LocalGiftSpec g : gifts) {
-            if (g != null && g.isUnique && (g.modelDocId != 0L || !TextUtils.isEmpty(g.modelDocB64) || g.catalogGiftId != 0L)) {
+            if (g != null && g.isUnique) {
                 wearable.add(g);
             }
         }
         if (wearable.isEmpty()) {
-            ColgramUiKit.showNotice(this, "Сначала добавьте коллекционный подарок со стикером из каталога или эмодзи", false);
+            ColgramUiKit.showNotice(this, "Сначала добавьте хотя бы один коллекционный NFT-подарок", false);
             return;
         }
-        CosmeticsSpec cur = ColgramLocalProfileStore.getCosmetics(currentAccount);
+        LocalGiftSpec curWorn = ColgramLocalProfileStore.getWornThemeGiftReadOnly(currentAccount);
         List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
         for (LocalGiftSpec g : wearable) {
             items.add(new ColgramUiKit.ChoiceItem(
@@ -1068,17 +1703,14 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                     g.backdropName + " · " + g.modelName,
                     R.drawable.menu_gift,
                     0xFF000000 | g.centerRgb,
-                    cur.emojiStatusCollectibleGiftId == g.localId,
+                    curWorn != null && curWorn.localId == g.localId,
                     false,
                     null));
         }
         ColgramUiKit.showChoiceSheet(act, getResourceProvider(), R.drawable.menu_gift,
-                "Надеть коллекционный подарок", "Установит стикер подарка и фон как локальный статус", items, idx -> {
+                "Надеть коллекционный подарок", "Установит фон, узор и стикер подарка в шапке профиля", items, idx -> {
                     LocalGiftSpec picked = wearable.get(idx);
-                    CosmeticsSpec c = ColgramLocalProfileStore.getCosmetics(currentAccount);
-                    c.emojiStatusCollectibleGiftId = picked.localId;
-                    c.emojiStatusDocId = picked.modelDocId;
-                    ColgramLocalProfileStore.setCosmetics(currentAccount, c);
+                    ColgramLocalProfileStore.setWearAsTheme(currentAccount, picked.localId, true);
                     ensureEnabledIfCosmeticChanged(true);
                     applyAndRefresh();
                 });
@@ -1438,6 +2070,50 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         return card;
     }
 
+    private LinearLayout makeCatalogGridCard(Context ctx, ColgramAeroStyler.Palette pal,
+                                             TLRPC.Document doc, String title, String priceTag, boolean upgradable) {
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(8), dp(10), dp(8), dp(8));
+        card.setBackground(ColgramUiKit.makeRoundedBg(pal.cardSurface, 14f,
+                upgradable ? ColgramUiKit.withAlpha(pal.accentPrimary, 0x55) : pal.borderSubtle, 1f));
+
+        BackupImageView img = new BackupImageView(ctx);
+        img.setAspectFit(true);
+        if (doc != null) {
+            bindDocumentToBackupImageView(img, doc, 50);
+        } else {
+            img.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable("gift", dp(50)));
+        }
+        card.addView(img, LayoutHelper.createLinear(50, 50, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 6));
+
+        TextView titleTv = new TextView(ctx);
+        titleTv.setText(title);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+        titleTv.setTypeface(AndroidUtilities.bold());
+        titleTv.setTextColor(pal.textPrimary);
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        titleTv.setGravity(Gravity.CENTER);
+        card.addView(titleTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView priceTv = new TextView(ctx);
+        priceTv.setText(priceTag);
+        priceTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
+        priceTv.setTextColor(upgradable ? pal.accentPrimary : pal.textSecondary);
+        priceTv.setSingleLine(true);
+        priceTv.setEllipsize(TextUtils.TruncateAt.END);
+        priceTv.setGravity(Gravity.CENTER);
+        card.addView(priceTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+        return card;
+    }
+
+    private static String formatDateShort(int dateSec) {
+        long ms = (dateSec > 0 ? dateSec : (System.currentTimeMillis() / 1000L)) * 1000L;
+        return new SimpleDateFormat("dd.MM.yyyy", Locale.US).format(new Date(ms));
+    }
+
     private static LinearLayout makeBackdropSwatch(Context ctx, ColgramAeroStyler.Palette pal,
                                                    int centerRgb, int edgeRgb, String label, boolean selected) {
         LinearLayout wrap = new LinearLayout(ctx);
@@ -1709,6 +2385,12 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         icon.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(g.fallbackRawKey, dp(22)));
                     }
                     orb.addView(icon, LayoutHelper.createFrame(22, 22, Gravity.CENTER));
+                    orb.setOnClickListener(v -> {
+                        TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, g);
+                        if (built != null) {
+                            ColgramLocalProfileHelper.openLocalGiftSheet(ColgramLocalProfileActivity.this, currentAccount, built);
+                        }
+                    });
                     if (ColgramMenuChrome.canRunRichMotion(getContext())) {
                         orb.setScaleX(0.92f);
                         orb.setScaleY(0.92f);
@@ -1728,7 +2410,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
     }
 
     // -------------------------------------------------------------------------
-    // Local Gift Row Cell (Pin, Up, Down, Delete + Tap to Edit)
+    // Local Gift Row Cell (Preview 1:1, Pin, Wear/Actions Menu + Tap to Edit)
     // -------------------------------------------------------------------------
 
     private final class LocalGiftRowCell extends LinearLayout {
@@ -1736,10 +2418,9 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         private final BackupImageView iconView;
         private final TextView titleView;
         private final TextView subtitleView;
+        private final ImageView previewBtn;
         private final ImageView pinBtn;
-        private final ImageView upBtn;
-        private final ImageView downBtn;
-        private final ImageView delBtn;
+        private final ImageView moreBtn;
 
         LocalGiftRowCell(Context context) {
             super(context);
@@ -1748,11 +2429,11 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             setPadding(dp(14), dp(10), dp(10), dp(10));
 
             iconWrap = new FrameLayout(context);
-            addView(iconWrap, LayoutHelper.createLinear(44, 44, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
+            addView(iconWrap, LayoutHelper.createLinear(46, 46, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
 
             iconView = new BackupImageView(context);
             iconView.setAspectFit(true);
-            iconWrap.addView(iconView, LayoutHelper.createFrame(32, 32, Gravity.CENTER));
+            iconWrap.addView(iconView, LayoutHelper.createFrame(34, 34, Gravity.CENTER));
 
             LinearLayout texts = new LinearLayout(context);
             texts.setOrientation(VERTICAL);
@@ -1771,15 +2452,13 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             subtitleView.setEllipsize(TextUtils.TruncateAt.END);
             texts.addView(subtitleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
+            previewBtn = makeActionIcon(context, R.drawable.msg_view_file);
             pinBtn = makeActionIcon(context, R.drawable.msg_pin);
-            upBtn = makeActionIcon(context, R.drawable.msg_go_up);
-            downBtn = makeActionIcon(context, R.drawable.msg_go_down);
-            delBtn = makeActionIcon(context, R.drawable.msg_delete);
+            moreBtn = makeActionIcon(context, R.drawable.ic_ab_other);
 
-            addView(pinBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 2, 0, 2, 0));
-            addView(upBtn, LayoutHelper.createLinear(30, 32, Gravity.CENTER_VERTICAL, 1, 0, 1, 0));
-            addView(downBtn, LayoutHelper.createLinear(30, 32, Gravity.CENTER_VERTICAL, 1, 0, 1, 0));
-            addView(delBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 2, 0, 0, 0));
+            addView(previewBtn, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 2, 0, 2, 0));
+            addView(pinBtn, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 2, 0, 2, 0));
+            addView(moreBtn, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 2, 0, 0, 0));
         }
 
         private ImageView makeActionIcon(Context ctx, int res) {
@@ -1790,29 +2469,50 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             return iv;
         }
 
-        void bind(final LocalGiftSpec spec, int index, int total) {
+        void bind(final LocalGiftSpec spec, final int index, final int total) {
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
             setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
 
             GradientDrawable bg = new GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
-                    new int[]{0xFF000000 | spec.centerRgb, 0xFF000000 | spec.edgeRgb});
-            bg.setCornerRadius(dp(11));
+                    spec.isUnique
+                            ? new int[]{0xFF000000 | spec.centerRgb, 0xFF000000 | spec.edgeRgb}
+                            : new int[]{pal.cardElevated, pal.cardSurface});
+            bg.setCornerRadius(dp(12));
+            if (!spec.isUnique) {
+                bg.setStroke(dp(1), pal.borderSubtle);
+            }
             iconWrap.setBackground(bg);
 
             TLRPC.Document doc = ColgramLocalProfileHelper.resolveGiftDocument(currentAccount, spec);
             if (doc != null) {
-                bindDocumentToBackupImageView(iconView, doc, 32);
+                bindDocumentToBackupImageView(iconView, doc, 34);
             } else {
-                iconView.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(spec.fallbackRawKey, dp(32)));
+                iconView.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(spec.fallbackRawKey, dp(34)));
             }
 
             titleView.setTextColor(pal.textPrimary);
             subtitleView.setTextColor(pal.textSecondary);
             String t = TextUtils.isEmpty(spec.title) ? "Подарок" : spec.title;
             titleView.setText(spec.isUnique ? (t + " #" + spec.num) : t);
-            String sub = (spec.pinnedToTop ? "Закреплён · " : "") + spec.backdropName + " · " + formatRarityLabel(spec);
-            subtitleView.setText(sub);
+            StringBuilder sub = new StringBuilder();
+            if (spec.wearAsTheme) sub.append("Шапка · ");
+            if (spec.pinnedToTop) sub.append("Закреплён · ");
+            if (spec.hiddenOnProfile) sub.append("Скрыт · ");
+            if (spec.isUnique) {
+                sub.append(spec.backdropName).append(" · ").append(formatRarityLabel(spec));
+            } else {
+                sub.append("★ ").append(Math.max(1L, spec.starsCost)).append(spec.limited ? " · Лимитированный" : " · Обычный");
+            }
+            subtitleView.setText(sub.toString());
+
+            previewBtn.setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
+            previewBtn.setOnClickListener(v -> {
+                TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, spec);
+                if (built != null) {
+                    ColgramLocalProfileHelper.openLocalGiftSheet(ColgramLocalProfileActivity.this, currentAccount, built);
+                }
+            });
 
             pinBtn.setImageResource(spec.pinnedToTop ? R.drawable.msg_unpin : R.drawable.msg_pin);
             pinBtn.setColorFilter(spec.pinnedToTop ? pal.accentPrimary : pal.textSecondary, PorterDuff.Mode.SRC_IN);
@@ -1821,37 +2521,8 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 applyAndRefresh();
             });
 
-            boolean canUp = index > 0;
-            boolean canDown = index < total - 1;
-            upBtn.setAlpha(canUp ? 1f : 0.32f);
-            upBtn.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
-            upBtn.setOnClickListener(v -> {
-                if (canUp && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, -1)) {
-                    applyAndRefresh();
-                }
-            });
-
-            downBtn.setAlpha(canDown ? 1f : 0.32f);
-            downBtn.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
-            downBtn.setOnClickListener(v -> {
-                if (canDown && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, +1)) {
-                    applyAndRefresh();
-                }
-            });
-
-            delBtn.setColorFilter(pal.semanticCrimson, PorterDuff.Mode.SRC_IN);
-            delBtn.setOnClickListener(v -> {
-                Activity act = getParentActivity();
-                if (act == null || act.isFinishing()) return;
-                ColgramUiKit.showConfirmSheet(act, getResourceProvider(), R.drawable.msg_delete,
-                        "Удалить локальный подарок?",
-                        "Удалить «" + t + "» из вашего локального профиля?",
-                        "Удалить", true,
-                        () -> {
-                            ColgramLocalProfileStore.removeGift(currentAccount, spec.localId);
-                            applyAndRefresh();
-                        }, "Отмена", null);
-            });
+            moreBtn.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
+            moreBtn.setOnClickListener(v -> showGiftItemActionsSheet(spec, index, total));
         }
     }
 
@@ -1981,10 +2652,25 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                     ColgramMenuChrome.applyDetailIcon(d, "Открыть мой профиль",
                             "Посмотреть шапку, плавающие подарки и вкладку «Подарки»",
                             R.drawable.msg_openprofile, ColgramMenuChrome.COLOR_EMERALD, false);
+                } else if (position == catalogQuickAddRow) {
+                    int catSize = collectLiveCatalogGifts().size();
+                    String catSub = catSize > 0
+                            ? ("Все " + catSize + " реальных подарков Telegram · добавить как обычный или NFT в 1 тап")
+                            : "Открыть живой каталог подарков Telegram";
+                    ColgramMenuChrome.applyDetailIcon(d, "Каталог подарков Telegram (Живой)",
+                            catSub, R.drawable.menu_stars_gift, ColgramMenuChrome.COLOR_AMBER, true);
                 } else if (position == addGiftRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "+ Добавить подарок",
-                            "Каталог Telegram, коллекционные модели или 12 офлайн-анимаций",
-                            R.drawable.msg_add, ColgramMenuChrome.COLOR_AMBER, !cachedGifts.isEmpty());
+                    ColgramMenuChrome.applyDetailIcon(d, "Коллекционные NFT-подарки (Конструктор)",
+                            "Пресеты, 3D-модели апгрейда, 24 палитры Telegram + HEX, #номер, редкость и тема шапки",
+                            R.drawable.msg_add, ColgramMenuChrome.COLOR_VIOLET, true);
+                } else if (position == stickerGiftRow) {
+                    ColgramMenuChrome.applyDetailIcon(d, "Любой стикер / премиум-эмодзи как подарок",
+                            "Выберите любой анимированный TGS/WebM стикер из ваших наборов или TG Premium эмодзи",
+                            R.drawable.msg_emoji_stickers, ColgramMenuChrome.COLOR_CYAN, !cachedGifts.isEmpty());
+                } else if (position == clearAllGiftsRow) {
+                    ColgramMenuChrome.applyDetailIcon(d, "Очистить все локальные подарки",
+                            "Удалить все " + cachedGifts.size() + " подарков (остальные настройки профиля останутся)",
+                            R.drawable.msg_delete, ColgramMenuChrome.COLOR_CRIMSON, false);
                 } else if (position == verifiedModeRow) {
                     String val;
                     if (ColgramLocalProfileStore.VERIFIED_OFFICIAL.equals(cos.verifiedMode)) {

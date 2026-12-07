@@ -8,6 +8,10 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Passive local tracker for real observed user activity timestamps when a peer hides their
@@ -25,17 +29,26 @@ public final class ColgramObservedPresenceStore {
     public static final int MAX_ENTRIES = 2000;
     public static final int MAX_FUTURE_SKEW_SEC = 120;
     public static final int JUST_NOW_WINDOW_SEC = 90;
-    private static final long PERSIST_DEBOUNCE_MS = 3_000L;
+    public static final int RELATIVE_MINUTES_WINDOW_SEC = 3600;
+    public static final long PERSIST_DEBOUNCE_MS = 30_000L;
 
     private static final Object STORE_LOCK = new Object();
     private static final ConcurrentHashMap<Long, Integer> FAST_CACHE = new ConcurrentHashMap<>();
     private static final LinkedHashMap<Long, Integer> LRU_ORDER =
             new LinkedHashMap<>(256, 0.75f, true);
+    private static final ScheduledExecutorService PERSIST_EXECUTOR =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "colgram-presence-persist");
+                t.setDaemon(true);
+                return t;
+            });
 
     private static volatile boolean loadedFromPrefs = false;
     private static volatile SharedPreferences testPrefsOverride = null;
     private static long lastPersistElapsedMs = 0L;
     private static boolean dirtyPendingPersist = false;
+    private static ScheduledFuture<?> pendingPersistFuture = null;
+    private static volatile Context pendingPersistContext = null;
 
     private ColgramObservedPresenceStore() {}
 
@@ -59,23 +72,30 @@ public final class ColgramObservedPresenceStore {
      * {@link #MAX_FUTURE_SKEW_SEC} seconds ahead of {@code nowSec}.
      */
     public static void recordObservedActivity(Context ctx, long userId, int unixSec, int nowSec) {
+        recordObservedActivityIfNewer(ctx, userId, unixSec, nowSec);
+    }
+
+    /**
+     * Records a real observed activity timestamp (monotonic max) and returns {@code true}
+     * iff the user's stored timestamp strictly advanced (useful for triggering UI status refresh).
+     */
+    public static boolean recordObservedActivityIfNewer(Context ctx, long userId, int unixSec, int nowSec) {
         if (userId <= 0L || unixSec <= 0) {
-            return;
+            return false;
         }
         if (nowSec > 0 && unixSec > nowSec + MAX_FUTURE_SKEW_SEC) {
-            return;
+            return false;
         }
         ensureLoaded(ctx);
         Integer curFast = FAST_CACHE.get(userId);
         if (curFast != null && curFast >= unixSec) {
-            return;
+            return false;
         }
-        String snapshotToPersist = null;
         synchronized (STORE_LOCK) {
             Integer existing = LRU_ORDER.get(userId);
             if (existing != null && existing >= unixSec) {
                 FAST_CACHE.put(userId, existing);
-                return;
+                return false;
             }
             LRU_ORDER.put(userId, unixSec);
             FAST_CACHE.put(userId, unixSec);
@@ -89,17 +109,44 @@ public final class ColgramObservedPresenceStore {
                 FAST_CACHE.remove(eldest.getKey());
             }
             dirtyPendingPersist = true;
-            if (ctx != null || testPrefsOverride != null) {
+            if (ctx != null) {
+                Context app = ctx.getApplicationContext();
+                pendingPersistContext = app != null ? app : ctx;
+            }
+            if ((pendingPersistContext != null || testPrefsOverride != null)
+                    && (pendingPersistFuture == null || pendingPersistFuture.isDone())) {
                 long nowMs = System.currentTimeMillis();
-                if (lastPersistElapsedMs == 0L || (nowMs - lastPersistElapsedMs) >= PERSIST_DEBOUNCE_MS) {
-                    lastPersistElapsedMs = nowMs;
-                    dirtyPendingPersist = false;
-                    snapshotToPersist = encodeLocked();
+                long delayMs = lastPersistElapsedMs == 0L
+                        ? PERSIST_DEBOUNCE_MS
+                        : Math.max(0L, PERSIST_DEBOUNCE_MS - (nowMs - lastPersistElapsedMs));
+                try {
+                    pendingPersistFuture = PERSIST_EXECUTOR.schedule(
+                            ColgramObservedPresenceStore::runBackgroundPersist,
+                            delayMs,
+                            TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                    pendingPersistFuture = null;
                 }
             }
         }
-        if (snapshotToPersist != null) {
-            writeSnapshotSafe(ctx, snapshotToPersist);
+        return true;
+    }
+
+    private static void runBackgroundPersist() {
+        String snapshot = null;
+        Context targetCtx;
+        synchronized (STORE_LOCK) {
+            pendingPersistFuture = null;
+            targetCtx = pendingPersistContext;
+            if (!dirtyPendingPersist || (targetCtx == null && testPrefsOverride == null)) {
+                return;
+            }
+            dirtyPendingPersist = false;
+            lastPersistElapsedMs = System.currentTimeMillis();
+            snapshot = encodeLocked();
+        }
+        if (snapshot != null) {
+            writeSnapshotSafe(targetCtx, snapshot);
         }
     }
 
@@ -116,6 +163,35 @@ public final class ColgramObservedPresenceStore {
         }
         Integer sec = FAST_CACHE.get(userId);
         return sec != null ? sec : 0;
+    }
+
+    /**
+     * Formats exact relative minutes ({@code "был(а) N мин назад"} / {@code "last seen N min ago"})
+     * when {@code observedSec} is between {@link #JUST_NOW_WINDOW_SEC} and
+     * {@link #RELATIVE_MINUTES_WINDOW_SEC} (1 hour) ago; otherwise returns {@code formattedOnlineDate}
+     * (clock time such as {@code "был(а) сегодня в 21:40"} / {@code "был(а) вчера в 18:15"}).
+     */
+    public static String formatRelativeMinutesOrDate(
+            int observedSec,
+            int nowSec,
+            String formattedOnlineDate,
+            boolean russian) {
+        if (observedSec <= 0) {
+            return null;
+        }
+        if (nowSec > 0) {
+            int diffSec = nowSec - observedSec;
+            if (diffSec < JUST_NOW_WINDOW_SEC) {
+                return null;
+            }
+            if (diffSec < RELATIVE_MINUTES_WINDOW_SEC) {
+                int mins = Math.max(1, diffSec / 60);
+                return russian
+                        ? ("был(а) " + mins + " мин назад")
+                        : ("last seen " + mins + " min ago");
+            }
+        }
+        return formattedOnlineDate;
     }
 
     /**
@@ -155,12 +231,17 @@ public final class ColgramObservedPresenceStore {
 
     /** Flushes any debounced in-memory updates immediately to SharedPreferences. */
     public static void flushNow(Context ctx) {
-        if (ctx == null && testPrefsOverride == null) {
+        Context targetCtx = ctx != null ? ctx : pendingPersistContext;
+        if (targetCtx == null && testPrefsOverride == null) {
             return;
         }
-        ensureLoaded(ctx);
+        ensureLoaded(targetCtx);
         String snapshot = null;
         synchronized (STORE_LOCK) {
+            if (pendingPersistFuture != null) {
+                pendingPersistFuture.cancel(false);
+                pendingPersistFuture = null;
+            }
             if (dirtyPendingPersist) {
                 dirtyPendingPersist = false;
                 lastPersistElapsedMs = System.currentTimeMillis();
@@ -168,7 +249,7 @@ public final class ColgramObservedPresenceStore {
             }
         }
         if (snapshot != null) {
-            writeSnapshotSafe(ctx, snapshot);
+            writeSnapshotSafe(targetCtx, snapshot);
         }
     }
 
@@ -185,6 +266,11 @@ public final class ColgramObservedPresenceStore {
 
     public static void resetForTest() {
         synchronized (STORE_LOCK) {
+            if (pendingPersistFuture != null) {
+                pendingPersistFuture.cancel(false);
+                pendingPersistFuture = null;
+            }
+            pendingPersistContext = null;
             LRU_ORDER.clear();
             FAST_CACHE.clear();
             loadedFromPrefs = false;

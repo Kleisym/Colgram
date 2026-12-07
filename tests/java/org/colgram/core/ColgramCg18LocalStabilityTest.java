@@ -433,12 +433,12 @@ public final class ColgramCg18LocalStabilityTest {
             Method usableM = poolCls.getDeclaredMethod("isPrewarmUsable", entryCls, long.class);
             usableM.setAccessible(true);
 
-            long now = 100_000L;
+            long now = 200_000L;
             Object fresh = entryCtor.newInstance(dummy, now - 10_000L, gen, false, 2);
-            Object staleCell = entryCtor.newInstance(dummy, now - 30_000L, gen, false, 2);
+            Object staleCell = entryCtor.newInstance(dummy, now - 95_000L, gen, false, 2);
             check((Boolean) usableM.invoke(pool, fresh, now), "10s prewarmed WSS usable on cellular");
             check(!(Boolean) usableM.invoke(pool, staleCell, now),
-                    "30s prewarmed WSS expired on cellular (>25s CGNAT cap)");
+                    "95s prewarmed WSS expired on cellular (>90s CG30 CELLULAR_PREWARM_TTL_MS)");
             dummy.close();
         } finally {
             ColgramTelegramWsBridge.setCellularNetwork(false);

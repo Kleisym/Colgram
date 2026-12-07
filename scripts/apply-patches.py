@@ -2996,7 +2996,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java", "ColgramAntiReactionsHelper.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -8369,6 +8369,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramLocalProfileActivity.java",
         "ColgramFakeChatListActivity.java",
         "ColgramFakeChatActivity.java",
+        "ColgramAntiReactionsHelper.java",
     ):
         if not koliti_enabled and name in koliti_stubbed_ui:
             continue
@@ -14425,7 +14426,7 @@ _PRE_BYPASS_BG_SPECS = [
     (
         'TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java',
         'FileLoaderPriorityQueue.java perf #2',
-        ('type == TYPE_LARGE ? 3 : 6', 'type == TYPE_LARGE ? 3 : 12', 'type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16)'),
+        ('type == TYPE_LARGE ? 3 : 6', 'type == TYPE_LARGE ? 3 : 12', 'type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16)', 'colgramWifiQueue'),
         (
             '        boolean pauseAllNextOperations = false;\n'
             '        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;\n'
@@ -14559,6 +14560,10 @@ _SUPERSEDED_PERF_MARKERS = {
     "Theme.java perf #26": "private static long colgramGetColorInternalPacked(int key, boolean ignoreAnimation)",
     "Theme.java perf #29": "currentColors.put(key, color);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
     "FileLoaderPriorityQueue.java perf #1": "PRIORITY_VALUE_NORMAL_UP",
+    "DialogsAdapter.java perf #6": "// Colgram CG30: filter pinned moveDialogs",
+    "ImageLoader.java perf #16": "int colgramHttpTaskCap =",
+    "ImageLoader.java perf #17": "int colgramArtworkTaskCap =",
+    "ImageLoader.java perf #18": "int colgramHttpFileTaskCap =",
 }
 
 _SUPERSEDED_NETWORK_MARKERS = {
@@ -14606,7 +14611,8 @@ _SUPERSEDED_ATTACH_SPOOF_MARKERS = {
         "        try {\n"
         "            org.colgram.core.ColgramConfig.init(applicationContext != null ? applicationContext : this);\n"
         "        } catch (Throwable ignored) {}\n\n"
-        "        // AndroidUtilities must be initialized before FileLog"
+        "        // AndroidUtilities must be initialized before FileLog",
+        "ColgramNotificationPrefs.init(",
     ),
     "ChatAttachAlert.java SAF audio pick null fmessages crash & dismiss fix": "colgram-nonblocking-audio",
     "ChatAttachAlert.java SAF files pick null fmessages crash & dismiss fix": "colgram-nonblocking-doc",
@@ -19198,6 +19204,9 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
 
 
 _SUPERSEDED_CG24_THEME_MARKERS = {
+    "Theme.java CG24 #1 paint cache themeRev/shader invalidation fields": (
+        "colgramProviderColorCache"
+    ),
     "Theme.java CG24 #5 skip dark-foreground rewrite on Cyber scrims and unify customSurface polarity in getColor/getCurrentColor": (
         "boolean effectiveDark = customSurf != 0"
     ),
@@ -20371,6 +20380,16 @@ def main():
     inject_cg28_fake_chat_patches(target_repo, patch_file, _patch_file_eol)
     from cg29_fixes_patches import apply_cg29_fixes_patches as inject_cg29_fixes_patches
     inject_cg29_fixes_patches(target_repo, _patch_file_eol)
+    from cg30_archive_pin_patches import apply_cg30_archive_pin_patches as inject_cg30_archive_pin_patches
+    inject_cg30_archive_pin_patches(target_repo, _patch_file_eol)
+    from cg30_perf_battery_patches import apply_cg30_perf_battery_patches as inject_cg30_perf_battery_patches
+    inject_cg30_perf_battery_patches(target_repo, _patch_file_eol)
+    from cg30_account_notifications_patches import apply_cg30_account_notifications_patches as inject_cg30_account_notifications_patches
+    inject_cg30_account_notifications_patches(target_repo, _patch_file_eol)
+    from cg30_anti_reactions_patches import apply_cg30_anti_reactions_patches as inject_cg30_anti_reactions_patches
+    inject_cg30_anti_reactions_patches(target_repo, _patch_file_eol)
+    from cg30_presence_antiping_patches import apply_cg30_presence_antiping_patches as inject_cg30_presence_antiping_patches
+    inject_cg30_presence_antiping_patches(target_repo, _patch_file_eol)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

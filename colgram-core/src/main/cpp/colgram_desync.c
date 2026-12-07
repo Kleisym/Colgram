@@ -274,7 +274,7 @@ static jboolean is_fd_tcp_stalled(int fd) {
         const socklen_t need_len = (socklen_t)(offsetof(struct tcp_info, tcpi_unacked)
                 + sizeof(ti.tcpi_unacked));
         if (ilen >= need_len && ti.tcpi_unacked > 0
-                && (ti.tcpi_retransmits >= 6 || ti.tcpi_backoff >= 4)) {
+                && ((ti.tcpi_retransmits >= 6 && ti.tcpi_backoff >= 6) || ti.tcpi_retransmits >= 7)) {
             return JNI_TRUE;
         }
     }
@@ -331,11 +331,15 @@ static int wait_pollout_slices(DesyncConn *conn, int total_ms) {
 
 /*
  * Wait until the Linux TCP stack has actually pushed at least one unacked segment onto the
- * NIC / LTE baseband (tcpi_unacked >= min_unacked), polling every 250us for minimal RTT
- * overhead, then allow a tight DMA/radio flush window (2500us cellular / 500us Wi-Fi).
+ * NIC / LTE baseband (tcpi_unacked >= min_unacked), polling with progressive backoff
+ * (500us -> 1ms -> 2ms, max 10 polls) to avoid syscall/CPU burn, then allow a tight
+ * DMA/radio flush window (2500us cellular / 500us Wi-Fi).
  */
 static void wait_tx_pushed(DesyncConn *conn, uint32_t min_unacked, int cellular) {
-    int max_polls = cellular ? 60 : 20;
+    static const useconds_t poll_delays_us[10] = {
+        500u, 500u, 1000u, 1000u, 1000u, 2000u, 2000u, 2000u, 2000u, 2000u
+    };
+    int max_polls = cellular ? 10 : 6;
     for (int i = 0; i < max_polls; i++) {
         if (atomic_load_explicit(&conn->closed, memory_order_acquire)) return;
         struct tcp_info ti;
@@ -346,7 +350,7 @@ static void wait_tx_pushed(DesyncConn *conn, uint32_t min_unacked, int cellular)
         } else {
             break;
         }
-        usleep(250);
+        usleep(poll_delays_us[i]);
     }
     usleep(cellular ? 2500 : 500);
 }
@@ -836,25 +840,25 @@ Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass claz
     }
 #ifdef TCP_KEEPIDLE
     {
-        int keepidle = 30;
+        int keepidle = 45;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
     }
 #endif
 #ifdef TCP_KEEPINTVL
     {
-        int keepintvl = 5;
+        int keepintvl = 10;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
     }
 #endif
 #ifdef TCP_KEEPCNT
     {
-        int keepcnt = 3;
+        int keepcnt = 4;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
     }
 #endif
 #ifdef TCP_USER_TIMEOUT
     {
-        int user_timeout = 15000;
+        int user_timeout = 35000;
         setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
     }
 #endif
