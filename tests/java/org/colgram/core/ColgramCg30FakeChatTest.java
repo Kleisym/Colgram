@@ -177,7 +177,7 @@ public final class ColgramCg30FakeChatTest {
     }
 
     private static void testSchemaMigrationSql() {
-        checkEq(2, ColgramFakeChatStore.DB_VERSION, "DB_VERSION bumped to 2");
+        checkEq(3, ColgramFakeChatStore.DB_VERSION, "DB_VERSION bumped to 3");
 
         // Simulating a v1 database with only original 13 columns
         Set<String> v1Cols = new HashSet<>(Arrays.asList(
@@ -186,17 +186,50 @@ public final class ColgramCg30FakeChatTest {
                 "draft_text", "updated_at"
         ));
         List<String> alters = ColgramFakeChatStore.getSchemaUpgradeStatements(v1Cols);
-        checkEq(10, alters.size(), "v1 -> v2 emits exactly 10 ALTER TABLE statements");
+        checkEq(13, alters.size(), "v1 -> v3 emits exactly 13 ALTER TABLE statements");
 
-        // Applying all columns -> 0 ALTER TABLE statements (strictly idempotent!)
-        Set<String> v2Cols = new HashSet<>(v1Cols);
-        v2Cols.addAll(Arrays.asList(
+        // Applying all v3 thread columns -> 0 ALTER TABLE statements (strictly idempotent!)
+        Set<String> v3Cols = new HashSet<>(v1Cols);
+        v3Cols.addAll(Arrays.asList(
                 "custom_bio", "custom_phone", "pinned_msg_id", "muted",
                 "pinned_in_list", "unread_count", "profile_customized",
-                "custom_birthday", "custom_channel", "badge_type"
+                "custom_birthday", "custom_channel", "badge_type",
+                "peer_type", "real_dialog_id", "member_count"
         ));
-        checkEq(0, ColgramFakeChatStore.getSchemaUpgradeStatements(v2Cols).size(),
-                "v2 schema requires 0 ALTER TABLE statements");
+        checkEq(0, ColgramFakeChatStore.getSchemaUpgradeStatements(v3Cols).size(),
+                "v3 thread schema requires 0 ALTER TABLE statements");
+
+        // Simulating v2 fake_messages without v3 group/channel columns
+        Set<String> v2MsgCols = new HashSet<>(Arrays.asList("id", "thread_id", "text", "date_sec"));
+        checkEq(3, ColgramFakeChatStore.getMessageSchemaUpgradeStatements(v2MsgCols).size(),
+                "v2 -> v3 fake_messages emits exactly 3 ALTER TABLE statements");
+        v2MsgCols.addAll(Arrays.asList("sender_user_id", "sender_name", "views_count"));
+        checkEq(0, ColgramFakeChatStore.getMessageSchemaUpgradeStatements(v2MsgCols).size(),
+                "v3 fake_messages schema requires 0 ALTER TABLE statements");
+
+        // Group / Channel dialog routing helpers
+        ColgramFakeChatStore.FakeThread grp = new ColgramFakeChatStore.FakeThread();
+        grp.peerType = ColgramFakeChatStore.PEER_TYPE_GROUP;
+        grp.realDialogId = -100123456L;
+        grp.memberCount = 85;
+        check(grp.isGroup() && grp.isChatDialog() && !grp.isChannel(), "group flags");
+        checkEq(100123456L, grp.resolveRealChatId(), "resolveRealChatId for negative dialog");
+
+        ColgramFakeChatStore.FakeThread ch = new ColgramFakeChatStore.FakeThread();
+        ch.peerType = ColgramFakeChatStore.PEER_TYPE_CHANNEL;
+        ch.realDialogId = -100999888L;
+        check(ch.isChannel() && ch.isChatDialog() && !ch.isGroup(), "channel flags");
+
+        // CG32 DPI bypass cold-start acceleration contracts
+        checkEq(1800, ColgramDpiBypass.L3_CELLULAR_SYN_PROBE_TIMEOUT_MS,
+                "cellular SYN probe timeout raised to 1800ms to prevent 4G/4.5G RRC false positives");
+        long nowWall = 1_700_000_000_000L;
+        ColgramDpiBypass.setCellularStrictL3HintAtForTest(nowWall - 10_000L);
+        check(ColgramDpiBypass.hasRecentPersistedStrictL3HintAt(nowWall), "recent L3 hint active within 2h");
+        check(!ColgramDpiBypass.hasRecentPersistedStrictL3HintAt(nowWall + ColgramDpiBypass.L3_PERSISTED_HINT_TTL_MS + 1L),
+                "stale L3 hint expires after 2h");
+        ColgramDpiBypass.onDirectLayer1Success();
+        check(!ColgramDpiBypass.hasRecentPersistedStrictL3HintAt(nowWall), "direct Layer-1 success clears L3 hint");
     }
 
     private static void testBackupJsonExportAndParseRoundTrip() {
@@ -277,11 +310,11 @@ public final class ColgramCg30FakeChatTest {
         msgs.add(m4);
 
         String json = ColgramFakeChatStore.exportThreadToJson(t, msgs);
-        check(json.startsWith("{\"schema\":2,"), "export JSON starts with schema 2");
+        check(json.startsWith("{\"schema\":3,"), "export JSON starts with schema 3");
 
         ColgramFakeChatStore.ThreadBackupBundle restored = ColgramFakeChatStore.parseThreadBackupJson(json);
         check(restored != null && restored.thread != null, "backup JSON parsed cleanly");
-        checkEq(2, restored.schemaVersion, "schemaVersion round-trip");
+        checkEq(3, restored.schemaVersion, "schemaVersion round-trip");
         checkEq("Павел Дуров", restored.thread.customName, "thread name round-trip");
         checkEq("durov", restored.thread.customUsername, "thread username round-trip");
         checkEq("Founder of Telegram\nLine 2 \"quoted\"", restored.thread.customBio, "thread bio round-trip");

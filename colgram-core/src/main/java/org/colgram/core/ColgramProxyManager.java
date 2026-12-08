@@ -685,6 +685,21 @@ public class ColgramProxyManager {
             }
             try { ColgramDohResolver.prefetchCriticalHosts(); } catch (Throwable ignored) {}
             try { ColgramTelegramWsBridge.warmUp(); } catch (Throwable ignored) {}
+            // Cold-start cellular acceleration: warm remembered relays & L3 probe in parallel with Layer-1
+            // at t=0ms (without waiting for the 8s heavy catalog sweep grace window).
+            try {
+                if (ColgramDpiBypass.isCellularNetwork()
+                        && !ColgramConfig.isWarpEnabled()
+                        && !isBackgroundCellularCatalogSuppressed()) {
+                    if (!ColgramDpiBypass.isWsPreferredForCurrentTransport()) {
+                        ColgramDpiBypass.triggerL3WhitelistProbeAsync();
+                    }
+                    if (ColgramDpiBypass.hasRecentPersistedStrictL3Hint()) {
+                        initVerifiedPool();
+                        fastProbeRememberedRelaysFirst();
+                    }
+                }
+            } catch (Throwable ignored) {}
             try {
                 if (startupSavedProxy == null) {
                     startupSavedProxy = loadStartupSavedProxy(appContext);
@@ -9301,9 +9316,54 @@ public static void reportProxyFailure() {
         }
     }
 
+    /** Lightweight parallel probe of ONLY remembered proven relays (runs at t=0ms when L3 hint is warm). */
+    private static void fastProbeRememberedRelaysFirst() {
+        final int maxRemembered = 6;
+        final List<ColgramProxyChain.Relay> relaySnap;
+        synchronized (relayPool) {
+            relaySnap = new ArrayList<>(relayPool);
+        }
+        int probedRelays = 0;
+        for (final ColgramProxyChain.Relay relay : relaySnap) {
+            if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
+            if (++probedRelays > maxRemembered) break;
+            l3RelayProbers.execute(() -> {
+                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                relay.rttMs = rtt;
+                relay.dead = rtt < 0;
+                if (rtt >= 0) {
+                    onL3RelayVerifiedLive(relay, false);
+                } else {
+                    markRelayDead(relay.host, relay.port);
+                }
+            });
+        }
+    }
+
     /** Fast parallel TCP+SOCKS5 probe of cached/remembered relays when L3 blocking is detected. */
     private static void fastProbeCachedRelaysForL3() {
         final int maxTargets = ColgramDpiBypass.isCellularNetwork() ? 12 : 20;
+        // Probe remembered proven relays FIRST before arbitrary catalog entries so known-good
+        // mobile relays wake in ~150-400ms instead of waiting behind slow catalog entries.
+        final List<ColgramProxyChain.Relay> relaySnap;
+        synchronized (relayPool) {
+            relaySnap = new ArrayList<>(relayPool);
+        }
+        int probedRelays = 0;
+        for (final ColgramProxyChain.Relay relay : relaySnap) {
+            if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
+            if (++probedRelays > maxTargets) break;
+            l3RelayProbers.execute(() -> {
+                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                relay.rttMs = rtt;
+                relay.dead = rtt < 0;
+                if (rtt >= 0) {
+                    onL3RelayVerifiedLive(relay, false);
+                } else {
+                    markRelayDead(relay.host, relay.port);
+                }
+            });
+        }
         final List<ProxyItem> socksTargets = new ArrayList<>();
         synchronized (verifiedPool) {
             for (ProxyItem p : verifiedPool) {
@@ -9337,25 +9397,6 @@ public static void reportProxyFailure() {
                     if (live != null) {
                         onL3RelayVerifiedLive(live, false);
                     }
-                }
-            });
-        }
-        final List<ColgramProxyChain.Relay> relaySnap;
-        synchronized (relayPool) {
-            relaySnap = new ArrayList<>(relayPool);
-        }
-        int probedRelays = 0;
-        for (final ColgramProxyChain.Relay relay : relaySnap) {
-            if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
-            if (++probedRelays > maxTargets) break;
-            l3RelayProbers.execute(() -> {
-                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
-                relay.rttMs = rtt;
-                relay.dead = rtt < 0;
-                if (rtt >= 0) {
-                    onL3RelayVerifiedLive(relay, false);
-                } else {
-                    markRelayDead(relay.host, relay.port);
                 }
             });
         }

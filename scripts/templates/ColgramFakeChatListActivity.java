@@ -30,6 +30,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramFakeChatStore;
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLocation;
@@ -85,6 +86,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     private static final int SUB_PICK_USER = 10;
     private static final int SUB_CREATE_CUSTOM = 11;
     private static final int SUB_IMPORT_JSON = 12;
+    private static final int SUB_CREATE_GROUP = 13;
 
     public static final int REQ_PICK_AVATAR = 28501;
 
@@ -100,6 +102,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     private static final int ACT_PICK_TELEGRAM_USER = 101;
     private static final int ACT_CREATE_CUSTOM_CONTACT = 102;
     private static final int ACT_IMPORT_JSON = 103;
+    private static final int ACT_CREATE_CUSTOM_GROUP = 104;
 
     private static final int CHK_STEALTH_MODE = 201;
     private static final int CHK_PLAY_SOUNDS = 202;
@@ -221,8 +224,9 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
         ActionBarMenuItem addItem = menu.addItem(MENU_ADD, R.drawable.msg_add);
         addItem.setContentDescription("Новый фейк-чат");
-        addItem.addSubItem(SUB_PICK_USER, R.drawable.msg_contacts, "Выбрать контакт / чат Telegram");
+        addItem.addSubItem(SUB_PICK_USER, R.drawable.msg_contacts, "Перенести из чата / группы / канала");
         addItem.addSubItem(SUB_CREATE_CUSTOM, R.drawable.msg_contact_add, "Создать своего собеседника");
+        addItem.addSubItem(SUB_CREATE_GROUP, R.drawable.msg_groups_create, "Создать группу / канал");
         addItem.addSubItem(SUB_IMPORT_JSON, R.drawable.msg_download, "Импорт чата из JSON");
 
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
@@ -234,6 +238,8 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                     openTelegramUserPicker();
                 } else if (id == SUB_CREATE_CUSTOM) {
                     openCreateCustomSheet();
+                } else if (id == SUB_CREATE_GROUP) {
+                    openCreateCustomGroupOrChannelSheet();
                 } else if (id == SUB_IMPORT_JSON) {
                     openImportJsonSheet();
                 }
@@ -261,6 +267,8 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                     openTelegramUserPicker();
                 } else if (item.id == ACT_CREATE_CUSTOM_CONTACT) {
                     openCreateCustomSheet();
+                } else if (item.id == ACT_CREATE_CUSTOM_GROUP) {
+                    openCreateCustomGroupOrChannelSheet();
                 } else if (item.id == ACT_IMPORT_JSON) {
                     openImportJsonSheet();
                 }
@@ -374,13 +382,17 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             rows.add(new RowItem(TYPE_SHADOW, 0, null, null, 0, 0, false, null));
             rows.add(new RowItem(TYPE_HEADER, 0, "Создать диалог", null, 0, 0, false, null));
             rows.add(new RowItem(TYPE_ACTION, ACT_PICK_TELEGRAM_USER,
-                    "Выбрать контакт / чат Telegram",
-                    "Контакты и поиск",
+                    "Перенести из чата / группы / канала",
+                    "Полностью или часть",
                     R.drawable.msg_contacts, ColgramMenuChrome.COLOR_BLUE, false, null));
             rows.add(new RowItem(TYPE_ACTION, ACT_CREATE_CUSTOM_CONTACT,
                     "Создать своего собеседника",
                     "Имя, фото, статус, профиль",
                     R.drawable.msg_contact_add, ColgramMenuChrome.COLOR_EMERALD, false, null));
+            rows.add(new RowItem(TYPE_ACTION, ACT_CREATE_CUSTOM_GROUP,
+                    "Создать группу или канал",
+                    "Участники, посты, просмотры",
+                    R.drawable.msg_groups_create, ColgramMenuChrome.COLOR_VIOLET, false, null));
             rows.add(new RowItem(TYPE_ACTION, ACT_IMPORT_JSON,
                     "Импортировать чат из JSON",
                     "Резервная копия",
@@ -423,7 +435,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     private void openTelegramUserPicker() {
         Bundle args = new Bundle();
         args.putBoolean("onlySelect", true);
-        args.putInt("dialogsType", DialogsActivity.DIALOGS_TYPE_USERS_ONLY);
+        args.putInt("dialogsType", DialogsActivity.DIALOGS_TYPE_DEFAULT);
         args.putBoolean("allowGlobalSearch", true);
         args.putBoolean("checkCanWrite", false);
         DialogsActivity picker = new DialogsActivity(args);
@@ -442,16 +454,61 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                     return false;
                 }
                 long dialogId = dids.get(0).dialogId;
-                if (dialogId <= 0L) {
-                    ColgramUiKit.showNotice(ColgramFakeChatListActivity.this, R.drawable.msg_info,
-                            "Выберите пользователя Telegram", true);
+                if (dialogId == 0L) {
                     return false;
                 }
-                presentFragment(ColgramFakeChatActivity.openForUser(dialogId), true);
+                fragment.finishFragment();
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (!destroyed) {
+                        ColgramFakeChatActivity.showImportOrOpenSheet(
+                                ColgramFakeChatListActivity.this, currentAccount, dialogId, null);
+                    }
+                }, 120);
                 return true;
             }
         });
         presentFragment(picker);
+    }
+
+    private void openCreateCustomGroupOrChannelSheet() {
+        final Activity act = getParentActivity();
+        if (act == null || act.isFinishing()) return;
+        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Фейк-группа",
+                "Несколько участников с именами и аватарами + полное редактирование",
+                R.drawable.msg_groups_create));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Фейк-канал",
+                "Посты канала с редактируемым счётчиком просмотров и реакциями",
+                R.drawable.msg_channel));
+        ColgramUiKit.showChoiceSheet(act, resourceProvider, R.drawable.msg_groups_create,
+                "Создать группу или канал", null, items, idx -> {
+                    final String peerType = (idx == 1)
+                            ? ColgramFakeChatStore.PEER_TYPE_CHANNEL
+                            : ColgramFakeChatStore.PEER_TYPE_GROUP;
+                    final String titleHint = (idx == 1) ? "Название канала" : "Название группы";
+                    ColgramUiKit.showInputSheet(act, resourceProvider,
+                            idx == 1 ? R.drawable.msg_channel : R.drawable.msg_groups_create,
+                            idx == 1 ? "Новый фейк-канал" : "Новая фейк-группа",
+                            "Введите название (аватар, число участников и описание можно изменить в профиле)",
+                            titleHint, "",
+                            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+                            false, false, true, "Создать",
+                            val -> {
+                                String title = val == null ? "" : val.trim();
+                                if (title.isEmpty()) {
+                                    title = ColgramFakeChatStore.PEER_TYPE_CHANNEL.equals(peerType) ? "Канал" : "Группа";
+                                }
+                                int defMembers = ColgramFakeChatStore.PEER_TYPE_CHANNEL.equals(peerType) ? 1250 : 48;
+                                ColgramFakeChatStore.FakeThread created = ColgramFakeChatStore.createCustomGroupOrChannelThread(
+                                        act, currentAccount, peerType, title, "", "", defMembers, false, "");
+                                if (created != null) {
+                                    reloadThreadsAsync();
+                                    presentFragment(ColgramFakeChatActivity.openThread(created.id));
+                                }
+                            }, null, null);
+                });
     }
 
     private void openCreateCustomSheet() {
@@ -1179,6 +1236,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     private String resolveThreadTitle(ColgramFakeChatStore.FakeThread t) {
         if (t == null) return "Собеседник";
         if (!TextUtils.isEmpty(t.customName)) return t.customName;
+        if (t.isChatDialog() && t.resolveRealChatId() > 0L) {
+            TLRPC.Chat c = MessagesController.getInstance(currentAccount).getChat(t.resolveRealChatId());
+            if (c != null && !TextUtils.isEmpty(c.title)) return c.title;
+        }
         if (t.isRealUser()) {
             TLRPC.User u = MessagesController.getInstance(currentAccount).getUser(t.realUserId);
             if (u != null) {
@@ -1320,18 +1381,23 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             pinIcon.setColorFilter(mutedTint, PorterDuff.Mode.SRC_IN);
             moreBtn.setColorFilter(mutedTint, PorterDuff.Mode.SRC_IN);
 
-            TLRPC.User realUser = t.isRealUser()
+            TLRPC.Chat realChat = (t.isChatDialog() && t.resolveRealChatId() > 0L)
+                    ? MessagesController.getInstance(currentAccount).getChat(t.resolveRealChatId())
+                    : null;
+            TLRPC.User realUser = (!t.isChatDialog() && t.isRealUser())
                     ? MessagesController.getInstance(currentAccount).getUser(t.realUserId)
                     : null;
 
             String title = resolveThreadTitle(t);
             titleView.setText(title);
 
-            boolean verified = t.verified || (realUser != null && realUser.verified);
+            boolean verified = t.verified || (realUser != null && realUser.verified) || (realChat != null && realChat.verified);
             boolean premium = t.premium || (realUser != null && realUser.premium);
             long emojiDocId = t.emojiStatusDocId != 0L
                     ? t.emojiStatusDocId
-                    : (realUser != null ? DialogObject.getEmojiStatusDocumentId(realUser.emoji_status) : 0L);
+                    : (realUser != null
+                            ? DialogObject.getEmojiStatusDocumentId(realUser.emoji_status)
+                            : (realChat != null ? DialogObject.getEmojiStatusDocumentId(realChat.emoji_status) : 0L));
 
             if (ColgramFakeChatStore.BADGE_SCAM.equals(t.badgeType) || ColgramFakeChatStore.BADGE_FAKE.equals(t.badgeType)) {
                 ScamDrawable sd = new ScamDrawable(11, ColgramFakeChatStore.BADGE_FAKE.equals(t.badgeType) ? 1 : 0);
@@ -1373,6 +1439,9 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             if (!TextUtils.isEmpty(t.customAvatarPath) && new File(t.customAvatarPath).isFile()) {
                 avatarDrawable.setInfo(ColgramFakeChatStore.SYNTHETIC_PEER_BASE + Math.max(1L, t.id), title, null);
                 avatarView.setImage(ImageLocation.getForPath(t.customAvatarPath), "48_48", avatarDrawable, t);
+            } else if (realChat != null) {
+                avatarDrawable.setInfo(currentAccount, realChat);
+                avatarView.setForUserOrChat(realChat, avatarDrawable);
             } else if (realUser != null) {
                 avatarDrawable.setInfo(currentAccount, realUser);
                 avatarView.setForUserOrChat(realUser, avatarDrawable);
@@ -1398,9 +1467,11 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             timeView.setText(ts > 0 ? LocaleController.stringForMessageListDate(ts) : "");
 
             if (TextUtils.isEmpty(t.lastMessagePreview)) {
-                previewView.setText("Нет сообщений · " + formatStatusModeLabel(t.statusMode));
+                String tag = t.isChannel() ? "Канал" : (t.isGroup() ? "Группа" : formatStatusModeLabel(t.statusMode));
+                previewView.setText("Нет сообщений · " + tag);
             } else {
-                previewView.setText((t.lastMessageOut ? "Вы: " : "") + t.lastMessagePreview);
+                String prefix = t.isChannel() ? "Канал · " : (t.isGroup() ? "Группа · " : (t.lastMessageOut ? "Вы: " : ""));
+                previewView.setText(prefix + t.lastMessagePreview);
             }
             invalidate();
         }

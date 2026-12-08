@@ -68,6 +68,9 @@ public class ColgramDpiBypass {
     private static volatile int wifiWssSniHint = 0;
     private static volatile boolean cellularWssPreferredHint = false;
     private static volatile boolean wifiWssPreferredHint = false;
+    private static volatile long cellularStrictL3HintAtWallMs = 0L;
+    private static volatile long lastDirectLayer1SuccessEpoch = -1L;
+    static final long L3_PERSISTED_HINT_TTL_MS = 2L * 60L * 60L * 1000L;
     static void setThreadPriorityQuiet(int priority) {
         try {
             android.os.Process.setThreadPriority(priority);
@@ -293,7 +296,7 @@ public class ColgramDpiBypass {
     private static final int L3_CELLULAR_RELAY_CONNECT_TIMEOUT_MS = 3200;
     private static final int L3_RELAY_MAX_CANDIDATES = 4;
     private static final int L3_DIRECT_RECOVERY_PROBE_MS = 900;
-    private static final int L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1200;
+    static final int L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1800;
     private static final long L3_ZERO_RELAY_WARP_TRIGGER_MS = 8_000L;
     static final long L3_SEARCH_EXHAUSTED_MS = 10_000L;
     private static final int STREAM_COPY_BUFFER_BYTES = 32768;
@@ -1103,6 +1106,7 @@ public class ColgramDpiBypass {
             int wSni = prefs.getInt("wifi_ws_sni", 0);
             cellularWssPreferredHint = prefs.getBoolean("cell_ws_pref", false);
             wifiWssPreferredHint = prefs.getBoolean("wifi_ws_pref", false);
+            cellularStrictL3HintAtWallMs = Math.max(0L, prefs.getLong("cell_l3_hint_at", 0L));
             if (cFrag >= 0) {
                 cellularWssFragHint = cFrag;
                 cellularWssSniHint = cSni;
@@ -1180,6 +1184,49 @@ public class ColgramDpiBypass {
         }
     }
 
+    static boolean hasRecentPersistedStrictL3Hint() {
+        if (!hintsLoaded) {
+            loadPersistedHintsIfNeeded(resolveAppContext());
+        }
+        return hasRecentPersistedStrictL3HintAt(System.currentTimeMillis());
+    }
+
+    static boolean hasRecentPersistedStrictL3HintAt(long nowWallMs) {
+        long at = cellularStrictL3HintAtWallMs;
+        return at > 0L && nowWallMs >= at && (nowWallMs - at) <= L3_PERSISTED_HINT_TTL_MS;
+    }
+
+    static void setCellularStrictL3HintAtForTest(long wallMs) {
+        cellularStrictL3HintAtWallMs = Math.max(0L, wallMs);
+        hintsLoaded = true;
+    }
+
+    private static void persistCellularStrictL3Hint(boolean active) {
+        long next = active ? System.currentTimeMillis() : 0L;
+        long prev = cellularStrictL3HintAtWallMs;
+        if (active && prev > 0L && next >= prev && (next - prev) < 60_000L) {
+            return;
+        }
+        if (!active && prev == 0L) {
+            return;
+        }
+        cellularStrictL3HintAtWallMs = next;
+        android.content.Context ctx = resolveAppContext();
+        if (ctx != null) {
+            try {
+                android.content.SharedPreferences prefs = ctx.getSharedPreferences(
+                        HINT_PREFS_NAME, android.content.Context.MODE_PRIVATE);
+                if (prefs != null) {
+                    if (active) {
+                        prefs.edit().putLong("cell_l3_hint_at", next).apply();
+                    } else {
+                        prefs.edit().remove("cell_l3_hint_at").apply();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static synchronized void clearPersistedHints() {
         cellularWssFragHint = -1;
         cellularWssSniHint = 0;
@@ -1187,6 +1234,7 @@ public class ColgramDpiBypass {
         wifiWssSniHint = 0;
         cellularWssPreferredHint = false;
         wifiWssPreferredHint = false;
+        cellularStrictL3HintAtWallMs = 0L;
         hintsLoaded = false;
         android.content.Context ctx = resolveAppContext();
         if (ctx != null) {
@@ -1330,8 +1378,10 @@ public class ColgramDpiBypass {
         activeL3RelayLabel = "";
         lastL3RelaySuccessAt = 0L;
         pinnedTelegramL3Relay = null;
+        lastDirectLayer1SuccessEpoch = currentNetworkEpoch();
         l3RawMtprotoSilentStreak.set(0);
         l3RelayPenaltyUntil.clear();
+        persistCellularStrictL3Hint(false);
         ColgramSessionHygiene.recordEgressMode(
                 ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS, "direct-layer1");
     }
@@ -1593,6 +1643,14 @@ public class ColgramDpiBypass {
         if (currentNetworkEpoch() != entryEpoch) {
             return strictL3WhitelistDetected;
         }
+        // Guard against 4G/4.5G cold RRC wake-up false positives: if direct Layer-1 or WSS
+        // already succeeded on this exact network epoch, never flip into L3 fallback mode.
+        if (lastDirectLayer1SuccessEpoch == entryEpoch || ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork()) {
+            strictL3WhitelistDetected = false;
+            strictL3ZeroRelaysSinceMs = 0L;
+            l3WhitelistCheckedAt = safeElapsedRealtime();
+            return false;
+        }
 
         boolean detected = evaluateStrictL3Whitelist(ruSyn, false);
         strictL3WhitelistDetected = detected;
@@ -1617,7 +1675,7 @@ public class ColgramDpiBypass {
         return detected;
     }
 
-    private static void triggerL3WhitelistProbeAsync() {
+    static void triggerL3WhitelistProbeAsync() {
         if (isOverlayVpnActive()) return;
         long now = safeElapsedRealtime();
         long cacheWindow = strictL3WhitelistDetected ? L3_WHITELIST_DETECTED_CACHE_MS : L3_WHITELIST_CACHE_MS;
@@ -3272,14 +3330,29 @@ public class ColgramDpiBypass {
         long raceBudgetMs = cellularNetwork ? 4_000L : 3_200L;
         try {
             if (cellularNetwork) {
-                long firstPhaseMs = Math.min(raceBudgetMs, 1_350L);
+                long raceStartMs = safeElapsedRealtime();
+                long firstPhaseMs = Math.min(raceBudgetMs, 1_100L);
                 if (!latch.await(firstPhaseMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    boolean abortForStrictL3;
-                    synchronized (gate) {
-                        abortForStrictL3 = !decided[0] && strictL3WhitelistDetected;
-                    }
-                    if (!abortForStrictL3 && raceBudgetMs > firstPhaseMs) {
-                        latch.await(raceBudgetMs - firstPhaseMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    while (true) {
+                        long elapsed = Math.max(0L, safeElapsedRealtime() - raceStartMs);
+                        boolean abortForStrictL3;
+                        synchronized (gate) {
+                            abortForStrictL3 = !decided[0] && strictL3WhitelistDetected;
+                        }
+                        if (abortForStrictL3) {
+                            boolean relaysReady = false;
+                            try {
+                                relaysReady = !ColgramProxyManager.getReachableRelays().isEmpty();
+                            } catch (Throwable ignored) {}
+                            if (relaysReady || elapsed >= 1_350L) {
+                                break;
+                            }
+                        }
+                        long rem = raceBudgetMs - elapsed;
+                        if (rem <= 0L) break;
+                        if (latch.await(Math.min(250L, rem), java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -4309,6 +4382,9 @@ public class ColgramDpiBypass {
         strictL3ZeroRelaysSinceMs = 0L;
         activeL3RelayLabel = relay.host + ":" + relay.port;
         l3RelayFailWindowStartMs.remove(normalizeRelayKey(relay.host, relay.port));
+        if (cellularNetwork) {
+            persistCellularStrictL3Hint(true);
+        }
         ColgramProxyChain.recordRelaySuccess(relay.host, relay.port);
         if (isTelegramDcIp(targetHost)) {
             ColgramSessionHygiene.recordEgressMode(

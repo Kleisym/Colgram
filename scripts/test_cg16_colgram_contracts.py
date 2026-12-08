@@ -81,7 +81,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
             )
 
         dpi = (CORE / "ColgramDpiBypass.java").read_text(encoding="utf-8")
-        self.assertIn("L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1200", dpi)
+        self.assertIn("L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1800", dpi)
         self.assertIn("STREAM_COPY_BUFFER_BYTES = 32768", dpi)
         self.assertIn("L3_SEARCH_EXHAUSTED_MS = 10_000L", dpi)
         self.assertNotIn("SOCKET_BUFFER_BYTES", dpi)

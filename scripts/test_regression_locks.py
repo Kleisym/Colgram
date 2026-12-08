@@ -815,7 +815,7 @@ class Cg16FixLocksTest(unittest.TestCase):
         tg_dpi = _read(tg_core / "ColgramDpiBypass.java")
         self.assertEqual(dpi, tg_dpi)
         for sym in (
-            "L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1200",
+            "L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1800",
             "notifyL3RelayReady()",
             "awaitL3RelayReady(1_800L)",
             "strictL3ShortCircuited",

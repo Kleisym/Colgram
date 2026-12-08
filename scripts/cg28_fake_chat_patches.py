@@ -171,7 +171,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
 
     # 5. Helper methods placed strictly BEFORE // colgram-broadcast-chat-helpers
     #    (so both cg24_def_mail_patches and post_buttons_patches stay untouched on Pass 2!)
-    helpers_block = (
+    old_helpers_block = (
         "    // colgram-fake-chat-helpers\n"
         "    public boolean colgramCanShowFakeChatItem() {\n"
         "        return org.colgram.core.ColgramConfig.isFakeChatEnabled()\n"
@@ -196,9 +196,52 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
         "        presentFragment(ColgramFakeChatActivity.openForUser(currentUser.id));\n"
         "    }\n\n"
     )
+    helpers_block = (
+        "    // colgram-fake-chat-helpers-v2\n"
+        "    public boolean colgramCanShowFakeChatItem() {\n"
+        "        if (!org.colgram.core.ColgramConfig.isFakeChatEnabled() || currentEncryptedChat != null) {\n"
+        "            return false;\n"
+        "        }\n"
+        "        if (currentChat != null) {\n"
+        "            return true;\n"
+        "        }\n"
+        "        return currentUser != null\n"
+        "                && !UserObject.isUserSelf(currentUser)\n"
+        "                && currentUser.id != UserObject.VERIFY\n"
+        "                && currentUser.id != UserObject.REPLY_BOT;\n"
+        "    }\n\n"
+        "    public void colgramUpdateFakeChatHeaderItem() {\n"
+        "        if (colgramFakeChatItem == null) {\n"
+        "            return;\n"
+        "        }\n"
+        "        boolean visible = colgramCanShowFakeChatItem();\n"
+        "        colgramFakeChatItem.setVisibility(visible ? View.VISIBLE : View.GONE);\n"
+        "    }\n\n"
+        "    public void colgramOpenFakeChatForCurrentUser() {\n"
+        "        if (!colgramCanShowFakeChatItem()) {\n"
+        "            return;\n"
+        "        }\n"
+        "        long targetDid = currentChat != null ? -currentChat.id : (currentUser != null ? currentUser.id : dialog_id);\n"
+        "        if (targetDid == 0L) {\n"
+        "            return;\n"
+        "        }\n"
+        "        ArrayList<MessageObject> preselected = new ArrayList<>();\n"
+        "        if (selectedMessagesIds != null) {\n"
+        "            for (int a = 0; a < selectedMessagesIds.length; a++) {\n"
+        "                if (selectedMessagesIds[a] == null) continue;\n"
+        "                for (int b = 0; b < selectedMessagesIds[a].size(); b++) {\n"
+        "                    MessageObject mo = selectedMessagesIds[a].valueAt(b);\n"
+        "                    if (mo != null) preselected.add(mo);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        ColgramFakeChatActivity.showImportOrOpenSheet(this, currentAccount, targetDid, preselected);\n"
+        "    }\n\n"
+    )
     _patch_first_matching(
         chat,
         [
+            (old_helpers_block, helpers_block),
             (
                 "    // colgram-broadcast-chat-helpers\n",
                 helpers_block + "    // colgram-broadcast-chat-helpers\n",
@@ -208,9 +251,9 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
                 helpers_block + "    // colgram-post-buttons-chat-helpers\n",
             ),
         ],
-        "ChatActivity.java colgram fake chat helpers",
+        "ChatActivity.java colgram fake chat helpers (DM + group + channel + import)",
         eol_patch_fn,
-        marker="// colgram-fake-chat-helpers",
+        marker="// colgram-fake-chat-helpers-v2",
     )
 
 
@@ -247,27 +290,40 @@ def _patch_profile_activity(repo_path: str, eol_patch_fn) -> None:
         profile,
         [
             (
+                "                } else if (id == colgram_open_fake_chat) {\n"
+                "                    if (userId != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                "                        presentFragment(ColgramFakeChatActivity.openForUser(userId));\n"
+                "                    }",
+                "                } else if (id == colgram_open_fake_chat) {\n"
+                "                    long colgramFakeDid = chatId != 0 ? -chatId : userId;\n"
+                "                    if (colgramFakeDid != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                "                        ColgramFakeChatActivity.showImportOrOpenSheet(ProfileActivity.this, currentAccount, colgramFakeDid, null);\n"
+                "                    }",
+            ),
+            (
                 "                } else if (id == colgram_local_profile) {\n"
                 "                    presentFragment(new ColgramLocalProfileActivity());",
                 "                } else if (id == colgram_local_profile) {\n"
                 "                    presentFragment(new ColgramLocalProfileActivity());\n"
                 "                } else if (id == colgram_open_fake_chat) {\n"
-                "                    if (userId != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
-                "                        presentFragment(ColgramFakeChatActivity.openForUser(userId));\n"
+                "                    long colgramFakeDid = chatId != 0 ? -chatId : userId;\n"
+                "                    if (colgramFakeDid != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                "                        ColgramFakeChatActivity.showImportOrOpenSheet(ProfileActivity.this, currentAccount, colgramFakeDid, null);\n"
                 "                    }",
             ),
             (
                 "                    presentFragment(new PeerColorActivity(0).startOnProfile().setOnApplied(ProfileActivity.this));",
                 "                    presentFragment(new PeerColorActivity(0).startOnProfile().setOnApplied(ProfileActivity.this));\n"
                 "                } else if (id == colgram_open_fake_chat) {\n"
-                "                    if (userId != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
-                "                        presentFragment(ColgramFakeChatActivity.openForUser(userId));\n"
+                "                    long colgramFakeDid = chatId != 0 ? -chatId : userId;\n"
+                "                    if (colgramFakeDid != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                "                        ColgramFakeChatActivity.showImportOrOpenSheet(ProfileActivity.this, currentAccount, colgramFakeDid, null);\n"
                 "                    }",
             ),
         ],
         "ProfileActivity.java actionBar click colgram_open_fake_chat",
         eol_patch_fn,
-        marker="id == colgram_open_fake_chat",
+        marker="long colgramFakeDid = chatId != 0 ? -chatId : userId;",
     )
 
     # 3. 3-dot menu shortcut for non-self real users (strictly HIDDEN when opened from ColgramFakeChatActivity!)
@@ -323,6 +379,71 @@ def _patch_profile_activity(repo_path: str, eol_patch_fn) -> None:
     )
 
 
+def _patch_launch_activity_debug_preview(repo_path: str, eol_patch_fn) -> None:
+    launch = _join(
+        repo_path,
+        "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java",
+    )
+    if not os.path.isfile(launch):
+        return
+    new_block = (
+        "                case \"proxy\":\n"
+        "                    presentFragment(new ProxyListActivity());\n"
+        "                    return true;\n"
+        "                case \"fakechat\":\n"
+        "                    presentFragment(new ColgramFakeChatListActivity());\n"
+        "                    return true;\n"
+        "                case \"fakechat-demo\":\n"
+        "                case \"fakechatdemo\":\n"
+        "                    // colgram-fakechat-debug-preview-v3\n"
+        "                    if (BuildVars.DEBUG_VERSION || BuildConfig.DEBUG) {\n"
+        "                        if (\"1\".equals(data.getQueryParameter(\"dark\"))) {\n"
+        "                            Theme.ThemeInfo nightInfo = Theme.getTheme(\"Night\");\n"
+        "                            if (nightInfo != null) {\n"
+        "                                Theme.applyTheme(nightInfo, false);\n"
+        "                            }\n"
+        "                        }\n"
+        "                        presentFragment(ColgramFakeChatActivity.createDebugDemoPreview(this, currentAccount));\n"
+        "                        return true;\n"
+        "                    }\n"
+        "                    return false;"
+    )
+    old_block_v2 = (
+        "                case \"proxy\":\n"
+        "                    presentFragment(new ProxyListActivity());\n"
+        "                    return true;\n"
+        "                case \"fakechat_demo\":\n"
+        "                    // colgram-fakechat-debug-preview-v2\n"
+        "                    if (BuildVars.DEBUG_VERSION) {\n"
+        "                        if (\"1\".equals(data.getQueryParameter(\"dark\"))) {\n"
+        "                            Theme.ThemeInfo nightInfo = Theme.getTheme(\"Night\");\n"
+        "                            if (nightInfo != null) {\n"
+        "                                Theme.applyTheme(nightInfo, false);\n"
+        "                            }\n"
+        "                        }\n"
+        "                        presentFragment(ColgramFakeChatActivity.createDebugDemoPreview(this, currentAccount));\n"
+        "                        return true;\n"
+        "                    }\n"
+        "                    return false;"
+    )
+    _patch_first_matching(
+        launch,
+        [
+            (old_block_v2, new_block),
+            (
+                "                case \"proxy\":\n"
+                "                    presentFragment(new ProxyListActivity());\n"
+                "                    return true;",
+                new_block,
+            ),
+        ],
+        "LaunchActivity.java colgram://fakechat + debug-only fakechat-demo preview route",
+        eol_patch_fn,
+        marker="// colgram-fakechat-debug-preview-v3",
+    )
+
+
 def apply(repo_path: str, patch_file, _patch_file_eol) -> None:
     _patch_chat_activity(repo_path, _patch_file_eol)
     _patch_profile_activity(repo_path, _patch_file_eol)
+    _patch_launch_activity_debug_preview(repo_path, _patch_file_eol)

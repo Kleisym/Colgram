@@ -281,7 +281,7 @@ public final class ColgramCg28FakeChatTest {
         String listCode = stripComments(readUtf8(listFile));
         check(!listCode.contains("AlertDialog.Builder"), "ListActivity must not use AlertDialog.Builder");
         check(!listCode.contains("Toast.makeText"), "ListActivity must not use Toast.makeText");
-        check(listCode.contains("DIALOGS_TYPE_USERS_ONLY"), "ListActivity uses DIALOGS_TYPE_USERS_ONLY");
+        check(listCode.contains("DIALOGS_TYPE_DEFAULT"), "ListActivity uses DIALOGS_TYPE_DEFAULT (DM + groups + channels)");
         check(listCode.contains("public ColgramFakeChatListActivity()"), "ListActivity has public no-arg ctor");
         check(listCode.contains("ColgramMenuChrome.styleActionBar(actionBar)"), "ListActivity styles ActionBar");
 
@@ -306,7 +306,7 @@ public final class ColgramCg28FakeChatTest {
         check(patchSrc.contains("def apply(repo_path"), "cg28_fake_chat_patches exports apply()");
         check(patchSrc.contains("colgram_open_fake_chat = 197"), "patches menu id 197");
         check(patchSrc.contains("ColgramConfig.isFakeChatEnabled()"), "gates item on ColgramConfig.isFakeChatEnabled()");
-        check(patchSrc.contains("ColgramFakeChatActivity.openForUser(currentUser.id)"), "opens fake chat for currentUser.id");
+        check(patchSrc.contains("ColgramFakeChatActivity.showImportOrOpenSheet("), "opens fake chat import/create sheet for DM/group/channel");
     }
 
     public static void main(String[] args) throws Exception {
