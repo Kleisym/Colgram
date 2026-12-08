@@ -236,8 +236,8 @@ public final class ColgramCoreRegressionTest {
         check(cellPlan.length == 9
                         && cellPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC
                         && cellPlan[1] == ColgramDpiBypass.STRATEGY_TLS_2REC_SNI
-                        && cellPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC,
-                "cellular Wave 1 prioritizes carrier-safe multi-split + 2-rec TLS SNI, demoting OOB1 to lane 3");
+                        && cellPlan[2] == ColgramDpiBypass.STRATEGY_PLAIN_TLS,
+                "cellular Wave 1 prioritizes carrier-safe multi-split + 2-rec TLS SNI + plain-TLS fallback (0 OOB in Wave 1)");
         int[] wifiPlan = ColgramDpiBypass.buildReplayPlan("youtube.com", false, true, 6);
         check(wifiPlan.length == 6 && wifiPlan[0] == ColgramDpiBypass.STRATEGY_SPLIT_1
                         && wifiPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC

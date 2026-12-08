@@ -39,6 +39,7 @@ TARGET_REL_PATHS = [
     "TMessagesProj/src/main/java/org/telegram/ui/Stars/ProfileGiftsView.java",
     "TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java",
     "TMessagesProj/src/main/java/org/telegram/ui/Gifts/ProfileGiftsContainer.java",
+    "TMessagesProj/src/main/java/org/telegram/ui/Gifts/SelectGiftsBottomSheet.java",
     "TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java",
     "TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java",
     "TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java",
@@ -160,6 +161,13 @@ class Cg30LocalGiftsContractsTest(unittest.TestCase):
             "isLocalGift(",
             "isLocalSlug(",
             "colgram_local_",
+            'LOCAL_PREVIEW_SLUG = LOCAL_SLUG_PREFIX + "0"',
+            "isLocalDraftPreview(",
+            "buildDraftPreviewStarGift(",
+            "recycleOfflineDrawable(",
+            "recycleOfflineDrawableFromBackupImageView(",
+            "Math.max(0L, localId)",
+            "long safe = localId > 0L ? localId : 0L;",
             "mergeIntoGiftsList(",
             "getCosmeticsReadOnly(",
             "isLocalGiftWorn(",
@@ -183,23 +191,35 @@ class Cg30LocalGiftsContractsTest(unittest.TestCase):
             "showLiveTelegramCatalogSheet(",
             "collectInstalledStickerAndEmojiPacks(",
             "showGiftItemActionsSheet(",
+            "buildDraftPreviewStarGift(currentAccount, draft)",
+            "bindOfflineGiftDrawable(",
+            "recycleOfflineDrawablesInTree(",
+            "if (spec.isUnique) {",
             "Оформить шапку",
             "clearGifts(",
         ):
             self.assertIn(sym, lpa, f"Missing symbol in ColgramLocalProfileActivity: {sym}")
         self.assertNotIn("Toast.makeText", lpa)
         self.assertNotIn("AlertDialog.Builder", lpa)
+        self.assertNotIn("thumbImage.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable", lpa)
 
         lpp = _read(SCRIPTS / "cg28_local_profile_patches.py")
         for sym in (
             "colgramOfflineDrawable",
             "setColgramAllowNonPremium",
             "isLocalGift",
+            "isLocalDraftPreview",
             "colgramVisualKey",
             "toggleLocalGiftWear",
             "isLocalGiftWorn",
             "toggleLocalGiftHidden",
             "colgram-local-toggle-show-enabled",
+            "colgramFilteredAdd",
+            "colgramFilteredRemove",
+            "colgramLocalPinned",
+            "SelectGiftsBottomSheet.java",
+            "g.colgramOfflineDrawable.setCallback(null);",
+            "g.colgramOfflineDrawable.recycle(false);",
         ):
             self.assertIn(sym, lpp, f"Missing symbol in cg28_local_profile_patches.py: {sym}")
 
@@ -268,9 +288,34 @@ class Cg30LocalGiftsContractsTest(unittest.TestCase):
             "getLocalGiftBackdropColor(currentAccount, savedGift.gift)",
             "if (oldGifts.get(j).equals(g)) {",
             "if (gifts.get(j).equals(g)) {",
+            "g.colgramOfflineDrawable.setCallback(null);",
+            "g.colgramOfflineDrawable.recycle(false);",
             "openLocalGiftSheetBySlug(getContext(), currentAccount, dialogId, gift.slug",
         ):
             self.assertIn(tok, pgv, f"[{mode_name}] ProfileGiftsView missing {tok}")
+
+        sc = _read(work_root / "TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java")
+        for tok in (
+            "final ArrayList<TL_stars.SavedStarGift> colgramLocalPinned = new ArrayList<>();",
+            "colgramFilteredAdd",
+            "colgramFilteredRemove",
+        ):
+            self.assertIn(tok, sc, f"[{mode_name}] StarsController missing {tok}")
+
+        sgbs = _read(work_root / "TMessagesProj/src/main/java/org/telegram/ui/Gifts/SelectGiftsBottomSheet.java")
+        for tok in (
+            "if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g))\n                    continue;",
+            "if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g)) return;",
+            "if (!selectedGifts.isEmpty()) {\n                whenSelected.run(selectedGifts);",
+        ):
+            self.assertIn(tok, sgbs, f"[{mode_name}] SelectGiftsBottomSheet missing {tok}")
+
+        gs = _read(work_root / "TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java")
+        self.assertIn(
+            "org.telegram.ui.ColgramLocalProfileHelper.recycleOfflineDrawableFromBackupImageView(imageView);",
+            gs,
+            f"[{mode_name}] GiftSheet missing offline RLottie recycle on rebind",
+        )
 
         sml = _read(work_root / "TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java")
         self.assertIn(
@@ -286,13 +331,17 @@ class Cg30LocalGiftsContractsTest(unittest.TestCase):
             "toggleLocalGiftHidden(currentAccount, savedStarGift)",
             "getLocalGiftSenderUserId(currentAccount, savedStarGift)",
             "colgram-local-toggle-show-enabled",
+            "if (localId <= 0L) {\n                getBulletinFactory().createSimpleBulletin(R.raw.chats_infotip, org.telegram.ui.ColgramLocalProfileHelper.LOCAL_PREVIEW_TAG).show();\n                return;\n            }",
+            "if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(gift)) {\n                return;\n            }",
+            "if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)) {\n                return;\n            }",
+            "} else if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)) {\n            afterTableTextView.setVisibility(View.GONE);",
             "Подарок существует только на вашем устройстве",
             "Продажа на маркете недоступна для локального подарка",
             "Передача недоступна — подарок виден только вам",
             "Конвертация в звёзды недоступна для локального подарка",
             "showHint(LocaleController.formatString(R.string.Gift2RarityHint",
             "if (gift == null || gift.crafted || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift)) return false;",
-            "topView.setGift(gift, isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
+            "topView.setGift(gift, !colgramIsDraftPreview && isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsDraftPreview && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
         ):
             self.assertIn(tok, sgs, f"[{mode_name}] StarGiftSheet missing {tok}")
 
@@ -300,6 +349,9 @@ class Cg30LocalGiftsContractsTest(unittest.TestCase):
         self.assertIn("toggleLocalGiftWear(currentAccount, savedStarGift.gift)", pgc)
         self.assertIn("toggleLocalGiftHidden(currentAccount, savedStarGift)", pgc)
         self.assertIn("duplicateGift(currentAccount, localId)", pgc)
+        self.assertIn("if (g.pinned_to_top && !org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g))", pgc)
+        self.assertIn("!org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(pinned.get(i)) && pinned.get(i).gift.id == selectedGift", pgc)
+        self.assertIn("if (localId <= 0L) {\n                        return true;\n                    }", pgc)
 
         pa = _read(work_root / "TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java")
         self.assertIn("sharedMediaLayout.updateTabs(true);\n                    updateSelectedMediaTabText();", pa)

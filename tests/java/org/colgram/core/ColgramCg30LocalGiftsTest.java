@@ -346,11 +346,46 @@ public final class ColgramCg30LocalGiftsTest {
         ColgramLocalProfileStore.resetForTests();
     }
 
+    private static void testDraftZeroSentinelDoesNotCollideWithGiftOne() {
+        ColgramLocalProfileStore.resetForTests();
+        Map<String, Object> backing = new HashMap<>();
+        ColgramLocalProfileStore.initForTest(createInMemoryPrefs(backing));
+        ColgramLocalProfileStore.setEnabled(0, true);
+
+        ColgramLocalProfileStore.LocalGiftSpec g1 = new ColgramLocalProfileStore.LocalGiftSpec();
+        g1.isUnique = true;
+        g1.title = "Protected Gift #1";
+        g1.pinnedToTop = true;
+        g1.wearAsTheme = true;
+        ColgramLocalProfileStore.LocalGiftSpec saved1 = ColgramLocalProfileStore.addGift(0, g1);
+        checkEq(1L, saved1.localId, "first saved gift gets localId=1");
+
+        // Unsaved draft keeps localId == 0L across copy() and must NEVER look up or mutate Gift #1
+        ColgramLocalProfileStore.LocalGiftSpec draft = new ColgramLocalProfileStore.LocalGiftSpec();
+        checkEq(0L, draft.localId, "new draft defaults to localId=0");
+        ColgramLocalProfileStore.LocalGiftSpec draftCopy = draft.copy();
+        checkEq(0L, draftCopy.localId, "draft copy preserves localId=0");
+        check(ColgramLocalProfileStore.getGiftById(0, 0L) == null, "localId=0 must not resolve Gift #1");
+        check(ColgramLocalProfileStore.getGiftByIdReadOnly(0, 0L) == null, "readOnly localId=0 must not resolve Gift #1");
+        check(!ColgramLocalProfileStore.togglePin(0, 0L), "togglePin(0L) must no-op");
+        check(!ColgramLocalProfileStore.toggleWearAsTheme(0, 0L), "toggleWearAsTheme(0L) must no-op");
+        check(!ColgramLocalProfileStore.toggleHidden(0, 0L), "toggleHidden(0L) must no-op");
+        check(ColgramLocalProfileStore.duplicateGift(0, 0L) == null, "duplicateGift(0L) must no-op");
+        check(!ColgramLocalProfileStore.removeGift(0, 0L), "removeGift(0L) must not delete Gift #1");
+
+        ColgramLocalProfileStore.LocalGiftSpec stillG1 = ColgramLocalProfileStore.getGiftById(0, 1L);
+        check(stillG1 != null && "Protected Gift #1".equals(stillG1.title) && stillG1.pinnedToTop && stillG1.wearAsTheme,
+                "Gift #1 remains completely intact after all localId=0 operations");
+
+        ColgramLocalProfileStore.resetForTests();
+    }
+
     public static void main(String[] args) {
         testZeroCopyCosmeticsReadOnly();
         testShowcasePresetsAndCollectibleAttributes();
         testWearAsThemeHideDuplicateAndClear();
         testJsonRoundTripAndLegacyMigration();
+        testDraftZeroSentinelDoesNotCollideWithGiftOne();
         System.out.println("ColgramCg30LocalGiftsTest: ALL " + checks + " CHECKS PASSED");
     }
 }

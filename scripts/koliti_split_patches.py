@@ -732,7 +732,8 @@ def _upgrade_launch_ota_sheet(repo_path: str, eol_patch_fn) -> None:
         "            android.widget.LinearLayout bodyCard = ColgramUiKit.makeCard(this, pal, false);\n"
         "            android.widget.LinearLayout badgeRow = new android.widget.LinearLayout(this);\n"
         "            badgeRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);\n"
-        '            badgeRow.addView(ColgramUiKit.makePillChip(this, "v" + pending.version,\n'
+        '            String pillVer = (pending.version != null && pending.version.startsWith("v")) ? pending.version : ("v" + pending.version);\n'
+        '            badgeRow.addView(ColgramUiKit.makePillChip(this, pillVer,\n'
         "                    ColgramUiKit.withAlpha(pal.accentPrimary, 0x26), pal.accentPrimary,\n"
         "                    ColgramUiKit.withAlpha(pal.accentPrimary, 0x60)),\n"
         "                    org.telegram.ui.Components.LayoutHelper.createLinear(\n"

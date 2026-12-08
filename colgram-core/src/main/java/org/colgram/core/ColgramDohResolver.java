@@ -72,8 +72,29 @@ public final class ColgramDohResolver {
     };
     private static final long CUT_COOLDOWN_MS = 30_000L;
     private static final int MAX_POOLED_PER_ENDPOINT = 4;
-    private static final long POOL_IDLE_TTL_MS = 60_000L;
+    private static final long POOL_IDLE_TTL_MS = 15_000L;
     private static final long POOL_MAX_AGE_MS = 180_000L;
+    private static final long DOMESTIC_UDP_COOLDOWN_MS = 300_000L;
+    private static volatile long domesticUdpBlockedUntil = 0L;
+    private static volatile Boolean activePhysicalNetworkIpv6 = null;
+
+    interface DomesticUdpProbe {
+        byte[] probe(String dnsIp, byte[] wireQuery, DatagramProtector protector, boolean selfExcluded) throws Exception;
+    }
+
+    interface SingleAttemptHook {
+        byte[] query(Endpoint ep, byte[] req, SocketProtector protector,
+                     ColgramNativeDesync.FdProtector fdProtector, long deadlineAt) throws Exception;
+    }
+
+    static volatile DomesticUdpProbe domesticUdpProbeForTest = null;
+    static volatile SingleAttemptHook singleAttemptHookForTest = null;
+
+    static void safeLogW(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {}
+    }
     private static final String[] SPOOFED_RU_SNIS = ColgramPolymorphicStealth.WHITELIST_BENIGN_SNIS;
     private static final java.util.concurrent.atomic.AtomicInteger SPOOF_SNI_CURSOR =
             new java.util.concurrent.atomic.AtomicInteger(0);
@@ -263,12 +284,34 @@ public final class ColgramDohResolver {
     }
 
     /**
-     * Returns true when a real physical network interface (excluding loopback and VPN/TUN) holds
-     * a globally routable IPv6 address (non-link-local, non-ULA). Enables Dual-Stack IPv6 TUN +
-     * Happy Eyeballs + IPv6 DoH automatically on Russian dual-stack 4G/LTE towers while keeping
-     * IPv4-only networks strictly IPv4-only.
+     * Updates global-IPv6 availability strictly from the active physical Network's LinkProperties
+     * (pass {@code null} to revert to interface scan when the VPN/monitor is inactive).
+     */
+    public static void setActivePhysicalNetworkIpv6(Boolean hasGlobalV6) {
+        activePhysicalNetworkIpv6 = hasGlobalV6;
+        if (hasGlobalV6 != null) {
+            cachedGlobalIpv6 = hasGlobalV6.booleanValue();
+            lastIpv6CheckAt = System.currentTimeMillis();
+        } else {
+            lastIpv6CheckAt = 0L;
+        }
+    }
+
+    static Boolean activePhysicalNetworkIpv6ForTest() {
+        return activePhysicalNetworkIpv6;
+    }
+
+    /**
+     * Returns true when the active physical network (or a real physical network interface fallback
+     * excluding loopback and VPN/TUN when activePhysicalNetworkIpv6 is unset) holds a globally
+     * routable IPv6 address (non-link-local, non-ULA). Enables Dual-Stack IPv6 TUN + Happy Eyeballs
+     * + IPv6 DoH automatically on dual-stack networks while keeping IPv4-only networks strictly IPv4-only.
      */
     public static boolean hasGlobalRoutableIpv6() {
+        Boolean physicalOverride = activePhysicalNetworkIpv6;
+        if (physicalOverride != null) {
+            return physicalOverride.booleanValue();
+        }
         long now = System.currentTimeMillis();
         if (now - lastIpv6CheckAt < IPV6_CHECK_CACHE_MS) {
             return cachedGlobalIpv6;
@@ -436,6 +479,16 @@ public final class ColgramDohResolver {
         tlsPool.clear();
     }
 
+    private static void drainPoolKey(String poolKey) {
+        if (poolKey == null) return;
+        java.util.concurrent.ConcurrentLinkedDeque<PooledTlsConn> q = tlsPool.remove(poolKey);
+        if (q == null) return;
+        PooledTlsConn c;
+        while ((c = q.pollFirst()) != null) {
+            c.closeQuietly();
+        }
+    }
+
     private static PooledTlsConn pollPooledConn(String poolKey) {
         java.util.concurrent.ConcurrentLinkedDeque<PooledTlsConn> q = tlsPool.get(poolKey);
         if (q == null) return null;
@@ -572,6 +625,41 @@ public final class ColgramDohResolver {
         q.offerFirst(conn);
     }
 
+    static void injectPooledConnForTest(Endpoint endpoint, boolean protectedPool,
+                                        java.net.Socket raw, javax.net.ssl.SSLSocket ssl,
+                                        java.io.BufferedInputStream in, OutputStream out,
+                                        long createdAtMs) {
+        if (endpoint == null) return;
+        String poolKey = endpoint.key() + "|" + (protectedPool ? "P" : "D");
+        java.util.concurrent.ConcurrentLinkedDeque<PooledTlsConn> q =
+                tlsPool.computeIfAbsent(poolKey, k -> new java.util.concurrent.ConcurrentLinkedDeque<>());
+        q.offerFirst(new PooledTlsConn(poolKey, raw, ssl, in, out, endpoint.dot, createdAtMs));
+    }
+
+    static Endpoint primaryEndpointForTest() {
+        return ENDPOINTS[0];
+    }
+
+    static void setLastWorkingEndpointForTest(Endpoint ep) {
+        lastWorkingEndpoint = ep;
+    }
+
+    static Endpoint lastWorkingEndpointForTest() {
+        return lastWorkingEndpoint;
+    }
+
+    static boolean isCutForTest(String key) {
+        return isCut(key, System.currentTimeMillis());
+    }
+
+    static long poolIdleTtlMsForTest() {
+        return POOL_IDLE_TTL_MS;
+    }
+
+    static int dohRacePoolMaxThreadsForTest() {
+        return ((java.util.concurrent.ThreadPoolExecutor) DOH_RACE_POOL).getMaximumPoolSize();
+    }
+
     private static final Map<String, DnsCacheEntry> cache = new ConcurrentHashMap<>();
     private static final Map<String, DnsCacheEntry> aaaaCache = new ConcurrentHashMap<>();
     private static final Map<String, java.util.concurrent.CompletableFuture<InetAddress[]>> inflightLookups =
@@ -588,15 +676,15 @@ public final class ColgramDohResolver {
     private static volatile Endpoint lastWorkingEndpoint;
     private static final java.util.concurrent.ExecutorService DOH_RACE_POOL =
             new java.util.concurrent.ThreadPoolExecutor(
-                    0, 96, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                    0, 160, 30L, java.util.concurrent.TimeUnit.SECONDS,
                     new java.util.concurrent.SynchronousQueue<>(),
                     r -> {
                         Thread t = new Thread(() -> {
-                            ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                            ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_DEFAULT);
                             r.run();
                         }, "colgram-doh-race");
                         t.setDaemon(true);
-                        t.setUncaughtExceptionHandler((th, ex) -> Log.w(TAG, "doh worker err: " + ex));
+                        t.setUncaughtExceptionHandler((th, ex) -> safeLogW("doh worker err: " + ex));
                         return t;
                     });
 
@@ -696,7 +784,14 @@ public final class ColgramDohResolver {
     public static void prefetch(final String hostname) {
         if (hostname == null || hostname.isEmpty()) return;
         try {
-            DOH_RACE_POOL.execute(() -> resolve(hostname));
+            DOH_RACE_POOL.execute(() -> {
+                ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                try {
+                    resolve(hostname);
+                } finally {
+                    ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_DEFAULT);
+                }
+            });
         } catch (Throwable rejected) {
             Thread thread = new Thread(() -> {
                 ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -790,9 +885,13 @@ public final class ColgramDohResolver {
         swrTriggerCount.incrementAndGet();
         try {
             DOH_RACE_POOL.execute(() -> {
+                ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                 try {
                     queryEndpointsInternal(key, hostname, System.currentTimeMillis(), false, qtype, protector, fdProtector);
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                } finally {
+                    ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_DEFAULT);
+                }
             });
         } catch (Throwable ignored) {}
     }
@@ -810,6 +909,7 @@ public final class ColgramDohResolver {
         cutUntil.clear();
         clearConnectionPool();
         swrLastRefreshAt.clear();
+        domesticUdpBlockedUntil = 0L;
         lastCriticalPrefetchAt = 0L;
         lastResolver = null;
         lastWorkingEndpoint = null;
@@ -832,6 +932,10 @@ public final class ColgramDohResolver {
     }
 
     public static void resetForTest() {
+        activePhysicalNetworkIpv6 = null;
+        domesticUdpProbeForTest = null;
+        singleAttemptHookForTest = null;
+        ipv6RoutableOverrideForTest = null;
         onNetworkChanged();
         setCellularNetwork(false);
     }
@@ -1170,7 +1274,7 @@ public final class ColgramDohResolver {
                     return reply;
                 }
             } catch (Throwable t) {
-                Log.d(TAG, "pinned DoH/DoT " + pinned.key() + " failed: " + t.getClass().getSimpleName());
+                safeLogW("pinned DoH/DoT " + pinned.key() + " failed: " + t.getClass().getSimpleName());
             }
             markCut(pinned.key(), System.currentTimeMillis());
             if (lastWorkingEndpoint == pinned) lastWorkingEndpoint = null;
@@ -1437,15 +1541,35 @@ public final class ColgramDohResolver {
         return sysVpn != null ? sysVpn::protect : null;
     }
 
+    static long domesticUdpBlockedUntilForTest() {
+        return domesticUdpBlockedUntil;
+    }
+
     static byte[] queryFastDomesticUdp(byte[] wireQuery, DatagramProtector udpProtector) {
         if (wireQuery == null || wireQuery.length < 12 || isStrictEncryptedDnsOnly()) return null;
+        long now = System.currentTimeMillis();
+        if (now < domesticUdpBlockedUntil) return null;
         udpProtector = resolveUdpProtector(udpProtector);
+        boolean selfExcluded = ColgramDpiBypass.activeSystemDpiVpn() != null;
+        boolean hadTimeout = false;
         String[] fastDomesticDns = {"77.88.8.8", "77.88.8.1"};
         for (String dnsIp : fastDomesticDns) {
             java.net.DatagramSocket sock = null;
             try {
+                if (domesticUdpProbeForTest != null) {
+                    byte[] probed = domesticUdpProbeForTest.probe(dnsIp, wireQuery, udpProtector, selfExcluded);
+                    if (probed != null && probed.length >= 12 && (probed[3] & 0x0F) == 0) {
+                        lastResolver = dnsIp + ":53-fast";
+                        return probed;
+                    }
+                    continue;
+                }
+                if (isStrictEncryptedDnsOnly()) return null;
                 sock = new java.net.DatagramSocket();
-                if (udpProtector != null && !udpProtector.protect(sock)) continue;
+                if (udpProtector != null && !udpProtector.protect(sock)) {
+                    if (!selfExcluded) continue;
+                    safeLogW("domestic UDP/53 protect returned false on self-excluded app; continuing unprotected");
+                }
                 sock.setSoTimeout(650);
                 InetAddress target = InetAddress.getByName(dnsIp);
                 sock.send(new java.net.DatagramPacket(wireQuery, wireQuery.length, target, 53));
@@ -1457,10 +1581,15 @@ public final class ColgramDohResolver {
                     lastResolver = dnsIp + ":53-fast";
                     return java.util.Arrays.copyOf(buf, len);
                 }
+            } catch (java.net.SocketTimeoutException timeout) {
+                hadTimeout = true;
             } catch (Throwable ignored) {
             } finally {
                 if (sock != null) { try { sock.close(); } catch (Throwable ignored) {} }
             }
+        }
+        if (hadTimeout) {
+            domesticUdpBlockedUntil = System.currentTimeMillis() + DOMESTIC_UDP_COOLDOWN_MS;
         }
         return null;
     }
@@ -1468,11 +1597,16 @@ public final class ColgramDohResolver {
     private static byte[] queryEmergencyUdp(byte[] wireQuery, DatagramProtector udpProtector) {
         if (wireQuery == null || wireQuery.length < 12 || isStrictEncryptedDnsOnly()) return null;
         udpProtector = resolveUdpProtector(udpProtector);
+        boolean selfExcluded = ColgramDpiBypass.activeSystemDpiVpn() != null;
         for (String dnsIp : EMERGENCY_UDP_DNS) {
             java.net.DatagramSocket sock = null;
             try {
+                if (isStrictEncryptedDnsOnly()) return null;
                 sock = new java.net.DatagramSocket();
-                if (udpProtector != null && !udpProtector.protect(sock)) continue;
+                if (udpProtector != null && !udpProtector.protect(sock)) {
+                    if (!selfExcluded) continue;
+                    safeLogW("emergency UDP/53 protect returned false on self-excluded app; continuing unprotected");
+                }
                 sock.setSoTimeout(cellularNetwork ? 2000 : 1400);
                 InetAddress target = InetAddress.getByName(dnsIp);
                 sock.send(new java.net.DatagramPacket(wireQuery, wireQuery.length, target, 53));
@@ -1557,7 +1691,7 @@ public final class ColgramDohResolver {
             }
             if (existing != null) {
                 try {
-                    InetAddress[] shared = existing.get(4000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    InetAddress[] shared = existing.get(10_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
                     return (shared != null && shared.length > 0) ? shared.clone() : null;
                 } catch (Throwable ignored) {
                     return null;
@@ -1592,7 +1726,7 @@ public final class ColgramDohResolver {
                         }
                     }
                 } catch (Throwable t) {
-                    Log.i(TAG, pinned.key() + " cut or unreachable: " + t.getClass().getSimpleName());
+                    safeLogW(pinned.key() + " cut or unreachable: " + t.getClass().getSimpleName());
                     markCut(pinned.key(), System.currentTimeMillis());
                     if (lastWorkingEndpoint == pinned) lastWorkingEndpoint = null;
                 }
@@ -1736,7 +1870,9 @@ public final class ColgramDohResolver {
             private java.net.Socket openRaw(String host, int port) throws java.io.IOException {
                 String targetIp = (pinnedIp != null && !pinnedIp.isEmpty()) ? pinnedIp : host;
                 int timeoutMs = cellularNetwork ? CELLULAR_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS;
-                android.net.VpnService sysVpn = (protector == null) ? ColgramDpiBypass.activeSystemDpiVpn() : null;
+                android.net.VpnService activeSysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+                android.net.VpnService sysVpn = (protector == null) ? activeSysVpn : null;
+                boolean selfExcluded = (activeSysVpn != null);
                 if (ColgramNativeDesync.isAvailable() && isIpLiteral(targetIp) && (protector == null || sysVpn != null)) {
                     try {
                         ColgramNativeDesync.FdProtector fdProt = sysVpn != null ? sysVpn::protect : null;
@@ -1748,11 +1884,13 @@ public final class ColgramDohResolver {
                 java.net.Socket raw = new java.net.Socket(java.net.Proxy.NO_PROXY);
                 raw.setTcpNoDelay(true);
                 if (protector != null && !protector.protect(raw)) {
-                    try { raw.close(); } catch (Throwable ignored) {}
-                    throw new java.io.IOException("DoH socket protection failed");
+                    if (!selfExcluded) {
+                        try { raw.close(); } catch (Throwable ignored) {}
+                        throw new java.io.IOException("DoH socket protection failed");
+                    }
+                    safeLogW("DoH Java socket protect returned false on self-excluded app; continuing unprotected");
                 } else if (sysVpn != null && !sysVpn.protect(raw)) {
-                    try { raw.close(); } catch (Throwable ignored) {}
-                    throw new java.io.IOException("System DPI socket protection failed");
+                    safeLogW("System DPI socket protect returned false on self-excluded app; continuing unprotected");
                 }
                 ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(targetIp, port), timeoutMs);
                 return raw;
@@ -2297,18 +2435,28 @@ public final class ColgramDohResolver {
                                     ColgramNativeDesync.FdProtector fdProtector,
                                     long deadlineAt,
                                     List<java.net.Socket> activeSockets) throws Exception {
-        final boolean selfExcludedSoftFallback = (protector == null && fdProtector == null);
-        if (selfExcludedSoftFallback) {
-            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-            if (sysVpn != null) {
-                protector = sysVpn::protect;
-                fdProtector = sysVpn::protect;
-            }
+        android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+        // Allow soft-protect fallback whenever the app is excluded from System-DPI TUN (even when
+        // callers supply explicit protector != null), defeating MIUI/HyperOS/Knox protect() transients.
+        final boolean selfExcludedSoftFallback = (sysVpn != null)
+                || (protector == null && fdProtector == null);
+        if (protector == null && fdProtector == null && sysVpn != null) {
+            protector = sysVpn::protect;
+            fdProtector = sysVpn::protect;
         }
         String poolKey = endpoint.key() + "|" + ((protector != null || fdProtector != null) ? "P" : "D");
-        byte[] pooledReply = tryPooledQuery(endpoint, poolKey, request, deadlineAt, activeSockets);
+        long requestedBudgetMs = Math.max(0L, deadlineAt - System.currentTimeMillis());
+        boolean[] pooledAttempted = new boolean[1];
+        byte[] pooledReply = tryPooledQuery(endpoint, poolKey, request, deadlineAt, activeSockets, pooledAttempted);
         if (pooledReply != null && pooledReply.length >= 12) {
             return pooledReply;
+        }
+        if (pooledAttempted[0]) {
+            long restoredBudgetMs = Math.min(2600L, Math.max(800L, requestedBudgetMs));
+            deadlineAt = Math.max(deadlineAt, System.currentTimeMillis() + restoredBudgetMs);
+        }
+        if (singleAttemptHookForTest != null) {
+            return singleAttemptHookForTest.query(endpoint, request, protector, fdProtector, deadlineAt);
         }
         boolean canNative = ColgramNativeDesync.isAvailable() && (protector == null || fdProtector != null);
         // Spoofed RU-whitelist SNI (vk.com / max.ru) first on endpoints proven to accept it while
@@ -2324,7 +2472,7 @@ public final class ColgramDohResolver {
                     // Fail fast: never retry TLS modes against a TCP-unreachable IP!
                     throw tcpFail;
                 }
-                Log.w(TAG, "DoH native connect failed on self-excluded app for "
+                safeLogW("DoH native connect failed on self-excluded app for "
                         + endpoint.key() + "; falling back to Java socket");
             } catch (Throwable tlsOrHttpErr) {
                 // Fall back once to real SNI (or secondary spoofed SNI for AliDNS) if time remains
@@ -2350,7 +2498,7 @@ public final class ColgramDohResolver {
                 if (!(selfExcludedSoftFallback && System.currentTimeMillis() + 500L < deadlineAt)) {
                     throw tcpFail;
                 }
-                Log.w(TAG, "DoH native connect failed on self-excluded app for "
+                safeLogW("DoH native connect failed on self-excluded app for "
                         + endpoint.key() + "; falling back to Java socket");
             } catch (Throwable tlsOrHttpErr) {
                 if (System.currentTimeMillis() + 500L >= deadlineAt) {
@@ -2363,8 +2511,14 @@ public final class ColgramDohResolver {
                 endpoint.sni, false, deadlineAt, activeSockets, selfExcludedSoftFallback);
     }
 
+    static byte[] tryPooledQuery(Endpoint endpoint, String poolKey, byte[] request,
+                                 long deadlineAt, List<java.net.Socket> activeSockets) {
+        return tryPooledQuery(endpoint, poolKey, request, deadlineAt, activeSockets, null);
+    }
+
     private static byte[] tryPooledQuery(Endpoint endpoint, String poolKey, byte[] request,
-                                         long deadlineAt, List<java.net.Socket> activeSockets) {
+                                         long deadlineAt, List<java.net.Socket> activeSockets,
+                                         boolean[] outPooledAttempted) {
         PooledTlsConn conn = pollPooledConn(poolKey);
         if (conn == null) return null;
         long remaining = deadlineAt - System.currentTimeMillis();
@@ -2372,11 +2526,12 @@ public final class ColgramDohResolver {
             returnPooledConn(conn);
             return null;
         }
+        if (outPooledAttempted != null && outPooledAttempted.length > 0) {
+            outPooledAttempted[0] = true;
+        }
         boolean tracked = false;
         try {
-            int readTimeout = (int) Math.min(
-                    cellularNetwork ? CELLULAR_READ_TIMEOUT_MS : READ_TIMEOUT_MS,
-                    Math.max(300L, remaining));
+            int readTimeout = (int) Math.min(450L, Math.max(150L, remaining));
             conn.raw.setSoTimeout(readTimeout);
             conn.ssl.setSoTimeout(readTimeout);
             if (activeSockets != null) {
@@ -2408,6 +2563,7 @@ public final class ColgramDohResolver {
                 return reply;
             }
             conn.closeQuietly();
+            drainPoolKey(poolKey);
             return null;
         } catch (Throwable ignored) {
             if (tracked && activeSockets != null) {
@@ -2416,6 +2572,7 @@ public final class ColgramDohResolver {
                 }
             }
             conn.closeQuietly();
+            drainPoolKey(poolKey);
             return null;
         }
     }
@@ -2469,7 +2626,7 @@ public final class ColgramDohResolver {
                             endpoint.ip, endpoint.port, connectTimeout, 0, 0, fdProtector);
                 } catch (Throwable connectErr) {
                     if (softProtectFallback && fdProtector != null) {
-                        Log.w(TAG, "DoH protected native connect failed on self-excluded app for "
+                        safeLogW("DoH protected native connect failed on self-excluded app for "
                                 + endpoint.key() + "; retrying unprotected native");
                         try {
                             long remRetry = deadlineAt - System.currentTimeMillis();
@@ -2501,7 +2658,7 @@ public final class ColgramDohResolver {
                     if (!softProtectFallback) {
                         throw new TcpConnectException("DoH/DoT socket protection failed for " + endpoint.key());
                     }
-                    Log.w(TAG, "DoH Java socket protect returned false on self-excluded app for "
+                    safeLogW("DoH Java socket protect returned false on self-excluded app for "
                             + endpoint.key() + "; continuing unprotected");
                 }
                 if (activeSockets != null) {

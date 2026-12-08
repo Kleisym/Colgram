@@ -145,9 +145,28 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         self.assertIn("SHADOW_LIVE_WINDOW_SEC = 120", br)
         self.assertIn("spamReportLruCache", br)
         self.assertIn("ColgramSpamGuard.recordSenderBurstVerdict(senderId, report, true)", br)
+        self.assertIn('new ColgramColemailerEngine.ButtonSpec(kb.text, "url", btnUrl)', br)
+        self.assertNotIn('new ColgramColemailerEngine.ButtonSpec("url", kb.text, btnUrl)', br)
         on_media = br.split("public static void onMediaDownloadedForShadowAndCap(", 1)[1].split("/**", 1)[0]
         self.assertIn("ColgramHookHandler.notifyMediaFileLoaded(file);", on_media)
         self.assertNotIn("captureLazyShadowPhotoPreviewFromLoadedFile", on_media)
+
+        # 3b. ColgramVersionsActivity.java (CG33 P1-6): null & finishing Activity guard before Browser.openUrl, pure CRLF
+        cva_path = TEMPLATES / "ColgramVersionsActivity.java"
+        _assert_uniform_eol(self, cva_path, expect_crlf=True)
+        cva = _read(cva_path)
+        self.assertNotIn("Browser.openUrl(getParentActivity(),", cva)
+        self.assertGreaterEqual(cva.count("!= null && !"), 2)
+
+        # 3c. ColgramUpdater.java (CG33 P2-1): async background SHA-256 verification before launching APK installer, pure LF
+        upd_path = CORE / "ColgramUpdater.java"
+        _assert_uniform_eol(self, upd_path, expect_crlf=False)
+        upd = _read(upd_path)
+        self.assertIn("PENDING_INSTALL_VERIFYING", upd)
+        resume_body = upd.split("public static boolean resumePendingInstallIfAllowed(", 1)[1].split("private static void savePendingInstallPrefs(", 1)[0]
+        self.assertIn("executor.execute(() -> {", resume_body)
+        self.assertIn("postToMain(() -> launchApkInstallerIntent(appCtx, apk));", resume_body)
+        self.assertLess(resume_body.index("executor.execute("), resume_body.index("sha256Hex(apk)"))
 
         # 4. ColgramObservedPresenceStore.java: 30s debounce + background executor
         obs = _read(CORE / "ColgramObservedPresenceStore.java")
@@ -191,6 +210,9 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         self.assertIn("motionBackgroundDrawable.setIndeterminateAnimation(false);", theme)
         self.assertNotIn("motionBackgroundDrawable.setIndeterminateAnimation(true);", theme)
         self.assertIn("WeakHashMap<ResourcesProvider, SparseIntArray> colgramProviderColorCache", theme)
+        self.assertIn("default boolean colgramSupportsStaticColorCache() {\n            return false;\n        }", theme)
+        self.assertIn("&& !colgramProviderAlreadyGuarded\n                && provider.colgramSupportsStaticColorCache();", theme)
+        self.assertNotIn("(!colgramProviderAlreadyGuarded || colgramCyberActive)", theme)
         self.assertIn("colgramProviderEntries = colgramProviderColorCache.get(provider);", theme)
         self.assertIn("ColgramDesignConfig.getRevision()", theme)
 

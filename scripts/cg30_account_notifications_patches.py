@@ -599,8 +599,11 @@ def _patch_notifications_controller(repo_path: str, patch_file_eol=None) -> None
                 "                if (!uc.isConfigLoaded()) {\n"
                 "                    uc.loadConfig();\n"
                 "                }\n"
+                "                if (!uc.isClientActivated()) {\n"
+                "                    continue;\n"
+                "                }\n"
                 "                NotificationsController nc = getInstance(a);\n"
-                "                if (uc.isClientActivated() && isAccountNotificationAllowed(a)) {\n"
+                "                if (isAccountNotificationAllowed(a)) {\n"
                 "                    nc.showNotifications();\n"
                 "                } else {\n"
                 "                    nc.suppressAccountNotificationsNow();\n"
@@ -610,7 +613,9 @@ def _patch_notifications_controller(repo_path: str, patch_file_eol=None) -> None
                 "            if (badgeAcc < 0 || badgeAcc >= UserConfig.MAX_ACCOUNT_COUNT) {\n"
                 "                badgeAcc = 0;\n"
                 "            }\n"
-                "            getInstance(badgeAcc).updateBadge();\n"
+                "            if (UserConfig.getInstance(badgeAcc).isClientActivated()) {\n"
+                "                getInstance(badgeAcc).updateBadge();\n"
+                "            }\n"
                 "        } catch (Throwable e) {\n"
                 "            FileLog.e(e);\n"
                 "        }\n"
@@ -630,6 +635,56 @@ def _patch_notifications_controller(repo_path: str, patch_file_eol=None) -> None
         ],
         "NotificationsController add account notification policy and sync helpers (CG30)",
         marker="public static void syncAllAccountsNotificationsState()",
+        patch_file_eol=patch_file_eol,
+    )
+    # 11b. Upgrade older syncAllAccountsNotificationsState() bodies in-place to skip unactivated slots (CG33)
+    _patch_pairs(
+        path,
+        [
+            (
+                "            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {\n"
+                "                UserConfig uc = UserConfig.getInstance(a);\n"
+                "                if (!uc.isConfigLoaded()) {\n"
+                "                    uc.loadConfig();\n"
+                "                }\n"
+                "                NotificationsController nc = getInstance(a);\n"
+                "                if (uc.isClientActivated() && isAccountNotificationAllowed(a)) {\n"
+                "                    nc.showNotifications();\n"
+                "                } else {\n"
+                "                    nc.suppressAccountNotificationsNow();\n"
+                "                }\n"
+                "            }\n"
+                "            int badgeAcc = UserConfig.selectedAccount;\n"
+                "            if (badgeAcc < 0 || badgeAcc >= UserConfig.MAX_ACCOUNT_COUNT) {\n"
+                "                badgeAcc = 0;\n"
+                "            }\n"
+                "            getInstance(badgeAcc).updateBadge();\n",
+                "            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {\n"
+                "                UserConfig uc = UserConfig.getInstance(a);\n"
+                "                if (!uc.isConfigLoaded()) {\n"
+                "                    uc.loadConfig();\n"
+                "                }\n"
+                "                if (!uc.isClientActivated()) {\n"
+                "                    continue;\n"
+                "                }\n"
+                "                NotificationsController nc = getInstance(a);\n"
+                "                if (isAccountNotificationAllowed(a)) {\n"
+                "                    nc.showNotifications();\n"
+                "                } else {\n"
+                "                    nc.suppressAccountNotificationsNow();\n"
+                "                }\n"
+                "            }\n"
+                "            int badgeAcc = UserConfig.selectedAccount;\n"
+                "            if (badgeAcc < 0 || badgeAcc >= UserConfig.MAX_ACCOUNT_COUNT) {\n"
+                "                badgeAcc = 0;\n"
+                "            }\n"
+                "            if (UserConfig.getInstance(badgeAcc).isClientActivated()) {\n"
+                "                getInstance(badgeAcc).updateBadge();\n"
+                "            }\n",
+            ),
+        ],
+        "NotificationsController.syncAllAccountsNotificationsState skip unactivated slots (CG33)",
+        marker="if (!uc.isClientActivated()) {\n                    continue;\n                }\n                NotificationsController nc = getInstance(a);",
         patch_file_eol=patch_file_eol,
     )
 

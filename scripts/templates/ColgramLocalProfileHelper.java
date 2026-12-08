@@ -44,12 +44,14 @@ public final class ColgramLocalProfileHelper {
 
     public static final long LOCAL_ID_BASE = -1000001L;
     public static final String LOCAL_SLUG_PREFIX = "colgram_local_";
+    public static final String LOCAL_PREVIEW_SLUG = LOCAL_SLUG_PREFIX + "0";
     public static final String LOCAL_BANNER_TEXT = "Локальный подарок · видите только вы";
     public static final String LOCAL_PREVIEW_TAG = "Локальный предпросмотр · видите только вы";
 
     private static final ConcurrentHashMap<String, TLRPC.Document> DOC_B64_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, CachedPeerColor> PEER_COLOR_CACHE = new ConcurrentHashMap<>();
     private static volatile MessagesController.PeerColors fallbackProfilePeerColors;
+    private static volatile String lastDraftPreviewFallbackKey = "gift";
 
     private static final class CachedPeerColor {
         final String key;
@@ -68,12 +70,12 @@ public final class ColgramLocalProfileHelper {
     // -------------------------------------------------------------------------
 
     public static long toSyntheticId(long localId) {
-        long safe = localId > 0L ? localId : 1L;
+        long safe = localId > 0L ? localId : 0L;
         return LOCAL_ID_BASE - safe;
     }
 
     public static String toLocalSlug(long localId) {
-        return LOCAL_SLUG_PREFIX + Math.max(1L, localId);
+        return LOCAL_SLUG_PREFIX + Math.max(0L, localId);
     }
 
     public static boolean isLocalSlug(String slug) {
@@ -91,6 +93,14 @@ public final class ColgramLocalProfileHelper {
             return true;
         }
         return isLocalGift(saved.gift);
+    }
+
+    public static boolean isLocalDraftPreview(TL_stars.StarGift gift) {
+        return isLocalGift(gift) && extractLocalId(gift) <= 0L;
+    }
+
+    public static boolean isLocalDraftPreview(TL_stars.SavedStarGift saved) {
+        return isLocalGift(saved) && extractLocalId(saved) <= 0L;
     }
 
     public static long extractLocalIdFromSlug(String slug) {
@@ -733,6 +743,8 @@ public final class ColgramLocalProfileHelper {
             if (spec != null && !TextUtils.isEmpty(spec.fallbackRawKey)) {
                 return spec.fallbackRawKey;
             }
+        } else if (isLocalGift(gift) && !TextUtils.isEmpty(lastDraftPreviewFallbackKey)) {
+            return lastDraftPreviewFallbackKey;
         }
         return "gift";
     }
@@ -768,6 +780,29 @@ public final class ColgramLocalProfileHelper {
         return createOfflineGiftDrawable(key, sizePx);
     }
 
+    public static void recycleOfflineDrawable(RLottieDrawable drawable) {
+        if (drawable == null) return;
+        try {
+            drawable.stop();
+            drawable.setCallback(null);
+            drawable.recycle(false);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void recycleOfflineDrawableFromImageReceiver(org.telegram.messenger.ImageReceiver receiver) {
+        if (receiver == null) return;
+        android.graphics.drawable.Drawable prev = receiver.getStaticThumb();
+        if (prev instanceof RLottieDrawable) {
+            receiver.setImageBitmap((android.graphics.drawable.Drawable) null);
+            recycleOfflineDrawable((RLottieDrawable) prev);
+        }
+    }
+
+    public static void recycleOfflineDrawableFromBackupImageView(BackupImageView imageView) {
+        if (imageView == null) return;
+        recycleOfflineDrawableFromImageReceiver(imageView.getImageReceiver());
+    }
+
     public static boolean applyOfflineFallbackToImageReceiver(int account,
                                                               org.telegram.messenger.ImageReceiver receiver,
                                                               TL_stars.StarGift gift,
@@ -775,9 +810,13 @@ public final class ColgramLocalProfileHelper {
         if (receiver == null || gift == null || gift.getDocument() != null || !isLocalGift(gift)) {
             return false;
         }
+        android.graphics.drawable.Drawable prev = receiver.getStaticThumb();
         int px = AndroidUtilities.dp(Math.max(24, sizeDp));
         RLottieDrawable drawable = createOfflineGiftDrawable(account, gift, px);
         receiver.setImageBitmap(drawable);
+        if (prev instanceof RLottieDrawable && prev != drawable) {
+            recycleOfflineDrawable((RLottieDrawable) prev);
+        }
         return true;
     }
 
@@ -788,9 +827,14 @@ public final class ColgramLocalProfileHelper {
         if (imageView == null || gift == null || gift.getDocument() != null || !isLocalGift(gift)) {
             return false;
         }
+        org.telegram.messenger.ImageReceiver receiver = imageView.getImageReceiver();
+        android.graphics.drawable.Drawable prev = receiver != null ? receiver.getStaticThumb() : null;
         int px = AndroidUtilities.dp(Math.max(24, sizeDp));
         RLottieDrawable drawable = createOfflineGiftDrawable(account, gift, px);
         imageView.setImageDrawable(drawable);
+        if (prev instanceof RLottieDrawable && prev != drawable) {
+            recycleOfflineDrawable((RLottieDrawable) prev);
+        }
         return true;
     }
 
@@ -822,9 +866,20 @@ public final class ColgramLocalProfileHelper {
         return r;
     }
 
+    /** Builds a strictly read-only draft preview SavedStarGift with sentinel localId == 0L (slug colgram_local_0). */
+    public static TL_stars.SavedStarGift buildDraftPreviewStarGift(int account, LocalGiftSpec spec) {
+        if (spec == null) return null;
+        LocalGiftSpec copy = spec.copy();
+        copy.localId = 0L;
+        return buildSavedStarGift(account, copy);
+    }
+
     public static TL_stars.SavedStarGift buildSavedStarGift(int account, LocalGiftSpec spec) {
         if (spec == null) return null;
-        long localId = Math.max(1L, spec.localId);
+        long localId = spec.localId > 0L ? spec.localId : 0L;
+        if (localId == 0L && !TextUtils.isEmpty(spec.fallbackRawKey)) {
+            lastDraftPreviewFallbackKey = spec.fallbackRawKey;
+        }
         long synthId = toSyntheticId(localId);
         long selfId = 0L;
         try {
@@ -974,7 +1029,13 @@ public final class ColgramLocalProfileHelper {
 
     public static String getLocalGiftSenderLabel(int account, TL_stars.SavedStarGift saved) {
         long localId = extractLocalId(saved);
-        if (localId <= 0L) return null;
+        if (localId <= 0L) {
+            if (saved != null && saved.gift instanceof TL_stars.TL_starGiftUnique
+                    && !TextUtils.isEmpty(saved.gift.owner_name)) {
+                return saved.gift.owner_name;
+            }
+            return null;
+        }
         LocalGiftSpec spec = ColgramLocalProfileStore.getGiftByIdReadOnly(account, localId);
         if (spec == null) return "Анонимно";
         if (spec.senderAnonymous || TextUtils.isEmpty(spec.senderName)) {

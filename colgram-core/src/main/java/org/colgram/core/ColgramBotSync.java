@@ -1167,19 +1167,19 @@ public class ColgramBotSync {
             // present, `return` before installing anything. That was the direct cause of the
             // measured failure: the emulator advertises a ULA, the early return fired, and
             // 2434 connects to `2001:67c:4e8:f004::9` timed out with the fix never installed.
-            // Bring the IPv4-forcing proxy up early; it is lazily bound to 127.0.0.1 and is a
-            // cheap no-op when the device turns out to have a working v6 path.
-            colgramIpv4ProxyPort();
-            if (colgramDeviceHasIpv6()) {
-                // An IPv6 interface exists - but that says nothing about whether Telegram's
-                // AAAA records are REACHABLE, which is the only thing that matters here.
-                //
-                // Do NOT set colgramIpv4Forced here: the flag means "policy enforced", and
-                // setting it on a device whose route is merely PRESENT (not proven working)
-                // would disable the per-request fallback for the process lifetime.
-                Log.i(TAG, "IPv6 interface present; dial-level pin installed anyway "
-                        + "(presence != routability)");
-            }
+            // Defer loopback proxy warm-bind and NetworkInterface IPv6 enumeration off the Main
+            // Thread so ApplicationLoader.onCreate() stays instant on cold start & post-update.
+            Thread asyncInit = new Thread(() -> {
+                try {
+                    colgramIpv4ProxyPort();
+                    if (colgramDeviceHasIpv6()) {
+                        Log.i(TAG, "IPv6 interface present; dial-level pin installed anyway "
+                                + "(presence != routability)");
+                    }
+                } catch (Throwable ignored) {}
+            }, "colgram-ipv4-policy-init");
+            asyncInit.setDaemon(true);
+            asyncInit.start();
             String opts = "-Djava.net.preferIPv4Stack=true";
             // Do not clobber options a previous run or another component already set.
             try {

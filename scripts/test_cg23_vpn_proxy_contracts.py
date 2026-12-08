@@ -99,7 +99,7 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         net_tr = _extract_method(pm, "public static void onSystemNetworkTransition(")
         self.assertIn("ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx)", net_tr)
         dpi_tr = _extract_method(pm, "public static void onSystemDpiTransition(final boolean active)")
-        self.assertIn("if (isTelegramConnected())", dpi_tr)
+        self.assertIn("shouldSkipSystemDpiTeardown(active, tgConnected", dpi_tr)
 
     def test_failure1_1500ms_initial_packet_and_late_clienthello_desync(self):
         dpi = _read(CORE / "ColgramDpiBypass.java")

@@ -231,11 +231,28 @@ public final class ColgramCg30PerfCpuTest {
         checkEq(boolean.class, isBotMethod.getReturnType(), "isMtprotoBotAccount return type");
     }
 
+    private static void testCg33UpdaterAsyncAndButtonSpecOrder() throws Exception {
+        // P1-5: ButtonSpec constructor argument order is (text, type, value)
+        ColgramColemailerEngine.ButtonSpec btn =
+                new ColgramColemailerEngine.ButtonSpec("Открыть канал", "url", "https://t.me/example");
+        checkEq("Открыть канал", btn.text, "ButtonSpec.text must receive label");
+        checkEq("url", btn.type, "ButtonSpec.type must receive 'url'");
+        checkEq("https://t.me/example", btn.value, "ButtonSpec.value must receive URL");
+
+        // P2-1: ColgramUpdater guards async pending-install SHA-256 verification
+        Field verifyingField = ColgramUpdater.class.getDeclaredField("PENDING_INSTALL_VERIFYING");
+        checkEq(java.util.concurrent.atomic.AtomicBoolean.class, verifyingField.getType(),
+                "PENDING_INSTALL_VERIFYING must be AtomicBoolean");
+        check(!ColgramUpdater.resumePendingInstallIfAllowed(null),
+                "resumePendingInstallIfAllowed(null) must safely return false");
+    }
+
     public static void main(String[] args) throws Exception {
         testWallpaperScalingContract();
         testSpamGuardFastSkipAndSinglePassCatalogue();
         testObservedPresenceStoreAsyncDebounce();
         testBotSyncCachedUserConfigReflection();
+        testCg33UpdaterAsyncAndButtonSpecOrder();
         System.out.println("ColgramCg30PerfCpuTest: ALL " + passed + " CHECKS PASSED");
     }
 }

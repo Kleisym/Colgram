@@ -59,14 +59,17 @@ public final class ColgramProfileBuilder {
             if (outbound == null) throw new IllegalArgumentException("протокол узла не поддерживается");
             outbound.put("tag", "selected");
             JSONObject root = new JSONObject();
+            boolean enableIpv6 = ColgramDohResolver.hasGlobalRoutableIpv6();
+            JSONArray routeCidrs = new JSONArray().put("0.0.0.0/0");
+            if (enableIpv6) routeCidrs.put("::/0");
             root.put("log", new JSONObject().put("level", "warn").put("timestamp", true));
-            root.put("dns", dns());
-            root.put("inbounds", inbounds());
+            root.put("dns", dns(enableIpv6));
+            root.put("inbounds", inbounds(enableIpv6));
             root.put("outbounds", new JSONArray().put(outbound)
                     .put(new JSONObject().put("type", "direct").put("tag", "direct")));
             root.put("route", new JSONObject().put("final", "selected").put("auto_detect_interface", true)
                     .put("rules", new JSONArray().put(new JSONObject()
-                            .put("ip_cidr", new JSONArray().put("0.0.0.0/0").put("::/0"))
+                            .put("ip_cidr", routeCidrs)
                             .put("outbound", "selected"))));
             return root.toString();
         } catch (Exception failure) {
@@ -121,15 +124,18 @@ public final class ColgramProfileBuilder {
 
             // Everything through the group: that is what the user paid for. Without this rule
             // the TUN comes up and routes nothing, which looks exactly like a broken subscription.
+            boolean enableIpv6 = ColgramDohResolver.hasGlobalRoutableIpv6();
+            JSONArray routeCidrs = new JSONArray().put("0.0.0.0/0");
+            if (enableIpv6) routeCidrs.put("::/0");
             JSONArray rules = new JSONArray();
             rules.put(new JSONObject()
-                    .put("ip_cidr", new JSONArray().put("0.0.0.0/0").put("::/0"))
+                    .put("ip_cidr", routeCidrs)
                     .put("outbound", "auto"));
 
             JSONObject root = new JSONObject();
             root.put("log", new JSONObject().put("level", "warn").put("timestamp", true));
-            root.put("dns", dns());
-            root.put("inbounds", inbounds());
+            root.put("dns", dns(enableIpv6));
+            root.put("inbounds", inbounds(enableIpv6));
             root.put("outbounds", outbounds);
             root.put("route", new JSONObject().put("rules", rules));
             return root.toString();
@@ -713,7 +719,8 @@ public final class ColgramProfileBuilder {
                     .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"))
                     // Route remaining non-53/non-443 generic UDP directly so idle app UDP never pins CallListener SOCKS5 slots.
                     .put(new JSONObject().put("network", "udp").put("outbound", "direct"));
-            JSONArray tunAddrs = new JSONArray().put("172.19.0.1/30");
+            // RFC 2544 benchmark range has zero overlap with RFC 1918 / 172.16.0.0/12 exclude CIDRs.
+            JSONArray tunAddrs = new JSONArray().put("198.18.0.1/30");
             JSONArray routeAddrs = new JSONArray().put("0.0.0.0/0");
             if (enableIpv6) {
                 tunAddrs.put("fdfe:dcba:9876::1/126");
@@ -756,8 +763,12 @@ public final class ColgramProfileBuilder {
     }
 
     private static JSONArray inbounds() throws Exception {
+        return inbounds(ColgramDohResolver.hasGlobalRoutableIpv6());
+    }
+
+    private static JSONArray inbounds(boolean enableIpv6) throws Exception {
         JSONArray inbounds = new JSONArray();
-        inbounds.put(tunInbound());
+        inbounds.put(tunInbound(enableIpv6));
         inbounds.put(new JSONObject()
                 .put("type", "mixed")
                 .put("tag", "mixed-in")
@@ -781,11 +792,22 @@ public final class ColgramProfileBuilder {
      * key at all, so a profile written against that older shape would be refused by name.
      */
     private static JSONObject tunInbound() throws org.json.JSONException {
+        return tunInbound(ColgramDohResolver.hasGlobalRoutableIpv6());
+    }
+
+    private static JSONObject tunInbound(boolean enableIpv6) throws org.json.JSONException {
+        JSONArray address = new JSONArray().put("172.19.0.1/30");
+        JSONArray routeAddress = new JSONArray().put("0.0.0.0/0");
+        if (enableIpv6) {
+            address.put("fdfe:dcba:9876::1/126");
+            routeAddress.put("::/0");
+        }
         return new JSONObject()
                 .put("type", "tun")
                 .put("tag", "tun-in")
                 // A fixed name so the interface is recognisable in `ip addr` when diagnosing.
                 .put("interface_name", "colgram0")
+                .put("stack", "gvisor")
                 // The list under "address", which is this field's current name.
                 //
                 // An intermediate version of this wrote inet4_address and inet6_address instead, on the
@@ -803,10 +825,8 @@ public final class ColgramProfileBuilder {
                 // which reads like the list form being the problem when it is the opposite: both spellings
                 // are legacy and the merged one is the address list. The schema test in
                 // ColgramTunInboundDeviceTest is what settles this rather than the error message.
-                .put("address", new JSONArray()
-                        .put("172.19.0.1/30")
-                        .put("fdfe:dcba:9876::1/126"))
-                .put("mtu", 9000)
+                .put("address", address)
+                .put("mtu", 1280)
                 // The whole point: every route the device has goes into the tunnel.
                 .put("auto_route", true)
                 // AND the default routes, named explicitly. auto_route on its own is not enough,
@@ -815,7 +835,7 @@ public final class ColgramProfileBuilder {
                 // nothing - which is the same invisible failure the missing TUN inbound caused,
                 // one layer further in. Measured on the device:
                 //   engine asked for addresses=[172.19.0.1/30, ...] routes=[]
-                .put("route_address", new JSONArray().put("0.0.0.0/0").put("::/0"))
+                .put("route_address", routeAddress)
                 // strict_route stops traffic escaping around the tunnel via the physical
                 // interface, which is what makes "covers the whole phone" true rather than
                 // "usually covers the phone".
@@ -823,39 +843,63 @@ public final class ColgramProfileBuilder {
     }
 
     /**
-     * A resolver reached outside the tunnel.
-     *
-     * Resolving through the tunnel would be a loop: while the first node is down the name would
-     * resolve to nothing, leaving no way out to reach the second one. The detour on the DNS
-     * outbound is what breaks it.
+     * Resolvers reached outside the tunnel with RU-safe DoH fallbacks alongside 1.1.1.1 so
+     * TSPU throttling of 1.1.1.1 never stalls Subscription VPN DNS resolution.
      */
     private static JSONObject dns() throws Exception {
-        return new JSONObject()
-                .put("servers", new JSONArray().put(new JSONObject()
-                        // The new DNS server shape, required since 1.14: a transport type with the
-                        // real resolver nested under "server". The old flat "address" form was
-                        // removed outright, and the engine says so by name - which is what a
-                        // source-level check could never have caught.
+        return dns(ColgramDohResolver.hasGlobalRoutableIpv6());
+    }
+
+    private static JSONObject dns(boolean enableIpv6) throws Exception {
+        JSONArray servers = new JSONArray()
+                .put(new JSONObject()
+                        .put("type", "https")
+                        .put("tag", "dns-adguard")
+                        .put("server", "94.140.14.14")
+                        .put("path", "/dns-query"))
+                .put(new JSONObject()
+                        .put("type", "https")
+                        .put("tag", "dns-google-ip")
+                        .put("server", "8.8.8.8")
+                        .put("path", "/dns-query"))
+                .put(new JSONObject()
+                        .put("type", "https")
+                        .put("tag", "dns-google")
+                        .put("server", "dns.google")
+                        .put("path", "/dns-query")
+                        .put("domain_resolver", "dns-google-ip"))
+                .put(new JSONObject()
+                        .put("type", "udp")
+                        .put("tag", "dns-yandex-udp")
+                        .put("server", "77.88.8.8"))
+                .put(new JSONObject()
+                        .put("type", "https")
+                        .put("tag", "dns-yandex")
+                        .put("server", "common.dot.dns.yandex.net")
+                        .put("path", "/dns-query")
+                        .put("domain_resolver", "dns-yandex-udp"))
+                .put(new JSONObject()
+                        .put("type", "https")
+                        .put("tag", "dns-sb")
+                        .put("server", "doh.dns.sb")
+                        .put("path", "/dns-query")
+                        .put("domain_resolver", "dns-adguard"))
+                .put(new JSONObject()
                         .put("type", "https")
                         .put("tag", "dns-out")
                         .put("server", "1.1.1.1")
-                        .put("path", "/dns-query")
-                        // NO DETOUR, and that is the fix rather than a simplification. The engine
-                        // starts DNS before it has resolved the detour, so naming one fails the
-                        // whole profile - "start dns/https[dns-out]: detour to an empty direct
-                        // outbound makes no sense" - and checkConfig accepts it, so nothing else
-                        // in the suite noticed. Measured on the device: with this detour the
-                        // service refused to start at all; without any DNS block it came up and
-                        // asked for the tunnel.
-                        //
-                        // Leaving the detour off is also correct rather than merely working:
-                        // resolving the node's own name through the tunnel is a loop, since while
-                        // the first node is down its name resolves to nothing and there is no way
-                        // out to reach the second one. A DoH resolver reached on the real network
-                        // is the resolver that can actually break that loop.
-                        ))
-                .put("final", "dns-out")
-                .put("strategy", "prefer_ipv4");
+                        .put("path", "/dns-query"));
+        JSONArray dnsRules = new JSONArray()
+                .put(new JSONObject()
+                        .put("domain_suffix", new JSONArray()
+                                .put(".ru").put(".xn--p1ai").put(".su").put(".by").put(".kz"))
+                        .put("action", "route")
+                        .put("server", "dns-yandex"));
+        return new JSONObject()
+                .put("servers", servers)
+                .put("rules", dnsRules)
+                .put("final", "dns-adguard")
+                .put("strategy", enableIpv6 ? "prefer_ipv4" : "ipv4_only");
     }
 
     private static JSONObject directOutbound() throws org.json.JSONException {

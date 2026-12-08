@@ -682,6 +682,110 @@ public final class ColgramFakeChatStore {
         return stmts;
     }
 
+    /**
+     * Returns the CREATE TABLE IF NOT EXISTS statements for Fake Chat Studio.
+     * Pure-JVM testable without Android SQLite.
+     */
+    public static List<String> getCreateTableStatements() {
+        List<String> stmts = new ArrayList<>(3);
+        stmts.add("CREATE TABLE IF NOT EXISTS fake_threads ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "account INTEGER NOT NULL,"
+                + "real_user_id INTEGER NOT NULL DEFAULT 0,"
+                + "custom_name TEXT NOT NULL DEFAULT '',"
+                + "custom_username TEXT NOT NULL DEFAULT '',"
+                + "custom_avatar_path TEXT NOT NULL DEFAULT '',"
+                + "verified INTEGER NOT NULL DEFAULT 0,"
+                + "premium INTEGER NOT NULL DEFAULT 0,"
+                + "emoji_status_doc_id INTEGER NOT NULL DEFAULT 0,"
+                + "status_mode TEXT NOT NULL DEFAULT 'online',"
+                + "status_custom_text TEXT NOT NULL DEFAULT '',"
+                + "draft_text TEXT NOT NULL DEFAULT '',"
+                + "updated_at INTEGER NOT NULL DEFAULT 0,"
+                + "custom_bio TEXT NOT NULL DEFAULT '',"
+                + "custom_phone TEXT NOT NULL DEFAULT '',"
+                + "pinned_msg_id INTEGER NOT NULL DEFAULT 0,"
+                + "muted INTEGER NOT NULL DEFAULT 0,"
+                + "pinned_in_list INTEGER NOT NULL DEFAULT 0,"
+                + "unread_count INTEGER NOT NULL DEFAULT 0,"
+                + "profile_customized INTEGER NOT NULL DEFAULT 0,"
+                + "custom_birthday TEXT NOT NULL DEFAULT '',"
+                + "custom_channel TEXT NOT NULL DEFAULT '',"
+                + "badge_type TEXT NOT NULL DEFAULT '',"
+                + "peer_type TEXT NOT NULL DEFAULT 'user',"
+                + "real_dialog_id INTEGER NOT NULL DEFAULT 0,"
+                + "member_count INTEGER NOT NULL DEFAULT 0"
+                + ")");
+        stmts.add("CREATE TABLE IF NOT EXISTS fake_messages ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "thread_id INTEGER NOT NULL,"
+                + "is_out INTEGER NOT NULL DEFAULT 1,"
+                + "msg_kind TEXT NOT NULL DEFAULT 'message',"
+                + "text TEXT NOT NULL DEFAULT '',"
+                + "entities_json TEXT NOT NULL DEFAULT '[]',"
+                + "date_sec INTEGER NOT NULL DEFAULT 0,"
+                + "edit_date_sec INTEGER NOT NULL DEFAULT 0,"
+                + "read_state INTEGER NOT NULL DEFAULT 2,"
+                + "reply_to_msg_id INTEGER NOT NULL DEFAULT 0,"
+                + "fwd_from_name TEXT NOT NULL DEFAULT '',"
+                + "fwd_from_user_id INTEGER NOT NULL DEFAULT 0,"
+                + "media_type TEXT NOT NULL DEFAULT '',"
+                + "media_path TEXT NOT NULL DEFAULT '',"
+                + "thumb_path TEXT NOT NULL DEFAULT '',"
+                + "media_w INTEGER NOT NULL DEFAULT 0,"
+                + "media_h INTEGER NOT NULL DEFAULT 0,"
+                + "media_duration INTEGER NOT NULL DEFAULT 0,"
+                + "media_size INTEGER NOT NULL DEFAULT 0,"
+                + "waveform_b64 TEXT NOT NULL DEFAULT '',"
+                + "tl_doc_blob BLOB,"
+                + "reactions_json TEXT NOT NULL DEFAULT '[]',"
+                + "service_type TEXT NOT NULL DEFAULT '',"
+                + "service_meta_json TEXT NOT NULL DEFAULT '{}',"
+                + "sort_order INTEGER NOT NULL DEFAULT 0,"
+                + "sender_user_id INTEGER NOT NULL DEFAULT 0,"
+                + "sender_name TEXT NOT NULL DEFAULT '',"
+                + "views_count INTEGER NOT NULL DEFAULT 0"
+                + ")");
+        stmts.add("CREATE TABLE IF NOT EXISTS fake_meta ("
+                + "key TEXT PRIMARY KEY,"
+                + "value TEXT NOT NULL DEFAULT ''"
+                + ")");
+        return stmts;
+    }
+
+    /**
+     * Returns the CREATE INDEX IF NOT EXISTS statements for Fake Chat Studio.
+     * Must always run AFTER all ALTER TABLE column migrations are complete.
+     */
+    public static List<String> getCreateIndexStatements() {
+        List<String> stmts = new ArrayList<>(4);
+        stmts.add("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_updated "
+                + "ON fake_threads(account, pinned_in_list DESC, updated_at DESC)");
+        stmts.add("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_real "
+                + "ON fake_threads(account, real_user_id)");
+        stmts.add("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_dialog "
+                + "ON fake_threads(account, real_dialog_id)");
+        stmts.add("CREATE INDEX IF NOT EXISTS idx_fake_messages_thread_order "
+                + "ON fake_messages(thread_id, sort_order ASC, id ASC)");
+        return stmts;
+    }
+
+    /**
+     * Returns the complete ordered SQL sequence for upgrading from v1/v2 to v3:
+     * ALTER TABLE column migrations -> dialog_id backfill -> DROP old index -> CREATE INDEXes.
+     */
+    public static List<String> buildSchemaUpgradePlan(
+            Set<String> existingThreadColumns,
+            Set<String> existingMsgColumns) {
+        List<String> plan = new ArrayList<>();
+        plan.addAll(getSchemaUpgradeStatements(existingThreadColumns));
+        plan.addAll(getMessageSchemaUpgradeStatements(existingMsgColumns));
+        plan.add("UPDATE fake_threads SET real_dialog_id = real_user_id WHERE real_dialog_id = 0 AND real_user_id > 0");
+        plan.add("DROP INDEX IF EXISTS idx_fake_threads_acc_updated");
+        plan.addAll(getCreateIndexStatements());
+        return plan;
+    }
+
     private static final class DbHelper extends SQLiteOpenHelper {
         DbHelper(Context ctx) {
             super(ctx, DB_NAME, null, DB_VERSION);
@@ -701,135 +805,114 @@ public final class ColgramFakeChatStore {
             } catch (Throwable ignored) {}
         }
 
-        @Override
-        public void onCreate(SQLiteDatabase db) {
-            db.execSQL("CREATE TABLE IF NOT EXISTS fake_threads ("
-                    + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                    + "account INTEGER NOT NULL,"
-                    + "real_user_id INTEGER NOT NULL DEFAULT 0,"
-                    + "custom_name TEXT NOT NULL DEFAULT '',"
-                    + "custom_username TEXT NOT NULL DEFAULT '',"
-                    + "custom_avatar_path TEXT NOT NULL DEFAULT '',"
-                    + "verified INTEGER NOT NULL DEFAULT 0,"
-                    + "premium INTEGER NOT NULL DEFAULT 0,"
-                    + "emoji_status_doc_id INTEGER NOT NULL DEFAULT 0,"
-                    + "status_mode TEXT NOT NULL DEFAULT 'online',"
-                    + "status_custom_text TEXT NOT NULL DEFAULT '',"
-                    + "draft_text TEXT NOT NULL DEFAULT '',"
-                    + "updated_at INTEGER NOT NULL DEFAULT 0,"
-                    + "custom_bio TEXT NOT NULL DEFAULT '',"
-                    + "custom_phone TEXT NOT NULL DEFAULT '',"
-                    + "pinned_msg_id INTEGER NOT NULL DEFAULT 0,"
-                    + "muted INTEGER NOT NULL DEFAULT 0,"
-                    + "pinned_in_list INTEGER NOT NULL DEFAULT 0,"
-                    + "unread_count INTEGER NOT NULL DEFAULT 0,"
-                    + "profile_customized INTEGER NOT NULL DEFAULT 0,"
-                    + "custom_birthday TEXT NOT NULL DEFAULT '',"
-                    + "custom_channel TEXT NOT NULL DEFAULT '',"
-                    + "badge_type TEXT NOT NULL DEFAULT '',"
-                    + "peer_type TEXT NOT NULL DEFAULT 'user',"
-                    + "real_dialog_id INTEGER NOT NULL DEFAULT 0,"
-                    + "member_count INTEGER NOT NULL DEFAULT 0"
-                    + ")");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_updated "
-                    + "ON fake_threads(account, pinned_in_list DESC, updated_at DESC)");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_real "
-                    + "ON fake_threads(account, real_user_id)");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_dialog "
-                    + "ON fake_threads(account, real_dialog_id)");
-
-            db.execSQL("CREATE TABLE IF NOT EXISTS fake_messages ("
-                    + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                    + "thread_id INTEGER NOT NULL,"
-                    + "is_out INTEGER NOT NULL DEFAULT 1,"
-                    + "msg_kind TEXT NOT NULL DEFAULT 'message',"
-                    + "text TEXT NOT NULL DEFAULT '',"
-                    + "entities_json TEXT NOT NULL DEFAULT '[]',"
-                    + "date_sec INTEGER NOT NULL DEFAULT 0,"
-                    + "edit_date_sec INTEGER NOT NULL DEFAULT 0,"
-                    + "read_state INTEGER NOT NULL DEFAULT 2,"
-                    + "reply_to_msg_id INTEGER NOT NULL DEFAULT 0,"
-                    + "fwd_from_name TEXT NOT NULL DEFAULT '',"
-                    + "fwd_from_user_id INTEGER NOT NULL DEFAULT 0,"
-                    + "media_type TEXT NOT NULL DEFAULT '',"
-                    + "media_path TEXT NOT NULL DEFAULT '',"
-                    + "thumb_path TEXT NOT NULL DEFAULT '',"
-                    + "media_w INTEGER NOT NULL DEFAULT 0,"
-                    + "media_h INTEGER NOT NULL DEFAULT 0,"
-                    + "media_duration INTEGER NOT NULL DEFAULT 0,"
-                    + "media_size INTEGER NOT NULL DEFAULT 0,"
-                    + "waveform_b64 TEXT NOT NULL DEFAULT '',"
-                    + "tl_doc_blob BLOB,"
-                    + "reactions_json TEXT NOT NULL DEFAULT '[]',"
-                    + "service_type TEXT NOT NULL DEFAULT '',"
-                    + "service_meta_json TEXT NOT NULL DEFAULT '{}',"
-                    + "sort_order INTEGER NOT NULL DEFAULT 0,"
-                    + "sender_user_id INTEGER NOT NULL DEFAULT 0,"
-                    + "sender_name TEXT NOT NULL DEFAULT '',"
-                    + "views_count INTEGER NOT NULL DEFAULT 0"
-                    + ")");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_fake_messages_thread_order "
-                    + "ON fake_messages(thread_id, sort_order ASC, id ASC)");
-
-            db.execSQL("CREATE TABLE IF NOT EXISTS fake_meta ("
-                    + "key TEXT PRIMARY KEY,"
-                    + "value TEXT NOT NULL DEFAULT ''"
-                    + ")");
+        private static void ensureTablesCreated(SQLiteDatabase db) {
+            if (db == null) return;
+            List<String> tables = getCreateTableStatements();
+            for (int i = 0; i < tables.size(); i++) {
+                try {
+                    db.execSQL(tables.get(i));
+                } catch (Throwable err) {
+                    logErrorQuietly("ensureTablesCreated", err);
+                }
+            }
         }
 
-        @Override
-        public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-            onCreate(db);
+        private static void ensureIndexesCreated(SQLiteDatabase db) {
+            if (db == null) return;
+            List<String> indexes = getCreateIndexStatements();
+            for (int i = 0; i < indexes.size(); i++) {
+                try {
+                    db.execSQL(indexes.get(i));
+                } catch (Throwable err) {
+                    logErrorQuietly("ensureIndexesCreated", err);
+                }
+            }
+        }
+
+        private static Set<String> readExistingColumns(SQLiteDatabase db, String tableName) {
             Set<String> existing = new HashSet<>();
+            if (db == null || tableName == null) return existing;
             Cursor c = null;
             try {
-                c = db.rawQuery("PRAGMA table_info(fake_threads)", null);
+                c = db.rawQuery("PRAGMA table_info(" + tableName + ")", null);
                 while (c != null && c.moveToNext()) {
                     String colName = c.getString(1);
                     if (colName != null) {
                         existing.add(colName.toLowerCase(Locale.US));
                     }
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable err) {
+                logErrorQuietly("readExistingColumns:" + tableName, err);
             } finally {
                 closeQuietly(c);
             }
-            List<String> alters = getSchemaUpgradeStatements(existing);
+            return existing;
+        }
+
+        private static void ensureAllColumnsPresent(SQLiteDatabase db) {
+            if (db == null) return;
+            Set<String> existingThreads = readExistingColumns(db, "fake_threads");
+            List<String> alters = getSchemaUpgradeStatements(existingThreads);
             for (int i = 0; i < alters.size(); i++) {
                 try {
                     db.execSQL(alters.get(i));
-                } catch (Throwable ignored) {}
-            }
-            Set<String> existingMsgCols = new HashSet<>();
-            Cursor mc = null;
-            try {
-                mc = db.rawQuery("PRAGMA table_info(fake_messages)", null);
-                while (mc != null && mc.moveToNext()) {
-                    String colName = mc.getString(1);
-                    if (colName != null) {
-                        existingMsgCols.add(colName.toLowerCase(Locale.US));
-                    }
+                } catch (Throwable err) {
+                    logErrorQuietly("ensureThreadColumns", err);
                 }
-            } catch (Throwable ignored) {
-            } finally {
-                closeQuietly(mc);
             }
+            Set<String> existingMsgCols = readExistingColumns(db, "fake_messages");
             List<String> msgAlters = getMessageSchemaUpgradeStatements(existingMsgCols);
             for (int i = 0; i < msgAlters.size(); i++) {
                 try {
                     db.execSQL(msgAlters.get(i));
-                } catch (Throwable ignored) {}
+                } catch (Throwable err) {
+                    logErrorQuietly("ensureMsgColumns", err);
+                }
             }
+        }
+
+        @Override
+        public void onCreate(SQLiteDatabase db) {
+            ensureTablesCreated(db);
+            ensureIndexesCreated(db);
+        }
+
+        @Override
+        public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            ensureTablesCreated(db);
+            ensureAllColumnsPresent(db);
             try {
                 db.execSQL("UPDATE fake_threads SET real_dialog_id = real_user_id WHERE real_dialog_id = 0 AND real_user_id > 0");
-                db.execSQL("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_dialog "
-                        + "ON fake_threads(account, real_dialog_id)");
-            } catch (Throwable ignored) {}
+            } catch (Throwable err) {
+                logErrorQuietly("onUpgrade backfill", err);
+            }
             try {
                 db.execSQL("DROP INDEX IF EXISTS idx_fake_threads_acc_updated");
-                db.execSQL("CREATE INDEX IF NOT EXISTS idx_fake_threads_acc_updated "
-                        + "ON fake_threads(account, pinned_in_list DESC, updated_at DESC)");
-            } catch (Throwable ignored) {}
+            } catch (Throwable err) {
+                logErrorQuietly("onUpgrade dropIndex", err);
+            }
+            ensureIndexesCreated(db);
+        }
+
+        @Override
+        public void onDowngrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            if (db == null || db.isReadOnly()) {
+                return;
+            }
+            ensureTablesCreated(db);
+            ensureAllColumnsPresent(db);
+            ensureIndexesCreated(db);
+        }
+
+        @Override
+        public void onOpen(SQLiteDatabase db) {
+            super.onOpen(db);
+            if (db == null || db.isReadOnly()) {
+                return;
+            }
+            ensureTablesCreated(db);
+            ensureAllColumnsPresent(db);
+            ensureIndexesCreated(db);
         }
     }
 
@@ -1216,46 +1299,52 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         synchronized (DB_LOCK) {
-            FakeThread existing = findThreadByRealDialog(ctx, account, realDialogId);
-            if (existing != null) {
-                return existing;
-            }
-            String normPeer = normalizePeerType(peerType);
-            long now = System.currentTimeMillis();
-            ContentValues cv = new ContentValues();
-            cv.put("account", account);
-            cv.put("real_user_id", realDialogId > 0L ? realDialogId : 0L);
-            cv.put("real_dialog_id", realDialogId);
-            cv.put("peer_type", normPeer);
-            cv.put("member_count", Math.max(0, memberCount));
-            cv.put("custom_name", nonNull(fallbackName));
-            cv.put("custom_username", nonNull(fallbackUsername));
-            cv.put("custom_avatar_path", "");
-            cv.put("verified", verified ? 1 : 0);
-            cv.put("premium", premium ? 1 : 0);
-            cv.put("emoji_status_doc_id", emojiStatusDocId);
-            cv.put("status_mode", PEER_TYPE_USER.equals(normPeer) ? STATUS_REAL_SYNC : STATUS_ONLINE);
-            cv.put("status_custom_text", "");
-            cv.put("draft_text", "");
-            cv.put("custom_bio", "");
-            cv.put("custom_phone", "");
-            cv.put("custom_birthday", "");
-            cv.put("custom_channel", "");
-            cv.put("badge_type", BADGE_NONE);
-            cv.put("pinned_msg_id", 0L);
-            cv.put("muted", 0);
-            cv.put("pinned_in_list", 0);
-            cv.put("unread_count", 0);
-            cv.put("profile_customized", 0);
-            cv.put("updated_at", now);
+            try {
+                FakeThread existing = findThreadByRealDialog(ctx, account, realDialogId);
+                if (existing != null) {
+                    return existing;
+                }
+                String normPeer = normalizePeerType(peerType);
+                long now = System.currentTimeMillis();
+                ContentValues cv = new ContentValues();
+                cv.put("account", account);
+                cv.put("real_user_id", realDialogId > 0L ? realDialogId : 0L);
+                cv.put("real_dialog_id", realDialogId);
+                cv.put("peer_type", normPeer);
+                cv.put("member_count", Math.max(0, memberCount));
+                cv.put("custom_name", nonNull(fallbackName));
+                cv.put("custom_username", nonNull(fallbackUsername));
+                cv.put("custom_avatar_path", "");
+                cv.put("verified", verified ? 1 : 0);
+                cv.put("premium", premium ? 1 : 0);
+                cv.put("emoji_status_doc_id", emojiStatusDocId);
+                cv.put("status_mode", PEER_TYPE_USER.equals(normPeer) ? STATUS_REAL_SYNC : STATUS_ONLINE);
+                cv.put("status_custom_text", "");
+                cv.put("draft_text", "");
+                cv.put("custom_bio", "");
+                cv.put("custom_phone", "");
+                cv.put("custom_birthday", "");
+                cv.put("custom_channel", "");
+                cv.put("badge_type", BADGE_NONE);
+                cv.put("pinned_msg_id", 0L);
+                cv.put("muted", 0);
+                cv.put("pinned_in_list", 0);
+                cv.put("unread_count", 0);
+                cv.put("profile_customized", 0);
+                cv.put("updated_at", now);
 
-            SQLiteDatabase db = helper.getWritableDatabase();
-            long id = db.insert("fake_threads", null, cv);
-            if (id <= 0L) return null;
-            refreshCountCacheLocked(helper, account);
-            FakeThread created = getThreadLocked(db, id);
-            notifyChanged(account);
-            return created;
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                long id = db.insert("fake_threads", null, cv);
+                if (id <= 0L) return null;
+                refreshCountCacheLocked(helper, account);
+                FakeThread created = getThreadLocked(db, id);
+                notifyChanged(account);
+                return created;
+            } catch (Throwable err) {
+                logErrorQuietly("createOrGetThreadForDialog", err);
+                return null;
+            }
         }
     }
 
@@ -1272,44 +1361,50 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         synchronized (DB_LOCK) {
-            String normPeer = normalizePeerType(peerType);
-            long now = System.currentTimeMillis();
-            ContentValues cv = new ContentValues();
-            cv.put("account", account);
-            cv.put("real_user_id", 0L);
-            cv.put("real_dialog_id", 0L);
-            cv.put("peer_type", normPeer);
-            cv.put("member_count", Math.max(0, memberCount));
-            cv.put("custom_name", nonNull(title).trim().isEmpty()
-                    ? (PEER_TYPE_CHANNEL.equals(normPeer) ? "Новый канал" : "Новая группа")
-                    : title.trim());
-            cv.put("custom_username", normalizeUsername(username));
-            cv.put("custom_avatar_path", nonNull(avatarPath));
-            cv.put("verified", verified ? 1 : 0);
-            cv.put("premium", 0);
-            cv.put("emoji_status_doc_id", 0L);
-            cv.put("status_mode", STATUS_ONLINE);
-            cv.put("status_custom_text", "");
-            cv.put("draft_text", "");
-            cv.put("custom_bio", nonNull(bio));
-            cv.put("custom_phone", "");
-            cv.put("custom_birthday", "");
-            cv.put("custom_channel", "");
-            cv.put("badge_type", BADGE_NONE);
-            cv.put("pinned_msg_id", 0L);
-            cv.put("muted", 0);
-            cv.put("pinned_in_list", 0);
-            cv.put("unread_count", 0);
-            cv.put("profile_customized", 1);
-            cv.put("updated_at", now);
+            try {
+                String normPeer = normalizePeerType(peerType);
+                long now = System.currentTimeMillis();
+                ContentValues cv = new ContentValues();
+                cv.put("account", account);
+                cv.put("real_user_id", 0L);
+                cv.put("real_dialog_id", 0L);
+                cv.put("peer_type", normPeer);
+                cv.put("member_count", Math.max(0, memberCount));
+                cv.put("custom_name", nonNull(title).trim().isEmpty()
+                        ? (PEER_TYPE_CHANNEL.equals(normPeer) ? "Новый канал" : "Новая группа")
+                        : title.trim());
+                cv.put("custom_username", normalizeUsername(username));
+                cv.put("custom_avatar_path", nonNull(avatarPath));
+                cv.put("verified", verified ? 1 : 0);
+                cv.put("premium", 0);
+                cv.put("emoji_status_doc_id", 0L);
+                cv.put("status_mode", STATUS_ONLINE);
+                cv.put("status_custom_text", "");
+                cv.put("draft_text", "");
+                cv.put("custom_bio", nonNull(bio));
+                cv.put("custom_phone", "");
+                cv.put("custom_birthday", "");
+                cv.put("custom_channel", "");
+                cv.put("badge_type", BADGE_NONE);
+                cv.put("pinned_msg_id", 0L);
+                cv.put("muted", 0);
+                cv.put("pinned_in_list", 0);
+                cv.put("unread_count", 0);
+                cv.put("profile_customized", 1);
+                cv.put("updated_at", now);
 
-            SQLiteDatabase db = helper.getWritableDatabase();
-            long id = db.insert("fake_threads", null, cv);
-            if (id <= 0L) return null;
-            refreshCountCacheLocked(helper, account);
-            FakeThread created = getThreadLocked(db, id);
-            notifyChanged(account);
-            return created;
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                long id = db.insert("fake_threads", null, cv);
+                if (id <= 0L) return null;
+                refreshCountCacheLocked(helper, account);
+                FakeThread created = getThreadLocked(db, id);
+                notifyChanged(account);
+                return created;
+            } catch (Throwable err) {
+                logErrorQuietly("createCustomGroupOrChannelThread", err);
+                return null;
+            }
         }
     }
 
@@ -1321,13 +1416,15 @@ public final class ColgramFakeChatStore {
             Cursor c = null;
             try {
                 SQLiteDatabase db = helper.getReadableDatabase();
+                if (db == null) return null;
                 c = db.rawQuery("SELECT " + THREAD_SELECT_COLS
                                 + " FROM fake_threads WHERE account = ? AND real_user_id = ? ORDER BY id ASC LIMIT 1",
                         new String[]{String.valueOf(account), String.valueOf(realUserId)});
                 if (c != null && c.moveToFirst()) {
                     return readThreadRow(c);
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable err) {
+                logErrorQuietly("findThreadByRealUser", err);
             } finally {
                 closeQuietly(c);
             }
@@ -1348,45 +1445,51 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         synchronized (DB_LOCK) {
-            FakeThread existing = findThreadByRealUser(ctx, account, realUserId);
-            if (existing != null) {
-                return existing;
-            }
-            long now = System.currentTimeMillis();
-            ContentValues cv = new ContentValues();
-            cv.put("account", account);
-            cv.put("real_user_id", realUserId);
-            cv.put("real_dialog_id", realUserId);
-            cv.put("peer_type", PEER_TYPE_USER);
-            cv.put("member_count", 0);
-            cv.put("custom_name", nonNull(fallbackName));
-            cv.put("custom_username", nonNull(fallbackUsername));
-            cv.put("custom_avatar_path", "");
-            cv.put("verified", verified ? 1 : 0);
-            cv.put("premium", premium ? 1 : 0);
-            cv.put("emoji_status_doc_id", emojiStatusDocId);
-            cv.put("status_mode", STATUS_REAL_SYNC);
-            cv.put("status_custom_text", "");
-            cv.put("draft_text", "");
-            cv.put("custom_bio", "");
-            cv.put("custom_phone", "");
-            cv.put("custom_birthday", "");
-            cv.put("custom_channel", "");
-            cv.put("badge_type", BADGE_NONE);
-            cv.put("pinned_msg_id", 0L);
-            cv.put("muted", 0);
-            cv.put("pinned_in_list", 0);
-            cv.put("unread_count", 0);
-            cv.put("profile_customized", 0);
-            cv.put("updated_at", now);
+            try {
+                FakeThread existing = findThreadByRealUser(ctx, account, realUserId);
+                if (existing != null) {
+                    return existing;
+                }
+                long now = System.currentTimeMillis();
+                ContentValues cv = new ContentValues();
+                cv.put("account", account);
+                cv.put("real_user_id", realUserId);
+                cv.put("real_dialog_id", realUserId);
+                cv.put("peer_type", PEER_TYPE_USER);
+                cv.put("member_count", 0);
+                cv.put("custom_name", nonNull(fallbackName));
+                cv.put("custom_username", nonNull(fallbackUsername));
+                cv.put("custom_avatar_path", "");
+                cv.put("verified", verified ? 1 : 0);
+                cv.put("premium", premium ? 1 : 0);
+                cv.put("emoji_status_doc_id", emojiStatusDocId);
+                cv.put("status_mode", STATUS_REAL_SYNC);
+                cv.put("status_custom_text", "");
+                cv.put("draft_text", "");
+                cv.put("custom_bio", "");
+                cv.put("custom_phone", "");
+                cv.put("custom_birthday", "");
+                cv.put("custom_channel", "");
+                cv.put("badge_type", BADGE_NONE);
+                cv.put("pinned_msg_id", 0L);
+                cv.put("muted", 0);
+                cv.put("pinned_in_list", 0);
+                cv.put("unread_count", 0);
+                cv.put("profile_customized", 0);
+                cv.put("updated_at", now);
 
-            SQLiteDatabase db = helper.getWritableDatabase();
-            long id = db.insert("fake_threads", null, cv);
-            if (id <= 0L) return null;
-            refreshCountCacheLocked(helper, account);
-            FakeThread created = getThreadLocked(db, id);
-            notifyChanged(account);
-            return created;
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                long id = db.insert("fake_threads", null, cv);
+                if (id <= 0L) return null;
+                refreshCountCacheLocked(helper, account);
+                FakeThread created = getThreadLocked(db, id);
+                notifyChanged(account);
+                return created;
+            } catch (Throwable err) {
+                logErrorQuietly("createOrGetThreadForUser", err);
+                return null;
+            }
         }
     }
 
@@ -1426,38 +1529,47 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         synchronized (DB_LOCK) {
-            long now = System.currentTimeMillis();
-            ContentValues cv = new ContentValues();
-            cv.put("account", account);
-            cv.put("real_user_id", 0L);
-            cv.put("custom_name", nonNull(customName).trim().isEmpty() ? "Собеседник" : customName.trim());
-            cv.put("custom_username", normalizeUsername(customUsername));
-            cv.put("custom_avatar_path", nonNull(customAvatarPath));
-            cv.put("verified", verified ? 1 : 0);
-            cv.put("premium", premium ? 1 : 0);
-            cv.put("emoji_status_doc_id", emojiStatusDocId);
-            cv.put("status_mode", normalizeStatusMode(statusMode));
-            cv.put("status_custom_text", nonNull(statusCustomText));
-            cv.put("draft_text", "");
-            cv.put("custom_bio", nonNull(customBio));
-            cv.put("custom_phone", nonNull(customPhone));
-            cv.put("custom_birthday", nonNull(customBirthday));
-            cv.put("custom_channel", nonNull(customChannel));
-            cv.put("badge_type", normalizeBadgeType(badgeType));
-            cv.put("pinned_msg_id", 0L);
-            cv.put("muted", 0);
-            cv.put("pinned_in_list", 0);
-            cv.put("unread_count", 0);
-            cv.put("profile_customized", 1);
-            cv.put("updated_at", now);
+            try {
+                long now = System.currentTimeMillis();
+                ContentValues cv = new ContentValues();
+                cv.put("account", account);
+                cv.put("real_user_id", 0L);
+                cv.put("real_dialog_id", 0L);
+                cv.put("peer_type", PEER_TYPE_USER);
+                cv.put("member_count", 0);
+                cv.put("custom_name", nonNull(customName).trim().isEmpty() ? "Собеседник" : customName.trim());
+                cv.put("custom_username", normalizeUsername(customUsername));
+                cv.put("custom_avatar_path", nonNull(customAvatarPath));
+                cv.put("verified", verified ? 1 : 0);
+                cv.put("premium", premium ? 1 : 0);
+                cv.put("emoji_status_doc_id", emojiStatusDocId);
+                cv.put("status_mode", normalizeStatusMode(statusMode));
+                cv.put("status_custom_text", nonNull(statusCustomText));
+                cv.put("draft_text", "");
+                cv.put("custom_bio", nonNull(customBio));
+                cv.put("custom_phone", nonNull(customPhone));
+                cv.put("custom_birthday", nonNull(customBirthday));
+                cv.put("custom_channel", nonNull(customChannel));
+                cv.put("badge_type", normalizeBadgeType(badgeType));
+                cv.put("pinned_msg_id", 0L);
+                cv.put("muted", 0);
+                cv.put("pinned_in_list", 0);
+                cv.put("unread_count", 0);
+                cv.put("profile_customized", 1);
+                cv.put("updated_at", now);
 
-            SQLiteDatabase db = helper.getWritableDatabase();
-            long id = db.insert("fake_threads", null, cv);
-            if (id <= 0L) return null;
-            refreshCountCacheLocked(helper, account);
-            FakeThread created = getThreadLocked(db, id);
-            notifyChanged(account);
-            return created;
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                long id = db.insert("fake_threads", null, cv);
+                if (id <= 0L) return null;
+                refreshCountCacheLocked(helper, account);
+                FakeThread created = getThreadLocked(db, id);
+                notifyChanged(account);
+                return created;
+            } catch (Throwable err) {
+                logErrorQuietly("createCustomThread", err);
+                return null;
+            }
         }
     }
 
@@ -1466,34 +1578,39 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return false;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            ContentValues cv = new ContentValues();
-            cv.put("custom_name", nonNull(thread.customName));
-            cv.put("custom_username", normalizeUsername(thread.customUsername));
-            cv.put("custom_avatar_path", nonNull(thread.customAvatarPath));
-            cv.put("verified", thread.verified ? 1 : 0);
-            cv.put("premium", thread.premium ? 1 : 0);
-            cv.put("emoji_status_doc_id", thread.emojiStatusDocId);
-            cv.put("status_mode", normalizeStatusMode(thread.statusMode));
-            cv.put("status_custom_text", nonNull(thread.statusCustomText));
-            cv.put("draft_text", nonNull(thread.draftText));
-            cv.put("custom_bio", nonNull(thread.customBio));
-            cv.put("custom_phone", nonNull(thread.customPhone));
-            cv.put("custom_birthday", nonNull(thread.customBirthday));
-            cv.put("custom_channel", nonNull(thread.customChannel));
-            cv.put("badge_type", normalizeBadgeType(thread.badgeType));
-            cv.put("pinned_msg_id", Math.max(0L, thread.pinnedMsgId));
-            cv.put("muted", thread.muted ? 1 : 0);
-            cv.put("pinned_in_list", thread.pinnedInList ? 1 : 0);
-            cv.put("unread_count", Math.max(0, thread.unreadCount));
-            cv.put("profile_customized", thread.profileCustomized ? 1 : 0);
-            cv.put("peer_type", normalizePeerType(thread.peerType));
-            cv.put("member_count", Math.max(0, thread.memberCount));
-            cv.put("updated_at", thread.updatedAt > 0L ? thread.updatedAt : System.currentTimeMillis());
-            int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(thread.id)});
-            if (rows > 0) {
-                notifyChanged(thread.account);
-                return true;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                ContentValues cv = new ContentValues();
+                cv.put("custom_name", nonNull(thread.customName));
+                cv.put("custom_username", normalizeUsername(thread.customUsername));
+                cv.put("custom_avatar_path", nonNull(thread.customAvatarPath));
+                cv.put("verified", thread.verified ? 1 : 0);
+                cv.put("premium", thread.premium ? 1 : 0);
+                cv.put("emoji_status_doc_id", thread.emojiStatusDocId);
+                cv.put("status_mode", normalizeStatusMode(thread.statusMode));
+                cv.put("status_custom_text", nonNull(thread.statusCustomText));
+                cv.put("draft_text", nonNull(thread.draftText));
+                cv.put("custom_bio", nonNull(thread.customBio));
+                cv.put("custom_phone", nonNull(thread.customPhone));
+                cv.put("custom_birthday", nonNull(thread.customBirthday));
+                cv.put("custom_channel", nonNull(thread.customChannel));
+                cv.put("badge_type", normalizeBadgeType(thread.badgeType));
+                cv.put("pinned_msg_id", Math.max(0L, thread.pinnedMsgId));
+                cv.put("muted", thread.muted ? 1 : 0);
+                cv.put("pinned_in_list", thread.pinnedInList ? 1 : 0);
+                cv.put("unread_count", Math.max(0, thread.unreadCount));
+                cv.put("profile_customized", thread.profileCustomized ? 1 : 0);
+                cv.put("peer_type", normalizePeerType(thread.peerType));
+                cv.put("member_count", Math.max(0, thread.memberCount));
+                cv.put("updated_at", thread.updatedAt > 0L ? thread.updatedAt : System.currentTimeMillis());
+                int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(thread.id)});
+                if (rows > 0) {
+                    notifyChanged(thread.account);
+                    return true;
+                }
+            } catch (Throwable err) {
+                logErrorQuietly("updateThread", err);
             }
             return false;
         }
@@ -1504,15 +1621,20 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return false;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread existing = getThreadLocked(db, threadId);
-            if (existing == null) return false;
-            ContentValues cv = new ContentValues();
-            cv.put("pinned_msg_id", Math.max(0L, pinnedMsgId));
-            int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)});
-            if (rows > 0) {
-                notifyChanged(existing.account);
-                return true;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeThread existing = getThreadLocked(db, threadId);
+                if (existing == null) return false;
+                ContentValues cv = new ContentValues();
+                cv.put("pinned_msg_id", Math.max(0L, pinnedMsgId));
+                int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)});
+                if (rows > 0) {
+                    notifyChanged(existing.account);
+                    return true;
+                }
+            } catch (Throwable err) {
+                logErrorQuietly("setThreadPinnedMessage", err);
             }
             return false;
         }
@@ -1523,15 +1645,20 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return false;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread existing = getThreadLocked(db, threadId);
-            if (existing == null) return false;
-            ContentValues cv = new ContentValues();
-            cv.put("muted", muted ? 1 : 0);
-            int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)});
-            if (rows > 0) {
-                notifyChanged(existing.account);
-                return true;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeThread existing = getThreadLocked(db, threadId);
+                if (existing == null) return false;
+                ContentValues cv = new ContentValues();
+                cv.put("muted", muted ? 1 : 0);
+                int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)});
+                if (rows > 0) {
+                    notifyChanged(existing.account);
+                    return true;
+                }
+            } catch (Throwable err) {
+                logErrorQuietly("setThreadMuted", err);
             }
             return false;
         }
@@ -1542,15 +1669,20 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return false;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread existing = getThreadLocked(db, threadId);
-            if (existing == null) return false;
-            ContentValues cv = new ContentValues();
-            cv.put("pinned_in_list", pinned ? 1 : 0);
-            int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)});
-            if (rows > 0) {
-                notifyChanged(existing.account);
-                return true;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeThread existing = getThreadLocked(db, threadId);
+                if (existing == null) return false;
+                ContentValues cv = new ContentValues();
+                cv.put("pinned_in_list", pinned ? 1 : 0);
+                int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)});
+                if (rows > 0) {
+                    notifyChanged(existing.account);
+                    return true;
+                }
+            } catch (Throwable err) {
+                logErrorQuietly("setThreadPinnedInList", err);
             }
             return false;
         }
@@ -1561,10 +1693,16 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return false;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            ContentValues cv = new ContentValues();
-            cv.put("draft_text", nonNull(draftText));
-            return db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)}) > 0;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                ContentValues cv = new ContentValues();
+                cv.put("draft_text", nonNull(draftText));
+                return db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)}) > 0;
+            } catch (Throwable err) {
+                logErrorQuietly("updateThreadDraft", err);
+                return false;
+            }
         }
     }
 
@@ -1573,11 +1711,18 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         synchronized (DB_LOCK) {
-            return getThreadLocked(helper.getReadableDatabase(), threadId);
+            try {
+                SQLiteDatabase db = helper.getReadableDatabase();
+                return getThreadLocked(db, threadId);
+            } catch (Throwable err) {
+                logErrorQuietly("getThread", err);
+                return null;
+            }
         }
     }
 
     private static FakeThread getThreadLocked(SQLiteDatabase db, long threadId) {
+        if (db == null) return null;
         Cursor c = null;
         try {
             c = db.rawQuery("SELECT " + THREAD_SELECT_COLS
@@ -1658,28 +1803,34 @@ public final class ColgramFakeChatStore {
         if (helper == null) return false;
         Context resolvedCtx = resolveContext(ctx);
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread existing = getThreadLocked(db, threadId);
-            if (existing == null) return false;
-            db.beginTransaction();
             try {
-                db.delete("fake_messages", "thread_id = ?", new String[]{String.valueOf(threadId)});
-                db.delete("fake_threads", "id = ?", new String[]{String.valueOf(threadId)});
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
-            }
-            refreshCountCacheLocked(helper, existing.account);
-            // Automatically clean up isolated thread media dir + owned custom avatar
-            if (resolvedCtx != null) {
-                deleteDirRecursive(getThreadMediaDir(resolvedCtx, threadId));
-                if (!existing.customAvatarPath.isEmpty()
-                        && isPathInsideMediaRoot(resolvedCtx, existing.customAvatarPath)) {
-                    deleteFileIfUnreferencedLocked(db, resolvedCtx, existing.customAvatarPath);
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeThread existing = getThreadLocked(db, threadId);
+                if (existing == null) return false;
+                db.beginTransaction();
+                try {
+                    db.delete("fake_messages", "thread_id = ?", new String[]{String.valueOf(threadId)});
+                    db.delete("fake_threads", "id = ?", new String[]{String.valueOf(threadId)});
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
                 }
+                refreshCountCacheLocked(helper, existing.account);
+                // Automatically clean up isolated thread media dir + owned custom avatar
+                if (resolvedCtx != null) {
+                    deleteDirRecursive(getThreadMediaDir(resolvedCtx, threadId));
+                    if (!existing.customAvatarPath.isEmpty()
+                            && isPathInsideMediaRoot(resolvedCtx, existing.customAvatarPath)) {
+                        deleteFileIfUnreferencedLocked(db, resolvedCtx, existing.customAvatarPath);
+                    }
+                }
+                notifyChanged(existing.account);
+                return true;
+            } catch (Throwable err) {
+                logErrorQuietly("deleteThread", err);
+                return false;
             }
-            notifyChanged(existing.account);
-            return true;
         }
     }
 
@@ -1697,57 +1848,63 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return 0;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread thread = getThreadLocked(db, threadId);
-            if (thread == null) return 0;
-            long baseSort = queryNextSortOrderLocked(db, threadId);
-            Map<Integer, Long> origToNewId = new HashMap<>();
-            long[] insertedIds = new long[messages.size()];
-            int insertedCount = 0;
-            db.beginTransaction();
             try {
-                for (int i = 0; i < messages.size(); i++) {
-                    FakeMessage src = messages.get(i);
-                    if (src == null) continue;
-                    FakeMessage nm = src.copy();
-                    nm.threadId = threadId;
-                    nm.replyToMsgId = 0L;
-                    int dateSec = nm.dateSec > 0 ? nm.dateSec : (int) (System.currentTimeMillis() / 1000L);
-                    ContentValues cv = messageToContentValues(nm, dateSec, baseSort + i);
-                    long rowId = db.insert("fake_messages", null, cv);
-                    if (rowId > 0L) {
-                        insertedIds[i] = rowId;
-                        insertedCount++;
-                        if (originalTgMsgIds != null && i < originalTgMsgIds.length && originalTgMsgIds[i] != 0) {
-                            origToNewId.put(originalTgMsgIds[i], rowId);
-                        }
-                    }
-                }
-                if (originalTgReplyToIds != null && !origToNewId.isEmpty()) {
-                    for (int i = 0; i < messages.size() && i < originalTgReplyToIds.length; i++) {
-                        long rowId = insertedIds[i];
-                        int origRep = originalTgReplyToIds[i];
-                        if (rowId > 0L && origRep != 0) {
-                            Long mapped = origToNewId.get(origRep);
-                            if (mapped != null && mapped > 0L) {
-                                ContentValues rcv = new ContentValues();
-                                rcv.put("reply_to_msg_id", mapped);
-                                db.update("fake_messages", rcv, "id = ?", new String[]{String.valueOf(rowId)});
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return 0;
+                FakeThread thread = getThreadLocked(db, threadId);
+                if (thread == null) return 0;
+                long baseSort = queryNextSortOrderLocked(db, threadId);
+                Map<Integer, Long> origToNewId = new HashMap<>();
+                long[] insertedIds = new long[messages.size()];
+                int insertedCount = 0;
+                db.beginTransaction();
+                try {
+                    for (int i = 0; i < messages.size(); i++) {
+                        FakeMessage src = messages.get(i);
+                        if (src == null) continue;
+                        FakeMessage nm = src.copy();
+                        nm.threadId = threadId;
+                        nm.replyToMsgId = 0L;
+                        int dateSec = nm.dateSec > 0 ? nm.dateSec : (int) (System.currentTimeMillis() / 1000L);
+                        ContentValues cv = messageToContentValues(nm, dateSec, baseSort + i);
+                        long rowId = db.insert("fake_messages", null, cv);
+                        if (rowId > 0L) {
+                            insertedIds[i] = rowId;
+                            insertedCount++;
+                            if (originalTgMsgIds != null && i < originalTgMsgIds.length && originalTgMsgIds[i] != 0) {
+                                origToNewId.put(originalTgMsgIds[i], rowId);
                             }
                         }
                     }
+                    if (originalTgReplyToIds != null && !origToNewId.isEmpty()) {
+                        for (int i = 0; i < messages.size() && i < originalTgReplyToIds.length; i++) {
+                            long rowId = insertedIds[i];
+                            int origRep = originalTgReplyToIds[i];
+                            if (rowId > 0L && origRep != 0) {
+                                Long mapped = origToNewId.get(origRep);
+                                if (mapped != null && mapped > 0L) {
+                                    ContentValues rcv = new ContentValues();
+                                    rcv.put("reply_to_msg_id", mapped);
+                                    db.update("fake_messages", rcv, "id = ?", new String[]{String.valueOf(rowId)});
+                                }
+                            }
+                        }
+                    }
+                    ContentValues tv = new ContentValues();
+                    tv.put("updated_at", System.currentTimeMillis());
+                    db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(threadId)});
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
                 }
-                ContentValues tv = new ContentValues();
-                tv.put("updated_at", System.currentTimeMillis());
-                db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(threadId)});
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
+                if (insertedCount > 0) {
+                    notifyChanged(thread.account);
+                }
+                return insertedCount;
+            } catch (Throwable err) {
+                logErrorQuietly("insertImportedMessages", err);
+                return 0;
             }
-            if (insertedCount > 0) {
-                notifyChanged(thread.account);
-            }
-            return insertedCount;
         }
     }
 
@@ -1756,30 +1913,36 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread thread = getThreadLocked(db, msg.threadId);
-            if (thread == null) return null;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                FakeThread thread = getThreadLocked(db, msg.threadId);
+                if (thread == null) return null;
 
-            long sortOrder = msg.sortOrder;
-            if (sortOrder <= 0L) {
-                sortOrder = queryNextSortOrderLocked(db, msg.threadId);
+                long sortOrder = msg.sortOrder;
+                if (sortOrder <= 0L) {
+                    sortOrder = queryNextSortOrderLocked(db, msg.threadId);
+                }
+                int dateSec = msg.dateSec > 0 ? msg.dateSec : (int) (System.currentTimeMillis() / 1000L);
+
+                ContentValues cv = messageToContentValues(msg, dateSec, sortOrder);
+                long id = db.insert("fake_messages", null, cv);
+                if (id <= 0L) return null;
+
+                ContentValues tv = new ContentValues();
+                tv.put("updated_at", System.currentTimeMillis());
+                db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(msg.threadId)});
+
+                FakeMessage inserted = msg.copy();
+                inserted.id = id;
+                inserted.dateSec = dateSec;
+                inserted.sortOrder = sortOrder;
+                notifyChanged(thread.account);
+                return inserted;
+            } catch (Throwable err) {
+                logErrorQuietly("insertMessage", err);
+                return null;
             }
-            int dateSec = msg.dateSec > 0 ? msg.dateSec : (int) (System.currentTimeMillis() / 1000L);
-
-            ContentValues cv = messageToContentValues(msg, dateSec, sortOrder);
-            long id = db.insert("fake_messages", null, cv);
-            if (id <= 0L) return null;
-
-            ContentValues tv = new ContentValues();
-            tv.put("updated_at", System.currentTimeMillis());
-            db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(msg.threadId)});
-
-            FakeMessage inserted = msg.copy();
-            inserted.id = id;
-            inserted.dateSec = dateSec;
-            inserted.sortOrder = sortOrder;
-            notifyChanged(thread.account);
-            return inserted;
         }
     }
 
@@ -1788,19 +1951,25 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return false;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread thread = getThreadLocked(db, msg.threadId);
-            int dateSec = msg.dateSec > 0 ? msg.dateSec : (int) (System.currentTimeMillis() / 1000L);
-            long sortOrder = msg.sortOrder > 0L ? msg.sortOrder : msg.id;
-            ContentValues cv = messageToContentValues(msg, dateSec, sortOrder);
-            int rows = db.update("fake_messages", cv, "id = ?", new String[]{String.valueOf(msg.id)});
-            if (rows > 0 && thread != null) {
-                ContentValues tv = new ContentValues();
-                tv.put("updated_at", System.currentTimeMillis());
-                db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(msg.threadId)});
-                notifyChanged(thread.account);
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeThread thread = getThreadLocked(db, msg.threadId);
+                int dateSec = msg.dateSec > 0 ? msg.dateSec : (int) (System.currentTimeMillis() / 1000L);
+                long sortOrder = msg.sortOrder > 0L ? msg.sortOrder : msg.id;
+                ContentValues cv = messageToContentValues(msg, dateSec, sortOrder);
+                int rows = db.update("fake_messages", cv, "id = ?", new String[]{String.valueOf(msg.id)});
+                if (rows > 0 && thread != null) {
+                    ContentValues tv = new ContentValues();
+                    tv.put("updated_at", System.currentTimeMillis());
+                    db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(msg.threadId)});
+                    notifyChanged(thread.account);
+                }
+                return rows > 0;
+            } catch (Throwable err) {
+                logErrorQuietly("updateMessage", err);
+                return false;
             }
-            return rows > 0;
         }
     }
 
@@ -1810,29 +1979,34 @@ public final class ColgramFakeChatStore {
         if (helper == null) return false;
         Context resolvedCtx = resolveContext(ctx);
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeMessage existing = getMessageLocked(db, messageId);
-            if (existing == null) return false;
-            FakeThread thread = getThreadLocked(db, existing.threadId);
-            int rows = db.delete("fake_messages", "id = ?", new String[]{String.valueOf(messageId)});
-            if (rows > 0) {
-                if (resolvedCtx != null) {
-                    if (!existing.mediaPath.isEmpty()) {
-                        deleteFileIfUnreferencedLocked(db, resolvedCtx, existing.mediaPath);
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeMessage existing = getMessageLocked(db, messageId);
+                if (existing == null) return false;
+                FakeThread thread = getThreadLocked(db, existing.threadId);
+                int rows = db.delete("fake_messages", "id = ?", new String[]{String.valueOf(messageId)});
+                if (rows > 0) {
+                    if (resolvedCtx != null) {
+                        if (!existing.mediaPath.isEmpty()) {
+                            deleteFileIfUnreferencedLocked(db, resolvedCtx, existing.mediaPath);
+                        }
+                        if (!existing.thumbPath.isEmpty()) {
+                            deleteFileIfUnreferencedLocked(db, resolvedCtx, existing.thumbPath);
+                        }
                     }
-                    if (!existing.thumbPath.isEmpty()) {
-                        deleteFileIfUnreferencedLocked(db, resolvedCtx, existing.thumbPath);
+                    if (thread != null) {
+                        if (thread.pinnedMsgId == messageId) {
+                            ContentValues pcv = new ContentValues();
+                            pcv.put("pinned_msg_id", 0L);
+                            db.update("fake_threads", pcv, "id = ?", new String[]{String.valueOf(thread.id)});
+                        }
+                        notifyChanged(thread.account);
                     }
+                    return true;
                 }
-                if (thread != null) {
-                    if (thread.pinnedMsgId == messageId) {
-                        ContentValues pcv = new ContentValues();
-                        pcv.put("pinned_msg_id", 0L);
-                        db.update("fake_threads", pcv, "id = ?", new String[]{String.valueOf(thread.id)});
-                    }
-                    notifyChanged(thread.account);
-                }
-                return true;
+            } catch (Throwable err) {
+                logErrorQuietly("deleteMessage", err);
             }
             return false;
         }
@@ -1844,45 +2018,51 @@ public final class ColgramFakeChatStore {
         if (helper == null) return null;
         Context resolvedCtx = resolveContext(ctx);
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeMessage src = getMessageLocked(db, messageId);
-            if (src == null) return null;
-            FakeThread thread = getThreadLocked(db, src.threadId);
-            if (thread == null) return null;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                FakeMessage src = getMessageLocked(db, messageId);
+                if (src == null) return null;
+                FakeThread thread = getThreadLocked(db, src.threadId);
+                if (thread == null) return null;
 
-            FakeMessage copy = src.copy();
-            copy.id = 0L;
-            if (resolvedCtx != null && !src.mediaPath.isEmpty()) {
-                File mf = new File(src.mediaPath);
-                if (mf.isFile()) {
-                    copy.mediaPath = copyFileToThreadMedia(resolvedCtx, src.threadId, mf, "m");
-                }
-            }
-            if (resolvedCtx != null && !src.thumbPath.isEmpty()) {
-                if (src.thumbPath.equals(src.mediaPath)) {
-                    copy.thumbPath = copy.mediaPath;
-                } else {
-                    File tf = new File(src.thumbPath);
-                    if (tf.isFile()) {
-                        copy.thumbPath = copyFileToThreadMedia(resolvedCtx, src.threadId, tf, "t");
+                FakeMessage copy = src.copy();
+                copy.id = 0L;
+                if (resolvedCtx != null && !src.mediaPath.isEmpty()) {
+                    File mf = new File(src.mediaPath);
+                    if (mf.isFile()) {
+                        copy.mediaPath = copyFileToThreadMedia(resolvedCtx, src.threadId, mf, "m");
                     }
                 }
+                if (resolvedCtx != null && !src.thumbPath.isEmpty()) {
+                    if (src.thumbPath.equals(src.mediaPath)) {
+                        copy.thumbPath = copy.mediaPath;
+                    } else {
+                        File tf = new File(src.thumbPath);
+                        if (tf.isFile()) {
+                            copy.thumbPath = copyFileToThreadMedia(resolvedCtx, src.threadId, tf, "t");
+                        }
+                    }
+                }
+                long sortOrder = queryNextSortOrderLocked(db, src.threadId);
+                int dateSec = copy.dateSec > 0 ? copy.dateSec : (int) (System.currentTimeMillis() / 1000L);
+                ContentValues cv = messageToContentValues(copy, dateSec, sortOrder);
+                long newId = db.insert("fake_messages", null, cv);
+                if (newId <= 0L) return null;
+
+                ContentValues tv = new ContentValues();
+                tv.put("updated_at", System.currentTimeMillis());
+                db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(src.threadId)});
+
+                copy.id = newId;
+                copy.dateSec = dateSec;
+                copy.sortOrder = sortOrder;
+                notifyChanged(thread.account);
+                return copy;
+            } catch (Throwable err) {
+                logErrorQuietly("duplicateMessage", err);
+                return null;
             }
-            long sortOrder = queryNextSortOrderLocked(db, src.threadId);
-            int dateSec = copy.dateSec > 0 ? copy.dateSec : (int) (System.currentTimeMillis() / 1000L);
-            ContentValues cv = messageToContentValues(copy, dateSec, sortOrder);
-            long newId = db.insert("fake_messages", null, cv);
-            if (newId <= 0L) return null;
-
-            ContentValues tv = new ContentValues();
-            tv.put("updated_at", System.currentTimeMillis());
-            db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(src.threadId)});
-
-            copy.id = newId;
-            copy.dateSec = dateSec;
-            copy.sortOrder = sortOrder;
-            notifyChanged(thread.account);
-            return copy;
         }
     }
 
@@ -1892,39 +2072,45 @@ public final class ColgramFakeChatStore {
         if (helper == null) return false;
         Context resolvedCtx = resolveContext(ctx);
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread thread = getThreadLocked(db, threadId);
-            if (thread == null) return false;
-
-            List<String> paths = new ArrayList<>();
-            Cursor c = null;
             try {
-                c = db.rawQuery("SELECT media_path, thumb_path FROM fake_messages WHERE thread_id = ?",
-                        new String[]{String.valueOf(threadId)});
-                while (c != null && c.moveToNext()) {
-                    String mp = c.getString(0);
-                    String tp = c.getString(1);
-                    if (mp != null && !mp.isEmpty()) paths.add(mp);
-                    if (tp != null && !tp.isEmpty()) paths.add(tp);
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                closeQuietly(c);
-            }
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeThread thread = getThreadLocked(db, threadId);
+                if (thread == null) return false;
 
-            db.delete("fake_messages", "thread_id = ?", new String[]{String.valueOf(threadId)});
-            ContentValues resetPin = new ContentValues();
-            resetPin.put("pinned_msg_id", 0L);
-            db.update("fake_threads", resetPin, "id = ?", new String[]{String.valueOf(threadId)});
-            if (resolvedCtx != null) {
-                for (String p : paths) {
-                    if (!p.equals(thread.customAvatarPath)) {
-                        deleteFileIfUnreferencedLocked(db, resolvedCtx, p);
+                List<String> paths = new ArrayList<>();
+                Cursor c = null;
+                try {
+                    c = db.rawQuery("SELECT media_path, thumb_path FROM fake_messages WHERE thread_id = ?",
+                            new String[]{String.valueOf(threadId)});
+                    while (c != null && c.moveToNext()) {
+                        String mp = c.getString(0);
+                        String tp = c.getString(1);
+                        if (mp != null && !mp.isEmpty()) paths.add(mp);
+                        if (tp != null && !tp.isEmpty()) paths.add(tp);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    closeQuietly(c);
+                }
+
+                db.delete("fake_messages", "thread_id = ?", new String[]{String.valueOf(threadId)});
+                ContentValues resetPin = new ContentValues();
+                resetPin.put("pinned_msg_id", 0L);
+                db.update("fake_threads", resetPin, "id = ?", new String[]{String.valueOf(threadId)});
+                if (resolvedCtx != null) {
+                    for (String p : paths) {
+                        if (!p.equals(thread.customAvatarPath)) {
+                            deleteFileIfUnreferencedLocked(db, resolvedCtx, p);
+                        }
                     }
                 }
+                notifyChanged(thread.account);
+                return true;
+            } catch (Throwable err) {
+                logErrorQuietly("clearMessages", err);
+                return false;
             }
-            notifyChanged(thread.account);
-            return true;
         }
     }
 
@@ -1937,13 +2123,15 @@ public final class ColgramFakeChatStore {
             Cursor c = null;
             try {
                 SQLiteDatabase db = helper.getReadableDatabase();
+                if (db == null) return out;
                 c = db.rawQuery("SELECT " + MSG_SELECT_COLS
                                 + " FROM fake_messages WHERE thread_id = ? ORDER BY sort_order ASC, id ASC",
                         new String[]{String.valueOf(threadId)});
                 while (c != null && c.moveToNext()) {
                     out.add(readMessageRow(c));
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable err) {
+                logErrorQuietly("listMessages", err);
             } finally {
                 closeQuietly(c);
             }
@@ -1957,120 +2145,126 @@ public final class ColgramFakeChatStore {
         if (helper == null) return null;
         Context resolvedCtx = resolveContext(ctx);
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread src = getThreadLocked(db, sourceThreadId);
-            if (src == null) return null;
-            List<FakeMessage> srcMessages = listMessages(ctx, sourceThreadId);
-
-            long now = System.currentTimeMillis();
-            ContentValues tcv = new ContentValues();
-            tcv.put("account", src.account);
-            // Keep real_user_id = 0 for custom duplicate if duplicating real user so duplicate doesn't clash
-            // with findThreadByRealUser; copy display attributes faithfully.
-            tcv.put("real_user_id", 0L);
-            tcv.put("real_dialog_id", 0L);
-            tcv.put("peer_type", normalizePeerType(src.peerType));
-            tcv.put("member_count", Math.max(0, src.memberCount));
-            String baseName = src.displayName();
-            tcv.put("custom_name", baseName + " (копия)");
-            tcv.put("custom_username", nonNull(src.customUsername));
-            tcv.put("custom_avatar_path", "");
-            tcv.put("verified", src.verified ? 1 : 0);
-            tcv.put("premium", src.premium ? 1 : 0);
-            tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
-            tcv.put("status_mode", normalizeStatusMode(src.statusMode));
-            tcv.put("status_custom_text", nonNull(src.statusCustomText));
-            tcv.put("draft_text", nonNull(src.draftText));
-            tcv.put("custom_bio", nonNull(src.customBio));
-            tcv.put("custom_phone", nonNull(src.customPhone));
-            tcv.put("custom_birthday", nonNull(src.customBirthday));
-            tcv.put("custom_channel", nonNull(src.customChannel));
-            tcv.put("badge_type", normalizeBadgeType(src.badgeType));
-            tcv.put("pinned_msg_id", 0L);
-            tcv.put("muted", src.muted ? 1 : 0);
-            tcv.put("pinned_in_list", 0);
-            tcv.put("unread_count", src.unreadCount);
-            tcv.put("profile_customized", 1);
-            tcv.put("updated_at", now);
-
-            long newThreadId = db.insert("fake_threads", null, tcv);
-            if (newThreadId <= 0L) return null;
-
-            // Clone custom avatar into isolated dir if present
-            if (resolvedCtx != null && !src.customAvatarPath.isEmpty()) {
-                File srcAv = new File(src.customAvatarPath);
-                if (srcAv.isFile()) {
-                    String clonedAv = copyFileToThreadMedia(resolvedCtx, newThreadId, srcAv, "avatar");
-                    if (!clonedAv.isEmpty()) {
-                        ContentValues avCv = new ContentValues();
-                        avCv.put("custom_avatar_path", clonedAv);
-                        db.update("fake_threads", avCv, "id = ?", new String[]{String.valueOf(newThreadId)});
-                    }
-                }
-            }
-
-            Map<Long, Long> idRemap = new HashMap<>();
-            List<FakeMessage> insertedList = new ArrayList<>(srcMessages.size());
-            db.beginTransaction();
             try {
-                for (int i = 0; i < srcMessages.size(); i++) {
-                    FakeMessage sm = srcMessages.get(i);
-                    FakeMessage nm = sm.copy();
-                    nm.id = 0L;
-                    nm.threadId = newThreadId;
-                    nm.replyToMsgId = 0L; // patched in second pass once new IDs exist
-                    if (resolvedCtx != null && !sm.mediaPath.isEmpty()) {
-                        File mf = new File(sm.mediaPath);
-                        if (mf.isFile()) {
-                            nm.mediaPath = copyFileToThreadMedia(resolvedCtx, newThreadId, mf, "m");
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                FakeThread src = getThreadLocked(db, sourceThreadId);
+                if (src == null) return null;
+                List<FakeMessage> srcMessages = listMessages(ctx, sourceThreadId);
+
+                long now = System.currentTimeMillis();
+                ContentValues tcv = new ContentValues();
+                tcv.put("account", src.account);
+                // Keep real_user_id = 0 for custom duplicate if duplicating real user so duplicate doesn't clash
+                // with findThreadByRealUser; copy display attributes faithfully.
+                tcv.put("real_user_id", 0L);
+                tcv.put("real_dialog_id", 0L);
+                tcv.put("peer_type", normalizePeerType(src.peerType));
+                tcv.put("member_count", Math.max(0, src.memberCount));
+                String baseName = src.displayName();
+                tcv.put("custom_name", baseName + " (копия)");
+                tcv.put("custom_username", nonNull(src.customUsername));
+                tcv.put("custom_avatar_path", "");
+                tcv.put("verified", src.verified ? 1 : 0);
+                tcv.put("premium", src.premium ? 1 : 0);
+                tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
+                tcv.put("status_mode", normalizeStatusMode(src.statusMode));
+                tcv.put("status_custom_text", nonNull(src.statusCustomText));
+                tcv.put("draft_text", nonNull(src.draftText));
+                tcv.put("custom_bio", nonNull(src.customBio));
+                tcv.put("custom_phone", nonNull(src.customPhone));
+                tcv.put("custom_birthday", nonNull(src.customBirthday));
+                tcv.put("custom_channel", nonNull(src.customChannel));
+                tcv.put("badge_type", normalizeBadgeType(src.badgeType));
+                tcv.put("pinned_msg_id", 0L);
+                tcv.put("muted", src.muted ? 1 : 0);
+                tcv.put("pinned_in_list", 0);
+                tcv.put("unread_count", src.unreadCount);
+                tcv.put("profile_customized", 1);
+                tcv.put("updated_at", now);
+
+                long newThreadId = db.insert("fake_threads", null, tcv);
+                if (newThreadId <= 0L) return null;
+
+                // Clone custom avatar into isolated dir if present
+                if (resolvedCtx != null && !src.customAvatarPath.isEmpty()) {
+                    File srcAv = new File(src.customAvatarPath);
+                    if (srcAv.isFile()) {
+                        String clonedAv = copyFileToThreadMedia(resolvedCtx, newThreadId, srcAv, "avatar");
+                        if (!clonedAv.isEmpty()) {
+                            ContentValues avCv = new ContentValues();
+                            avCv.put("custom_avatar_path", clonedAv);
+                            db.update("fake_threads", avCv, "id = ?", new String[]{String.valueOf(newThreadId)});
                         }
                     }
-                    if (resolvedCtx != null && !sm.thumbPath.isEmpty()) {
-                        if (sm.thumbPath.equals(sm.mediaPath)) {
-                            nm.thumbPath = nm.mediaPath;
-                        } else {
-                            File tf = new File(sm.thumbPath);
-                            if (tf.isFile()) {
-                                nm.thumbPath = copyFileToThreadMedia(resolvedCtx, newThreadId, tf, "t");
+                }
+
+                Map<Long, Long> idRemap = new HashMap<>();
+                List<FakeMessage> insertedList = new ArrayList<>(srcMessages.size());
+                db.beginTransaction();
+                try {
+                    for (int i = 0; i < srcMessages.size(); i++) {
+                        FakeMessage sm = srcMessages.get(i);
+                        FakeMessage nm = sm.copy();
+                        nm.id = 0L;
+                        nm.threadId = newThreadId;
+                        nm.replyToMsgId = 0L; // patched in second pass once new IDs exist
+                        if (resolvedCtx != null && !sm.mediaPath.isEmpty()) {
+                            File mf = new File(sm.mediaPath);
+                            if (mf.isFile()) {
+                                nm.mediaPath = copyFileToThreadMedia(resolvedCtx, newThreadId, mf, "m");
+                            }
+                        }
+                        if (resolvedCtx != null && !sm.thumbPath.isEmpty()) {
+                            if (sm.thumbPath.equals(sm.mediaPath)) {
+                                nm.thumbPath = nm.mediaPath;
+                            } else {
+                                File tf = new File(sm.thumbPath);
+                                if (tf.isFile()) {
+                                    nm.thumbPath = copyFileToThreadMedia(resolvedCtx, newThreadId, tf, "t");
+                                }
+                            }
+                        }
+                        ContentValues mcv = messageToContentValues(nm, nm.dateSec, i + 1L);
+                        long newId = db.insert("fake_messages", null, mcv);
+                        if (newId > 0L) {
+                            idRemap.put(sm.id, newId);
+                            nm.id = newId;
+                            nm.replyToMsgId = sm.replyToMsgId; // keep original to remap below
+                            insertedList.add(nm);
+                        }
+                    }
+                    for (FakeMessage nm : insertedList) {
+                        if (nm.replyToMsgId > 0L) {
+                            Long mapped = idRemap.get(nm.replyToMsgId);
+                            if (mapped != null && mapped > 0L) {
+                                ContentValues rcv = new ContentValues();
+                                rcv.put("reply_to_msg_id", mapped);
+                                db.update("fake_messages", rcv, "id = ?", new String[]{String.valueOf(nm.id)});
                             }
                         }
                     }
-                    ContentValues mcv = messageToContentValues(nm, nm.dateSec, i + 1L);
-                    long newId = db.insert("fake_messages", null, mcv);
-                    if (newId > 0L) {
-                        idRemap.put(sm.id, newId);
-                        nm.id = newId;
-                        nm.replyToMsgId = sm.replyToMsgId; // keep original to remap below
-                        insertedList.add(nm);
-                    }
-                }
-                for (FakeMessage nm : insertedList) {
-                    if (nm.replyToMsgId > 0L) {
-                        Long mapped = idRemap.get(nm.replyToMsgId);
-                        if (mapped != null && mapped > 0L) {
-                            ContentValues rcv = new ContentValues();
-                            rcv.put("reply_to_msg_id", mapped);
-                            db.update("fake_messages", rcv, "id = ?", new String[]{String.valueOf(nm.id)});
+                    if (src.pinnedMsgId > 0L) {
+                        Long mappedPin = idRemap.get(src.pinnedMsgId);
+                        if (mappedPin != null && mappedPin > 0L) {
+                            ContentValues pcv = new ContentValues();
+                            pcv.put("pinned_msg_id", mappedPin);
+                            db.update("fake_threads", pcv, "id = ?", new String[]{String.valueOf(newThreadId)});
                         }
                     }
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
                 }
-                if (src.pinnedMsgId > 0L) {
-                    Long mappedPin = idRemap.get(src.pinnedMsgId);
-                    if (mappedPin != null && mappedPin > 0L) {
-                        ContentValues pcv = new ContentValues();
-                        pcv.put("pinned_msg_id", mappedPin);
-                        db.update("fake_threads", pcv, "id = ?", new String[]{String.valueOf(newThreadId)});
-                    }
-                }
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
-            }
 
-            refreshCountCacheLocked(helper, src.account);
-            FakeThread created = getThreadLocked(db, newThreadId);
-            notifyChanged(src.account);
-            return created;
+                refreshCountCacheLocked(helper, src.account);
+                FakeThread created = getThreadLocked(db, newThreadId);
+                notifyChanged(src.account);
+                return created;
+            } catch (Throwable err) {
+                logErrorQuietly("duplicateThread", err);
+                return null;
+            }
         }
     }
 
@@ -2357,6 +2551,12 @@ public final class ColgramFakeChatStore {
         if (c != null) {
             try { c.close(); } catch (Throwable ignored) {}
         }
+    }
+
+    private static void logErrorQuietly(String where, Throwable err) {
+        try {
+            android.util.Log.e("ColgramFakeChatStore", where, err);
+        } catch (Throwable ignored) {}
     }
 
     // -------------------------------------------------------------------------
@@ -2742,86 +2942,92 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         synchronized (DB_LOCK) {
-            SQLiteDatabase db = helper.getWritableDatabase();
-            FakeThread src = bundle.thread;
-            long now = System.currentTimeMillis();
-
-            ContentValues tcv = new ContentValues();
-            tcv.put("account", account);
-            tcv.put("real_user_id", 0L);
-            tcv.put("real_dialog_id", 0L);
-            tcv.put("peer_type", normalizePeerType(src.peerType));
-            tcv.put("member_count", Math.max(0, src.memberCount)); // imported backup creates standalone thread so it never collides
-            tcv.put("custom_name", nonNull(src.customName).trim().isEmpty() ? "Импортированный чат" : src.customName.trim());
-            tcv.put("custom_username", normalizeUsername(src.customUsername));
-            tcv.put("custom_avatar_path", "");
-            tcv.put("verified", src.verified ? 1 : 0);
-            tcv.put("premium", src.premium ? 1 : 0);
-            tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
-            tcv.put("status_mode", normalizeStatusMode(src.statusMode));
-            tcv.put("status_custom_text", nonNull(src.statusCustomText));
-            tcv.put("draft_text", "");
-            tcv.put("custom_bio", nonNull(src.customBio));
-            tcv.put("custom_phone", nonNull(src.customPhone));
-            tcv.put("custom_birthday", nonNull(src.customBirthday));
-            tcv.put("custom_channel", nonNull(src.customChannel));
-            tcv.put("badge_type", normalizeBadgeType(src.badgeType));
-            tcv.put("pinned_msg_id", 0L);
-            tcv.put("muted", src.muted ? 1 : 0);
-            tcv.put("pinned_in_list", src.pinnedInList ? 1 : 0);
-            tcv.put("unread_count", Math.max(0, src.unreadCount));
-            tcv.put("profile_customized", 1);
-            tcv.put("updated_at", now);
-
-            long newThreadId = db.insert("fake_threads", null, tcv);
-            if (newThreadId <= 0L) return null;
-
-            Map<Long, Long> idRemap = new HashMap<>();
-            List<FakeMessage> insertedList = new ArrayList<>(bundle.messages.size());
-            db.beginTransaction();
             try {
-                for (int i = 0; i < bundle.messages.size(); i++) {
-                    FakeMessage sm = bundle.messages.get(i);
-                    FakeMessage nm = sm.copy();
-                    nm.id = 0L;
-                    nm.threadId = newThreadId;
-                    nm.replyToMsgId = 0L;
-                    ContentValues mcv = messageToContentValues(nm, nm.dateSec, i + 1L);
-                    long newId = db.insert("fake_messages", null, mcv);
-                    if (newId > 0L) {
-                        idRemap.put(sm.id, newId);
-                        nm.id = newId;
-                        nm.replyToMsgId = sm.replyToMsgId;
-                        insertedList.add(nm);
-                    }
-                }
-                for (FakeMessage nm : insertedList) {
-                    if (nm.replyToMsgId > 0L) {
-                        Long mapped = idRemap.get(nm.replyToMsgId);
-                        if (mapped != null && mapped > 0L) {
-                            ContentValues rcv = new ContentValues();
-                            rcv.put("reply_to_msg_id", mapped);
-                            db.update("fake_messages", rcv, "id = ?", new String[]{String.valueOf(nm.id)});
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
+                FakeThread src = bundle.thread;
+                long now = System.currentTimeMillis();
+
+                ContentValues tcv = new ContentValues();
+                tcv.put("account", account);
+                tcv.put("real_user_id", 0L);
+                tcv.put("real_dialog_id", 0L);
+                tcv.put("peer_type", normalizePeerType(src.peerType));
+                tcv.put("member_count", Math.max(0, src.memberCount)); // imported backup creates standalone thread so it never collides
+                tcv.put("custom_name", nonNull(src.customName).trim().isEmpty() ? "Импортированный чат" : src.customName.trim());
+                tcv.put("custom_username", normalizeUsername(src.customUsername));
+                tcv.put("custom_avatar_path", "");
+                tcv.put("verified", src.verified ? 1 : 0);
+                tcv.put("premium", src.premium ? 1 : 0);
+                tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
+                tcv.put("status_mode", normalizeStatusMode(src.statusMode));
+                tcv.put("status_custom_text", nonNull(src.statusCustomText));
+                tcv.put("draft_text", "");
+                tcv.put("custom_bio", nonNull(src.customBio));
+                tcv.put("custom_phone", nonNull(src.customPhone));
+                tcv.put("custom_birthday", nonNull(src.customBirthday));
+                tcv.put("custom_channel", nonNull(src.customChannel));
+                tcv.put("badge_type", normalizeBadgeType(src.badgeType));
+                tcv.put("pinned_msg_id", 0L);
+                tcv.put("muted", src.muted ? 1 : 0);
+                tcv.put("pinned_in_list", src.pinnedInList ? 1 : 0);
+                tcv.put("unread_count", Math.max(0, src.unreadCount));
+                tcv.put("profile_customized", 1);
+                tcv.put("updated_at", now);
+
+                long newThreadId = db.insert("fake_threads", null, tcv);
+                if (newThreadId <= 0L) return null;
+
+                Map<Long, Long> idRemap = new HashMap<>();
+                List<FakeMessage> insertedList = new ArrayList<>(bundle.messages.size());
+                db.beginTransaction();
+                try {
+                    for (int i = 0; i < bundle.messages.size(); i++) {
+                        FakeMessage sm = bundle.messages.get(i);
+                        FakeMessage nm = sm.copy();
+                        nm.id = 0L;
+                        nm.threadId = newThreadId;
+                        nm.replyToMsgId = 0L;
+                        ContentValues mcv = messageToContentValues(nm, nm.dateSec, i + 1L);
+                        long newId = db.insert("fake_messages", null, mcv);
+                        if (newId > 0L) {
+                            idRemap.put(sm.id, newId);
+                            nm.id = newId;
+                            nm.replyToMsgId = sm.replyToMsgId;
+                            insertedList.add(nm);
                         }
                     }
-                }
-                if (src.pinnedMsgId > 0L) {
-                    Long mappedPin = idRemap.get(src.pinnedMsgId);
-                    if (mappedPin != null && mappedPin > 0L) {
-                        ContentValues pcv = new ContentValues();
-                        pcv.put("pinned_msg_id", mappedPin);
-                        db.update("fake_threads", pcv, "id = ?", new String[]{String.valueOf(newThreadId)});
+                    for (FakeMessage nm : insertedList) {
+                        if (nm.replyToMsgId > 0L) {
+                            Long mapped = idRemap.get(nm.replyToMsgId);
+                            if (mapped != null && mapped > 0L) {
+                                ContentValues rcv = new ContentValues();
+                                rcv.put("reply_to_msg_id", mapped);
+                                db.update("fake_messages", rcv, "id = ?", new String[]{String.valueOf(nm.id)});
+                            }
+                        }
                     }
+                    if (src.pinnedMsgId > 0L) {
+                        Long mappedPin = idRemap.get(src.pinnedMsgId);
+                        if (mappedPin != null && mappedPin > 0L) {
+                            ContentValues pcv = new ContentValues();
+                            pcv.put("pinned_msg_id", mappedPin);
+                            db.update("fake_threads", pcv, "id = ?", new String[]{String.valueOf(newThreadId)});
+                        }
+                    }
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
                 }
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
-            }
 
-            refreshCountCacheLocked(helper, account);
-            FakeThread created = getThreadLocked(db, newThreadId);
-            notifyChanged(account);
-            return created;
+                refreshCountCacheLocked(helper, account);
+                FakeThread created = getThreadLocked(db, newThreadId);
+                notifyChanged(account);
+                return created;
+            } catch (Throwable err) {
+                logErrorQuietly("importThreadFromJson", err);
+                return null;
+            }
         }
     }
 

@@ -210,7 +210,10 @@ public class ColgramVersionsActivity extends BaseFragment {
             } else if (row.tag != null) {
                 confirmTagBuild(row);
             } else if (row.url != null) {
-                Browser.openUrl(getParentActivity(), row.url);
+                Activity act = getParentActivity();
+                if (act != null && !act.isFinishing()) {
+                    Browser.openUrl(act, row.url);
+                }
             }
         });
 
@@ -806,7 +809,12 @@ public class ColgramVersionsActivity extends BaseFragment {
             ColgramUiKit.showConfirmSheet(
                     act, resourceProvider, R.drawable.msg_download, "Установить сборку", msg,
                     "Скачать и установить", false, () -> downloadAndInstall(row),
-                    "Открыть страницу", () -> Browser.openUrl(getParentActivity(), row.url),
+                    "Открыть страницу", () -> {
+                        Activity curAct = getParentActivity();
+                        if (curAct != null && !curAct.isFinishing()) {
+                            Browser.openUrl(curAct, row.url);
+                        }
+                    },
                     LocaleController.getString(R.string.Cancel), null
             );
         } else {
@@ -886,7 +894,7 @@ public class ColgramVersionsActivity extends BaseFragment {
                 "Открыть GitHub Releases",
                 () -> {
                     Activity curAct = getParentActivity();
-                    if (curAct != null) {
+                    if (curAct != null && !curAct.isFinishing()) {
                         Browser.openUrl(curAct, "https://github.com/" + getColgramRepo() + "/releases");
                     }
                 },

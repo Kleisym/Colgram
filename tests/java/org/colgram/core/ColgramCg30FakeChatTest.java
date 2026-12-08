@@ -188,14 +188,20 @@ public final class ColgramCg30FakeChatTest {
         List<String> alters = ColgramFakeChatStore.getSchemaUpgradeStatements(v1Cols);
         checkEq(13, alters.size(), "v1 -> v3 emits exactly 13 ALTER TABLE statements");
 
-        // Applying all v3 thread columns -> 0 ALTER TABLE statements (strictly idempotent!)
-        Set<String> v3Cols = new HashSet<>(v1Cols);
-        v3Cols.addAll(Arrays.asList(
+        // Simulating a v2 database without peer_type, real_dialog_id, member_count (fake_threads)
+        // and without sender_user_id, sender_name, views_count (fake_messages)
+        Set<String> v2Cols = new HashSet<>(v1Cols);
+        v2Cols.addAll(Arrays.asList(
                 "custom_bio", "custom_phone", "pinned_msg_id", "muted",
                 "pinned_in_list", "unread_count", "profile_customized",
-                "custom_birthday", "custom_channel", "badge_type",
-                "peer_type", "real_dialog_id", "member_count"
+                "custom_birthday", "custom_channel", "badge_type"
         ));
+        checkEq(3, ColgramFakeChatStore.getSchemaUpgradeStatements(v2Cols).size(),
+                "v2 -> v3 emits exactly 3 thread ALTER TABLE statements");
+
+        // Applying all v3 thread columns -> 0 ALTER TABLE statements (strictly idempotent!)
+        Set<String> v3Cols = new HashSet<>(v2Cols);
+        v3Cols.addAll(Arrays.asList("peer_type", "real_dialog_id", "member_count"));
         checkEq(0, ColgramFakeChatStore.getSchemaUpgradeStatements(v3Cols).size(),
                 "v3 thread schema requires 0 ALTER TABLE statements");
 
@@ -206,6 +212,23 @@ public final class ColgramCg30FakeChatTest {
         v2MsgCols.addAll(Arrays.asList("sender_user_id", "sender_name", "views_count"));
         checkEq(0, ColgramFakeChatStore.getMessageSchemaUpgradeStatements(v2MsgCols).size(),
                 "v3 fake_messages schema requires 0 ALTER TABLE statements");
+
+        // Verify DbHelper table/index separation and strict upgrade ordering (v1 -> v3 AND v2 -> v3):
+        // CREATE TABLE -> ALTER TABLE missing columns -> backfill/drop -> CREATE INDEX AFTER columns exist!
+        List<String> createTables = ColgramFakeChatStore.getCreateTableStatements();
+        checkEq(3, createTables.size(), "3 CREATE TABLE statements");
+        for (String sql : createTables) {
+            check(sql.startsWith("CREATE TABLE IF NOT EXISTS "), "createTables must only create tables: " + sql);
+            check(!sql.contains("CREATE INDEX"), "createTables must not create indexes");
+        }
+        List<String> createIndexes = ColgramFakeChatStore.getCreateIndexStatements();
+        checkEq(4, createIndexes.size(), "4 CREATE INDEX statements");
+        for (String sql : createIndexes) {
+            check(sql.startsWith("CREATE INDEX IF NOT EXISTS "), "createIndexes must only create indexes: " + sql);
+        }
+
+        verifyUpgradePlanOrder("v1->v3", v1Cols, new HashSet<>(Arrays.asList("id", "thread_id", "sort_order", "text", "date_sec")));
+        verifyUpgradePlanOrder("v2->v3", v2Cols, new HashSet<>(Arrays.asList("id", "thread_id", "sort_order", "text", "date_sec")));
 
         // Group / Channel dialog routing helpers
         ColgramFakeChatStore.FakeThread grp = new ColgramFakeChatStore.FakeThread();
@@ -357,6 +380,54 @@ public final class ColgramCg30FakeChatTest {
         check(ColgramFakeChatStore.parseThreadBackupJson("{}") == null, "missing thread returns null");
     }
 
+    private static void verifyUpgradePlanOrder(String label, Set<String> startThreadCols, Set<String> startMsgCols) {
+        Set<String> simThreads = new HashSet<>(startThreadCols);
+        Set<String> simMsgs = new HashSet<>(startMsgCols);
+        List<String> plan = ColgramFakeChatStore.buildSchemaUpgradePlan(simThreads, simMsgs);
+        boolean seenIndex = false;
+        int indexesVerified = 0;
+        for (String stmt : plan) {
+            if (stmt.startsWith("ALTER TABLE fake_threads ADD COLUMN ")) {
+                check(!seenIndex, label + ": thread ALTER TABLE must run BEFORE CREATE INDEX");
+                String rest = stmt.substring("ALTER TABLE fake_threads ADD COLUMN ".length());
+                String col = rest.split("\\s+")[0].toLowerCase(java.util.Locale.US);
+                simThreads.add(col);
+            } else if (stmt.startsWith("ALTER TABLE fake_messages ADD COLUMN ")) {
+                check(!seenIndex, label + ": message ALTER TABLE must run BEFORE CREATE INDEX");
+                String rest = stmt.substring("ALTER TABLE fake_messages ADD COLUMN ".length());
+                String col = rest.split("\\s+")[0].toLowerCase(java.util.Locale.US);
+                simMsgs.add(col);
+            } else if (stmt.startsWith("UPDATE fake_threads SET real_dialog_id")) {
+                check(!seenIndex, label + ": backfill UPDATE must run BEFORE CREATE INDEX");
+                check(simThreads.contains("real_dialog_id"), label + ": real_dialog_id must exist before backfill");
+                check(simThreads.contains("real_user_id"), label + ": real_user_id must exist before backfill");
+            } else if (stmt.startsWith("CREATE INDEX IF NOT EXISTS ")) {
+                seenIndex = true;
+                indexesVerified++;
+                if (stmt.contains("idx_fake_threads_acc_updated")) {
+                    check(simThreads.contains("account")
+                            && simThreads.contains("pinned_in_list")
+                            && simThreads.contains("updated_at"),
+                            label + ": pinned_in_list/updated_at must exist BEFORE idx_fake_threads_acc_updated");
+                } else if (stmt.contains("idx_fake_threads_acc_dialog")) {
+                    check(simThreads.contains("account")
+                            && simThreads.contains("real_dialog_id"),
+                            label + ": real_dialog_id must exist BEFORE idx_fake_threads_acc_dialog");
+                } else if (stmt.contains("idx_fake_threads_acc_real")) {
+                    check(simThreads.contains("account")
+                            && simThreads.contains("real_user_id"),
+                            label + ": real_user_id must exist BEFORE idx_fake_threads_acc_real");
+                } else if (stmt.contains("idx_fake_messages_thread_order")) {
+                    check(simMsgs.contains("thread_id")
+                            && simMsgs.contains("sort_order")
+                            && simMsgs.contains("id"),
+                            label + ": fake_messages columns must exist BEFORE idx_fake_messages_thread_order");
+                }
+            }
+        }
+        checkEq(4, indexesVerified, label + ": all 4 indexes verified after column migrations");
+    }
+
     private static String readUtf8(File f) throws IOException {
         try (FileInputStream fis = new FileInputStream(f)) {
             byte[] buf = new byte[(int) f.length()];
@@ -372,9 +443,22 @@ public final class ColgramCg30FakeChatTest {
 
     private static void testCg30SourceContracts() throws IOException {
         File repoRoot = new File(".").getCanonicalFile();
+        String storeSrc = readUtf8(new File(repoRoot, "colgram-core/src/main/java/org/colgram/core/ColgramFakeChatStore.java"));
         String chatSrc = readUtf8(new File(repoRoot, "scripts/templates/ColgramFakeChatActivity.java"));
         String listSrc = readUtf8(new File(repoRoot, "scripts/templates/ColgramFakeChatListActivity.java"));
         String patchSrc = readUtf8(new File(repoRoot, "scripts/cg28_fake_chat_patches.py"));
+
+        // DbHelper safe upgrade order & crash guards
+        int upgIdx = storeSrc.indexOf("public void onUpgrade(SQLiteDatabase db");
+        check(upgIdx > 0, "DbHelper.onUpgrade present");
+        String upgBody = storeSrc.substring(upgIdx, storeSrc.indexOf("@Override", upgIdx + 20));
+        int tPos = upgBody.indexOf("ensureTablesCreated(db)");
+        int cPos = upgBody.indexOf("ensureAllColumnsPresent(db)");
+        int iPos = upgBody.indexOf("ensureIndexesCreated(db)");
+        check(tPos >= 0 && cPos > tPos && iPos > cPos, "onUpgrade runs ensureTablesCreated -> ensureAllColumnsPresent -> ensureIndexesCreated");
+        check(!upgBody.contains("onCreate(db)"), "onUpgrade must NEVER call onCreate(db) before ALTER TABLE");
+        check(storeSrc.contains("public void onDowngrade(SQLiteDatabase db"), "DbHelper overrides onDowngrade safely");
+        check(storeSrc.contains("public void onOpen(SQLiteDatabase db)"), "DbHelper overrides onOpen for self-healing");
 
         // Stealth UI + Native Call + Native Pinned Banner + Unread Divider + Swipe-to-Reply + Auto-Reply + FakeProfileFragment
         check(chatSrc.contains("directorBarVisible = !ColgramFakeChatStore.isStealthModeEnabled(context)"), "Chat honors Stealth default");
@@ -391,16 +475,30 @@ public final class ColgramCg30FakeChatTest {
         check(chatSrc.contains("SendingFileDrawable"), "Uploading photo status drawable supported");
         check(chatSrc.contains("ChoosingStickerStatusDrawable"), "Choosing sticker status drawable supported");
         check(chatSrc.contains("R.raw.sound_in"), "Authentic incoming pop sound supported");
+        // CG33 crash & isolation & rendering fixes
+        check(chatSrc.contains("mo.viewsReloaded = true"), "Chat sets mo.viewsReloaded = true");
+        check(chatSrc.contains("protected Drawable getNewDrawable()"), "Chat overrides getNewDrawable()");
+        check(chatSrc.contains("protected boolean getNewDrawableMotion()"), "Chat overrides getNewDrawableMotion()");
+        check(chatSrc.contains("cell.isChat"), "Chat sets cell.isChat for groups/channels");
+        check(chatSrc.contains("getStorageQueue()"), "Chat queries MessagesStorage via storageQueue");
+        check(chatSrc.contains("src.media instanceof TLRPC.TL_messageMediaPhoto && src.media.photo != null"), "Chat null-checks src.media.photo");
+        check(chatSrc.contains("SELECT data, mid, date, read_state, send_state FROM messages_v2"), "Chat imports read_state/send_state/mid/date");
+        check(chatSrc.contains("MessageObject.setUnreadFlags("), "Chat applies MessageObject.setUnreadFlags");
+        check(chatSrc.contains("ChatObject.isMegagroup(realChat)"), "Chat supports TL_peerChannel for real megagroups");
+        check(chatSrc.contains("mo.customAvatarDrawable"), "Chat sets customAvatarDrawable for synthetic group senders");
 
         // ListActivity hub features
         check(listSrc.contains("CHK_STEALTH_MODE"), "ListActivity exposes Stealth Mode toggle");
         check(listSrc.contains("showEmojiStatusPickerSheet("), "Custom Emoji Status picker present");
         check(listSrc.contains("exportThreadJsonAsync("), "JSON export present");
         check(listSrc.contains("openImportJsonSheet("), "JSON import present");
+        check(listSrc.contains("false, false, false, \"Импортировать\""), "Import JSON sheet uses multiline clear text");
+        check(listSrc.contains("DialogObject.isEncryptedDialog("), "ListActivity handles encrypted dialogs cleanly");
 
         // ProfileActivity patch hooks
         check(patchSrc.contains("colgram_open_fake_chat = 199"), "ProfileActivity menu constant 199 present");
         check(patchSrc.contains("// colgram-fake-chat-profile-menu"), "ProfileActivity 3-dot stealth-gated shortcut present");
+        check(patchSrc.contains("// colgram-fake-chat-profile-chat-menu"), "ProfileActivity group/channel 3-dot shortcut present");
         check(patchSrc.contains("// colgram-fake-chat-profile-return"), "ProfileActivity seamless return to FakeChat present");
         check(patchSrc.contains("colgramFromFakeChat"), "ProfileActivity hides FakeChat item when entered from FakeChat");
     }

@@ -247,7 +247,11 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
 
         sc = _read(staged_root / PATCH_TARGETS[4])
         self.assertIn("updateStory.story instanceof TL_stories.TL_storyItem", sc)
+        self.assertIn("int colgramStoryNow = org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);", sc)
+        self.assertIn("int colgramViewNow = org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);", sc)
         self.assertIn("view.user_id, view.date, colgramViewNow", sc)
+        self.assertNotIn("int colgramStoryNow = org.telegram.tgnet.ConnectionsManager.getInstance(", sc)
+        self.assertNotIn("int colgramViewNow = org.telegram.tgnet.ConnectionsManager.getInstance(", sc)
 
         la = _read(staged_root / PATCH_TARGETS[5])
         self.assertIn("ColgramObservedPresenceStore.flushNow(ApplicationLoader.applicationContext);", la)

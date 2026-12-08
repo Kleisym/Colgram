@@ -99,6 +99,28 @@ public class ColgramDpiBypass {
         return pool;
     }
 
+    private static ExecutorService createBoundedQueuedDaemonPool(int maxThreads, int queueCapacity, long keepAliveSec,
+                                                                 final String prefix, final int androidPriority) {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                maxThreads, maxThreads, keepAliveSec, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(queueCapacity),
+                new java.util.concurrent.ThreadFactory() {
+                    private final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(() -> {
+                            setThreadPriorityQuiet(androidPriority);
+                            r.run();
+                        }, prefix + seq.getAndIncrement());
+                        t.setDaemon(true);
+                        t.setUncaughtExceptionHandler((th, ex) -> Log.w(TAG, prefix + "err: " + ex));
+                        return t;
+                    }
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
     private static boolean submitToPool(ExecutorService pool, Runnable task, String label) {
         if (task == null) return false;
         try {
@@ -115,10 +137,24 @@ public class ColgramDpiBypass {
             createBoundedDaemonPool(MAX_WORKER_POOL_THREADS, 90L, "colgram-dpi-worker-",
                     android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
 
-    private static final int MAX_SYSTEM_WIDE_WORKER_THREADS = 192;
+    private static final int MAX_SYSTEM_WIDE_WORKER_THREADS = 512;
     private static final ExecutorService systemWideWorkerPool =
             createBoundedDaemonPool(MAX_SYSTEM_WIDE_WORKER_THREADS, 60L, "colgram-sysvpn-worker-",
-                    android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
+                    android.os.Process.THREAD_PRIORITY_DEFAULT);
+
+    static boolean canAcceptSystemWideWorkerPair() {
+        if (!(systemWideWorkerPool instanceof java.util.concurrent.ThreadPoolExecutor)) {
+            return true;
+        }
+        java.util.concurrent.ThreadPoolExecutor tpe =
+                (java.util.concurrent.ThreadPoolExecutor) systemWideWorkerPool;
+        int active = tpe.getActiveCount();
+        if (active >= MAX_SYSTEM_WIDE_WORKER_THREADS - 4) {
+            reapStaleSystemWideSessions();
+            active = tpe.getActiveCount();
+        }
+        return active < MAX_SYSTEM_WIDE_WORKER_THREADS - 2;
+    }
 
     static boolean executeWorker(Runnable task) {
         return submitToPool(workerPool, task, "worker");
@@ -138,7 +174,7 @@ public class ColgramDpiBypass {
     private static final int MAX_SYSTEM_WIDE_HANDSHAKE_THREADS = 128;
     private static final ExecutorService systemWideHandshakePool =
             createBoundedDaemonPool(MAX_SYSTEM_WIDE_HANDSHAKE_THREADS, 60L, "colgram-sys-hs-",
-                    android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    android.os.Process.THREAD_PRIORITY_DEFAULT);
 
     static final int CATALOG_BYPASS_PASSIVE_CAP = 6;
     static final int CATALOG_BYPASS_MANUAL_CAP = 12;
@@ -214,13 +250,27 @@ public class ColgramDpiBypass {
                 : submitToPool(handshakePool, task, "handshake");
     }
 
-    private static final int MAX_DIAL_RACE_THREADS = 48;
+    private static final int MAX_DIAL_RACE_THREADS = 96;
     private static final ExecutorService dialRacePool =
             createBoundedDaemonPool(MAX_DIAL_RACE_THREADS, 90L, "colgram-dpi-dial-",
-                    android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    android.os.Process.THREAD_PRIORITY_DEFAULT);
 
     static boolean executeDialRace(Runnable task) {
         return submitToPool(dialRacePool, task, "dial race");
+    }
+
+    private static final int MAX_L3_PROBE_THREADS = 12;
+    private static final int L3_PROBE_QUEUE_CAP = 32;
+    private static final ExecutorService l3ProbePool =
+            createBoundedQueuedDaemonPool(MAX_L3_PROBE_THREADS, L3_PROBE_QUEUE_CAP, 30L, "colgram-l3-probe-",
+                    android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
+
+    static boolean executeL3Probe(Runnable task) {
+        return submitToPool(l3ProbePool, task, "l3 probe");
+    }
+
+    static int maxL3ProbeThreadsForTest() {
+        return MAX_L3_PROBE_THREADS;
     }
 
     private static final java.util.concurrent.atomic.AtomicLong lastRxTimestampMs =
@@ -354,6 +404,9 @@ public class ColgramDpiBypass {
 
     static final int MAX_ACTIVE_SESSIONS = 160;
     static final int MAX_SYSTEM_WIDE_SESSIONS = 384;
+    static final int SYSTEM_WIDE_EAGER_REAP_THRESHOLD = 160;
+    static final long SYSTEM_WIDE_IDLE_REAP_MS = 180_000L;
+    private static volatile long lastEagerSysWideReapAtMs = 0L;
     private static volatile long l3WhitelistCheckedAt = 0L;
     private static volatile boolean strictL3WhitelistDetected = false;
     private static volatile long strictL3ZeroRelaysSinceMs = 0L;
@@ -724,6 +777,13 @@ public class ColgramDpiBypass {
         ActiveSession session = new ActiveSession(client, upstream, telegram, mainDc, systemWide, nowMs);
         if (systemWide) {
             SYSTEM_WIDE_SESSIONS.add(session);
+            if (SYSTEM_WIDE_SESSIONS.size() >= SYSTEM_WIDE_EAGER_REAP_THRESHOLD) {
+                long prev = lastEagerSysWideReapAtMs;
+                if (prev == 0L || nowMs < prev || (nowMs - prev) >= 2_000L) {
+                    lastEagerSysWideReapAtMs = nowMs;
+                    reapStaleSystemWideSessionsAt(nowMs, SYSTEM_WIDE_IDLE_REAP_MS);
+                }
+            }
             evictOverflowSystemWideSessionsLocked();
         } else {
             ACTIVE_SESSIONS.add(session);
@@ -941,6 +1001,7 @@ public class ColgramDpiBypass {
 
     public static int closeAllActiveSessions() {
         networkEpoch.incrementAndGet();
+        uiActiveNotifiedForRun.set(false);
         lastRxTimestampMs.set(0L);
         lastMainDcRxTimestampMs.set(0L);
         int closed = ColgramTelegramWsBridge.drainPrewarmedPool();
@@ -964,6 +1025,50 @@ public class ColgramDpiBypass {
 
     static int systemWideSessionCountForTest() {
         return SYSTEM_WIDE_SESSIONS.size();
+    }
+
+    public static int reapStaleSystemWideSessions() {
+        return reapStaleSystemWideSessionsAt(safeElapsedRealtime(), SYSTEM_WIDE_IDLE_REAP_MS);
+    }
+
+    static int reapStaleSystemWideSessionsAt(long nowMs, long maxIdleMs) {
+        int reaped = 0;
+        for (ActiveSession s : SYSTEM_WIDE_SESSIONS) {
+            if (s == null) continue;
+            boolean deadClient = s.client == null || s.client.isClosed();
+            boolean tcpStalled = !deadClient && isSessionUpstreamTcpStalled(s);
+            boolean pendingStall = !deadClient && !s.writingUpstream
+                    && s.pendingReplySinceMs > 0L
+                    && (nowMs - s.pendingReplySinceMs) >= 45_000L
+                    && (nowMs - s.lastTxAtMs) >= 45_000L;
+            long lastActivity = Math.max(s.lastRxAtMs, s.lastTxAtMs);
+            boolean idleExpired = maxIdleMs > 0L && (nowMs - lastActivity) >= maxIdleMs;
+            if (deadClient || tcpStalled || pendingStall || idleExpired) {
+                if (s.closeNow()) {
+                    reaped++;
+                }
+            }
+        }
+        if (reaped > 0) {
+            safeLogI("REAPED_STALE_SYSWIDE_SESSIONS count=" + reaped
+                    + " remaining=" + SYSTEM_WIDE_SESSIONS.size() + " maxIdleMs=" + maxIdleMs);
+        }
+        return reaped;
+    }
+
+    public static boolean hasActiveDialOrHandshake() {
+        return !ACTIVE_DIAL_SOCKETS.isEmpty()
+                || !ACTIVE_SESSIONS.isEmpty()
+                || HANDSHAKE_SLOTS.availablePermits() < 96;
+    }
+
+    public static boolean isL3ProbeInFlightOrFresh() {
+        if (l3ProbeInFlight.get()) return true;
+        long checkedAt = l3WhitelistCheckedAt;
+        if (checkedAt <= 0L) return false;
+        long now = safeElapsedRealtime();
+        long cacheWindow = strictL3WhitelistDetected ? L3_WHITELIST_DETECTED_CACHE_MS : L3_WHITELIST_CACHE_MS;
+        return now >= checkedAt && (now - checkedAt) < cacheWindow;
     }
 
     public static int closeAllSystemWideSessions() {
@@ -991,6 +1096,7 @@ public class ColgramDpiBypass {
         invalidateOverlayVpnCache();
         setActiveSystemDpiVpn(null);
         setCellularNetwork(false);
+        clearNonWssEndpointsForTest();
     }
 
     /**
@@ -1384,6 +1490,7 @@ public class ColgramDpiBypass {
         persistCellularStrictL3Hint(false);
         ColgramSessionHygiene.recordEgressMode(
                 ColgramSessionHygiene.EgressMode.LOCAL_DIRECT_OR_WSS, "direct-layer1");
+        notifyUiBypassStatusChangedDebounced();
     }
 
     static void setStrictL3WhitelistForTest(boolean detected) {
@@ -1547,10 +1654,48 @@ public class ColgramDpiBypass {
         return new java.util.ArrayList<>(dcIps);
     }
 
+    static java.util.List<String> selectBoundedL3ProbeIps(java.util.List<String> full,
+                                                          boolean includeIpv6, int maxCount) {
+        if (full == null || full.isEmpty() || maxCount <= 0) {
+            return java.util.Collections.emptyList();
+        }
+        java.util.List<String> v4 = new java.util.ArrayList<>(maxCount);
+        java.util.List<String> v6 = new java.util.ArrayList<>(maxCount);
+        for (String ip : full) {
+            if (ip == null || ip.isEmpty()) continue;
+            if (ip.indexOf(':') >= 0) {
+                if (includeIpv6 && v6.size() < maxCount) v6.add(ip);
+            } else if (v4.size() < maxCount) {
+                v4.add(ip);
+            }
+        }
+        java.util.List<String> picked = new java.util.ArrayList<>(maxCount);
+        if (includeIpv6 && maxCount >= 2 && !v4.isEmpty() && !v6.isEmpty()) {
+            picked.add(v4.get(0));
+            picked.add(v6.get(0));
+            return picked;
+        }
+        for (String ip : v4) {
+            if (picked.size() >= maxCount) break;
+            picked.add(ip);
+        }
+        for (String ip : v6) {
+            if (picked.size() >= maxCount) break;
+            picked.add(ip);
+        }
+        return picked;
+    }
+
+    private static boolean isDirectAlreadyWorkingOnEpoch(long entryEpoch) {
+        return lastDirectLayer1SuccessEpoch == entryEpoch
+                || ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork();
+    }
+
     /**
-     * Lightweight L3-whitelist diagnostic: compares TCP SYN reachability of Russian-whitelisted
-     * endpoints (vk.com:443 / ya.ru:443) against verified Telegram WSS edge IPs AND regular
-     * Telegram DC IPs across ports 443, 5222, and 80 (IPv4 + IPv6 when global IPv6 is present).
+     * Lightweight L3-whitelist diagnostic on dedicated bounded {@code l3ProbePool}:
+     * compares TCP SYN reachability of 2 literal RU endpoints against 2 verified Telegram WSS edge
+     * IPs and 2 Telegram DC IPs (port 443 first, checking 5222/80 only if 443 fails), capping
+     * concurrent sockets at <= 6 with zero cold DoH lookups and immediate losing-socket cancellation.
      */
     public static boolean probeStrictL3WhitelistStatus() {
         if (isOverlayVpnActive()) {
@@ -1558,60 +1703,93 @@ public class ColgramDpiBypass {
             return false;
         }
         final long entryEpoch = currentNetworkEpoch();
+        if (isDirectAlreadyWorkingOnEpoch(entryEpoch)) {
+            strictL3WhitelistDetected = false;
+            strictL3ZeroRelaysSinceMs = 0L;
+            l3WhitelistCheckedAt = safeElapsedRealtime();
+            return false;
+        }
         long now = safeElapsedRealtime();
         long cacheWindow = strictL3WhitelistDetected ? L3_WHITELIST_DETECTED_CACHE_MS : L3_WHITELIST_CACHE_MS;
         if (l3WhitelistCheckedAt > 0L && now - l3WhitelistCheckedAt < cacheWindow) {
             return strictL3WhitelistDetected;
         }
         boolean includeIpv6 = hasGlobalIpv6Safe();
-        final int synTimeoutMs = cellularNetwork ? L3_CELLULAR_SYN_PROBE_TIMEOUT_MS : 1200;
-        final java.util.List<String> tgEdgeIps = buildL3ProbeEdgeIps(includeIpv6);
-        final java.util.List<String> tgDcIps = buildL3ProbeDcIps(includeIpv6);
+        final int synTimeoutMs = cellularNetwork ? Math.min(L3_CELLULAR_SYN_PROBE_TIMEOUT_MS, 1600) : 1200;
+        final java.util.List<String> tgEdgeIps = selectBoundedL3ProbeIps(buildL3ProbeEdgeIps(includeIpv6), includeIpv6, 2);
+        final java.util.List<String> tgDcIps = selectBoundedL3ProbeIps(buildL3ProbeDcIps(includeIpv6), includeIpv6, 2);
         final boolean includeRuFallbackIps = !isMaxAnonymityEnabledSafe();
-        final java.util.List<String> ruTargets = new java.util.ArrayList<>(
-                RU_WHITELIST_PROBE_HOSTS.length + (includeRuFallbackIps ? RU_WHITELIST_FALLBACK_IPS.length : 0));
+        // Use ONLY literal RU IPs (87.240.132.72, 77.88.55.242) — zero cold DoH lookups inside SYN probe.
+        final java.util.List<String> ruTargets = new java.util.ArrayList<>(RU_WHITELIST_FALLBACK_IPS.length);
         if (includeRuFallbackIps) {
             for (String ip : RU_WHITELIST_FALLBACK_IPS) ruTargets.add(ip);
         }
-        for (String h : RU_WHITELIST_PROBE_HOSTS) ruTargets.add(h);
 
         final java.util.concurrent.atomic.AtomicBoolean ruResult = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.CountDownLatch ruDone = new java.util.concurrent.CountDownLatch(1);
-        final boolean ruStarted = executeDialRace(() -> {
+        final boolean ruStarted = !ruTargets.isEmpty() && executeL3Probe(() -> {
             try {
                 ruResult.set(probeAnyTcpSyn(ruTargets, 443, synTimeoutMs));
             } finally {
                 ruDone.countDown();
             }
         });
-
-        final java.util.concurrent.atomic.AtomicBoolean tgDcAnyOk = new java.util.concurrent.atomic.AtomicBoolean(false);
-        final int[] dcPorts = {443, 5222, 80};
-        final java.util.concurrent.CountDownLatch dcDone = new java.util.concurrent.CountDownLatch(dcPorts.length);
-        for (final int dcPort : dcPorts) {
-            if (!executeDialRace(() -> {
-                try {
-                    if (!tgDcAnyOk.get() && probeAnyTcpSyn(tgDcIps, dcPort, synTimeoutMs)) {
-                        tgDcAnyOk.set(true);
-                    }
-                } finally {
-                    dcDone.countDown();
-                }
-            })) {
-                dcDone.countDown();
-            }
+        if (ruTargets.isEmpty()) {
+            ruDone.countDown();
         }
 
-        boolean anyTgSyn = probeAnyTcpSyn(tgEdgeIps, 443, synTimeoutMs);
-        if (!anyTgSyn) {
+        final java.util.concurrent.atomic.AtomicBoolean tgDc443Ok = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.CountDownLatch dc443Done = new java.util.concurrent.CountDownLatch(1);
+        final boolean dc443Started = executeL3Probe(() -> {
             try {
-                dcDone.await(synTimeoutMs + 250L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (!isDirectAlreadyWorkingOnEpoch(entryEpoch) && probeAnyTcpSyn(tgDcIps, 443, synTimeoutMs)) {
+                    tgDc443Ok.set(true);
+                }
+            } finally {
+                dc443Done.countDown();
+            }
+        });
+
+        boolean anyTgSyn = probeAnyTcpSyn(tgEdgeIps, 443, synTimeoutMs);
+        if (!anyTgSyn && dc443Started) {
+            try {
+                dc443Done.await(synTimeoutMs + 200L, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
-            anyTgSyn = tgDcAnyOk.get();
+            anyTgSyn = tgDc443Ok.get();
+        } else if (!anyTgSyn && !dc443Started) {
+            anyTgSyn = probeAnyTcpSyn(tgDcIps, 443, synTimeoutMs);
         }
-        if (anyTgSyn) {
+
+        // Only probe secondary Telegram DC ports (5222/80) if port 443 failed on both edges & DCs.
+        if (!anyTgSyn && !isDirectAlreadyWorkingOnEpoch(entryEpoch) && currentNetworkEpoch() == entryEpoch) {
+            int secondaryTimeoutMs = Math.min(900, synTimeoutMs);
+            final java.util.concurrent.atomic.AtomicBoolean secOk = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.CountDownLatch secDone = new java.util.concurrent.CountDownLatch(2);
+            for (final int dcPort : new int[]{5222, 80}) {
+                if (!executeL3Probe(() -> {
+                    try {
+                        if (!secOk.get() && !isDirectAlreadyWorkingOnEpoch(entryEpoch)
+                                && probeAnyTcpSyn(tgDcIps, dcPort, secondaryTimeoutMs)) {
+                            secOk.set(true);
+                        }
+                    } finally {
+                        secDone.countDown();
+                    }
+                })) {
+                    secDone.countDown();
+                }
+            }
+            try {
+                secDone.await(secondaryTimeoutMs + 200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            anyTgSyn = secOk.get();
+        }
+
+        if (anyTgSyn || isDirectAlreadyWorkingOnEpoch(entryEpoch)) {
             if (currentNetworkEpoch() == entryEpoch && !isOverlayVpnActive()) {
                 strictL3WhitelistDetected = false;
                 strictL3ZeroRelaysSinceMs = 0L;
@@ -1627,13 +1805,13 @@ public class ColgramDpiBypass {
         boolean ruSyn;
         if (ruStarted) {
             try {
-                ruDone.await(synTimeoutMs + 250L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                ruDone.await(synTimeoutMs + 200L, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
             ruSyn = ruResult.get();
         } else {
-            ruSyn = probeAnyTcpSyn(ruTargets, 443, synTimeoutMs);
+            ruSyn = !ruTargets.isEmpty() && probeAnyTcpSyn(ruTargets, 443, synTimeoutMs);
         }
 
         if (isOverlayVpnActive()) {
@@ -1645,7 +1823,7 @@ public class ColgramDpiBypass {
         }
         // Guard against 4G/4.5G cold RRC wake-up false positives: if direct Layer-1 or WSS
         // already succeeded on this exact network epoch, never flip into L3 fallback mode.
-        if (lastDirectLayer1SuccessEpoch == entryEpoch || ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork()) {
+        if (isDirectAlreadyWorkingOnEpoch(entryEpoch)) {
             strictL3WhitelistDetected = false;
             strictL3ZeroRelaysSinceMs = 0L;
             l3WhitelistCheckedAt = safeElapsedRealtime();
@@ -1659,7 +1837,7 @@ public class ColgramDpiBypass {
             if (strictL3ZeroRelaysSinceMs == 0L) {
                 strictL3ZeroRelaysSinceMs = l3WhitelistCheckedAt;
             }
-            safeLogW("STRICT_L3_WHITELIST_DETECTED: vk.com/ya.ru:443 SYN ok, all Telegram WSS+DC edges (443/5222/80) dropped at L3");
+            safeLogW("STRICT_L3_WHITELIST_DETECTED: RU literal SYN ok, Telegram WSS+DC edges (443/5222/80) dropped at L3");
             if (isInternalL3RelayRescueAllowed()) {
                 try {
                     if (ColgramProxyManager.getReachableRelays().isEmpty()) {
@@ -1677,11 +1855,12 @@ public class ColgramDpiBypass {
 
     static void triggerL3WhitelistProbeAsync() {
         if (isOverlayVpnActive()) return;
+        if (isDirectAlreadyWorkingOnEpoch(currentNetworkEpoch())) return;
         long now = safeElapsedRealtime();
         long cacheWindow = strictL3WhitelistDetected ? L3_WHITELIST_DETECTED_CACHE_MS : L3_WHITELIST_CACHE_MS;
         if (l3WhitelistCheckedAt > 0L && now - l3WhitelistCheckedAt < cacheWindow) return;
         if (!l3ProbeInFlight.compareAndSet(false, true)) return;
-        if (!executeDialRace(() -> {
+        if (!executeL3Probe(() -> {
             try {
                 probeStrictL3WhitelistStatus();
             } catch (Throwable ignored) {
@@ -1696,14 +1875,17 @@ public class ColgramDpiBypass {
     private static boolean probeAnyTcpSyn(final java.util.List<String> hosts, final int port, final int timeoutMs) {
         if (hosts == null || hosts.isEmpty()) return false;
         final java.util.concurrent.atomic.AtomicBoolean anyOk = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(hosts.size());
+        final java.util.List<Socket> inFlight =
+                java.util.Collections.synchronizedList(new java.util.ArrayList<>(hosts.size()));
         final android.net.VpnService sysVpn = activeSystemDpiVpn;
         for (final String host : hosts) {
-            if (!executeDialRace(() -> {
+            if (!executeL3Probe(() -> {
                 Socket sock = null;
                 try {
-                    if (anyOk.get()) return;
+                    if (done.get() || anyOk.get()) return;
                     InetAddress addr = null;
                     if (ColgramDohResolver.isIpLiteral(host)) {
                         addr = InetAddress.getByName(host);
@@ -1718,30 +1900,45 @@ public class ColgramDpiBypass {
                                 && (ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled());
                         if (addr == null && !strictEncryptedOnly) addr = InetAddress.getByName(host);
                     }
-                    if (addr == null) return;
+                    if (addr == null || done.get() || anyOk.get()) return;
                     sock = new Socket(java.net.Proxy.NO_PROXY);
+                    inFlight.add(sock);
+                    if (done.get() || anyOk.get()) return;
                     if (sysVpn != null && !sysVpn.protect(sock)) return;
                     connectTracked(sock, new InetSocketAddress(addr, port), timeoutMs);
                     if (anyOk.compareAndSet(false, true)) {
+                        done.set(true);
                         latch.countDown();
                     }
                 } catch (Throwable ignored) {
                 } finally {
-                    closeQuietly(sock);
+                    if (sock != null) {
+                        inFlight.remove(sock);
+                        closeQuietly(sock);
+                    }
                     if (remaining.decrementAndGet() == 0) {
+                        done.set(true);
                         latch.countDown();
                     }
                 }
             })) {
                 if (remaining.decrementAndGet() == 0) {
+                    done.set(true);
                     latch.countDown();
                 }
             }
         }
         try {
-            latch.await(timeoutMs + 250L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            latch.await(timeoutMs + 200L, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
+        }
+        done.set(true);
+        synchronized (inFlight) {
+            for (Socket s : inFlight) {
+                closeQuietly(s);
+            }
+            inFlight.clear();
         }
         return anyOk.get();
     }
@@ -1869,12 +2066,16 @@ public class ColgramDpiBypass {
             synchronized (READY_LOCK) {
                 READY_LOCK.notifyAll();
             }
+            final int startedPort = activePort;
             executeDialRace(() -> {
+                boolean nativeOk = false;
+                try { nativeOk = ColgramNativeDesync.isAvailable(); } catch (Throwable ignored) {}
                 try { ColgramNativeDesync.runSelfTest(); } catch (Throwable ignored) {}
                 try { ColgramTelegramWsBridge.warmUp(); } catch (Throwable ignored) {}
+                safeLogD("ColgramDpiBypass async warmup complete on 127.0.0.1:" + startedPort
+                        + " nativeDesync=" + nativeOk);
             });
-            safeLogD("ColgramDpiBypass started on 127.0.0.1:" + activePort
-                    + " nativeDesync=" + ColgramNativeDesync.isAvailable());
+            safeLogD("ColgramDpiBypass started on 127.0.0.1:" + activePort);
         } catch (Throwable failure) {
             closeQuietly(candidate);
             serverSocket = null;
@@ -2163,6 +2364,7 @@ public class ColgramDpiBypass {
         private final java.util.Set<Socket> sockets = java.util.Collections.newSetFromMap(
                 new java.util.concurrent.ConcurrentHashMap<Socket, Boolean>());
         private final java.util.concurrent.Semaphore clients;
+        private final int clientCap;
         private final boolean systemWide;
         private volatile boolean dualStack;
         private final String username;
@@ -2171,20 +2373,36 @@ public class ColgramDpiBypass {
         private volatile boolean closed;
 
         CallListener() throws java.io.IOException {
-            this(false);
+            this(false, 64, 32);
         }
 
         CallListener(boolean systemWide) throws java.io.IOException {
+            this(systemWide, systemWide ? SYSTEM_WIDE_CLIENT_CAP : 64, systemWide ? 128 : 32);
+        }
+
+        CallListener(int clientCap, int acceptBacklog) throws java.io.IOException {
+            this(false, clientCap, acceptBacklog);
+        }
+
+        private CallListener(boolean systemWide, int clientCap, int acceptBacklog) throws java.io.IOException {
             this.systemWide = systemWide;
+            this.clientCap = Math.max(64, Math.min(SYSTEM_WIDE_CLIENT_CAP, clientCap));
+            int backlog = Math.max(32, Math.min(256, acceptBacklog));
             this.dualStack = systemWide && ColgramDohResolver.hasGlobalRoutableIpv6();
-            this.clients = new java.util.concurrent.Semaphore(systemWide ? SYSTEM_WIDE_CLIENT_CAP : 64);
+            this.clients = new java.util.concurrent.Semaphore(this.clientCap);
             java.security.SecureRandom random = new java.security.SecureRandom();
             byte[] secret = new byte[24];
             random.nextBytes(secret);
             username = systemWide ? "colgram-sysdpi" : "colgram-call";
-            password = android.util.Base64.encodeToString(secret, android.util.Base64.NO_WRAP);
+            String encodedPass;
+            try {
+                encodedPass = android.util.Base64.encodeToString(secret, android.util.Base64.NO_WRAP);
+            } catch (RuntimeException androidStub) {
+                encodedPass = java.util.Base64.getEncoder().encodeToString(secret);
+            }
+            password = encodedPass;
             java.util.Arrays.fill(secret, (byte) 0);
-            listener = new ServerSocket(0, systemWide ? 128 : 32, InetAddress.getByName("127.0.0.1"));
+            listener = new ServerSocket(0, backlog, InetAddress.getByName("127.0.0.1"));
             ColgramLocalDnsProxy dns = null;
             if (systemWide) {
                 try {
@@ -2194,7 +2412,7 @@ public class ColgramDpiBypass {
                 }
             }
             this.localDns = dns;
-            Log.i(TAG, "CallListener ready systemWide=" + systemWide + " dualStackIpv6=" + dualStack
+            safeLogI("CallListener ready systemWide=" + systemWide + " dualStackIpv6=" + dualStack
                     + " localDnsPort=" + (dns != null ? dns.port() : 0));
             Thread acceptThread = new Thread(this::accept, "colgram-call-accept");
             acceptThread.setDaemon(true);
@@ -2223,26 +2441,51 @@ public class ColgramDpiBypass {
         }
 
         private void accept() {
-            setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
+            setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_DEFAULT);
             try {
-                while (!closed) {
-                    Socket client = listener.accept();
-                    if (!clients.tryAcquire()) {
+                while (!closed && !listener.isClosed()) {
+                    Socket client = null;
+                    try {
+                        client = listener.accept();
+                        if (closed) {
+                            closeQuietly(client);
+                            break;
+                        }
+                        if (!clients.tryAcquire()) {
+                            if (systemWide) {
+                                reapStaleSystemWideSessions();
+                            }
+                            closeQuietly(client);
+                            continue;
+                        }
+                        if (!track(client)) {
+                            clients.release();
+                            continue;
+                        }
+                        final Socket accepted = client;
+                        if (!executeHandshake(() -> handleClient(accepted, this, -1L), systemWide)) {
+                            sockets.remove(accepted);
+                            closeQuietly(accepted);
+                            clients.release();
+                        }
+                    } catch (java.io.IOException ioErr) {
                         closeQuietly(client);
-                        continue;
-                    }
-                    if (!track(client)) {
-                        clients.release();
-                        continue;
-                    }
-                    final Socket accepted = client;
-                    if (!executeHandshake(() -> handleClient(accepted, this, -1L), systemWide)) {
-                        sockets.remove(accepted);
-                        closeQuietly(accepted);
-                        clients.release();
+                        if (closed || listener.isClosed()) {
+                            break;
+                        }
+                        safeLogW("CallListener accept transient IOException (reaping & retrying in 100ms): " + ioErr);
+                        if (systemWide) {
+                            reapStaleSystemWideSessions();
+                        }
+                        try {
+                            Thread.sleep(100L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
                     }
                 }
-            } catch (java.io.IOException ignored) {
+            } finally {
                 close();
             }
         }
@@ -2275,6 +2518,10 @@ public class ColgramDpiBypass {
             out.write(new byte[]{1, (byte) (valid ? 0 : 1)});
             out.flush();
             return valid;
+        }
+
+        int clientCapForTest() {
+            return clientCap;
         }
 
         boolean isDualStackActive() {
@@ -2441,14 +2688,31 @@ public class ColgramDpiBypass {
                     if (!track(nativeSock)) return null;
                     return nativeSock;
                 } catch (Throwable ignored) {
-                    // Fall back cleanly to protected Java socket
+                    if (systemWide && !closed) {
+                        try {
+                            ColgramNativeDesync.NativeSocket softSock = ColgramNativeDesync.connect(
+                                    ipLiteral, port, budgetMs, mssClamp, windowClamp, null);
+                            applyAdaptiveCellularKeepalive(softSock, true);
+                            if (!track(softSock)) return null;
+                            return softSock;
+                        } catch (Throwable ignoredSoft) {
+                            // Fall back cleanly to Java socket
+                        }
+                    }
                 }
             }
             Socket socket = new Socket();
             if (!track(socket)) return null;
             try {
                 tuneSocketBuffers(socket);
-                if (!owner.protect(socket)) throw new java.io.IOException("Socket protection failed");
+                if (!owner.protect(socket)) {
+                    if (systemWide) {
+                        safeLogW("system-wide protect(socket) returned false for " + ipLiteral
+                                + ":" + port + "; continuing via self-excluded package route");
+                    } else {
+                        throw new java.io.IOException("Socket protection failed");
+                    }
+                }
                 connectTracked(socket, new InetSocketAddress(ipLiteral, port), budgetMs);
                 return socket;
             } catch (Exception failure) {
@@ -2683,7 +2947,8 @@ public class ColgramDpiBypass {
                             || isWsPreferredAnyBucket());
             boolean wsEdgeHost = "149.154.167.220".equals(destHost);
             boolean wsCapableDest = !proxyHop && isWsCapableForSession(call != null, call != null && call.systemWide, wsEdgeHost)
-                    && ColgramTelegramWsBridge.supports(destHost, destPort);
+                    && ColgramTelegramWsBridge.supports(destHost, destPort)
+                    && !isNonWssEndpoint(destHost, destPort);
             boolean wsWorked = ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork();
             int rawFailed = dcRawFailed.get(dcBucket);
             int rawReplied = dcRawReplied.get(dcBucket);
@@ -2952,6 +3217,7 @@ public class ColgramDpiBypass {
                             handedOff = true;
                             return;
                         }
+                        markNonWssEndpoint(destHost, destPort);
                         closeQuietly(wsSession);
                         wsSession = null;
                     }
@@ -3023,6 +3289,10 @@ public class ColgramDpiBypass {
                 client.setSoTimeout(0);
                 if (call == null) relayedConnections.incrementAndGet();
                 wsSession.forcePatchDc = ((call == null || call.systemWide) && !wsEdgeHost && signedDc != 0);
+                wsSession.requestedDestHost = destHost;
+                wsSession.requestedDestPort = destPort;
+                wsSession.requestedProxyHop = proxyHop;
+                wsSession.requestedStartEpoch = startEpoch;
                 pipeOverWebSocket(client, wsSession, call, generation, wsViaL3Relay);
                 handedOff = true;
                 return;
@@ -3036,10 +3306,13 @@ public class ColgramDpiBypass {
                     // Pace dead-endpoint rejects under L3 whitelists or thermal/background pressure so
                     // background tgnet probes don't spin radio/CPU while working WSS/L3 relays stay fast.
                     long paceMs = REJECT_RETRY_DELAY_MS;
-                    boolean eco = !ColgramUiBridge.isAppInForeground()
+                    boolean eco = !ColgramUiBridge.isForegroundOrLaunching()
                             || ColgramPowerGuard.isThermalThrottled(appContext);
                     if (strictL3WhitelistDetected && wsCapableDest) {
                         paceMs = Math.max(REJECT_RETRY_DELAY_MS, eco ? 600L : 250L);
+                    }
+                    if (isNonWssEndpoint(destHost, destPort)) {
+                        paceMs = Math.max(paceMs, eco ? 1_500L : 750L);
                     }
                     if (isL3SearchExhausted()) {
                         paceMs = Math.max(paceMs, eco ? 3_000L : 1_500L);
@@ -3051,6 +3324,17 @@ public class ColgramDpiBypass {
                 Log.d(TAG, "Failed to connect to target: " + destHost + ":" + destPort);
                 out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
                 out.flush();
+                closeQuietly(client);
+                return;
+            }
+
+            if (call != null && call.systemWide && !canAcceptSystemWideWorkerPair()) {
+                safeLogW("system-wide worker pool saturated; rejecting SOCKS5 before 05 00 OK for "
+                        + destHost + ":" + destPort);
+                out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
+                out.flush();
+                closeQuietly(targetSocket);
+                targetSocket = null;
                 closeQuietly(client);
                 return;
             }
@@ -3430,6 +3714,40 @@ public class ColgramDpiBypass {
         return true;
     }
 
+    private static final long NON_WSS_ENDPOINT_TTL_MS = 5 * 60_000L;
+    private static final int MAX_NON_WSS_ENDPOINTS = 256;
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> nonWssEndpoints =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static boolean isNonWssEndpoint(String host, int port) {
+        if (host == null || host.isEmpty() || port <= 0) return false;
+        String key = host.toLowerCase(java.util.Locale.US) + ":" + port;
+        Long until = nonWssEndpoints.get(key);
+        if (until == null) return false;
+        if (safeElapsedRealtime() >= until) {
+            nonWssEndpoints.remove(key, until);
+            return false;
+        }
+        return true;
+    }
+
+    static void markNonWssEndpoint(String host, int port) {
+        if (host == null || host.isEmpty() || port <= 0) return;
+        String key = host.toLowerCase(java.util.Locale.US) + ":" + port;
+        if (nonWssEndpoints.size() >= MAX_NON_WSS_ENDPOINTS) {
+            long now = safeElapsedRealtime();
+            nonWssEndpoints.entrySet().removeIf(e -> e.getValue() == null || now >= e.getValue());
+            if (nonWssEndpoints.size() >= MAX_NON_WSS_ENDPOINTS) {
+                nonWssEndpoints.clear();
+            }
+        }
+        nonWssEndpoints.put(key, safeElapsedRealtime() + NON_WSS_ENDPOINT_TTL_MS);
+    }
+
+    static void clearNonWssEndpointsForTest() {
+        nonWssEndpoints.clear();
+    }
+
     private static final ThreadLocal<CallListener> CURRENT_DIAL_CALL = new ThreadLocal<>();
 
     private static Socket connectWithBackoff(String host, int port, long generation,
@@ -3437,10 +3755,11 @@ public class ColgramDpiBypass {
         if (port < 1 || port > 65535) return null;
         String endpoint = host.toLowerCase(java.util.Locale.US) + ":" + port;
         if (!isOverlayVpnActive() && isSilentEndpointActive(endpoint)
-                && ColgramTelegramWsBridge.supports(host, port)) {
+                && ColgramTelegramWsBridge.supports(host, port)
+                && !isNonWssEndpoint(host, port)) {
             return null;
         }
-        boolean inBackground = !ColgramUiBridge.isAppInForeground();
+        boolean inBackground = !(call != null && call.systemWide) && !ColgramUiBridge.isForegroundOrLaunching();
         if (inBackground) {
             long blockedUntil = bgDialNextAllowedAt.getOrDefault(endpoint, 0L);
             if (safeElapsedRealtime() < blockedUntil) {
@@ -3757,6 +4076,7 @@ public class ColgramDpiBypass {
         l3AwaitTimedOutEpoch = -1L;
         lastTunCheckAt = 0L;
         hostStrategies.clear();
+        clearSniHostStrategies();
         resetL3WhitelistCache();
         clearPinnedTelegramL3Relay();
         if (!toCellular) {
@@ -3779,7 +4099,7 @@ public class ColgramDpiBypass {
             int savedSni = toCellular ? cellularWssSniHint : wifiWssSniHint;
             ColgramTelegramWsBridge.restoreBypassHint(toCellular, savedFrag, savedSni);
         }
-        if (ColgramUiBridge.isAppInForeground() && !strictL3WhitelistDetected && !isOverlayVpnActive()) {
+        if (ColgramUiBridge.isForegroundOrLaunching() && !strictL3WhitelistDetected && !isOverlayVpnActive()) {
             ColgramTelegramWsBridge.warmUp();
         }
     }
@@ -3860,6 +4180,17 @@ public class ColgramDpiBypass {
         cachedTunUp = up;
         lastTunCheckAt = now;
         return up;
+    }
+
+    /**
+     * Immediately primes the short-lived external-VPN cache on NetworkCallback transitions so
+     * turning a third-party VPN OFF never lingers in {@code overlayActive=true} for up to 1s
+     * while Android tears down the TUN interface (and turning one ON passes traffic straight
+     * through immediately).
+     */
+    public static void primeOverlayVpnHint(boolean active) {
+        cachedTunUp = active;
+        lastTunCheckAt = safeElapsedRealtime();
     }
 
     private static InetSocketAddress resolveBypassEndpoint(String host, int port) {
@@ -4391,6 +4722,7 @@ public class ColgramDpiBypass {
                     ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, activeL3RelayLabel);
         }
         ColgramProxyManager.rememberProvenL3Relay(relay);
+        notifyUiBypassStatusChangedDebounced();
         safeLogI("L3_RELAY_CASCADE_OK relay=" + activeL3RelayLabel
                 + " mode=" + (relay.socks ? "socks5" : "http-connect")
                 + " target=" + targetHost + ":" + targetPort);
@@ -4403,10 +4735,14 @@ public class ColgramDpiBypass {
         strictL3ZeroRelaysSinceMs = 0L;
         activeL3RelayLabel = label;
         l3RelayFailWindowStartMs.remove(normalizeRelayKey(relay.host, relay.port));
+        if (cellularNetwork) {
+            persistCellularStrictL3Hint(true);
+        }
         ColgramProxyChain.recordRelaySuccess(relay.host, relay.port);
         ColgramProxyManager.rememberProvenL3Relay(relay);
         ColgramSessionHygiene.recordEgressMode(
                 ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, "wss-relay:" + label);
+        notifyUiBypassStatusChangedDebounced();
         safeLogI("L3_WSS_RELAY_OK relay=" + label + " host=" + wssHost + " dc=" + signedDc
                 + (pinnedHit ? " (pinned)" : ""));
     }
@@ -5184,7 +5520,7 @@ public class ColgramDpiBypass {
                     lastL3RelaySuccessAt = rxNow;
                     if (call == null) publishUpstream(generation, UPSTREAM_REPLY);
                     if (call == null && isCurrentListener(generation)) {
-                        fromTargetBytes.addAndGet(n);
+                        addFromTargetBytes(n);
                         if (mainDc) recordMainDcRx(n, rxNow);
                     }
                     cout.write(buf, 0, n);
@@ -5194,7 +5530,7 @@ public class ColgramDpiBypass {
                         tracked.onUpstreamRx(chunkNow);
                         lastL3RelaySuccessAt = chunkNow;
                         if (call == null && isCurrentListener(generation)) {
-                            fromTargetBytes.addAndGet(n);
+                            addFromTargetBytes(n);
                             if (mainDc) recordMainDcRx(n, chunkNow);
                         }
                         cout.write(buf, 0, n);
@@ -5249,7 +5585,7 @@ public class ColgramDpiBypass {
     // core idea as ByeDPI's strategy search, which is what makes those tools work without
     // per-ISP hand-tuning.
 
-    private static final int STRATEGY_COUNT = 16;
+    private static final int STRATEGY_COUNT = 17;
     /** Fail a TCP-open-but-silent endpoint promptly; leave headroom inside tgnet's 8s timeout. */
     private static final int FIRST_REPLY_TIMEOUT_MS = 750;
     private static final int TELEGRAM_DIAL_BUDGET_MS = 1100;
@@ -5311,19 +5647,21 @@ public class ColgramDpiBypass {
     static final int STRATEGY_NATIVE_MULTI_SPLIT_TLSREC  = 13; // Carrier-safe cellular default: MODE_MULTI_SPLIT_SNI (0 OOB, 0 TTL=1, 0 MSS, 0 wclamp)
     static final int STRATEGY_NATIVE_COMPACT_4_RECORD    = 14; // Carrier-safe MODE_COMPACT_4_RECORD (4-send SNI split, 0 OOB, 0 TTL=1)
     static final int STRATEGY_NATIVE_HDR2_SNI2_BULK      = 15; // Carrier-safe MODE_HDR2_SNI2_BULK (2B TLS hdr + SNI+2 + bulk tail, 0 OOB, 0 TTL=1)
+    static final int STRATEGY_PLAIN_TLS                  = 16; // Unmodified plain TLS fallback (MODE_PLAIN, 0 TLS record split, 0 OOB, 0 TTL=1)
 
     private static final int[] WIFI_LADDER = {
             // Wave 1: carrier-safe zero-OOB lanes (fast 1B split, multi-split+TLSrec, 2-rec TLS SNI)
             STRATEGY_SPLIT_1,
             STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
             STRATEGY_TLS_2REC_SNI,
-            // Wave 2: OOB1, disorder, multi-hop fake TTL=8 (gosuslugi.ru), carrier-safe compact 4-rec & hdr2+sni2
-            STRATEGY_NATIVE_OOB1_ONLY_TLSREC,
+            // Wave 2: unmodified plain-TLS fallback, disorder, multi-hop fake TTL=8 (gosuslugi.ru)
+            STRATEGY_PLAIN_TLS,
             STRATEGY_NATIVE_DISORDER_TLSREC,
             STRATEGY_NATIVE_FAKE_TTL8_TLSREC,
+            // Wave 3: OOB1, compact 4-rec & hdr2+sni2, fake TTL=5 (max.ru), MSS=88 fallback
+            STRATEGY_NATIVE_OOB1_ONLY_TLSREC,
             STRATEGY_NATIVE_COMPACT_4_RECORD,
             STRATEGY_NATIVE_HDR2_SNI2_BULK,
-            // Wave 3: fake TTL=5 (max.ru), MSS=88 fallback, OOB+disorder
             STRATEGY_NATIVE_FAKE_TTL5_TLSREC,
             STRATEGY_NATIVE_MSS_CLAMP_TLSREC,
             STRATEGY_NATIVE_OOB_DISORDER_TLSREC,
@@ -5336,17 +5674,19 @@ public class ColgramDpiBypass {
 
     private static final int[] CELLULAR_LADDER = {
             // Wave 1: carrier-safe multi-split+TLSrec FIRST (normal SYN, 0 OOB, 0 TTL=1, 0 wclamp),
-            // raced with pure 2-record TLS SNI split and OOB1 only as an opt-in 3rd parallel lane!
+            // pure 2-record TLS SNI split, and unmodified plain-TLS fallback (0 OOB in Wave 1!).
             STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
             STRATEGY_TLS_2REC_SNI,
-            STRATEGY_NATIVE_OOB1_ONLY_TLSREC,
-            // Wave 2: -d1 -r1+s disorder, multi-hop fake TTL=8 (gosuslugi.ru), compact 4-rec & hdr2+sni2
+            STRATEGY_PLAIN_TLS,
+            // Wave 2: -d1 -r1+s disorder, multi-hop fake TTL=8 (gosuslugi.ru), compact 4-rec
             STRATEGY_NATIVE_DISORDER_TLSREC,
             STRATEGY_NATIVE_FAKE_TTL8_TLSREC,
             STRATEGY_NATIVE_COMPACT_4_RECORD,
+            // Wave 3: hdr2+sni2, fake TTL=5, demoted OOB1 (moved out of Wave 1 so strict CGNAT/banking servers don't drop)
             STRATEGY_NATIVE_HDR2_SNI2_BULK,
             STRATEGY_NATIVE_FAKE_TTL5_TLSREC,
-            // Wave 3: -o1 -d1 -r1+s, fake TTL=10 + disorder (yandex.ru), MSS=88+wclamp fallback
+            STRATEGY_NATIVE_OOB1_ONLY_TLSREC,
+            // Wave 4: -o1 -d1 -r1+s, fake TTL=10 + disorder (yandex.ru), MSS=88+wclamp fallback
             STRATEGY_NATIVE_OOB_DISORDER_TLSREC,
             STRATEGY_NATIVE_FAKE_TTL10_DISORDER,
             STRATEGY_NATIVE_MSS_CLAMP_TLSREC,
@@ -5361,6 +5701,7 @@ public class ColgramDpiBypass {
             STRATEGY_SPLIT_1,
             STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
             STRATEGY_TLS_2REC_SNI,
+            STRATEGY_PLAIN_TLS,
             STRATEGY_TLS_3REC_SNI,
             STRATEGY_NATIVE_COMPACT_4_RECORD,
             STRATEGY_NATIVE_HDR2_SNI2_BULK,
@@ -5425,15 +5766,129 @@ public class ColgramDpiBypass {
         volatile int strategy;
         volatile int consecutiveFails = 0;
         volatile boolean confirmed = false;
+        volatile long updatedAtMs;
 
         HostStrategyState(int initial) {
             this.strategy = initial;
+            this.updatedAtMs = safeElapsedRealtime();
         }
     }
 
-    private static final int MAX_HOST_STRATEGIES = 256;
+    private static final int MAX_HOST_STRATEGIES = 512;
+    static final int MAX_SNI_HOST_STRATEGIES = 512;
+    static final long SNI_HOST_STRATEGY_TTL_MS = 30L * 60_000L;
     private static final java.util.Map<String, HostStrategyState> hostStrategies =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * Bounded LRU cache (512 entries, 30m TTL) keyed by full SNI hostname so multi-tenant CDN
+     * subdomains (googleapis.com, cloudfront.net, fastly.net, etc.) learn their own strategy
+     * without polluting shared base domains in {@code hostStrategies} or flooding 3-way waves.
+     */
+    private static final Object SNI_STRATEGY_LOCK = new Object();
+    private static final java.util.LinkedHashMap<String, HostStrategyState> sniHostStrategies =
+            new java.util.LinkedHashMap<String, HostStrategyState>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, HostStrategyState> eldest) {
+                    return size() > MAX_SNI_HOST_STRATEGIES;
+                }
+            };
+
+    private static boolean isCacheableMultiTenantSni(String sni) {
+        if (sni == null || sni.isEmpty()) return false;
+        String h = normalizeDomainArg(sni);
+        if (h.isEmpty() || ColgramDohResolver.isIpLiteral(h)) return false;
+        if (!ColgramPolymorphicStealth.isMultiTenantSharedDomain(h)) return false;
+        int firstDot = h.indexOf('.');
+        int lastDot = h.lastIndexOf('.');
+        // Require a tenant subdomain (at least 3 labels, e.g. storage.googleapis.com), never bare suffix.
+        return firstDot > 0 && lastDot > firstDot;
+    }
+
+    static void clearSniHostStrategies() {
+        synchronized (SNI_STRATEGY_LOCK) {
+            sniHostStrategies.clear();
+        }
+    }
+
+    static int sniHostStrategyCountForTest() {
+        synchronized (SNI_STRATEGY_LOCK) {
+            return sniHostStrategies.size();
+        }
+    }
+
+    static HostStrategyState lookupSniStrategyState(String sniHost, boolean cellular, long nowMs) {
+        if (!isCacheableMultiTenantSni(sniHost)) return null;
+        String key = scopedHostKey(normalizeDomainArg(sniHost), cellular);
+        synchronized (SNI_STRATEGY_LOCK) {
+            HostStrategyState st = sniHostStrategies.get(key);
+            if (st == null) return null;
+            if (st.updatedAtMs > 0L && nowMs >= st.updatedAtMs
+                    && (nowMs - st.updatedAtMs) > SNI_HOST_STRATEGY_TTL_MS) {
+                sniHostStrategies.remove(key);
+                return null;
+            }
+            return st;
+        }
+    }
+
+    static boolean isSniStrategyConfirmed(String sniHost, boolean cellular) {
+        HostStrategyState st = lookupSniStrategyState(sniHost, cellular, safeElapsedRealtime());
+        return st != null && st.confirmed;
+    }
+
+    static boolean isSniStrategyConfirmedAt(String sniHost, boolean cellular, long nowMs) {
+        HostStrategyState st = lookupSniStrategyState(sniHost, cellular, nowMs);
+        return st != null && st.confirmed;
+    }
+
+    static void reportSniStrategyResult(String sniHost, int strategy, boolean carried, long expectedEpoch) {
+        reportSniStrategyResultAt(sniHost, strategy, carried, expectedEpoch, safeElapsedRealtime());
+    }
+
+    static void reportSniStrategyResultAt(String sniHost, int strategy, boolean carried,
+                                          long expectedEpoch, long nowMs) {
+        if (expectedEpoch >= 0L && expectedEpoch != networkEpoch.get()) {
+            return;
+        }
+        if (!isCacheableMultiTenantSni(sniHost)) {
+            return;
+        }
+        boolean cell = cellularNetwork;
+        String normSni = normalizeDomainArg(sniHost);
+        if (carried && mssClampForStrategy(strategy) > 0 && isStreamingOrVoiceDomain(normSni)) {
+            return;
+        }
+        String key = scopedHostKey(normSni, cell);
+        synchronized (SNI_STRATEGY_LOCK) {
+            HostStrategyState state = sniHostStrategies.get(key);
+            if (state == null) {
+                if (!carried) return;
+                state = new HostStrategyState(strategy);
+                state.updatedAtMs = nowMs;
+                state.confirmed = true;
+                sniHostStrategies.put(key, state);
+                return;
+            }
+            if (carried) {
+                state.strategy = strategy;
+                state.consecutiveFails = 0;
+                state.confirmed = true;
+                state.updatedAtMs = nowMs;
+            } else if (state.strategy == strategy) {
+                state.consecutiveFails++;
+                int limit = state.confirmed ? (cell ? 3 : 2) : 1;
+                if (state.consecutiveFails >= limit) {
+                    int[] ladder = ColgramNativeDesync.isAvailable()
+                            ? (cell ? CELLULAR_LADDER : WIFI_LADDER)
+                            : JAVA_ONLY_LADDER;
+                    state.strategy = nextInLadder(ladder, strategy);
+                    state.consecutiveFails = 0;
+                    state.confirmed = false;
+                    state.updatedAtMs = nowMs;
+                }
+            }
+        }
+    }
 
     static String baseDomainKey(String sniOrHost) {
         if (sniOrHost == null || sniOrHost.isEmpty()) return "";
@@ -5496,18 +5951,32 @@ public class ColgramDpiBypass {
      * network-wide confirmed winner, then the cellular or Wi-Fi ladder.
      */
     static int[] buildReplayPlan(String hostKey, boolean cellular, boolean nativeAvail, int maxAttempts) {
+        return buildReplayPlanForSni(hostKey, null, cellular, nativeAvail, maxAttempts);
+    }
+
+    static int[] buildReplayPlanForSni(String hostKey, String sniHost, boolean cellular,
+                                       boolean nativeAvail, int maxAttempts) {
         int cap = Math.max(1, Math.min(maxAttempts, STRATEGY_COUNT));
         int[] out = new int[cap];
         int count = 0;
-        boolean skipMssClamp = isStreamingOrVoiceDomain(hostKey);
+        boolean skipMssClamp = isStreamingOrVoiceDomain(hostKey)
+                || (sniHost != null && isStreamingOrVoiceDomain(sniHost));
         int[] ladder = !nativeAvail ? JAVA_ONLY_LADDER : (cellular ? CELLULAR_LADDER : WIFI_LADDER);
+
+        HostStrategyState sniState = lookupSniStrategyState(sniHost, cellular, safeElapsedRealtime());
+        if (sniState != null
+                && isStrategyAllowed(sniState.strategy, nativeAvail)
+                && (!skipMssClamp || mssClampForStrategy(sniState.strategy) == 0)) {
+            out[count++] = sniState.strategy;
+        }
 
         HostStrategyState hostState = (hostKey != null && !hostKey.isEmpty())
                 ? hostStrategies.get(scopedHostKey(hostKey, cellular))
                 : null;
-        if (hostState != null
+        if (count < cap && hostState != null
                 && isStrategyAllowed(hostState.strategy, nativeAvail)
-                && (!skipMssClamp || mssClampForStrategy(hostState.strategy) == 0)) {
+                && (!skipMssClamp || mssClampForStrategy(hostState.strategy) == 0)
+                && !containsInt(out, count, hostState.strategy)) {
             out[count++] = hostState.strategy;
         }
 
@@ -5533,6 +6002,7 @@ public class ColgramDpiBypass {
         if (strat < 0 || strat >= STRATEGY_COUNT) return false;
         if (nativeAvail) return true;
         return strat == STRATEGY_SPLIT_1 || strat == STRATEGY_NATIVE_MULTI_SPLIT_TLSREC
+                || strat == STRATEGY_PLAIN_TLS
                 || strat == STRATEGY_NATIVE_COMPACT_4_RECORD
                 || strat == STRATEGY_NATIVE_HDR2_SNI2_BULK
                 || strat == STRATEGY_TLS_2REC_SNI || strat == STRATEGY_TLS_3REC_SNI
@@ -5573,6 +6043,7 @@ public class ColgramDpiBypass {
         }
         boolean cell = cellularNetwork;
         if (carried && mssClampForStrategy(strategy) == 0
+                && strategy != STRATEGY_PLAIN_TLS
                 && (promoteGlobal || (cell && strategy != STRATEGY_SPLIT_1))) {
             persistDesyncStrategyHint(cell, strategy);
         }
@@ -5665,6 +6136,49 @@ public class ColgramDpiBypass {
             new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong fromTargetBytes =
             new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicBoolean uiActiveNotifiedForRun =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile long lastUiStatusPushMs = 0L;
+    private static volatile Runnable uiStatusNotifyHookForTest = null;
+
+    static void setUiStatusNotifyHookForTest(Runnable hook) {
+        uiStatusNotifyHookForTest = hook;
+    }
+
+    private static void dispatchUiStatusPush() {
+        Runnable hook = uiStatusNotifyHookForTest;
+        if (hook != null) {
+            try { hook.run(); } catch (Throwable ignored) {}
+            return;
+        }
+        try {
+            ColgramProxyManager.notifyProxySettingsChanged();
+        } catch (Throwable ignored) {}
+    }
+
+    static void notifyUiBypassStatusChangedOnce() {
+        if (uiActiveNotifiedForRun.compareAndSet(false, true)) {
+            lastUiStatusPushMs = safeElapsedRealtime();
+            dispatchUiStatusPush();
+        }
+    }
+
+    static void notifyUiBypassStatusChangedDebounced() {
+        long now = safeElapsedRealtime();
+        long prev = lastUiStatusPushMs;
+        if (uiActiveNotifiedForRun.compareAndSet(false, true) || prev == 0L || (now - prev) >= 1_200L) {
+            lastUiStatusPushMs = now;
+            dispatchUiStatusPush();
+        }
+    }
+
+    static void addFromTargetBytes(long delta) {
+        if (delta <= 0L) return;
+        long prev = fromTargetBytes.getAndAdd(delta);
+        if (prev == 0L) {
+            notifyUiBypassStatusChangedOnce();
+        }
+    }
     private static final java.util.concurrent.atomic.AtomicLong mainDcFromTargetBytes =
             new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong relayedConnections =
@@ -5727,6 +6241,7 @@ public class ColgramDpiBypass {
     public static void resetCarriageCounters() {
         toTargetBytes.set(0);
         fromTargetBytes.set(0);
+        uiActiveNotifiedForRun.set(false);
         mainDcFromTargetBytes.set(0);
         relayedConnections.set(0);
         completedRelays.set(0);
@@ -5800,6 +6315,7 @@ public class ColgramDpiBypass {
             dcBackoffUntil.set(i, 0L);
         }
         hostStrategies.clear();
+        clearSniHostStrategies();
     }
 
     static int cellularPreferredStrategyForTest() {
@@ -6198,9 +6714,19 @@ public class ColgramDpiBypass {
                     // Carrier-safe 2-byte TLS header + SNI prefix + SNI+2 + bulk tail (zero OOB, zero TTL=1)
                     ns.sendDesynced(buf, 0, len, ColgramNativeDesync.MODE_HDR2_SNI2_BULK, 0, true, true, cell, 0);
                     return;
+                case STRATEGY_PLAIN_TLS:
+                    // Unmodified plain TLS fallback (zero TLS record split, zero OOB, zero TTL=1)
+                    ns.sendDesynced(buf, 0, len, ColgramNativeDesync.MODE_PLAIN, 0, false, false, cell, 0);
+                    return;
                 default:
                     break;
             }
+        }
+
+        if (strategy == STRATEGY_PLAIN_TLS) {
+            out.write(buf, 0, len);
+            out.flush();
+            return;
         }
 
         boolean isTls = len > 5 && buf[0] == 0x16 && buf[1] == 0x03;
@@ -6499,7 +7025,7 @@ public class ColgramDpiBypass {
                     long rxNow = safeElapsedRealtime();
                     tracked.onUpstreamRx(rxNow);
                     if (call == null && isCurrentListener(generation)) {
-                        fromTargetBytes.addAndGet(count);
+                        addFromTargetBytes(count);
                         if (mainDc) recordMainDcRx(count, rxNow);
                     }
                     boolean first = fromTarget.getAndAdd(count) == 0L;
@@ -6640,6 +7166,8 @@ public class ColgramDpiBypass {
         final boolean[] failoverInProgress = new boolean[]{false};
         final boolean[] initPhasePending = new boolean[]{true};
         final java.util.concurrent.CountDownLatch s2cDoneLatch = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicBoolean handedOffFallback =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         final android.net.VpnService retryVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
         final ColgramDohResolver.SocketProtector retryProt = retryVpn != null ? retryVpn::protect : null;
         final ColgramNativeDesync.FdProtector retryFdProt = retryVpn != null ? retryVpn::protect : null;
@@ -6701,7 +7229,37 @@ public class ColgramDpiBypass {
                                 session.forcePatchDc);
                 if (splitter == null) {
                     clientClosedFirst.set(true);
-                    safeLogW("WS_C2S_BAD_HDR dc=" + session.dcId + " initLen=" + initLen);
+                    final String fallbackHost = session.requestedDestHost;
+                    final int fallbackPort = session.requestedDestPort;
+                    final boolean fallbackProxyHop = session.requestedProxyHop;
+                    final long fallbackEpoch = session.requestedStartEpoch != 0L
+                            ? session.requestedStartEpoch : currentNetworkEpoch();
+                    safeLogW("WS_C2S_BAD_HDR dc=" + session.dcId + " initLen=" + initLen
+                            + (fallbackHost != null ? " host=" + fallbackHost + ":" + fallbackPort : ""));
+                    if (initLen >= 64 && fallbackHost != null && !fallbackHost.isEmpty()
+                            && fallbackPort > 0 && !fallbackProxyHop
+                            && isSessionListenerAlive(call, generation)) {
+                        markNonWssEndpoint(fallbackHost, fallbackPort);
+                        boolean claimedClient;
+                        synchronized (handedOffFallback) {
+                            claimedClient = !client.isClosed() && !handedOffFallback.get();
+                            if (claimedClient) {
+                                handedOffFallback.set(true);
+                            }
+                        }
+                        if (claimedClient) {
+                            unregisterActiveSession(tracked);
+                            closeQuietly(activeSessionRef.get());
+                            byte[] prefetched = extractLateInitialDesyncPayload(
+                                    client, cin, initBuf, initLen, fallbackPort, false);
+                            if (prefetched == null || prefetched.length < initLen) {
+                                prefetched = java.util.Arrays.copyOf(initBuf, initLen);
+                            }
+                            fallbackNonWssAfterBadHeader(
+                                    client, call, generation, fallbackHost, fallbackPort,
+                                    fallbackEpoch, prefetched);
+                        }
+                    }
                     return;
                 }
                 safeLogD("WS_C2S_INIT dc=" + session.dcId + " initLen=" + initLen);
@@ -6851,7 +7409,13 @@ public class ColgramDpiBypass {
                     }
                 }
                 unregisterActiveSession(tracked);
-                closeQuietly(client);
+                boolean shouldCloseClient;
+                synchronized (handedOffFallback) {
+                    shouldCloseClient = !handedOffFallback.get();
+                }
+                if (shouldCloseClient) {
+                    closeQuietly(client);
+                }
                 closeQuietly(activeSessionRef.get());
             }
         }, isSysWide)) {
@@ -6901,7 +7465,7 @@ public class ColgramDpiBypass {
                                         + (call != null ? " (sysdpi)" : ""));
                             }
                             if (call == null && isCurrentListener(generation)) {
-                                fromTargetBytes.addAndGet(count);
+                                addFromTargetBytes(count);
                                 boolean stepMainDc = !ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(
                                         stepSession.rawDcId != 0 ? stepSession.rawDcId : stepSession.dcId);
                                 if (stepMainDc) recordMainDcRx(count, rxNow);
@@ -7029,10 +7593,16 @@ public class ColgramDpiBypass {
                     ColgramProxyChain.recordRelayStreamDelta(wsRelayHost, wsRelayPort, -1);
                 }
                 unregisterActiveSession(tracked);
-                closeQuietly(client);
+                boolean shouldCloseClient;
+                synchronized (handedOffFallback) {
+                    shouldCloseClient = !handedOffFallback.get();
+                }
+                if (shouldCloseClient) {
+                    closeQuietly(client);
+                }
                 closeQuietly(activeSessionRef.get());
                 closeQuietly(curSession);
-                if (call != null) call.done(client, null);
+                if (shouldCloseClient && call != null) call.done(client, null);
                 if (call == null && isCurrentListener(generation)) completedRelays.incrementAndGet();
                 int bucket = dcBucketForSignedDc(curSession.rawDcId != 0 ? curSession.rawDcId : curSession.dcId);
                 if (!viaL3Relay && call == null && isCurrentListener(generation) && fromTarget.get() > 0) {
@@ -7044,10 +7614,116 @@ public class ColgramDpiBypass {
                 ColgramProxyChain.recordRelayStreamDelta(wsRelayHost, wsRelayPort, -1);
             }
             unregisterActiveSession(tracked);
-            closeQuietly(client);
+            boolean shouldCloseClient;
+            synchronized (handedOffFallback) {
+                shouldCloseClient = !handedOffFallback.get();
+            }
+            if (shouldCloseClient) {
+                closeQuietly(client);
+            }
             closeQuietly(activeSessionRef.get());
-            if (call != null) call.done(client, null);
+            if (shouldCloseClient && call != null) call.done(client, null);
         }
+    }
+
+    /**
+     * Recovers an encrypted non-Obfuscated2 / secreted-DC / TLS stream (for example Google DNS TXT
+     * FakeTLS temp DC options such as 194.221.250.50:443) after WSS framing rejects the header.
+     * Ownership of {@code client} and any {@code call.done} callback transfers exclusively here.
+     */
+    private static void fallbackNonWssAfterBadHeader(final Socket client,
+                                                     final CallListener call,
+                                                     final long generation,
+                                                     final String destHost,
+                                                     final int destPort,
+                                                     final long startEpoch,
+                                                     final byte[] firstPayload) {
+        if (!isSessionListenerAlive(call, generation) || client.isClosed()) {
+            closeQuietly(client);
+            if (call != null) call.done(client, null);
+            return;
+        }
+        final boolean overlayActive = (call == null) && isOverlayVpnActive();
+        final int signedDc = ColgramTelegramDcAddresses.signedDcIdFor(destHost);
+        final boolean isMedia = signedDc < 0;
+        final boolean telegram = (signedDc != 0) || isTelegramDcIp(destHost);
+        final boolean sysWideCall = (call != null && call.systemWide);
+        final boolean unifiedTelegram = telegram && (call == null || sysWideCall);
+        final android.net.VpnService activeProtVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
+        final ColgramDohResolver.SocketProtector l3Protector =
+                activeProtVpn != null ? activeProtVpn::protect : null;
+        final boolean allowTelegramL3 = ColgramSessionHygiene.shouldAllowL3RelayFallback(
+                telegram, strictL3WhitelistDetected, ColgramConfig.isAutoProxyEnabled(),
+                isInternalL3RelayRescueAllowed(), ColgramSessionHygiene.getActiveEgressMode());
+        final boolean l3Eligible = isL3RelayEligibleForRequest(
+                overlayActive, sysWideCall, telegram, false, destHost, destPort, allowTelegramL3);
+
+        Socket targetSocket = (call != null && !sysWideCall)
+                ? call.connect(destHost, destPort)
+                : connectWithBackoff(destHost, destPort, generation, false, call);
+        if (targetSocket == null && l3Eligible) {
+            Socket l3Sock = connectViaL3RelayCascade(
+                    destHost, destPort, l3RelayTimeoutMs(), l3Protector, false);
+            if (l3Sock != null) {
+                if (call == null || call.track(l3Sock)) {
+                    boolean tgRelayTarget = unifiedTelegram && isTelegramDcIp(destHost);
+                    pipeViaL3Relay(client, l3Sock, call, generation,
+                            firstPayload, firstPayload.length,
+                            tgRelayTarget, tgRelayTarget && !isMedia);
+                    return;
+                }
+                closeQuietly(l3Sock);
+            }
+        }
+        if (targetSocket == null) {
+            closeQuietly(client);
+            if (call != null) call.done(client, null);
+            return;
+        }
+        if (sysWideCall && !canAcceptSystemWideWorkerPair()) {
+            closeQuietly(targetSocket);
+            closeQuietly(client);
+            call.done(client, null);
+            return;
+        }
+        try {
+            targetSocket.setSoTimeout(0);
+        } catch (Throwable ignored) {}
+        dispatchPrefetchedPayloadSession(client, targetSocket, call, generation,
+                unifiedTelegram || (call == null && telegram),
+                destHost, destPort, overlayActive, isMedia, startEpoch, false, firstPayload);
+    }
+
+    private static void dispatchPrefetchedPayloadSession(final Socket client, final Socket dest,
+                                                         final CallListener call, final long generation,
+                                                         final boolean telegram, final String destHost,
+                                                         final int destPort, final boolean overlayActive,
+                                                         final boolean isMedia, final long startEpoch,
+                                                         final boolean proxyHop, final byte[] firstPayload) {
+        boolean looksTls = ColgramTlsMimic.looksLikeClientHello(firstPayload);
+        boolean looksHttp = !looksTls && findHttpHostSplit(firstPayload, firstPayload.length) > 0;
+        String sniHost = looksTls ? ColgramTlsMimic.extractSniHostname(firstPayload, firstPayload.length) : null;
+        if (sniHost != null && !sniHost.isEmpty() && ColgramDohResolver.isIpLiteral(destHost)) {
+            recordIpToSniHint(destHost, sniHost);
+        }
+        String hostKey = (sniHost != null && !sniHost.isEmpty()) ? baseDomainKey(sniHost) : baseDomainKey(destHost);
+        if (call != null && call.systemWide
+                && isDomesticDirectHost(sniHost != null ? sniHost : destHost)) {
+            pipeDomesticDirectSession(client, dest, call, generation, firstPayload);
+            return;
+        }
+        if (!proxyHop && !overlayActive && firstPayload.length > 1 && (looksTls || looksHttp)) {
+            runReplayableTlsOrHttpSession(client, dest, call, generation, destHost, destPort,
+                    firstPayload, looksTls, sniHost, hostKey, startEpoch);
+            return;
+        }
+        if (proxyHop && !overlayActive && firstPayload.length > 1) {
+            runReplayableProxyHopSession(client, dest, call, generation, destHost, destPort,
+                    firstPayload, looksTls, startEpoch);
+            return;
+        }
+        pipeStandardOrWsSession(client, dest, call, generation, telegram, destHost, destPort,
+                overlayActive, firstPayload, looksTls, hostKey, isMedia, startEpoch, proxyHop);
     }
 
     interface ReplayDialer {
@@ -7151,13 +7827,23 @@ public class ColgramDpiBypass {
             }
         }
 
-        // 2. Staggered 3-way parallel waves across remaining strategies
-        final long[] staggerMs = {0L, 80L, 180L};
+        // 2. Staggered parallel waves across remaining strategies.
+        // For system-wide traffic without a confirmed host/SNI winner, give plan[0] a 350ms
+        // single-socket head-start on Wave 1 (waking lanes 1..2 immediately if lane 0 fails early)
+        // so normal CDN/API hosts never open 3 parallel TCP sockets unnecessarily.
+        final boolean sysWideHeadStart = (call != null && call.systemWide && !hostConfirmed);
+        final long[] defaultStaggerMs = {0L, 80L, 180L};
+        final long[] sysWideWave1StaggerMs = {0L, 350L, 550L};
         for (int waveStart = startIdx; waveStart < plan.length; waveStart += 3) {
             long now = System.currentTimeMillis();
             if (now + 700L >= deadline) break;
             final int waveSize = Math.min(3, plan.length - waveStart);
             final long waveBudget = Math.min(waveTimeoutMs, Math.max(700L, deadline - now));
+            final long[] staggerMs = (sysWideHeadStart && waveStart == startIdx)
+                    ? sysWideWave1StaggerMs : defaultStaggerMs;
+            final Object waveWakeLock = new Object();
+            final java.util.concurrent.atomic.AtomicBoolean lane0FailedEarly =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
             final java.util.concurrent.atomic.AtomicReference<ReplayOutcome> winner =
                     new java.util.concurrent.atomic.AtomicReference<>();
             final java.util.concurrent.atomic.AtomicBoolean waveDone =
@@ -7183,6 +7869,7 @@ public class ColgramDpiBypass {
             }
 
             for (int lane = 0; lane < waveSize; lane++) {
+                final int laneIdx = lane;
                 final int strat = plan[waveStart + lane];
                 final long delay = staggerMs[lane];
                 final Socket preConnected = (lane == 0) ? lane0Initial : null;
@@ -7190,7 +7877,13 @@ public class ColgramDpiBypass {
                     Socket sock = preConnected;
                     boolean won = false;
                     try {
-                        if (delay > 0L) Thread.sleep(delay);
+                        if (delay > 0L) {
+                            synchronized (waveWakeLock) {
+                                if (!waveDone.get() && !lane0FailedEarly.get()) {
+                                    waveWakeLock.wait(delay);
+                                }
+                            }
+                        }
                         if (waveDone.get()) return;
                         if (sock == null && dialer != null) {
                             sock = dialer.dial(mssClampForStrategy(strat), windowClampForStrategy(strat));
@@ -7214,6 +7907,9 @@ public class ColgramDpiBypass {
                             if (winner.compareAndSet(null, res)) {
                                 won = true;
                                 waveDone.set(true);
+                                synchronized (waveWakeLock) {
+                                    waveWakeLock.notifyAll();
+                                }
                                 if (sock instanceof ColgramNativeDesync.NativeSocket) {
                                     ((ColgramNativeDesync.NativeSocket) sock).unclampWindow();
                                 }
@@ -7222,6 +7918,12 @@ public class ColgramDpiBypass {
                         }
                     } catch (Throwable ignored) {
                     } finally {
+                        if (!won && laneIdx == 0) {
+                            lane0FailedEarly.set(true);
+                            synchronized (waveWakeLock) {
+                                waveWakeLock.notifyAll();
+                            }
+                        }
                         if (!won && sock != null) {
                             activeSockets.remove(sock);
                             if (call != null) call.untrackUpstream(sock);
@@ -7229,6 +7931,9 @@ public class ColgramDpiBypass {
                         }
                         if (pending.decrementAndGet() == 0) {
                             waveDone.set(true);
+                            synchronized (waveWakeLock) {
+                                waveWakeLock.notifyAll();
+                            }
                             latch.countDown();
                         }
                     }
@@ -7239,6 +7944,9 @@ public class ColgramDpiBypass {
                     }
                     if (pending.decrementAndGet() == 0) {
                         waveDone.set(true);
+                        synchronized (waveWakeLock) {
+                            waveWakeLock.notifyAll();
+                        }
                         latch.countDown();
                     }
                 }
@@ -7250,6 +7958,9 @@ public class ColgramDpiBypass {
                 Thread.currentThread().interrupt();
             }
             waveDone.set(true);
+            synchronized (waveWakeLock) {
+                waveWakeLock.notifyAll();
+            }
 
             ReplayOutcome win = winner.get();
             Socket winSock = win != null ? win.winningUpstream : null;
@@ -7440,9 +8151,11 @@ public class ColgramDpiBypass {
                 byte[] firstPayload;
                 try {
                     // Read full TLS ClientHello (including ~1800-2100B Chrome/YouTube/Discord Post-Quantum X25519MLKEM768!)
+                    // Pass nonTlsShortIdleMs=150 so short non-TLS payloads (HTTP/2 preface, WebSocket/gRPC/binary)
+                    // never stall 1500ms waiting for extra bytes.
                     int initWaitMs = proxyHop ? 1500 : initialPacketWaitMs(destPort);
                     firstPayload = ColgramInitialPacketReader.readInitialPacket(
-                            client, 2048, 8192, initWaitMs, 220);
+                            client, 2048, 8192, initWaitMs, 220, 150);
                 } catch (Throwable err) {
                     closeQuietly(dest);
                     closeQuietly(client);
@@ -7493,17 +8206,24 @@ public class ColgramDpiBypass {
     }
 
     private static final int POST_HALF_CLOSE_TIMEOUT_MS = 15_000;
+    static final int SYSTEM_WIDE_POST_HALF_CLOSE_TIMEOUT_MS = 4_000;
+
+    static int postHalfCloseTimeoutMs(boolean systemWide) {
+        return systemWide ? SYSTEM_WIDE_POST_HALF_CLOSE_TIMEOUT_MS : POST_HALF_CLOSE_TIMEOUT_MS;
+    }
 
     private static void awaitHalfCloseDrain(Socket upstream,
                                             java.util.concurrent.atomic.AtomicBoolean t2cDone,
                                             java.util.concurrent.CountDownLatch t2cLatch,
-                                            java.util.concurrent.atomic.AtomicLong lastRxAt) {
-        try { upstream.setSoTimeout(POST_HALF_CLOSE_TIMEOUT_MS); } catch (Throwable ignored) {}
+                                            java.util.concurrent.atomic.AtomicLong lastRxAt,
+                                            boolean systemWide) {
+        final int drainTimeoutMs = postHalfCloseTimeoutMs(systemWide);
+        try { upstream.setSoTimeout(drainTimeoutMs); } catch (Throwable ignored) {}
         try { upstream.shutdownOutput(); } catch (Throwable ignored) {}
         long waitAnchor = Math.max(System.currentTimeMillis(), lastRxAt.get());
         while (!t2cDone.get()) {
             long activity = Math.max(waitAnchor, lastRxAt.get());
-            long remaining = POST_HALF_CLOSE_TIMEOUT_MS - (System.currentTimeMillis() - activity);
+            long remaining = drainTimeoutMs - (System.currentTimeMillis() - activity);
             if (remaining <= 0L) {
                 closeQuietly(upstream);
                 break;
@@ -7558,7 +8278,7 @@ public class ColgramDpiBypass {
             } finally {
                 recycleRelayBuffer(buf);
                 if (cleanEof) {
-                    awaitHalfCloseDrain(upstream, t2cDone, t2cLatch, lastRxAt);
+                    awaitHalfCloseDrain(upstream, t2cDone, t2cLatch, lastRxAt, isSysWide);
                 } else {
                     closeQuietly(upstream);
                     closeQuietly(client);
@@ -7587,7 +8307,7 @@ public class ColgramDpiBypass {
                 cout.write(buf, 0, n);
                 flushIfDrained(din, cout);
                 if (call == null && isCurrentListener(generation)) {
-                    fromTargetBytes.addAndGet(n);
+                    addFromTargetBytes(n);
                     if (mainDc) recordMainDcRx(n, rxNow);
                 }
             }
@@ -7640,14 +8360,17 @@ public class ColgramDpiBypass {
         final boolean cellular = cellularNetwork;
         final boolean nativeAvail = ColgramNativeDesync.isAvailable();
         final int maxAttempts = cellular ? 9 : 6;
-        final int[] plan = buildReplayPlan(hostKey, cellular, nativeAvail, maxAttempts);
+        final String effectiveSni = (sniHost != null && !sniHost.isEmpty()) ? sniHost : destHost;
+        final int[] plan = buildReplayPlanForSni(hostKey, effectiveSni, cellular, nativeAvail, maxAttempts);
         final String destKey = baseDomainKey(destHost);
         final boolean noMssClamp = isStreamingOrVoiceDomain(hostKey) || isStreamingOrVoiceDomain(destKey);
-        final boolean destConfirmed = isHostStrategyConfirmed(destKey, cellular);
+        final boolean destConfirmed = isHostStrategyConfirmed(destKey, cellular)
+                || isSniStrategyConfirmed(effectiveSni, cellular);
         final int initStrat = pickStrategyForHost(destKey);
         final int initMss = (destConfirmed && !noMssClamp) ? mssClampForStrategy(initStrat) : 0;
         final int initWc = (destConfirmed && !noMssClamp) ? windowClampForStrategy(initStrat) : 0;
-        final boolean hostConfirmed = isHostStrategyConfirmed(hostKey, cellular);
+        final boolean hostConfirmed = isHostStrategyConfirmed(hostKey, cellular)
+                || isSniStrategyConfirmed(effectiveSni, cellular);
         final ParallelReplayDialer dialer = (mssClamp, wclamp) -> (call != null)
                 ? call.connectDirectIp(resolvedIp, destPort, mssClamp, wclamp)
                 : connectDirectIp(resolvedIp, destPort, mssClamp, wclamp);
@@ -7661,6 +8384,7 @@ public class ColgramDpiBypass {
         if (outcome.winningUpstream == null) {
             for (int i = 0; i < Math.min(outcome.attempts, plan.length); i++) {
                 reportHostStrategyResult(hostKey, plan[i], false, false, startEpoch);
+                reportSniStrategyResult(effectiveSni, plan[i], false, startEpoch);
             }
             if ((call == null || !call.systemWide) && looksTls && isEligibleForL3RelayCascade(destHost, destPort)) {
                 android.net.VpnService protVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
@@ -7689,9 +8413,10 @@ public class ColgramDpiBypass {
             onDirectLayer1Success();
         }
         reportHostStrategyResult(hostKey, outcome.winningStrategy, true, outcome.attempts > 1, startEpoch);
+        reportSniStrategyResult(effectiveSni, outcome.winningStrategy, true, startEpoch);
         if (call == null && isCurrentListener(generation)) {
             toTargetBytes.addAndGet(firstPayload.length);
-            fromTargetBytes.addAndGet(outcome.firstReplyLen);
+            addFromTargetBytes(outcome.firstReplyLen);
             reportStrategyResult(outcome.winningStrategy, true, dcBucketFor(destHost), startEpoch);
         }
         if (outcome.attempts > 1 || (call != null && call.systemWide)) {
@@ -7802,7 +8527,7 @@ public class ColgramDpiBypass {
                 if (authRepLen <= 0) return;
                 cout.write(replyBuf, 0, authRepLen);
                 cout.flush();
-                if (call == null && isCurrentListener(generation)) fromTargetBytes.addAndGet(authRepLen);
+                if (call == null && isCurrentListener(generation)) addFromTargetBytes(authRepLen);
                 if (authRepLen < 2 || replyBuf[0] != 1 || replyBuf[1] != 0) {
                     return;
                 }
@@ -7820,7 +8545,7 @@ public class ColgramDpiBypass {
             if (connRepLen <= 0) return;
             cout.write(replyBuf, 0, connRepLen);
             cout.flush();
-            if (call == null && isCurrentListener(generation)) fromTargetBytes.addAndGet(connRepLen);
+            if (call == null && isCurrentListener(generation)) addFromTargetBytes(connRepLen);
             if (connRepLen < 2 || replyBuf[0] != 5 || replyBuf[1] != 0) {
                 return;
             }
@@ -7927,7 +8652,7 @@ public class ColgramDpiBypass {
             }
             if (call == null && isCurrentListener(generation)) {
                 toTargetBytes.addAndGet(firstPayload.length);
-                fromTargetBytes.addAndGet(firstReplyLen);
+                addFromTargetBytes(firstReplyLen);
             }
             tuneSocketBuffers(client);
             tuneSocketBuffers(winner);
@@ -7973,7 +8698,8 @@ public class ColgramDpiBypass {
         tuneSocketBuffers(dest);
         final boolean wsCapable = !proxyHop
                 && isWsCapableForSession(call != null, call != null && call.systemWide, "149.154.167.220".equals(destHost))
-                && telegram && ColgramTelegramWsBridge.supports(destHost, destPort);
+                && telegram && ColgramTelegramWsBridge.supports(destHost, destPort)
+                && !isNonWssEndpoint(destHost, destPort);
         final long wsAwaitMs = ColgramTelegramWsBridge.maxDialWallMs() + 800L;
         final java.util.concurrent.atomic.AtomicLong fromTarget =
                 new java.util.concurrent.atomic.AtomicLong(0);
@@ -8280,7 +9006,7 @@ public class ColgramDpiBypass {
                     }
                 }
                 if (cleanClientEof && firstReplySeen.get() && ownedWs == null && ownedRaw == null && ownedL3 == null) {
-                    awaitHalfCloseDrain(dest, t2cDone, t2cLatch, lastRxAt);
+                    awaitHalfCloseDrain(dest, t2cDone, t2cLatch, lastRxAt, isSysWide);
                     closeQuietly(client);
                     closeQuietly(dest);
                 } else {
@@ -8317,14 +9043,14 @@ public class ColgramDpiBypass {
             final int replyTimeout;
             if (call != null) {
                 if (call.systemWide && telegram) {
-                    replyTimeout = coldUnverifiedRaw ? (cellularNetwork ? 650 : 450) : firstReplyTimeoutMs();
+                    replyTimeout = coldUnverifiedRaw ? 450 : firstReplyTimeoutMs();
                 } else {
                     replyTimeout = 0; // Never kill SSH / games / VoIP signaling / server-speaks-first TCP
                 }
             } else if (overlayActive) {
                 replyTimeout = 0;
             } else {
-                replyTimeout = coldUnverifiedRaw ? (cellularNetwork ? 650 : 450) : firstReplyTimeoutMs(proxyHop);
+                replyTimeout = coldUnverifiedRaw ? 450 : firstReplyTimeoutMs(proxyHop);
             }
             int len = replyTimeout > 0
                     ? (dest instanceof ColgramNativeDesync.NativeSocket
@@ -8356,7 +9082,7 @@ public class ColgramDpiBypass {
                 }
                 fromTarget.addAndGet(len);
                 if (call == null && isCurrentListener(generation)) {
-                    fromTargetBytes.addAndGet(len);
+                    addFromTargetBytes(len);
                     if (mainDc) recordMainDcRx(len, safeElapsedRealtime());
                 }
                 cout.write(buffer, 0, len);
@@ -8368,7 +9094,7 @@ public class ColgramDpiBypass {
                     if (tLoop != null) tLoop.onUpstreamRx(loopNow);
                     fromTarget.addAndGet(len);
                     if (call == null && isCurrentListener(generation)) {
-                        fromTargetBytes.addAndGet(len);
+                        addFromTargetBytes(len);
                         if (mainDc) recordMainDcRx(len, loopNow);
                     }
                     cout.write(buffer, 0, len);
@@ -8559,7 +9285,7 @@ public class ColgramDpiBypass {
                                 fromTarget.addAndGet(rawOutcome.firstReplyLen);
                                 if (call == null && isCurrentListener(generation)) {
                                     toTargetBytes.addAndGet(replayBytes.length);
-                                    fromTargetBytes.addAndGet(rawOutcome.firstReplyLen);
+                                    addFromTargetBytes(rawOutcome.firstReplyLen);
                                     if (mainDc) recordMainDcRx(rawOutcome.firstReplyLen, firstNow);
                                 }
                                 cout.write(rawOutcome.firstReply, 0, rawOutcome.firstReplyLen);
@@ -8572,7 +9298,7 @@ public class ColgramDpiBypass {
                                     rawTracked.onUpstreamRx(rxNow);
                                     fromTarget.addAndGet(n);
                                     if (call == null && isCurrentListener(generation)) {
-                                        fromTargetBytes.addAndGet(n);
+                                        addFromTargetBytes(n);
                                         if (mainDc) recordMainDcRx(n, rxNow);
                                     }
                                     cout.write(buffer, 0, n);
@@ -8661,7 +9387,7 @@ public class ColgramDpiBypass {
                                                 + " sni=" + activeSession.sniHost + " bytes=" + count);
                                     }
                                     if (call == null && isCurrentListener(generation)) {
-                                        fromTargetBytes.addAndGet(count);
+                                        addFromTargetBytes(count);
                                         if (wsMainDc) recordMainDcRx(count, wsRxNow);
                                     }
                                 });
@@ -8706,7 +9432,7 @@ public class ColgramDpiBypass {
                                         publishUpstream(generation, UPSTREAM_REPLY);
                                     }
                                     if (call == null && isCurrentListener(generation)) {
-                                        fromTargetBytes.addAndGet(n);
+                                        addFromTargetBytes(n);
                                         if (mainDc) recordMainDcRx(n, l3Now);
                                     }
                                     cout.write(buffer, 0, n);

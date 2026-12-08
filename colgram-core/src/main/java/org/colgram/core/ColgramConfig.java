@@ -70,6 +70,7 @@ public class ColgramConfig {
     private static final String KEY_BUILTIN_PROXY_ENABLED = "builtin_proxy_enabled";
     private static final String KEY_DOH_ENABLED = "doh_resolver_enabled";
     private static final String KEY_PROXY_BROWSER_ENABLED = "proxy_browser_enabled";
+    private static final String KEY_SYSTEM_DPI_VPN_ENABLED = "system_dpi_vpn_enabled";
     private static final String KEY_UPDATE_REPO = "github_update_repo";
     private static final String KEY_AUTO_UPDATE_ENABLED = "auto_update_enabled";
 
@@ -153,6 +154,7 @@ public class ColgramConfig {
     private static volatile boolean builtinProxyEnabled = true;
     private static volatile boolean dohEnabled = true;
     private static volatile boolean proxyBrowserEnabled = true;
+    private static volatile boolean systemDpiVpnEnabled = false;
     private static volatile String updateRepo = DEFAULT_UPDATE_REPO;
     private static volatile boolean autoUpdateEnabled = true;
     private static volatile boolean cyberThemeEnabled = false;
@@ -497,6 +499,7 @@ public class ColgramConfig {
             explicitUncappedLocalV5 = false;
             singularStorageV5NeedsInitialVacuum = false;
             autoCompressStorageEnabled = true;
+            systemDpiVpnEnabled = false;
             fakeChatEnabled = false;
         }
     }
@@ -532,6 +535,7 @@ public class ColgramConfig {
         builtinProxyEnabled = p.getBoolean(KEY_BUILTIN_PROXY_ENABLED, true);
         dohEnabled = p.getBoolean(KEY_DOH_ENABLED, true);
         proxyBrowserEnabled = p.getBoolean(KEY_PROXY_BROWSER_ENABLED, true);
+        systemDpiVpnEnabled = p.getBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, false);
         updateRepo = p.getString(KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO);
         autoUpdateEnabled = p.getBoolean(KEY_AUTO_UPDATE_ENABLED, true);
         cyberThemeEnabled = p.getBoolean(KEY_CYBER_THEME_ENABLED, false);
@@ -667,6 +671,7 @@ public class ColgramConfig {
             case KEY_BUILTIN_PROXY_ENABLED: builtinProxyEnabled = p.getBoolean(KEY_BUILTIN_PROXY_ENABLED, true); break;
             case KEY_DOH_ENABLED: dohEnabled = p.getBoolean(KEY_DOH_ENABLED, true); break;
             case KEY_PROXY_BROWSER_ENABLED: proxyBrowserEnabled = p.getBoolean(KEY_PROXY_BROWSER_ENABLED, true); break;
+            case KEY_SYSTEM_DPI_VPN_ENABLED: systemDpiVpnEnabled = p.getBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, false); break;
             case KEY_UPDATE_REPO: updateRepo = p.getString(KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO); break;
             case KEY_AUTO_UPDATE_ENABLED: autoUpdateEnabled = p.getBoolean(KEY_AUTO_UPDATE_ENABLED, true); break;
             case KEY_CYBER_THEME_ENABLED: cyberThemeEnabled = p.getBoolean(KEY_CYBER_THEME_ENABLED, false); break;
@@ -1198,6 +1203,17 @@ public class ColgramConfig {
         proxyBrowserEnabled = enabled;
         if (prefs != null) {
             prefs.edit().putBoolean(KEY_PROXY_BROWSER_ENABLED, enabled).apply();
+        }
+    }
+
+    public static boolean isSystemDpiVpnEnabled() {
+        return systemDpiVpnEnabled;
+    }
+
+    public static void setSystemDpiVpnEnabled(boolean enabled) {
+        systemDpiVpnEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, enabled).apply();
         }
     }
 

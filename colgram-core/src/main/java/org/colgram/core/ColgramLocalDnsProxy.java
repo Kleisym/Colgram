@@ -39,7 +39,7 @@ final class ColgramLocalDnsProxy implements Closeable {
     private static final long GOOGLEVIDEO_CACHE_TTL_MS = 120_000L;
     private static final long STALE_GRACE_MS = 300_000L;
     private static final long GOOGLEVIDEO_STALE_GRACE_MS = 30_000L;
-    private static final long COALESCE_WAIT_MS = 5500L;
+    private static final long COALESCE_WAIT_MS = 12_000L;
     private static final String[] PREWARM_DOMAINS = {
             "www.youtube.com",
             "youtubei.googleapis.com",
@@ -74,27 +74,55 @@ final class ColgramLocalDnsProxy implements Closeable {
     private final java.util.concurrent.atomic.AtomicLong networkEpoch =
             new java.util.concurrent.atomic.AtomicLong(0L);
     private final Semaphore inflight = new Semaphore(64);
-    private final ExecutorService workers = new java.util.concurrent.ThreadPoolExecutor(
-            0, 68, 30L, TimeUnit.SECONDS,
-            new java.util.concurrent.SynchronousQueue<>(),
-            r -> {
-                Thread t = new Thread(r, "colgram-local-dns");
-                t.setDaemon(true);
-                t.setUncaughtExceptionHandler((th, ex) -> Log.w(TAG, "local dns worker err: " + ex));
-                return t;
-            });
+    private final ExecutorService workers;
+    private final Thread acceptThread;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile VpnService vpn;
 
     ColgramLocalDnsProxy(boolean ipv4Only) throws IOException {
-        this(ipv4Only, null);
+        this(ipv4Only, null, null);
     }
 
     ColgramLocalDnsProxy(boolean ipv4Only, WireForwarder customForwarder) throws IOException {
+        this(ipv4Only, customForwarder, null);
+    }
+
+    ColgramLocalDnsProxy(boolean ipv4Only, WireForwarder customForwarder, ExecutorService customWorkers)
+            throws IOException {
         this.ipv4Only = ipv4Only;
         this.customForwarder = customForwarder;
+        this.workers = customWorkers != null ? customWorkers : new java.util.concurrent.ThreadPoolExecutor(
+                0, 128, 30L, TimeUnit.SECONDS,
+                new java.util.concurrent.SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_DEFAULT);
+                        r.run();
+                    }, "colgram-local-dns");
+                    t.setDaemon(true);
+                    t.setUncaughtExceptionHandler((th, ex) -> safeLogW("local dns worker err: " + ex));
+                    return t;
+                });
         this.socket = new DatagramSocket(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
-        workers.execute(this::serveLoop);
+        this.acceptThread = new Thread(this::serveLoop, "colgram-local-dns-loop");
+        this.acceptThread.setDaemon(true);
+        this.acceptThread.start();
+    }
+
+    private static void safeLogW(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    int maxWorkerPoolThreadsForTest() {
+        return workers instanceof java.util.concurrent.ThreadPoolExecutor
+                ? ((java.util.concurrent.ThreadPoolExecutor) workers).getMaximumPoolSize()
+                : -1;
+    }
+
+    static long coalesceWaitMsForTest() {
+        return COALESCE_WAIT_MS;
     }
 
     int port() {
@@ -187,13 +215,15 @@ final class ColgramLocalDnsProxy implements Closeable {
                     workers.execute(() -> {
                         try {
                             handleUncachedQuery(q, query, clientAddr, clientPort);
-                        } catch (Throwable ignored) {
+                        } catch (Throwable err) {
+                            sendReply(buildServFailReply(query), clientAddr, clientPort);
                         } finally {
                             inflight.release();
                         }
                     });
                 } catch (Throwable rejected) {
                     inflight.release();
+                    sendReply(buildServFailReply(query), clientAddr, clientPort);
                 }
             } catch (IOException ignored) {
                 if (closed.get() || socket.isClosed()) break;
@@ -252,11 +282,15 @@ final class ColgramLocalDnsProxy implements Closeable {
         if (key == null || closed.get() || inflightByKey.containsKey(key)) return;
         try {
             workers.execute(() -> {
+                ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                 try {
                     if (!closed.get()) {
                         resolveCoalesced(key, q, queryCopy);
                     }
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                } finally {
+                    ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_DEFAULT);
+                }
             });
         } catch (Throwable ignored) {}
     }

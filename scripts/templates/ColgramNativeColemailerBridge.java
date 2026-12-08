@@ -1619,7 +1619,7 @@ public final class ColgramNativeColemailerBridge {
                             if (kb != null && kb.type instanceof TL_keyboard.TL_inlineButtonTypeUrl) {
                                 String btnUrl = ((TL_keyboard.TL_inlineButtonTypeUrl) kb.type).url;
                                 if (!TextUtils.isEmpty(kb.text) && !TextUtils.isEmpty(btnUrl)) {
-                                    bRow.add(new ColgramColemailerEngine.ButtonSpec("url", kb.text, btnUrl));
+                                    bRow.add(new ColgramColemailerEngine.ButtonSpec(kb.text, "url", btnUrl));
                                 }
                             }
                         }

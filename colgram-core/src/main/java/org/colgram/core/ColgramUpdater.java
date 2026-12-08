@@ -76,6 +76,7 @@ public class ColgramUpdater {
     private static final Map<String, String> EXPECTED_SHA256_BY_URL = new ConcurrentHashMap<>();
     private static final AtomicBoolean DOWNLOAD_ACTIVE = new AtomicBoolean(false);
     private static final AtomicBoolean CANCEL_REQUESTED = new AtomicBoolean(false);
+    private static final AtomicBoolean PENDING_INSTALL_VERIFYING = new AtomicBoolean(false);
     private static volatile DownloadProgressListener activeProgressListener;
     private static volatile PendingUpdate pendingUpdate;
 
@@ -464,11 +465,11 @@ public class ColgramUpdater {
     /** Resumes package installation if user just granted unknown-app-sources permission on resume. */
     public static boolean resumePendingInstallIfAllowed(Context context) {
         if (context == null) return false;
-        Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         try {
-            SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            final SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             String path = sp.getString(KEY_PENDING_APK_PATH, "");
-            String expectedSha = sp.getString(KEY_PENDING_APK_SHA256, "");
+            final String expectedSha = sp.getString(KEY_PENDING_APK_SHA256, "");
             long ts = sp.getLong(KEY_PENDING_APK_TS, 0L);
             if (path == null || path.isEmpty()) {
                 return false;
@@ -478,7 +479,7 @@ public class ColgramUpdater {
                 clearPendingInstallPrefs(sp);
                 return false;
             }
-            File apk = new File(path);
+            final File apk = new File(path);
             if (!apk.isFile() || apk.length() < 65536L) {
                 clearPendingInstallPrefs(sp);
                 return false;
@@ -487,11 +488,29 @@ public class ColgramUpdater {
                 return false;
             }
             if (expectedSha != null && !expectedSha.isEmpty()) {
-                String actual = sha256Hex(apk);
-                if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
-                    //noinspection ResultOfMethodCallIgnored
-                    apk.delete();
-                    clearPendingInstallPrefs(sp);
+                if (!PENDING_INSTALL_VERIFYING.compareAndSet(false, true)) {
+                    return false;
+                }
+                try {
+                    executor.execute(() -> {
+                        try {
+                            String actual = sha256Hex(apk);
+                            if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
+                                //noinspection ResultOfMethodCallIgnored
+                                apk.delete();
+                                clearPendingInstallPrefs(sp);
+                                return;
+                            }
+                            clearPendingInstallPrefs(sp);
+                            postToMain(() -> launchApkInstallerIntent(appCtx, apk));
+                        } catch (Throwable ignored) {
+                        } finally {
+                            PENDING_INSTALL_VERIFYING.set(false);
+                        }
+                    });
+                    return true;
+                } catch (Throwable ignored) {
+                    PENDING_INSTALL_VERIFYING.set(false);
                     return false;
                 }
             }

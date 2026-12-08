@@ -75,7 +75,7 @@ public final class ColgramPlatformInterface implements PlatformInterface {
         }
     }
 
-    private static final long LOST_DEBOUNCE_MS = 500L;
+    private static final long LOST_DEBOUNCE_MS = 2_500L;
 
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -86,8 +86,12 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     private volatile PhysicalNetworkListener physicalNetworkListener;
     private volatile Network currentPhysicalNetwork;
     private volatile boolean currentPhysicalMetered;
+    private volatile Boolean lastPublishedPhysicalV6;
     private ConnectivityManager.NetworkCallback networkCallback;
     private Runnable pendingLostRunnable;
+
+    private static volatile java.lang.reflect.Method dohSetPhysicalIpv6Method;
+    private static volatile boolean dohSetPhysicalIpv6LookedUp;
 
     public ColgramPlatformInterface(Context context) {
         this.context = context.getApplicationContext();
@@ -412,6 +416,7 @@ public final class ColgramPlatformInterface implements PlatformInterface {
         latestInterfaceMeta = java.util.Collections.emptyMap();
         currentPhysicalNetwork = null;
         currentPhysicalMetered = false;
+        publishPhysicalIpv6ToDohResolver(null);
         if (networkCallback == null) return;
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
         try {
@@ -423,15 +428,17 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     private void emitDefaultInterfaceIfChanged(InterfaceUpdateListener listener,
                                                String name, int ifIndex, boolean metered) {
         String safeName = name == null ? "" : name;
+        // Ignore metered-only capability flaps so sing-box does not tear down all sockets mid-flow.
+        lastPublishedMetered = metered;
         if (safeName.equals(lastPublishedIface)
-                && ifIndex == lastPublishedIfIndex
-                && metered == lastPublishedMetered) {
+                && ifIndex == lastPublishedIfIndex) {
             return;
         }
         lastPublishedIface = safeName;
         lastPublishedIfIndex = ifIndex;
-        lastPublishedMetered = metered;
-        listener.updateDefaultInterface(safeName, ifIndex, metered, false);
+        if (listener != null) {
+            listener.updateDefaultInterface(safeName, ifIndex, metered, false);
+        }
     }
 
     private void notifyPhysicalNetworkChanged(Network network, boolean metered) {
@@ -453,6 +460,7 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     private void publishPhysicalNetwork(ConnectivityManager manager, InterfaceUpdateListener listener) {
         Map<String, InterfaceMeta> metaSnapshot = new LinkedHashMap<>();
         TrackedNetwork best = null;
+        LinkProperties bestLinkProperties = null;
         String bestName = null;
         int bestIfIndex = -1;
         boolean bestMetered = false;
@@ -482,17 +490,23 @@ public final class ColgramPlatformInterface implements PlatformInterface {
             boolean metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
             metaSnapshot.put(name, new InterfaceMeta(transportType, metered));
 
+            boolean nonCaptive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+            boolean hasUsableLink = lp.getLinkAddresses() != null && !lp.getLinkAddresses().isEmpty()
+                    && lp.getRoutes() != null && !lp.getRoutes().isEmpty();
             int score = 0;
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 1000;
-            if (transportType == 0) score += 300; // WIFI
-            else if (transportType == 2) score += 200; // ETHERNET
+            // Prefer active Wi-Fi/Ethernet with internet, addresses, and routes over standby Cellular even
+            // when Android VALIDATED stalls on blocked Google connectivity checks in RU.
+            if (transportType == 0) score += (nonCaptive && hasUsableLink) ? 2000 : 300; // WIFI
+            else if (transportType == 2) score += (nonCaptive && hasUsableLink) ? 1800 : 200; // ETHERNET
             else if (transportType == 1) score += 100; // CELLULAR
             else score += 50;
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 400;
             if (name.equals(lastPublishedIface)) score += 150;
 
             if (score > bestScore) {
                 bestScore = score;
                 best = candidate;
+                bestLinkProperties = lp;
                 bestName = name;
                 bestIfIndex = device.getIndex();
                 bestMetered = metered;
@@ -505,12 +519,13 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                 mainHandler.removeCallbacks(pendingLostRunnable);
                 pendingLostRunnable = null;
             }
+            publishPhysicalIpv6ToDohResolver(Boolean.valueOf(hasGlobalRoutableIpv6(bestLinkProperties)));
             notifyPhysicalNetworkChanged(best.network, bestMetered);
             emitDefaultInterfaceIfChanged(listener, bestName, bestIfIndex, bestMetered);
             return;
         }
 
-        // Debounce transient network-lost gaps (~500ms) so mobile carrier handovers don't reset
+        // Debounce transient network-lost gaps (~2_500ms) so mobile carrier handovers don't reset
         // every app's connections via an immediate ("", -1, false) update.
         if (pendingLostRunnable == null && listener != null) {
             final ConnectivityManager.NetworkCallback expectedCb = networkCallback;
@@ -518,12 +533,71 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                 synchronized (ColgramPlatformInterface.this) {
                     pendingLostRunnable = null;
                     if (networkCallback != expectedCb || !trackedNetworks.isEmpty()) return;
+                    publishPhysicalIpv6ToDohResolver(Boolean.FALSE);
                     notifyPhysicalNetworkChanged(null, false);
                     emitDefaultInterfaceIfChanged(listener, "", -1, false);
                 }
             };
             mainHandler.postDelayed(pendingLostRunnable, LOST_DEBOUNCE_MS);
         }
+    }
+
+    private void publishPhysicalIpv6ToDohResolver(Boolean hasGlobalV6) {
+        if (java.util.Objects.equals(lastPublishedPhysicalV6, hasGlobalV6)) {
+            return;
+        }
+        lastPublishedPhysicalV6 = hasGlobalV6;
+        try {
+            if (!dohSetPhysicalIpv6LookedUp) {
+                dohSetPhysicalIpv6LookedUp = true;
+                Class<?> doh = Class.forName("org.colgram.core.ColgramDohResolver");
+                dohSetPhysicalIpv6Method = doh.getMethod("setActivePhysicalNetworkIpv6", Boolean.class);
+            }
+            if (dohSetPhysicalIpv6Method != null) {
+                dohSetPhysicalIpv6Method.invoke(null, hasGlobalV6);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean hasGlobalRoutableIpv6(LinkProperties lp) {
+        if (lp == null) return false;
+        boolean hasGlobalAddr = false;
+        java.util.List<android.net.LinkAddress> linkAddresses = lp.getLinkAddresses();
+        if (linkAddresses != null) {
+            for (android.net.LinkAddress la : linkAddresses) {
+                java.net.InetAddress addr = la != null ? la.getAddress() : null;
+                if (addr instanceof java.net.Inet6Address && isGlobalUnicastIpv6(addr)) {
+                    hasGlobalAddr = true;
+                    break;
+                }
+            }
+        }
+        if (!hasGlobalAddr) return false;
+        java.util.List<android.net.RouteInfo> routes = lp.getRoutes();
+        if (routes != null) {
+            for (android.net.RouteInfo route : routes) {
+                if (route == null) continue;
+                android.net.IpPrefix dst = route.getDestination();
+                java.net.InetAddress dstAddr = dst != null ? dst.getAddress() : null;
+                if (dstAddr instanceof java.net.Inet6Address
+                        && (route.isDefaultRoute() || dst.getPrefixLength() == 0)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isGlobalUnicastIpv6(java.net.InetAddress addr) {
+        if (!(addr instanceof java.net.Inet6Address)) return false;
+        if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
+            return false;
+        }
+        byte[] raw = addr.getAddress();
+        if (raw == null || raw.length != 16) return false;
+        // Global unicast 2000::/3 (excludes ULA fc00::/7, link-local fe80::/10, loopback, reserved).
+        return (raw[0] & 0xE0) == 0x20;
     }
 
     private static int transportTypeForCaps(NetworkCapabilities caps) {

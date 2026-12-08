@@ -107,7 +107,30 @@ def _patch_theme(repo_path: str, patch_file_eol=None) -> None:
         marker="motionBackgroundDrawable.setIndeterminateAnimation(false);",
     )
 
-    # 1b. UI-thread per-provider color cache (WeakHashMap<ResourcesProvider, SparseIntArray>)
+    # 1b. Opt-in static provider color cache contract on Theme.ResourcesProvider (CG33 P1-4)
+    _patch_eol_variants(
+        theme_path,
+        [
+            (
+                "        default int getColorOrDefault(int key) {\n"
+                "            return getColor(key);\n"
+                "        }"
+            ),
+        ],
+        (
+            "        default boolean colgramSupportsStaticColorCache() {\n"
+            "            return false;\n"
+            "        }\n\n"
+            "        default int getColorOrDefault(int key) {\n"
+            "            return getColor(key);\n"
+            "        }"
+        ),
+        "Theme.ResourcesProvider add opt-in colgramSupportsStaticColorCache() defaulting to false (CG33)",
+        patch_file_eol=patch_file_eol,
+        marker="default boolean colgramSupportsStaticColorCache()",
+    )
+
+    # 1c. UI-thread per-provider color cache (WeakHashMap<ResourcesProvider, SparseIntArray>)
     _patch_eol_variants(
         theme_path,
         [
@@ -130,6 +153,91 @@ def _patch_theme(repo_path: str, patch_file_eol=None) -> None:
     _patch_eol_variants(
         theme_path,
         [
+            (
+                "    public static int getColor(int key, ResourcesProvider provider) {\n"
+                "        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n"
+                "            return getColor(key);\n"
+                "        }\n"
+                "        int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n"
+                "        boolean colgramCyberEnabled = org.colgram.core.ColgramConfig.isCyberThemeEnabled();\n"
+                "        boolean colgramProviderDark = provider.isDark();\n"
+                "        boolean colgramCyberActive = colgramCyberEnabled\n"
+                "                && (customSurf != 0 ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf) : colgramProviderDark);\n"
+                "        boolean colgramProviderAlreadyGuarded = provider.colgramReturnsGuardedColor();\n"
+                "        boolean colgramUseProviderCache = colgramCanUseUiColorCache()\n"
+                "                && animatingColors == null\n"
+                "                && (!colgramProviderAlreadyGuarded || colgramCyberActive);\n"
+                "        SparseIntArray colgramProviderEntries = null;\n"
+                "        int colgramProviderCacheKey = 0;\n"
+                "        if (colgramUseProviderCache) {\n"
+                "            long themeRev = colgramThemeRevision;\n"
+                "            long designRev = org.colgram.core.ColgramDesignConfig.getRevision();\n"
+                "            if (colgramProviderCacheThemeRev != themeRev\n"
+                "                    || colgramProviderCacheDesignRev != designRev\n"
+                "                    || colgramProviderCacheCyber != colgramCyberEnabled\n"
+                "                    || colgramProviderCacheCustomSurf != customSurf) {\n"
+                "                colgramProviderColorCache.clear();\n"
+                "                colgramProviderCacheThemeRev = themeRev;\n"
+                "                colgramProviderCacheDesignRev = designRev;\n"
+                "                colgramProviderCacheCyber = colgramCyberEnabled;\n"
+                "                colgramProviderCacheCustomSurf = customSurf;\n"
+                "            }\n"
+                "            colgramProviderEntries = colgramProviderColorCache.get(provider);\n"
+                "            colgramProviderCacheKey = (key << 1) | (colgramProviderDark ? 1 : 0);\n"
+                "            if (colgramProviderEntries != null) {\n"
+                "                int cachedIdx = colgramProviderEntries.indexOfKey(colgramProviderCacheKey);\n"
+                "                if (cachedIdx >= 0) {\n"
+                "                    return colgramProviderEntries.valueAt(cachedIdx);\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "        int colgramFinalColor;\n"
+                "        if (colgramCyberActive) {\n"
+                "            // Delegate to the shared palette so this path and the\n"
+                "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
+                "            int colgramCyberColor = colgramCyberOverride(key);\n"
+                "            if (colgramCyberColor != 0) {\n"
+                "                colgramFinalColor = colgramIsScrimOrOverlayBgKey(key)\n"
+                "                        ? colgramCyberColor\n"
+                "                        : colgramGuard(key, colgramCyberColor, provider);\n"
+                "                if (colgramUseProviderCache) {\n"
+                "                    if (colgramProviderEntries == null) {\n"
+                "                        colgramProviderEntries = new SparseIntArray(64);\n"
+                "                        colgramProviderColorCache.put(provider, colgramProviderEntries);\n"
+                "                    }\n"
+                "                    colgramProviderEntries.put(colgramProviderCacheKey, colgramFinalColor);\n"
+                "                }\n"
+                "                return colgramFinalColor;\n"
+                "            }\n"
+                "        }\n"
+                "        int resolved = provider.getColor(key);\n"
+                "        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n"
+                "        boolean effectiveDark = customSurf != 0\n"
+                "                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n"
+                "                : provider.isDark();\n"
+                "        if (resolved == 0 && effectiveDark) {\n"
+                "            if (colgramNightHasKey(key)) {\n"
+                "                resolved = colgramNightColor(key);\n"
+                "                colgramNeedsGuard = true;\n"
+                "            } else if (colgramIsReadableKey(key)) {\n"
+                "                resolved = 0xffffffff;\n"
+                "                colgramNeedsGuard = true;\n"
+                "            } else if (colgramLooksLikeBackground(key)) {\n"
+                "                resolved = colgramNightColor(key_windowBackgroundWhite);\n"
+                "                colgramNeedsGuard = true;\n"
+                "            }\n"
+                "        }\n"
+                "        colgramFinalColor = colgramNeedsGuard ? colgramGuard(key, resolved, provider) : resolved;\n"
+                "        if (colgramUseProviderCache) {\n"
+                "            if (colgramProviderEntries == null) {\n"
+                "                colgramProviderEntries = new SparseIntArray(64);\n"
+                "                colgramProviderColorCache.put(provider, colgramProviderEntries);\n"
+                "            }\n"
+                "            colgramProviderEntries.put(colgramProviderCacheKey, colgramFinalColor);\n"
+                "        }\n"
+                "        return colgramFinalColor;\n"
+                "    }"
+            ),
             (
                 "    public static int getColor(int key, ResourcesProvider provider) {\n"
                 "        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n"
@@ -222,7 +330,8 @@ def _patch_theme(repo_path: str, patch_file_eol=None) -> None:
             "        boolean colgramProviderAlreadyGuarded = provider.colgramReturnsGuardedColor();\n"
             "        boolean colgramUseProviderCache = colgramCanUseUiColorCache()\n"
             "                && animatingColors == null\n"
-            "                && (!colgramProviderAlreadyGuarded || colgramCyberActive);\n"
+            "                && !colgramProviderAlreadyGuarded\n"
+            "                && provider.colgramSupportsStaticColorCache();\n"
             "        SparseIntArray colgramProviderEntries = null;\n"
             "        int colgramProviderCacheKey = 0;\n"
             "        if (colgramUseProviderCache) {\n"
@@ -294,9 +403,9 @@ def _patch_theme(repo_path: str, patch_file_eol=None) -> None:
             "        return colgramFinalColor;\n"
             "    }"
         ),
-        "Theme.getColor(key, provider) add UI-thread per-provider WeakHashMap color cache (CG30)",
+        "Theme.getColor(key, provider) gate per-provider cache on opt-in colgramSupportsStaticColorCache (CG33)",
         patch_file_eol=patch_file_eol,
-        marker="colgramProviderEntries = colgramProviderColorCache.get(provider);",
+        marker="&& !colgramProviderAlreadyGuarded\n                && provider.colgramSupportsStaticColorCache();",
     )
 
 

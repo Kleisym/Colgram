@@ -50,8 +50,9 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         for const_pattern in (
             r"MAX_WORKER_POOL_THREADS\s*=\s*96\b",
             r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*48\b",
-            r"MAX_DIAL_RACE_THREADS\s*=\s*48\b",
-            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*192\b",
+            r"MAX_DIAL_RACE_THREADS\s*=\s*96\b",
+            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*512\b",
+            r"MAX_L3_PROBE_THREADS\s*=\s*12\b",
             r"SYSTEM_WIDE_CLIENT_CAP\s*=\s*256\b",
             r"HANDSHAKE_SLOTS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*96\s*\)",
             r"DIAL_GROUPS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*28\s*\)",
@@ -88,9 +89,9 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         self.assertIn("ColgramTelegramWsBridge.dialWithConnectedSocket(probe, destHost, isMedia)", l3_race)
         self.assertIn("tuneSocketBuffers(probe);", l3_race)
 
-        # Parallel Telegram + RU whitelist SYN probes (on dedicated dialRacePool)
+        # Parallel Telegram + RU whitelist SYN probes (on isolated l3ProbePool)
         wl = extract_method(dpi, "public static boolean probeStrictL3WhitelistStatus(")
-        self.assertIn("executeDialRace(", wl)
+        self.assertIn("executeL3Probe(", wl)
         self.assertIn("CountDownLatch", wl)
 
         # Hot WS pipes use batched feed*ToSession and drop hot-loop WS_C2S_CHUNK debug logging

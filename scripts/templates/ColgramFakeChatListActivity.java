@@ -453,16 +453,33 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 if (dids == null || dids.isEmpty()) {
                     return false;
                 }
-                long dialogId = dids.get(0).dialogId;
-                if (dialogId == 0L) {
+                long rawDialogId = dids.get(0).dialogId;
+                if (rawDialogId == 0L) {
                     return false;
                 }
+                long resolvedDialogId = rawDialogId;
+                boolean unresolvableEncrypted = false;
+                if (DialogObject.isEncryptedDialog(rawDialogId)) {
+                    int encId = DialogObject.getEncryptedChatId(rawDialogId);
+                    TLRPC.EncryptedChat encChat = MessagesController.getInstance(currentAccount).getEncryptedChat(encId);
+                    if (encChat != null && encChat.user_id > 0L) {
+                        resolvedDialogId = encChat.user_id;
+                    } else {
+                        unresolvableEncrypted = true;
+                    }
+                }
+                final long dialogId = resolvedDialogId;
+                final boolean showEncryptedNotice = unresolvableEncrypted;
                 fragment.finishFragment();
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (!destroyed) {
-                        ColgramFakeChatActivity.showImportOrOpenSheet(
-                                ColgramFakeChatListActivity.this, currentAccount, dialogId, null);
+                    if (destroyed) return;
+                    if (showEncryptedNotice || dialogId == 0L) {
+                        ColgramUiKit.showNotice(ColgramFakeChatListActivity.this, R.drawable.msg_secret,
+                                "Секретный чат недоступен для прямого импорта — выберите обычный диалог", true);
+                        return;
                     }
+                    ColgramFakeChatActivity.showImportOrOpenSheet(
+                            ColgramFakeChatListActivity.this, currentAccount, dialogId, null);
                 }, 120);
                 return true;
             }
@@ -506,6 +523,9 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                                 if (created != null) {
                                     reloadThreadsAsync();
                                     presentFragment(ColgramFakeChatActivity.openThread(created.id));
+                                } else {
+                                    ColgramUiKit.showNotice(ColgramFakeChatListActivity.this, R.drawable.msg_info,
+                                            "Не удалось создать фейк-чат", true);
                                 }
                             }, null, null);
                 });
@@ -533,7 +553,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 "{\"schema\":2,\"thread\":...}",
                 "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE,
-                true, false, true, "Импортировать",
+                false, false, false, "Импортировать",
                 val -> {
                     final String json = val == null ? "" : val.trim();
                     if (json.isEmpty() || destroyed || ioExec.isShutdown()) return;
@@ -1167,6 +1187,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 }
             }
             sheet.dismiss();
+            if (result == null) {
+                ColgramUiKit.showNotice(fragment, R.drawable.msg_info, "Не удалось создать фейк-чат", true);
+                return;
+            }
             if (savedCallback != null) {
                 savedCallback.onSaved(result, !isEdit);
             }

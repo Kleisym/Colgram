@@ -6,11 +6,24 @@ import org.json.JSONObject;
 
 /** A protected local underlay for TCP VPN protocols. Never sends a VPN connection into its TUN. */
 public final class ColgramLocalBaseUplink implements AutoCloseable {
+    static final int UPLINK_CLIENT_CAP = 256;
+    static final int UPLINK_ACCEPT_BACKLOG = 128;
+
     private final ColgramDpiBypass.CallListener listener;
+    private final int clientCap;
 
     public ColgramLocalBaseUplink(VpnService owner) throws Exception {
-        listener = new ColgramDpiBypass.CallListener();
-        listener.attach(owner);
+        this.clientCap = Math.max(UPLINK_CLIENT_CAP, ColgramDpiBypass.systemWideClientCapForTest());
+        this.listener = new ColgramDpiBypass.CallListener(this.clientCap, UPLINK_ACCEPT_BACKLOG);
+        this.listener.attach(owner);
+    }
+
+    int clientCapForTest() {
+        return clientCap;
+    }
+
+    ColgramDpiBypass.CallListener listenerForTest() {
+        return listener;
     }
 
     public String route(String config) throws Exception {

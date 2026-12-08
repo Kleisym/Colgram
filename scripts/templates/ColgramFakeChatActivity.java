@@ -290,6 +290,7 @@ public class ColgramFakeChatActivity extends BaseFragment
     private String fakeLoadedWallpaperImagePath;
     private android.graphics.drawable.BitmapDrawable fakeLoadedWallpaperDrawable;
     private Drawable fakeServerWallpaperDrawable;
+    private boolean fakeServerWallpaperMotion;
     private boolean fakeWallpaperHostActive;
     private int fakeWallpaperLoadGen;
     private BlurredBackgroundSourceColor glassSource;
@@ -472,6 +473,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         fakeLoadedWallpaperImagePath = null;
         fakeLoadedWallpaperDrawable = null;
         fakeServerWallpaperDrawable = null;
+        fakeServerWallpaperMotion = false;
         cancelActiveAutoReply();
         cancelVoiceRecording(true);
         saveDraftSilently();
@@ -585,6 +587,8 @@ public class ColgramFakeChatActivity extends BaseFragment
                     ColgramFakeChatStore.STATUS_ONLINE, "");
             if (thread != null) {
                 threadId = thread.id;
+            } else {
+                ColgramUiKit.showNotice(this, R.drawable.msg_info, "Не удалось создать фейк-чат", true);
             }
         }
 
@@ -631,7 +635,9 @@ public class ColgramFakeChatActivity extends BaseFragment
                     @Override
                     public void onSearchCollapse() {
                         if (headerContainer != null) headerContainer.setVisibility(View.VISIBLE);
-                        if (callMenuItem != null) callMenuItem.setVisibility(View.VISIBLE);
+                        if (callMenuItem != null) {
+                            callMenuItem.setVisibility(thread != null && thread.isChannel() ? View.GONE : View.VISIBLE);
+                        }
                         if (moreMenuItem != null) moreMenuItem.setVisibility(View.VISIBLE);
                         if (searchMenuItem != null) searchMenuItem.setVisibility(View.GONE);
                         if (searchNavBar != null) searchNavBar.setVisibility(View.GONE);
@@ -720,6 +726,29 @@ public class ColgramFakeChatActivity extends BaseFragment
             @Override
             protected boolean isStatusBarVisible() {
                 return false;
+            }
+
+            @Override
+            protected Drawable getNewDrawable() {
+                if (fakeLoadedWallpaperDrawable != null) {
+                    return fakeLoadedWallpaperDrawable;
+                }
+                if (fakeServerWallpaperDrawable != null) {
+                    return fakeServerWallpaperDrawable;
+                }
+                return super.getNewDrawable();
+            }
+
+            @Override
+            protected boolean getNewDrawableMotion() {
+                if (fakeLoadedWallpaperDrawable != null
+                        || (fakeVideoWallpaperView != null && fakeVideoWallpaperView.getVisibility() == View.VISIBLE)) {
+                    return false;
+                }
+                if (fakeServerWallpaperDrawable != null) {
+                    return fakeServerWallpaperMotion;
+                }
+                return super.getNewDrawableMotion();
             }
 
             @Override
@@ -989,6 +1018,7 @@ public class ColgramFakeChatActivity extends BaseFragment
 
         if (resolved != null) {
             fakeServerWallpaperDrawable = resolved;
+            fakeServerWallpaperMotion = motion;
             contentView.setColgramCustomWallpaperActive(hasServerWp);
             contentView.setSkipBackgroundDrawing(false);
             contentView.setBackgroundImage(resolved, motion);
@@ -996,6 +1026,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             return;
         }
         fakeServerWallpaperDrawable = null;
+        fakeServerWallpaperMotion = false;
         contentView.setColgramCustomWallpaperActive(false);
         contentView.setSkipBackgroundDrawing(false);
         contentView.setBackgroundImage(Theme.getCachedWallpaper(), Theme.isWallpaperMotion());
@@ -4181,13 +4212,17 @@ public class ColgramFakeChatActivity extends BaseFragment
 
         final boolean isGroup = thread != null && thread.isGroup();
         final boolean isChannel = thread != null && thread.isChannel();
+        final long realChatId = (isGroup || isChannel) ? thread.resolveRealChatId() : 0L;
+        final TLRPC.Chat realChat = realChatId > 0L
+                ? MessagesController.getInstance(currentAccount).getChat(realChatId)
+                : null;
         final long chatId = (isGroup || isChannel)
-                ? (thread.resolveRealChatId() > 0L ? thread.resolveRealChatId() : syntheticPeerId)
+                ? (realChatId > 0L ? realChatId : syntheticPeerId)
                 : 0L;
 
         TLRPC.Peer dialogPeer;
         long dialogIdForMsg;
-        if (isChannel) {
+        if (isChannel || (isGroup && realChat != null && ChatObject.isMegagroup(realChat))) {
             TLRPC.TL_peerChannel pc = new TLRPC.TL_peerChannel();
             pc.channel_id = chatId;
             dialogPeer = pc;
@@ -4205,12 +4240,14 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
 
         TLRPC.Peer fromPeer = null;
+        long groupSenderId = 0L;
         if (!isChannel) {
             TLRPC.TL_peerUser fp = new TLRPC.TL_peerUser();
             if (fm.isOut) {
                 fp.user_id = selfUserId;
             } else if (isGroup) {
-                fp.user_id = resolveSyntheticGroupSenderId(fm, syntheticPeerId);
+                groupSenderId = resolveSyntheticGroupSenderId(fm, syntheticPeerId);
+                fp.user_id = groupSenderId;
             } else {
                 fp.user_id = syntheticPeerId;
             }
@@ -4265,7 +4302,9 @@ public class ColgramFakeChatActivity extends BaseFragment
                 svc.action = ca;
             }
 
-            return new MessageObject(currentAccount, svc, replyMo, usersMap, chatsMap, null, null, true, false, 0L);
+            MessageObject svcMo = new MessageObject(currentAccount, svc, replyMo, usersMap, chatsMap, null, null, true, false, 0L);
+            svcMo.viewsReloaded = true;
+            return svcMo;
         }
 
         // Standard message (`TL_message`)
@@ -4368,6 +4407,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         // Media attachments (Traps #6, #7, #8)
         boolean hasLocalPhotoOrVideo = false;
         boolean isLocalVideo = false;
+        boolean isRoundVideo = false;
         if (ColgramFakeChatStore.MEDIA_PHOTO.equals(fm.mediaType) && !TextUtils.isEmpty(fm.mediaPath)) {
             // Trap #6: Local Photo with Integer.MIN_VALUE dc_id/volume_id (zero DC fetch!)
             TLRPC.TL_messageMediaPhoto mediaPhoto = new TLRPC.TL_messageMediaPhoto();
@@ -4405,8 +4445,14 @@ public class ColgramFakeChatActivity extends BaseFragment
             doc.localPath = fm.mediaPath;
             doc.localThumbPath = fm.thumbPath;
             TLRPC.TL_documentAttributeVideo attrVid = new TLRPC.TL_documentAttributeVideo();
-            attrVid.w = fm.mediaW > 0 ? fm.mediaW : 720;
-            attrVid.h = fm.mediaH > 0 ? fm.mediaH : 1280;
+            isRoundVideo = "1".equals(fm.getServiceMeta().get("round"));
+            attrVid.w = fm.mediaW > 0 ? fm.mediaW : (isRoundVideo ? 400 : 720);
+            attrVid.h = fm.mediaH > 0 ? fm.mediaH : (isRoundVideo ? 400 : 1280);
+            if (isRoundVideo) {
+                attrVid.w = Math.min(1280, attrVid.w);
+                attrVid.h = Math.min(1280, attrVid.h);
+                attrVid.round_message = true;
+            }
             attrVid.duration = Math.max(1, fm.mediaDuration);
             attrVid.supports_streaming = true;
             attrVid.flags |= 2;
@@ -4486,6 +4532,25 @@ public class ColgramFakeChatActivity extends BaseFragment
         // Construct MessageObject with checkMediaExists = false!
         MessageObject mo = new MessageObject(
                 currentAccount, msg, replyMo, usersMap, chatsMap, null, null, true, false, 0L);
+        mo.viewsReloaded = true; // Never queue MTProto messages.getMessagesViews RPCs for fake posts
+
+        if (isGroup && !fm.isOut) {
+            long sid = groupSenderId != 0L ? groupSenderId : resolveSyntheticGroupSenderId(fm, syntheticPeerId);
+            TLRPC.User realSender = sid > 0L ? MessagesController.getInstance(currentAccount).getUser(sid) : null;
+            if (realSender == null) {
+                String senderLabel = !TextUtils.isEmpty(fm.senderName) ? fm.senderName : peerName;
+                mo.customName = senderLabel;
+                AvatarDrawable ad = new AvatarDrawable();
+                ad.setInfo(sid, senderLabel, null);
+                mo.customAvatarDrawable = ad;
+                mo.overrideLinkColor = AvatarDrawable.getColorIndex(sid);
+            } else if (!TextUtils.isEmpty(fm.senderName)
+                    && !fm.senderName.equals(UserObject.getUserName(realSender))) {
+                mo.customName = fm.senderName;
+            }
+        } else if (isChannel && (realChat == null || (thread != null && thread.shouldUseSyntheticProfile()))) {
+            mo.customName = peerName;
+        }
 
         // Trap #4: Explicit customReplyName so custom contacts & group members never display "Loading"!
         if (replyFm != null) {
@@ -4502,14 +4567,17 @@ public class ColgramFakeChatActivity extends BaseFragment
         if (hasLocalPhotoOrVideo) {
             mo.mediaExists = true;
             mo.attachPathExists = true;
-            int w = fm.mediaW > 0 ? fm.mediaW : (isLocalVideo ? 720 : 1280);
-            int h = fm.mediaH > 0 ? fm.mediaH : (isLocalVideo ? 1280 : 960);
-            MediaController.PhotoEntry pe = new MediaController.PhotoEntry(
-                    0, (int) Math.max(1L, fm.id), (long) fm.dateSec * 1000L,
-                    fm.mediaPath, isLocalVideo ? fm.mediaDuration : 0, isLocalVideo,
-                    w, h, fm.mediaSize);
-            pe.thumbPath = !TextUtils.isEmpty(fm.thumbPath) ? fm.thumbPath : fm.mediaPath;
-            mo.sendPreviewEntry = pe;
+            if (!isRoundVideo) {
+                int w = fm.mediaW > 0 ? fm.mediaW : (isLocalVideo ? 720 : 1280);
+                int h = fm.mediaH > 0 ? fm.mediaH : (isLocalVideo ? 1280 : 960);
+                MediaController.PhotoEntry pe = new MediaController.PhotoEntry(
+                        0, (int) Math.max(1L, fm.id), (long) fm.dateSec * 1000L,
+                        fm.mediaPath, isLocalVideo ? fm.mediaDuration : 0, isLocalVideo,
+                        w, h, fm.mediaSize);
+                boolean hasThumbFile = !TextUtils.isEmpty(fm.thumbPath) && new File(fm.thumbPath).isFile();
+                pe.thumbPath = hasThumbFile ? fm.thumbPath : (isLocalVideo ? null : fm.mediaPath);
+                mo.sendPreviewEntry = pe;
+            }
         } else if (ColgramFakeChatStore.MEDIA_VOICE.equals(fm.mediaType)) {
             mo.mediaExists = true;
             mo.attachPathExists = !TextUtils.isEmpty(fm.mediaPath) && new File(fm.mediaPath).isFile();
@@ -5014,6 +5082,13 @@ public class ColgramFakeChatActivity extends BaseFragment
                 }
             } else if (holder.itemView instanceof ChatMessageCell && row.messageObject != null) {
                 ChatMessageCell cell = (ChatMessageCell) holder.itemView;
+                boolean isGroupChat = thread != null && thread.isGroup();
+                boolean isChannelChat = thread != null && thread.isChannel();
+                cell.isChat = isGroupChat || isChannelChat;
+                TLRPC.Chat realBindChat = isGroupChat && thread.resolveRealChatId() > 0L
+                        ? MessagesController.getInstance(currentAccount).getChat(thread.resolveRealChatId())
+                        : null;
+                cell.isMegagroup = isGroupChat && realBindChat != null && ChatObject.isMegagroup(realBindChat);
                 cell.setTag(row.fakeMessage);
                 cell.setMessageObject(row.messageObject, null, row.bottomNear, row.topNear, row.firstInChat);
             }
@@ -5662,6 +5737,12 @@ public class ColgramFakeChatActivity extends BaseFragment
             if (dids == null || dids.isEmpty()) return false;
             long did = dids.get(0).dialogId;
             fragment.finishFragment();
+            if (DialogObject.isEncryptedDialog(did)) {
+                AndroidUtilities.runOnUIThread(() -> ColgramUiKit.showNotice(
+                        ColgramFakeChatActivity.this, R.drawable.msg_secret,
+                        "Секретный чат недоступен для прямого импорта — выберите обычный диалог", true), 120);
+                return true;
+            }
             if (did != 0L && thread != null) {
                 showImportIntoExistingThreadSheet(ColgramFakeChatActivity.this, currentAccount, thread.id, did,
                         () -> reloadMessagesAsync(true));
@@ -5731,7 +5812,9 @@ public class ColgramFakeChatActivity extends BaseFragment
                         loadRealMessagesAsync(account, dialogId, 200, loaded -> {
                             if (loaded.isEmpty()) {
                                 ColgramUiKit.showNotice(host, R.drawable.msg_info, "В локальном кэше нет сообщений этого чата", true);
-                                host.presentFragment(openForDialog(dialogId));
+                                if (host.getParentLayout() != null && !host.isFinishing() && host.getParentActivity() != null) {
+                                    host.presentFragment(openForDialog(dialogId));
+                                }
                                 return;
                             }
                             createDialogThreadAndImportAsync(host, account, dialogId, loaded, true);
@@ -5740,7 +5823,9 @@ public class ColgramFakeChatActivity extends BaseFragment
                         loadRealMessagesAsync(account, dialogId, 40, loaded -> {
                             if (loaded.isEmpty()) {
                                 ColgramUiKit.showNotice(host, R.drawable.msg_info, "В локальном кэше нет сообщений этого чата", true);
-                                host.presentFragment(openForDialog(dialogId));
+                                if (host.getParentLayout() != null && !host.isFinishing() && host.getParentActivity() != null) {
+                                    host.presentFragment(openForDialog(dialogId));
+                                }
                                 return;
                             }
                             createDialogThreadAndImportAsync(host, account, dialogId, loaded, true);
@@ -5758,7 +5843,9 @@ public class ColgramFakeChatActivity extends BaseFragment
                             });
                         });
                     } else if (idx == shift + 3) {
-                        host.presentFragment(openForDialog(dialogId));
+                        if (host.getParentLayout() != null && !host.isFinishing() && host.getParentActivity() != null) {
+                            host.presentFragment(openForDialog(dialogId));
+                        }
                     }
                 });
     }
@@ -5842,7 +5929,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                     long clientUid = UserConfig.getInstance(account).getClientUserId();
                     cursor = db.queryFinalized(String.format(
                             Locale.US,
-                            "SELECT data FROM messages_v2 WHERE uid = %d ORDER BY date DESC, mid DESC LIMIT %d",
+                            "SELECT data, mid, date, read_state, send_state FROM messages_v2 WHERE uid = %d ORDER BY date DESC, mid DESC LIMIT %d",
                             dialogId, safeLimit));
                     while (cursor.next()) {
                         NativeByteBuffer data = cursor.byteBufferValue(0);
@@ -5851,6 +5938,15 @@ public class ColgramFakeChatActivity extends BaseFragment
                             TLRPC.Message m = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
                             if (m != null) {
                                 m.readAttachPath(data, clientUid);
+                                int mid = cursor.intValue(1);
+                                int date = cursor.intValue(2);
+                                int readState = cursor.intValue(3);
+                                int sendState = cursor.intValue(4);
+                                if (mid != 0) m.id = mid;
+                                if (date != 0) m.date = date;
+                                m.send_state = sendState;
+                                m.dialog_id = dialogId;
+                                MessageObject.setUnreadFlags(m, readState);
                                 out.add(m);
                             }
                         } catch (Throwable ignored) {
@@ -6062,6 +6158,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             if (MessageObject.isVoiceMessage(m)) return "[Голосовое]";
             if (MessageObject.isStickerDocument(m.media.document)) return "[Стикер]";
             if (MessageObject.isGifDocument(m.media.document)) return "[GIF]";
+            if (MessageObject.isRoundVideoDocument(m.media.document)) return "[Видеосообщение]";
             if (MessageObject.isVideoDocument(m.media.document)) return txt.isEmpty() ? "[Видео]" : ("[Видео] " + txt);
             return txt.isEmpty() ? "[Файл]" : ("[Файл] " + txt);
         }
@@ -6077,41 +6174,54 @@ public class ColgramFakeChatActivity extends BaseFragment
         final Context appCtx = ApplicationLoader.applicationContext;
         if (appCtx == null || host == null) return;
         new Thread(() -> {
-            ColgramFakeChatStore.init(appCtx);
-            MessagesController mc = MessagesController.getInstance(account);
-            ColgramFakeChatStore.FakeThread target;
-            if (dialogId < 0L) {
-                TLRPC.Chat chat = mc.getChat(-dialogId);
-                boolean isChannel = chat != null && ChatObject.isChannelAndNotMegaGroup(chat);
-                String peerType = isChannel ? ColgramFakeChatStore.PEER_TYPE_CHANNEL : ColgramFakeChatStore.PEER_TYPE_GROUP;
-                String title = chat != null && !TextUtils.isEmpty(chat.title)
-                        ? chat.title : (isChannel ? "Канал" : "Группа");
-                String uname = chat != null ? ChatObject.getPublicUsername(chat) : "";
-                boolean verified = chat != null && chat.verified;
-                int members = chat != null ? Math.max(0, chat.participants_count) : 0;
-                long emo = chat != null ? DialogObject.getEmojiStatusDocumentId(chat.emoji_status) : 0L;
-                target = ColgramFakeChatStore.createOrGetThreadForDialog(
-                        appCtx, account, dialogId, peerType, title, uname, members, verified, false, emo);
-            } else {
-                TLRPC.User u = mc.getUser(dialogId);
-                String name = u != null ? UserObject.getUserName(u) : ("User " + dialogId);
-                String uname = u != null ? UserObject.getPublicUsername(u) : "";
-                boolean verified = u != null && u.verified;
-                boolean premium = u != null && u.premium;
-                long emo = u != null ? DialogObject.getEmojiStatusDocumentId(u.emoji_status) : 0L;
-                target = ColgramFakeChatStore.createOrGetThreadForUser(
-                        appCtx, account, dialogId, name, uname, verified, premium, emo);
-            }
-            if (target == null) return;
-            int imported = convertAndInsertRealMessages(appCtx, account, target.id, rawMessages);
-            final long tid = target.id;
-            AndroidUtilities.runOnUIThread(() -> {
-                if (openAfter) {
-                    host.presentFragment(openThread(tid));
+            try {
+                ColgramFakeChatStore.init(appCtx);
+                MessagesController mc = MessagesController.getInstance(account);
+                ColgramFakeChatStore.FakeThread target;
+                if (dialogId < 0L) {
+                    TLRPC.Chat chat = mc.getChat(-dialogId);
+                    boolean isChannel = chat != null && ChatObject.isChannelAndNotMegaGroup(chat);
+                    String peerType = isChannel ? ColgramFakeChatStore.PEER_TYPE_CHANNEL : ColgramFakeChatStore.PEER_TYPE_GROUP;
+                    String title = chat != null && !TextUtils.isEmpty(chat.title)
+                            ? chat.title : (isChannel ? "Канал" : "Группа");
+                    String uname = chat != null ? ChatObject.getPublicUsername(chat) : "";
+                    boolean verified = chat != null && chat.verified;
+                    int members = chat != null ? Math.max(0, chat.participants_count) : 0;
+                    long emo = chat != null ? DialogObject.getEmojiStatusDocumentId(chat.emoji_status) : 0L;
+                    target = ColgramFakeChatStore.createOrGetThreadForDialog(
+                            appCtx, account, dialogId, peerType, title, uname, members, verified, false, emo);
+                } else {
+                    TLRPC.User u = mc.getUser(dialogId);
+                    String name = u != null ? UserObject.getUserName(u) : ("User " + dialogId);
+                    String uname = u != null ? UserObject.getPublicUsername(u) : "";
+                    boolean verified = u != null && u.verified;
+                    boolean premium = u != null && u.premium;
+                    long emo = u != null ? DialogObject.getEmojiStatusDocumentId(u.emoji_status) : 0L;
+                    target = ColgramFakeChatStore.createOrGetThreadForUser(
+                            appCtx, account, dialogId, name, uname, verified, premium, emo);
                 }
-                ColgramUiKit.showNotice(host, R.drawable.msg_download,
-                        "Перенесено сообщений: " + imported, false);
-            });
+                if (target == null) {
+                    AndroidUtilities.runOnUIThread(() -> ColgramUiKit.showNotice(
+                            host, R.drawable.msg_info, "Не удалось создать фейк-чат", true));
+                    return;
+                }
+                int imported = convertAndInsertRealMessages(appCtx, account, target.id, rawMessages);
+                final long tid = target.id;
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (openAfter
+                            && host.getParentLayout() != null
+                            && !host.isFinishing()
+                            && host.getParentActivity() != null) {
+                        host.presentFragment(openThread(tid));
+                    }
+                    ColgramUiKit.showNotice(host, R.drawable.msg_download,
+                            "Перенесено сообщений: " + imported, false);
+                });
+            } catch (Throwable err) {
+                FileLog.e(err);
+                AndroidUtilities.runOnUIThread(() -> ColgramUiKit.showNotice(
+                        host, R.drawable.msg_info, "Не удалось импортировать сообщения", true));
+            }
         }, "colgram-fake-import").start();
     }
 
@@ -6125,14 +6235,51 @@ public class ColgramFakeChatActivity extends BaseFragment
         final Context appCtx = ApplicationLoader.applicationContext;
         if (appCtx == null || host == null) return;
         new Thread(() -> {
-            int imported = convertAndInsertRealMessages(appCtx, account, threadId, rawMessages);
-            AndroidUtilities.runOnUIThread(() -> {
-                if (onDoneUi != null) onDoneUi.run();
-                if (openAfter) host.presentFragment(openThread(threadId));
-                ColgramUiKit.showNotice(host, R.drawable.msg_download,
-                        "Перенесено сообщений: " + imported, false);
-            });
+            try {
+                ColgramFakeChatStore.init(appCtx);
+                int imported = convertAndInsertRealMessages(appCtx, account, threadId, rawMessages);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (onDoneUi != null) onDoneUi.run();
+                    if (openAfter
+                            && host.getParentLayout() != null
+                            && !host.isFinishing()
+                            && host.getParentActivity() != null) {
+                        host.presentFragment(openThread(threadId));
+                    }
+                    ColgramUiKit.showNotice(host, R.drawable.msg_download,
+                            "Перенесено сообщений: " + imported, false);
+                });
+            } catch (Throwable err) {
+                FileLog.e(err);
+                AndroidUtilities.runOnUIThread(() -> ColgramUiKit.showNotice(
+                        host, R.drawable.msg_info, "Не удалось импортировать сообщения", true));
+            }
         }, "colgram-fake-import-into").start();
+    }
+
+    private static File resolveCachedOrAttachFile(FileLoader fl, TLRPC.Message src) {
+        if (src == null) return null;
+        try {
+            if (fl != null) {
+                File cached = fl.getPathToMessage(src);
+                if (cached != null && cached.isFile()) {
+                    return cached;
+                }
+            }
+        } catch (Throwable err) {
+            FileLog.e(err);
+        }
+        try {
+            if (!TextUtils.isEmpty(src.attachPath)) {
+                File attach = new File(src.attachPath);
+                if (attach.isFile()) {
+                    return attach;
+                }
+            }
+        } catch (Throwable err) {
+            FileLog.e(err);
+        }
+        return null;
     }
 
     private static int convertAndInsertRealMessages(
@@ -6145,169 +6292,211 @@ public class ColgramFakeChatActivity extends BaseFragment
         List<Integer> origReplyIds = new ArrayList<>(rawMessages.size());
 
         for (int i = 0; i < rawMessages.size(); i++) {
-            TLRPC.Message src = rawMessages.get(i);
-            if (src == null) continue;
-            if (src instanceof TLRPC.TL_messageService) {
-                if (src.action instanceof TLRPC.TL_messageActionPhoneCall) {
-                    TLRPC.TL_messageActionPhoneCall call = (TLRPC.TL_messageActionPhoneCall) src.action;
-                    ColgramFakeChatStore.FakeMessage fm = new ColgramFakeChatStore.FakeMessage();
-                    fm.threadId = threadId;
-                    fm.isOut = src.out;
-                    fm.msgKind = ColgramFakeChatStore.KIND_SERVICE_CALL;
-                    fm.mediaDuration = Math.max(0, call.duration);
-                    fm.serviceType = call.duration > 0
-                            ? (src.out ? ColgramFakeChatStore.SERVICE_CALL_OUTGOING : ColgramFakeChatStore.SERVICE_CALL_INCOMING)
-                            : ColgramFakeChatStore.SERVICE_CALL_MISSED;
-                    fm.dateSec = src.date > 0 ? src.date : (int) (System.currentTimeMillis() / 1000L);
-                    fm.readState = ColgramFakeChatStore.READ_READ;
-                    converted.add(fm);
-                    origIds.add(src.id);
-                    origReplyIds.add(0);
+            try {
+                TLRPC.Message src = rawMessages.get(i);
+                if (src == null) continue;
+                if (src instanceof TLRPC.TL_messageService) {
+                    if (src.action instanceof TLRPC.TL_messageActionPhoneCall) {
+                        TLRPC.TL_messageActionPhoneCall call = (TLRPC.TL_messageActionPhoneCall) src.action;
+                        ColgramFakeChatStore.FakeMessage fm = new ColgramFakeChatStore.FakeMessage();
+                        fm.threadId = threadId;
+                        fm.isOut = src.out;
+                        fm.msgKind = ColgramFakeChatStore.KIND_SERVICE_CALL;
+                        fm.mediaDuration = Math.max(0, call.duration);
+                        fm.serviceType = call.duration > 0
+                                ? (src.out ? ColgramFakeChatStore.SERVICE_CALL_OUTGOING : ColgramFakeChatStore.SERVICE_CALL_INCOMING)
+                                : ColgramFakeChatStore.SERVICE_CALL_MISSED;
+                        fm.dateSec = src.date > 0 ? src.date : (int) (System.currentTimeMillis() / 1000L);
+                        fm.readState = ColgramFakeChatStore.READ_READ;
+                        converted.add(fm);
+                        origIds.add(src.id);
+                        origReplyIds.add(0);
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            ColgramFakeChatStore.FakeMessage fm = new ColgramFakeChatStore.FakeMessage();
-            fm.threadId = threadId;
-            fm.isOut = src.out && !src.post;
-            fm.msgKind = ColgramFakeChatStore.KIND_MESSAGE;
-            fm.text = src.message == null ? "" : src.message;
-            if (src.entities != null && !src.entities.isEmpty()) {
-                fm.setEntities(fromTlMessageEntities(src.entities, fm.text.length()));
-            }
-            fm.dateSec = src.date > 0 ? src.date : (int) (System.currentTimeMillis() / 1000L);
-            fm.editDateSec = Math.max(0, src.edit_date);
-            fm.readState = src.unread ? ColgramFakeChatStore.READ_SENT : ColgramFakeChatStore.READ_READ;
-            fm.viewsCount = Math.max(0, src.views);
+                ColgramFakeChatStore.FakeMessage fm = new ColgramFakeChatStore.FakeMessage();
+                fm.threadId = threadId;
+                fm.isOut = src.out && !src.post;
+                fm.msgKind = ColgramFakeChatStore.KIND_MESSAGE;
+                fm.text = src.message == null ? "" : src.message;
+                if (src.entities != null && !src.entities.isEmpty()) {
+                    fm.setEntities(fromTlMessageEntities(src.entities, fm.text.length()));
+                }
+                fm.dateSec = src.date > 0 ? src.date : (int) (System.currentTimeMillis() / 1000L);
+                fm.editDateSec = Math.max(0, src.edit_date);
+                if (src.send_state == MessageObject.MESSAGE_SEND_STATE_SENDING) {
+                    fm.readState = ColgramFakeChatStore.READ_SENDING;
+                } else if (src.send_state == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) {
+                    fm.readState = ColgramFakeChatStore.READ_ERROR;
+                } else {
+                    fm.readState = src.unread ? ColgramFakeChatStore.READ_SENT : ColgramFakeChatStore.READ_READ;
+                }
+                fm.viewsCount = Math.max(0, src.views);
 
-            if (src.from_id instanceof TLRPC.TL_peerUser) {
-                fm.senderUserId = src.from_id.user_id;
-                TLRPC.User su = mc.getUser(src.from_id.user_id);
-                if (su != null) {
-                    fm.senderName = UserObject.getUserName(su);
-                }
-            }
-            if (src.fwd_from != null) {
-                if (src.fwd_from.from_id instanceof TLRPC.TL_peerUser) {
-                    fm.fwdFromUserId = src.fwd_from.from_id.user_id;
-                    TLRPC.User fu = mc.getUser(fm.fwdFromUserId);
-                    fm.fwdFromName = fu != null ? UserObject.getUserName(fu) : "";
-                } else if (!TextUtils.isEmpty(src.fwd_from.from_name)) {
-                    fm.fwdFromName = src.fwd_from.from_name;
-                }
-            }
-            if (src.reactions != null && src.reactions.results != null && !src.reactions.results.isEmpty()) {
-                List<ColgramFakeChatStore.FakeReaction> reacts = new ArrayList<>();
-                for (int r = 0; r < src.reactions.results.size(); r++) {
-                    TLRPC.ReactionCount rc = src.reactions.results.get(r);
-                    if (rc == null || rc.reaction == null) continue;
-                    if (rc.reaction instanceof TLRPC.TL_reactionCustomEmoji) {
-                        ColgramFakeChatStore.FakeReaction fr = ColgramFakeChatStore.FakeReaction.customEmoji(
-                                ((TLRPC.TL_reactionCustomEmoji) rc.reaction).document_id, Math.max(1, rc.count), rc.chosen);
-                        fr.chosenOrder = rc.chosen_order;
-                        reacts.add(fr);
-                    } else if (rc.reaction instanceof TLRPC.TL_reactionEmoji) {
-                        ColgramFakeChatStore.FakeReaction fr = ColgramFakeChatStore.FakeReaction.unicode(
-                                ((TLRPC.TL_reactionEmoji) rc.reaction).emoticon, Math.max(1, rc.count), rc.chosen);
-                        fr.chosenOrder = rc.chosen_order;
-                        reacts.add(fr);
+                if (src.from_id instanceof TLRPC.TL_peerUser) {
+                    fm.senderUserId = src.from_id.user_id;
+                    TLRPC.User su = mc.getUser(src.from_id.user_id);
+                    if (su != null) {
+                        fm.senderName = UserObject.getUserName(su);
                     }
                 }
-                fm.setReactions(reacts);
-            }
-
-            // Copy locally cached media into isolated fake-chat directory (zero Telegram cache mutation!)
-            if (src.media instanceof TLRPC.TL_messageMediaPhoto) {
-                File cached = fl.getPathToMessage(src);
-                if (cached != null && cached.isFile()) {
-                    String copied = ColgramFakeChatStore.copyFileToThreadMedia(ctx, threadId, cached, "imp_photo");
-                    if (!TextUtils.isEmpty(copied)) {
-                        BitmapFactory.Options opts = new BitmapFactory.Options();
-                        opts.inJustDecodeBounds = true;
-                        BitmapFactory.decodeFile(copied, opts);
-                        fm.mediaType = ColgramFakeChatStore.MEDIA_PHOTO;
-                        fm.mediaPath = copied;
-                        fm.thumbPath = copied;
-                        fm.mediaW = opts.outWidth > 0 ? opts.outWidth : 1280;
-                        fm.mediaH = opts.outHeight > 0 ? opts.outHeight : 960;
-                        fm.mediaSize = (int) Math.min(Integer.MAX_VALUE, new File(copied).length());
+                if (src.fwd_from != null) {
+                    if (src.fwd_from.from_id instanceof TLRPC.TL_peerUser) {
+                        fm.fwdFromUserId = src.fwd_from.from_id.user_id;
+                        TLRPC.User fu = mc.getUser(fm.fwdFromUserId);
+                        fm.fwdFromName = fu != null ? UserObject.getUserName(fu) : "";
+                    } else if (!TextUtils.isEmpty(src.fwd_from.from_name)) {
+                        fm.fwdFromName = src.fwd_from.from_name;
                     }
                 }
-            } else if (src.media instanceof TLRPC.TL_messageMediaDocument && src.media.document != null) {
-                TLRPC.Document doc = src.media.document;
-                if (MessageObject.isStickerDocument(doc) || MessageObject.isGifDocument(doc)) {
-                    SerializedData sd = null;
-                    try {
-                        sd = new SerializedData();
-                        doc.serializeToStream(sd);
-                        byte[] blob = sd.toByteArray();
-                        if (blob != null && blob.length > 0) {
-                            fm.mediaType = MessageObject.isStickerDocument(doc)
-                                    ? ColgramFakeChatStore.MEDIA_STICKER
-                                    : ColgramFakeChatStore.MEDIA_GIF;
-                            fm.tlDocBlob = blob;
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (sd != null) {
-                            try { sd.cleanup(); } catch (Throwable ignored) {}
+                if (src.reactions != null && src.reactions.results != null && !src.reactions.results.isEmpty()) {
+                    List<ColgramFakeChatStore.FakeReaction> reacts = new ArrayList<>();
+                    for (int r = 0; r < src.reactions.results.size(); r++) {
+                        TLRPC.ReactionCount rc = src.reactions.results.get(r);
+                        if (rc == null || rc.reaction == null) continue;
+                        if (rc.reaction instanceof TLRPC.TL_reactionCustomEmoji) {
+                            ColgramFakeChatStore.FakeReaction fr = ColgramFakeChatStore.FakeReaction.customEmoji(
+                                    ((TLRPC.TL_reactionCustomEmoji) rc.reaction).document_id, Math.max(1, rc.count), rc.chosen);
+                            fr.chosenOrder = rc.chosen_order;
+                            reacts.add(fr);
+                        } else if (rc.reaction instanceof TLRPC.TL_reactionEmoji) {
+                            ColgramFakeChatStore.FakeReaction fr = ColgramFakeChatStore.FakeReaction.unicode(
+                                    ((TLRPC.TL_reactionEmoji) rc.reaction).emoticon, Math.max(1, rc.count), rc.chosen);
+                            fr.chosenOrder = rc.chosen_order;
+                            reacts.add(fr);
                         }
                     }
-                } else if (MessageObject.isVoiceMessage(src)) {
-                    File cached = fl.getPathToMessage(src);
-                    String copied = (cached != null && cached.isFile())
-                            ? ColgramFakeChatStore.copyFileToThreadMedia(ctx, threadId, cached, "imp_voice")
-                            : "";
-                    int dur = 5;
-                    byte[] wf = null;
-                    for (int a = 0; a < doc.attributes.size(); a++) {
-                        TLRPC.DocumentAttribute da = doc.attributes.get(a);
-                        if (da instanceof TLRPC.TL_documentAttributeAudio) {
-                            dur = Math.max(1, (int) Math.round(da.duration));
-                            wf = da.waveform;
-                            break;
-                        }
-                    }
-                    fm.mediaType = ColgramFakeChatStore.MEDIA_VOICE;
-                    fm.mediaPath = copied;
-                    fm.mediaDuration = dur;
-                    fm.mediaSize = !TextUtils.isEmpty(copied) ? (int) Math.min(Integer.MAX_VALUE, new File(copied).length()) : 0;
-                    fm.setWaveformBytes(wf != null && wf.length > 0
-                            ? wf : ColgramFakeChatStore.generateSyntheticWaveform(dur, src.id));
-                } else if (MessageObject.isVideoDocument(doc)) {
-                    File cached = fl.getPathToMessage(src);
+                    fm.setReactions(reacts);
+                }
+
+                // Copy locally cached media into isolated fake-chat directory (zero Telegram cache mutation!)
+                if (src.media instanceof TLRPC.TL_messageMediaPhoto && src.media.photo != null) {
+                    File cached = resolveCachedOrAttachFile(fl, src);
                     if (cached != null && cached.isFile()) {
-                        String copied = ColgramFakeChatStore.copyFileToThreadMedia(ctx, threadId, cached, "imp_video");
+                        String copied = ColgramFakeChatStore.copyFileToThreadMedia(ctx, threadId, cached, "imp_photo");
                         if (!TextUtils.isEmpty(copied)) {
-                            fm.mediaType = ColgramFakeChatStore.MEDIA_VIDEO;
+                            BitmapFactory.Options opts = new BitmapFactory.Options();
+                            opts.inJustDecodeBounds = true;
+                            BitmapFactory.decodeFile(copied, opts);
+                            fm.mediaType = ColgramFakeChatStore.MEDIA_PHOTO;
                             fm.mediaPath = copied;
-                            fm.thumbPath = "";
-                            fm.mediaW = 720;
-                            fm.mediaH = 1280;
-                            fm.mediaDuration = 5;
-                            for (int a = 0; a < doc.attributes.size(); a++) {
-                                TLRPC.DocumentAttribute da = doc.attributes.get(a);
-                                if (da instanceof TLRPC.TL_documentAttributeVideo) {
-                                    fm.mediaW = Math.max(160, da.w);
-                                    fm.mediaH = Math.max(160, da.h);
-                                    fm.mediaDuration = Math.max(1, (int) Math.round(da.duration));
-                                    break;
-                                }
-                            }
+                            fm.thumbPath = copied;
+                            fm.mediaW = opts.outWidth > 0 ? opts.outWidth : 1280;
+                            fm.mediaH = opts.outHeight > 0 ? opts.outHeight : 960;
                             fm.mediaSize = (int) Math.min(Integer.MAX_VALUE, new File(copied).length());
                         }
                     }
+                } else if (src.media instanceof TLRPC.TL_messageMediaDocument && src.media.document != null) {
+                    TLRPC.Document doc = src.media.document;
+                    if (MessageObject.isStickerDocument(doc) || MessageObject.isGifDocument(doc)) {
+                        SerializedData sd = null;
+                        try {
+                            sd = new SerializedData();
+                            doc.serializeToStream(sd);
+                            byte[] blob = sd.toByteArray();
+                            if (blob != null && blob.length > 0) {
+                                fm.mediaType = MessageObject.isStickerDocument(doc)
+                                        ? ColgramFakeChatStore.MEDIA_STICKER
+                                        : ColgramFakeChatStore.MEDIA_GIF;
+                                fm.tlDocBlob = blob;
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            if (sd != null) {
+                                try { sd.cleanup(); } catch (Throwable ignored) {}
+                            }
+                        }
+                    } else if (MessageObject.isVoiceMessage(src)) {
+                        File cached = resolveCachedOrAttachFile(fl, src);
+                        String copied = (cached != null && cached.isFile())
+                                ? ColgramFakeChatStore.copyFileToThreadMedia(ctx, threadId, cached, "imp_voice")
+                                : "";
+                        int dur = 5;
+                        byte[] wf = null;
+                        if (doc.attributes != null) {
+                            for (int a = 0; a < doc.attributes.size(); a++) {
+                                TLRPC.DocumentAttribute da = doc.attributes.get(a);
+                                if (da instanceof TLRPC.TL_documentAttributeAudio) {
+                                    dur = Math.max(1, (int) Math.round(da.duration));
+                                    wf = da.waveform;
+                                    break;
+                                }
+                            }
+                        }
+                        fm.mediaType = ColgramFakeChatStore.MEDIA_VOICE;
+                        fm.mediaPath = copied;
+                        fm.mediaDuration = dur;
+                        fm.mediaSize = !TextUtils.isEmpty(copied) ? (int) Math.min(Integer.MAX_VALUE, new File(copied).length()) : 0;
+                        fm.setWaveformBytes(wf != null && wf.length > 0
+                                ? wf : ColgramFakeChatStore.generateSyntheticWaveform(dur, src.id));
+                    } else if (MessageObject.isVideoDocument(doc) || MessageObject.isRoundVideoDocument(doc)) {
+                        boolean isRoundVideo = MessageObject.isRoundVideoDocument(doc);
+                        File cached = resolveCachedOrAttachFile(fl, src);
+                        if (cached != null && cached.isFile()) {
+                            String copied = ColgramFakeChatStore.copyFileToThreadMedia(ctx, threadId, cached, "imp_video");
+                            if (!TextUtils.isEmpty(copied)) {
+                                fm.mediaType = ColgramFakeChatStore.MEDIA_VIDEO;
+                                fm.mediaPath = copied;
+                                fm.thumbPath = "";
+                                fm.mediaW = isRoundVideo ? 400 : 720;
+                                fm.mediaH = isRoundVideo ? 400 : 1280;
+                                fm.mediaDuration = 5;
+                                if (doc.attributes != null) {
+                                    for (int a = 0; a < doc.attributes.size(); a++) {
+                                        TLRPC.DocumentAttribute da = doc.attributes.get(a);
+                                        if (da instanceof TLRPC.TL_documentAttributeVideo) {
+                                            fm.mediaW = Math.max(160, da.w);
+                                            fm.mediaH = Math.max(160, da.h);
+                                            fm.mediaDuration = Math.max(1, (int) Math.round(da.duration));
+                                            if (da.round_message) {
+                                                isRoundVideo = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (isRoundVideo) {
+                                    Map<String, String> meta = fm.getServiceMeta();
+                                    meta.put("round", "1");
+                                    fm.setServiceMeta(meta);
+                                }
+                                MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                                try {
+                                    mmr.setDataSource(copied);
+                                    Bitmap frame = mmr.getFrameAtTime(0);
+                                    if (frame != null) {
+                                        File dir = ColgramFakeChatStore.getThreadMediaDir(ctx, threadId);
+                                        if (dir != null) {
+                                            File tf = new File(dir, "imp_vthumb_" + System.currentTimeMillis() + "_" + i + ".jpg");
+                                            try (FileOutputStream fos = new FileOutputStream(tf)) {
+                                                frame.compress(Bitmap.CompressFormat.JPEG, 85, fos);
+                                                fm.thumbPath = tf.getAbsolutePath();
+                                            }
+                                        }
+                                        frame.recycle();
+                                    }
+                                } catch (Throwable ignored) {
+                                } finally {
+                                    try { mmr.release(); } catch (Throwable ignored) {}
+                                }
+                                fm.mediaSize = (int) Math.min(Integer.MAX_VALUE, new File(copied).length());
+                            }
+                        }
+                    }
                 }
-            }
 
-            if (TextUtils.isEmpty(fm.text) && TextUtils.isEmpty(fm.mediaType)) {
-                continue;
+                if (TextUtils.isEmpty(fm.text) && TextUtils.isEmpty(fm.mediaType)) {
+                    continue;
+                }
+                int replyMid = (src.reply_to != null && src.reply_to.reply_to_msg_id > 0)
+                        ? src.reply_to.reply_to_msg_id : 0;
+                converted.add(fm);
+                origIds.add(src.id);
+                origReplyIds.add(replyMid);
+            } catch (Throwable err) {
+                FileLog.e(err);
             }
-            int replyMid = (src.reply_to != null && src.reply_to.reply_to_msg_id > 0)
-                    ? src.reply_to.reply_to_msg_id : 0;
-            converted.add(fm);
-            origIds.add(src.id);
-            origReplyIds.add(replyMid);
         }
         int[] origIdsArr = new int[origIds.size()];
         int[] origReplyArr = new int[origReplyIds.size()];

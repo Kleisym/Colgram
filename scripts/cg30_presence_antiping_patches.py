@@ -974,10 +974,28 @@ def _patch_stories_controller(repo_path: str, patch_file_eol=None) -> None:
     if not os.path.isfile(sc_path):
         return
 
-    # 4a. Record story publish timestamps in processUpdate(TL_updateStory)
+    # 4a. Record story publish timestamps in processUpdate(TL_updateStory) (CG33: recursion-safe colgramPeekCurrentTime)
     _patch_eol_variants(
         sc_path,
         [
+            (
+                "        if (dialogId > 0) {\n"
+                "            user = MessagesController.getInstance(currentAccount).getUser(dialogId);\n"
+                "            if (dialogId != org.telegram.messenger.UserConfig.getInstance(currentAccount).getClientUserId()\n"
+                "                    && updateStory.story instanceof TL_stories.TL_storyItem\n"
+                "                    && !updateStory.story.out && updateStory.story.date > 0\n"
+                "                    && (user == null || (!user.bot && !user.support && !user.self))) {\n"
+                "                int colgramStoryNow = org.telegram.tgnet.ConnectionsManager.getInstance(currentAccount).getCurrentTime();\n"
+                "                if (colgramStoryNow <= 0) colgramStoryNow = (int) (System.currentTimeMillis() / 1000L);\n"
+                "                org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
+                "                        org.telegram.messenger.ApplicationLoader.applicationContext,\n"
+                "                        dialogId, updateStory.story.date, colgramStoryNow);\n"
+                "            }\n"
+                "            if (user != null && (isContactOrService(user) || user.self)) {\n"
+                "                storiesStorage.processUpdate(updateStory);\n"
+                "            }\n"
+                "        } else {"
+            ),
             (
                 "        if (dialogId > 0) {\n"
                 "            user = MessagesController.getInstance(currentAccount).getUser(dialogId);\n"
@@ -994,8 +1012,7 @@ def _patch_stories_controller(repo_path: str, patch_file_eol=None) -> None:
             "                    && updateStory.story instanceof TL_stories.TL_storyItem\n"
             "                    && !updateStory.story.out && updateStory.story.date > 0\n"
             "                    && (user == null || (!user.bot && !user.support && !user.self))) {\n"
-            "                int colgramStoryNow = org.telegram.tgnet.ConnectionsManager.getInstance(currentAccount).getCurrentTime();\n"
-            "                if (colgramStoryNow <= 0) colgramStoryNow = (int) (System.currentTimeMillis() / 1000L);\n"
+            "                int colgramStoryNow = org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);\n"
             "                org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
             "                        org.telegram.messenger.ApplicationLoader.applicationContext,\n"
             "                        dialogId, updateStory.story.date, colgramStoryNow);\n"
@@ -1005,15 +1022,32 @@ def _patch_stories_controller(repo_path: str, patch_file_eol=None) -> None:
             "            }\n"
             "        } else {"
         ),
-        "StoriesController.processUpdate record observed story publish timestamp (CG30)",
+        "StoriesController.processUpdate record observed story publish timestamp via colgramPeekCurrentTime (CG33)",
         patch_file_eol=patch_file_eol,
-        marker="int colgramStoryNow = org.telegram.tgnet.ConnectionsManager.getInstance(currentAccount).getCurrentTime();",
+        marker="int colgramStoryNow = org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);",
     )
 
-    # 4b. Record story viewer timestamps in applyStoryViewsBlocked(StoryViewsList)
+    # 4b. Record story viewer timestamps in applyStoryViewsBlocked(StoryViewsList) (CG33: recursion-safe colgramPeekCurrentTime)
     _patch_eol_variants(
         sc_path,
         [
+            (
+                "        long colgramSelfId = org.telegram.messenger.UserConfig.getInstance(currentAccount).getClientUserId();\n"
+                "        int colgramViewNow = org.telegram.tgnet.ConnectionsManager.getInstance(currentAccount).getCurrentTime();\n"
+                "        if (colgramViewNow <= 0) colgramViewNow = (int) (System.currentTimeMillis() / 1000L);\n"
+                "        for (int i = 0; i < res.views.size(); ++i) {\n"
+                "            TL_stories.StoryView view = res.views.get(i);\n"
+                "            if (view == null) continue;\n"
+                "            if (view.user_id > 0L && view.user_id != colgramSelfId && view.date > 0) {\n"
+                "                org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
+                "                        org.telegram.messenger.ApplicationLoader.applicationContext,\n"
+                "                        view.user_id, view.date, colgramViewNow);\n"
+                "            }\n"
+                "            if (blockedOverride.containsKey(view.user_id)) {\n"
+                "                blockedOverride.put(view.user_id, view.blocked_my_stories_from);\n"
+                "            }\n"
+                "        }"
+            ),
             (
                 "        for (int i = 0; i < res.views.size(); ++i) {\n"
                 "            TL_stories.StoryView view = res.views.get(i);\n"
@@ -1025,8 +1059,7 @@ def _patch_stories_controller(repo_path: str, patch_file_eol=None) -> None:
         ],
         (
             "        long colgramSelfId = org.telegram.messenger.UserConfig.getInstance(currentAccount).getClientUserId();\n"
-            "        int colgramViewNow = org.telegram.tgnet.ConnectionsManager.getInstance(currentAccount).getCurrentTime();\n"
-            "        if (colgramViewNow <= 0) colgramViewNow = (int) (System.currentTimeMillis() / 1000L);\n"
+            "        int colgramViewNow = org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);\n"
             "        for (int i = 0; i < res.views.size(); ++i) {\n"
             "            TL_stories.StoryView view = res.views.get(i);\n"
             "            if (view == null) continue;\n"
@@ -1040,9 +1073,9 @@ def _patch_stories_controller(repo_path: str, patch_file_eol=None) -> None:
             "            }\n"
             "        }"
         ),
-        "StoriesController.applyStoryViewsBlocked record observed story viewer timestamps (CG30)",
+        "StoriesController.applyStoryViewsBlocked record observed story viewer timestamps via colgramPeekCurrentTime (CG33)",
         patch_file_eol=patch_file_eol,
-        marker="int colgramViewNow = org.telegram.tgnet.ConnectionsManager.getInstance(currentAccount).getCurrentTime();",
+        marker="int colgramViewNow = org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);",
     )
 
 

@@ -54,6 +54,8 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private long generation = -1L;
     private volatile boolean tunEstablished;
     private volatile boolean tunHasIpv6;
+    private static volatile java.lang.reflect.Method dohSetPhysicalIpv6Method;
+    private static volatile boolean dohSetPhysicalIpv6LookedUp;
     private final java.util.concurrent.atomic.AtomicBoolean systemDpiTransitionEnded =
             new java.util.concurrent.atomic.AtomicBoolean(true);
     private volatile boolean physicalNetworkObserved;
@@ -168,8 +170,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     public static synchronized void stop(Context context) {
+        final boolean wasSystemDpi = "colgram-system-dpi".equals(controlProfile);
         ++controlGeneration;
         controlState = "stopping";
+        if (wasSystemDpi) {
+            persistSystemDpiEnabledViaCore(context, false);
+        }
         if (pendingAppProfile != null) {
             pendingAppProfile.close();
             pendingAppProfile = null;
@@ -296,6 +302,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             pendingAppProfile = null;
         }
         if (leavingSystemDpi) {
+            persistSystemDpiEnabledViaCore(this, false);
             try {
                 Class.forName("org.colgram.core.ColgramDpiBypass")
                         .getMethod("setActiveSystemDpiVpn", android.net.VpnService.class)
@@ -420,6 +427,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             publishState("running");
             persistLastProfile(profilePath, true);
             if ("colgram-system-dpi".equals(profilePath)) {
+                persistSystemDpiEnabledViaCore(this, true);
                 notifySystemDpiTransitionViaCore(true);
             }
         } catch (Throwable t) {
@@ -487,7 +495,21 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         // anyway, because the flag is set by the caller. Measured on the device against the real
         // engine, on every single start.
         tunEstablished = false;
+        Boolean initialPhysV6 = probePhysicalIpv6ViaActiveNetwork(null, null);
+        if (initialPhysV6 != null) {
+            syncPhysicalIpv6ToDohResolver(initialPhysV6);
+        }
         String config = appProfile == null ? readProfile(profilePath) : appProfile.json;
+        if (appProfile != null && "colgram-system-dpi".equals(profilePath) && initialPhysV6 != null) {
+            try {
+                String refreshed = (String) Class.forName("org.colgram.core.ColgramDpiBypass")
+                        .getMethod("currentSystemDpiConfig", boolean.class)
+                        .invoke(null, initialPhysV6.booleanValue());
+                if (refreshed != null && !refreshed.isEmpty()) {
+                    config = refreshed;
+                }
+            } catch (Throwable ignored) {}
+        }
         if (appProfile == null) {
             // Reflection avoids reversing the core -> VPN module dependency.
             Class<?> base = Class.forName("org.colgram.core.ColgramLocalBaseUplink");
@@ -608,6 +630,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             wasSystemDpi = tunEstablished && "colgram-system-dpi".equals(profilePath);
             tunEstablished = false;
             tunHasIpv6 = false;
+            syncPhysicalIpv6ToDohResolver(null);
             cancelPendingIpv6SyncLocked();
             physicalNetworkObserved = false;
             lastPhysicalNetworkHandle = -1L;
@@ -669,9 +692,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     .invoke(null, (android.net.VpnService) null);
         } catch (Throwable ignored) {}
         invalidateSystemVpnCachesViaCore();
-        if ("colgram-system-dpi".equals(profilePath)
-                && systemDpiTransitionEnded.compareAndSet(false, true)) {
-            notifySystemDpiTransitionViaCore(false);
+        if ("colgram-system-dpi".equals(profilePath)) {
+            persistSystemDpiEnabledViaCore(this, false);
+            if (systemDpiTransitionEnded.compareAndSet(false, true)) {
+                notifySystemDpiTransitionViaCore(false);
+            }
         }
         // The user revoked consent in system settings. Leaving a tunnel running after that would
         // be routing traffic the user has just said no to.
@@ -706,9 +731,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
             if (cm == null) return false;
             android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(physical);
+            // Match ColgramProxyManager metered Wi-Fi hotspot classification so VPN and proxy state never ping-pong.
             return caps != null
-                    && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
-                    && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                    && (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                            || (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                                    && !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)));
         } catch (Throwable ignored) {
             return false;
         }
@@ -725,6 +752,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             return;
         }
         boolean hasNetwork = physical != null;
+        if (hasNetwork) {
+            Boolean physV6 = probePhysicalIpv6ViaActiveNetwork(null, physical);
+            if (physV6 != null) {
+                syncPhysicalIpv6ToDohResolver(physV6);
+            }
+        }
         long handle = hasNetwork ? networkHandleOf(physical) : -1L;
         boolean cellular = hasNetwork && isPhysicalNetworkCellular(physical);
         if (!physicalNetworkObserved) {
@@ -761,9 +794,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             vpnExecutor.execute(() -> {
                 if (server == null || !ownsControl() || !"colgram-system-dpi".equals(profilePath)) return;
                 try {
-                    final boolean hasIpv6 = (Boolean) Class.forName("org.colgram.core.ColgramDohResolver")
-                            .getMethod("hasGlobalRoutableIpv6")
-                            .invoke(null);
+                    Boolean activeV6 = probePhysicalIpv6ViaActiveNetwork(null, null);
+                    if (activeV6 == null) {
+                        return;
+                    }
+                    syncPhysicalIpv6ToDohResolver(activeV6);
+                    final boolean hasIpv6 = activeV6.booleanValue();
                     if (hasIpv6 == tunHasIpv6) {
                         synchronized (resourceLock) {
                             cancelPendingIpv6SyncLocked();
@@ -808,9 +844,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             return;
         }
         try {
-            boolean stableIpv6 = (Boolean) Class.forName("org.colgram.core.ColgramDohResolver")
-                    .getMethod("hasGlobalRoutableIpv6")
-                    .invoke(null);
+            // Re-verify reachability on the active physical network only so spurious RA flaps
+            // or standby interface churn never tear down colgram0 via startOrReloadService.
+            Boolean actualPhysicalV6 = probePhysicalIpv6ViaActiveNetwork(null, null);
+            if (actualPhysicalV6 == null) {
+                return;
+            }
+            syncPhysicalIpv6ToDohResolver(actualPhysicalV6);
+            boolean stableIpv6 = actualPhysicalV6.booleanValue();
             if (stableIpv6 != expectedIpv6 || stableIpv6 == tunHasIpv6) {
                 return;
             }
@@ -827,6 +868,84 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         } catch (Throwable t) {
             Log.w(TAG, "system-dpi IPv6 reload failed: " + t.getClass().getSimpleName());
         }
+    }
+
+    private static void persistSystemDpiEnabledViaCore(Context context, boolean enabled) {
+        if (context == null) return;
+        try {
+            Context app = context.getApplicationContext();
+            Class<?> cfg = Class.forName("org.colgram.core.ColgramConfig");
+            cfg.getMethod("init", Context.class).invoke(null, app != null ? app : context);
+            cfg.getMethod("setSystemDpiVpnEnabled", boolean.class).invoke(null, enabled);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void syncPhysicalIpv6ToDohResolver(Boolean hasGlobalV6) {
+        try {
+            if (!dohSetPhysicalIpv6LookedUp) {
+                dohSetPhysicalIpv6LookedUp = true;
+                Class<?> doh = Class.forName("org.colgram.core.ColgramDohResolver");
+                dohSetPhysicalIpv6Method = doh.getMethod("setActivePhysicalNetworkIpv6", Boolean.class);
+            }
+            if (dohSetPhysicalIpv6Method != null) {
+                dohSetPhysicalIpv6Method.invoke(null, hasGlobalV6);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private Boolean probePhysicalIpv6ViaActiveNetwork(android.net.ConnectivityManager cm,
+                                                     android.net.Network physical) {
+        if (cm == null) cm = getSystemService(android.net.ConnectivityManager.class);
+        android.net.Network target = physical != null ? physical
+                : (platform != null ? platform.currentPhysicalNetwork() : null);
+        if (target == null && cm != null) target = findBestPhysicalNetwork(cm);
+        if (cm == null || target == null) return null;
+        try {
+            android.net.LinkProperties lp = cm.getLinkProperties(target);
+            return Boolean.valueOf(hasGlobalRoutableIpv6(lp));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean hasGlobalRoutableIpv6(android.net.LinkProperties lp) {
+        if (lp == null) return false;
+        boolean hasGlobalAddr = false;
+        java.util.List<android.net.LinkAddress> linkAddresses = lp.getLinkAddresses();
+        if (linkAddresses != null) {
+            for (android.net.LinkAddress la : linkAddresses) {
+                java.net.InetAddress addr = la != null ? la.getAddress() : null;
+                if (addr instanceof java.net.Inet6Address && isGlobalUnicastIpv6(addr)) {
+                    hasGlobalAddr = true;
+                    break;
+                }
+            }
+        }
+        if (!hasGlobalAddr) return false;
+        java.util.List<android.net.RouteInfo> routes = lp.getRoutes();
+        if (routes != null) {
+            for (android.net.RouteInfo route : routes) {
+                if (route == null) continue;
+                android.net.IpPrefix dst = route.getDestination();
+                java.net.InetAddress dstAddr = dst != null ? dst.getAddress() : null;
+                if (dstAddr instanceof java.net.Inet6Address
+                        && (route.isDefaultRoute() || dst.getPrefixLength() == 0)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isGlobalUnicastIpv6(java.net.InetAddress addr) {
+        if (!(addr instanceof java.net.Inet6Address)) return false;
+        if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
+            return false;
+        }
+        byte[] raw = addr.getAddress();
+        if (raw == null || raw.length != 16) return false;
+        return (raw[0] & 0xE0) == 0x20;
     }
 
     private static void invalidateSystemVpnCachesViaCore() {
@@ -861,7 +980,46 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 return active;
             }
         }
-        return null;
+        try {
+            android.net.Network[] all = cm.getAllNetworks();
+            if (all == null) return null;
+            android.net.Network best = null;
+            int bestScore = Integer.MIN_VALUE;
+            for (android.net.Network net : all) {
+                if (net == null) continue;
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps == null
+                        || !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        || !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                android.net.LinkProperties lp = cm.getLinkProperties(net);
+                boolean nonCaptive = !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+                boolean hasUsableLink = lp != null
+                        && lp.getLinkAddresses() != null && !lp.getLinkAddresses().isEmpty()
+                        && lp.getRoutes() != null && !lp.getRoutes().isEmpty();
+                int score = 0;
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                    score += (nonCaptive && hasUsableLink) ? 2000 : 300;
+                } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    score += (nonCaptive && hasUsableLink) ? 1800 : 200;
+                } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    score += 100;
+                } else {
+                    score += 50;
+                }
+                if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    score += 400;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = net;
+                }
+            }
+            return best;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static boolean isPhysicalNetworkMetered(android.net.ConnectivityManager cm,
@@ -895,9 +1053,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
         android.net.Network physical = platform != null ? platform.currentPhysicalNetwork() : null;
         if (physical == null && cm != null) physical = findBestPhysicalNetwork(cm);
+        Boolean physicalIpv6 = probePhysicalIpv6ViaActiveNetwork(cm, physical);
+        if (physicalIpv6 != null) {
+            syncPhysicalIpv6ToDohResolver(physicalIpv6);
+        }
         Builder builder = new Builder();
         builder.setSession(systemDpi ? "Colgram · Локальный обход" : (appOnly ? "Colgram · звонки" : "Colgram"));
-        int mtu = options.getMTU() > 0 ? options.getMTU() : (systemDpi ? 1280 : 9000);
+        int mtu = options.getMTU() > 0 ? options.getMTU() : 1280;
         builder.setMtu(mtu);
         builder.setBlocking(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

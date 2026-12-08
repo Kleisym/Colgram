@@ -74,8 +74,9 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         dpi = read_text(CORE / "ColgramDpiBypass.java")
         self.assertIn("MAX_WORKER_POOL_THREADS = 96", dpi)
         self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 48", dpi)
-        self.assertIn("MAX_DIAL_RACE_THREADS = 48", dpi)
-        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 192", dpi)
+        self.assertIn("MAX_DIAL_RACE_THREADS = 96", dpi)
+        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 512", dpi)
+        self.assertIn("MAX_L3_PROBE_THREADS = 12", dpi)
         self.assertIn("MAX_ACTIVE_SESSIONS = 160", dpi)
         self.assertIn("handshakePool", dpi)
         self.assertIn("dialRacePool", dpi)
@@ -160,7 +161,8 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         dial_fresh = extract_method(ws, "private static WsSession dialFreshInternal(")
         self.assertIn("Math.min(4, fastCands.size())", dial_fresh)
         self.assertIn("buildSecondaryDcRaceModes(preferredFragMode, canNative)", dial_fresh)
-        self.assertIn("buildColdRaceModes(preferredFragMode, canNative)", dial_fresh)
+        self.assertIn("buildColdRaceModes(", dial_fresh)
+        self.assertIn("preferredFragMode, canNative, cellularNetwork, hasPersistedCellHint", dial_fresh)
         self.assertIn("PREWARM_TARGET_DCS = {2, -2, 4, -4, -5};", ws)
         self.assertIn("DNS_REFRESH_POOL", ws)
         self.assertIn("buildUniqueEdgeRacePlan(picked)", ws)
@@ -186,7 +188,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("public static int getLastHandshakeRttMs()", ws)
         self.assertIn("public static int getPrewarmedTotalCount()", ws)
         replenish = extract_method(ws, "private static void replenishPrewarmedAsync(")
-        self.assertIn("!ColgramUiBridge.isAppInForeground()", replenish)
+        self.assertIn("!isForegroundActiveForPrewarm()", replenish)
         self.assertIn("int deficit = Math.min(Math.max(1, maxToSpawn), freeSlots);", replenish)
         self.assertIn(
             "hit.fromPrewarm = true;",
@@ -280,7 +282,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("reapStalledTcpSessions(", extract_method(pm, "public static void onAppForegrounded()"))
 
         act = extract_method(pm, "public static void activateBuiltinProxy(final Context context)")
-        exec_idx = act.index("executor.execute(() -> {")
+        exec_idx = act.index("startupBootstrapExecutor.execute(() -> {")
         pre_exec = act[:exec_idx]
         post_exec = act[exec_idx:]
         self.assertNotIn("registerNetworkCallback(", pre_exec)

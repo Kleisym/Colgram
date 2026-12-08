@@ -648,6 +648,166 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
         marker="gettingDifference = false;\n                colgramGettingDifferenceSinceMs = 0L;\n                colgramGetDifferenceReqId = 0;\n                getConnectionsManager().setIsUpdating(false);",
     )
 
+    # 7. CG33: a 401 (SESSION_REVOKED / AUTH_KEY_UNREGISTERED) on getDifference must not wedge the
+    #    account in an endless "Updating..." loop (bot slots skip onLogout, so tgnet keeps a dead key
+    #    and every retried getDifference hangs until the 35s watchdog re-fires it forever).
+    _eol_replace(
+        mc_path,
+        (
+            "    private volatile long colgramGettingDifferenceSinceMs;\n"
+            "    private volatile int colgramGetDifferenceReqId;"
+        ),
+        (
+            "    private volatile long colgramGettingDifferenceSinceMs;\n"
+            "    private volatile int colgramGetDifferenceReqId;\n"
+            "    private volatile long colgramDiffAuthRevokedAtMs;\n"
+            "    private volatile int colgramConsecutiveDiffStalls;"
+        ),
+        "MessagesController add colgramDiffAuthRevokedAtMs & colgramConsecutiveDiffStalls fields (CG33)",
+        eol_patch_fn=eol_patch_fn,
+        marker="private volatile int colgramConsecutiveDiffStalls;",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "        if (!slice && gettingDifference) {\n"
+            "            return;\n"
+            "        }\n"
+            "        gettingDifference = true;\n"
+            "        colgramGettingDifferenceSinceMs = SystemClock.elapsedRealtime();"
+        ),
+        (
+            "        if (!slice && gettingDifference) {\n"
+            "            return;\n"
+            "        }\n"
+            "        if (colgramDiffAuthRevokedAtMs > 0L) {\n"
+            "            if (SystemClock.elapsedRealtime() - colgramDiffAuthRevokedAtMs < 300_000L) {\n"
+            "                getConnectionsManager().setIsUpdating(false);\n"
+            "                return;\n"
+            "            }\n"
+            "            colgramDiffAuthRevokedAtMs = 0L;\n"
+            "        }\n"
+            "        gettingDifference = true;\n"
+            "        colgramGettingDifferenceSinceMs = SystemClock.elapsedRealtime();"
+        ),
+        "MessagesController.getDifference pause retries 5m after 401 auth revocation (CG33)",
+        eol_patch_fn=eol_patch_fn,
+        marker="if (colgramDiffAuthRevokedAtMs > 0L) {",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "            } else {\n"
+            "                gettingDifference = false;\n"
+            "                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                colgramGetDifferenceReqId = 0;\n"
+            "                getConnectionsManager().setIsUpdating(false);\n"
+            "                FileLog.d(\"received: isUpdating = false\");\n"
+            "            }"
+        ),
+        (
+            "            } else {\n"
+            "                if (error != null && error.code == 401) {\n"
+            "                    colgramDiffAuthRevokedAtMs = SystemClock.elapsedRealtime();\n"
+            "                    FileLog.w(\"colgram: getDifference 401 \" + error.text + \" slot=\" + currentAccount\n"
+            "                            + \"; pausing getDifference retries for 5m\");\n"
+            "                }\n"
+            "                gettingDifference = false;\n"
+            "                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                colgramGetDifferenceReqId = 0;\n"
+            "                getConnectionsManager().setIsUpdating(false);\n"
+            "                FileLog.d(\"received: isUpdating = false\");\n"
+            "            }"
+        ),
+        "MessagesController.getDifference record 401 auth revocation on RPC error (CG33)",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramDiffAuthRevokedAtMs = SystemClock.elapsedRealtime();",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "            colgramGettingDifferenceSinceMs = 0L;\n"
+            "            colgramGetDifferenceReqId = 0;\n"
+            "            colgramResetDialogsGen++;"
+        ),
+        (
+            "            colgramGettingDifferenceSinceMs = 0L;\n"
+            "            colgramGetDifferenceReqId = 0;\n"
+            "            colgramDiffAuthRevokedAtMs = 0L;\n"
+            "            colgramConsecutiveDiffStalls = 0;\n"
+            "            colgramResetDialogsGen++;"
+        ),
+        "MessagesController.cleanup clear colgramDiffAuthRevokedAtMs & stall counter (CG33)",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramConsecutiveDiffStalls = 0;\n            colgramResetDialogsGen++;",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "                            if (res instanceof TLRPC.TL_updates_difference) {\n"
+            "                                gettingDifference = false;\n"
+            "                                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                                colgramGetDifferenceReqId = 0;"
+        ),
+        (
+            "                            if (res instanceof TLRPC.TL_updates_difference) {\n"
+            "                                gettingDifference = false;\n"
+            "                                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                                colgramGetDifferenceReqId = 0;\n"
+            "                                colgramConsecutiveDiffStalls = 0;"
+        ),
+        "MessagesController.getDifference reset stall counter on TL_updates_difference (CG33)",
+        eol_patch_fn=eol_patch_fn,
+        marker="if (res instanceof TLRPC.TL_updates_difference) {\n                                gettingDifference = false;\n                                colgramGettingDifferenceSinceMs = 0L;\n                                colgramGetDifferenceReqId = 0;\n                                colgramConsecutiveDiffStalls = 0;",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            "                            } else if (res instanceof TLRPC.TL_updates_differenceEmpty) {\n"
+            "                                gettingDifference = false;\n"
+            "                                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                                colgramGetDifferenceReqId = 0;"
+        ),
+        (
+            "                            } else if (res instanceof TLRPC.TL_updates_differenceEmpty) {\n"
+            "                                gettingDifference = false;\n"
+            "                                colgramGettingDifferenceSinceMs = 0L;\n"
+            "                                colgramGetDifferenceReqId = 0;\n"
+            "                                colgramConsecutiveDiffStalls = 0;"
+        ),
+        "MessagesController.getDifference reset stall counter on TL_updates_differenceEmpty (CG33)",
+        eol_patch_fn=eol_patch_fn,
+        marker="} else if (res instanceof TLRPC.TL_updates_differenceEmpty) {\n                                gettingDifference = false;\n                                colgramGettingDifferenceSinceMs = 0L;\n                                colgramGetDifferenceReqId = 0;\n                                colgramConsecutiveDiffStalls = 0;",
+    )
+
+    _eol_replace(
+        mc_path,
+        (
+            '                FileLog.w("colgram: recovered stalled getDifference (>35s in Updating)");\n'
+            "                Utilities.stageQueue.postRunnable(this::getDifference, 600);"
+        ),
+        (
+            '                FileLog.w("colgram: recovered stalled getDifference (>35s in Updating)");\n'
+            "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
+            "                boolean colgramIsBot = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;\n"
+            "                if (colgramIsBot || colgramStalls >= 3) {\n"
+            "                    colgramDiffAuthRevokedAtMs = colgramWatchNow;\n"
+            '                    FileLog.w("colgram: pausing getDifference retries for 5m after " + colgramStalls\n'
+            '                            + " stalls (bot=" + colgramIsBot + ", slot=" + currentAccount + ")");\n'
+            "                } else {\n"
+            "                    Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
+            "                }"
+        ),
+        "MessagesController.updateTimerProc pause repeated getDifference stalls on revoked/bot slots (CG33)",
+        eol_patch_fn=eol_patch_fn,
+        marker="int colgramStalls = ++colgramConsecutiveDiffStalls;",
+    )
+
 
 def _patch_proxy_list_activity(repo_path: str, eol_patch_fn=None) -> None:
     pl_path = os.path.join(

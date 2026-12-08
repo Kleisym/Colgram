@@ -48,6 +48,20 @@ def _patch_upgrade(path: str, pristine_anchor: str, old_anchor: str, replacement
     eol_patch_fn(path, pristine_anchor, replacement, label)
 
 
+def _patch_variants(path: str, anchors: list, replacement: str, label: str, eol_patch_fn, marker: str = "") -> None:
+    if not os.path.isfile(path):
+        eol_patch_fn(path, anchors[-1], replacement, label)
+        return
+    norm = _read_norm(path)
+    if (marker and marker in norm) or replacement in norm:
+        return
+    for anchor in anchors:
+        if anchor and anchor in norm:
+            eol_patch_fn(path, anchor, replacement, label)
+            return
+    eol_patch_fn(path, anchors[-1], replacement, label)
+
+
 # ---------------------------------------------------------------------------
 # 1. ProfileGiftsView.java
 # ---------------------------------------------------------------------------
@@ -371,13 +385,26 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="createOfflineGiftDrawableBySlug(currentAccount, g.slug",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "            if (newGift == null) {\n"
-        "                g.emojiDrawable.removeView(this);\n"
-        "                g.emojiDrawable = null;\n"
-        "                g.gradient = null;\n"
-        "            }",
+        [
+            "            if (newGift == null) {\n"
+            "                if (g.emojiDrawable != null) {\n"
+            "                    g.emojiDrawable.removeView(this);\n"
+            "                    g.emojiDrawable = null;\n"
+            "                }\n"
+            "                if (g.colgramOfflineDrawable != null) {\n"
+            "                    g.colgramOfflineDrawable.stop();\n"
+            "                    g.colgramOfflineDrawable = null;\n"
+            "                }\n"
+            "                g.gradient = null;\n"
+            "            }",
+            "            if (newGift == null) {\n"
+            "                g.emojiDrawable.removeView(this);\n"
+            "                g.emojiDrawable = null;\n"
+            "                g.gradient = null;\n"
+            "            }",
+        ],
         "            if (newGift == null) {\n"
         "                if (g.emojiDrawable != null) {\n"
         "                    g.emojiDrawable.removeView(this);\n"
@@ -385,13 +412,15 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         "                }\n"
         "                if (g.colgramOfflineDrawable != null) {\n"
         "                    g.colgramOfflineDrawable.stop();\n"
+        "                    g.colgramOfflineDrawable.setCallback(null);\n"
+        "                    g.colgramOfflineDrawable.recycle(false);\n"
         "                    g.colgramOfflineDrawable = null;\n"
         "                }\n"
         "                g.gradient = null;\n"
         "            }",
-        "ProfileGiftsView cleanup null-safe emojiDrawable + offline RLottie",
+        "ProfileGiftsView cleanup null-safe emojiDrawable + recycle offline RLottie",
         eol_patch_fn,
-        marker="if (g.colgramOfflineDrawable != null) {\n                    g.colgramOfflineDrawable.stop();",
+        marker="g.colgramOfflineDrawable.setCallback(null);\n                    g.colgramOfflineDrawable.recycle(false);",
     )
 
     # 1d. Orbital slots 6..11 in dispatchDraw
@@ -540,13 +569,96 @@ def _patch_stars_controller(repo_path: str, eol_patch_fn) -> None:
         marker="if (!isCollection && craftingGiftId == 0) {\n                    int colgramServerCount",
     )
 
-    # 2c. Filter local gifts out of togglePinned / sendPinnedOrder RPCs and persist locally
-    _patch_once(
+    # 2c. Filter local gifts out of togglePinned / sendPinnedOrder RPCs, exclude local pins from real pin limit, and filter collection add/remove RPCs
+    _patch_variants(
         path,
-        "        public boolean togglePinned(TL_stars.SavedStarGift gift, boolean pin, boolean fixLimit) {\n"
-        "            if (gift == null) {\n"
-        "                return false;\n"
-        "            }",
+        [
+            "        public boolean togglePinned(TL_stars.SavedStarGift gift, boolean pin, boolean fixLimit) {\n"
+            "            if (gift == null) {\n"
+            "                return false;\n"
+            "            }\n"
+            "            if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift)) {\n"
+            "                long localId = org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(gift);\n"
+            "                if (localId > 0L) {\n"
+            "                    org.colgram.core.ColgramLocalProfileStore.setPinned(currentAccount, localId, pin);\n"
+            "                }\n"
+            "                gift.pinned_to_top = pin;\n"
+            "                org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                return false;\n"
+            "            }\n"
+            "            boolean hitLimit = false;\n"
+            "            final ArrayList<TL_stars.SavedStarGift> pinned = getPinned();\n"
+            "            if (pinned.contains(gift)) {\n"
+            "                if (pin) {\n"
+            "                    return false;\n"
+            "                }\n"
+            "                pinned.remove(gift);\n"
+            "            } else {\n"
+            "                if (!pin) {\n"
+            "                    return false;\n"
+            "                }\n"
+            "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+            "                    if (fixLimit) {\n"
+            "                        hitLimit = true;\n"
+            "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+            "                            TL_stars.SavedStarGift pinnedGift = pinned.remove(pinned.size() - 1);\n"
+            "                            pinnedGift.pinned_to_top = false;\n"
+            "                        }\n"
+            "                    } else {\n"
+            "                        return true;\n"
+            "                    }\n"
+            "                }\n"
+            "                pinned.add(gift);\n"
+            "            }\n"
+            "            gift.pinned_to_top = pin;\n"
+            "            gifts.removeAll(pinned);\n"
+            "            if (sort_by_date && !isCollection) {\n"
+            "                Collections.sort(gifts, (a, b) -> b.date - a.date);\n"
+            "            }\n"
+            "            gifts.addAll(0, pinned);\n"
+            "            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.starUserGiftsLoaded, dialogId, GiftsList.this);\n"
+            "            sendPinnedOrder();\n"
+            "            return hitLimit;\n"
+            "        }",
+            "        public boolean togglePinned(TL_stars.SavedStarGift gift, boolean pin, boolean fixLimit) {\n"
+            "            if (gift == null) {\n"
+            "                return false;\n"
+            "            }\n"
+            "            boolean hitLimit = false;\n"
+            "            final ArrayList<TL_stars.SavedStarGift> pinned = getPinned();\n"
+            "            if (pinned.contains(gift)) {\n"
+            "                if (pin) {\n"
+            "                    return false;\n"
+            "                }\n"
+            "                pinned.remove(gift);\n"
+            "            } else {\n"
+            "                if (!pin) {\n"
+            "                    return false;\n"
+            "                }\n"
+            "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+            "                    if (fixLimit) {\n"
+            "                        hitLimit = true;\n"
+            "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+            "                            TL_stars.SavedStarGift pinnedGift = pinned.remove(pinned.size() - 1);\n"
+            "                            pinnedGift.pinned_to_top = false;\n"
+            "                        }\n"
+            "                    } else {\n"
+            "                        return true;\n"
+            "                    }\n"
+            "                }\n"
+            "                pinned.add(gift);\n"
+            "            }\n"
+            "            gift.pinned_to_top = pin;\n"
+            "            gifts.removeAll(pinned);\n"
+            "            if (sort_by_date && !isCollection) {\n"
+            "                Collections.sort(gifts, (a, b) -> b.date - a.date);\n"
+            "            }\n"
+            "            gifts.addAll(0, pinned);\n"
+            "            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.starUserGiftsLoaded, dialogId, GiftsList.this);\n"
+            "            sendPinnedOrder();\n"
+            "            return hitLimit;\n"
+            "        }",
+        ],
         "        public boolean togglePinned(TL_stars.SavedStarGift gift, boolean pin, boolean fixLimit) {\n"
         "            if (gift == null) {\n"
         "                return false;\n"
@@ -559,10 +671,97 @@ def _patch_stars_controller(repo_path: str, eol_patch_fn) -> None:
         "                gift.pinned_to_top = pin;\n"
         "                org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
         "                return false;\n"
-        "            }",
-        "StarsController.GiftsList togglePinned local zero-RPC guard",
+        "            }\n"
+        "            boolean hitLimit = false;\n"
+        "            final ArrayList<TL_stars.SavedStarGift> colgramAllPinned = getPinned();\n"
+        "            final ArrayList<TL_stars.SavedStarGift> pinned = new ArrayList<>(colgramAllPinned.size());\n"
+        "            final ArrayList<TL_stars.SavedStarGift> colgramLocalPinned = new ArrayList<>();\n"
+        "            for (TL_stars.SavedStarGift g : colgramAllPinned) {\n"
+        "                if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g)) {\n"
+        "                    colgramLocalPinned.add(g);\n"
+        "                } else {\n"
+        "                    pinned.add(g);\n"
+        "                }\n"
+        "            }\n"
+        "            if (pinned.contains(gift)) {\n"
+        "                if (pin) {\n"
+        "                    return false;\n"
+        "                }\n"
+        "                pinned.remove(gift);\n"
+        "            } else {\n"
+        "                if (!pin) {\n"
+        "                    return false;\n"
+        "                }\n"
+        "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+        "                    if (fixLimit) {\n"
+        "                        hitLimit = true;\n"
+        "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+        "                            TL_stars.SavedStarGift pinnedGift = pinned.remove(pinned.size() - 1);\n"
+        "                            pinnedGift.pinned_to_top = false;\n"
+        "                        }\n"
+        "                    } else {\n"
+        "                        return true;\n"
+        "                    }\n"
+        "                }\n"
+        "                pinned.add(gift);\n"
+        "            }\n"
+        "            gift.pinned_to_top = pin;\n"
+        "            gifts.removeAll(colgramLocalPinned);\n"
+        "            gifts.removeAll(pinned);\n"
+        "            if (sort_by_date && !isCollection) {\n"
+        "                Collections.sort(gifts, (a, b) -> b.date - a.date);\n"
+        "            }\n"
+        "            gifts.addAll(0, pinned);\n"
+        "            if (!colgramLocalPinned.isEmpty()) {\n"
+        "                gifts.addAll(0, colgramLocalPinned);\n"
+        "            }\n"
+        "            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.starUserGiftsLoaded, dialogId, GiftsList.this);\n"
+        "            sendPinnedOrder();\n"
+        "            return hitLimit;\n"
+        "        }",
+        "StarsController.GiftsList togglePinned local zero-RPC guard + server-only pin limit (CG33)",
         eol_patch_fn,
-        marker="if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift)) {\n                long localId",
+        marker="final ArrayList<TL_stars.SavedStarGift> colgramLocalPinned = new ArrayList<>();",
+    )
+    _patch_once(
+        path,
+        "        public void addGifts(int id, ArrayList<TL_stars.SavedStarGift> gifts, boolean insert) {\n"
+        "            if (gifts.isEmpty()) return;\n"
+        "            final GiftsList list = getListById(id);",
+        "        public void addGifts(int id, ArrayList<TL_stars.SavedStarGift> gifts, boolean insert) {\n"
+        "            if (gifts == null || gifts.isEmpty()) return;\n"
+        "            final ArrayList<TL_stars.SavedStarGift> colgramFilteredAdd = new ArrayList<>(gifts.size());\n"
+        "            for (TL_stars.SavedStarGift colgramG : gifts) {\n"
+        "                if (colgramG != null && !org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(colgramG)) {\n"
+        "                    colgramFilteredAdd.add(colgramG);\n"
+        "                }\n"
+        "            }\n"
+        "            if (colgramFilteredAdd.isEmpty()) return;\n"
+        "            gifts = colgramFilteredAdd;\n"
+        "            final GiftsList list = getListById(id);",
+        "StarsController.GiftsCollections addGifts filter local gifts (zero RPC)",
+        eol_patch_fn,
+        marker="colgramFilteredAdd",
+    )
+    _patch_once(
+        path,
+        "        public void removeGifts(int id, final ArrayList<TL_stars.SavedStarGift> gifts) {\n"
+        "            if (gifts.isEmpty()) return;\n"
+        "            final GiftsList list = getListById(id);",
+        "        public void removeGifts(int id, ArrayList<TL_stars.SavedStarGift> gifts) {\n"
+        "            if (gifts == null || gifts.isEmpty()) return;\n"
+        "            final ArrayList<TL_stars.SavedStarGift> colgramFilteredRemove = new ArrayList<>(gifts.size());\n"
+        "            for (TL_stars.SavedStarGift colgramG : gifts) {\n"
+        "                if (colgramG != null && !org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(colgramG)) {\n"
+        "                    colgramFilteredRemove.add(colgramG);\n"
+        "                }\n"
+        "            }\n"
+        "            if (colgramFilteredRemove.isEmpty()) return;\n"
+        "            gifts = colgramFilteredRemove;\n"
+        "            final GiftsList list = getListById(id);",
+        "StarsController.GiftsCollections removeGifts filter local gifts (zero RPC)",
+        eol_patch_fn,
+        marker="colgramFilteredRemove",
     )
     _patch_once(
         path,
@@ -662,51 +861,107 @@ def _patch_profile_gifts_container(repo_path: str, eol_patch_fn) -> None:
         marker="if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(userGift)) {\n                        long localId",
     )
 
-    # 3b. Local-only long-press menu (Pin/Wear/Hide/Edit/Duplicate/Move/Delete, ZERO server RPCs)
-    _patch_upgrade(
+    # 3b. Local-only long-press menu (Pin/Wear/Hide/Edit/Duplicate/Move/Delete, ZERO server RPCs; read-only for draft localId <= 0)
+    _patch_variants(
         path,
-        "                final ItemOptions o = ItemOptions.makeOptions(parent.fragment, view, true);\n"
-        "                parent.currentMenu = o;",
+        [
+            "                final ItemOptions o = ItemOptions.makeOptions(parent.fragment, view, true);\n"
+            "                parent.currentMenu = o;\n"
+            "                if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
+            "                    final long localId = org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift);\n"
+            "                    final boolean worn = org.telegram.ui.ColgramLocalProfileHelper.isLocalGiftWorn(currentAccount, savedStarGift.gift);\n"
+            "                    o.add(savedStarGift.pinned_to_top ? R.drawable.msg_unpin : R.drawable.msg_pin,\n"
+            "                            savedStarGift.pinned_to_top ? \"Открепить из шапки\" : \"Закрепить в шапке\", () -> {\n"
+            "                        if (localId > 0L) {\n"
+            "                            org.colgram.core.ColgramLocalProfileStore.togglePin(currentAccount, localId);\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    if (savedStarGift.gift instanceof TL_stars.TL_starGiftUnique) {\n"
+            "                        o.add(worn ? R.drawable.filled_crown_off : R.drawable.filled_crown_on,\n"
+            "                                worn ? \"Снять с шапки профиля\" : \"Оформить шапку подарком\", () -> {\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftWear(currentAccount, savedStarGift.gift);\n"
+            "                        });\n"
+            "                    }\n"
+            "                    o.add(R.drawable.msg_secret, savedStarGift.unsaved ? \"Показать в профиле\" : \"Скрыть из профиля\", () -> {\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftHidden(currentAccount, savedStarGift);\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_edit, \"Редактировать подарок\", () -> {\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(parent.fragment, localId);\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_copy, \"Дублировать подарок\", () -> {\n"
+            "                        if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.duplicateGift(currentAccount, localId) != null) {\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_go_up, \"Переместить выше\", () -> {\n"
+            "                        if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.moveGift(currentAccount, localId, -1)) {\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_go_down, \"Переместить ниже\", () -> {\n"
+            "                        if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.moveGift(currentAccount, localId, +1)) {\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_delete, \"Удалить локальный подарок\", true, () -> {\n"
+            "                        if (localId > 0L) {\n"
+            "                            org.colgram.core.ColgramLocalProfileStore.removeGift(currentAccount, localId);\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.setGravity(Gravity.RIGHT);\n"
+            "                    o.setBlur(true);\n"
+            "                    o.allowMoveScrim();\n"
+            "                    o.show();\n"
+            "                    return true;\n"
+            "                }",
+            "                final ItemOptions o = ItemOptions.makeOptions(parent.fragment, view, true);\n"
+            "                parent.currentMenu = o;\n"
+            "                if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
+            "                    final long localId = org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift);\n"
+            "                    o.add(savedStarGift.pinned_to_top ? R.drawable.msg_unpin : R.drawable.msg_pin,\n"
+            "                            savedStarGift.pinned_to_top ? \"Открепить из шапки\" : \"Закрепить в шапке\", () -> {\n"
+            "                        if (localId > 0L) {\n"
+            "                            org.colgram.core.ColgramLocalProfileStore.togglePin(currentAccount, localId);\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_edit, \"Редактировать подарок\", () -> {\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(parent.fragment, localId);\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_go_up, \"Переместить выше\", () -> {\n"
+            "                        if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.moveGift(currentAccount, localId, -1)) {\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_go_down, \"Переместить ниже\", () -> {\n"
+            "                        if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.moveGift(currentAccount, localId, +1)) {\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.add(R.drawable.msg_delete, \"Удалить локальный подарок\", true, () -> {\n"
+            "                        if (localId > 0L) {\n"
+            "                            org.colgram.core.ColgramLocalProfileStore.removeGift(currentAccount, localId);\n"
+            "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        }\n"
+            "                    });\n"
+            "                    o.setGravity(Gravity.RIGHT);\n"
+            "                    o.setBlur(true);\n"
+            "                    o.allowMoveScrim();\n"
+            "                    o.show();\n"
+            "                    return true;\n"
+            "                }",
+            "                final ItemOptions o = ItemOptions.makeOptions(parent.fragment, view, true);\n"
+            "                parent.currentMenu = o;",
+        ],
         "                final ItemOptions o = ItemOptions.makeOptions(parent.fragment, view, true);\n"
         "                parent.currentMenu = o;\n"
         "                if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
         "                    final long localId = org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift);\n"
-        "                    o.add(savedStarGift.pinned_to_top ? R.drawable.msg_unpin : R.drawable.msg_pin,\n"
-        "                            savedStarGift.pinned_to_top ? \"Открепить из шапки\" : \"Закрепить в шапке\", () -> {\n"
-        "                        if (localId > 0L) {\n"
-        "                            org.colgram.core.ColgramLocalProfileStore.togglePin(currentAccount, localId);\n"
-        "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
-        "                        }\n"
-        "                    });\n"
-        "                    o.add(R.drawable.msg_edit, \"Редактировать подарок\", () -> {\n"
-        "                        org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(parent.fragment, localId);\n"
-        "                    });\n"
-        "                    o.add(R.drawable.msg_go_up, \"Переместить выше\", () -> {\n"
-        "                        if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.moveGift(currentAccount, localId, -1)) {\n"
-        "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
-        "                        }\n"
-        "                    });\n"
-        "                    o.add(R.drawable.msg_go_down, \"Переместить ниже\", () -> {\n"
-        "                        if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.moveGift(currentAccount, localId, +1)) {\n"
-        "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
-        "                        }\n"
-        "                    });\n"
-        "                    o.add(R.drawable.msg_delete, \"Удалить локальный подарок\", true, () -> {\n"
-        "                        if (localId > 0L) {\n"
-        "                            org.colgram.core.ColgramLocalProfileStore.removeGift(currentAccount, localId);\n"
-        "                            org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
-        "                        }\n"
-        "                    });\n"
-        "                    o.setGravity(Gravity.RIGHT);\n"
-        "                    o.setBlur(true);\n"
-        "                    o.allowMoveScrim();\n"
-        "                    o.show();\n"
-        "                    return true;\n"
-        "                }",
-        "                final ItemOptions o = ItemOptions.makeOptions(parent.fragment, view, true);\n"
-        "                parent.currentMenu = o;\n"
-        "                if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
-        "                    final long localId = org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift);\n"
+        "                    if (localId <= 0L) {\n"
+        "                        return true;\n"
+        "                    }\n"
         "                    final boolean worn = org.telegram.ui.ColgramLocalProfileHelper.isLocalGiftWorn(currentAccount, savedStarGift.gift);\n"
         "                    o.add(savedStarGift.pinned_to_top ? R.drawable.msg_unpin : R.drawable.msg_pin,\n"
         "                            savedStarGift.pinned_to_top ? \"Открепить из шапки\" : \"Закрепить в шапке\", () -> {\n"
@@ -754,9 +1009,47 @@ def _patch_profile_gifts_container(repo_path: str, eol_patch_fn) -> None:
         "                    o.show();\n"
         "                    return true;\n"
         "                }",
-        "ProfileGiftsContainer local-only long-press menu (CG30 full actions)",
+        "ProfileGiftsContainer local-only long-press menu (CG30 full actions + read-only draft guard)",
         eol_patch_fn,
-        marker="worn ? \"Снять с шапки профиля\" : \"Оформить шапку подарком\"",
+        marker="if (localId <= 0L) {\n                        return true;\n                    }\n                    final boolean worn =",
+    )
+
+    # 3b2. UnpinSheet: never show or evict local pinned gifts when replacing a real pinned gift
+    _patch_once(
+        path,
+        "                for (TL_stars.SavedStarGift g : giftsList.gifts) {\n"
+        "                    if (g.pinned_to_top) {\n"
+        "                        items.add(PeerColorActivity.GiftCell.Factory.asGiftCell(g).setChecked(selectedGift == g.gift.id).setSpanCount(1));\n"
+        "                    }\n"
+        "                }",
+        "                for (TL_stars.SavedStarGift g : giftsList.gifts) {\n"
+        "                    if (g.pinned_to_top && !org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g)) {\n"
+        "                        items.add(PeerColorActivity.GiftCell.Factory.asGiftCell(g).setChecked(selectedGift == g.gift.id).setSpanCount(1));\n"
+        "                    }\n"
+        "                }",
+        "ProfileGiftsContainer.UnpinSheet skip local gifts in unpin list",
+        eol_patch_fn,
+        marker="if (g.pinned_to_top && !org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g))",
+    )
+    _patch_once(
+        path,
+        "                for (int i = 0; i < pinned.size(); ++i) {\n"
+        "                    if (pinned.get(i).gift.id == selectedGift) {\n"
+        "                        index = i;\n"
+        "                        replacing = pinned.get(i);\n"
+        "                        break;\n"
+        "                    }\n"
+        "                }",
+        "                for (int i = 0; i < pinned.size(); ++i) {\n"
+        "                    if (!org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(pinned.get(i)) && pinned.get(i).gift.id == selectedGift) {\n"
+        "                        index = i;\n"
+        "                        replacing = pinned.get(i);\n"
+        "                        break;\n"
+        "                    }\n"
+        "                }",
+        "ProfileGiftsContainer.UnpinSheet skip local gifts during pin replacement",
+        eol_patch_fn,
+        marker="!org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(pinned.get(i)) && pinned.get(i).gift.id == selectedGift",
     )
 
     # 3c. getGiftsCount fallback includes local gifts count
@@ -777,41 +1070,128 @@ def _patch_profile_gifts_container(repo_path: str, eol_patch_fn) -> None:
     )
 
 
+def _patch_select_gifts_bottom_sheet(repo_path: str, eol_patch_fn) -> None:
+    path = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Gifts/SelectGiftsBottomSheet.java")
+
+    _patch_once(
+        path,
+        "            for (TL_stars.SavedStarGift g : list.gifts) {\n"
+        "                if (g.collection_id.contains(collectionId))\n"
+        "                    continue;",
+        "            for (TL_stars.SavedStarGift g : list.gifts) {\n"
+        "                if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g))\n"
+        "                    continue;\n"
+        "                if (g.collection_id.contains(collectionId))\n"
+        "                    continue;",
+        "SelectGiftsBottomSheet fillItems filter out local gifts (zero RPC)",
+        eol_patch_fn,
+        marker="if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g))\n                    continue;",
+    )
+    _patch_once(
+        path,
+        "            if (item != null && item.object instanceof TL_stars.SavedStarGift) {\n"
+        "                TL_stars.SavedStarGift g = (TL_stars.SavedStarGift) item.object;\n"
+        "                final long id = g.msg_id == 0 ? g.saved_id : g.msg_id;",
+        "            if (item != null && item.object instanceof TL_stars.SavedStarGift) {\n"
+        "                TL_stars.SavedStarGift g = (TL_stars.SavedStarGift) item.object;\n"
+        "                if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g)) return;\n"
+        "                final long id = g.msg_id == 0 ? g.saved_id : g.msg_id;",
+        "SelectGiftsBottomSheet click filter out local gifts",
+        eol_patch_fn,
+        marker="if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g)) return;",
+    )
+    _patch_once(
+        path,
+        "                for (TL_stars.SavedStarGift g : list.gifts) {\n"
+        "                    if (g.msg_id != 0 && g.msg_id == msg_id || g.saved_id == msg_id) {\n"
+        "                        gift = g;\n"
+        "                        break;\n"
+        "                    }\n"
+        "                }\n\n"
+        "                if (gift != null) {\n"
+        "                    selectedGifts.add(gift);\n"
+        "                }\n"
+        "            }\n\n"
+        "            whenSelected.run(selectedGifts);\n"
+        "            dismiss();",
+        "                for (TL_stars.SavedStarGift g : list.gifts) {\n"
+        "                    if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(g)) {\n"
+        "                        continue;\n"
+        "                    }\n"
+        "                    if (g.msg_id != 0 && g.msg_id == msg_id || g.saved_id == msg_id) {\n"
+        "                        gift = g;\n"
+        "                        break;\n"
+        "                    }\n"
+        "                }\n\n"
+        "                if (gift != null) {\n"
+        "                    selectedGifts.add(gift);\n"
+        "                }\n"
+        "            }\n\n"
+        "            if (!selectedGifts.isEmpty()) {\n"
+        "                whenSelected.run(selectedGifts);\n"
+        "            }\n"
+        "            dismiss();",
+        "SelectGiftsBottomSheet submit filter out local gifts",
+        eol_patch_fn,
+        marker="if (!selectedGifts.isEmpty()) {\n                whenSelected.run(selectedGifts);",
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4. GiftSheet.java & StarsIntroActivity.java (Offline RLottie Fallback)
 # ---------------------------------------------------------------------------
 
 def _patch_gift_sheet_and_stars_intro(repo_path: str, eol_patch_fn) -> None:
     gift_sheet = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java")
-    _patch_once(
+    _patch_variants(
         gift_sheet,
-        "            setSticker(userGift.gift.getDocument(), userGift);\n"
-        "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(userGift.gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
+        [
+            "            if (userGift.gift != null && userGift.gift.getDocument() == null && org.telegram.ui.ColgramLocalProfileHelper.applyOfflineFallbackToBackupImageView(currentAccount, imageView, userGift.gift, 64)) {\n"
+            "                lastDocument = null;\n"
+            "                lastDocumentId = 0;\n"
+            "            } else {\n"
+            "                setSticker(userGift.gift.getDocument(), userGift);\n"
+            "            }\n"
+            "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(userGift.gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
+            "            setSticker(userGift.gift.getDocument(), userGift);\n"
+            "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(userGift.gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
+        ],
         "            if (userGift.gift != null && userGift.gift.getDocument() == null && org.telegram.ui.ColgramLocalProfileHelper.applyOfflineFallbackToBackupImageView(currentAccount, imageView, userGift.gift, 64)) {\n"
         "                lastDocument = null;\n"
         "                lastDocumentId = 0;\n"
         "            } else {\n"
+        "                org.telegram.ui.ColgramLocalProfileHelper.recycleOfflineDrawableFromBackupImageView(imageView);\n"
         "                setSticker(userGift.gift.getDocument(), userGift);\n"
         "            }\n"
         "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(userGift.gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
-        "GiftSheet.GiftCell SavedStarGift offline RLottie fallback",
+        "GiftSheet.GiftCell SavedStarGift offline RLottie fallback + recycle on rebind",
         eol_patch_fn,
-        marker="applyOfflineFallbackToBackupImageView(currentAccount, imageView, userGift.gift, 64)",
+        marker="org.telegram.ui.ColgramLocalProfileHelper.recycleOfflineDrawableFromBackupImageView(imageView);\n                setSticker(userGift.gift.getDocument(), userGift);",
     )
-    _patch_once(
+    _patch_variants(
         gift_sheet,
-        "            setSticker(gift.getDocument(), gift);\n"
-        "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
+        [
+            "            if (gift != null && gift.getDocument() == null && org.telegram.ui.ColgramLocalProfileHelper.applyOfflineFallbackToBackupImageView(currentAccount, imageView, gift, 64)) {\n"
+            "                lastDocument = null;\n"
+            "                lastDocumentId = 0;\n"
+            "            } else {\n"
+            "                setSticker(gift.getDocument(), gift);\n"
+            "            }\n"
+            "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
+            "            setSticker(gift.getDocument(), gift);\n"
+            "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
+        ],
         "            if (gift != null && gift.getDocument() == null && org.telegram.ui.ColgramLocalProfileHelper.applyOfflineFallbackToBackupImageView(currentAccount, imageView, gift, 64)) {\n"
         "                lastDocument = null;\n"
         "                lastDocumentId = 0;\n"
         "            } else {\n"
+        "                org.telegram.ui.ColgramLocalProfileHelper.recycleOfflineDrawableFromBackupImageView(imageView);\n"
         "                setSticker(gift.getDocument(), gift);\n"
         "            }\n"
         "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);",
-        "GiftSheet.GiftCell StarGift offline RLottie fallback",
+        "GiftSheet.GiftCell StarGift offline RLottie fallback + recycle on rebind",
         eol_patch_fn,
-        marker="applyOfflineFallbackToBackupImageView(currentAccount, imageView, gift, 64)",
+        marker="org.telegram.ui.ColgramLocalProfileHelper.recycleOfflineDrawableFromBackupImageView(imageView);\n                setSticker(gift.getDocument(), gift);",
     )
 
     stars_intro = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java")
@@ -839,47 +1219,111 @@ def _patch_gift_sheet_and_stars_intro(repo_path: str, eol_patch_fn) -> None:
 def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
     path = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java")
 
-    # 5a. onMenuPressed: local-only Pin / Wear / Hide / Edit / Duplicate / Delete menu (ZERO server RPCs)
-    _patch_upgrade(
+    # 5a. onMenuPressed: local-only Pin / Wear / Hide / Edit / Duplicate / Delete menu (ZERO server RPCs; read-only for draft localId <= 0)
+    _patch_variants(
         path,
-        "    private void onMenuPressed(View btn) {\n"
-        "        final String link = getLink();\n"
-        "        final TL_stars.TL_starGiftUnique giftUnique = getUniqueGift();",
+        [
+            "    private void onMenuPressed(View btn) {\n"
+            "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(getGift())) {\n"
+            "            final long localId = savedStarGift != null ? org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift) : org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(getGift());\n"
+            "            final boolean pinned = savedStarGift != null && savedStarGift.pinned_to_top;\n"
+            "            final boolean hidden = savedStarGift != null && savedStarGift.unsaved;\n"
+            "            final TL_stars.TL_starGiftUnique uGift = getUniqueGift();\n"
+            "            final boolean worn = uGift != null && org.telegram.ui.ColgramLocalProfileHelper.isLocalGiftWorn(currentAccount, uGift);\n"
+            "            ItemOptions.makeOptions(container, resourcesProvider, btn)\n"
+            "                .add(pinned ? R.drawable.msg_unpin : R.drawable.msg_pin, pinned ? \"Открепить из шапки\" : \"Закрепить в шапке\", () -> {\n"
+            "                    if (localId > 0L) {\n"
+            "                        boolean nowPinned = org.colgram.core.ColgramLocalProfileStore.togglePin(currentAccount, localId);\n"
+            "                        if (savedStarGift != null) {\n"
+            "                            savedStarGift.pinned_to_top = nowPinned;\n"
+            "                            if (nowPinned) savedStarGift.unsaved = false;\n"
+            "                        }\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        if (onGiftUpdatedListener != null) onGiftUpdatedListener.run();\n"
+            "                        if (nowPinned) {\n"
+            "                            getBulletinFactory().createSimpleBulletin(R.raw.ic_pin, getString(R.string.Gift2PinnedTitle), getString(R.string.Gift2PinnedSubtitle)).show();\n"
+            "                        } else {\n"
+            "                            getBulletinFactory().createSimpleBulletin(R.raw.ic_unpin, getString(R.string.Gift2Unpinned)).show();\n"
+            "                        }\n"
+            "                    }\n"
+            "                })\n"
+            "                .addIf(uGift != null, worn ? R.drawable.filled_crown_off : R.drawable.filled_crown_on, worn ? \"Снять с шапки профиля\" : \"Оформить шапку подарком\", () -> {\n"
+            "                    toggleWear();\n"
+            "                })\n"
+            "                .addIf(savedStarGift != null, R.drawable.msg_secret, hidden ? \"Показать в профиле\" : \"Скрыть из профиля\", () -> {\n"
+            "                    toggleShow();\n"
+            "                })\n"
+            "                .add(R.drawable.msg_edit, \"Редактировать подарок\", () -> {\n"
+            "                    dismiss();\n"
+            "                    org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(LaunchActivity.getSafeLastFragment(), localId);\n"
+            "                })\n"
+            "                .add(R.drawable.msg_copy, \"Дублировать подарок\", () -> {\n"
+            "                    if (localId > 0L && org.colgram.core.ColgramLocalProfileStore.duplicateGift(currentAccount, localId) != null) {\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        if (onGiftUpdatedListener != null) onGiftUpdatedListener.run();\n"
+            "                        getBulletinFactory().createSimpleBulletin(R.raw.copy, \"Копия подарка добавлена в профиль\").show();\n"
+            "                    }\n"
+            "                })\n"
+            "                .add(R.drawable.msg_delete, \"Удалить локальный подарок\", true, () -> {\n"
+            "                    if (localId > 0L) {\n"
+            "                        org.colgram.core.ColgramLocalProfileStore.removeGift(currentAccount, localId);\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        if (onGiftUpdatedListener != null) onGiftUpdatedListener.run();\n"
+            "                        dismiss();\n"
+            "                    }\n"
+            "                })\n"
+            "                .setDrawScrim(false)\n"
+            "                .setOnTopOfScrim()\n"
+            "                .setDimAlpha(0)\n"
+            "                .translate(0, -dp(2))\n"
+            "                .show();\n"
+            "            return;\n"
+            "        }\n"
+            "        final String link = getLink();\n"
+            "        final TL_stars.TL_starGiftUnique giftUnique = getUniqueGift();",
+            "    private void onMenuPressed(View btn) {\n"
+            "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(getGift())) {\n"
+            "            final long localId = savedStarGift != null ? org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift) : org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(getGift());\n"
+            "            final boolean pinned = savedStarGift != null && savedStarGift.pinned_to_top;\n"
+            "            ItemOptions.makeOptions(container, resourcesProvider, btn)\n"
+            "                .add(pinned ? R.drawable.msg_unpin : R.drawable.msg_pin, pinned ? \"Открепить из шапки\" : \"Закрепить в шапке\", () -> {\n"
+            "                    if (localId > 0L) {\n"
+            "                        org.colgram.core.ColgramLocalProfileStore.togglePin(currentAccount, localId);\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        dismiss();\n"
+            "                    }\n"
+            "                })\n"
+            "                .add(R.drawable.msg_edit, \"Редактировать подарок\", () -> {\n"
+            "                    dismiss();\n"
+            "                    org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(LaunchActivity.getSafeLastFragment(), localId);\n"
+            "                })\n"
+            "                .add(R.drawable.msg_delete, \"Удалить локальный подарок\", true, () -> {\n"
+            "                    if (localId > 0L) {\n"
+            "                        org.colgram.core.ColgramLocalProfileStore.removeGift(currentAccount, localId);\n"
+            "                        org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
+            "                        dismiss();\n"
+            "                    }\n"
+            "                })\n"
+            "                .setDrawScrim(false)\n"
+            "                .setOnTopOfScrim()\n"
+            "                .setDimAlpha(0)\n"
+            "                .translate(0, -dp(2))\n"
+            "                .show();\n"
+            "            return;\n"
+            "        }\n"
+            "        final String link = getLink();\n"
+            "        final TL_stars.TL_starGiftUnique giftUnique = getUniqueGift();",
+            "    private void onMenuPressed(View btn) {\n"
+            "        final String link = getLink();\n"
+            "        final TL_stars.TL_starGiftUnique giftUnique = getUniqueGift();",
+        ],
         "    private void onMenuPressed(View btn) {\n"
         "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(getGift())) {\n"
         "            final long localId = savedStarGift != null ? org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift) : org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(getGift());\n"
-        "            final boolean pinned = savedStarGift != null && savedStarGift.pinned_to_top;\n"
-        "            ItemOptions.makeOptions(container, resourcesProvider, btn)\n"
-        "                .add(pinned ? R.drawable.msg_unpin : R.drawable.msg_pin, pinned ? \"Открепить из шапки\" : \"Закрепить в шапке\", () -> {\n"
-        "                    if (localId > 0L) {\n"
-        "                        org.colgram.core.ColgramLocalProfileStore.togglePin(currentAccount, localId);\n"
-        "                        org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
-        "                        dismiss();\n"
-        "                    }\n"
-        "                })\n"
-        "                .add(R.drawable.msg_edit, \"Редактировать подарок\", () -> {\n"
-        "                    dismiss();\n"
-        "                    org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(LaunchActivity.getSafeLastFragment(), localId);\n"
-        "                })\n"
-        "                .add(R.drawable.msg_delete, \"Удалить локальный подарок\", true, () -> {\n"
-        "                    if (localId > 0L) {\n"
-        "                        org.colgram.core.ColgramLocalProfileStore.removeGift(currentAccount, localId);\n"
-        "                        org.telegram.ui.ColgramLocalProfileHelper.notifyProfileUpdated(currentAccount);\n"
-        "                        dismiss();\n"
-        "                    }\n"
-        "                })\n"
-        "                .setDrawScrim(false)\n"
-        "                .setOnTopOfScrim()\n"
-        "                .setDimAlpha(0)\n"
-        "                .translate(0, -dp(2))\n"
-        "                .show();\n"
-        "            return;\n"
-        "        }\n"
-        "        final String link = getLink();\n"
-        "        final TL_stars.TL_starGiftUnique giftUnique = getUniqueGift();",
-        "    private void onMenuPressed(View btn) {\n"
-        "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(getGift())) {\n"
-        "            final long localId = savedStarGift != null ? org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift) : org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(getGift());\n"
+        "            if (localId <= 0L) {\n"
+        "                getBulletinFactory().createSimpleBulletin(R.raw.chats_infotip, org.telegram.ui.ColgramLocalProfileHelper.LOCAL_PREVIEW_TAG).show();\n"
+        "                return;\n"
+        "            }\n"
         "            final boolean pinned = savedStarGift != null && savedStarGift.pinned_to_top;\n"
         "            final boolean hidden = savedStarGift != null && savedStarGift.unsaved;\n"
         "            final TL_stars.TL_starGiftUnique uGift = getUniqueGift();\n"
@@ -935,9 +1379,9 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         "        }\n"
         "        final String link = getLink();\n"
         "        final TL_stars.TL_starGiftUnique giftUnique = getUniqueGift();",
-        "StarGiftSheet onMenuPressed local menu (CG30 full actions)",
+        "StarGiftSheet onMenuPressed local menu (CG30 full actions + read-only draft guard)",
         eol_patch_fn,
-        marker="worn ? \"Снять с шапки профиля\" : \"Оформить шапку подарком\"",
+        marker="if (localId <= 0L) {\n                getBulletinFactory().createSimpleBulletin(R.raw.chats_infotip, org.telegram.ui.ColgramLocalProfileHelper.LOCAL_PREVIEW_TAG).show();\n                return;\n            }",
     )
 
     # 5a2. Local wear/transfer/resell/share/theme/craft/upgrade/convert/hide guards (1:1 Telegram UI, ZERO RPCs)
@@ -990,15 +1434,34 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="return org.telegram.ui.ColgramLocalProfileHelper.isLocalGiftWorn(currentAccount, gift);",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "    public void toggleWear(boolean checkedLevel) {\n"
-        "        final TL_stars.TL_starGiftUnique gift = getUniqueGift();\n"
-        "        if (gift == null) return;",
+        [
+            "    public void toggleWear(boolean checkedLevel) {\n"
+            "        final TL_stars.TL_starGiftUnique gift = getUniqueGift();\n"
+            "        if (gift == null) return;\n"
+            "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift)) {\n"
+            "            final boolean worn = org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftWear(currentAccount, gift);\n"
+            "            topView.buttons[1].set(worn ? R.drawable.filled_crown_off : R.drawable.filled_crown_on, getString(worn ? R.string.Gift2ActionWearOff : R.string.Gift2ActionWear), true);\n"
+            "            if (onGiftUpdatedListener != null) onGiftUpdatedListener.run();\n"
+            "            if (ownerTextView != null) {\n"
+            "                showHint(AndroidUtilities.replaceTags(formatString(worn ? R.string.Gift2ActionWearDone : R.string.Gift2ActionWearOffDone, getGiftName())), ownerTextView, true);\n"
+            "            } else {\n"
+            "                getBulletinFactory().createSimpleBulletin(R.raw.chats_infotip, AndroidUtilities.replaceTags(formatString(worn ? R.string.Gift2ActionWearDone : R.string.Gift2ActionWearOffDone, getGiftName()))).show();\n"
+            "            }\n"
+            "            return;\n"
+            "        }",
+            "    public void toggleWear(boolean checkedLevel) {\n"
+            "        final TL_stars.TL_starGiftUnique gift = getUniqueGift();\n"
+            "        if (gift == null) return;",
+        ],
         "    public void toggleWear(boolean checkedLevel) {\n"
         "        final TL_stars.TL_starGiftUnique gift = getUniqueGift();\n"
         "        if (gift == null) return;\n"
         "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift)) {\n"
+        "            if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(gift)) {\n"
+        "                return;\n"
+        "            }\n"
         "            final boolean worn = org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftWear(currentAccount, gift);\n"
         "            topView.buttons[1].set(worn ? R.drawable.filled_crown_off : R.drawable.filled_crown_on, getString(worn ? R.string.Gift2ActionWearOff : R.string.Gift2ActionWear), true);\n"
         "            if (onGiftUpdatedListener != null) onGiftUpdatedListener.run();\n"
@@ -1009,9 +1472,9 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         "            }\n"
         "            return;\n"
         "        }",
-        "StarGiftSheet toggleWear purely local zero-RPC handler",
+        "StarGiftSheet toggleWear purely local zero-RPC handler + read-only draft guard",
         eol_patch_fn,
-        marker="final boolean worn = org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftWear(currentAccount, gift);",
+        marker="if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(gift)) {\n                return;\n            }\n            final boolean worn =",
     )
     _patch_once(
         path,
@@ -1122,13 +1585,42 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="Конвертация в звёзды недоступна для локального подарка",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "    private void toggleShow() {\n"
-        "        if (button.isLoading()) return;",
+        [
+            "    private void toggleShow() {\n"
+            "        if (button.isLoading()) return;\n"
+            "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
+            "            final boolean hidden = org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftHidden(currentAccount, savedStarGift);\n"
+            "            if (onGiftUpdatedListener != null) onGiftUpdatedListener.run();\n"
+            "            dismiss();\n"
+            "            final BaseFragment lastFragment = LaunchActivity.getSafeLastFragment();\n"
+            "            if (lastFragment != null) {\n"
+            "                final TLRPC.Document stDoc = savedStarGift.gift != null ? savedStarGift.gift.getDocument() : null;\n"
+            "                if (stDoc != null) {\n"
+            "                    BulletinFactory.of(lastFragment).createEmojiBulletin(\n"
+            "                        stDoc,\n"
+            "                        LocaleController.getString(hidden ? R.string.Gift2MadePrivateTitle : R.string.Gift2MadePublicTitle),\n"
+            "                        LocaleController.getString(hidden ? R.string.Gift2MadePrivate : R.string.Gift2MadePublic)\n"
+            "                    ).show(true);\n"
+            "                } else {\n"
+            "                    BulletinFactory.of(lastFragment).createSimpleBulletin(\n"
+            "                        R.raw.chats_infotip,\n"
+            "                        LocaleController.getString(hidden ? R.string.Gift2MadePrivateTitle : R.string.Gift2MadePublicTitle)\n"
+            "                    ).show(true);\n"
+            "                }\n"
+            "            }\n"
+            "            return;\n"
+            "        }",
+            "    private void toggleShow() {\n"
+            "        if (button.isLoading()) return;",
+        ],
         "    private void toggleShow() {\n"
         "        if (button.isLoading()) return;\n"
         "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
+        "            if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)) {\n"
+        "                return;\n"
+        "            }\n"
         "            final boolean hidden = org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftHidden(currentAccount, savedStarGift);\n"
         "            if (onGiftUpdatedListener != null) onGiftUpdatedListener.run();\n"
         "            dismiss();\n"
@@ -1150,25 +1642,37 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         "            }\n"
         "            return;\n"
         "        }",
-        "StarGiftSheet toggleShow purely local hide/show handler",
+        "StarGiftSheet toggleShow purely local hide/show handler + read-only draft guard",
         eol_patch_fn,
-        marker="final boolean hidden = org.telegram.ui.ColgramLocalProfileHelper.toggleLocalGiftHidden(currentAccount, savedStarGift);",
+        marker="if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)) {\n                return;\n            }\n            final boolean hidden =",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "    private void openUpgrade() {\n"
-        "        if (currentHintView != null) {",
+        [
+            "    private void openUpgrade() {\n"
+            "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(getGift())) {\n"
+            "            long localId = savedStarGift != null ? org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift) : org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(getGift());\n"
+            "            dismiss();\n"
+            "            org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(LaunchActivity.getSafeLastFragment(), localId);\n"
+            "            return;\n"
+            "        }\n"
+            "        if (currentHintView != null) {",
+            "    private void openUpgrade() {\n"
+            "        if (currentHintView != null) {",
+        ],
         "    private void openUpgrade() {\n"
         "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(getGift())) {\n"
         "            long localId = savedStarGift != null ? org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(savedStarGift) : org.telegram.ui.ColgramLocalProfileHelper.extractLocalId(getGift());\n"
         "            dismiss();\n"
-        "            org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(LaunchActivity.getSafeLastFragment(), localId);\n"
+        "            if (localId > 0L) {\n"
+        "                org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(LaunchActivity.getSafeLastFragment(), localId);\n"
+        "            }\n"
         "            return;\n"
         "        }\n"
         "        if (currentHintView != null) {",
-        "StarGiftSheet openUpgrade redirect local gift to studio editor",
+        "StarGiftSheet openUpgrade redirect saved local gift to studio editor (no-op for draft)",
         eol_patch_fn,
-        marker="private void openUpgrade() {\n        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)",
+        marker="if (localId > 0L) {\n                org.telegram.ui.ColgramLocalProfileHelper.openLocalProfileStudio(LaunchActivity.getSafeLastFragment(), localId);",
     )
     _patch_once(
         path,
@@ -1184,17 +1688,22 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         marker="private void doUpgrade() {\n        if (button.isLoading()) return;\n        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift",
     )
 
-    # 5b. set(TL_starGiftUnique): show authentic 1:1 action bar (Wear/Transfer/Resell) with local guards, custom sender, skip value stats, guard canDelete
-    _patch_upgrade(
+    # 5b. set(TL_starGiftUnique): show authentic 1:1 action bar (Wear/Transfer/Resell) with local guards (read-only for draft localId <= 0), custom sender, skip value stats, guard canDelete
+    _patch_variants(
         path,
-        "        topView.setGift(gift, isMineWithActions(currentAccount, owner_id), isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), getLink() != null, rolling);",
+        [
+            "        final boolean colgramIsLocal = org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift);\n"
+            "        topView.setGift(gift, isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
+            "        final boolean colgramIsLocal = org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift);\n"
+            "        topView.setGift(gift, !colgramIsLocal && isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsLocal && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
+            "        topView.setGift(gift, isMineWithActions(currentAccount, owner_id), isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), getLink() != null, rolling);",
+        ],
         "        final boolean colgramIsLocal = org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift);\n"
-        "        topView.setGift(gift, !colgramIsLocal && isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsLocal && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
-        "        final boolean colgramIsLocal = org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift);\n"
-        "        topView.setGift(gift, isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
-        "StarGiftSheet topView.setGift 1:1 local action bar (local-guarded Wear/Transfer/Resell)",
+        "        final boolean colgramIsDraftPreview = org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(gift);\n"
+        "        topView.setGift(gift, !colgramIsDraftPreview && isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsDraftPreview && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
+        "StarGiftSheet topView.setGift 1:1 local action bar (read-only for draft preview)",
         eol_patch_fn,
-        marker="topView.setGift(gift, isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
+        marker="final boolean colgramIsDraftPreview = org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)",
     )
     _patch_upgrade(
         path,
@@ -1284,32 +1793,48 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n                String colgramSender",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "        if (savedStarGift.refunded) {\n"
-        "            beforeTableTextView.setVisibility(View.VISIBLE);\n"
-        "            beforeTableTextView.setText(getString(R.string.Gift2Refunded));",
+        [
+            "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
+            "            beforeTableTextView.setVisibility(View.VISIBLE);\n"
+            "            beforeTableTextView.setText(org.telegram.ui.ColgramLocalProfileHelper.LOCAL_BANNER_TEXT);\n"
+            "            beforeTableTextView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2, resourcesProvider));\n"
+            "        } else if (savedStarGift.refunded) {\n"
+            "            beforeTableTextView.setVisibility(View.VISIBLE);\n"
+            "            beforeTableTextView.setText(getString(R.string.Gift2Refunded));",
+            "        if (savedStarGift.refunded) {\n"
+            "            beforeTableTextView.setVisibility(View.VISIBLE);\n"
+            "            beforeTableTextView.setText(getString(R.string.Gift2Refunded));",
+        ],
         "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
         "            beforeTableTextView.setVisibility(View.VISIBLE);\n"
-        "            beforeTableTextView.setText(org.telegram.ui.ColgramLocalProfileHelper.LOCAL_BANNER_TEXT);\n"
+        "            beforeTableTextView.setText(org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)\n"
+        "                    ? org.telegram.ui.ColgramLocalProfileHelper.LOCAL_PREVIEW_TAG\n"
+        "                    : org.telegram.ui.ColgramLocalProfileHelper.LOCAL_BANNER_TEXT);\n"
         "            beforeTableTextView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2, resourcesProvider));\n"
         "        } else if (savedStarGift.refunded) {\n"
         "            beforeTableTextView.setVisibility(View.VISIBLE);\n"
         "            beforeTableTextView.setText(getString(R.string.Gift2Refunded));",
-        "StarGiftSheet local banner in beforeTableTextView",
+        "StarGiftSheet local banner in beforeTableTextView (draft preview tag for localId <= 0)",
         eol_patch_fn,
-        marker="beforeTableTextView.setText(org.telegram.ui.ColgramLocalProfileHelper.LOCAL_BANNER_TEXT)",
+        marker="org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)\n                    ? org.telegram.ui.ColgramLocalProfileHelper.LOCAL_PREVIEW_TAG",
     )
-    _patch_upgrade(
+    _patch_variants(
         path,
-        "        } else if (myProfile && isMine(currentAccount, dialogId)) {",
-        "        } else if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
+        [
+            "        } else if (myProfile && isMine(currentAccount, dialogId)) { // colgram-local-toggle-show-enabled",
+            "        } else if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
+            "            afterTableTextView.setVisibility(View.GONE);\n"
+            "        } else if (myProfile && isMine(currentAccount, dialogId)) {",
+            "        } else if (myProfile && isMine(currentAccount, dialogId)) {",
+        ],
+        "        } else if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)) {\n"
         "            afterTableTextView.setVisibility(View.GONE);\n"
-        "        } else if (myProfile && isMine(currentAccount, dialogId)) {",
         "        } else if (myProfile && isMine(currentAccount, dialogId)) { // colgram-local-toggle-show-enabled",
-        "StarGiftSheet enable native Hide/Show toggleShow link for local gifts (local-guarded)",
+        "StarGiftSheet enable native Hide/Show link for saved local gifts, hide for draft preview",
         eol_patch_fn,
-        marker="colgram-local-toggle-show-enabled",
+        marker="} else if (org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)) {\n            afterTableTextView.setVisibility(View.GONE);",
     )
 
     # 5d. getLink(), getInputStarGift(), show() zero-RPC guards
@@ -2207,6 +2732,7 @@ def apply(repo_path, patch_file, _patch_file_eol):
     _patch_profile_gifts_view(repo_path, _patch_file_eol)
     _patch_stars_controller(repo_path, _patch_file_eol)
     _patch_profile_gifts_container(repo_path, _patch_file_eol)
+    _patch_select_gifts_bottom_sheet(repo_path, _patch_file_eol)
     _patch_gift_sheet_and_stars_intro(repo_path, _patch_file_eol)
     _patch_star_gift_sheet(repo_path, _patch_file_eol)
     _patch_profile_and_shared_media(repo_path, _patch_file_eol)

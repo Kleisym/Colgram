@@ -374,6 +374,7 @@ public final class ColgramTelegramWsBridge {
             new java.util.concurrent.atomic.AtomicReferenceArray<>(DC_BUCKET_COUNT);
     private static volatile int wifiPreferredFragMode = defaultFragModeForNetwork(false);
     private static volatile int cellularPreferredFragMode = defaultFragModeForNetwork(true);
+    private static volatile boolean cellularFragHintRestored = false;
     private static volatile int preferredFragMode = defaultFragModeForNetwork(false);
     private static volatile int wifiSniCursor = 0;
     private static volatile int cellularSniCursor = 0;
@@ -437,7 +438,7 @@ public final class ColgramTelegramWsBridge {
 
     private static boolean isForegroundActiveForPrewarm() {
         Boolean ov = foregroundOverrideForTest;
-        return ov != null ? ov : ColgramUiBridge.isAppInForeground();
+        return ov != null ? ov : ColgramUiBridge.isForegroundOrLaunching();
     }
 
     static int effectivePrewarmCapFor(int normDc, boolean media) {
@@ -522,6 +523,10 @@ public final class ColgramTelegramWsBridge {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         volatile boolean fromPrewarm = false;
         volatile boolean forcePatchDc = false;
+        public volatile String requestedDestHost;
+        public volatile int requestedDestPort;
+        public volatile boolean requestedProxyHop;
+        public volatile long requestedStartEpoch;
 
         WsSession(int dcId, String edgeIp, String sniHost, Socket socket,
                   InputStream in, OutputStream out) {
@@ -982,6 +987,7 @@ public final class ColgramTelegramWsBridge {
         }
         wifiPreferredFragMode = defaultFragModeForNetwork(false);
         cellularPreferredFragMode = defaultFragModeForNetwork(true);
+        cellularFragHintRestored = false;
         preferredFragMode = defaultFragModeForNetwork(cellularNetwork);
         workedOnNetwork = false;
         resolvedAt = 0L;
@@ -1026,7 +1032,7 @@ public final class ColgramTelegramWsBridge {
      * for DC2/DC4 generic & media edges off-thread.
      */
     public static void warmUp() {
-        if (!ColgramUiBridge.isAppInForeground()) {
+        if (!isForegroundActiveForPrewarm()) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -1137,7 +1143,7 @@ public final class ColgramTelegramWsBridge {
                 applyAdaptiveWsKeepaliveToSocket(raw);
             }
             if (effectivePrewarmCapFor(norm, media) > 0
-                    && (!cellularNetwork || ColgramUiBridge.isAppInForeground()
+                    && (!cellularNetwork || isForegroundActiveForPrewarm()
                             || ColgramDpiBypass.isActiveCellularKeepaliveMode())) {
                 replenishPrewarmedAsync(norm, media, 1);
             }
@@ -1154,14 +1160,14 @@ public final class ColgramTelegramWsBridge {
     }
 
     private static void prewarmDefaultBucketsAsync() {
-        if (!prewarmEnabled || !ColgramUiBridge.isAppInForeground()) return;
+        if (!prewarmEnabled || !isForegroundActiveForPrewarm()) return;
         for (int signedDc : activePrewarmTargetDcs(cellularNetwork)) {
             replenishPrewarmedAsync(Math.abs(signedDc), signedDc < 0);
         }
     }
 
     private static void replenishPrewarmedAsync(final int normDc, final boolean media, final int maxToSpawn) {
-        if (!prewarmEnabled || !ColgramUiBridge.isAppInForeground() || normDc < 1 || normDc > 5) return;
+        if (!prewarmEnabled || !isForegroundActiveForPrewarm() || normDc < 1 || normDc > 5) return;
         if (ColgramDpiBypass.wasExplicitlyStopped()
                 || ColgramDpiBypass.isOverlayVpnActive()
                 || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
@@ -1287,6 +1293,7 @@ public final class ColgramTelegramWsBridge {
         if (cellular) {
             cellularPreferredFragMode = fragMode;
             cellularSniCursor = safeSni;
+            cellularFragHintRestored = true;
         } else {
             wifiPreferredFragMode = fragMode;
             wifiSniCursor = safeSni;
@@ -1530,9 +1537,16 @@ public final class ColgramTelegramWsBridge {
 
     static long[] buildColdRaceDelaysMs(boolean cellular) {
         if (cellular) {
-            return new long[]{ 0L, 180L, 380L };
+            return new long[]{ 0L, 60L, 140L };
         }
         return buildColdRaceDelaysMs();
+    }
+
+    static long[] buildColdRaceDelaysMs(boolean cellular, boolean hasPersistedFragHint) {
+        if (cellular && hasPersistedFragHint) {
+            return new long[]{ 0L, 80L };
+        }
+        return buildColdRaceDelaysMs(cellular);
     }
 
     static int[] buildColdRaceModes(int currentPreferred, boolean canNative, boolean cellular) {
@@ -1541,6 +1555,15 @@ public final class ColgramTelegramWsBridge {
             return modes;
         }
         return trimColdModesForCellular(modes);
+    }
+
+    static int[] buildColdRaceModes(int currentPreferred, boolean canNative, boolean cellular,
+                                    boolean hasPersistedFragHint) {
+        int[] modes = buildColdRaceModes(currentPreferred, canNative, cellular);
+        if (cellular && hasPersistedFragHint && modes.length > 2) {
+            return new int[]{ modes[0], modes[1] };
+        }
+        return modes;
     }
 
     static int[] trimColdModesForCellular(int[] modes) {
@@ -1642,19 +1665,18 @@ public final class ColgramTelegramWsBridge {
             return null;
         }
 
-        // Cold-start wave: Wi-Fi races full 4-mode burst; cellular staggers max 3 modes at {0, 180, 380}ms
-        // across max 2 endpoints in connectEdgeRace to prevent LTE radio/CGNAT storming.
+        // Cold-start wave: Wi-Fi races full 4-mode burst; cellular staggers fast {0, 60, 140}ms
+        // (or {0, 80}ms with 1 backup when persisted cell_ws_frag is present) across max 2 endpoints.
         if (!workedOnNetwork) {
             List<EdgeEndpoint> coldCandidates = candidateEndpointsFor(normDc, media);
             if (!coldCandidates.isEmpty()) {
-                int[] rawColdModes = buildColdRaceModes(preferredFragMode, canNative);
-                int[] coldModes = cellularNetwork
-                        ? trimColdModesForCellular(rawColdModes)
-                        : rawColdModes;
+                boolean hasPersistedCellHint = cellularNetwork && cellularFragHintRestored;
+                int[] coldModes = buildColdRaceModes(
+                        preferredFragMode, canNative, cellularNetwork, hasPersistedCellHint);
                 if (coldModes.length == 0) {
                     coldModes = new int[]{FRAG_TLS_RECORD_SNI, FRAG_SPOOF_SNI_TLSREC, FRAG_NO_SNI_TLSREC};
                 }
-                long[] coldDelaysMs = buildColdRaceDelaysMs(cellularNetwork);
+                long[] coldDelaysMs = buildColdRaceDelaysMs(cellularNetwork, hasPersistedCellHint);
                 long remBudget = Math.max(800L, deadlineMs - System.currentTimeMillis());
                 long coldBudget = Math.min(cellularNetwork ? 2600L : 2000L, remBudget);
                 WsSession coldWinner = raceHandshakeModes(
@@ -2970,7 +2992,7 @@ public final class ColgramTelegramWsBridge {
         List<EdgeEndpoint> candidates = buildCandidateEndpoints(dcId, lastWorkingByDc.get(bucket), perHostIps,
                 activeDeprioritizedKeys(now), media, isIncludeIpv6Current());
         boolean skipBgBulkRefresh = shouldSkipBackgroundCellularBulkDnsRefresh(
-                ColgramUiBridge.isAppInForeground(),
+                ColgramUiBridge.isForegroundOrLaunching(),
                 ColgramDpiBypass.isCellularNetwork(),
                 !candidates.isEmpty());
         if (!skipBgBulkRefresh && now >= nextDnsRefreshAllowedAt && now - resolvedAt > DNS_CACHE_TTL_MS
@@ -3279,7 +3301,7 @@ public final class ColgramTelegramWsBridge {
     }
 
     static long[] connectEdgeRaceDelaysMs(boolean cellular) {
-        return cellular ? new long[]{ 0L, 120L } : new long[]{ 0L, 40L, 140L, 260L };
+        return cellular ? new long[]{ 0L, 60L } : new long[]{ 0L, 40L, 140L, 260L };
     }
 
     /**

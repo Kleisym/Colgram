@@ -203,6 +203,8 @@ class Cg30AccountNotificationsContractsTest(unittest.TestCase):
                     "public boolean isAccountNotificationAllowed()",
                     "public void suppressAccountNotificationsNow()",
                     "public static void syncAllAccountsNotificationsState()",
+                    "if (!uc.isClientActivated()) {\n                    continue;\n                }\n                NotificationsController nc = getInstance(a);",
+                    "if (UserConfig.getInstance(badgeAcc).isClientActivated()) {\n                getInstance(badgeAcc).updateBadge();\n            }",
                     "ColgramNotificationCenter.cancelNotificationsForAccount(",
                     "VoIPPreNotificationService.dismiss(ApplicationLoader.applicationContext, false);",
                     "PendingIntent.getService(ApplicationLoader.applicationContext, currentAccount, intent, PendingIntent.FLAG_MUTABLE);",

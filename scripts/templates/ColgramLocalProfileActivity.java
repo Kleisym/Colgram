@@ -175,6 +175,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         dismissActiveEmojiPopup();
         pendingCatalogRefresh = null;
         pendingStickersRefresh = null;
+        recycleOfflineDrawablesInTree(listView);
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.starGiftsLoaded);
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.stickersDidLoad);
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recentDocumentsDidLoad);
@@ -186,6 +187,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         dismissActiveEmojiPopup();
         pendingCatalogRefresh = null;
         pendingStickersRefresh = null;
+        recycleOfflineDrawablesInTree(listView);
         super.clearViews();
         listView = null;
         adapter = null;
@@ -517,6 +519,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
 
         final BottomSheet[] sheetRef = new BottomSheet[1];
         final Runnable renderGrid = () -> {
+            recycleOfflineDrawablesInTree(gridHost);
             gridHost.removeAllViews();
             ArrayList<TL_stars.StarGift> all = collectLiveCatalogGifts();
             String q = searchIn.getText() != null ? searchIn.getText().toString().trim().toLowerCase(Locale.US) : "";
@@ -609,7 +612,10 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 true, false
         );
         if (sheetRef[0] != null) {
-            sheetRef[0].setOnDismissListener(d -> pendingCatalogRefresh = null);
+            sheetRef[0].setOnDismissListener(d -> {
+                pendingCatalogRefresh = null;
+                recycleOfflineDrawablesInTree(gridHost);
+            });
         }
     }
 
@@ -755,7 +761,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             if (doc != null) {
                 bindDocumentToBackupImageView(thumbImage, doc, 44);
             } else {
-                thumbImage.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(draft.fallbackRawKey, dp(44)));
+                bindOfflineGiftDrawable(thumbImage, draft.fallbackRawKey, 44);
             }
 
             int ink = draft.isUnique ? ColgramThemePolicy.contrastInkOn(0xFF000000 | draft.centerRgb) : pal.textPrimary;
@@ -835,7 +841,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
 
         previewCard.setOnClickListener(v -> {
             syncDraftFromInputs.run();
-            TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, draft);
+            TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildDraftPreviewStarGift(currentAccount, draft);
             if (built != null) {
                 ColgramLocalProfileHelper.openLocalGiftSheet(ColgramLocalProfileActivity.this, currentAccount, built);
             }
@@ -851,6 +857,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 tabButtons[i].setTextColor(txt);
                 tabButtons[i].setBackground(ColgramUiKit.makeRoundedBg(fill, 10f, sel ? 0 : pal.borderSubtle, sel ? 0f : 1f));
             }
+            recycleOfflineDrawablesInTree(tabContentHost);
             tabContentHost.removeAllViews();
 
             if (activeTab[0] == 0) {
@@ -1331,7 +1338,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 "Карточка Telegram (Предпросмотр)",
                 s -> {
                     syncDraftFromInputs.run();
-                    TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, draft);
+                    TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildDraftPreviewStarGift(currentAccount, draft);
                     if (built != null) {
                         ColgramLocalProfileHelper.openLocalGiftSheet(ColgramLocalProfileActivity.this, currentAccount, built);
                     }
@@ -1344,6 +1351,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             sheet.setOnDismissListener(d -> {
                 pendingCatalogRefresh = null;
                 pendingStickersRefresh = null;
+                recycleOfflineDrawablesInTree(content);
             });
         }
     }
@@ -1442,72 +1450,92 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         String t = TextUtils.isEmpty(spec.title) ? "Подарок" : spec.title;
         String fullTitle = spec.isUnique ? (t + " #" + spec.num) : t;
         List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+
         items.add(ColgramUiKit.ChoiceItem.of("Открыть карточку Telegram (1:1)", "Посмотреть как в реальном Telegram", R.drawable.msg_view_file));
+        actions.add(() -> {
+            TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, spec);
+            if (built != null) {
+                ColgramLocalProfileHelper.openLocalGiftSheet(this, currentAccount, built);
+            }
+        });
+
         items.add(ColgramUiKit.ChoiceItem.of(
                 spec.pinnedToTop ? "Открепить из шапки профиля" : "Закрепить в шапке профиля",
                 spec.pinnedToTop ? "Убрать из орбиты вокруг аватара" : "Будет парить вокруг аватара и вверху вкладки",
                 spec.pinnedToTop ? R.drawable.msg_unpin : R.drawable.msg_pin));
-        items.add(ColgramUiKit.ChoiceItem.of(
-                spec.wearAsTheme ? "Снять оформление шапки" : "Оформить шапку этим подарком",
-                spec.wearAsTheme ? "Убрать градиент и узор с шапки профиля" : "Применит фон, узор и коллекционный статус к шапке",
-                spec.wearAsTheme ? R.drawable.filled_crown_off : R.drawable.filled_crown_on));
+        actions.add(() -> {
+            ColgramLocalProfileStore.togglePin(currentAccount, spec.localId);
+            ensureEnabledIfCosmeticChanged(true);
+            applyAndRefresh();
+        });
+
+        if (spec.isUnique) {
+            items.add(ColgramUiKit.ChoiceItem.of(
+                    spec.wearAsTheme ? "Снять оформление шапки" : "Оформить шапку этим подарком",
+                    spec.wearAsTheme ? "Убрать градиент и узор с шапки профиля" : "Применит фон, узор и коллекционный статус к шапке",
+                    spec.wearAsTheme ? R.drawable.filled_crown_off : R.drawable.filled_crown_on));
+            actions.add(() -> {
+                if (!spec.isUnique) return;
+                boolean worn = ColgramLocalProfileStore.toggleWearAsTheme(currentAccount, spec.localId);
+                ensureEnabledIfCosmeticChanged(worn);
+                applyAndRefresh();
+                ColgramUiKit.showNotice(this, worn
+                        ? "Шапка оформлена подарком «" + fullTitle + "»"
+                        : "Оформление подарка снято с шапки", false);
+            });
+        }
+
         items.add(ColgramUiKit.ChoiceItem.of(
                 spec.hiddenOnProfile ? "Показать в профиле" : "Скрыть из профиля",
                 spec.hiddenOnProfile ? "Сделать видимым во вкладке «Подарки»" : "Отметит скрытым (замочек в списке)",
                 R.drawable.msg_secret));
+        actions.add(() -> {
+            boolean hidden = ColgramLocalProfileStore.toggleHidden(currentAccount, spec.localId);
+            applyAndRefresh();
+            ColgramUiKit.showNotice(this, hidden ? "Подарок скрыт в профиле" : "Подарок снова виден в профиле", false);
+        });
+
         items.add(ColgramUiKit.ChoiceItem.of("Редактировать подарок", "Изменить модель, фон, номер, редкость и подпись", R.drawable.msg_edit));
+        actions.add(() -> showGiftEditorSheet(spec, -1));
+
         items.add(ColgramUiKit.ChoiceItem.of("Дублировать подарок", "Создаст копию со следующим номером #" + Math.min(ColgramLocalProfileStore.MAX_GIFT_NUM, spec.num + 1), R.drawable.msg_copy));
+        actions.add(() -> {
+            LocalGiftSpec dup = ColgramLocalProfileStore.duplicateGift(currentAccount, spec.localId);
+            if (dup != null) {
+                applyAndRefresh();
+                ColgramUiKit.showNotice(this, "Создана копия #" + dup.num, false);
+            }
+        });
+
         items.add(ColgramUiKit.ChoiceItem.of("Переместить выше", index > 0 ? "Поднять в списке подарков" : "Уже в начале списка", R.drawable.msg_go_up));
+        actions.add(() -> {
+            if (index > 0 && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, -1)) {
+                applyAndRefresh();
+            }
+        });
+
         items.add(ColgramUiKit.ChoiceItem.of("Переместить ниже", index < total - 1 ? "Опустить в списке подарков" : "Уже в конце списка", R.drawable.msg_go_down));
+        actions.add(() -> {
+            if (index < total - 1 && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, +1)) {
+                applyAndRefresh();
+            }
+        });
+
         items.add(ColgramUiKit.ChoiceItem.destructive("Удалить локальный подарок", "Убрать из вашего локального профиля", R.drawable.msg_delete));
+        actions.add(() -> ColgramUiKit.showConfirmSheet(act, getResourceProvider(), R.drawable.msg_delete,
+                "Удалить локальный подарок?",
+                "Удалить «" + fullTitle + "» из вашего локального профиля?",
+                "Удалить", true,
+                () -> {
+                    ColgramLocalProfileStore.removeGift(currentAccount, spec.localId);
+                    applyAndRefresh();
+                }, "Отмена", null));
 
         ColgramUiKit.showChoiceSheet(act, getResourceProvider(), R.drawable.menu_gift,
                 fullTitle, "Действия с локальным подарком", items, idx -> {
-                    if (idx == 0) {
-                        TL_stars.SavedStarGift built = ColgramLocalProfileHelper.buildSavedStarGift(currentAccount, spec);
-                        if (built != null) {
-                            ColgramLocalProfileHelper.openLocalGiftSheet(this, currentAccount, built);
-                        }
-                    } else if (idx == 1) {
-                        ColgramLocalProfileStore.togglePin(currentAccount, spec.localId);
-                        ensureEnabledIfCosmeticChanged(true);
-                        applyAndRefresh();
-                    } else if (idx == 2) {
-                        boolean worn = ColgramLocalProfileStore.toggleWearAsTheme(currentAccount, spec.localId);
-                        ensureEnabledIfCosmeticChanged(worn);
-                        applyAndRefresh();
-                        ColgramUiKit.showNotice(this, worn
-                                ? "Шапка оформлена подарком «" + fullTitle + "»"
-                                : "Оформление подарка снято с шапки", false);
-                    } else if (idx == 3) {
-                        boolean hidden = ColgramLocalProfileStore.toggleHidden(currentAccount, spec.localId);
-                        applyAndRefresh();
-                        ColgramUiKit.showNotice(this, hidden ? "Подарок скрыт в профиле" : "Подарок снова виден в профиле", false);
-                    } else if (idx == 4) {
-                        showGiftEditorSheet(spec, -1);
-                    } else if (idx == 5) {
-                        LocalGiftSpec dup = ColgramLocalProfileStore.duplicateGift(currentAccount, spec.localId);
-                        if (dup != null) {
-                            applyAndRefresh();
-                            ColgramUiKit.showNotice(this, "Создана копия #" + dup.num, false);
-                        }
-                    } else if (idx == 6) {
-                        if (index > 0 && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, -1)) {
-                            applyAndRefresh();
-                        }
-                    } else if (idx == 7) {
-                        if (index < total - 1 && ColgramLocalProfileStore.moveGift(currentAccount, spec.localId, +1)) {
-                            applyAndRefresh();
-                        }
-                    } else if (idx == 8) {
-                        ColgramUiKit.showConfirmSheet(act, getResourceProvider(), R.drawable.msg_delete,
-                                "Удалить локальный подарок?",
-                                "Удалить «" + fullTitle + "» из вашего локального профиля?",
-                                "Удалить", true,
-                                () -> {
-                                    ColgramLocalProfileStore.removeGift(currentAccount, spec.localId);
-                                    applyAndRefresh();
-                                }, "Отмена", null);
+                    if (idx >= 0 && idx < actions.size()) {
+                        actions.get(idx).run();
                     }
                 });
     }
@@ -2055,7 +2083,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         if (doc != null) {
             bindDocumentToBackupImageView(img, doc, 40);
         } else {
-            img.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(offlineRawKey, dp(40)));
+            bindOfflineGiftDrawable(img, offlineRawKey, 40);
         }
         card.addView(img, LayoutHelper.createLinear(40, 40, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 4));
 
@@ -2084,7 +2112,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         if (doc != null) {
             bindDocumentToBackupImageView(img, doc, 50);
         } else {
-            img.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable("gift", dp(50)));
+            bindOfflineGiftDrawable(img, "gift", 50);
         }
         card.addView(img, LayoutHelper.createLinear(50, 50, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 6));
 
@@ -2145,8 +2173,34 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         return wrap;
     }
 
+    private static void bindOfflineGiftDrawable(BackupImageView view, String rawKey, int sizeDp) {
+        if (view == null) return;
+        org.telegram.messenger.ImageReceiver receiver = view.getImageReceiver();
+        android.graphics.drawable.Drawable prev = receiver != null ? receiver.getStaticThumb() : null;
+        RLottieDrawable drawable = ColgramLocalProfileHelper.createOfflineGiftDrawable(rawKey, dp(sizeDp));
+        view.setImageDrawable(drawable);
+        if (prev instanceof RLottieDrawable && prev != drawable) {
+            ColgramLocalProfileHelper.recycleOfflineDrawable((RLottieDrawable) prev);
+        }
+    }
+
+    private static void recycleOfflineDrawablesInTree(View root) {
+        if (root == null) return;
+        if (root instanceof BackupImageView) {
+            ColgramLocalProfileHelper.recycleOfflineDrawableFromBackupImageView((BackupImageView) root);
+            return;
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = 0, n = vg.getChildCount(); i < n; i++) {
+                recycleOfflineDrawablesInTree(vg.getChildAt(i));
+            }
+        }
+    }
+
     private static void bindDocumentToBackupImageView(BackupImageView view, TLRPC.Document doc, int sizeDp) {
         if (view == null || doc == null) return;
+        ColgramLocalProfileHelper.recycleOfflineDrawableFromBackupImageView(view);
         TLRPC.PhotoSize thumb = FileLoader.getClosestPhotoSizeWithSize(doc.thumbs, dp(sizeDp));
         SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(doc, Theme.key_windowBackgroundGray, 0.3f);
         String filter = sizeDp + "_" + sizeDp + "_nolimit_pcache";
@@ -2361,6 +2415,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             }
 
             // Floating pinned gifts preview
+            recycleOfflineDrawablesInTree(pinnedGiftsStrip);
             pinnedGiftsStrip.removeAllViews();
             List<LocalGiftSpec> pinned = ColgramLocalProfileStore.getPinnedGifts(currentAccount);
             if (enabled && !pinned.isEmpty()) {
@@ -2382,7 +2437,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                     if (doc != null) {
                         bindDocumentToBackupImageView(icon, doc, 22);
                     } else {
-                        icon.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(g.fallbackRawKey, dp(22)));
+                        bindOfflineGiftDrawable(icon, g.fallbackRawKey, 22);
                     }
                     orb.addView(icon, LayoutHelper.createFrame(22, 22, Gravity.CENTER));
                     orb.setOnClickListener(v -> {
@@ -2488,7 +2543,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             if (doc != null) {
                 bindDocumentToBackupImageView(iconView, doc, 34);
             } else {
-                iconView.setImageDrawable(ColgramLocalProfileHelper.createOfflineGiftDrawable(spec.fallbackRawKey, dp(34)));
+                bindOfflineGiftDrawable(iconView, spec.fallbackRawKey, 34);
             }
 
             titleView.setTextColor(pal.textPrimary);

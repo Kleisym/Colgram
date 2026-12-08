@@ -41,6 +41,9 @@ public final class ColgramUiBridge {
     private static volatile boolean isForeground = false;
     private static final java.util.concurrent.atomic.AtomicInteger startedActivityCount =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicInteger createdActivityCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static volatile Boolean foregroundOrLaunchingOverrideForTest = null;
     private static volatile NoticeDispatcher noticeDispatcher;
 
     public interface NoticeDispatcher {
@@ -115,6 +118,7 @@ public final class ColgramUiBridge {
                 @Override
                 public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
                     currentActivity = new WeakReference<>(activity);
+                    createdActivityCount.incrementAndGet();
                 }
 
                 @Override
@@ -172,6 +176,7 @@ public final class ColgramUiBridge {
 
                 @Override
                 public void onActivityDestroyed(Activity activity) {
+                    createdActivityCount.updateAndGet(v -> v > 0 ? v - 1 : 0);
                     if (isCurrent(activity)) {
                         currentActivity = new WeakReference<>(null);
                     }
@@ -199,6 +204,41 @@ public final class ColgramUiBridge {
      */
     public static boolean isAppInForeground() {
         return isForeground && currentActivity.get() != null;
+    }
+
+    static void setForegroundOrLaunchingOverrideForTest(Boolean override) {
+        foregroundOrLaunchingOverrideForTest = override;
+    }
+
+    static boolean isProcessImportanceForeground() {
+        try {
+            android.app.ActivityManager.RunningAppProcessInfo info =
+                    new android.app.ActivityManager.RunningAppProcessInfo();
+            android.app.ActivityManager.getMyMemoryState(info);
+            return info.importance > 0
+                    && info.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * True when the app is visibly foregrounded OR actively launching into foreground
+     * (Activity created/starting or process importance == IMPORTANCE_FOREGROUND).
+     * Remains false for background broadcasts (e.g. MY_PACKAGE_REPLACED) and background push.
+     */
+    public static boolean isForegroundOrLaunching() {
+        Boolean ov = foregroundOrLaunchingOverrideForTest;
+        if (ov != null) {
+            return ov;
+        }
+        if (isForeground || startedActivityCount.get() > 0) {
+            return true;
+        }
+        if (createdActivityCount.get() > 0 && currentActivity.get() != null) {
+            return true;
+        }
+        return isProcessImportanceForeground();
     }
 
     /**

@@ -376,7 +376,8 @@ static size_t jitter_split_offset(size_t base_cut, size_t min_cut, size_t max_cu
     return lo + (size_t)arc4random_uniform((uint32_t)(hi - lo + 1u));
 }
 
-static int send_all(DesyncConn *conn, const uint8_t *buf, size_t len, int flags) {
+static int send_all_timeout(DesyncConn *conn, const uint8_t *buf, size_t len,
+                            int flags, int pollout_timeout_ms) {
     size_t sent = 0;
     while (sent < len) {
         if (atomic_load_explicit(&conn->closed, memory_order_acquire)) {
@@ -389,13 +390,17 @@ static int send_all(DesyncConn *conn, const uint8_t *buf, size_t len, int flags)
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            int w = wait_pollout_slices(conn, 5000);
+            int w = wait_pollout_slices(conn, pollout_timeout_ms);
             if (w <= 0) return -2;
             continue;
         }
         return -2;
     }
     return 0;
+}
+
+static int send_all(DesyncConn *conn, const uint8_t *buf, size_t len, int flags) {
+    return send_all_timeout(conn, buf, len, flags, 5000);
 }
 
 static int send_tail_split(DesyncConn *conn, const uint8_t *buf, size_t start,
@@ -1474,7 +1479,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeWrite(JNIEnv *env, jclass clazz,
         (*env)->ExceptionClear(env);
         rc = -3;
     } else {
-        rc = send_all(conn, tmp, (size_t)len, 0);
+        rc = send_all_timeout(conn, tmp, (size_t)len, 0, 25000);
     }
     if (heap_fallback) free(tmp);
     conn_release(conn);

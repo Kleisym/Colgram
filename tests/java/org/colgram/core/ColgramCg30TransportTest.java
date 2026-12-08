@@ -328,11 +328,11 @@ public final class ColgramCg30TransportTest {
         check(eco[0] == 75 && eco[3] == 35_000, "Cellular ECO keepalive must be 75s / 35000ms");
         check(doze[0] == 120 && doze[3] == 45_000, "Cellular DOZE keepalive must be 120s / 45000ms");
 
-        // 8. Right-sized thread pools
+        // 8. Right-sized thread pools (CG33: raised dialRacePool=96 & systemWideWorkerPool=512 to eliminate starvation)
         check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 96, "workerPool cap must be 96");
         check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 48, "handshakePool cap must be 48");
-        check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 48, "dialRacePool cap must be 48");
-        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 192, "systemWideWorkerPool cap must be 192");
+        check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 96, "dialRacePool cap must be 96");
+        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 512, "systemWideWorkerPool cap must be 512");
     }
 
     private static final class OpenDummySocket extends Socket {
@@ -407,14 +407,14 @@ public final class ColgramCg30TransportTest {
             check(ColgramTelegramWsBridge.evictExpiredPrewarmedForTest(now + 15_000L) == 1,
                     "95s-old cellular prewarmed session must evict (> 90s TTL)");
 
-            // 3. Staggered cold cellular WSS waves & 2-endpoint connectEdgeRace cap
-            check(Arrays.equals(ColgramTelegramWsBridge.buildColdRaceDelaysMs(true), new long[]{0L, 180L, 380L}),
-                    "Cellular cold delays must be {0, 180, 380}ms");
+            // 3. Staggered cold cellular WSS waves & 2-endpoint connectEdgeRace cap (CG33 tightened delays)
+            check(Arrays.equals(ColgramTelegramWsBridge.buildColdRaceDelaysMs(true), new long[]{0L, 60L, 140L}),
+                    "Cellular cold delays must be {0, 60, 140}ms");
             int[] cellColdModes = ColgramTelegramWsBridge.buildColdRaceModes(
                     ColgramTelegramWsBridge.FRAG_TLS_RECORD_SNI, true, true);
             check(cellColdModes.length == 3, "Cellular cold wave must cap at 3 modes, got " + cellColdModes.length);
-            check(Arrays.equals(ColgramTelegramWsBridge.connectEdgeRaceDelaysMs(true), new long[]{0L, 120L}),
-                    "Cellular connectEdgeRace delays must be {0, 120}ms");
+            check(Arrays.equals(ColgramTelegramWsBridge.connectEdgeRaceDelaysMs(true), new long[]{0L, 60L}),
+                    "Cellular connectEdgeRace delays must be {0, 60}ms");
             List<ColgramTelegramWsBridge.EdgeEndpoint> eps = Arrays.asList(
                     new ColgramTelegramWsBridge.EdgeEndpoint("149.154.167.220", "kws2.web.telegram.org"),
                     new ColgramTelegramWsBridge.EdgeEndpoint("2001:67c:4e8:f004::9", "kws2.web.telegram.org"),

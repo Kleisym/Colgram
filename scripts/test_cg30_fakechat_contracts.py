@@ -102,8 +102,36 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             "parseThreadBackupJson(",
             "importThreadFromJson(",
             "duplicateMessage(",
+            "ensureTablesCreated(",
+            "ensureIndexesCreated(",
+            "ensureAllColumnsPresent(",
+            "buildSchemaUpgradePlan(",
+            "public void onDowngrade(",
+            "public void onOpen(",
         ):
             self.assertIn(required, store_txt, f"missing {required} in Store")
+
+        upg_start = store_txt.index("public void onUpgrade(SQLiteDatabase db")
+        upg_end = store_txt.index("@Override", upg_start + 20)
+        upg_body = store_txt[upg_start:upg_end]
+        self.assertNotIn("onCreate(db)", upg_body, "onUpgrade must not invoke onCreate(db) before ALTER TABLE")
+        self.assertLess(
+            upg_body.index("ensureTablesCreated(db)"),
+            upg_body.index("ensureAllColumnsPresent(db)"),
+            "ensureTablesCreated must precede ensureAllColumnsPresent",
+        )
+        self.assertLess(
+            upg_body.index("ensureAllColumnsPresent(db)"),
+            upg_body.index("ensureIndexesCreated(db)"),
+            "ensureAllColumnsPresent must precede ensureIndexesCreated",
+        )
+
+        list_txt = (TEMPLATES_DIR / "ColgramFakeChatListActivity.java").read_text(encoding="utf-8")
+        for required in (
+            'false, false, false, "Импортировать"',
+            "DialogObject.isEncryptedDialog(",
+        ):
+            self.assertIn(required, list_txt, f"missing {required} in ColgramFakeChatListActivity")
 
         for name in ("ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java"):
             txt = (TEMPLATES_DIR / name).read_text(encoding="utf-8")
@@ -160,6 +188,20 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             "showStatusAndProfileChooserSheet()",
             "directorBarVisible = !ColgramFakeChatStore.isStealthModeEnabled(context);",
             "editText.setHint(LocaleController.getString(R.string.Message));",
+            "mo.viewsReloaded = true",
+            "protected Drawable getNewDrawable()",
+            "protected boolean getNewDrawableMotion()",
+            "cell.isChat",
+            "getStorageQueue()",
+            "src.media instanceof TLRPC.TL_messageMediaPhoto && src.media.photo != null",
+            "doc.attributes != null",
+            "SELECT data, mid, date, read_state, send_state FROM messages_v2",
+            "MessageObject.setUnreadFlags(",
+            "ChatObject.isMegagroup(realChat)",
+            "mo.customName",
+            "mo.customAvatarDrawable",
+            "isRoundVideoDocument(doc)",
+            "thread != null && thread.isChannel() ? View.GONE : View.VISIBLE",
         ):
             self.assertIn(required, chat_txt, f"missing {required} in ColgramFakeChatActivity")
         # Composer hint must stay strictly native "Message" — never leak sender identity
@@ -209,6 +251,7 @@ class TestCg30FakeChatContracts(unittest.TestCase):
                         "colgram_open_fake_chat = 199;",
                         "id == colgram_open_fake_chat",
                         "// colgram-fake-chat-profile-menu",
+                        "// colgram-fake-chat-profile-chat-menu",
                         "// colgram-fake-chat-profile-return",
                         "colgramFromFakeChat",
                     ),
@@ -239,6 +282,61 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             self.assertEqual(_sha256(dst_profile), sha_prof_1, "ProfileActivity SHA-256 drifted on Pass 2")
             self.assertEqual(dst_chat.stat().st_mtime_ns, mtime_chat_1, "ChatActivity mtime drifted on Pass 2")
             self.assertEqual(dst_profile.stat().st_mtime_ns, mtime_prof_1, "ProfileActivity mtime drifted on Pass 2")
+
+            # Verify pristine (unpatched) ProfileActivity.java also patches cleanly in 2 passes
+            pristine_dir = tmp_root / "pristine_check" / "TMessagesProj/src/main/java/org/telegram/ui"
+            pristine_dir.mkdir(parents=True, exist_ok=True)
+            pristine_prof = pristine_dir / "ProfileActivity.java"
+            prof_raw = profile_src.read_bytes()
+            prof_eol = "\r\n" if b"\r\n" in prof_raw else "\n"
+            prof_norm = prof_raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            for snippet in (
+                "\n    private final static int colgram_open_fake_chat = 199;",
+                (
+                    "\n                } else if (id == colgram_open_fake_chat) {\n"
+                    "                    long colgramFakeDid = chatId != 0 ? -chatId : userId;\n"
+                    "                    if (colgramFakeDid != 0 && org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                    "                        ColgramFakeChatActivity.showImportOrOpenSheet(ProfileActivity.this, currentAccount, colgramFakeDid, null);\n"
+                    "                    }"
+                ),
+                (
+                    "\n                // colgram-fake-chat-profile-menu\n"
+                    "                boolean colgramFromFakeChat = parentLayout != null\n"
+                    "                        && parentLayout.getFragmentStack() != null\n"
+                    "                        && parentLayout.getFragmentStack().size() >= 2\n"
+                    "                        && parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 2) instanceof ColgramFakeChatActivity;\n"
+                    "                if (!colgramFromFakeChat\n"
+                    "                        && org.colgram.core.ColgramConfig.isFakeChatEnabled()\n"
+                    "                        && !isBot\n"
+                    "                        && currentEncryptedChat == null\n"
+                    "                        && userId != UserObject.VERIFY\n"
+                    "                        && userId != UserObject.REPLY_BOT) {\n"
+                    "                    otherItem.addSubItem(colgram_open_fake_chat, R.drawable.msg_secret, \"Открыть в фейк-чате\");\n"
+                    "                }"
+                ),
+                (
+                    "        // colgram-fake-chat-profile-return\n"
+                    "        if (parentLayout != null && parentLayout.getFragmentStack() != null && parentLayout.getFragmentStack().size() >= 2 && parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 2) instanceof ColgramFakeChatActivity) {\n"
+                    "            finishFragment();\n"
+                    "            return true;\n"
+                    "        }\n"
+                ),
+            ):
+                prof_norm = prof_norm.replace(snippet, "")
+            pristine_prof.write_bytes((prof_norm.replace("\n", prof_eol)).encode("utf-8"))
+
+            pristine_stats_1 = {"misses": [], "rewrites": []}
+            pp1 = _make_eol_patcher(pristine_stats_1)
+            cg28_fake_chat_patches.apply(str(tmp_root / "pristine_check"), pp1, pp1)
+            self.assertEqual(pristine_stats_1["misses"], [], f"Pristine Pass 1 misses: {pristine_stats_1['misses']}")
+            pristine_sha_1 = _sha256(pristine_prof)
+
+            pristine_stats_2 = {"misses": [], "rewrites": []}
+            pp2 = _make_eol_patcher(pristine_stats_2)
+            cg28_fake_chat_patches.apply(str(tmp_root / "pristine_check"), pp2, pp2)
+            self.assertEqual(pristine_stats_2["misses"], [], f"Pristine Pass 2 misses: {pristine_stats_2['misses']}")
+            self.assertEqual(pristine_stats_2["rewrites"], [], f"Pristine Pass 2 rewrites: {pristine_stats_2['rewrites']}")
+            self.assertEqual(_sha256(pristine_prof), pristine_sha_1, "Pristine ProfileActivity drifted on Pass 2")
 
             # Syntax check patched copies via colgram-check.py
             check_script = SCRIPTS_DIR / "colgram-check.py"

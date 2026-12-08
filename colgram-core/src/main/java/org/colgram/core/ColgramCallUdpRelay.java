@@ -242,6 +242,30 @@ final class ColgramCallUdpRelay {
         upstream.send(upstreamSendPkt);
     }
 
+    private static void safeLogW(String msg) {
+        try {
+            android.util.Log.w("ColgramCallUdp", msg);
+        } catch (Throwable ignored) {}
+    }
+
+    static DatagramSocket openProtectedUpstreamSocket(VpnService vpn) throws IOException {
+        DatagramSocket upstream = new DatagramSocket(null);
+        try {
+            tuneUdpBuffers(upstream);
+            if (!vpn.protect(upstream)) {
+                boolean selfExcluded = (vpn != null && vpn == ColgramDpiBypass.activeSystemDpiVpn());
+                if (!selfExcluded) {
+                    throw new IOException("UDP socket protection failed");
+                }
+                safeLogW("UDP relay protect(upstream) returned false on self-excluded app; continuing unprotected");
+            }
+            return upstream;
+        } catch (IOException | RuntimeException failed) {
+            upstream.close();
+            throw failed;
+        }
+    }
+
     private static DatagramSocket getOrCreateUpstream(VpnService vpn, InetSocketAddress target,
             DatagramSocket relay, Map<InetSocketAddress, DatagramSocket> upstreams,
             Map<InetSocketAddress, InetSocketAddress> targetClients,
@@ -254,10 +278,8 @@ final class ColgramCallUdpRelay {
             if (upstreams.size() >= MAX_PEERS) return null;
             // Same-socket decoy reuse keeps the exact 5-tuple without raw fd extraction
             // or bionic fdsan / Android hidden-API hazards.
-            DatagramSocket upstream = new DatagramSocket(null);
+            DatagramSocket upstream = openProtectedUpstreamSocket(vpn);
             try {
-                tuneUdpBuffers(upstream);
-                if (!vpn.protect(upstream)) throw new IOException("UDP socket protection failed");
                 upstream.connect(target);
                 upstream.setSoTimeout(IDLE_MS);
             } catch (IOException | RuntimeException failed) {

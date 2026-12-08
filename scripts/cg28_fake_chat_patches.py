@@ -357,6 +357,36 @@ def _patch_profile_activity(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-fake-chat-profile-menu",
     )
 
+    # 3b. 3-dot menu shortcut for groups & channels (chatId != 0), stealth-hidden from fake chat
+    _patch_first_matching(
+        profile,
+        [
+            (
+                "                otherItem.addSubItem(leave_group, R.drawable.msg_leave, LocaleController.getString(R.string.DeleteAndExit));\n"
+                "                leaveAction = true;\n"
+                "            }\n"
+                "        }",
+                "                otherItem.addSubItem(leave_group, R.drawable.msg_leave, LocaleController.getString(R.string.DeleteAndExit));\n"
+                "                leaveAction = true;\n"
+                "            }\n"
+                "            // colgram-fake-chat-profile-chat-menu\n"
+                "            boolean colgramFromFakeChatChat = parentLayout != null\n"
+                "                    && parentLayout.getFragmentStack() != null\n"
+                "                    && parentLayout.getFragmentStack().size() >= 2\n"
+                "                    && parentLayout.getFragmentStack().get(parentLayout.getFragmentStack().size() - 2) instanceof ColgramFakeChatActivity;\n"
+                "            if (!colgramFromFakeChatChat\n"
+                "                    && org.colgram.core.ColgramConfig.isFakeChatEnabled()\n"
+                "                    && chat != null) {\n"
+                "                otherItem.addSubItem(colgram_open_fake_chat, R.drawable.msg_secret, \"Открыть в фейк-чате\");\n"
+                "            }\n"
+                "        }",
+            ),
+        ],
+        "ProfileActivity.java 3-dot menu item colgram_open_fake_chat for groups/channels",
+        eol_patch_fn,
+        marker="// colgram-fake-chat-profile-chat-menu",
+    )
+
     # 4. Seamless return back to ColgramFakeChatActivity when pressing "Message" inside real ProfileActivity
     _patch_first_matching(
         profile,
