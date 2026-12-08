@@ -95,6 +95,42 @@ def _patch_eol_variants(
     raise RuntimeError(f"cg30_presence_antiping_patches: anchor missing for {label} in {path}")
 
 
+def _patch_connections_manager(repo_path: str, patch_file_eol=None) -> None:
+    cm_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"
+    )
+    if not os.path.isfile(cm_path):
+        return
+
+    # 0. Non-constructing current-time accessor so early boot / MessagesController.<init> /
+    #    LocaleController.<init> never triggers the LocaleController -> MessagesController ->
+    #    ConnectionsManager -> LocaleController singleton recursion StackOverflowError.
+    _patch_eol_variants(
+        cm_path,
+        [
+            "    public static ConnectionsManager getInstance(int num) {",
+        ],
+        (
+            "    public static int colgramPeekCurrentTime(int account) {\n"
+            "        if (account >= 0 && account < Instance.length) {\n"
+            "            ConnectionsManager cm = Instance[account];\n"
+            "            if (cm != null) {\n"
+            "                int now = cm.getCurrentTime();\n"
+            "                if (now > 0) {\n"
+            "                    return now;\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        return (int) (System.currentTimeMillis() / 1000L);\n"
+            "    }\n\n"
+            "    public static ConnectionsManager getInstance(int num) {"
+        ),
+        "ConnectionsManager add non-constructing colgramPeekCurrentTime helper (CG31)",
+        patch_file_eol=patch_file_eol,
+        marker="public static int colgramPeekCurrentTime(int account)",
+    )
+
+
 def _patch_locale_controller(repo_path: str, patch_file_eol=None) -> None:
     lc_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "LocaleController.java"
@@ -103,10 +139,48 @@ def _patch_locale_controller(repo_path: str, patch_file_eol=None) -> None:
         return
 
     # 1a. Upgrade formatUserStatus observed-presence block: relative minutes (<60m),
-    #     clock time (>=60m), hidden status type guards, and wall-clock fallback when nowSec <= 0.
+    #     clock time (>=60m), hidden status type guards, and non-constructing time lookup.
     _patch_eol_variants(
         lc_path,
         [
+            # Prior CG30 live shape (upgrade getInstance().getCurrentTime() -> colgramPeekCurrentTime())
+            (
+                "        if (org.colgram.core.ColgramConfig.isObservedLastSeenEnabled()\n"
+                "                && user != null && !user.bot && !user.support && !user.self\n"
+                "                && !(user instanceof TLRPC.TL_userEmpty) && !UserObject.isDeleted(user) && !UserObject.isService(user.id)\n"
+                "                && (user.status == null\n"
+                "                        || org.colgram.core.ColgramObservedPresenceStore.isHiddenStatus(user.status.expires)\n"
+                "                        || user.status instanceof TLRPC.TL_userStatusRecently\n"
+                "                        || user.status instanceof TLRPC.TL_userStatusLastWeek\n"
+                "                        || user.status instanceof TLRPC.TL_userStatusLastMonth\n"
+                "                        || user.status instanceof TLRPC.TL_userStatusEmpty\n"
+                "                        || user.status instanceof TLRPC.TL_userStatusHidden)) {\n"
+                "            int colgramObsSec = org.colgram.core.ColgramObservedPresenceStore.getObservedLastSeenSec(\n"
+                "                    ApplicationLoader.applicationContext, user.id);\n"
+                "            if (colgramObsSec > 0) {\n"
+                "                int colgramNowSec = ConnectionsManager.getInstance(currentAccount).getCurrentTime();\n"
+                "                if (colgramNowSec <= 0) {\n"
+                "                    colgramNowSec = (int) (System.currentTimeMillis() / 1000L);\n"
+                "                }\n"
+                "                LocaleInfo colgramLocInfo = getInstance().currentLocaleInfo;\n"
+                '                String colgramLang = colgramLocInfo != null && colgramLocInfo.pluralLangCode != null ? colgramLocInfo.pluralLangCode : (getInstance().currentLocale != null ? getInstance().currentLocale.getLanguage() : "ru");\n'
+                '                boolean colgramIsRu = colgramLang == null || colgramLang.startsWith("ru") || colgramLang.startsWith("uk") || colgramLang.startsWith("be");\n'
+                "                int colgramObsDiff = colgramNowSec - colgramObsSec;\n"
+                "                String colgramRawDate = (colgramNowSec > 0 && colgramObsDiff < org.colgram.core.ColgramObservedPresenceStore.RELATIVE_MINUTES_WINDOW_SEC)\n"
+                "                        ? null : formatDateOnline(colgramObsSec, madeShorter);\n"
+                "                String colgramBaseOnline = org.colgram.core.ColgramObservedPresenceStore.formatRelativeMinutesOrDate(\n"
+                "                        colgramObsSec, colgramNowSec, colgramRawDate, colgramIsRu);\n"
+                "                String colgramFormattedObs = org.colgram.core.ColgramObservedPresenceStore.formatObservedSuffix(\n"
+                "                        colgramObsSec, colgramNowSec, colgramBaseOnline, colgramIsRu);\n"
+                "                if (colgramFormattedObs != null) {\n"
+                "                    return colgramFormattedObs;\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "        if (user == null || user.status == null || user.status.expires == 0 || UserObject.isDeleted(user) || user instanceof TLRPC.TL_userEmpty) {\n"
+                '            return getString("ALongTimeAgo", R.string.ALongTimeAgo);\n'
+                "        } else {"
+            ),
             # Post cg24_sync_auth_patches anchor
             (
                 "        if (org.colgram.core.ColgramConfig.isObservedLastSeenEnabled()\n"
@@ -154,10 +228,7 @@ def _patch_locale_controller(repo_path: str, patch_file_eol=None) -> None:
             "            int colgramObsSec = org.colgram.core.ColgramObservedPresenceStore.getObservedLastSeenSec(\n"
             "                    ApplicationLoader.applicationContext, user.id);\n"
             "            if (colgramObsSec > 0) {\n"
-            "                int colgramNowSec = ConnectionsManager.getInstance(currentAccount).getCurrentTime();\n"
-            "                if (colgramNowSec <= 0) {\n"
-            "                    colgramNowSec = (int) (System.currentTimeMillis() / 1000L);\n"
-            "                }\n"
+            "                int colgramNowSec = ConnectionsManager.colgramPeekCurrentTime(currentAccount);\n"
             "                LocaleInfo colgramLocInfo = getInstance().currentLocaleInfo;\n"
             '                String colgramLang = colgramLocInfo != null && colgramLocInfo.pluralLangCode != null ? colgramLocInfo.pluralLangCode : (getInstance().currentLocale != null ? getInstance().currentLocale.getLanguage() : "ru");\n'
             '                boolean colgramIsRu = colgramLang == null || colgramLang.startsWith("ru") || colgramLang.startsWith("uk") || colgramLang.startsWith("be");\n'
@@ -177,9 +248,9 @@ def _patch_locale_controller(repo_path: str, patch_file_eol=None) -> None:
             '            return getString("ALongTimeAgo", R.string.ALongTimeAgo);\n'
             "        } else {"
         ),
-        "LocaleController.formatUserStatus relative-minute observed formatting & full hidden-status coverage (CG30)",
+        "LocaleController.formatUserStatus relative-minute observed formatting & full hidden-status coverage (CG30/CG31)",
         patch_file_eol=patch_file_eol,
-        marker="ColgramObservedPresenceStore.formatRelativeMinutesOrDate(",
+        marker="int colgramNowSec = ConnectionsManager.colgramPeekCurrentTime(currentAccount);",
     )
 
     # 1b. When exact offline timestamp is cached stale, prefer strictly fresher real observation (>60s newer)
@@ -224,10 +295,29 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
     if not os.path.isfile(mc_path):
         return
 
-    # 2a. Upgrade putUser to also capture Online -> Hidden/Recently transitions & add shared message/reaction helpers
+    # 2a. Upgrade putUser to also capture Online -> Hidden/Recently transitions without ever
+    #     invoking ConnectionsManager.getInstance() unconditionally during MessagesController.<init>()
+    #     (addSupportUser() inserts service users 333000/777000 with status == null).
     _patch_eol_variants(
         mc_path,
         [
+            # Prior CG30 live anchor (upgrade out of unconditional colgramSafeCurrentTimeSec call)
+            (
+                "        updateEmojiStatusUntilUpdate(user.id, user.emoji_status);\n"
+                "        if (!user.bot && !user.support && !user.self && user.id > 0) {\n"
+                "            int colgramPutNow = colgramSafeCurrentTimeSec();\n"
+                "            if (user.status != null && user.status.expires > 0) {\n"
+                "                int colgramPutObs = colgramPutNow > 0 ? Math.min(user.status.expires, colgramPutNow) : user.status.expires;\n"
+                "                org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
+                "                        ApplicationLoader.applicationContext, user.id, colgramPutObs, colgramPutNow);\n"
+                "            } else if (oldUser != null && oldUser.status != null\n"
+                "                    && (oldUser.status instanceof TLRPC.TL_userStatusOnline || (colgramPutNow > 0 && oldUser.status.expires > colgramPutNow - 300))\n"
+                "                    && (user.status == null || org.colgram.core.ColgramObservedPresenceStore.isHiddenStatus(user.status.expires))) {\n"
+                "                org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
+                "                        ApplicationLoader.applicationContext, user.id, colgramPutNow, colgramPutNow);\n"
+                "            }\n"
+                "        }"
+            ),
             # Post cg24_sync_auth_patches anchor
             (
                 "        updateEmojiStatusUntilUpdate(user.id, user.emoji_status);\n"
@@ -243,23 +333,26 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         ],
         (
             "        updateEmojiStatusUntilUpdate(user.id, user.emoji_status);\n"
-            "        if (!user.bot && !user.support && !user.self && user.id > 0) {\n"
-            "            int colgramPutNow = colgramSafeCurrentTimeSec();\n"
+            "        if (!user.bot && !user.support && !user.self && user.id > 0 && !UserObject.isService(user.id)) {\n"
             "            if (user.status != null && user.status.expires > 0) {\n"
+            "                int colgramPutNow = colgramSafeCurrentTimeSec();\n"
             "                int colgramPutObs = colgramPutNow > 0 ? Math.min(user.status.expires, colgramPutNow) : user.status.expires;\n"
             "                org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
             "                        ApplicationLoader.applicationContext, user.id, colgramPutObs, colgramPutNow);\n"
             "            } else if (oldUser != null && oldUser.status != null\n"
-            "                    && (oldUser.status instanceof TLRPC.TL_userStatusOnline || (colgramPutNow > 0 && oldUser.status.expires > colgramPutNow - 300))\n"
             "                    && (user.status == null || org.colgram.core.ColgramObservedPresenceStore.isHiddenStatus(user.status.expires))) {\n"
-            "                org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
-            "                        ApplicationLoader.applicationContext, user.id, colgramPutNow, colgramPutNow);\n"
+            "                int colgramPutNow = colgramSafeCurrentTimeSec();\n"
+            "                if (oldUser.status instanceof TLRPC.TL_userStatusOnline\n"
+            "                        || (colgramPutNow > 0 && oldUser.status.expires > colgramPutNow - 300)) {\n"
+            "                    org.colgram.core.ColgramObservedPresenceStore.recordObservedActivity(\n"
+            "                            ApplicationLoader.applicationContext, user.id, colgramPutNow, colgramPutNow);\n"
+            "                }\n"
             "            }\n"
             "        }"
         ),
-        "MessagesController.putUser record exact status & Online->Hidden transition (CG30)",
+        "MessagesController.putUser record exact status & Online->Hidden transition safely without boot recursion (CG31)",
         patch_file_eol=patch_file_eol,
-        marker="oldUser.status instanceof TLRPC.TL_userStatusOnline || (colgramPutNow > 0 && oldUser.status.expires > colgramPutNow - 300)",
+        marker="if (!user.bot && !user.support && !user.self && user.id > 0 && !UserObject.isService(user.id)) {",
     )
 
     _patch_eol_variants(
@@ -269,8 +362,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         ],
         (
             "    private int colgramSafeCurrentTimeSec() {\n"
-            "        int now = getConnectionsManager().getCurrentTime();\n"
-            "        return now > 0 ? now : (int) (System.currentTimeMillis() / 1000L);\n"
+            "        return org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);\n"
             "    }\n\n"
             "    private boolean colgramRecordObservedFromReactions(TLRPC.TL_messageReactions reactions) {\n"
             "        if (reactions == null || reactions.recent_reactions == null || reactions.recent_reactions.isEmpty()) {\n"
@@ -346,6 +438,27 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "MessagesController add colgramRecordObservedFromMessage/Messages/Reactions helpers (CG30)",
         patch_file_eol=patch_file_eol,
         marker="private boolean colgramRecordObservedFromMessages(ArrayList<TLRPC.Message> msgs)",
+    )
+
+    # Upgrade legacy CG30 colgramSafeCurrentTimeSec() on already-patched live trees (zero-op on pristine)
+    _patch_eol_variants(
+        mc_path,
+        [
+            (
+                "    private int colgramSafeCurrentTimeSec() {\n"
+                "        int now = getConnectionsManager().getCurrentTime();\n"
+                "        return now > 0 ? now : (int) (System.currentTimeMillis() / 1000L);\n"
+                "    }"
+            ),
+        ],
+        (
+            "    private int colgramSafeCurrentTimeSec() {\n"
+            "        return org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);\n"
+            "    }"
+        ),
+        "MessagesController.colgramSafeCurrentTimeSec use non-constructing colgramPeekCurrentTime (CG31)",
+        patch_file_eol=patch_file_eol,
+        marker="return org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);",
     )
 
     # 2b. Persist onlinePrivacy timestamps when they expire in updateTimerProc
@@ -984,6 +1097,7 @@ def _patch_profile_activity(repo_path: str, patch_file_eol=None) -> None:
 
 def apply_cg30_presence_antiping_patches(repo_path: str, patch_file_eol=None) -> None:
     """Apply all CG30 Observed Presence & Anti-Ping Phantom Mention patches cleanly and idempotently."""
+    _patch_connections_manager(repo_path, patch_file_eol=patch_file_eol)
     _patch_locale_controller(repo_path, patch_file_eol=patch_file_eol)
     _patch_messages_controller(repo_path, patch_file_eol=patch_file_eol)
     _patch_messages_storage(repo_path, patch_file_eol=patch_file_eol)

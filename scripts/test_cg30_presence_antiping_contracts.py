@@ -46,6 +46,7 @@ import cg30_presence_antiping_patches
 import spam_storage_patches
 
 PATCH_TARGETS = [
+    "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java",
@@ -191,7 +192,11 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
         self.assertTrue(callable(cg30_presence_antiping_patches.apply_cg30_presence_antiping_patches))
 
     def _assert_patched_tree_invariants(self, staged_root: Path) -> None:
-        lc = _read(staged_root / PATCH_TARGETS[0])
+        cm = _read(staged_root / PATCH_TARGETS[0])
+        self.assertIn("public static int colgramPeekCurrentTime(int account)", cm)
+        self.assertIn("ConnectionsManager cm = Instance[account];", cm)
+
+        lc = _read(staged_root / PATCH_TARGETS[1])
         for sym in (
             "ColgramConfig.isObservedLastSeenEnabled()",
             "ColgramObservedPresenceStore.isHiddenStatus(user.status.expires)",
@@ -199,11 +204,12 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             "user.status instanceof TLRPC.TL_userStatusHidden",
             "ColgramObservedPresenceStore.formatRelativeMinutesOrDate(",
             "ColgramObservedPresenceStore.formatObservedSuffix(",
+            "ConnectionsManager.colgramPeekCurrentTime(currentAccount)",
             "int colgramEffectiveOfflineSec = user.status.expires;",
         ):
             self.assertIn(sym, lc, f"LocaleController missing {sym}")
 
-        mc = _read(staged_root / PATCH_TARGETS[1])
+        mc = _read(staged_root / PATCH_TARGETS[2])
         for sym in (
             "colgramRecordObservedFromMessages(",
             "colgramRecordObservedFromReactions(",
@@ -216,10 +222,21 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             "Integer colgramPrivSec = onlinePrivacy.remove(uid);",
             "oldUser.status instanceof TLRPC.TL_userStatusOnline",
             "onlinePrivacy.containsKey(update.user_id)",
+            "!UserObject.isService(user.id)",
+            "return org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);",
         ):
             self.assertIn(sym, mc, f"MessagesController missing {sym}")
+        # Regression lock (CG31): putUser & colgramSafeCurrentTimeSec MUST NOT call
+        # getConnectionsManager().getCurrentTime() (triggers LocaleController <->
+        # MessagesController <-> ConnectionsManager StackOverflowError on cold start).
+        safe_time_fn = mc.split("private int colgramSafeCurrentTimeSec()", 1)[1].split("}", 1)[0]
+        self.assertNotIn("getConnectionsManager()", safe_time_fn)
+        put_user_body = mc.split("updateEmojiStatusUntilUpdate(user.id, user.emoji_status);", 1)[1].split(
+            "public void putUsers(", 1
+        )[0]
+        self.assertNotIn("if (!user.bot && !user.support && !user.self && user.id > 0) {\n            int colgramPutNow", put_user_body)
 
-        ms = _read(staged_root / PATCH_TARGETS[2])
+        ms = _read(staged_root / PATCH_TARGETS[3])
         for sym in (
             "public int colgramLookupReplyIsSelfState(long dialogId, int msgId)",
             "SELECT out FROM messages_v2 WHERE uid = %d AND mid = %d LIMIT 1",
@@ -228,14 +245,14 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
         ):
             self.assertIn(sym, ms, f"MessagesStorage missing {sym}")
 
-        sc = _read(staged_root / PATCH_TARGETS[3])
+        sc = _read(staged_root / PATCH_TARGETS[4])
         self.assertIn("updateStory.story instanceof TL_stories.TL_storyItem", sc)
         self.assertIn("view.user_id, view.date, colgramViewNow", sc)
 
-        la = _read(staged_root / PATCH_TARGETS[4])
+        la = _read(staged_root / PATCH_TARGETS[5])
         self.assertIn("ColgramObservedPresenceStore.flushNow(ApplicationLoader.applicationContext);", la)
 
-        pa = _read(staged_root / PATCH_TARGETS[5])
+        pa = _read(staged_root / PATCH_TARGETS[6])
         self.assertIn("boolean colgramHasObservedLastSeen = user != null", pa)
 
     def _run_two_pass_check(self, staged_root: Path, label: str, require_writes_p1: bool = True) -> None:
@@ -266,7 +283,7 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             _assert_uniform_eol(self, staged_root / rel)
 
     def test_two_pass_idempotency_on_live_telegram_src(self):
-        if not TG_SRC.is_dir():
+        if not (TG_SRC / "TMessagesProj").is_dir():
             self.skipTest("Telegram-Src not available")
         with tempfile.TemporaryDirectory(prefix="cg30_pres_live_") as tmp:
             stage = Path(tmp)
