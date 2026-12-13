@@ -2996,7 +2996,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java", "ColgramAntiReactionsHelper.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java", "ColgramAntiReactionsHelper.java", "ColgramGuideStageView.java", "ColgramGuideSheet.java", "ColgramSpotlightOverlay.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -8370,6 +8370,9 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramFakeChatListActivity.java",
         "ColgramFakeChatActivity.java",
         "ColgramAntiReactionsHelper.java",
+        "ColgramGuideStageView.java",
+        "ColgramGuideSheet.java",
+        "ColgramSpotlightOverlay.java",
     ):
         if not koliti_enabled and name in koliti_stubbed_ui:
             continue
@@ -14542,6 +14545,7 @@ _SUPERSEDED_PERF_MARKERS = {
         "// colgram-cg28-allow-manual-clear",
     ),
     "MessagesStorage.java perf #3": "colgramPositive",
+    "MessagesStorage.java perf #4": "// colgram-cg34-channel-sign-and-bypass",
     "ChatMessageCell.java perf #1": "colgramConsumePendingDeleteAnim(",
     "ChatMessageCell.java perf #2": "colgramHasPendingDeleteAnim(",
     "ChatMessageCell.java perf #3": "colgramConsumePendingDeleteAnim(deleteDialogId",
@@ -14555,6 +14559,7 @@ _SUPERSEDED_PERF_MARKERS = {
     "Theme.java perf #12": "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();",
     "Theme.java perf #13": "colgramIsScrimOrOverlayBgKey(key)",
     "Theme.java perf #14": "final int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n        final boolean colgramCyber =",
+    "Theme.java perf #18": "// COLGRAM_CG34_MEDIA_LOADER_CONTRAST = 1",
     "Theme.java perf #21": "if (colgramCyber || serviceBitmapShader != null) return 0xffffffff;",
     "Theme.java perf #22": "colgramIsWhiteForegroundKey(key)",
     "Theme.java perf #26": "private static long colgramGetColorInternalPacked(int key, boolean ignoreAnimation)",
@@ -20390,6 +20395,14 @@ def main():
     inject_cg30_anti_reactions_patches(target_repo, _patch_file_eol)
     from cg30_presence_antiping_patches import apply_cg30_presence_antiping_patches as inject_cg30_presence_antiping_patches
     inject_cg30_presence_antiping_patches(target_repo, _patch_file_eol)
+    from cg34_net_theme_patches import apply as inject_cg34_net_theme_patches
+    inject_cg34_net_theme_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg34_msg_adblock_patches import apply as inject_cg34_msg_adblock_patches
+    inject_cg34_msg_adblock_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg34_guides_patches import apply as inject_cg34_guides_patches
+    inject_cg34_guides_patches(target_repo, patch_file_eol=_patch_file_eol, root_dir=root_dir)
+    from cg34_settings_patches import apply as inject_cg34_settings_patches
+    inject_cg34_settings_patches(target_repo, eol_patch_fn=_patch_file_eol)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

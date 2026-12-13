@@ -47,10 +47,13 @@ public final class ColgramCallSocksTunnel {
     /** A separate authenticated loopback listener owned by this exact call tunnel. */
     public static long startLocalDpi(Context context) throws IOException {
         Context app = requireAvailable(context);
-        if (isSystemDpiStartingOrRunning(app) || "stopping".equals(systemDpiStatus(app))) {
+        if (isSystemDpiActiveOrStopping(app)) {
             stopSystemDpi(app);
             if (!awaitStopped(app, 3_500L)) {
-                throw new IOException("Системный DPI-туннель не освободился перед звонком");
+                forceStopSystemDpi(app);
+                if (!awaitStopped(app, 1_500L)) {
+                    throw new IOException("Системный DPI-туннель не освободился перед звонком");
+                }
             }
         }
         long route = ColgramRouteEpoch.snapshot();
@@ -69,6 +72,11 @@ public final class ColgramCallSocksTunnel {
      */
     public static long startSystemDpi(Context context) throws IOException {
         Context app = requireAvailable(context);
+        String st = systemDpiStatus(app);
+        if ("stopping".equals(st) || (!"starting".equals(st) && !"running".equals(st) && isSystemDpiActiveOrStopping(app))) {
+            forceStopSystemDpi(app);
+            awaitStopped(app, 3_500L);
+        }
         ColgramProxyManager.invalidateSystemVpnCache();
         long route = ColgramRouteEpoch.snapshot();
         ColgramDpiBypass.CallListener local = new ColgramDpiBypass.CallListener(true);
@@ -99,15 +107,73 @@ public final class ColgramCallSocksTunnel {
         return "starting".equals(st) || "running".equals(st);
     }
 
+    /**
+     * Authoritative check for whether System-Wide DPI VPN is active, starting, stopping,
+     * or holding a live/zombie TUN or loopback listener.
+     */
+    public static boolean isSystemDpiActiveOrStopping(Context context) {
+        if (ColgramDpiBypass.activeSystemDpiVpn() != null
+                || ColgramDpiBypass.hasActiveSystemDpiListener()) {
+            return true;
+        }
+        if (context == null) return false;
+        String st = systemDpiStatus(context);
+        if ("starting".equals(st) || "running".equals(st) || "stopping".equals(st)) {
+            return true;
+        }
+        try {
+            Object live = service(context).getMethod("isSystemDpiLiveOrStopping").invoke(null);
+            if (Boolean.TRUE.equals(live)) return true;
+        } catch (ReflectiveOperationException | LinkageError ignored) {}
+        return false;
+    }
+
     public static void stopSystemDpi(Context context) {
         if (context == null) return;
         ColgramProxyManager.invalidateSystemVpnCache();
+        ColgramDpiBypass.invalidateOverlayVpnCache();
+        String st = systemDpiStatus(context);
+        if (!"starting".equals(st) && !"running".equals(st) && isSystemDpiActiveOrStopping(context)) {
+            forceStopSystemDpi(context);
+            return;
+        }
         try {
             service(context).getMethod("stopProfile", Context.class, String.class)
                     .invoke(null, context.getApplicationContext(), SYSTEM_DPI);
         } catch (ReflectiveOperationException | LinkageError unavailable) {
-            // Backend unavailable
+            // Backend unavailable: still clean up any orphan listener/reference.
+            ColgramDpiBypass.setActiveSystemDpiVpn(null);
+            ColgramDpiBypass.closeActiveSystemDpiListener();
         }
+    }
+
+    /**
+     * Unconditional teardown for System-Wide DPI VPN, including zombie TUNs, stuck "stopping"
+     * states, or orphaned loopback listeners when ColgramVpnService state desynced.
+     */
+    public static void forceStopSystemDpi(Context context) {
+        ColgramProxyManager.invalidateSystemVpnCache();
+        ColgramDpiBypass.invalidateOverlayVpnCache();
+        try {
+            if (context != null) {
+                Context app = context.getApplicationContext();
+                ColgramConfig.init(app != null ? app : context);
+            }
+            ColgramConfig.setSystemDpiVpnEnabled(false);
+        } catch (Throwable ignored) {}
+        if (context != null) {
+            Context app = context.getApplicationContext();
+            Context target = app != null ? app : context;
+            try {
+                service(target).getMethod("forceStopAll", Context.class).invoke(null, target);
+            } catch (NoSuchMethodException olderBackend) {
+                try {
+                    service(target).getMethod("stop", Context.class).invoke(null, target);
+                } catch (ReflectiveOperationException | LinkageError ignored) {}
+            } catch (ReflectiveOperationException | LinkageError ignored) {}
+        }
+        ColgramDpiBypass.setActiveSystemDpiVpn(null);
+        ColgramDpiBypass.closeActiveSystemDpiListener();
     }
 
     public static String systemDpiLastError(Context context) {
@@ -212,9 +278,7 @@ public final class ColgramCallSocksTunnel {
         if (context == null) throw new IOException("Нет контекста приложения");
         Context app = context.getApplicationContext();
         if (VpnService.prepare(app) != null) throw new IOException("Нужно разрешение Android на VPN");
-        boolean ownSystemDpi = ColgramDpiBypass.activeSystemDpiVpn() != null
-                || isSystemDpiStartingOrRunning(app)
-                || "stopping".equals(systemDpiStatus(app));
+        boolean ownSystemDpi = isSystemDpiActiveOrStopping(app);
         if (!ownSystemDpi) {
             ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
             Network network = manager == null ? null : manager.getActiveNetwork();

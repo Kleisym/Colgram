@@ -138,6 +138,57 @@ public final class ColgramThemePolicy {
         return whiteContrast >= darkContrast ? WHITE : 0xff101418;
     }
 
+    /**
+     * Resolves the circular fill color for audio/voice/document download/play RadialProgress2
+     * buttons drawn on {@code bubbleBg}. Guarantees >= 3.0:1 circle-vs-bubble contrast and
+     * ensures the circle admits a >= 4.5:1 foreground icon via {@link #resolveMediaLoaderIcon}.
+     */
+    public static int resolveMediaLoaderCircle(int rawCircle, int bubbleBg, boolean cyber, boolean outgoing) {
+        int solidBubble = solidSurface(bubbleBg);
+        boolean darkBubble = luminance(solidBubble) < 0.25;
+        if (!cyber && (rawCircle >>> 24) >= 0x80) {
+            int cand = opaque(rawCircle, solidBubble);
+            if (contrast(cand, solidBubble) >= CONTROL
+                    && Math.max(contrast(WHITE, cand), contrast(DEEP_DARK_INK, cand)) >= TEXT) {
+                return cand;
+            }
+        }
+        int[] candidates;
+        if (cyber) {
+            candidates = outgoing
+                    ? new int[]{WHITE, 0xff161c24, 0xffd92638}
+                    : new int[]{0xffd92638, WHITE, 0xff161c24};
+        } else if (darkBubble) {
+            candidates = outgoing
+                    ? new int[]{WHITE, 0xff52a8ff, 0xff2474d6}
+                    : new int[]{0xff2474d6, 0xff52a8ff, WHITE};
+        } else {
+            candidates = outgoing
+                    ? new int[]{0xff267a34, 0xff2474d6, 0xff161c24}
+                    : new int[]{0xff2474d6, 0xff161c24, WHITE};
+        }
+        for (int cand : candidates) {
+            if (contrast(cand, solidBubble) >= CONTROL
+                    && Math.max(contrast(WHITE, cand), contrast(DEEP_DARK_INK, cand)) >= TEXT) {
+                return cand;
+            }
+        }
+        return contrast(WHITE, solidBubble) >= contrast(0xff161c24, solidBubble) ? WHITE : 0xff161c24;
+    }
+
+    /**
+     * Resolves the download/play/pause/cancel icon or progress stroke drawn ON TOP of a circular
+     * media loader button ({@code loaderCircle}). Guarantees >= 4.5:1 contrast against the circle
+     * so the icon never blends into the button background in Cyber, Dark, Light, or custom themes.
+     */
+    public static int resolveMediaLoaderIcon(int rawIcon, int loaderCircle) {
+        int solidCircle = solidSurface(loaderCircle);
+        if ((rawIcon >>> 24) >= 0xb0 && contrast(rawIcon, solidCircle) >= TEXT) {
+            return opaque(rawIcon, solidCircle);
+        }
+        return contrastInkOn(solidCircle);
+    }
+
     /** Repairs dark foregrounds on dark surfaces without corrupting saturated accent/button/badge fills or dark scrims. */
     public static boolean shouldTreatAsDarkForeground(int lightDefaultColor,
                                                       boolean explicitForegroundKey,

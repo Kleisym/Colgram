@@ -4426,71 +4426,75 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         eol_patch_fn,
         marker="public void needShowPremiumBulletin(int type) {\n            if (org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled())",
     )
-    _eol_replace(
-        chat_act,
-        (
-            "                                getMessagesController().disableAds(true);\n"
-            "                            } else {\n"
-            "                                showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
-            "                            }"
-        ),
-        (
-            "                                getMessagesController().disableAds(true);\n"
-            "                            } else {\n"
-            "                                org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
-            "                                botSponsoredMessage = null;\n"
-            "                                updateTopPanel(true);\n"
-            "                                ColgramUiKit.showNotice(this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
-            "                            }"
-        ),
-        "ChatActivity.java CG27 route sponsored banner Remove Ads (1) to Colgram ad-blocker",
-        eol_patch_fn,
-        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                                botSponsoredMessage = null;",
-    )
-    _eol_replace(
-        chat_act,
-        (
-            "                        getMessagesController().disableAds(true);\n"
-            "                    } else {\n"
-            "                        showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
-            "                    }"
-        ),
-        (
-            "                        getMessagesController().disableAds(true);\n"
-            "                    } else {\n"
-            "                        org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
-            "                        botSponsoredMessage = null;\n"
-            "                        updateTopPanel(true);\n"
-            "                        ColgramUiKit.showNotice(this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
-            "                    }"
-        ),
-        "ChatActivity.java CG27 route sponsored banner Remove Ads (2) to Colgram ad-blocker",
-        eol_patch_fn,
-        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                        botSponsoredMessage = null;",
-    )
-    _eol_replace(
-        chat_act,
-        (
-            "            removeFromSponsored(selectedObject);\n"
-            "            removeMessageWithThanos(selectedObject);\n"
-            "        } else {\n"
-            "            showDialog(new PremiumFeatureBottomSheet(ChatActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
-            "        }"
-        ),
-        (
-            "            removeFromSponsored(selectedObject);\n"
-            "            removeMessageWithThanos(selectedObject);\n"
-            "        } else {\n"
-            "            org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
-            "            removeFromSponsored(selectedObject);\n"
-            "            removeMessageWithThanos(selectedObject);\n"
-            "            ColgramUiKit.showNotice(ChatActivity.this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
-            "        }"
-        ),
-        "ChatActivity.java CG27 route hideAds() to Colgram ad-blocker",
-        eol_patch_fn,
-        marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n            removeFromSponsored(selectedObject);",
-    )
+    _ca_cg34_txt = open(chat_act, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(chat_act) else ""
+    if "// colgram-cg34-bot-ad-hide-sync-1" not in _ca_cg34_txt:
+        _eol_replace(
+            chat_act,
+            (
+                "                                getMessagesController().disableAds(true);\n"
+                "                            } else {\n"
+                "                                showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+                "                            }"
+            ),
+            (
+                "                                getMessagesController().disableAds(true);\n"
+                "                            } else {\n"
+                "                                org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+                "                                botSponsoredMessage = null;\n"
+                "                                updateTopPanel(true);\n"
+                "                                ColgramUiKit.showNotice(this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+                "                            }"
+            ),
+            "ChatActivity.java CG27 route sponsored banner Remove Ads (1) to Colgram ad-blocker",
+            eol_patch_fn,
+            marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                                botSponsoredMessage = null;",
+        )
+    if "// colgram-cg34-bot-ad-hide-sync-2" not in _ca_cg34_txt:
+        _eol_replace(
+            chat_act,
+            (
+                "                        getMessagesController().disableAds(true);\n"
+                "                    } else {\n"
+                "                        showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+                "                    }"
+            ),
+            (
+                "                        getMessagesController().disableAds(true);\n"
+                "                    } else {\n"
+                "                        org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+                "                        botSponsoredMessage = null;\n"
+                "                        updateTopPanel(true);\n"
+                "                        ColgramUiKit.showNotice(this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+                "                    }"
+            ),
+            "ChatActivity.java CG27 route sponsored banner Remove Ads (2) to Colgram ad-blocker",
+            eol_patch_fn,
+            marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n                        botSponsoredMessage = null;",
+        )
+    if "// colgram-cg34-hide-ads-order-and-sync" not in _ca_cg34_txt:
+        _eol_replace(
+            chat_act,
+            (
+                "            removeFromSponsored(selectedObject);\n"
+                "            removeMessageWithThanos(selectedObject);\n"
+                "        } else {\n"
+                "            showDialog(new PremiumFeatureBottomSheet(ChatActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true));\n"
+                "        }"
+            ),
+            (
+                "            removeFromSponsored(selectedObject);\n"
+                "            removeMessageWithThanos(selectedObject);\n"
+                "        } else {\n"
+                "            org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n"
+                "            removeFromSponsored(selectedObject);\n"
+                "            removeMessageWithThanos(selectedObject);\n"
+                "            ColgramUiKit.showNotice(ChatActivity.this, R.drawable.msg_cancel, \"Блокировка рекламы Colgram включена\", false);\n"
+                "        }"
+            ),
+            "ChatActivity.java CG27 route hideAds() to Colgram ad-blocker",
+            eol_patch_fn,
+            marker="org.colgram.core.ColgramPremiumConfig.setBlockSponsoredAdsEnabled(true);\n            removeFromSponsored(selectedObject);",
+        )
     photo_viewer = os.path.join(ui, "PhotoViewer.java")
     _eol_replace(
         photo_viewer,

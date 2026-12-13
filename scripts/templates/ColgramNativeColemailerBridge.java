@@ -15,6 +15,8 @@ import org.colgram.core.ColgramFileSafetyPolicy;
 import org.colgram.core.ColgramGhostMode;
 import org.colgram.core.ColgramHookHandler;
 import org.colgram.core.ColgramHttp;
+import org.colgram.core.ColgramLocalReadStore;
+import org.colgram.core.ColgramPremiumConfig;
 import org.colgram.core.ColgramSessionHygiene;
 import org.colgram.core.ColgramShieldConfig;
 import org.colgram.core.ColgramSpamGuard;
@@ -2608,6 +2610,21 @@ public final class ColgramNativeColemailerBridge {
                 return true;
             }
             if (!ColgramConfig.isSpamGuardEnabled()) return false;
+            if (!isContactOrWhitelisted
+                    && ColgramPremiumConfig.isBlockSponsoredAdsEnabled()
+                    && ColgramShieldConfig.isCollapseSpamPingsEnabled()
+                    && !TextUtils.isEmpty(msg.message)
+                    && colgramMaybeHasExplicitAdMarker(msg.message)) {
+                ColgramSpamGuard.SpamReport adReport = ColgramSpamGuard.diagnose(
+                        msg.message, "", null, msg.mentioned, msg.via_bot_id != 0,
+                        isVisualMedia(msg), false, false, Collections.emptyList(),
+                        hasInlineUrlButtons(msg), isForwardedFromChannel(msg),
+                        countCustomEmojiEntities(msg), hasAnyUrlEntity(msg));
+                if (adReport != null && adReport.isExplicitAd && !adReport.isLead) {
+                    clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "explicit_ad_disclosure", true);
+                    return true;
+                }
+            }
             if (msg.post) return false;
 
             boolean isGroup = dialogId < 0L;
@@ -2754,13 +2771,35 @@ public final class ColgramNativeColemailerBridge {
         if (allowCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled() && msg.id > 0) {
             ColgramHookHandler.recordCollapsedSpam(account, dialogId, msg.id, senderId, reason);
         }
-        if (hadMention && msg.id > 0 && ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
-            enqueueServerSpamMentionClear(account, dialogId, msg.id);
+        if (hadMention && msg.id > 0) {
+            if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {
+                ColgramLocalReadStore.recordLocalMentionRead(
+                        ApplicationLoader.applicationContext, account, dialogId, msg.id);
+            } else if (ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
+                enqueueServerSpamMentionClear(account, dialogId, msg.id);
+            }
         }
     }
 
+    private static boolean colgramMaybeHasExplicitAdMarker(String text) {
+        if (text == null || text.length() < 4) return false;
+        String low = text.toLowerCase(Locale.ROOT);
+        return low.contains("erid")
+                || low.contains("#реклам")
+                || low.contains("#промо")
+                || low.contains("#promo")
+                || low.contains("#ad")
+                || low.contains("#sponsored")
+                || low.contains("реклам")
+                || low.contains("маркировк");
+    }
+
     private static void enqueueServerSpamMentionClear(int account, long dialogId, int msgId) {
-        if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) return;
+        if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {
+            ColgramLocalReadStore.recordLocalMentionRead(
+                    ApplicationLoader.applicationContext, account, dialogId, msgId);
+            return;
+        }
         final String key = account + ":" + dialogId;
         boolean shouldSchedule;
         synchronized (mentionBatchLock) {

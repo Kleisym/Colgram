@@ -465,12 +465,49 @@ public final class ColgramFakeChatStore {
             this.reactionsJson = serializeReactions(list);
         }
 
+        public static final String META_REPLY_QUOTE = "reply_quote";
+        public static final String META_REPLY_DELETED_NAME = "reply_deleted_name";
+
         public Map<String, String> getServiceMeta() {
             return deserializeServiceMeta(serviceMetaJson);
         }
 
         public void setServiceMeta(Map<String, String> meta) {
             this.serviceMetaJson = serializeServiceMeta(meta);
+        }
+
+        public String getReplyQuoteText() {
+            Map<String, String> meta = getServiceMeta();
+            String q = meta.get(META_REPLY_QUOTE);
+            return q != null ? q : "";
+        }
+
+        public void setReplyQuoteText(String quoteText) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            String trimmed = quoteText != null ? quoteText.trim() : "";
+            if (trimmed.isEmpty()) {
+                meta.remove(META_REPLY_QUOTE);
+            } else {
+                meta.put(META_REPLY_QUOTE, trimmed);
+            }
+            setServiceMeta(meta);
+        }
+
+        public String getReplyDeletedFallbackName() {
+            Map<String, String> meta = getServiceMeta();
+            String n = meta.get(META_REPLY_DELETED_NAME);
+            return n != null ? n : "";
+        }
+
+        public void setReplyDeletedFallbackName(String name) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            String trimmed = name != null ? name.trim() : "";
+            if (trimmed.isEmpty()) {
+                meta.remove(META_REPLY_DELETED_NAME);
+            } else {
+                meta.put(META_REPLY_DELETED_NAME, trimmed);
+            }
+            setServiceMeta(meta);
         }
 
         public byte[] getWaveformBytes() {
@@ -1924,10 +1961,18 @@ public final class ColgramFakeChatStore {
                     sortOrder = queryNextSortOrderLocked(db, msg.threadId);
                 }
                 int dateSec = msg.dateSec > 0 ? msg.dateSec : (int) (System.currentTimeMillis() / 1000L);
+                int maxDateBefore = queryMaxDateSecLocked(db, msg.threadId);
 
                 ContentValues cv = messageToContentValues(msg, dateSec, sortOrder);
                 long id = db.insert("fake_messages", null, cv);
                 if (id <= 0L) return null;
+
+                if (maxDateBefore > 0 && dateSec < maxDateBefore) {
+                    long normalized = resequenceThreadSortOrdersLocked(db, msg.threadId, id);
+                    if (normalized > 0L) {
+                        sortOrder = normalized;
+                    }
+                }
 
                 ContentValues tv = new ContentValues();
                 tv.put("updated_at", System.currentTimeMillis());
@@ -1955,15 +2000,24 @@ public final class ColgramFakeChatStore {
                 SQLiteDatabase db = helper.getWritableDatabase();
                 if (db == null) return false;
                 FakeThread thread = getThreadLocked(db, msg.threadId);
+                FakeMessage previous = getMessageLocked(db, msg.id);
                 int dateSec = msg.dateSec > 0 ? msg.dateSec : (int) (System.currentTimeMillis() / 1000L);
                 long sortOrder = msg.sortOrder > 0L ? msg.sortOrder : msg.id;
                 ContentValues cv = messageToContentValues(msg, dateSec, sortOrder);
                 int rows = db.update("fake_messages", cv, "id = ?", new String[]{String.valueOf(msg.id)});
-                if (rows > 0 && thread != null) {
-                    ContentValues tv = new ContentValues();
-                    tv.put("updated_at", System.currentTimeMillis());
-                    db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(msg.threadId)});
-                    notifyChanged(thread.account);
+                if (rows > 0) {
+                    if (previous != null && previous.dateSec != dateSec) {
+                        long normalized = resequenceThreadSortOrdersLocked(db, msg.threadId, msg.id);
+                        if (normalized > 0L) {
+                            msg.sortOrder = normalized;
+                        }
+                    }
+                    if (thread != null) {
+                        ContentValues tv = new ContentValues();
+                        tv.put("updated_at", System.currentTimeMillis());
+                        db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(msg.threadId)});
+                        notifyChanged(thread.account);
+                    }
                 }
                 return rows > 0;
             } catch (Throwable err) {
@@ -2046,9 +2100,17 @@ public final class ColgramFakeChatStore {
                 }
                 long sortOrder = queryNextSortOrderLocked(db, src.threadId);
                 int dateSec = copy.dateSec > 0 ? copy.dateSec : (int) (System.currentTimeMillis() / 1000L);
+                int maxDateBefore = queryMaxDateSecLocked(db, src.threadId);
                 ContentValues cv = messageToContentValues(copy, dateSec, sortOrder);
                 long newId = db.insert("fake_messages", null, cv);
                 if (newId <= 0L) return null;
+
+                if (maxDateBefore > 0 && dateSec < maxDateBefore) {
+                    long normalized = resequenceThreadSortOrdersLocked(db, src.threadId, newId);
+                    if (normalized > 0L) {
+                        sortOrder = normalized;
+                    }
+                }
 
                 ContentValues tv = new ContentValues();
                 tv.put("updated_at", System.currentTimeMillis());
@@ -2125,7 +2187,7 @@ public final class ColgramFakeChatStore {
                 SQLiteDatabase db = helper.getReadableDatabase();
                 if (db == null) return out;
                 c = db.rawQuery("SELECT " + MSG_SELECT_COLS
-                                + " FROM fake_messages WHERE thread_id = ? ORDER BY sort_order ASC, id ASC",
+                                + " FROM fake_messages WHERE thread_id = ? ORDER BY date_sec ASC, sort_order ASC, id ASC",
                         new String[]{String.valueOf(threadId)});
                 while (c != null && c.moveToNext()) {
                     out.add(readMessageRow(c));
@@ -2414,6 +2476,102 @@ public final class ColgramFakeChatStore {
             closeQuietly(c);
         }
         return null;
+    }
+
+    /**
+     * Pure-Java chronological ordering comparator: orders messages by (dateSec ASC, sortOrder ASC, id ASC).
+     */
+    public static void sortMessagesChronologically(List<FakeMessage> messages) {
+        if (messages == null || messages.size() <= 1) return;
+        Collections.sort(messages, (a, b) -> {
+            if (a == b) return 0;
+            if (a == null) return 1;
+            if (b == null) return -1;
+            int cmpDate = Integer.compare(a.dateSec, b.dateSec);
+            if (cmpDate != 0) return cmpDate;
+            int cmpSort = Long.compare(a.sortOrder, b.sortOrder);
+            if (cmpSort != 0) return cmpSort;
+            return Long.compare(a.id, b.id);
+        });
+    }
+
+    /**
+     * Sorts messages chronologically and assigns consecutive 1-based sortOrder values (1..N).
+     * Returns true if any message's sortOrder changed.
+     */
+    public static boolean normalizeChronologicalSortOrders(List<FakeMessage> messages) {
+        if (messages == null || messages.isEmpty()) return false;
+        sortMessagesChronologically(messages);
+        boolean changed = false;
+        long nextOrder = 1L;
+        for (int i = 0; i < messages.size(); i++) {
+            FakeMessage m = messages.get(i);
+            if (m == null) continue;
+            if (m.sortOrder != nextOrder) {
+                m.sortOrder = nextOrder;
+                changed = true;
+            }
+            nextOrder++;
+        }
+        return changed;
+    }
+
+    private static int queryMaxDateSecLocked(SQLiteDatabase db, long threadId) {
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT COALESCE(MAX(date_sec), 0) FROM fake_messages WHERE thread_id = ?",
+                    new String[]{String.valueOf(threadId)});
+            if (c != null && c.moveToFirst()) {
+                return Math.max(0, c.getInt(0));
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            closeQuietly(c);
+        }
+        return 0;
+    }
+
+    private static long resequenceThreadSortOrdersLocked(SQLiteDatabase db, long threadId, long targetId) {
+        List<long[]> rows = new ArrayList<>();
+        Cursor c = null;
+        try {
+            c = db.rawQuery(
+                    "SELECT id, date_sec, sort_order FROM fake_messages WHERE thread_id = ? "
+                            + "ORDER BY date_sec ASC, sort_order ASC, id ASC",
+                    new String[]{String.valueOf(threadId)});
+            while (c != null && c.moveToNext()) {
+                rows.add(new long[]{c.getLong(0), c.getInt(1), c.getLong(2)});
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            closeQuietly(c);
+        }
+        if (rows.isEmpty()) return 0L;
+
+        long targetOrder = 0L;
+        db.beginTransaction();
+        try {
+            for (int i = 0; i < rows.size(); i++) {
+                long[] r = rows.get(i);
+                long rowId = r[0];
+                long oldOrder = r[2];
+                long newOrder = i + 1L;
+                if (rowId == targetId) {
+                    targetOrder = newOrder;
+                }
+                if (oldOrder != newOrder) {
+                    ContentValues cv = new ContentValues();
+                    cv.put("sort_order", newOrder);
+                    db.update("fake_messages", cv, "id = ?", new String[]{String.valueOf(rowId)});
+                }
+            }
+            db.setTransactionSuccessful();
+        } catch (Throwable err) {
+            logErrorQuietly("resequenceThreadSortOrdersLocked", err);
+        } finally {
+            db.endTransaction();
+        }
+        return targetOrder;
     }
 
     private static long queryNextSortOrderLocked(SQLiteDatabase db, long threadId) {

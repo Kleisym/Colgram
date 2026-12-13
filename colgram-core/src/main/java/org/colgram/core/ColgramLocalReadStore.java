@@ -3,22 +3,34 @@ package org.colgram.core;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Persistent monotonic local Ghost-Read watermark store per (account, dialogId).
- * Prevents server dialog syncs and cold restarts from resurrecting unread badges
- * or unread dividers for chats already read locally under Ghost Mode.
+ * Persistent monotonic local Ghost-Read watermark & mention-read store per (account, dialogId).
+ * Prevents server dialog syncs and cold restarts from resurrecting unread badges,
+ * unread dividers, or unread @mention badges for chats/mentions already read locally under Ghost Mode.
  * Pure Android Context/SharedPreferences only so pure-JVM tests run cleanly.
  */
 public final class ColgramLocalReadStore {
 
     private static final String PREFS_NAME = "colgram_local_read_watermarks";
     private static final String KEY_PREFIX = "wm_";
+    private static final String KEY_MENTION_WM_PREFIX = "mwm_";
+    private static final String KEY_MENTION_IDS_PREFIX = "mids_";
+    public static final int MAX_READ_MENTION_IDS_PER_DIALOG = 256;
     private static final Object LOCK = new Object();
 
     private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, Integer>> WATERMARKS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, Integer>> MENTION_WATERMARKS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, TreeSet<Integer>>> READ_MENTION_IDS =
             new ConcurrentHashMap<>();
 
     private static volatile SharedPreferences prefs;
@@ -47,28 +59,55 @@ public final class ColgramLocalReadStore {
                     if (all != null) {
                         for (Map.Entry<String, ?> entry : all.entrySet()) {
                             String k = entry.getKey();
-                            if (k == null || !k.startsWith(KEY_PREFIX)) {
-                                continue;
-                            }
-                            int sep = k.indexOf('_', KEY_PREFIX.length());
-                            if (sep <= KEY_PREFIX.length() || sep + 1 >= k.length()) {
+                            if (k == null) {
                                 continue;
                             }
                             Object v = entry.getValue();
-                            if (!(v instanceof Number)) {
-                                continue;
-                            }
-                            int maxId = ((Number) v).intValue();
-                            if (maxId <= 0 || maxId == Integer.MAX_VALUE) {
-                                continue;
-                            }
-                            try {
-                                int account = Integer.parseInt(k.substring(KEY_PREFIX.length(), sep));
-                                long dialogId = Long.parseLong(k.substring(sep + 1));
-                                if (dialogId != 0L) {
-                                    mergeWatermarkLocked(account, dialogId, maxId);
+                            if (k.startsWith(KEY_PREFIX)) {
+                                int sep = k.indexOf('_', KEY_PREFIX.length());
+                                if (sep <= KEY_PREFIX.length() || sep + 1 >= k.length() || !(v instanceof Number)) {
+                                    continue;
                                 }
-                            } catch (Throwable ignored) {}
+                                int maxId = ((Number) v).intValue();
+                                if (maxId <= 0 || maxId == Integer.MAX_VALUE) {
+                                    continue;
+                                }
+                                try {
+                                    int account = Integer.parseInt(k.substring(KEY_PREFIX.length(), sep));
+                                    long dialogId = Long.parseLong(k.substring(sep + 1));
+                                    if (dialogId != 0L) {
+                                        mergeWatermarkLocked(account, dialogId, maxId);
+                                    }
+                                } catch (Throwable ignored) {}
+                            } else if (k.startsWith(KEY_MENTION_WM_PREFIX)) {
+                                int sep = k.indexOf('_', KEY_MENTION_WM_PREFIX.length());
+                                if (sep <= KEY_MENTION_WM_PREFIX.length() || sep + 1 >= k.length() || !(v instanceof Number)) {
+                                    continue;
+                                }
+                                int maxId = ((Number) v).intValue();
+                                if (maxId <= 0) {
+                                    continue;
+                                }
+                                try {
+                                    int account = Integer.parseInt(k.substring(KEY_MENTION_WM_PREFIX.length(), sep));
+                                    long dialogId = Long.parseLong(k.substring(sep + 1));
+                                    if (dialogId != 0L) {
+                                        mergeMentionWatermarkLocked(account, dialogId, maxId);
+                                    }
+                                } catch (Throwable ignored) {}
+                            } else if (k.startsWith(KEY_MENTION_IDS_PREFIX)) {
+                                int sep = k.indexOf('_', KEY_MENTION_IDS_PREFIX.length());
+                                if (sep <= KEY_MENTION_IDS_PREFIX.length() || sep + 1 >= k.length() || !(v instanceof String)) {
+                                    continue;
+                                }
+                                try {
+                                    int account = Integer.parseInt(k.substring(KEY_MENTION_IDS_PREFIX.length(), sep));
+                                    long dialogId = Long.parseLong(k.substring(sep + 1));
+                                    if (dialogId != 0L) {
+                                        mergeMentionIdsFromCsvLocked(account, dialogId, (String) v);
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
                         }
                     }
                 }
@@ -92,6 +131,71 @@ public final class ColgramLocalReadStore {
 
     private static String prefKey(int account, long dialogId) {
         return KEY_PREFIX + account + "_" + dialogId;
+    }
+
+    private static String mentionWmPrefKey(int account, long dialogId) {
+        return KEY_MENTION_WM_PREFIX + account + "_" + dialogId;
+    }
+
+    private static String mentionIdsPrefKey(int account, long dialogId) {
+        return KEY_MENTION_IDS_PREFIX + account + "_" + dialogId;
+    }
+
+    private static boolean mergeMentionWatermarkLocked(int account, long dialogId, int maxId) {
+        if (dialogId == 0L || maxId <= 0) {
+            return false;
+        }
+        ConcurrentHashMap<Long, Integer> map =
+                MENTION_WATERMARKS.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+        Integer prev = map.get(dialogId);
+        if (prev != null && prev >= maxId) {
+            return false;
+        }
+        map.put(dialogId, maxId);
+        return true;
+    }
+
+    private static void mergeMentionIdsFromCsvLocked(int account, long dialogId, String csv) {
+        if (csv == null || csv.isEmpty()) {
+            return;
+        }
+        ConcurrentHashMap<Long, TreeSet<Integer>> accMap =
+                READ_MENTION_IDS.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+        TreeSet<Integer> set = accMap.computeIfAbsent(dialogId, k -> new TreeSet<>());
+        String[] parts = csv.split(",");
+        for (String part : parts) {
+            if (part == null || part.isEmpty()) continue;
+            try {
+                int id = Integer.parseInt(part.trim());
+                if (id > 0) {
+                    set.add(id);
+                }
+            } catch (NumberFormatException ignored) {}
+        }
+        while (set.size() > MAX_READ_MENTION_IDS_PER_DIALOG) {
+            set.pollFirst();
+        }
+        if (set.isEmpty()) {
+            accMap.remove(dialogId, set);
+            if (accMap.isEmpty()) {
+                READ_MENTION_IDS.remove(account, accMap);
+            }
+        }
+    }
+
+    private static String serializeMentionIdsLocked(TreeSet<Integer> set) {
+        if (set == null || set.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(set.size() * 8);
+        boolean first = true;
+        for (Integer id : set) {
+            if (id == null || id <= 0) continue;
+            if (!first) sb.append(',');
+            sb.append(id.intValue());
+            first = false;
+        }
+        return sb.toString();
     }
 
     public static boolean recordLocalRead(Context ctx, int account, long dialogId, int maxId) {
@@ -207,9 +311,326 @@ public final class ColgramLocalReadStore {
         }
     }
 
+    /**
+     * Records a single locally-read @mention message ID under Ghost Read (or Anti-Ping suppression)
+     * so cold restarts and server dialog refreshes never resurrect the mention badge.
+     */
+    public static boolean recordLocalMentionRead(Context ctx, int account, long dialogId, int messageId) {
+        if (dialogId == 0L || messageId <= 0 || messageId == Integer.MAX_VALUE) {
+            return false;
+        }
+        ensureInit(ctx);
+        synchronized (LOCK) {
+            int wm = getLocalMentionReadMaxLocked(account, dialogId);
+            if (wm > 0 && messageId <= wm) {
+                return false;
+            }
+            ConcurrentHashMap<Long, TreeSet<Integer>> accMap =
+                    READ_MENTION_IDS.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+            TreeSet<Integer> set = accMap.computeIfAbsent(dialogId, k -> new TreeSet<>());
+            if (!set.add(messageId)) {
+                return false;
+            }
+            while (set.size() > MAX_READ_MENTION_IDS_PER_DIALOG) {
+                set.pollFirst();
+            }
+            SharedPreferences sp = prefs;
+            if (sp != null) {
+                try {
+                    sp.edit().putString(mentionIdsPrefKey(account, dialogId), serializeMentionIdsLocked(set)).apply();
+                } catch (Throwable ignored) {}
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Records that all @mentions in {@code dialogId} up to {@code upToMessageId} (e.g. {@code top_message})
+     * were locally marked as read under Ghost Mode. Pass {@code Integer.MAX_VALUE} when no top_message
+     * was known yet; the next server sync with a positive top_message will clamp safely.
+     */
+    public static boolean recordAllMentionsRead(Context ctx, int account, long dialogId, int upToMessageId) {
+        if (dialogId == 0L || upToMessageId <= 0) {
+            return false;
+        }
+        ensureInit(ctx);
+        synchronized (LOCK) {
+            boolean updated = mergeMentionWatermarkLocked(account, dialogId, upToMessageId);
+            boolean prunedIds = false;
+            ConcurrentHashMap<Long, TreeSet<Integer>> accMap = READ_MENTION_IDS.get(account);
+            TreeSet<Integer> remaining = null;
+            if (accMap != null) {
+                TreeSet<Integer> set = accMap.get(dialogId);
+                if (set != null && !set.isEmpty()) {
+                    while (!set.isEmpty() && set.first() <= upToMessageId) {
+                        set.pollFirst();
+                        prunedIds = true;
+                    }
+                    if (set.isEmpty()) {
+                        accMap.remove(dialogId, set);
+                        if (accMap.isEmpty()) {
+                            READ_MENTION_IDS.remove(account, accMap);
+                        }
+                    } else {
+                        remaining = set;
+                    }
+                }
+            }
+            if (!updated && !prunedIds) {
+                return false;
+            }
+            SharedPreferences sp = prefs;
+            if (sp != null) {
+                try {
+                    SharedPreferences.Editor ed = sp.edit();
+                    if (updated) {
+                        ed.putInt(mentionWmPrefKey(account, dialogId), upToMessageId);
+                    }
+                    if (prunedIds) {
+                        if (remaining == null || remaining.isEmpty()) {
+                            ed.remove(mentionIdsPrefKey(account, dialogId));
+                        } else {
+                            ed.putString(mentionIdsPrefKey(account, dialogId), serializeMentionIdsLocked(remaining));
+                        }
+                    }
+                    ed.apply();
+                } catch (Throwable ignored) {}
+            }
+            return true;
+        }
+    }
+
+    private static int getLocalMentionReadMaxLocked(int account, long dialogId) {
+        ConcurrentHashMap<Long, Integer> map = MENTION_WATERMARKS.get(account);
+        if (map == null) {
+            return 0;
+        }
+        Integer val = map.get(dialogId);
+        return val != null ? val : 0;
+    }
+
+    public static int getLocalMentionReadMax(Context ctx, int account, long dialogId) {
+        if (dialogId == 0L) {
+            return 0;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            return getLocalMentionReadMaxLocked(account, dialogId);
+        }
+    }
+
+    public static boolean isMentionLocallyRead(Context ctx, int account, long dialogId, int messageId) {
+        if (dialogId == 0L || messageId <= 0) {
+            return false;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            int wm = getLocalMentionReadMaxLocked(account, dialogId);
+            if (wm > 0 && messageId <= wm) {
+                return true;
+            }
+            ConcurrentHashMap<Long, TreeSet<Integer>> accMap = READ_MENTION_IDS.get(account);
+            if (accMap == null) {
+                return false;
+            }
+            TreeSet<Integer> set = accMap.get(dialogId);
+            return set != null && set.contains(messageId);
+        }
+    }
+
+    public static List<Integer> getLocallyReadMentionIds(Context ctx, int account, long dialogId) {
+        if (dialogId == 0L) {
+            return Collections.emptyList();
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            ConcurrentHashMap<Long, TreeSet<Integer>> accMap = READ_MENTION_IDS.get(account);
+            if (accMap == null) {
+                return Collections.emptyList();
+            }
+            TreeSet<Integer> set = accMap.get(dialogId);
+            if (set == null || set.isEmpty()) {
+                return Collections.emptyList();
+            }
+            return Collections.unmodifiableList(new ArrayList<>(set));
+        }
+    }
+
+    public static boolean hasLocalMentionState(Context ctx, int account, long dialogId) {
+        if (dialogId == 0L) {
+            return false;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            if (getLocalMentionReadMaxLocked(account, dialogId) > 0) {
+                return true;
+            }
+            ConcurrentHashMap<Long, TreeSet<Integer>> accMap = READ_MENTION_IDS.get(account);
+            if (accMap == null) {
+                return false;
+            }
+            TreeSet<Integer> set = accMap.get(dialogId);
+            return set != null && !set.isEmpty();
+        }
+    }
+
+    /**
+     * Clamps a server-reported {@code unread_mentions_count} against persistent local mention reads.
+     *
+     * @param remainingUnreadMentionsInDb count of locally cached unread mentions not yet locally read,
+     *                                    or {@code -1} when DB count is unavailable (e.g. UI-only clamp).
+     */
+    public static int clampServerUnreadMentionsCount(
+            Context ctx,
+            int account,
+            long dialogId,
+            int serverUnreadMentions,
+            int topMessageId,
+            int remainingUnreadMentionsInDb,
+            boolean hasHole) {
+        if (dialogId == 0L) {
+            return Math.max(0, serverUnreadMentions);
+        }
+        if (serverUnreadMentions <= 0) {
+            clearMentionsIfCaughtUp(ctx, account, dialogId, 0);
+            return 0;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            int wm = getLocalMentionReadMaxLocked(account, dialogId);
+            if (wm == Integer.MAX_VALUE || (wm > 0 && topMessageId > 0 && topMessageId <= wm)) {
+                return 0;
+            }
+            ConcurrentHashMap<Long, TreeSet<Integer>> accMap = READ_MENTION_IDS.get(account);
+            TreeSet<Integer> set = accMap != null ? accMap.get(dialogId) : null;
+            int localReadCount = 0;
+            if (set != null && !set.isEmpty()) {
+                for (Integer mid : set) {
+                    if (mid == null || mid <= wm) continue;
+                    if (topMessageId > 0 && mid > topMessageId) continue;
+                    localReadCount++;
+                }
+            }
+            if (wm <= 0 && localReadCount == 0) {
+                return serverUnreadMentions;
+            }
+            if (!hasHole && remainingUnreadMentionsInDb >= 0) {
+                return Math.max(0, Math.min(serverUnreadMentions, remainingUnreadMentionsInDb));
+            }
+            int adjusted = Math.max(0, serverUnreadMentions - localReadCount);
+            if (wm > 0 && remainingUnreadMentionsInDb >= 0) {
+                adjusted = Math.min(adjusted, remainingUnreadMentionsInDb);
+            }
+            return adjusted;
+        }
+    }
+
+    public static boolean clearMentionsIfCaughtUp(Context ctx, int account, long dialogId, int serverUnreadMentionsCount) {
+        if (dialogId == 0L || serverUnreadMentionsCount > 0) {
+            return false;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            boolean hadWm = false;
+            ConcurrentHashMap<Long, Integer> wmMap = MENTION_WATERMARKS.get(account);
+            if (wmMap != null && wmMap.remove(dialogId) != null) {
+                hadWm = true;
+                if (wmMap.isEmpty()) {
+                    MENTION_WATERMARKS.remove(account, wmMap);
+                }
+            }
+            boolean hadIds = false;
+            ConcurrentHashMap<Long, TreeSet<Integer>> idMap = READ_MENTION_IDS.get(account);
+            if (idMap != null && idMap.remove(dialogId) != null) {
+                hadIds = true;
+                if (idMap.isEmpty()) {
+                    READ_MENTION_IDS.remove(account, idMap);
+                }
+            }
+            if (!hadWm && !hadIds) {
+                return false;
+            }
+            SharedPreferences sp = prefs;
+            if (sp != null) {
+                try {
+                    SharedPreferences.Editor ed = sp.edit();
+                    if (hadWm) ed.remove(mentionWmPrefKey(account, dialogId));
+                    if (hadIds) ed.remove(mentionIdsPrefKey(account, dialogId));
+                    ed.apply();
+                } catch (Throwable ignored) {}
+            }
+            return true;
+        }
+    }
+
+    public static void clearMentionsForDialog(Context ctx, int account, long dialogId) {
+        clearMentionsIfCaughtUp(ctx, account, dialogId, 0);
+    }
+
+    public static boolean hasPendingMentionReads(Context ctx, int account) {
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            ConcurrentHashMap<Long, Integer> wmMap = MENTION_WATERMARKS.get(account);
+            if (wmMap != null && !wmMap.isEmpty()) {
+                return true;
+            }
+            ConcurrentHashMap<Long, TreeSet<Integer>> idMap = READ_MENTION_IDS.get(account);
+            return idMap != null && !idMap.isEmpty();
+        }
+    }
+
+    /**
+     * Returns an immutable snapshot of dialogs with pending local mention reads for {@code account}:
+     * value {@code > 0} indicates watermark (flush via {@code TL_messages_readMentions}), while
+     * {@code 0} indicates individual mention IDs only (query via {@link #getLocallyReadMentionIds}).
+     */
+    public static Map<Long, Integer> getPendingMentionFlushDialogs(Context ctx, int account) {
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            LinkedHashMap<Long, Integer> out = new LinkedHashMap<>();
+            ConcurrentHashMap<Long, Integer> wmMap = MENTION_WATERMARKS.get(account);
+            if (wmMap != null) {
+                for (Map.Entry<Long, Integer> e : wmMap.entrySet()) {
+                    if (e.getKey() != null && e.getKey() != 0L && e.getValue() != null && e.getValue() > 0) {
+                        out.put(e.getKey(), e.getValue());
+                    }
+                }
+            }
+            ConcurrentHashMap<Long, TreeSet<Integer>> idMap = READ_MENTION_IDS.get(account);
+            if (idMap != null) {
+                for (Map.Entry<Long, TreeSet<Integer>> e : idMap.entrySet()) {
+                    if (e.getKey() != null && e.getKey() != 0L
+                            && e.getValue() != null && !e.getValue().isEmpty()
+                            && !out.containsKey(e.getKey())) {
+                        out.put(e.getKey(), 0);
+                    }
+                }
+            }
+            return out.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(out);
+        }
+    }
+
     public static void resetForTests() {
         synchronized (LOCK) {
             WATERMARKS.clear();
+            MENTION_WATERMARKS.clear();
+            READ_MENTION_IDS.clear();
             prefs = null;
             initialized = false;
         }

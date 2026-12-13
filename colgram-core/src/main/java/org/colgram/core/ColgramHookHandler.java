@@ -979,11 +979,15 @@ public class ColgramHookHandler {
 
     /**
      * Determines whether deleted messages/history should be preserved locally for {@code dialogId}.
-     * For 1-on-1 user DMs ({@code dialogId > 0L}) that are currently muted, honors the per-user
-     * {@link ColgramConfig#isKeepDeletedForMutedDm(long)} toggle (default {@code true}).
+     * Honors the per-dialog (DM / group / channel) {@link ColgramConfig#isAllowDeleteForDialog(long)}
+     * bypass toggle first (default {@code false}), and for 1-on-1 user DMs ({@code dialogId > 0L})
+     * that are currently muted, honors {@link ColgramConfig#isKeepDeletedForMutedDm(long)}.
      */
     public static boolean shouldPreserveDeletedForDialog(long dialogId, boolean isDialogMuted) {
         if (dialogId == 0L || !ColgramConfig.isAntiDeleteEnabled()) {
+            return false;
+        }
+        if (ColgramConfig.isAllowDeleteForDialog(dialogId)) {
             return false;
         }
         if (dialogId > 0L && isDialogMuted && !ColgramConfig.isKeepDeletedForMutedDm(dialogId)) {
@@ -1772,7 +1776,8 @@ public class ColgramHookHandler {
     }
 
     public static java.util.List<Integer> getPreservedDeletedMessageIds(int account, long dialogId) {
-        if (!ColgramConfig.isAntiDeleteEnabled() || appContext == null || dialogId == 0) {
+        if (!ColgramConfig.isAntiDeleteEnabled() || appContext == null || dialogId == 0
+                || ColgramConfig.isAllowDeleteForDialog(dialogId)) {
             return new java.util.ArrayList<>();
         }
         return ColgramDatabase.getInstance(appContext).getDeletedMessageIdsForDialog(resolveAccountOrSelected(account), dialogId);

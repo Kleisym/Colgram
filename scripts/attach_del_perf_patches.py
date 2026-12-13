@@ -2012,28 +2012,30 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "MessagesStorage.java O(1) deleteDialog(messagesOnly==1) via TABLE_DELETED_DIALOGS",
         )
 
-    eol_patch_fn(
-        msgs_storage,
-        "                            if (DialogObject.isEncryptedDialog(did) || deleteFiles) {\n"
-        "                                addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);\n"
-        "                            }",
-        "                            if ((DialogObject.isEncryptedDialog(did) || deleteFiles)\n"
-        "                                    && !org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(did, mid)) {\n"
-        "                                addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);\n"
-        "                            }",
-        "MessagesStorage.java preserve cached media of anti-deleted messages_v2",
-    )
+    _ms_cur = open(msgs_storage, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(msgs_storage) else ""
+    if "isMessageMarkedDeleted(currentAccount, did, mid)" not in _ms_cur:
+        eol_patch_fn(
+            msgs_storage,
+            "                            if (DialogObject.isEncryptedDialog(did) || deleteFiles) {\n"
+            "                                addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);\n"
+            "                            }",
+            "                            if ((DialogObject.isEncryptedDialog(did) || deleteFiles)\n"
+            "                                    && !org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(did, mid)) {\n"
+            "                                addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);\n"
+            "                            }",
+            "MessagesStorage.java preserve cached media of anti-deleted messages_v2",
+        )
 
-    eol_patch_fn(
-        msgs_storage,
-        "                            data.reuse();\n"
-        "                            addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);",
-        "                            data.reuse();\n"
-        "                            if (!org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(did, mid)) {\n"
-        "                                addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);\n"
-        "                            }",
-        "MessagesStorage.java preserve cached media of anti-deleted messages_topics",
-    )
+        eol_patch_fn(
+            msgs_storage,
+            "                            data.reuse();\n"
+            "                            addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);",
+            "                            data.reuse();\n"
+            "                            if (!org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(did, mid)) {\n"
+            "                                addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, false);\n"
+            "                            }",
+            "MessagesStorage.java preserve cached media of anti-deleted messages_topics",
+        )
 
     def patch_msgs_storage_tx_and_filter(content: str) -> str:
         norm = content.replace("\r\n", "\n")

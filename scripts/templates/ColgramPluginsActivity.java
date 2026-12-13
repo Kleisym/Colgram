@@ -75,6 +75,7 @@ public class ColgramPluginsActivity extends BaseFragment {
     private static final String TAG = "ColgramPlugins";
     /** Request code for the SAF .py picker. */
     private static final int REQ_PICK_PY = 4801;
+    private static final int MENU_GUIDE = 105;
 
     private RecyclerListView listView;
     private ListAdapter listAdapter;
@@ -149,16 +150,23 @@ public class ColgramPluginsActivity extends BaseFragment {
                     pickPluginFile();
                 } else if (id == 103) {
                     loadCatalog(true);
+                } else if (id == MENU_GUIDE) {
+                    ColgramGuideSheet.showGuide(ColgramPluginsActivity.this, ColgramGuideSheet.GUIDE_PLUGINS);
                 }
             }
         });
         ActionBarMenuItem addMenu = actionBar.createMenu().addItem(104, R.drawable.msg_add);
         addMenu.setContentDescription("Добавить плагин");
+        addMenu.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_plugins_add");
         addMenu.addSubItem(100, R.drawable.msg_edit, "Написать код вручную");
         addMenu.addSubItem(101, R.drawable.msg_link, "Установить по ссылке");
         addMenu.addSubItem(102, R.drawable.msg_filehq, "Установить из файла");
         ActionBarMenuItem refresh = actionBar.createMenu().addItem(103, R.drawable.msg_retry);
         refresh.setContentDescription("Обновить каталог");
+        refresh.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_plugins_refresh");
+        ActionBarMenuItem guideBtn = actionBar.createMenu().addItem(MENU_GUIDE, R.drawable.msg_info);
+        guideBtn.setContentDescription("Интерактивный гайд");
+        guideBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_plugins_help");
 
         fragmentView = new FrameLayout(context);
         FrameLayout frameLayout = (FrameLayout) fragmentView;
@@ -1016,6 +1024,17 @@ public class ColgramPluginsActivity extends BaseFragment {
         public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
             Row row = rowAt(position);
             if (row == null) return;
+            String guideTag = null;
+            if (row.kind == Row.KIND_FEATURE && "auto_reply".equals(row.featureKey)) {
+                guideTag = "guide_plugins_builtin";
+            } else if (row.kind == Row.KIND_HEADER && row.header != null && row.header.startsWith("Каталог")) {
+                guideTag = "guide_plugins_catalog";
+            } else if (row.kind == Row.KIND_INSTALL_URL) {
+                guideTag = "guide_plugins_url";
+            } else if (row.kind == Row.KIND_NEW_PLUGIN) {
+                guideTag = "guide_plugins_new";
+            }
+            holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, guideTag);
             Row nextRow = rowAt(position + 1);
             boolean divider = nextRow != null && nextRow.kind != Row.KIND_HEADER && nextRow.kind != Row.KIND_SHADOW;
             switch (holder.getItemViewType()) {

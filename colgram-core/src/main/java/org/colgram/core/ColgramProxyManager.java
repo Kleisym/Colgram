@@ -995,7 +995,11 @@ public class ColgramProxyManager {
                         boolean crossTransport = (prevTransport != TRANSPORT_NONE && physTransport != TRANSPORT_NONE
                                 && prevTransport != physTransport)
                                 || (ColgramDpiBypass.isCellularNetwork() != prevCellular);
-                        if (crossTransport) {
+                        if (crossTransport
+                                && !shouldDedupeNetworkTransition(lastPhysicalTransitionTransport,
+                                        physTransport != TRANSPORT_NONE ? physTransport
+                                                : (ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI),
+                                        lastPhysicalTransitionHandledAtMs, safeClockMs())) {
                             invalidateNetworkProbeState("cellular transport changed");
                         }
                         return;
@@ -1103,8 +1107,13 @@ public class ColgramProxyManager {
                                 && prevTransport != physTransport)
                                 || (ColgramDpiBypass.isCellularNetwork() != prevCellular);
                         if (crossTransport) {
-                            lastCapInvalidateAtMs = nowMs;
-                            invalidateNetworkProbeState("cellular transport changed");
+                            if (!shouldDedupeNetworkTransition(lastPhysicalTransitionTransport,
+                                    physTransport != TRANSPORT_NONE ? physTransport
+                                            : (ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI),
+                                    lastPhysicalTransitionHandledAtMs, nowMs)) {
+                                lastCapInvalidateAtMs = nowMs;
+                                invalidateNetworkProbeState("cellular transport changed");
+                            }
                         } else if (validatedRecovered && initialNetworkSeen
                                 && !isTelegramConnected()
                                 && (lastCapInvalidateAtMs == 0L || nowMs - lastCapInvalidateAtMs >= 1_500L)) {
@@ -1499,6 +1508,11 @@ public class ColgramProxyManager {
         directRouteCheckedAt = 0L;
         localRouteUnavailableUntil = 0L;
         if (networkSwitched) {
+            recordPhysicalTransitionHandled(
+                    lastConfirmedTransport != TRANSPORT_NONE
+                            ? lastConfirmedTransport
+                            : (ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI),
+                    safeClockMs());
             tgConnectedSinceElapsedMs = 0L;
             l3RelayRound = 0;
             l3ZeroRelayStreak = 0;
@@ -1550,8 +1564,10 @@ public class ColgramProxyManager {
                     tgnetCheckConnection();
                 }
                 if (backgroundProxySelection != null) backgroundProxyTick(backgroundProxySelection);
-                else if (manual || catalogDiscoveryNeeded()
-                        || (!connected && backgroundRelayOrProxyWorkNeeded(false))) {
+                else if (manual
+                        || (!isPassiveCatalogWorkSuppressedWhenLocalHealthy()
+                                && (catalogDiscoveryNeeded()
+                                        || (!connected && backgroundRelayOrProxyWorkNeeded(false))))) {
                     scheduleBackgroundProxyCheck(manual ? 0L : PASSIVE_CATALOG_SETTLE_AFTER_CONNECT_MS);
                 }
             });
@@ -1559,6 +1575,26 @@ public class ColgramProxyManager {
         try {
             Log.i(TAG, "invalidated direct-route probe cache (" + reason + ", cellular=" + ColgramDpiBypass.isCellularNetwork() + ")");
         } catch (Throwable ignored) {}
+    }
+
+    private static volatile long lastPhysicalTransitionHandledAtMs = 0L;
+    private static volatile int lastPhysicalTransitionTransport = TRANSPORT_NONE;
+    static final long NETWORK_TRANSITION_DEDUPE_MS = 2_500L;
+
+    static boolean shouldDedupeNetworkTransition(int prevHandledTransport, int newTransport,
+                                                 long lastHandledAtMs, long nowMs) {
+        return prevHandledTransport != TRANSPORT_NONE
+                && prevHandledTransport == newTransport
+                && lastHandledAtMs > 0L
+                && nowMs >= lastHandledAtMs
+                && (nowMs - lastHandledAtMs) < NETWORK_TRANSITION_DEDUPE_MS;
+    }
+
+    private static void recordPhysicalTransitionHandled(int transport, long nowMs) {
+        if (transport != TRANSPORT_NONE) {
+            lastPhysicalTransitionTransport = transport;
+            lastPhysicalTransitionHandledAtMs = nowMs;
+        }
     }
 
     static boolean shouldSkipDoubleWipeOnVpnRecovery(boolean transportChanged, boolean wasLost,
@@ -1607,7 +1643,12 @@ public class ColgramProxyManager {
         if (!transportChanged && !wasLost) {
             return;
         }
-        if (shouldSkipDoubleWipeOnVpnRecovery(transportChanged, wasLost, lastVpnLossWipeAtMs, safeClockMs())) {
+        long nowVpnMs = safeClockMs();
+        if (shouldDedupeNetworkTransition(lastPhysicalTransitionTransport, newTransport,
+                lastPhysicalTransitionHandledAtMs, nowVpnMs)) {
+            return;
+        }
+        if (shouldSkipDoubleWipeOnVpnRecovery(transportChanged, wasLost, lastVpnLossWipeAtMs, nowVpnMs)) {
             ColgramDpiBypass.clearTransientCooldowns();
             tgnetSoftResume("vpn handover recovered");
             return;
@@ -1620,6 +1661,8 @@ public class ColgramProxyManager {
         lastConfirmedIface = "";
         defaultNetworkLost = false;
         lastVpnLossWipeAtMs = 0L;
+        lastPhysicalTransitionHandledAtMs = 0L;
+        lastPhysicalTransitionTransport = TRANSPORT_NONE;
         lastActiveNetworkHandle = -1L;
         lastNetworkValidated = false;
     }
@@ -1645,6 +1688,7 @@ public class ColgramProxyManager {
         }
         if (ColgramConfig.isBuiltinProxyEnabled()
                 && !isBackgroundCellularCatalogSuppressed()
+                && !isPassiveCatalogWorkSuppressedWhenLocalHealthy()
                 && (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false))) {
             sweepFast(null);
         }
@@ -1686,6 +1730,7 @@ public class ColgramProxyManager {
             try {
                 if (ColgramConfig.isBuiltinProxyEnabled()
                         && !isBackgroundCellularCatalogSuppressed()
+                        && !isPassiveCatalogWorkSuppressedWhenLocalHealthy()
                         && (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false))) {
                     fetchAndVerifyAllSources();
                 }
@@ -1820,6 +1865,7 @@ public class ColgramProxyManager {
                     try {
                         if (!ColgramUiBridge.isAppInForeground()
                                 || ColgramPowerGuard.shouldThrottle(appContext)
+                                || isPassiveCatalogWorkSuppressedWhenLocalHealthy()
                                 || (!catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false))) {
                             return;
                         }
@@ -4928,6 +4974,7 @@ public static void reportProxyFailure() {
     private static void fetchAndVerifyAllSources(boolean foreground) {
         if (!foreground && isBackgroundCellularCatalogSuppressed()) return;
         if (!foreground && !catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false)) return;
+        if (!foreground && isPassiveCatalogWorkSuppressedWhenLocalHealthy()) return;
         if (!fetchingSources.compareAndSet(false, true)) return;
         try {
             long now = SystemClock.elapsedRealtime();
@@ -6824,6 +6871,28 @@ public static void reportProxyFailure() {
             boolean strictL3, boolean autoProxyEnabled) {
         return !inForeground && !manualScan && cellular
                 && telegramConnected && localDpiBound && !strictL3 && !autoProxyEnabled;
+    }
+
+    static boolean shouldSuppressPassiveCatalogWorkWhenLocalHealthy(
+            boolean localDpiBound,
+            boolean telegramConnected,
+            boolean proxyScreenVisible,
+            boolean manualScan,
+            boolean autoProxyEnabled,
+            boolean strictL3) {
+        return localDpiBound && telegramConnected
+                && !proxyScreenVisible && !manualScan
+                && !autoProxyEnabled && !strictL3;
+    }
+
+    private static boolean isPassiveCatalogWorkSuppressedWhenLocalHealthy() {
+        return shouldSuppressPassiveCatalogWorkWhenLocalHealthy(
+                ColgramDpiBypass.isBound(),
+                isTelegramConnected(),
+                isProxyScreenVisible(),
+                manualCatalogScanRequested,
+                ColgramConfig.isAutoProxyEnabled(),
+                ColgramDpiBypass.isStrictL3WhitelistDetected());
     }
 
     private static boolean isBackgroundCellularCatalogSuppressed() {

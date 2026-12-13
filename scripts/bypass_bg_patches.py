@@ -2469,6 +2469,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private boolean isCdn;
     private byte[] cdnIv;""",
         "FileLoadOperation.java per-network CDN DC 203 fallback-on-error tracker",
+        superseded_marker="// COLGRAM_CG34_CDN_WSS_GATE = 1",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -4923,6 +4924,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         return "YouTube, Discord, браузеры и звонки • без внешнего VPN";
     }""",
         "ProxyListActivity.java surface failed status in colgramSystemDpiStatus",
+        superseded_marker="// COLGRAM_CG34_SYSVPN_FORCE_STOP = 1",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -5609,6 +5611,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         listAdapter.notifyItemChanged(position);
     }""",
         "ProxyListActivity.java update bound TextCheckCell without icon/animation flicker",
+        superseded_marker="// COLGRAM_CG34_SYSVPN_PAYLOAD = 1",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -5942,6 +5945,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         checkCell.setTextAndValueAndCheck("Обход для всех приложений", colgramSystemDpiStatus(),
                                 sysActive, true, false);""",
         "ProxyListActivity.java align useProxyRow subtitle/icon and remove colgramSystemDpiRow bottom divider",
+        superseded_marker="// COLGRAM_CG34_SYSVPN_BIND = 1",
     )
     _patch_eol_variants(
         eol_patch_fn,

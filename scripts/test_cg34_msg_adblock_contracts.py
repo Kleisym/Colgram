@@ -1,0 +1,519 @@
+# -*- coding: utf-8 -*-
+"""CG34 Messaging, Channel Anti-Delete, Ghost Read/Mentions & Ad-Blocker Contract + 2-Pass Idempotency Tests.
+
+Verifies:
+1. Core stores (ColgramConfig.java, ColgramHookHandler.java, ColgramLocalReadStore.java)
+   contracts & pure LF EOL preservation.
+2. Templates (ColgramNativeColemailerBridge.java, ColgramPremiumActivity.java)
+   contracts & strict CRLF EOL preservation.
+3. Strict 2-pass idempotency (0 misses on Pass 1, 0 rewrites on Pass 2) of
+   `cg34_msg_adblock_patches.apply()` on an isolated copy of live Telegram-Src.
+4. Semantic wiring locks across ApplicationLoader, VideoAds, MessagesController,
+   MessagesStorage, ChatMessageCell, and ChatActivity + balanced Java brace/paren syntax.
+"""
+from __future__ import annotations
+
+import hashlib
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+TEMPLATES = SCRIPTS / "templates"
+CORE = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
+TG_SRC = ROOT / "Telegram-Src"
+
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+TARGET_RELS = (
+    "TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java",
+    "TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java",
+    "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
+    "TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java",
+    "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java",
+    "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+)
+
+
+def _read_norm(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+
+
+def _assert_uniform_eol(tc: unittest.TestCase, path: Path, expect_crlf: bool) -> None:
+    raw = path.read_bytes()
+    crlf = raw.count(b"\r\n")
+    bare_lf = raw.count(b"\n") - crlf
+    if expect_crlf:
+        tc.assertEqual(bare_lf, 0, f"{path.name} must be pure CRLF (found {bare_lf} bare LF)")
+        tc.assertGreater(crlf, 0, f"{path.name} must have CRLF lines")
+    else:
+        tc.assertEqual(crlf, 0, f"{path.name} must be pure LF (found {crlf} CRLF)")
+        tc.assertGreater(bare_lf, 0, f"{path.name} must have LF lines")
+
+
+def _check_java_brace_balance(src: str, name: str) -> None:
+    depth_curly = 0
+    depth_paren = 0
+    in_str = False
+    in_char = False
+    in_line_comment = False
+    in_block_comment = False
+    escape = False
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 1
+        elif in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        elif in_char:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == "'":
+                in_char = False
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                i += 1
+            elif ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 1
+            elif ch == '"':
+                in_str = True
+            elif ch == "'":
+                in_char = True
+            elif ch == "{":
+                depth_curly += 1
+            elif ch == "}":
+                depth_curly -= 1
+                if depth_curly < 0:
+                    raise AssertionError(f"Negative curly depth in {name} at offset {i}")
+            elif ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren -= 1
+                if depth_paren < 0:
+                    raise AssertionError(f"Negative paren depth in {name} at offset {i}")
+        i += 1
+    if depth_curly != 0 or depth_paren != 0:
+        raise AssertionError(f"Unbalanced delimiters in {name}: curly={depth_curly}, paren={depth_paren}")
+
+
+def _make_eol_recorder(misses: list[str], rewrites: list[str]):
+    def _eol_patch(path: str, old: str, new: str, label: str = "") -> bool:
+        p = Path(path)
+        if not p.is_file():
+            misses.append(f"MISSING {label} ({p.name})")
+            return False
+        raw = p.read_bytes()
+        use_crlf = b"\r\n" in raw
+        norm = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+        old_norm = old.replace("\r\n", "\n")
+        new_norm = new.replace("\r\n", "\n")
+        if new_norm and new_norm in norm:
+            return False
+        if old_norm not in norm:
+            misses.append(f"ANCHOR MISS: {label} ({p.name})")
+            return False
+        updated = norm.replace(old_norm, new_norm, 1)
+        out = updated.replace("\n", "\r\n") if use_crlf else updated
+        p.write_bytes(out.encode("utf-8"))
+        rewrites.append(f"{p.name}: {label}")
+        return True
+
+    return _eol_patch
+
+
+class Cg34MsgAdblockContractsTest(unittest.TestCase):
+    def test_core_and_template_contracts_and_eol(self) -> None:
+        cfg_path = CORE / "ColgramConfig.java"
+        hh_path = CORE / "ColgramHookHandler.java"
+        lrs_path = CORE / "ColgramLocalReadStore.java"
+        br_path = TEMPLATES / "ColgramNativeColemailerBridge.java"
+        pr_path = TEMPLATES / "ColgramPremiumActivity.java"
+
+        for p in (cfg_path, hh_path, lrs_path):
+            _assert_uniform_eol(self, p, expect_crlf=False)
+            _check_java_brace_balance(_read_norm(p), p.name)
+
+        for p in (br_path, pr_path):
+            _assert_uniform_eol(self, p, expect_crlf=True)
+            _check_java_brace_balance(_read_norm(p), p.name)
+
+        cfg = _read_norm(cfg_path)
+        for sym in (
+            'KEY_ALLOW_DELETE_DIALOG_PREFIX = "anti_delete_bypass_dialog_";',
+            "public static boolean isAllowDeleteForDialog(long dialogId)",
+            "public static void setAllowDeleteForDialog(long dialogId, boolean allow)",
+            "allowDeleteDialogCache.clear();",
+        ):
+            self.assertIn(sym, cfg, sym)
+
+        hh = _read_norm(hh_path)
+        self.assertIn("if (ColgramConfig.isAllowDeleteForDialog(dialogId))", hh)
+        self.assertIn("|| ColgramConfig.isAllowDeleteForDialog(dialogId)", hh)
+
+        lrs = _read_norm(lrs_path)
+        for sym in (
+            'KEY_MENTION_WM_PREFIX = "mwm_";',
+            'KEY_MENTION_IDS_PREFIX = "mids_";',
+            "MAX_READ_MENTION_IDS_PER_DIALOG = 256;",
+            "public static boolean recordLocalMentionRead(",
+            "public static boolean recordAllMentionsRead(",
+            "public static boolean isMentionLocallyRead(",
+            "public static int clampServerUnreadMentionsCount(",
+            "public static Map<Long, Integer> getPendingMentionFlushDialogs(",
+        ):
+            self.assertIn(sym, lrs, sym)
+
+        br = _read_norm(br_path)
+        for sym in (
+            "ColgramLocalReadStore.recordLocalMentionRead(",
+            "colgramMaybeHasExplicitAdMarker(",
+            "adReport.isExplicitAd && !adReport.isLead",
+        ):
+            self.assertIn(sym, br, sym)
+
+        pr = _read_norm(pr_path)
+        for sym in (
+            "VideoAds.colgramClearCache();",
+            "colgramPurgeSponsoredAds();",
+        ):
+            self.assertIn(sym, pr, sym)
+
+    def test_patcher_two_pass_idempotency_and_wiring_on_live_tree(self) -> None:
+        if not (TG_SRC / TARGET_RELS[0]).is_file():
+            self.skipTest("Telegram-Src checkout absent")
+
+        import cg34_msg_adblock_patches
+
+        with tempfile.TemporaryDirectory(prefix="cg34-msg-adblock-") as tmp:
+            work = Path(tmp)
+            orig_crlf: dict[str, bool] = {}
+            for rel in TARGET_RELS:
+                src = TG_SRC / rel
+                dst = work / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                orig_crlf[rel] = b"\r\n" in src.read_bytes()
+
+            misses1: list[str] = []
+            rewrites1: list[str] = []
+            cg34_msg_adblock_patches.apply(str(work), eol_patch_fn=_make_eol_recorder(misses1, rewrites1))
+            self.assertEqual(misses1, [], f"Pass 1 misses: {misses1}")
+
+            snap1 = {rel: (work / rel).read_bytes() for rel in TARGET_RELS}
+            sha1 = {rel: hashlib.sha256(snap1[rel]).hexdigest() for rel in TARGET_RELS}
+
+            misses2: list[str] = []
+            rewrites2: list[str] = []
+            cg34_msg_adblock_patches.apply(str(work), eol_patch_fn=_make_eol_recorder(misses2, rewrites2))
+            self.assertEqual(misses2, [], f"Pass 2 misses: {misses2}")
+            self.assertEqual(rewrites2, [], f"Pass 2 must be a strict no-op, got: {rewrites2}")
+
+            for rel in TARGET_RELS:
+                p = work / rel
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), sha1[rel], f"Pass 2 SHA-256 drifted on {rel}")
+                self.assertEqual(snap1[rel], p.read_bytes(), f"Pass 2 modified {rel}")
+                _assert_uniform_eol(self, p, expect_crlf=orig_crlf[rel])
+                _check_java_brace_balance(_read_norm(p), Path(rel).name)
+
+            # Semantic wiring checks
+            al = _read_norm(work / TARGET_RELS[0])
+            self.assertIn("ColgramPremiumConfig.init(colgramInitCtx);", al)
+            self.assertIn("ColgramLocalReadStore.init(colgramInitCtx);", al)
+
+            va = _read_norm(work / TARGET_RELS[1])
+            self.assertIn("public static void colgramClearCache()", va)
+            self.assertIn("// colgram-cg34-videoads-init-guard", va)
+            self.assertIn("// colgram-cg34-videoads-schedule-guard", va)
+            self.assertIn("// colgram-cg34-videoads-show-guard", va)
+
+            mc = _read_norm(work / TARGET_RELS[2])
+            for marker in (
+                "// colgram-cg34-flush-mentions-check",
+                "// colgram-cg34-flush-pending-mentions",
+                "// colgram-cg34-clamp-dialog-mentions",
+                "// colgram-cg34-clear-promo-dialog-on-boot",
+                "// colgram-cg34-process-dialogs-update-clamp",
+                "// colgram-cg34-persist-single-mention-read",
+                "// colgram-cg34-persist-all-mentions-read",
+                "// colgram-cg34-per-dialog-delete-ui-gate",
+                "// colgram-cg34-clear-history-per-dialog",
+                "// colgram-cg34-purge-sponsored-ads",
+                "// colgram-cg34-is-sponsored-disabled",
+            ):
+                self.assertIn(marker, mc, marker)
+
+            ms = _read_norm(work / TARGET_RELS[3])
+            for marker in (
+                "// colgram-cg34-guard-neg-top-msg-1",
+                "// colgram-cg34-guard-neg-top-msg-2",
+                "// colgram-cg34-guard-neg-top-msg-3",
+                "// colgram-cg34-clamp-still-unread",
+                "// colgram-cg34-pending-read-pos-last-mid",
+                "// colgram-cg34-overwrite-channel-antidelete",
+                "// colgram-cg34-not-in-clause-account",
+                "// colgram-cg34-channel-sign-and-bypass",
+                "// colgram-cg34-reconcile-deleted-channel-history",
+                "// colgram-cg34-put-dialogs-clamp-mentions",
+            ):
+                self.assertIn(marker, ms, marker)
+            self.assertIn("final long colgramChDid = channelId < 0 ? channelId : -channelId;", ms)
+
+            cmc = _read_norm(work / TARGET_RELS[4])
+            self.assertIn("isMessageMarkedDeleted(currentAccount, messageObject.getDialogId(), messageObject.getId())", cmc)
+            self.assertIn("isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId)", cmc)
+            self.assertIn("isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())", cmc)
+
+            ca = _read_norm(work / TARGET_RELS[5])
+            for marker in (
+                "// colgram-cg34-allow-delete-field",
+                "// colgram-cg34-allow-delete-submenu-refresh",
+                "// colgram-cg34-allow-delete-header-item",
+                "// colgram-cg34-allow-delete-helpers",
+                "// colgram-cg34-did-load-sponsored-purge",
+                "// colgram-cg34-clear-history-clamp-mentions",
+                "// colgram-cg34-bot-ad-hide-sync-1",
+                "// colgram-cg34-bot-ad-hide-sync-2",
+                "// colgram-cg34-hide-ads-order-and-sync",
+                "// colgram-cg34-skip-locally-read-mention",
+            ):
+                self.assertIn(marker, ca, marker)
+
+    def test_patcher_real_anchor_rewrite_from_pre_cg34_strip(self) -> None:
+        if not (TG_SRC / TARGET_RELS[0]).is_file():
+            self.skipTest("Telegram-Src checkout absent")
+
+        import cg34_msg_adblock_patches
+
+        strip_pairs = {
+            TARGET_RELS[0]: [
+                (
+                    "        try {\n"
+                    "            final Context colgramInitCtx = applicationContext != null ? applicationContext : this;\n"
+                    "            org.colgram.core.ColgramConfig.init(colgramInitCtx);\n"
+                    "            // colgram-cg34-early-premium-init\n"
+                    "            org.colgram.core.ColgramPremiumConfig.init(colgramInitCtx);\n"
+                    "            org.colgram.core.ColgramLocalReadStore.init(colgramInitCtx);\n"
+                    "        } catch (Throwable ignored) {}",
+                    "        try {\n"
+                    "            org.colgram.core.ColgramConfig.init(applicationContext != null ? applicationContext : this);\n"
+                    "        } catch (Throwable ignored) {}",
+                    "// colgram-cg34-early-premium-init",
+                ),
+            ],
+            TARGET_RELS[1]: [
+                (
+                    "    public static void dropCache() {\n"
+                    "        cached.evictAll();\n"
+                    "    }\n\n"
+                    "    // colgram-cg34-videoads-clear-cache\n"
+                    "    public static void colgramClearCache() {\n"
+                    "        dropCache();\n"
+                    "    }",
+                    "    public static void dropCache() {\n"
+                    "        cached.evictAll();\n"
+                    "    }",
+                    "// colgram-cg34-videoads-clear-cache",
+                ),
+                (
+                    "    private void init(BulletinFactory bulletinFactory) {\n"
+                    "        this.bulletinFactory = bulletinFactory;\n"
+                    "        this.lastTime = System.currentTimeMillis();\n"
+                    "        this.first = true;\n"
+                    "        // colgram-cg34-videoads-init-guard\n"
+                    "        if (org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()) {\n"
+                    "            ads.clear();\n"
+                    "            loaded = true;\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        if (cache.loaded) {",
+                    "    private void init(BulletinFactory bulletinFactory) {\n"
+                    "        this.bulletinFactory = bulletinFactory;\n"
+                    "        this.lastTime = System.currentTimeMillis();\n"
+                    "        this.first = true;\n"
+                    "        if (cache.loaded) {",
+                    "// colgram-cg34-videoads-init-guard",
+                ),
+                (
+                    "    private void schedule() {\n"
+                    "        AndroidUtilities.cancelRunOnUIThread(showRunnable);\n"
+                    "        // colgram-cg34-videoads-schedule-guard\n"
+                    "        if (org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()) {\n"
+                    "            ads.clear();\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        if (!loaded || ads.isEmpty()) return;",
+                    "    private void schedule() {\n"
+                    "        AndroidUtilities.cancelRunOnUIThread(showRunnable);\n"
+                    "        if (!loaded || ads.isEmpty()) return;",
+                    "// colgram-cg34-videoads-schedule-guard",
+                ),
+                (
+                    "    private void show() {\n"
+                    "        // colgram-cg34-videoads-show-guard\n"
+                    "        if (org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()) {\n"
+                    "            ads.clear();\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        if (ads.isEmpty()) return;",
+                    "    private void show() {\n"
+                    "        if (ads.isEmpty()) return;",
+                    "// colgram-cg34-videoads-show-guard",
+                ),
+            ],
+            TARGET_RELS[2]: [
+                (
+                    "        // colgram-cg34-flush-mentions-check\n"
+                    "        if (!org.colgram.core.ColgramLocalReadStore.hasPendingWatermarks(ApplicationLoader.applicationContext, currentAccount)\n"
+                    "                && !org.colgram.core.ColgramLocalReadStore.hasPendingMentionReads(ApplicationLoader.applicationContext, currentAccount)) {\n"
+                    "            return;\n"
+                    "        }",
+                    "        if (!org.colgram.core.ColgramLocalReadStore.hasPendingWatermarks(ApplicationLoader.applicationContext, currentAccount)) {\n"
+                    "            return;\n"
+                    "        }",
+                    "// colgram-cg34-flush-mentions-check",
+                ),
+                (
+                    "    public boolean isSponsoredDisabled() {\n"
+                    "        // colgram-cg34-is-sponsored-disabled\n"
+                    "        if (org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()) {\n"
+                    "            return true;\n"
+                    "        }\n"
+                    "        TLRPC.UserFull userFull = getUserFull(getUserConfig().getClientUserId());\n"
+                    "        if (userFull == null) return false;\n"
+                    "        return !userFull.sponsored_enabled;\n"
+                    "    }",
+                    "    public boolean isSponsoredDisabled() {\n"
+                    "        TLRPC.UserFull userFull = getUserFull(getUserConfig().getClientUserId());\n"
+                    "        if (userFull == null) return false;\n"
+                    "        return !userFull.sponsored_enabled;\n"
+                    "    }",
+                    "// colgram-cg34-is-sponsored-disabled",
+                ),
+            ],
+            TARGET_RELS[3]: [
+                (
+                    "                    // colgram-cg34-pending-read-pos-last-mid\n"
+                    "                    if (last_mid > 0 && currentMaxId >= last_mid) {\n"
+                    "                        unreadCount = 0;\n"
+                    "                    } else {",
+                    "                    if (currentMaxId >= last_mid) {\n"
+                    "                        unreadCount = 0;\n"
+                    "                    } else {",
+                    "// colgram-cg34-pending-read-pos-last-mid",
+                ),
+            ],
+            TARGET_RELS[4]: [
+                (
+                    "        boolean colgramNowDeletedCheck = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, messageObject.getDialogId(), messageObject.getId());",
+                    "        boolean colgramNowDeletedCheck = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(messageObject.getDialogId(), messageObject.getId());",
+                    "isMessageMarkedDeleted(currentAccount, messageObject.getDialogId(), messageObject.getId())",
+                ),
+                (
+                    "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId);",
+                    "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(deleteDialogId, deleteMessageId);",
+                    "isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId)",
+                ),
+                (
+                    "        if (currentMessageObject != null\n"
+                    "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())) {",
+                    "        if (currentMessageObject != null\n"
+                    "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentMessageObject.getDialogId(), currentMessageObject.getId())) {",
+                    "isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())",
+                ),
+            ],
+            TARGET_RELS[5]: [
+                (
+                    "    private long colgramLastAntiReactionsRev = -1L;\n"
+                    "    // colgram-cg34-allow-delete-field\n"
+                    "    private final static int colgram_toggle_allow_delete = 199;\n"
+                    "    private ActionBarMenuItem.Item colgramAllowDeleteItem;\n"
+                    "    private final static int tag_message = 28;",
+                    "    private long colgramLastAntiReactionsRev = -1L;\n"
+                    "    private final static int tag_message = 28;",
+                    "// colgram-cg34-allow-delete-field",
+                ),
+            ],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="cg34-msg-adblock-pre-") as tmp:
+            work = Path(tmp)
+            live_shas: dict[str, str] = {}
+            orig_crlf: dict[str, bool] = {}
+            for rel in TARGET_RELS:
+                src = TG_SRC / rel
+                raw = src.read_bytes()
+                live_shas[rel] = hashlib.sha256(raw).hexdigest()
+                use_crlf = b"\r\n" in raw
+                orig_crlf[rel] = use_crlf
+                norm = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+                for patched_blk, pre_blk, marker in strip_pairs[rel]:
+                    self.assertIn(patched_blk, norm, f"Live {rel} missing CG34 block for {marker}")
+                    norm = norm.replace(patched_blk, pre_blk, 1)
+                    self.assertNotIn(marker, norm, f"Strip failed to remove {marker} from {rel}")
+                dst = work / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                out = norm.replace("\n", "\r\n") if use_crlf else norm
+                dst.write_bytes(out.encode("utf-8"))
+
+            misses1: list[str] = []
+            rewrites1: list[str] = []
+            cg34_msg_adblock_patches.apply(str(work), eol_patch_fn=_make_eol_recorder(misses1, rewrites1))
+            self.assertEqual(misses1, [], f"Pre-CG34 Pass 1 misses: {misses1}")
+            self.assertEqual(
+                len(rewrites1),
+                12,
+                f"Expected 12 real-anchor rewrites on Pass 1 across all 6 files, got {len(rewrites1)}: {rewrites1}",
+            )
+
+            for rel in TARGET_RELS:
+                p = work / rel
+                self.assertEqual(
+                    hashlib.sha256(p.read_bytes()).hexdigest(),
+                    live_shas[rel],
+                    f"Pre-CG34 Pass 1 did not converge identically to live {rel}",
+                )
+                _assert_uniform_eol(self, p, expect_crlf=orig_crlf[rel])
+                _check_java_brace_balance(_read_norm(p), Path(rel).name)
+
+            misses2: list[str] = []
+            rewrites2: list[str] = []
+            cg34_msg_adblock_patches.apply(str(work), eol_patch_fn=_make_eol_recorder(misses2, rewrites2))
+            self.assertEqual(misses2, [], f"Pre-CG34 Pass 2 misses: {misses2}")
+            self.assertEqual(rewrites2, [], f"Pre-CG34 Pass 2 must perform 0 rewrites, got: {rewrites2}")
+            for rel in TARGET_RELS:
+                self.assertEqual(
+                    hashlib.sha256((work / rel).read_bytes()).hexdigest(),
+                    live_shas[rel],
+                    f"Pre-CG34 Pass 2 SHA-256 drifted on {rel}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

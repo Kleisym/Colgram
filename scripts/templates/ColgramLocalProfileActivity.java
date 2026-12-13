@@ -89,6 +89,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
     private static final int VIEW_TYPE_GIFT_ROW = 4;
     private static final int VIEW_TYPE_INFO = 5;
     private static final int VIEW_TYPE_SHADOW = 6;
+    private static final int MENU_GUIDE = 1;
 
     private static final String[] PEER_COLOR_NAMES = {
             "Красный", "Оранжевый", "Фиолетовый", "Зелёный",
@@ -282,11 +283,16 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         actionBar.setBackButtonImage(R.drawable.ic_ab_back);
         actionBar.setAllowOverlayTitle(true);
         actionBar.setTitle("Профиль и подарки");
+        org.telegram.ui.ActionBar.ActionBarMenuItem guideBtn = actionBar.createMenu().addItem(MENU_GUIDE, R.drawable.msg_info);
+        guideBtn.setContentDescription("Интерактивный гайд");
+        guideBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_profile_help");
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
             public void onItemClick(int id) {
                 if (id == -1) {
                     finishFragment();
+                } else if (id == MENU_GUIDE) {
+                    ColgramGuideSheet.showGuide(ColgramLocalProfileActivity.this, ColgramGuideSheet.GUIDE_LOCAL_PROFILE);
                 }
             }
         });
@@ -2655,6 +2661,12 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         @Override
         public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
             int type = holder.getItemViewType();
+            String guideTag = null;
+            if (position == masterToggleRow) guideTag = "guide_profile_master";
+            else if (position == catalogQuickAddRow) guideTag = "guide_profile_catalog";
+            else if (position == premiumBadgeRow) guideTag = "guide_profile_badges";
+            else if (position == profileColorRow) guideTag = "guide_profile_color";
+            holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, guideTag);
             CosmeticsSpec cos = ColgramLocalProfileStore.getCosmetics(currentAccount);
 
             if (type == VIEW_TYPE_PREVIEW) {

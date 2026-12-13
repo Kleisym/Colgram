@@ -1296,8 +1296,14 @@ public final class ColgramDohResolver {
             }
         }
 
+        android.content.Context powerCtx = ColgramDpiBypass.resolveAppContext();
+        boolean powerThrottled = powerCtx != null && ColgramPowerGuard.shouldThrottle(powerCtx);
+        boolean inFg = powerCtx == null || ColgramUiBridge.isForegroundOrLaunching();
+        int waveWidth = computeDohWaveWidth(cellularNetwork, powerThrottled, inFg);
+        int maxWaves = computeDohMaxWaves(powerThrottled, inFg);
+
         if (preferGoogleEcs) {
-            List<Endpoint> ecsWave = extractGoogleWave(remaining, 3);
+            List<Endpoint> ecsWave = extractGoogleWave(remaining, waveWidth);
             if (!ecsWave.isEmpty()) {
                 for (Endpoint ep : ecsWave) triedKeys.add(ep.key());
                 byte[] ecsReply = raceEndpointsWave(ecsWave, wireQuery, sockProtector, fdProtector,
@@ -1308,8 +1314,8 @@ public final class ColgramDohResolver {
             }
         }
 
-        for (int waveIdx = 0; waveIdx < 3 && !remaining.isEmpty(); waveIdx++) {
-            List<Endpoint> wave = pickDiverseWave(remaining, 3);
+        for (int waveIdx = 0; waveIdx < maxWaves && !remaining.isEmpty(); waveIdx++) {
+            List<Endpoint> wave = pickDiverseWave(remaining, waveWidth);
             for (Endpoint ep : wave) triedKeys.add(ep.key());
             byte[] raced = raceEndpointsWave(wave, wireQuery, sockProtector, fdProtector,
                     RACE_WAVE_DEADLINE_MS, 0);
@@ -1341,6 +1347,15 @@ public final class ColgramDohResolver {
             return null;
         }
         return queryEmergencyUdp(wireQuery, udpProtector);
+    }
+
+    static int computeDohWaveWidth(boolean cellular, boolean throttled, boolean inForeground) {
+        if (throttled || !inForeground) return 2;
+        return cellular ? 2 : 3;
+    }
+
+    static int computeDohMaxWaves(boolean throttled, boolean inForeground) {
+        return (throttled || !inForeground) ? 2 : 3;
     }
 
     /** Extracts RU-reachable Comss/Yandex wave for strict L3 whitelists while removing from remaining. */

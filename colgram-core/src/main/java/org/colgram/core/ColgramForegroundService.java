@@ -634,6 +634,20 @@ public class ColgramForegroundService extends Service {
         }
     }
 
+    static final long BG_SCREEN_ON_HEARTBEAT_MS = 180_000L;
+
+    static long computeBackgroundHeartbeatMs(boolean foreground, boolean screenInteractive) {
+        if (foreground) return HEARTBEAT_MS;
+        return screenInteractive ? BG_SCREEN_ON_HEARTBEAT_MS : SCREEN_OFF_HEARTBEAT_MS;
+    }
+
+    static boolean shouldSkipIdleBackgroundHeartbeatWork(boolean foreground,
+                                                         boolean hasBots,
+                                                         boolean telegramConnected,
+                                                         boolean localDpiBound) {
+        return !foreground && !hasBots && telegramConnected && localDpiBound;
+    }
+
     private void startHeartbeat() {
         if (heartbeat != null || handler == null) {
             return;
@@ -647,15 +661,15 @@ public class ColgramForegroundService extends Service {
                     stopHeartbeat();
                     return;
                 }
-                ensurePollers();
+                if (!shouldSkipIdleBackgroundHeartbeatWork(
+                        fg, hasAnyBotTokens(),
+                        ColgramProxyManager.isTelegramConnected(),
+                        ColgramDpiBypass.isBound())) {
+                    ensurePollers();
+                }
                 if (handler != null && heartbeat == this) {
-                    long baseMs;
-                    if (fg) {
-                        baseMs = HEARTBEAT_MS;
-                    } else {
-                        baseMs = ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this)
-                                ? 60_000L : SCREEN_OFF_HEARTBEAT_MS;
-                    }
+                    long baseMs = computeBackgroundHeartbeatMs(
+                            fg, ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this));
                     long delay = baseMs * Math.max(1, ColgramPowerGuard.intervalFactor(ColgramForegroundService.this));
                     handler.postDelayed(this, delay);
                 }

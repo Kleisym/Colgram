@@ -108,6 +108,13 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             "buildSchemaUpgradePlan(",
             "public void onDowngrade(",
             "public void onOpen(",
+            "sortMessagesChronologically(",
+            "normalizeChronologicalSortOrders(",
+            "resequenceThreadSortOrdersLocked(",
+            "getReplyQuoteText(",
+            "setReplyQuoteText(",
+            "getReplyDeletedFallbackName(",
+            "ORDER BY date_sec ASC, sort_order ASC, id ASC",
         ):
             self.assertIn(required, store_txt, f"missing {required} in Store")
 
@@ -130,6 +137,9 @@ class TestCg30FakeChatContracts(unittest.TestCase):
         for required in (
             'false, false, false, "Импортировать"',
             "DialogObject.isEncryptedDialog(",
+            "ColgramGuideSheet.showGuide(",
+            "ColgramGuideSheet.GUIDE_FAKECHAT",
+            "ColgramSpotlightOverlay.TAG_GUIDE_KEY",
         ):
             self.assertIn(required, list_txt, f"missing {required} in ColgramFakeChatListActivity")
 
@@ -168,7 +178,31 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             "showAutoReplySchedulerSheet(",
             "showFakeCallPreviewSheet(",
             "ChatUnreadCell",
-            "ItemTouchHelper",
+            "class FakeChatListView extends RecyclerListView",
+            "SpringAnimation",
+            "cell.drawBackgroundInParent()",
+            "cell.drawBackgroundInternal(canvas, true)",
+            "cell.setSlidingOffset(0f);",
+            "cell.setTranslationX(0f);",
+            "buildDeletedReplyStub(",
+            "\"Удалённое сообщение\"",
+            "resolveReplyAuthorTitle(",
+            "promptReplyQuoteSheet(",
+            "rh.quote = true;",
+            "rh.quote_text = quoteText;",
+            "cell.replyImageReceiver.setImage(",
+            "cell.setHighlighted(",
+            "LinearSmoothScroller",
+            "chatAdapter.setHasStableIds(true);",
+            "DiffUtil.calculateDiff(",
+            "int firstMessageIdx = -1;",
+            "cur.firstInChat = (i == firstMessageIdx);",
+            "a.fakeMessage.fwdFromUserId != b.fakeMessage.fwdFromUserId",
+            "BlurredBackgroundSourceRenderNode",
+            "DownscaleScrollableNoiseSuppressor",
+            "class FakeChatHeaderContainer extends FrameLayout",
+            "startVoiceRecordingForHold()",
+            "ColgramFakeChatStore.sortMessagesChronologically(",
             "R.drawable.msg_calls",
             "R.drawable.input_mic",
             "R.drawable.send_plane_24",
@@ -210,6 +244,8 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             1,
             "composer editText.setHint() must only be set once to native R.string.Message",
         )
+        # AndroidX ItemTouchHelper must NOT be used (replaced with bounded FakeChatListView swipe-to-reply)
+        self.assertNotIn("ItemTouchHelper", chat_txt, "ItemTouchHelper must be replaced by FakeChatListView swipe-to-reply")
 
     def test_02_patch_script_2pass_idempotency_and_syntax(self):
         chat_src = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java"

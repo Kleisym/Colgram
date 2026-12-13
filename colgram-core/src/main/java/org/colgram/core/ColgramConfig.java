@@ -38,6 +38,7 @@ public class ColgramConfig {
     // Contact Sync & Per-User Muted DM Anti-Delete
     private static final String KEY_CONTACT_SYNC_OPT_IN = "contact_sync_opt_in";
     private static final String KEY_KEEP_DELETED_MUTED_DM_PREFIX = "keep_del_muted_dm_";
+    private static final String KEY_ALLOW_DELETE_DIALOG_PREFIX = "anti_delete_bypass_dialog_";
     private static final String KEY_COLEMAILER_COMMANDS = "colemailer_commands_enabled";
     private static final String KEY_DEFENDER_BG_HEAL = "defender_bg_heal_enabled";
     private static final String KEY_MAX_ANON_PREV_SAVED = "max_anon_prev_saved";
@@ -241,6 +242,8 @@ public class ColgramConfig {
     private static final java.util.concurrent.ConcurrentHashMap<Long, String> chatImageWallpapersCache =
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ConcurrentHashMap<Long, Boolean> keepDeletedMutedDmCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Long, Boolean> allowDeleteDialogCache =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     private static volatile Object prefChangeListener;
@@ -491,6 +494,7 @@ public class ColgramConfig {
             colemailerCommandsEnabled = true;
             defenderBackgroundHealEnabled = true;
             keepDeletedMutedDmCache.clear();
+            allowDeleteDialogCache.clear();
             botTokenPrefill = DEFAULT_BOT_TOKEN;
             helperBotToken = "";
             unlimitedMemoryConfigured = false;
@@ -614,6 +618,7 @@ public class ColgramConfig {
         chatVideoWallpapersCache.clear();
         chatImageWallpapersCache.clear();
         keepDeletedMutedDmCache.clear();
+        allowDeleteDialogCache.clear();
         try {
             java.util.Map<String, ?> all = p.getAll();
             if (all != null) {
@@ -624,6 +629,13 @@ public class ColgramConfig {
                             long did = Long.parseLong(k.substring(KEY_KEEP_DELETED_MUTED_DM_PREFIX.length()));
                             if (did > 0L) {
                                 keepDeletedMutedDmCache.put(did, (Boolean) entry.getValue());
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    } else if (k != null && k.startsWith(KEY_ALLOW_DELETE_DIALOG_PREFIX) && entry.getValue() instanceof Boolean) {
+                        try {
+                            long did = Long.parseLong(k.substring(KEY_ALLOW_DELETE_DIALOG_PREFIX.length()));
+                            if (did != 0L) {
+                                allowDeleteDialogCache.put(did, (Boolean) entry.getValue());
                             }
                         } catch (NumberFormatException ignored) {}
                     }
@@ -783,6 +795,13 @@ public class ColgramConfig {
                         long dialogId = Long.parseLong(key.substring(KEY_KEEP_DELETED_MUTED_DM_PREFIX.length()));
                         if (dialogId > 0L) {
                             keepDeletedMutedDmCache.put(dialogId, p.getBoolean(key, true));
+                        }
+                    } catch (NumberFormatException ignored) {}
+                } else if (key.startsWith(KEY_ALLOW_DELETE_DIALOG_PREFIX)) {
+                    try {
+                        long dialogId = Long.parseLong(key.substring(KEY_ALLOW_DELETE_DIALOG_PREFIX.length()));
+                        if (dialogId != 0L) {
+                            allowDeleteDialogCache.put(dialogId, p.getBoolean(key, false));
                         }
                     } catch (NumberFormatException ignored) {}
                 }
@@ -947,6 +966,38 @@ public class ColgramConfig {
         keepDeletedMutedDmCache.put(dialogId, keep);
         if (prefs != null) {
             prefs.edit().putBoolean(KEY_KEEP_DELETED_MUTED_DM_PREFIX + dialogId, keep).apply();
+        }
+    }
+
+    /**
+     * Per-dialog (DM / group / channel) anti-delete bypass toggle.
+     * When {@code true}, deleted posts/messages in {@code dialogId} disappear completely
+     * from UI and SQLite instead of being preserved with a deleted tombstone.
+     */
+    public static boolean isAllowDeleteForDialog(long dialogId) {
+        if (dialogId == 0L) {
+            return false;
+        }
+        Boolean cached = allowDeleteDialogCache.get(dialogId);
+        if (cached != null) {
+            return cached;
+        }
+        SharedPreferences p = prefs;
+        if (p == null) {
+            return false;
+        }
+        boolean val = p.getBoolean(KEY_ALLOW_DELETE_DIALOG_PREFIX + dialogId, false);
+        allowDeleteDialogCache.put(dialogId, val);
+        return val;
+    }
+
+    public static void setAllowDeleteForDialog(long dialogId, boolean allow) {
+        if (dialogId == 0L) {
+            return;
+        }
+        allowDeleteDialogCache.put(dialogId, allow);
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_ALLOW_DELETE_DIALOG_PREFIX + dialogId, allow).apply();
         }
     }
 

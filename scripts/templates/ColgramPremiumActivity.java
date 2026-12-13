@@ -23,6 +23,8 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
+import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.video.VideoAds;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
@@ -228,6 +230,14 @@ public class ColgramPremiumActivity extends BaseFragment {
         } else if (position == blockAdsRow) {
             boolean next = !ColgramPremiumConfig.isBlockSponsoredAdsEnabled();
             ColgramPremiumConfig.setBlockSponsoredAdsEnabled(next);
+            if (next) {
+                VideoAds.colgramClearCache();
+                for (int acc = 0; acc < UserConfig.MAX_ACCOUNT_COUNT; acc++) {
+                    if (UserConfig.getInstance(acc).isClientActivated()) {
+                        MessagesController.getInstance(acc).colgramPurgeSponsoredAds();
+                    }
+                }
+            }
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
             if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
         } else if (position == bypassNoForwardsRow) {

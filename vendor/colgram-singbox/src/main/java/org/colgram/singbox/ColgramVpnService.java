@@ -38,20 +38,22 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private static final String KEY_LAST_ACTIVE = "last_active";
     private static final int FOREGROUND_ID = 0x43_01;
     private static final String EXTRA_GENERATION = "generation";
+    private static final String EXTRA_FORCE_STOP = "force_stop";
+    private static final long SERVER_CLOSE_WAIT_MS = 1_500L;
     private static long controlGeneration;
     private static String controlProfile;
     private static String controlState = "stopped";
     private static volatile String lastErrorCode;
     private static AppProfile pendingAppProfile;
 
-    private CommandServer server;
-    private ColgramPlatformInterface platform;
-    private String profilePath;
-    private AppProfile appProfile;
+    private volatile CommandServer server;
+    private volatile ColgramPlatformInterface platform;
+    private volatile String profilePath;
+    private volatile AppProfile appProfile;
     private volatile boolean appProfileAttached;
     private static volatile ColgramVpnService runningService;
-    private AutoCloseable localBaseUplink;
-    private long generation = -1L;
+    private volatile AutoCloseable localBaseUplink;
+    private volatile long generation = -1L;
     private volatile boolean tunEstablished;
     private volatile boolean tunHasIpv6;
     private static volatile java.lang.reflect.Method dohSetPhysicalIpv6Method;
@@ -68,6 +70,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private Boolean pendingIpv6Target;
     private final java.util.concurrent.ExecutorService vpnExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ExecutorService teardownExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "colgram-vpn-teardown");
+                t.setDaemon(true);
+                return t;
+            });
 
     public static synchronized String status(String profilePath) {
         return profilePath != null && profilePath.equals(controlProfile) ? controlState : "stopped";
@@ -83,6 +91,46 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     public static synchronized String lastError() {
         return lastErrorCode;
+    }
+
+    public static synchronized boolean hasLiveTun() {
+        ColgramVpnService svc = runningService;
+        return svc != null && svc.hasLiveTunInternal();
+    }
+
+    public static synchronized boolean isSystemDpiLiveOrStopping() {
+        if ("colgram-system-dpi".equals(controlProfile)
+                && ("starting".equals(controlState)
+                        || "running".equals(controlState)
+                        || "stopping".equals(controlState))) {
+            return true;
+        }
+        ColgramVpnService svc = runningService;
+        return svc != null
+                && "colgram-system-dpi".equals(svc.profilePath)
+                && svc.hasLiveTunInternal();
+    }
+
+    public static synchronized boolean isAnyLiveOrStopping() {
+        return "starting".equals(controlState)
+                || "running".equals(controlState)
+                || "stopping".equals(controlState)
+                || hasLiveTun();
+    }
+
+    private boolean hasLiveTunInternal() {
+        if (tunEstablished) return true;
+        ColgramPlatformInterface p = platform;
+        return p != null && p.currentTun() != null;
+    }
+
+    private void closeTunFast() {
+        tunEstablished = false;
+        ColgramPlatformInterface p = platform;
+        if (p != null) {
+            try { p.setPhysicalNetworkListener(null); } catch (Throwable ignored) {}
+            try { p.closeTun(); } catch (Throwable ignored) {}
+        }
     }
 
     private static String classifyStartError(Throwable t) {
@@ -164,6 +212,18 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 pendingAppProfile.close();
                 pendingAppProfile = null;
             }
+            ColgramVpnService zombie = runningService;
+            if (zombie != null && zombie.hasLiveTunInternal()) {
+                zombie.closeTunFast();
+                long failedGen = controlGeneration;
+                zombie.dispatchTeardown(() -> {
+                    synchronized (ColgramVpnService.class) {
+                        if (failedGen != controlGeneration || runningService != zombie) return;
+                    }
+                    zombie.releaseResources();
+                    zombie.stopSelf();
+                });
+            }
             throw failure;
         }
         return controlGeneration;
@@ -173,6 +233,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         final boolean wasSystemDpi = "colgram-system-dpi".equals(controlProfile);
         ++controlGeneration;
         controlState = "stopping";
+        markLastProfileInactive(context);
         if (wasSystemDpi) {
             persistSystemDpiEnabledViaCore(context, false);
         }
@@ -183,14 +244,77 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         ColgramVpnService target = runningService;
         if (target != null) {
             long requested = controlGeneration;
-            try {
-                target.vpnExecutor.execute(() -> target.stopOwnedGeneration(requested));
-            } catch (java.util.concurrent.RejectedExecutionException executorStopped) {
-                if (!context.stopService(new Intent(context, ColgramVpnService.class))) {
-                    controlState = "stopped";
-                }
+            target.closeTunFast();
+            target.dispatchTeardown(() -> target.stopOwnedGeneration(requested));
+        } else {
+            if (context == null || !context.stopService(new Intent(context, ColgramVpnService.class))) {
+                controlState = "stopped";
             }
-        } else if (!context.stopService(new Intent(context, ColgramVpnService.class))) controlState = "stopped";
+        }
+    }
+
+    public static synchronized void forceStopAll(Context context) {
+        ++controlGeneration;
+        controlState = "stopping";
+        markLastProfileInactive(context);
+        persistSystemDpiEnabledViaCore(context, false);
+        if (pendingAppProfile != null) {
+            pendingAppProfile.close();
+            pendingAppProfile = null;
+        }
+        clearActiveSystemDpiVpnViaCore();
+        invalidateSystemVpnCachesViaCore();
+        ColgramVpnService target = runningService;
+        if (target != null) {
+            long requested = controlGeneration;
+            target.closeTunFast();
+            target.dispatchTeardown(() -> target.stopOwnedGeneration(requested));
+        } else {
+            closeActiveSystemDpiListenerViaCore();
+            if (context != null) {
+                try {
+                    context.stopService(new Intent(context, ColgramVpnService.class));
+                } catch (Throwable ignored) {}
+            }
+            controlState = "stopped";
+        }
+    }
+
+    public static void notifySystemDpiListenerClosed(VpnService owner) {
+        final ColgramVpnService target;
+        final long expectedGen;
+        synchronized (ColgramVpnService.class) {
+            if (runningService == null || (owner != null && runningService != owner)) return;
+            if (!"colgram-system-dpi".equals(runningService.profilePath)) return;
+            if (!"running".equals(controlState) && !"starting".equals(controlState)) return;
+            if (!runningService.ownsControl()) return;
+            target = runningService;
+            expectedGen = controlGeneration;
+            lastErrorCode = "SYSTEM_DPI_LISTENER_DIED";
+            controlState = "failed";
+        }
+        Log.e(TAG, "system-dpi listener terminated unexpectedly; tearing down TUN to prevent blackhole");
+        target.closeTunFast();
+        target.dispatchTeardown(() -> {
+            synchronized (ColgramVpnService.class) {
+                if (expectedGen != controlGeneration || runningService != target) return;
+            }
+            target.releaseResources();
+            try {
+                new ColgramNotification(target).fail("Локальный обход остановлен из-за сбоя слушателя.");
+            } catch (Throwable ignored) {}
+            target.stopSelf();
+        });
+    }
+
+    private void dispatchTeardown(Runnable task) {
+        try {
+            teardownExecutor.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException executorStopped) {
+            Thread fallback = new Thread(task, "colgram-vpn-teardown-fallback");
+            fallback.setDaemon(true);
+            fallback.start();
+        }
     }
 
     public static synchronized void stopProfile(Context context, String profilePath) {
@@ -248,6 +372,15 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         runningService = this;
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            if (intent != null && intent.getBooleanExtra(EXTRA_FORCE_STOP, false)) {
+                forceStopAll(this);
+                return START_NOT_STICKY;
+            }
+            String requestedProfile = intent == null ? null : intent.getStringExtra("profile");
+            if (requestedProfile != null && !requestedProfile.isEmpty()) {
+                stopProfile(this, requestedProfile);
+                return START_NOT_STICKY;
+            }
             // Compatibility with the legacy WARP bridge. A delayed WARP stop must not
             // close a user's selected subscription, which lives at a different path.
             if (profilePath != null && profilePath.endsWith("/colgram-warp.json")) {
@@ -334,8 +467,15 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     private void markLastProfileInactive() {
+        markLastProfileInactive(this);
+    }
+
+    private static void markLastProfileInactive(Context context) {
+        if (context == null) return;
         try {
-            getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE).edit()
+            Context app = context.getApplicationContext();
+            Context target = app != null ? app : context;
+            target.getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE).edit()
                     .putBoolean(KEY_LAST_ACTIVE, false)
                     .apply();
         } catch (Throwable ignored) {}
@@ -344,12 +484,15 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private String resolveAlwaysOnProfile() {
         try {
             android.content.SharedPreferences sp = getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE);
-            String saved = sp.getString(KEY_LAST_PROFILE, null);
-            if ("colgram-system-dpi".equals(saved)) {
-                return saved;
-            }
-            if (saved != null && !saved.isEmpty() && new java.io.File(saved).isFile()) {
-                return saved;
+            boolean lastActive = sp.getBoolean(KEY_LAST_ACTIVE, false);
+            if (lastActive) {
+                String saved = sp.getString(KEY_LAST_PROFILE, null);
+                if ("colgram-system-dpi".equals(saved)) {
+                    return saved;
+                }
+                if (saved != null && !saved.isEmpty() && new java.io.File(saved).isFile()) {
+                    return saved;
+                }
             }
         } catch (Throwable ignored) {}
         try {
@@ -608,10 +751,21 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, channel)
                 : new Notification.Builder(this);
+        Intent stopIntent = new Intent(this, ColgramVpnService.class);
+        stopIntent.setAction(ACTION_STOP);
+        stopIntent.putExtra(EXTRA_FORCE_STOP, true);
+        int piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= android.app.PendingIntent.FLAG_IMMUTABLE;
+        }
+        android.app.PendingIntent stopPi = android.app.PendingIntent.getService(
+                this, FOREGROUND_ID + 1, stopIntent, piFlags);
         builder.setContentTitle("Colgram VPN")
                 .setContentText(tunEstablished ? "Интерфейс туннеля запущен" : "Настройка интерфейса туннеля…")
                 .setSmallIcon(android.R.drawable.ic_lock_lock)
-                .setOngoing(true);
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_menu_close_clear_cancel, "Отключить", stopPi).build());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             android.app.NotificationManager manager =
                     (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -626,8 +780,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     private void releaseResources() {
         boolean wasSystemDpi;
+        final CommandServer serverToClose;
         synchronized (resourceLock) {
-            wasSystemDpi = tunEstablished && "colgram-system-dpi".equals(profilePath);
+            wasSystemDpi = (tunEstablished || appProfileAttached) && "colgram-system-dpi".equals(profilePath);
             tunEstablished = false;
             tunHasIpv6 = false;
             syncPhysicalIpv6ToDohResolver(null);
@@ -635,32 +790,47 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             physicalNetworkObserved = false;
             lastPhysicalNetworkHandle = -1L;
             lastPhysicalCellular = false;
+            if ("colgram-system-dpi".equals(profilePath)) {
+                clearActiveSystemDpiVpnViaCore();
+            }
+            // Close the TUN descriptor FIRST so Android drops VPN routing immediately and
+            // unblocks any libbox goroutine stuck reading the TUN before closeService() runs.
+            if (platform != null) {
+                try { platform.setPhysicalNetworkListener(null); } catch (Throwable ignored) {}
+                try { platform.closeTun(); } catch (Throwable ignored) {}
+                platform = null;
+            }
             if (localBaseUplink != null) {
                 try { localBaseUplink.close(); } catch (Exception ignored) {}
                 localBaseUplink = null;
             }
-            if (server != null) {
-                try {
-                    server.closeService();
-                } catch (Throwable ignored) {
-                }
-                try {
-                    server.close();
-                } catch (Throwable ignored) {
-                }
-                server = null;
-            }
-            if (platform != null) {
-                platform.setPhysicalNetworkListener(null);
-                platform.closeTun();
-                platform = null;
-            }
             if (appProfile != null) {
-                appProfile.close();
+                try { appProfile.close(); } catch (Throwable ignored) {}
                 appProfile = null;
             }
             appProfileAttached = false;
-            stopForeground(true);
+            serverToClose = server;
+            server = null;
+            try {
+                stopForeground(true);
+            } catch (Throwable ignored) {}
+        }
+        if (serverToClose != null) {
+            Thread closer = new Thread(() -> {
+                try {
+                    serverToClose.closeService();
+                } catch (Throwable ignored) {}
+                try {
+                    serverToClose.close();
+                } catch (Throwable ignored) {}
+            }, "colgram-libbox-close");
+            closer.setDaemon(true);
+            closer.start();
+            try {
+                closer.join(SERVER_CLOSE_WAIT_MS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
         }
         invalidateSystemVpnCachesViaCore();
         if (wasSystemDpi && systemDpiTransitionEnded.compareAndSet(false, true)) {
@@ -669,11 +839,35 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     @Override
+    public void onTimeout(int startId) {
+        handleFgsTimeout(startId, 0);
+    }
+
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        handleFgsTimeout(startId, fgsType);
+    }
+
+    private void handleFgsTimeout(int startId, int fgsType) {
+        Log.w(TAG, "foreground service timeout (startId=" + startId + ", fgsType=" + fgsType + "); tearing down VPN cleanly");
+        synchronized (ColgramVpnService.class) {
+            lastErrorCode = "FGS_TIMEOUT";
+        }
+        forceStopAll(this);
+        try {
+            stopSelf(startId);
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
     public void onDestroy() {
         if (runningService == this) runningService = null;
         releaseResources();
         try {
             vpnExecutor.shutdownNow();
+        } catch (Throwable ignored) {}
+        try {
+            teardownExecutor.shutdownNow();
         } catch (Throwable ignored) {}
         synchronized (ColgramVpnService.class) {
             if ("stopping".equals(controlState)) controlState = "stopped";
@@ -859,15 +1053,49 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     .getMethod("currentSystemDpiConfig", boolean.class)
                     .invoke(null, stableIpv6);
             if (updatedConfig != null && !updatedConfig.isEmpty()) {
+                tunEstablished = false;
                 server.startOrReloadService(updatedConfig, new io.nekohasekai.libbox.OverrideOptions());
+                if (!ownsControl() || generation != expectedGen) {
+                    return;
+                }
+                if (!hasLiveTunInternal()) {
+                    throw new IllegalStateException("TUN_ESTABLISH_FAILED");
+                }
                 tunHasIpv6 = stableIpv6;
                 Class.forName("org.colgram.core.ColgramDpiBypass")
                         .getMethod("updateSystemDpiIpv6", boolean.class)
                         .invoke(null, stableIpv6);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "system-dpi IPv6 reload failed: " + t.getClass().getSimpleName());
+            Log.e(TAG, "system-dpi IPv6 reload failed: " + sanitizeThrowableSummary(t));
+            if (ownsControl() && generation == expectedGen) {
+                synchronized (ColgramVpnService.class) {
+                    lastErrorCode = "VPN_IPV6_RELOAD_FAILED";
+                }
+                publishState("failed");
+                releaseResources();
+                try {
+                    new ColgramNotification(this).fail("Сбой переключения сети IPv6. Включите обход снова.");
+                } catch (Throwable ignored) {}
+                stopSelf();
+            }
         }
+    }
+
+    private static void clearActiveSystemDpiVpnViaCore() {
+        try {
+            Class.forName("org.colgram.core.ColgramDpiBypass")
+                    .getMethod("setActiveSystemDpiVpn", android.net.VpnService.class)
+                    .invoke(null, (android.net.VpnService) null);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void closeActiveSystemDpiListenerViaCore() {
+        try {
+            Class.forName("org.colgram.core.ColgramDpiBypass")
+                    .getMethod("closeActiveSystemDpiListener")
+                    .invoke(null);
+        } catch (Throwable ignored) {}
     }
 
     private static void persistSystemDpiEnabledViaCore(Context context, boolean enabled) {

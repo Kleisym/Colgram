@@ -262,8 +262,12 @@ public class ColgramBroadcastActivity extends BaseFragment {
         ColgramMenuChrome.styleActionBar(actionBar);
 
         ActionBarMenu menu = actionBar.createMenu();
-        menu.addItem(MENU_START, R.drawable.msg_send).setContentDescription("Запустить рассылку");
-        menu.addItem(MENU_HELP, R.drawable.msg_info).setContentDescription("Инструкция команд");
+        View startItem = menu.addItem(MENU_START, R.drawable.msg_send);
+        startItem.setContentDescription("Запустить рассылку");
+        startItem.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_colemailer_start");
+        View helpItem = menu.addItem(MENU_HELP, R.drawable.msg_info);
+        helpItem.setContentDescription("Интерактивный гайд");
+        helpItem.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_colemailer_help");
 
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
@@ -273,7 +277,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 } else if (id == MENU_START) {
                     confirmAndStartRun();
                 } else if (id == MENU_HELP) {
-                    showCommandsHelpSheet();
+                    ColgramGuideSheet.showGuide(ColgramBroadcastActivity.this, ColgramGuideSheet.GUIDE_COLEMAILER);
                 }
             }
         });
@@ -2406,6 +2410,12 @@ public class ColgramBroadcastActivity extends BaseFragment {
         public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
             if (position < 0 || position >= rows.size()) return;
             Row row = rows.get(position);
+            String guideTag = null;
+            if (row.actionId == ACT_INCLUDE_EXCLUDE) guideTag = "guide_colemailer_include";
+            else if (row.actionId == ACT_EDIT_TEMPLATE) guideTag = "guide_colemailer_template";
+            else if (row.actionId == ACT_TOGGLE_COMMANDS) guideTag = "guide_colemailer_commands";
+            else if (row.actionId == ACT_START_RUN) guideTag = "guide_colemailer_start_row";
+            holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, guideTag);
             boolean divider = position + 1 < rows.size()
                     && (rows.get(position + 1).viewType == ROW_CHECK
                         || rows.get(position + 1).viewType == ROW_ACTION

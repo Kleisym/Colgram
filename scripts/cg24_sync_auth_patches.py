@@ -1441,34 +1441,37 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
     prof_path = os.path.join(ui_dir, "ProfileActivity.java")
 
     # Delete site 1: MessagesStorage.filterAntiDeletedMessagesLocked (both direct & resolved branches; keeps hookShouldPreventDeleteBatch( lock!)
-    _eol_replace(
-        ms_path,
-        (
-            "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
-            "                    .hookShouldPreventDeleteBatch(dialogId, colgramPositive);"
-        ),
-        (
-            "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
-            "                    .hookShouldPreventDeleteBatch(dialogId, colgramPositive, MessagesController.getInstance(currentAccount).isDialogMuted(dialogId, 0));"
-        ),
-        "MessagesStorage.filterAntiDeletedMessagesLocked pass isDialogMuted (direct)",
-        eol_patch_fn,
-        marker=".hookShouldPreventDeleteBatch(dialogId, colgramPositive, MessagesController.getInstance(currentAccount).isDialogMuted(dialogId, 0));",
-    )
-    _eol_replace(
-        ms_path,
-        (
-            "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
-            "                    .hookShouldPreventDeleteBatch(resolvedDid, list);"
-        ),
-        (
-            "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
-            "                    .hookShouldPreventDeleteBatch(resolvedDid, list, MessagesController.getInstance(currentAccount).isDialogMuted(resolvedDid, 0));"
-        ),
-        "MessagesStorage.filterAntiDeletedMessagesLocked pass isDialogMuted (resolved)",
-        eol_patch_fn,
-        marker=".hookShouldPreventDeleteBatch(resolvedDid, list, MessagesController.getInstance(currentAccount).isDialogMuted(resolvedDid, 0));",
-    )
+    _ms_txt_cg34 = open(ms_path, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(ms_path) else ""
+    if ".hookShouldPreventDeleteBatch(currentAccount, dialogId, colgramPositive," not in _ms_txt_cg34:
+        _eol_replace(
+            ms_path,
+            (
+                "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
+                "                    .hookShouldPreventDeleteBatch(dialogId, colgramPositive);"
+            ),
+            (
+                "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
+                "                    .hookShouldPreventDeleteBatch(dialogId, colgramPositive, MessagesController.getInstance(currentAccount).isDialogMuted(dialogId, 0));"
+            ),
+            "MessagesStorage.filterAntiDeletedMessagesLocked pass isDialogMuted (direct)",
+            eol_patch_fn,
+            marker=".hookShouldPreventDeleteBatch(dialogId, colgramPositive, MessagesController.getInstance(currentAccount).isDialogMuted(dialogId, 0));",
+        )
+    if ".hookShouldPreventDeleteBatch(currentAccount, resolvedDid, list," not in _ms_txt_cg34:
+        _eol_replace(
+            ms_path,
+            (
+                "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
+                "                    .hookShouldPreventDeleteBatch(resolvedDid, list);"
+            ),
+            (
+                "            java.util.Set<Integer> prevented = org.colgram.core.ColgramHookHandler\n"
+                "                    .hookShouldPreventDeleteBatch(resolvedDid, list, MessagesController.getInstance(currentAccount).isDialogMuted(resolvedDid, 0));"
+            ),
+            "MessagesStorage.filterAntiDeletedMessagesLocked pass isDialogMuted (resolved)",
+            eol_patch_fn,
+            marker=".hookShouldPreventDeleteBatch(resolvedDid, list, MessagesController.getInstance(currentAccount).isDialogMuted(resolvedDid, 0));",
+        )
 
     # Delete site 2: MessagesStorage.deleteDialog
     if not os.path.isfile(ms_path) or "// colgram-cg28-allow-manual-clear" not in open(ms_path, "r", encoding="utf-8", errors="ignore").read():

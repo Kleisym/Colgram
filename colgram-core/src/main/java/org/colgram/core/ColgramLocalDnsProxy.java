@@ -278,8 +278,18 @@ final class ColgramLocalDnsProxy implements Closeable {
         sendReply(out, clientAddr, clientPort);
     }
 
+    static boolean shouldSkipBackgroundSwrRefresh(boolean powerThrottled) {
+        return powerThrottled;
+    }
+
     private void triggerBackgroundRefresh(final String key, final Question q, final byte[] queryCopy) {
         if (key == null || closed.get() || inflightByKey.containsKey(key)) return;
+        if (customForwarder == null) {
+            android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+            if (ctx != null && shouldSkipBackgroundSwrRefresh(ColgramPowerGuard.shouldThrottle(ctx))) {
+                return;
+            }
+        }
         try {
             workers.execute(() -> {
                 ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);

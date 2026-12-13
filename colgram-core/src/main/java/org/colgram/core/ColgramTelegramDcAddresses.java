@@ -254,6 +254,15 @@ public final class ColgramTelegramDcAddresses {
         return signedDcIdFor(host) < 0;
     }
 
+    /** True when {@code host} was explicitly reported as a Telegram CDN endpoint in {@code TL_config}. */
+    public static boolean isCdnHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String norm = normalizeAddress(host);
+        if (norm.isEmpty()) return false;
+        Integer dynamic = DYNAMIC_SIGNED_DC.get(norm);
+        return dynamic != null && dynamic == 0;
+    }
+
     /** Return 1-based Telegram production DC id (1..5), or 0 for CDN/unknown. */
     public static int dcIdFor(String host) {
         return Math.abs(signedDcIdFor(host));

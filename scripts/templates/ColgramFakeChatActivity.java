@@ -9,10 +9,12 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -37,7 +39,9 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.Menu;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.EditText;
@@ -51,8 +55,12 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
-import androidx.recyclerview.widget.ItemTouchHelper;
+import androidx.dynamicanimation.animation.FloatValueHolder;
+import androidx.dynamicanimation.animation.SpringAnimation;
+import androidx.dynamicanimation.animation.SpringForce;
+import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.LinearSmoothScroller;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramConfig;
@@ -70,6 +78,7 @@ import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLocation;
 import org.telegram.messenger.CodeHighlighting;
+import org.telegram.messenger.LiteMode;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MediaController;
 import org.telegram.messenger.MediaDataController;
@@ -78,6 +87,7 @@ import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
+import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
 import org.telegram.tgnet.NativeByteBuffer;
@@ -125,9 +135,14 @@ import org.telegram.ui.Components.TypingDotsDrawable;
 import org.telegram.ui.Components.URLSpanReplacement;
 import org.telegram.ui.Components.URLSpanUserMention;
 import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory;
+import org.telegram.ui.Components.blur3.DownscaleScrollableNoiseSuppressor;
+import org.telegram.ui.Components.blur3.ViewGroupPartRenderer;
+import org.telegram.ui.Components.blur3.capture.IBlur3Capture;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
 import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor;
+import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceRenderNode;
+import org.telegram.ui.Components.chat.ViewPositionWatcher;
 import org.telegram.ui.Stories.recorder.PreviewView;
 
 import java.io.File;
@@ -197,6 +212,7 @@ public class ColgramFakeChatActivity extends BaseFragment
 
     private static final class DisplayRow {
         final int viewType;
+        final long stableId;
         final ColgramFakeChatStore.FakeMessage fakeMessage; // null for auto date dividers
         final MessageObject messageObject;
         final int dateDividerSec;
@@ -204,6 +220,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         boolean bottomNear;
         boolean topNear;
         boolean firstInChat;
+        int contentHash;
 
         DisplayRow(int viewType, ColgramFakeChatStore.FakeMessage fakeMessage,
                    MessageObject messageObject, int dateDividerSec, String customActionText) {
@@ -212,6 +229,47 @@ public class ColgramFakeChatActivity extends BaseFragment
             this.messageObject = messageObject;
             this.dateDividerSec = dateDividerSec;
             this.customActionText = customActionText;
+            if (fakeMessage != null && fakeMessage.id > 0L) {
+                this.stableId = fakeMessage.id;
+            } else if (dateDividerSec > 0) {
+                this.stableId = -1_000_000L - (long) dateDividerSec;
+            } else {
+                this.stableId = -2_000_000L - (customActionText != null ? Math.abs((long) customActionText.hashCode()) : 1L);
+            }
+        }
+
+        void computeContentHash() {
+            int h = viewType * 31 + dateDividerSec;
+            h = h * 31 + (bottomNear ? 1 : 0);
+            h = h * 31 + (topNear ? 1 : 0);
+            h = h * 31 + (firstInChat ? 1 : 0);
+            if (customActionText != null) h = h * 31 + customActionText.hashCode();
+            if (fakeMessage != null) {
+                h = h * 31 + (fakeMessage.isOut ? 1 : 0);
+                h = h * 31 + fakeMessage.dateSec;
+                h = h * 31 + fakeMessage.editDateSec;
+                h = h * 31 + fakeMessage.readState;
+                h = h * 31 + (int) (fakeMessage.replyToMsgId ^ (fakeMessage.replyToMsgId >>> 32));
+                h = h * 31 + fakeMessage.viewsCount;
+                if (fakeMessage.text != null) h = h * 31 + fakeMessage.text.hashCode();
+                if (fakeMessage.entitiesJson != null) h = h * 31 + fakeMessage.entitiesJson.hashCode();
+                if (fakeMessage.reactionsJson != null) h = h * 31 + fakeMessage.reactionsJson.hashCode();
+                if (fakeMessage.serviceMetaJson != null) h = h * 31 + fakeMessage.serviceMetaJson.hashCode();
+                if (fakeMessage.fwdFromName != null) h = h * 31 + fakeMessage.fwdFromName.hashCode();
+                if (fakeMessage.senderName != null) h = h * 31 + fakeMessage.senderName.hashCode();
+                if (fakeMessage.mediaPath != null) h = h * 31 + fakeMessage.mediaPath.hashCode();
+            }
+            if (messageObject != null && messageObject.replyMessageObject != null) {
+                h = h * 31 + messageObject.replyMessageObject.getId();
+                if (messageObject.customReplyName != null) {
+                    h = h * 31 + messageObject.customReplyName.hashCode();
+                }
+                if (messageObject.replyMessageObject.messageOwner != null
+                        && messageObject.replyMessageObject.messageOwner.message != null) {
+                    h = h * 31 + messageObject.replyMessageObject.messageOwner.message.hashCode();
+                }
+            }
+            this.contentHash = h;
         }
     }
 
@@ -261,10 +319,13 @@ public class ColgramFakeChatActivity extends BaseFragment
     private String activeGroupSenderName = "";
     private boolean directorBarVisible = false;
     private ColgramFakeChatStore.FakeMessage replyingToMessage;
+    private String pendingReplyQuoteText = "";
     private ColgramFakeChatStore.FakeMessage editingMessage;
     private int pendingCustomTimestampSec;
     private String pendingForwardName = "";
     private long pendingForwardUserId;
+    private long highlightedRowId;
+    private Runnable clearHighlightRunnable;
 
     // Live auto-reply simulation state (e.g. "печатает..." for 3s/5s/10s -> incoming message + sound)
     private String tempSimulatedActivityMode;
@@ -294,6 +355,13 @@ public class ColgramFakeChatActivity extends BaseFragment
     private boolean fakeWallpaperHostActive;
     private int fakeWallpaperLoadGen;
     private BlurredBackgroundSourceColor glassSource;
+    private BlurredBackgroundSourceRenderNode glassRenderNode;
+    private DownscaleScrollableNoiseSuppressor fakeNoiseSuppressor;
+    private IBlur3Capture fakeBlurCapture;
+    private ViewPositionWatcher glassViewPositionWatcher;
+    private final ArrayList<RectF> fakeBlurPositions = new ArrayList<>();
+    private final RectF fakeBlurTopRect = new RectF();
+    private final RectF fakeBlurBottomRect = new RectF();
     private BlurredBackgroundDrawableViewFactory glassFactory;
     private BlurredBackgroundDrawable inputPillGlassBg;
     private BlurredBackgroundDrawable sendCircleGlassBg;
@@ -333,9 +401,12 @@ public class ColgramFakeChatActivity extends BaseFragment
     private LinearLayout inputPillCard;
     private LinearLayout inputRow;
     private LinearLayout contextBanner;
+    private ImageView contextBannerIcon;
     private View contextBannerBar;
+    private BackupImageView contextBannerThumb;
     private TextView contextBannerTitle;
     private TextView contextBannerSub;
+    private TextView contextBannerQuoteChip;
     private ImageView contextBannerClose;
 
     private HorizontalScrollView formatScroll;
@@ -378,12 +449,17 @@ public class ColgramFakeChatActivity extends BaseFragment
 
     // Voice recording state
     private MediaRecorder voiceRecorder;
+    private boolean syntheticVoiceRecording;
     private String voiceRecordingPath;
     private long voiceRecordingStartMs;
+    private boolean micHoldRecordingActive;
+    private boolean micHoldCancelled;
+    private float micHoldStartX;
+    private Runnable micHoldStartRunnable;
     private final Runnable recordingTickRunnable = new Runnable() {
         @Override
         public void run() {
-            if (voiceRecorder == null || destroyed) return;
+            if ((voiceRecorder == null && !syntheticVoiceRecording) || destroyed) return;
             int sec = Math.max(0, (int) ((System.currentTimeMillis() - voiceRecordingStartMs) / 1000L));
             if (recordingTimerView != null) {
                 recordingTimerView.setText(ColgramFakeChatStore.formatDurationMmSs(sec));
@@ -475,6 +551,14 @@ public class ColgramFakeChatActivity extends BaseFragment
         fakeServerWallpaperDrawable = null;
         fakeServerWallpaperMotion = false;
         cancelActiveAutoReply();
+        if (clearHighlightRunnable != null) {
+            AndroidUtilities.cancelRunOnUIThread(clearHighlightRunnable);
+            clearHighlightRunnable = null;
+        }
+        if (micHoldStartRunnable != null) {
+            AndroidUtilities.cancelRunOnUIThread(micHoldStartRunnable);
+            micHoldStartRunnable = null;
+        }
         cancelVoiceRecording(true);
         saveDraftSilently();
         releaseSounds();
@@ -540,7 +624,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             if (invoked) closeEmojiDrawer();
             return false;
         }
-        if (voiceRecorder != null) {
+        if (voiceRecorder != null || syntheticVoiceRecording) {
             if (invoked) cancelVoiceRecording(true);
             return false;
         }
@@ -602,10 +686,23 @@ public class ColgramFakeChatActivity extends BaseFragment
         sharedResources = new ChatMessageSharedResources(context);
         initSounds(context);
 
-        // Native Telegram 12.10.6 Liquid Glass source & factory (works smoothly on API 24..36)
-        glassSource = new BlurredBackgroundSourceColor();
-        glassSource.setColor(0x00000000);
-        glassFactory = new BlurredBackgroundDrawableViewFactory(glassSource);
+        // Native Telegram 12.10.6 Liquid Glass source & factory (RenderNode blur on API 31+, color fallback on API <31)
+        fakeBlurPositions.clear();
+        fakeBlurPositions.add(fakeBlurTopRect);
+        fakeBlurPositions.add(fakeBlurBottomRect);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SharedConfig.chatBlurEnabled()) {
+            fakeNoiseSuppressor = new DownscaleScrollableNoiseSuppressor();
+            glassRenderNode = new BlurredBackgroundSourceRenderNode(null);
+            glassRenderNode.setScrollableNoiseSuppressor(fakeNoiseSuppressor, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
+            glassFactory = new BlurredBackgroundDrawableViewFactory(glassRenderNode);
+            glassFactory.setLiquidGlassEffectAllowed(LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS));
+        } else {
+            fakeNoiseSuppressor = null;
+            glassRenderNode = null;
+            glassSource = new BlurredBackgroundSourceColor();
+            glassSource.setColor(0x00000000);
+            glassFactory = new BlurredBackgroundDrawableViewFactory(glassSource);
+        }
 
         // ActionBar with native BackDrawable + Liquid Glass floating pills + FakeChatHeaderContainer
         actionBar.setBackButtonDrawable(new BackDrawable(false));
@@ -660,6 +757,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
 
         moreMenuItem = menu.addItem(MENU_MORE, R.drawable.ic_ab_other);
+        moreMenuItem.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_fakechat_stealth");
         moreMenuItem.setContentDescription(LocaleController.getString(R.string.AccDescrMoreOptions));
         muteSubItem = moreMenuItem.addSubItem(SUB_MUTE, R.drawable.msg_mute, LocaleController.getString(R.string.MuteNotifications));
         moreMenuItem.addSubItem(SUB_VIDEO_CALL, R.drawable.msg_videocall, LocaleController.getString(R.string.VideoCall));
@@ -752,10 +850,17 @@ public class ColgramFakeChatActivity extends BaseFragment
             }
 
             @Override
+            protected void dispatchDraw(Canvas canvas) {
+                invalidateFakeGlassBlur();
+                super.dispatchDraw(canvas);
+            }
+
+            @Override
             protected void onLayout(boolean changed, int l, int t, int r, int b) {
                 super.onLayout(changed, l, t, r, b);
                 syncListEdgeToEdgePaddings();
                 invalidateVisibleChatCells();
+                invalidateFakeGlassBlur();
             }
         };
         contentView.setOccupyStatusBar(true);
@@ -786,7 +891,8 @@ public class ColgramFakeChatActivity extends BaseFragment
         fragmentView = contentView;
 
         // Layer 1: Edge-to-edge Messages RecyclerListView (reverseLayout=true, stackFromEnd=false => bottom-anchored 1:1 like Telegram!)
-        listView = new RecyclerListView(context, resourceProvider);
+        listView = new FakeChatListView(context, resourceProvider);
+        listView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_fakechat_list");
         listView.setClipToPadding(false);
         listView.setVerticalScrollBarEnabled(true);
         layoutManager = new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, true);
@@ -794,15 +900,24 @@ public class ColgramFakeChatActivity extends BaseFragment
         listView.setLayoutManager(layoutManager);
         listView.setItemAnimator(null);
         chatAdapter = new ChatAdapter(context);
+        chatAdapter.setHasStableIds(true);
         listView.setAdapter(chatAdapter);
         listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override
             public void onScrolled(@NonNull RecyclerView recyclerView, int dx, int dy) {
                 invalidateVisibleChatCells();
+                invalidateFakeGlassBlur();
             }
         });
-        attachSwipeToReply(listView);
         contentView.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+
+        if (glassFactory != null) {
+            glassViewPositionWatcher = new ViewPositionWatcher(contentView);
+            glassFactory.setSourceRootView(glassViewPositionWatcher, contentView);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && fakeNoiseSuppressor != null) {
+            fakeBlurCapture = new ViewGroupPartRenderer(listView, contentView, listView::drawChild);
+        }
 
         // Subtle Telegram 12.10.6 top & bottom gradient scrims behind floating glass header & composer
         topFadeView = new View(context);
@@ -1380,48 +1495,283 @@ public class ColgramFakeChatActivity extends BaseFragment
         scrollToRowId(searchMatchRowIds.get(searchMatchIndex));
     }
 
-    private void attachSwipeToReply(RecyclerListView rv) {
-        if (rv == null) return;
-        ItemTouchHelper.SimpleCallback cb = new ItemTouchHelper.SimpleCallback(0, ItemTouchHelper.LEFT) {
-            @Override
-            public boolean onMove(@NonNull RecyclerView recyclerView, @NonNull RecyclerView.ViewHolder viewHolder,
-                                  @NonNull RecyclerView.ViewHolder target) {
-                return false;
-            }
-
-            @Override
-            public int getSwipeDirs(@NonNull RecyclerView recyclerView, @NonNull RecyclerView.ViewHolder viewHolder) {
-                if (viewHolder.itemView instanceof ChatMessageCell) {
-                    return ItemTouchHelper.LEFT;
+    private void invalidateFakeGlassBlur() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || fakeNoiseSuppressor == null
+                || glassRenderNode == null
+                || fakeBlurCapture == null
+                || contentView == null) {
+            return;
+        }
+        final int w = contentView.getMeasuredWidth();
+        final int h = contentView.getMeasuredHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        int topH = topOverlayColumn != null && topOverlayColumn.getMeasuredHeight() > 0
+                ? topOverlayColumn.getMeasuredHeight()
+                : (AndroidUtilities.statusBarHeight + ActionBar.getCurrentActionBarHeight());
+        int botH = composerRoot != null && composerRoot.getMeasuredHeight() > 0
+                ? composerRoot.getMeasuredHeight()
+                : AndroidUtilities.dp(72);
+        fakeBlurTopRect.set(0, 0, w, Math.min(h, topH + AndroidUtilities.dp(16)));
+        fakeBlurBottomRect.set(0, Math.max(0, h - botH - AndroidUtilities.dp(16)), w, h);
+        try {
+            fakeNoiseSuppressor.setupRenderNodes(fakeBlurPositions, 2);
+            fakeNoiseSuppressor.invalidateResultRenderNodes(fakeBlurCapture, w, h);
+            if (!glassRenderNode.inRecording()) {
+                final Canvas c = glassRenderNode.beginRecording(w, h);
+                Drawable wp = contentView.getBackgroundImage();
+                if (wp != null) {
+                    wp.setBounds(0, 0, w, h);
+                    wp.draw(c);
+                } else {
+                    c.drawColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
                 }
-                return 0;
-            }
-
-            @Override
-            public float getSwipeThreshold(@NonNull RecyclerView.ViewHolder viewHolder) {
-                return 0.18f;
-            }
-
-            @Override
-            public void onSwiped(@NonNull RecyclerView.ViewHolder viewHolder, int direction) {
-                int pos = viewHolder.getAdapterPosition();
-                if (chatAdapter != null && pos >= 0) {
-                    chatAdapter.notifyItemChanged(pos);
+                if (SharedConfig.chatBlurEnabled()) {
+                    fakeNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
                 }
-                if (viewHolder.itemView instanceof ChatMessageCell) {
-                    ColgramFakeChatStore.FakeMessage fm = findFakeMessageForCell((ChatMessageCell) viewHolder.itemView);
-                    if (fm != null) {
-                        try {
-                            viewHolder.itemView.performHapticFeedback(
-                                    HapticFeedbackConstants.KEYBOARD_TAP,
-                                    HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
-                        } catch (Throwable ignored) {}
-                        beginReplyTo(fm);
+                glassRenderNode.endRecording();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Native Telegram-style chat RecyclerListView:
+     * 1) Draws parent-owned scroll-linked gradient bubble backgrounds (`drawBackgroundInParent()`).
+     * 2) Implements bounded horizontal swipe-to-reply (`[-72dp..0]`, haptic at 48dp, circular reply
+     *    icon ring drawn in `dispatchDraw`, SpringAnimation snap-back via `setSlidingOffset`).
+     */
+    private final class FakeChatListView extends RecyclerListView {
+        private final int swipeTouchSlop;
+        private final Drawable swipeReplyIcon;
+        private final Paint swipeCircleBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint swipeRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF swipeArcRect = new RectF();
+
+        private ChatMessageCell swipingCell;
+        private ColgramFakeChatStore.FakeMessage swipingMessage;
+        private float swipeDownX;
+        private float swipeDownY;
+        private boolean swipeTracking;
+        private boolean swipeActive;
+        private boolean swipeHapticFired;
+        private float swipeCurrentDx;
+        private SpringAnimation activeSnapAnim;
+
+        FakeChatListView(Context context, Theme.ResourcesProvider rp) {
+            super(context, rp);
+            swipeTouchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+            Drawable d = ContextCompat.getDrawable(context, R.drawable.ic_ab_reply);
+            swipeReplyIcon = d != null ? d.mutate() : null;
+            if (swipeReplyIcon != null) {
+                swipeReplyIcon.setColorFilter(new PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN));
+            }
+            swipeRingPaint.setStyle(Paint.Style.STROKE);
+            swipeRingPaint.setStrokeWidth(AndroidUtilities.dp(1.8f));
+            swipeRingPaint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override
+        public boolean drawChild(Canvas canvas, View child, long drawingTime) {
+            if (child instanceof ChatMessageCell) {
+                ChatMessageCell cell = (ChatMessageCell) child;
+                if (cell.drawBackgroundInParent()) {
+                    canvas.save();
+                    canvas.translate(cell.getX(), cell.getY() + cell.getPaddingTop());
+                    if (cell.getScaleX() != 1f) {
+                        canvas.scale(cell.getScaleX(), cell.getScaleY(), cell.getPivotX(), (cell.getHeight() >> 1));
+                    }
+                    cell.drawBackgroundInternal(canvas, true);
+                    canvas.restore();
+                }
+            }
+            return super.drawChild(canvas, child, drawingTime);
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            super.dispatchDraw(canvas);
+            if (swipingCell != null && swipeCurrentDx < -AndroidUtilities.dp(12)) {
+                float absDx = Math.abs(swipeCurrentDx);
+                float triggerDist = AndroidUtilities.dp(48);
+                float progress = Math.max(0f, Math.min(1f, (absDx - AndroidUtilities.dp(12)) / (triggerDist - AndroidUtilities.dp(12))));
+                float radius = AndroidUtilities.dp(16) * (0.65f + 0.35f * progress);
+                if (absDx >= triggerDist) {
+                    radius *= 1.08f;
+                }
+                float cx = getMeasuredWidth() - AndroidUtilities.dp(26) + (1f - progress) * AndroidUtilities.dp(16);
+                float cy = swipingCell.getTop() + swipingCell.getMeasuredHeight() * 0.5f;
+
+                boolean isDark = resourceProvider != null ? resourceProvider.isDark() : Theme.isCurrentThemeDark();
+                swipeCircleBgPaint.setColor(isDark ? 0x991C242F : 0x77000000);
+                swipeCircleBgPaint.setAlpha((int) (Math.min(1f, progress * 1.15f) * (isDark ? 175 : 135)));
+                canvas.drawCircle(cx, cy, radius, swipeCircleBgPaint);
+
+                if (progress < 1f) {
+                    swipeRingPaint.setColor(Color.WHITE);
+                    swipeRingPaint.setAlpha((int) (progress * 210));
+                    swipeArcRect.set(cx - radius, cy - radius, cx + radius, cy + radius);
+                    canvas.drawArc(swipeArcRect, -90f, 360f * progress, false, swipeRingPaint);
+                }
+
+                if (swipeReplyIcon != null) {
+                    int iconHalf = Math.max(AndroidUtilities.dp(6), (int) (AndroidUtilities.dp(9.5f) * (0.7f + 0.3f * progress)));
+                    swipeReplyIcon.setAlpha((int) (Math.min(1f, progress * 1.2f) * 255));
+                    swipeReplyIcon.setBounds((int) (cx - iconHalf), (int) (cy - iconHalf), (int) (cx + iconHalf), (int) (cy + iconHalf));
+                    swipeReplyIcon.draw(canvas);
+                }
+            }
+        }
+
+        private void cancelSnapAnimation() {
+            if (activeSnapAnim != null) {
+                activeSnapAnim.cancel();
+                activeSnapAnim = null;
+            }
+        }
+
+        private void snapBackSwipe(boolean triggerReply) {
+            final ChatMessageCell cell = swipingCell;
+            final ColgramFakeChatStore.FakeMessage target = swipingMessage;
+            final float startDx = swipeCurrentDx;
+            swipeTracking = false;
+            swipeActive = false;
+            swipeHapticFired = false;
+            swipingMessage = null;
+            if (getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(false);
+            }
+
+            if (cell != null && Math.abs(startDx) > 0.5f) {
+                cancelSnapAnimation();
+                FloatValueHolder holder = new FloatValueHolder(startDx);
+                SpringAnimation anim = new SpringAnimation(holder);
+                anim.setSpring(new SpringForce(0f)
+                        .setDampingRatio(SpringForce.DAMPING_RATIO_NO_BOUNCY)
+                        .setStiffness(SpringForce.STIFFNESS_MEDIUM));
+                anim.addUpdateListener((animation, value, velocity) -> {
+                    cell.setSlidingOffset(value);
+                    if (swipingCell == cell) {
+                        swipeCurrentDx = value;
+                    }
+                    invalidate();
+                });
+                anim.addEndListener((animation, canceled, value, velocity) -> {
+                    cell.setSlidingOffset(0f);
+                    cell.setTranslationX(0f);
+                    if (swipingCell == cell) {
+                        swipingCell = null;
+                        swipeCurrentDx = 0f;
+                    }
+                    if (activeSnapAnim == animation) {
+                        activeSnapAnim = null;
+                    }
+                    invalidate();
+                });
+                activeSnapAnim = anim;
+                anim.start();
+            } else {
+                if (cell != null) {
+                    cell.setSlidingOffset(0f);
+                    cell.setTranslationX(0f);
+                }
+                swipingCell = null;
+                swipeCurrentDx = 0f;
+                invalidate();
+            }
+
+            if (triggerReply && target != null) {
+                beginReplyTo(target);
+            }
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent e) {
+            if (e != null) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    swipeTracking = false;
+                    swipeActive = false;
+                    swipeHapticFired = false;
+                    if (voiceRecorder == null && !syntheticVoiceRecording) {
+                        View child = findChildViewUnder(e.getX(), e.getY());
+                        if (child instanceof ChatMessageCell) {
+                            ColgramFakeChatStore.FakeMessage fm = findFakeMessageForCell((ChatMessageCell) child);
+                            if (fm != null && ColgramFakeChatStore.KIND_MESSAGE.equals(fm.msgKind)) {
+                                cancelSnapAnimation();
+                                if (swipingCell != null && swipingCell != child) {
+                                    swipingCell.setSlidingOffset(0f);
+                                    swipingCell.setTranslationX(0f);
+                                }
+                                swipingCell = (ChatMessageCell) child;
+                                swipingMessage = fm;
+                                swipeDownX = e.getX();
+                                swipeDownY = e.getY();
+                                swipeCurrentDx = 0f;
+                                swipeTracking = true;
+                            }
+                        }
+                    }
+                } else if (action == MotionEvent.ACTION_MOVE && swipeTracking && swipingCell != null) {
+                    float dx = e.getX() - swipeDownX;
+                    float dy = e.getY() - swipeDownY;
+                    if (dx < -swipeTouchSlop && Math.abs(dx) > Math.abs(dy) * 1.4f) {
+                        swipeActive = true;
+                        if (getParent() != null) {
+                            getParent().requestDisallowInterceptTouchEvent(true);
+                        }
+                        return true;
+                    } else if (Math.abs(dy) > swipeTouchSlop * 1.2f) {
+                        swipeTracking = false;
+                        swipingCell = null;
+                        swipingMessage = null;
+                    }
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    if (swipeActive) {
+                        snapBackSwipe(false);
+                    } else {
+                        swipeTracking = false;
+                        swipingCell = null;
+                        swipingMessage = null;
                     }
                 }
             }
-        };
-        new ItemTouchHelper(cb).attachToRecyclerView(rv);
+            return super.onInterceptTouchEvent(e);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (swipeActive && e != null && swipingCell != null) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_MOVE) {
+                    float rawLeft = Math.max(0f, (swipeDownX - e.getX()) - swipeTouchSlop);
+                    float softLimit = AndroidUtilities.dp(52);
+                    float maxDrag = AndroidUtilities.dp(72);
+                    float clamped = rawLeft <= softLimit
+                            ? rawLeft
+                            : Math.min(maxDrag, softLimit + (rawLeft - softLimit) * 0.25f);
+                    swipeCurrentDx = -clamped;
+                    swipingCell.setSlidingOffset(swipeCurrentDx);
+                    if (!swipeHapticFired && clamped >= AndroidUtilities.dp(48)) {
+                        swipeHapticFired = true;
+                        try {
+                            swipingCell.performHapticFeedback(
+                                    HapticFeedbackConstants.KEYBOARD_TAP,
+                                    HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
+                        } catch (Throwable ignored) {}
+                    }
+                    invalidate();
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    boolean trigger = (action == MotionEvent.ACTION_UP)
+                            && Math.abs(swipeCurrentDx) >= AndroidUtilities.dp(48);
+                    snapBackSwipe(trigger);
+                    return true;
+                }
+            }
+            return super.onTouchEvent(e);
+        }
     }
 
     private void updateOverflowMenuItems() {
@@ -1820,16 +2170,33 @@ public class ColgramFakeChatActivity extends BaseFragment
         contextBanner = new LinearLayout(context);
         contextBanner.setOrientation(LinearLayout.HORIZONTAL);
         contextBanner.setGravity(Gravity.CENTER_VERTICAL);
-        contextBanner.setPadding(AndroidUtilities.dp(10), AndroidUtilities.dp(6), AndroidUtilities.dp(6), AndroidUtilities.dp(6));
+        contextBanner.setPadding(AndroidUtilities.dp(8), AndroidUtilities.dp(6), AndroidUtilities.dp(6), AndroidUtilities.dp(6));
         contextBanner.setVisibility(View.GONE);
 
+        contextBannerIcon = new ImageView(context);
+        contextBannerIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        contextBannerIcon.setImageResource(R.drawable.menu_reply);
+        contextBanner.addView(contextBannerIcon, LayoutHelper.createLinear(20, 20, Gravity.CENTER_VERTICAL, 2, 0, 8, 0));
+
         contextBannerBar = new View(context);
-        contextBanner.addView(contextBannerBar, LayoutHelper.createLinear(3, 30, 0, 0, 10, 0));
+        contextBanner.addView(contextBannerBar, LayoutHelper.createLinear(2, 32, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
+
+        contextBannerThumb = new BackupImageView(context);
+        contextBannerThumb.setRoundRadius(AndroidUtilities.dp(4));
+        contextBannerThumb.setVisibility(View.GONE);
+        contextBanner.addView(contextBannerThumb, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
 
         LinearLayout bannerTexts = new LinearLayout(context);
         bannerTexts.setOrientation(LinearLayout.VERTICAL);
+        bannerTexts.setOnClickListener(v -> {
+            if (replyingToMessage != null && replyingToMessage.id > 0L) {
+                scrollToRowId(replyingToMessage.id);
+            } else if (editingMessage != null && editingMessage.id > 0L) {
+                scrollToRowId(editingMessage.id);
+            }
+        });
         contextBannerTitle = new TextView(context);
-        contextBannerTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+        contextBannerTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
         contextBannerTitle.setTypeface(AndroidUtilities.bold());
         contextBannerTitle.setSingleLine(true);
         contextBannerTitle.setEllipsize(TextUtils.TruncateAt.END);
@@ -1841,6 +2208,20 @@ public class ColgramFakeChatActivity extends BaseFragment
         contextBannerSub.setEllipsize(TextUtils.TruncateAt.END);
         bannerTexts.addView(contextBannerSub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         contextBanner.addView(bannerTexts, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+
+        contextBannerQuoteChip = new TextView(context);
+        contextBannerQuoteChip.setText("Цитата");
+        contextBannerQuoteChip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+        contextBannerQuoteChip.setTypeface(AndroidUtilities.bold());
+        contextBannerQuoteChip.setPadding(AndroidUtilities.dp(8), AndroidUtilities.dp(4), AndroidUtilities.dp(8), AndroidUtilities.dp(4));
+        contextBannerQuoteChip.setVisibility(View.GONE);
+        contextBannerQuoteChip.setOnClickListener(v -> {
+            if (replyingToMessage != null) {
+                promptReplyQuoteSheet(replyingToMessage);
+            }
+        });
+        contextBanner.addView(contextBannerQuoteChip, LayoutHelper.createLinear(
+                LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 4, 0, 2, 0));
 
         contextBannerClose = new ImageView(context);
         contextBannerClose.setScaleType(ImageView.ScaleType.CENTER);
@@ -1989,6 +2370,7 @@ public class ColgramFakeChatActivity extends BaseFragment
 
         // Separate 58dp container (46dp visual circle + 6dp glass shadow padding) matching Telegram 12.10.6
         sendBtn = new ImageView(context);
+        sendBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_fakechat_send");
         sendBtn.setScaleType(ImageView.ScaleType.CENTER);
         sendBtn.setImageResource(R.drawable.input_mic);
         sendBtn.setPadding(AndroidUtilities.dp(6), AndroidUtilities.dp(6), AndroidUtilities.dp(6), AndroidUtilities.dp(6));
@@ -1999,18 +2381,80 @@ public class ColgramFakeChatActivity extends BaseFragment
                     .setPadding(AndroidUtilities.dp(6));
             sendBtn.setBackground(sendCircleGlassBg);
         }
+        sendBtn.setOnTouchListener((v, ev) -> {
+            if (ev == null) return false;
+            boolean inMicIdleMode = !hasComposerText() && editingMessage == null && voiceRecorder == null && !syntheticVoiceRecording;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN && inMicIdleMode) {
+                micHoldRecordingActive = false;
+                micHoldCancelled = false;
+                micHoldStartX = ev.getRawX();
+                if (micHoldStartRunnable != null) {
+                    AndroidUtilities.cancelRunOnUIThread(micHoldStartRunnable);
+                }
+                micHoldStartRunnable = () -> {
+                    if (destroyed || hasComposerText() || editingMessage != null) return;
+                    micHoldRecordingActive = true;
+                    try {
+                        v.performHapticFeedback(
+                                HapticFeedbackConstants.KEYBOARD_TAP,
+                                HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
+                    } catch (Throwable ignored) {}
+                    startVoiceRecordingForHold();
+                };
+                AndroidUtilities.runOnUIThread(micHoldStartRunnable, 220L);
+                return false;
+            }
+            if (action == MotionEvent.ACTION_MOVE && micHoldRecordingActive && !micHoldCancelled) {
+                float dragLeft = micHoldStartX - ev.getRawX();
+                if (dragLeft > AndroidUtilities.dp(68)) {
+                    micHoldCancelled = true;
+                    micHoldRecordingActive = false;
+                    try {
+                        v.performHapticFeedback(
+                                HapticFeedbackConstants.LONG_PRESS,
+                                HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
+                    } catch (Throwable ignored) {}
+                    cancelVoiceRecording(true);
+                    return true;
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (micHoldStartRunnable != null) {
+                    AndroidUtilities.cancelRunOnUIThread(micHoldStartRunnable);
+                    micHoldStartRunnable = null;
+                }
+                if (micHoldRecordingActive) {
+                    micHoldRecordingActive = false;
+                    if (action == MotionEvent.ACTION_UP && !micHoldCancelled) {
+                        stopAndSendVoiceRecording();
+                    } else {
+                        cancelVoiceRecording(true);
+                    }
+                    return true;
+                }
+                if (micHoldCancelled) {
+                    micHoldCancelled = false;
+                    return true;
+                }
+            }
+            return false;
+        });
         sendBtn.setOnClickListener(v -> {
-            if (voiceRecorder != null) {
+            if (voiceRecorder != null || syntheticVoiceRecording) {
                 stopAndSendVoiceRecording();
             } else if (hasComposerText() || editingMessage != null) {
                 handleSendButtonClick();
             } else {
-                ColgramUiKit.showNotice(this, R.drawable.msg_voicechat,
-                        "Запись голосового — в меню скрепки; удержание — меню режиссёра", false);
+                showStealthDirectorPopup(v);
             }
         });
         sendBtn.setOnLongClickListener(v -> {
-            // Stealth gesture #1: long-press Send / Mic opens the full Stealth Director Popup!
+            if (micHoldRecordingActive || voiceRecorder != null || syntheticVoiceRecording) {
+                return true;
+            }
+            // Stealth gesture #1: long-press Send opens the full Stealth Director Popup!
             showStealthDirectorPopup(v);
             return true;
         });
@@ -2037,7 +2481,7 @@ public class ColgramFakeChatActivity extends BaseFragment
 
     private void updateSendOrMicButtonIcon() {
         if (sendBtn == null) return;
-        boolean sendMode = voiceRecorder != null || hasComposerText() || editingMessage != null;
+        boolean sendMode = voiceRecorder != null || syntheticVoiceRecording || hasComposerText() || editingMessage != null;
         sendBtn.setImageResource(sendMode ? R.drawable.send_plane_24 : R.drawable.input_mic);
         if (sendMode) {
             int sendColor = Theme.getColor(Theme.key_chat_messagePanelSend, resourceProvider);
@@ -2805,12 +3249,45 @@ public class ColgramFakeChatActivity extends BaseFragment
             pendingForwardUserId = 0L;
         }
         msg.readState = ColgramFakeChatStore.READ_READ;
-        msg.replyToMsgId = replyingToMessage != null ? replyingToMessage.id : 0L;
+        applyReplyMetadata(msg, replyingToMessage, pendingReplyQuoteText);
         applyActiveSenderAndViews(msg);
 
         clearComposerInput();
         clearReplyOrEditState();
         insertMessageAsync(msg, true);
+    }
+
+    private String resolveReplyAuthorTitle(ColgramFakeChatStore.FakeMessage target) {
+        if (target == null) return resolvePeerDisplayName();
+        if (target.isOut) return resolveSelfDisplayName();
+        if (thread != null && thread.isGroup() && !TextUtils.isEmpty(target.senderName)) {
+            return target.senderName;
+        }
+        return resolvePeerDisplayName();
+    }
+
+    private static String resolveLocalReplyThumbPath(ColgramFakeChatStore.FakeMessage target) {
+        if (target == null) return "";
+        if (ColgramFakeChatStore.MEDIA_PHOTO.equals(target.mediaType)) {
+            String p = !TextUtils.isEmpty(target.thumbPath) ? target.thumbPath : target.mediaPath;
+            return (!TextUtils.isEmpty(p) && new File(p).isFile()) ? p : "";
+        }
+        if (ColgramFakeChatStore.MEDIA_VIDEO.equals(target.mediaType)) {
+            String p = target.thumbPath;
+            return (!TextUtils.isEmpty(p) && new File(p).isFile()) ? p : "";
+        }
+        return "";
+    }
+
+    private void applyReplyMetadata(ColgramFakeChatStore.FakeMessage msg,
+                                    ColgramFakeChatStore.FakeMessage target,
+                                    String quoteText) {
+        if (msg == null || target == null || target.id <= 0L) return;
+        msg.replyToMsgId = target.id;
+        msg.setReplyDeletedFallbackName(resolveReplyAuthorTitle(target));
+        if (!TextUtils.isEmpty(quoteText)) {
+            msg.setReplyQuoteText(quoteText);
+        }
     }
 
     private void applyActiveSenderAndViews(ColgramFakeChatStore.FakeMessage msg) {
@@ -2852,10 +3329,10 @@ public class ColgramFakeChatActivity extends BaseFragment
         msg.tlDocBlob = blob;
         msg.dateSec = (int) (System.currentTimeMillis() / 1000L);
         msg.readState = ColgramFakeChatStore.READ_READ;
-        msg.replyToMsgId = replyingToMessage != null ? replyingToMessage.id : 0L;
+        applyReplyMetadata(msg, replyingToMessage, pendingReplyQuoteText);
         applyActiveSenderAndViews(msg);
         clearReplyOrEditState();
-        insertMessageAsync(msg);
+        insertMessageAsync(msg, true);
     }
 
     private void clearComposerInput() {
@@ -2875,23 +3352,56 @@ public class ColgramFakeChatActivity extends BaseFragment
 
     private void clearReplyOrEditState() {
         replyingToMessage = null;
+        pendingReplyQuoteText = "";
         editingMessage = null;
         pendingForwardName = "";
         pendingForwardUserId = 0L;
         if (contextBanner != null) {
             contextBanner.setVisibility(View.GONE);
         }
+        if (contextBannerThumb != null) {
+            contextBannerThumb.setVisibility(View.GONE);
+            contextBannerThumb.clearImage();
+        }
+        if (contextBannerQuoteChip != null) {
+            contextBannerQuoteChip.setVisibility(View.GONE);
+        }
         updateSendOrMicButtonIcon();
     }
 
     private void beginReplyTo(ColgramFakeChatStore.FakeMessage target) {
+        beginReplyTo(target, "");
+    }
+
+    private void beginReplyTo(ColgramFakeChatStore.FakeMessage target, String quoteText) {
         if (target == null) return;
         editingMessage = null;
         replyingToMessage = target;
+        pendingReplyQuoteText = quoteText != null ? quoteText.trim() : "";
         if (contextBanner != null) {
             contextBanner.setVisibility(View.VISIBLE);
-            contextBannerTitle.setText("Ответ · " + (target.isOut ? resolveSelfDisplayName() : resolvePeerDisplayName()));
-            contextBannerSub.setText(ColgramFakeChatStore.formatMessagePreview(target));
+            if (contextBannerIcon != null) {
+                contextBannerIcon.setImageResource(R.drawable.menu_reply);
+            }
+            String author = resolveReplyAuthorTitle(target);
+            boolean hasQuote = !TextUtils.isEmpty(pendingReplyQuoteText);
+            contextBannerTitle.setText((hasQuote ? "Цитата · " : "Ответ · ") + author);
+            contextBannerSub.setText(hasQuote ? pendingReplyQuoteText : ColgramFakeChatStore.formatMessagePreview(target));
+            if (contextBannerThumb != null) {
+                String thumbPath = resolveLocalReplyThumbPath(target);
+                if (!TextUtils.isEmpty(thumbPath)) {
+                    contextBannerThumb.setVisibility(View.VISIBLE);
+                    contextBannerThumb.setImage(ImageLocation.getForPath(thumbPath), "40_40", (Drawable) null, null);
+                } else {
+                    contextBannerThumb.setVisibility(View.GONE);
+                    contextBannerThumb.clearImage();
+                }
+            }
+            if (contextBannerQuoteChip != null) {
+                boolean canQuote = !TextUtils.isEmpty(target.text);
+                contextBannerQuoteChip.setVisibility(canQuote ? View.VISIBLE : View.GONE);
+                contextBannerQuoteChip.setText(hasQuote ? "Изменить цитату" : "Цитата");
+            }
         }
         if (editText != null) {
             editText.requestFocus();
@@ -2899,12 +3409,41 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
     }
 
+    private void promptReplyQuoteSheet(final ColgramFakeChatStore.FakeMessage target) {
+        Activity act = getParentActivity();
+        if (act == null || target == null || TextUtils.isEmpty(target.text)) return;
+        String initial = !TextUtils.isEmpty(pendingReplyQuoteText)
+                ? pendingReplyQuoteText
+                : (target.text.length() > 80 ? target.text.substring(0, 80) : target.text);
+        ColgramUiKit.showInputSheet(
+                act, resourceProvider, R.drawable.menu_reply,
+                "Ответ с цитатой",
+                "Укажите фрагмент сообщения, который будет выделен как цитата (оставьте пустым для обычного ответа).",
+                "Текст цитаты…",
+                initial,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+                false, false, false, "Применить",
+                val -> beginReplyTo(target, val == null ? "" : val.trim()),
+                null, null);
+    }
+
     private void beginEditMessage(ColgramFakeChatStore.FakeMessage target) {
         if (target == null || editText == null) return;
         replyingToMessage = null;
+        pendingReplyQuoteText = "";
         editingMessage = target;
         if (contextBanner != null) {
             contextBanner.setVisibility(View.VISIBLE);
+            if (contextBannerIcon != null) {
+                contextBannerIcon.setImageResource(R.drawable.msg_edit);
+            }
+            if (contextBannerThumb != null) {
+                contextBannerThumb.setVisibility(View.GONE);
+                contextBannerThumb.clearImage();
+            }
+            if (contextBannerQuoteChip != null) {
+                contextBannerQuoteChip.setVisibility(View.GONE);
+            }
             contextBannerTitle.setText("Редактирование сообщения");
             contextBannerSub.setText(ColgramFakeChatStore.formatMessagePreview(target));
         }
@@ -2993,6 +3532,29 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
     }
 
+    private void startVoiceRecordingForHold() {
+        Activity act = getParentActivity();
+        if (act == null || thread == null) return;
+        boolean hasMicPerm = Build.VERSION.SDK_INT < 23
+                || act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if (hasMicPerm) {
+            startVoiceRecording();
+            if (recordingCancelBtn != null) {
+                recordingCancelBtn.setText("◀ Сдвиньте для отмены");
+            }
+            return;
+        }
+        // Fallback when mic permission isn't granted: smooth synthetic hold-to-record timer
+        cancelVoiceRecording(true);
+        syntheticVoiceRecording = true;
+        voiceRecordingStartMs = System.currentTimeMillis();
+        if (inputRow != null) inputRow.setVisibility(View.GONE);
+        if (recordingBanner != null) recordingBanner.setVisibility(View.VISIBLE);
+        if (recordingCancelBtn != null) recordingCancelBtn.setText("◀ Сдвиньте для отмены");
+        updateSendOrMicButtonIcon();
+        AndroidUtilities.runOnUIThread(recordingTickRunnable);
+    }
+
     private void startVoiceRecording() {
         Activity act = getParentActivity();
         if (act == null || thread == null) return;
@@ -3017,6 +3579,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             rec.prepare();
             rec.start();
             voiceRecorder = rec;
+            syntheticVoiceRecording = false;
             voiceRecordingPath = outFile.getAbsolutePath();
             voiceRecordingStartMs = System.currentTimeMillis();
             if (inputRow != null) {
@@ -3024,6 +3587,9 @@ public class ColgramFakeChatActivity extends BaseFragment
             }
             if (recordingBanner != null) {
                 recordingBanner.setVisibility(View.VISIBLE);
+            }
+            if (recordingCancelBtn != null) {
+                recordingCancelBtn.setText(LocaleController.getString(R.string.Cancel));
             }
             updateSendOrMicButtonIcon();
             AndroidUtilities.runOnUIThread(recordingTickRunnable);
@@ -3035,10 +3601,53 @@ public class ColgramFakeChatActivity extends BaseFragment
     }
 
     private void stopAndSendVoiceRecording() {
-        if (voiceRecorder == null || thread == null) return;
-        String path = voiceRecordingPath;
-        int durSec = Math.max(1, (int) Math.round((System.currentTimeMillis() - voiceRecordingStartMs) / 1000.0));
+        if ((voiceRecorder == null && !syntheticVoiceRecording) || thread == null) return;
+        final boolean wasSynthetic = syntheticVoiceRecording && voiceRecorder == null;
+        final String path = voiceRecordingPath;
+        final int durSec = Math.max(1, (int) Math.round((System.currentTimeMillis() - voiceRecordingStartMs) / 1000.0));
+        final ColgramFakeChatStore.FakeMessage replyTarget = replyingToMessage;
+        final String replyQuote = pendingReplyQuoteText;
+        final int chosenDateSec = pendingCustomTimestampSec > 0
+                ? pendingCustomTimestampSec
+                : (int) (System.currentTimeMillis() / 1000L);
+        pendingCustomTimestampSec = 0;
         cancelVoiceRecording(false);
+
+        if (wasSynthetic) {
+            final Activity act = getParentActivity();
+            if (act == null) return;
+            final long tid = thread.id;
+            final boolean out = sendAsOut;
+            final ColgramFakeChatStore.FakeMessage msg = new ColgramFakeChatStore.FakeMessage();
+            msg.threadId = tid;
+            msg.isOut = out;
+            msg.msgKind = ColgramFakeChatStore.KIND_MESSAGE;
+            msg.mediaType = ColgramFakeChatStore.MEDIA_VOICE;
+            msg.mediaDuration = durSec;
+            msg.setWaveformBytes(ColgramFakeChatStore.generateSyntheticWaveform(durSec, System.nanoTime()));
+            msg.dateSec = chosenDateSec;
+            msg.readState = ColgramFakeChatStore.READ_READ;
+            applyReplyMetadata(msg, replyTarget, replyQuote);
+            applyActiveSenderAndViews(msg);
+            clearReplyOrEditState();
+            ioExec.execute(() -> {
+                File dir = ColgramFakeChatStore.getThreadMediaDir(act, tid);
+                String wavPath = writeSilentWav(dir, durSec);
+                msg.mediaPath = wavPath;
+                msg.mediaSize = TextUtils.isEmpty(wavPath) ? 0 : (int) new File(wavPath).length();
+                ColgramFakeChatStore.FakeMessage inserted = ColgramFakeChatStore.insertMessage(act, msg);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (!destroyed && inserted != null) {
+                        storedMessages.add(inserted);
+                        ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
+                        rebuildDisplayRowsAndRefresh(true);
+                        playLocalChatSound(inserted.isOut);
+                    }
+                });
+            });
+            return;
+        }
+
         if (TextUtils.isEmpty(path) || !new File(path).isFile()) return;
 
         ColgramFakeChatStore.FakeMessage msg = new ColgramFakeChatStore.FakeMessage();
@@ -3050,12 +3659,12 @@ public class ColgramFakeChatActivity extends BaseFragment
         msg.mediaDuration = durSec;
         msg.mediaSize = (int) Math.min(Integer.MAX_VALUE, new File(path).length());
         msg.setWaveformBytes(ColgramFakeChatStore.generateSyntheticWaveform(durSec, System.nanoTime()));
-        msg.dateSec = (int) (System.currentTimeMillis() / 1000L);
+        msg.dateSec = chosenDateSec;
         msg.readState = ColgramFakeChatStore.READ_READ;
-        msg.replyToMsgId = replyingToMessage != null ? replyingToMessage.id : 0L;
+        applyReplyMetadata(msg, replyTarget, replyQuote);
         applyActiveSenderAndViews(msg);
         clearReplyOrEditState();
-        insertMessageAsync(msg);
+        insertMessageAsync(msg, true);
     }
 
     private void cancelVoiceRecording(boolean deleteFile) {
@@ -3066,9 +3675,13 @@ public class ColgramFakeChatActivity extends BaseFragment
         if (inputRow != null) {
             inputRow.setVisibility(View.VISIBLE);
         }
+        if (recordingCancelBtn != null) {
+            recordingCancelBtn.setText(LocaleController.getString(R.string.Cancel));
+        }
         MediaRecorder rec = voiceRecorder;
         String path = voiceRecordingPath;
         voiceRecorder = null;
+        syntheticVoiceRecording = false;
         voiceRecordingPath = null;
         if (rec != null) {
             try { rec.stop(); } catch (Throwable ignored) {}
@@ -3099,28 +3712,33 @@ public class ColgramFakeChatActivity extends BaseFragment
                     final int clampedSec = Math.max(1, Math.min(300, sec));
                     final long tid = thread.id;
                     final boolean out = sendAsOut;
-                    final long replyId = replyingToMessage != null ? replyingToMessage.id : 0L;
+                    final ColgramFakeChatStore.FakeMessage draftMsg = new ColgramFakeChatStore.FakeMessage();
+                    draftMsg.threadId = tid;
+                    draftMsg.isOut = out;
+                    draftMsg.msgKind = ColgramFakeChatStore.KIND_MESSAGE;
+                    draftMsg.mediaType = ColgramFakeChatStore.MEDIA_VOICE;
+                    draftMsg.mediaDuration = clampedSec;
+                    draftMsg.setWaveformBytes(ColgramFakeChatStore.generateSyntheticWaveform(clampedSec, System.nanoTime()));
+                    draftMsg.dateSec = pendingCustomTimestampSec > 0
+                            ? pendingCustomTimestampSec
+                            : (int) (System.currentTimeMillis() / 1000L);
+                    pendingCustomTimestampSec = 0;
+                    draftMsg.readState = ColgramFakeChatStore.READ_READ;
+                    applyReplyMetadata(draftMsg, replyingToMessage, pendingReplyQuoteText);
+                    applyActiveSenderAndViews(draftMsg);
                     clearReplyOrEditState();
                     ioExec.execute(() -> {
                         File dir = ColgramFakeChatStore.getThreadMediaDir(act, tid);
                         String wavPath = writeSilentWav(dir, clampedSec);
-                        ColgramFakeChatStore.FakeMessage msg = new ColgramFakeChatStore.FakeMessage();
-                        msg.threadId = tid;
-                        msg.isOut = out;
-                        msg.msgKind = ColgramFakeChatStore.KIND_MESSAGE;
-                        msg.mediaType = ColgramFakeChatStore.MEDIA_VOICE;
-                        msg.mediaPath = wavPath;
-                        msg.mediaDuration = clampedSec;
-                        msg.mediaSize = TextUtils.isEmpty(wavPath) ? 0 : (int) new File(wavPath).length();
-                        msg.setWaveformBytes(ColgramFakeChatStore.generateSyntheticWaveform(clampedSec, System.nanoTime()));
-                        msg.dateSec = (int) (System.currentTimeMillis() / 1000L);
-                        msg.readState = ColgramFakeChatStore.READ_READ;
-                        msg.replyToMsgId = replyId;
-                        ColgramFakeChatStore.FakeMessage inserted = ColgramFakeChatStore.insertMessage(act, msg);
+                        draftMsg.mediaPath = wavPath;
+                        draftMsg.mediaSize = TextUtils.isEmpty(wavPath) ? 0 : (int) new File(wavPath).length();
+                        ColgramFakeChatStore.FakeMessage inserted = ColgramFakeChatStore.insertMessage(act, draftMsg);
                         AndroidUtilities.runOnUIThread(() -> {
                             if (!destroyed && inserted != null) {
                                 storedMessages.add(inserted);
+                                ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
                                 rebuildDisplayRowsAndRefresh(true);
+                                playLocalChatSound(inserted.isOut);
                             }
                         });
                     });
@@ -3258,15 +3876,21 @@ public class ColgramFakeChatActivity extends BaseFragment
             msg.mediaW = w;
             msg.mediaH = h;
             msg.mediaSize = (int) Math.min(Integer.MAX_VALUE, new File(savedPath).length());
-            msg.dateSec = (int) (System.currentTimeMillis() / 1000L);
+            msg.dateSec = pendingCustomTimestampSec > 0
+                    ? pendingCustomTimestampSec
+                    : (int) (System.currentTimeMillis() / 1000L);
+            pendingCustomTimestampSec = 0;
             msg.readState = ColgramFakeChatStore.READ_READ;
             msg.replyToMsgId = replyId;
+            applyActiveSenderAndViews(msg);
 
             ColgramFakeChatStore.FakeMessage inserted = ColgramFakeChatStore.insertMessage(ctx, msg);
             AndroidUtilities.runOnUIThread(() -> {
                 if (!destroyed && inserted != null) {
                     storedMessages.add(inserted);
+                    ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
                     rebuildDisplayRowsAndRefresh(true);
+                    playLocalChatSound(inserted.isOut);
                 }
             });
         } catch (Throwable err) {
@@ -3322,15 +3946,21 @@ public class ColgramFakeChatActivity extends BaseFragment
             msg.mediaH = h;
             msg.mediaDuration = durSec;
             msg.mediaSize = (int) Math.min(Integer.MAX_VALUE, new File(savedPath).length());
-            msg.dateSec = (int) (System.currentTimeMillis() / 1000L);
+            msg.dateSec = pendingCustomTimestampSec > 0
+                    ? pendingCustomTimestampSec
+                    : (int) (System.currentTimeMillis() / 1000L);
+            pendingCustomTimestampSec = 0;
             msg.readState = ColgramFakeChatStore.READ_READ;
             msg.replyToMsgId = replyId;
+            applyActiveSenderAndViews(msg);
 
             ColgramFakeChatStore.FakeMessage inserted = ColgramFakeChatStore.insertMessage(ctx, msg);
             AndroidUtilities.runOnUIThread(() -> {
                 if (!destroyed && inserted != null) {
                     storedMessages.add(inserted);
+                    ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
                     rebuildDisplayRowsAndRefresh(true);
+                    playLocalChatSound(inserted.isOut);
                 }
             });
         } catch (Throwable err) {
@@ -3371,15 +4001,21 @@ public class ColgramFakeChatActivity extends BaseFragment
             msg.mediaDuration = durSec;
             msg.mediaSize = (int) Math.min(Integer.MAX_VALUE, new File(savedPath).length());
             msg.setWaveformBytes(ColgramFakeChatStore.generateSyntheticWaveform(durSec, System.nanoTime()));
-            msg.dateSec = (int) (System.currentTimeMillis() / 1000L);
+            msg.dateSec = pendingCustomTimestampSec > 0
+                    ? pendingCustomTimestampSec
+                    : (int) (System.currentTimeMillis() / 1000L);
+            pendingCustomTimestampSec = 0;
             msg.readState = ColgramFakeChatStore.READ_READ;
             msg.replyToMsgId = replyId;
+            applyActiveSenderAndViews(msg);
 
             ColgramFakeChatStore.FakeMessage inserted = ColgramFakeChatStore.insertMessage(ctx, msg);
             AndroidUtilities.runOnUIThread(() -> {
                 if (!destroyed && inserted != null) {
                     storedMessages.add(inserted);
+                    ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
                     rebuildDisplayRowsAndRefresh(true);
+                    playLocalChatSound(inserted.isOut);
                 }
             });
         } catch (Throwable err) {
@@ -3578,6 +4214,9 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
 
         opts.add(R.drawable.menu_reply, "Ответить", () -> beginReplyTo(msg));
+        if (ColgramFakeChatStore.KIND_MESSAGE.equals(msg.msgKind) && !TextUtils.isEmpty(msg.text)) {
+            opts.add(R.drawable.menu_quote_specific, "Ответить с цитатой", () -> promptReplyQuoteSheet(msg));
+        }
 
         if (!TextUtils.isEmpty(msg.text)) {
             opts.add(R.drawable.msg_copy, LocaleController.getString(R.string.Copy), () -> {
@@ -3931,6 +4570,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed || inserted == null) return;
                 storedMessages.add(inserted);
+                ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
                 rebuildDisplayRowsAndRefresh(true);
                 if (playSound) {
                     playLocalChatSound(inserted.isOut);
@@ -3947,6 +4587,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed || dup == null) return;
                 storedMessages.add(dup);
+                ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
                 rebuildDisplayRowsAndRefresh(true);
             });
         });
@@ -3965,6 +4606,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                         break;
                     }
                 }
+                ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
                 rebuildDisplayRowsAndRefresh(false);
             });
         });
@@ -3992,13 +4634,17 @@ public class ColgramFakeChatActivity extends BaseFragment
     }
 
     private void rebuildDisplayRowsAndRefresh(boolean scrollToBottom) {
-        displayRows.clear();
+        final List<DisplayRow> oldRows = new ArrayList<>(displayRows);
+        final List<DisplayRow> newRows = new ArrayList<>();
         messageObjectByRowId.clear();
 
         if (thread == null) {
+            displayRows.clear();
             if (chatAdapter != null) chatAdapter.notifyDataSetChanged();
             return;
         }
+
+        ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
 
         final long selfUserId = UserConfig.getInstance(currentAccount).getClientUserId();
         final long syntheticPeerId = thread.resolveSyntheticPeerId(selfUserId); // Trap #2!
@@ -4008,11 +4654,31 @@ public class ColgramFakeChatActivity extends BaseFragment
         HashMap<Long, TLRPC.User> usersMap = buildUsersMap(selfUserId, syntheticPeerId, peerName);
         HashMap<Long, TLRPC.Chat> chatsMap = buildChatsMap(syntheticPeerId, peerName);
 
+        // Pass 1: Build lookup map for ALL stored messages first so out-of-order / backdated replies resolve cleanly
+        Map<Long, ColgramFakeChatStore.FakeMessage> storedById = new HashMap<>(storedMessages.size() * 2 + 4);
+        for (int i = 0; i < storedMessages.size(); i++) {
+            ColgramFakeChatStore.FakeMessage fm = storedMessages.get(i);
+            if (fm == null) continue;
+            storedById.put(fm.id, fm);
+            String kind = ColgramFakeChatStore.normalizeMsgKind(fm.msgKind);
+            if (ColgramFakeChatStore.KIND_DATE_OVERRIDE.equals(kind)
+                    || ColgramFakeChatStore.KIND_UNREAD_DIVIDER.equals(kind)) {
+                continue;
+            }
+            MessageObject baseMo = buildMessageObject(fm, syntheticPeerId, selfUserId, selfName, peerName,
+                    usersMap, chatsMap, null, null);
+            if (baseMo != null) {
+                messageObjectByRowId.put(fm.id, baseMo);
+            }
+        }
+
+        // Pass 2: Emit rows with fully-linked replies (including deleted-target "Удалённое сообщение" stubs)
         String lastDayKey = null;
         Calendar cal = Calendar.getInstance();
 
         for (int i = 0; i < storedMessages.size(); i++) {
             ColgramFakeChatStore.FakeMessage fm = storedMessages.get(i);
+            if (fm == null) continue;
             String kind = ColgramFakeChatStore.normalizeMsgKind(fm.msgKind);
 
             // Auto date divider whenever calendar day changes
@@ -4023,12 +4689,12 @@ public class ColgramFakeChatActivity extends BaseFragment
                 String dayKey = cal.get(Calendar.YEAR) + "-" + cal.get(Calendar.DAY_OF_YEAR);
                 if (!dayKey.equals(lastDayKey)) {
                     lastDayKey = dayKey;
-                    displayRows.add(new DisplayRow(VIEW_TYPE_ACTION, null, null, fm.dateSec, null));
+                    newRows.add(new DisplayRow(VIEW_TYPE_ACTION, null, null, fm.dateSec, null));
                 }
             }
 
             if (ColgramFakeChatStore.KIND_DATE_OVERRIDE.equals(kind)) {
-                displayRows.add(new DisplayRow(VIEW_TYPE_ACTION, fm, null, 0,
+                newRows.add(new DisplayRow(VIEW_TYPE_ACTION, fm, null, 0,
                         TextUtils.isEmpty(fm.text) ? LocaleController.formatDateChat(fm.dateSec) : fm.text));
                 continue;
             }
@@ -4036,44 +4702,123 @@ public class ColgramFakeChatActivity extends BaseFragment
             if (ColgramFakeChatStore.KIND_UNREAD_DIVIDER.equals(kind)) {
                 String unreadLabel = TextUtils.isEmpty(fm.text)
                         ? LocaleController.getString(R.string.UnreadMessages) : fm.text;
-                displayRows.add(new DisplayRow(VIEW_TYPE_UNREAD, fm, null, 0, unreadLabel));
+                newRows.add(new DisplayRow(VIEW_TYPE_UNREAD, fm, null, 0, unreadLabel));
                 continue;
             }
 
-            MessageObject replyMo = fm.replyToMsgId > 0L ? messageObjectByRowId.get(fm.replyToMsgId) : null;
-            ColgramFakeChatStore.FakeMessage replyFm = fm.replyToMsgId > 0L ? findStoredMessageById(fm.replyToMsgId) : null;
+            MessageObject mo;
+            if (fm.replyToMsgId > 0L) {
+                MessageObject replyMo = messageObjectByRowId.get(fm.replyToMsgId);
+                ColgramFakeChatStore.FakeMessage replyFm = storedById.get(fm.replyToMsgId);
+                if (replyMo == null) {
+                    replyMo = buildDeletedReplyStub(fm, syntheticPeerId, selfUserId, peerName, usersMap, chatsMap);
+                }
+                mo = buildMessageObject(fm, syntheticPeerId, selfUserId, selfName, peerName,
+                        usersMap, chatsMap, replyMo, replyFm);
+                if (mo != null) {
+                    messageObjectByRowId.put(fm.id, mo);
+                }
+            } else {
+                mo = messageObjectByRowId.get(fm.id);
+            }
 
-            MessageObject mo = buildMessageObject(fm, syntheticPeerId, selfUserId, selfName, peerName,
-                    usersMap, chatsMap, replyMo, replyFm);
             if (mo != null) {
-                messageObjectByRowId.put(fm.id, mo);
                 int viewType = (mo.contentType == 1) ? VIEW_TYPE_ACTION : VIEW_TYPE_MESSAGE;
-                displayRows.add(new DisplayRow(viewType, fm, mo, 0, null));
+                newRows.add(new DisplayRow(viewType, fm, mo, 0, null));
             }
         }
 
-        // Compute Telegram-identical bubble grouping (topNear, bottomNear, firstInChat)
-        for (int i = 0; i < displayRows.size(); i++) {
-            DisplayRow cur = displayRows.get(i);
-            cur.firstInChat = (i == 0);
-            if (cur.viewType != VIEW_TYPE_MESSAGE || cur.fakeMessage == null) continue;
-            if (i > 0) {
-                DisplayRow prev = displayRows.get(i - 1);
-                cur.topNear = isSameBubbleGroup(prev, cur, thread.isGroup());
-            }
-            if (i + 1 < displayRows.size()) {
-                DisplayRow next = displayRows.get(i + 1);
-                cur.bottomNear = isSameBubbleGroup(cur, next, thread.isGroup());
+        // Compute Telegram-identical bubble grouping (topNear, bottomNear, firstInChat ignoring index-0 date divider!)
+        int firstMessageIdx = -1;
+        for (int i = 0; i < newRows.size(); i++) {
+            if (newRows.get(i).viewType == VIEW_TYPE_MESSAGE) {
+                firstMessageIdx = i;
+                break;
             }
         }
+        for (int i = 0; i < newRows.size(); i++) {
+            DisplayRow cur = newRows.get(i);
+            cur.firstInChat = (i == firstMessageIdx);
+            if (cur.viewType == VIEW_TYPE_MESSAGE && cur.fakeMessage != null) {
+                if (i > 0) {
+                    DisplayRow prev = newRows.get(i - 1);
+                    cur.topNear = isSameBubbleGroup(prev, cur, thread.isGroup());
+                }
+                if (i + 1 < newRows.size()) {
+                    DisplayRow next = newRows.get(i + 1);
+                    cur.bottomNear = isSameBubbleGroup(cur, next, thread.isGroup());
+                }
+            }
+            cur.computeContentHash();
+        }
+
+        displayRows.clear();
+        displayRows.addAll(newRows);
 
         if (chatAdapter != null) {
-            chatAdapter.notifyDataSetChanged();
+            if (oldRows.isEmpty() || newRows.isEmpty()) {
+                chatAdapter.notifyDataSetChanged();
+            } else {
+                // Adapter renders displayRows in reverse order (adapterPos = size - 1 - idx)
+                DiffUtil.DiffResult diff = DiffUtil.calculateDiff(new DiffUtil.Callback() {
+                    @Override
+                    public int getOldListSize() {
+                        return oldRows.size();
+                    }
+
+                    @Override
+                    public int getNewListSize() {
+                        return newRows.size();
+                    }
+
+                    @Override
+                    public boolean areItemsTheSame(int oldItemPosition, int newItemPosition) {
+                        DisplayRow o = oldRows.get(oldRows.size() - 1 - oldItemPosition);
+                        DisplayRow n = newRows.get(newRows.size() - 1 - newItemPosition);
+                        return o.stableId == n.stableId && o.viewType == n.viewType;
+                    }
+
+                    @Override
+                    public boolean areContentsTheSame(int oldItemPosition, int newItemPosition) {
+                        DisplayRow o = oldRows.get(oldRows.size() - 1 - oldItemPosition);
+                        DisplayRow n = newRows.get(newRows.size() - 1 - newItemPosition);
+                        return o.contentHash == n.contentHash;
+                    }
+                }, false);
+                diff.dispatchUpdatesTo(chatAdapter);
+            }
         }
         updatePinnedBanner();
+        invalidateFakeGlassBlur();
         if (scrollToBottom && listView != null && !displayRows.isEmpty()) {
             listView.scrollToPosition(0);
         }
+    }
+
+    private MessageObject buildDeletedReplyStub(ColgramFakeChatStore.FakeMessage referringMsg,
+                                                long syntheticPeerId, long selfUserId, String peerName,
+                                                HashMap<Long, TLRPC.User> usersMap,
+                                                HashMap<Long, TLRPC.Chat> chatsMap) {
+        TLRPC.TL_message deletedMsg = new TLRPC.TL_message();
+        deletedMsg.id = ColgramFakeChatStore.toSyntheticMessageId(referringMsg.replyToMsgId);
+        deletedMsg.dialog_id = syntheticPeerId;
+        TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+        peer.user_id = syntheticPeerId;
+        deletedMsg.peer_id = peer;
+        TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+        from.user_id = syntheticPeerId;
+        deletedMsg.from_id = from;
+        deletedMsg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+        deletedMsg.out = false;
+        deletedMsg.date = referringMsg.dateSec;
+        deletedMsg.message = "Удалённое сообщение";
+        deletedMsg.media = new TLRPC.TL_messageMediaEmpty();
+        deletedMsg.media_unread = false;
+        MessageObject stub = new MessageObject(currentAccount, deletedMsg, null, usersMap, chatsMap, null, null, false, false, 0L);
+        stub.viewsReloaded = true;
+        String fallbackName = referringMsg.getReplyDeletedFallbackName();
+        stub.customName = !TextUtils.isEmpty(fallbackName) ? fallbackName : "Удалённое сообщение";
+        return stub;
     }
 
     private static boolean isSameBubbleGroup(DisplayRow a, DisplayRow b, boolean isGroup) {
@@ -4085,6 +4830,10 @@ public class ColgramFakeChatActivity extends BaseFragment
             return false;
         }
         if (a.fakeMessage.isOut != b.fakeMessage.isOut) return false;
+        if (a.fakeMessage.fwdFromUserId != b.fakeMessage.fwdFromUserId) return false;
+        String fa = a.fakeMessage.fwdFromName == null ? "" : a.fakeMessage.fwdFromName;
+        String fb = b.fakeMessage.fwdFromName == null ? "" : b.fakeMessage.fwdFromName;
+        if (!fa.equals(fb)) return false;
         if (isGroup && !a.fakeMessage.isOut) {
             if (a.fakeMessage.senderUserId != b.fakeMessage.senderUserId) return false;
             String sa = a.fakeMessage.senderName == null ? "" : a.fakeMessage.senderName;
@@ -4347,12 +5096,18 @@ public class ColgramFakeChatActivity extends BaseFragment
             msg.entities = tlEntities;
         }
 
-        // Trap #4: Replies
+        // Trap #4: Replies + Optional Quote Substring
         if (replyMo != null) {
             msg.flags |= TLRPC.MESSAGE_FLAG_REPLY;
             TLRPC.TL_messageReplyHeader rh = new TLRPC.TL_messageReplyHeader();
             rh.flags |= 16;
             rh.reply_to_msg_id = replyMo.getId();
+            String quoteText = fm.getReplyQuoteText();
+            if (!TextUtils.isEmpty(quoteText)) {
+                rh.flags |= (64 | 512);
+                rh.quote = true;
+                rh.quote_text = quoteText;
+            }
             msg.reply_to = rh;
         }
 
@@ -4550,9 +5305,18 @@ public class ColgramFakeChatActivity extends BaseFragment
             }
         } else if (isChannel && (realChat == null || (thread != null && thread.shouldUseSyntheticProfile()))) {
             mo.customName = peerName;
+        } else if (!isGroup && !isChannel && !fm.isOut) {
+            TLRPC.User realDmUser = thread != null && thread.realUserId > 0L
+                    ? MessagesController.getInstance(currentAccount).getUser(thread.realUserId)
+                    : null;
+            if (realDmUser != null && realDmUser.color != null && realDmUser.color.color >= 0) {
+                mo.overrideLinkColor = realDmUser.color.color;
+            } else {
+                mo.overrideLinkColor = AvatarDrawable.getColorIndex(syntheticPeerId);
+            }
         }
 
-        // Trap #4: Explicit customReplyName so custom contacts & group members never display "Loading"!
+        // Trap #4: Explicit customReplyName so custom contacts, group members & deleted targets never show "Loading"!
         if (replyFm != null) {
             if (replyFm.isOut) {
                 mo.customReplyName = selfName;
@@ -4561,6 +5325,9 @@ public class ColgramFakeChatActivity extends BaseFragment
             } else {
                 mo.customReplyName = peerName;
             }
+        } else if (fm.replyToMsgId > 0L) {
+            String fallbackName = fm.getReplyDeletedFallbackName();
+            mo.customReplyName = !TextUtils.isEmpty(fallbackName) ? fallbackName : "Удалённое сообщение";
         }
 
         // Trap #6 & #7: Mark local media as existing and attach sendPreviewEntry for Photos/Videos
@@ -4587,7 +5354,7 @@ public class ColgramFakeChatActivity extends BaseFragment
     }
 
     // -------------------------------------------------------------------------
-    // Native Header Container (FakeChatHeaderContainer — NOT ChatAvatarContainer!)
+    // Native Header Container (1:1 isolated Telegram header — zero ConnectionsManager coupling!)
     // -------------------------------------------------------------------------
 
     private final class FakeChatHeaderContainer extends FrameLayout {
@@ -4905,6 +5672,23 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
 
         @Override
+        public long getItemId(int position) {
+            DisplayRow row = getRow(position);
+            return row != null ? row.stableId : RecyclerView.NO_ID;
+        }
+
+        @Override
+        public void onViewRecycled(@NonNull RecyclerView.ViewHolder holder) {
+            super.onViewRecycled(holder);
+            if (holder.itemView instanceof ChatMessageCell) {
+                ChatMessageCell cell = (ChatMessageCell) holder.itemView;
+                cell.setSlidingOffset(0f);
+                cell.setTranslationX(0f);
+                cell.setHighlighted(false);
+            }
+        }
+
+        @Override
         public boolean isEnabled(RecyclerView.ViewHolder holder) {
             return false;
         }
@@ -4954,7 +5738,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                 return new RecyclerListView.Holder(actionCell);
             }
 
-            // MUST pass canDrawBackgroundInParent = false so RecyclerListView draws full native bubbles!
+            // Keep canDrawBackgroundInParent = false per CG28 isolation invariant; FakeChatListView.drawChild also supports drawBackgroundInParent()
             ChatMessageCell cell = new ChatMessageCell(mContext, currentAccount, false, sharedResources, resourceProvider);
             cell.setLayoutParams(new RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT));
@@ -5082,6 +5866,9 @@ public class ColgramFakeChatActivity extends BaseFragment
                 }
             } else if (holder.itemView instanceof ChatMessageCell && row.messageObject != null) {
                 ChatMessageCell cell = (ChatMessageCell) holder.itemView;
+                // Defensive reset so recycled/swiped cells NEVER retain stale horizontal offset
+                cell.setSlidingOffset(0f);
+                cell.setTranslationX(0f);
                 boolean isGroupChat = thread != null && thread.isGroup();
                 boolean isChannelChat = thread != null && thread.isChannel();
                 cell.isChat = isGroupChat || isChannelChat;
@@ -5091,6 +5878,15 @@ public class ColgramFakeChatActivity extends BaseFragment
                 cell.isMegagroup = isGroupChat && realBindChat != null && ChatObject.isMegagroup(realBindChat);
                 cell.setTag(row.fakeMessage);
                 cell.setMessageObject(row.messageObject, null, row.bottomNear, row.topNear, row.firstInChat);
+                if (row.fakeMessage != null && row.fakeMessage.replyToMsgId > 0L && cell.replyImageReceiver != null) {
+                    ColgramFakeChatStore.FakeMessage replyTarget = findStoredMessageById(row.fakeMessage.replyToMsgId);
+                    String replyThumbPath = resolveLocalReplyThumbPath(replyTarget);
+                    if (!TextUtils.isEmpty(replyThumbPath)) {
+                        cell.replyImageReceiver.setImage(
+                                ImageLocation.getForPath(replyThumbPath), "50_50", null, null, null, 0, null, row.messageObject, 1);
+                    }
+                }
+                cell.setHighlighted(highlightedRowId != 0L && row.fakeMessage != null && row.fakeMessage.id == highlightedRowId);
             }
         }
     }
@@ -5110,13 +5906,53 @@ public class ColgramFakeChatActivity extends BaseFragment
     }
 
     private void scrollToRowId(long rowId) {
-        if (listView == null) return;
+        if (listView == null || layoutManager == null || rowId <= 0L) return;
         for (int i = 0; i < displayRows.size(); i++) {
             DisplayRow r = displayRows.get(i);
             if (r.fakeMessage != null && r.fakeMessage.id == rowId) {
-                int adapterPos = displayRows.size() - 1 - i;
-                listView.smoothScrollToPosition(adapterPos);
+                final int adapterPos = displayRows.size() - 1 - i;
+                final int centerOffset = Math.max(AndroidUtilities.dp(96), (listView.getHeight() - AndroidUtilities.dp(120)) / 2);
+                int firstVis = layoutManager.findFirstVisibleItemPosition();
+                if (firstVis >= 0 && Math.abs(adapterPos - firstVis) > 18) {
+                    layoutManager.scrollToPositionWithOffset(adapterPos, centerOffset);
+                } else {
+                    LinearSmoothScroller scroller = new LinearSmoothScroller(listView.getContext()) {
+                        @Override
+                        public int calculateDtToFit(int viewStart, int viewEnd, int boxStart, int boxEnd, int snapPreference) {
+                            return (boxStart + (boxEnd - boxStart) / 2) - (viewStart + (viewEnd - viewStart) / 2);
+                        }
+                    };
+                    scroller.setTargetPosition(adapterPos);
+                    layoutManager.startSmoothScroll(scroller);
+                }
+                highlightMessageRow(rowId);
                 return;
+            }
+        }
+    }
+
+    private void highlightMessageRow(long rowId) {
+        highlightedRowId = rowId;
+        applyHighlightToVisibleCells(rowId);
+        if (clearHighlightRunnable != null) {
+            AndroidUtilities.cancelRunOnUIThread(clearHighlightRunnable);
+        }
+        clearHighlightRunnable = () -> {
+            if (destroyed) return;
+            highlightedRowId = 0L;
+            applyHighlightToVisibleCells(0L);
+        };
+        AndroidUtilities.runOnUIThread(clearHighlightRunnable, 1400L);
+    }
+
+    private void applyHighlightToVisibleCells(long activeRowId) {
+        if (listView == null) return;
+        for (int i = 0; i < listView.getChildCount(); i++) {
+            View child = listView.getChildAt(i);
+            if (child instanceof ChatMessageCell) {
+                ChatMessageCell cell = (ChatMessageCell) child;
+                ColgramFakeChatStore.FakeMessage fm = findFakeMessageForCell(cell);
+                cell.setHighlighted(activeRowId != 0L && fm != null && fm.id == activeRowId);
             }
         }
     }
@@ -5165,6 +6001,9 @@ public class ColgramFakeChatActivity extends BaseFragment
         if (emojiDrawerContainer != null) {
             emojiDrawerContainer.setBackgroundColor(Theme.getColor(Theme.key_chat_emojiPanelBackground, resourceProvider));
         }
+        if (contextBannerIcon != null) {
+            contextBannerIcon.setColorFilter(Theme.getColor(Theme.key_chat_replyPanelIcons, resourceProvider), PorterDuff.Mode.SRC_IN);
+        }
         if (contextBannerBar != null) {
             contextBannerBar.setBackgroundColor(Theme.getColor(Theme.key_chat_replyPanelLine, resourceProvider));
         }
@@ -5173,6 +6012,14 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
         if (contextBannerSub != null) {
             contextBannerSub.setTextColor(panelText);
+        }
+        if (contextBannerQuoteChip != null) {
+            int chipAccent = Theme.getColor(Theme.key_chat_replyPanelName, resourceProvider);
+            GradientDrawable qBg = new GradientDrawable();
+            qBg.setCornerRadius(AndroidUtilities.dp(999));
+            qBg.setColor((chipAccent & 0x00FFFFFF) | (isDark ? 0x2E000000 : 0x1A000000));
+            contextBannerQuoteChip.setBackground(qBg);
+            contextBannerQuoteChip.setTextColor(chipAccent);
         }
         if (contextBannerClose != null) {
             contextBannerClose.setColorFilter(Theme.getColor(Theme.key_chat_replyPanelClose, resourceProvider), PorterDuff.Mode.SRC_IN);

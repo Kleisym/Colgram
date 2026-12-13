@@ -1,0 +1,1455 @@
+package org.telegram.ui;
+
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.view.View;
+import android.view.animation.LinearInterpolator;
+
+import androidx.annotation.NonNull;
+
+import org.colgram.core.ColgramPowerGuard;
+import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ApplicationLoader;
+import org.telegram.ui.ActionBar.Theme;
+
+/**
+ * ColgramGuideStageView — 60fps pure-Canvas animated interactive stage for Colgram walkthroughs.
+ *
+ * Zero MP4/WebM/network assets, zero per-frame allocations in onDraw, and strict lifecycle
+ * cleanup (animator pauses/cancels immediately on detach, window hidden, pause, or Power Save
+ * mode for 0% background CPU/battery drain).
+ */
+public final class ColgramGuideStageView extends View {
+
+    // Guide 1: Colemailer (Рассылка)
+    public static final int SCENE_COLEMAILER_FOLDERS = 101;
+    public static final int SCENE_COLEMAILER_TEMPLATE = 102;
+    public static final int SCENE_COLEMAILER_BANG = 103;
+    public static final int SCENE_COLEMAILER_RUN = 104;
+
+    // Guide 2: Bypass & VPN
+    public static final int SCENE_VPN_LOCAL = 201;
+    public static final int SCENE_VPN_SYSTEM = 202;
+    public static final int SCENE_VPN_SUBS = 203;
+    public static final int SCENE_VPN_ROUTING = 204;
+
+    // Guide 3: FakeChat (Песочница)
+    public static final int SCENE_FAKECHAT_CREATE = 301;
+    public static final int SCENE_FAKECHAT_SWIPE = 302;
+    public static final int SCENE_FAKECHAT_HOLD_SEND = 303;
+    public static final int SCENE_FAKECHAT_STEALTH = 304;
+
+    // Guide 4: Ghost & Anti-Delete
+    public static final int SCENE_PRIVACY_GHOST = 401;
+    public static final int SCENE_PRIVACY_ANTIDELETE = 402;
+    public static final int SCENE_PRIVACY_EDIT_HISTORY = 403;
+    public static final int SCENE_PRIVACY_MENTIONS = 404;
+
+    // Guide 5: Local Profile & Gifts
+    public static final int SCENE_PROFILE_TOGGLE = 501;
+    public static final int SCENE_PROFILE_GIFTS = 502;
+    public static final int SCENE_PROFILE_BADGES = 503;
+    public static final int SCENE_PROFILE_THEME = 504;
+
+    // Guide 6: Plugins
+    public static final int SCENE_PLUGINS_BUILTIN = 601;
+    public static final int SCENE_PLUGINS_CATALOG = 602;
+    public static final int SCENE_PLUGINS_INSTALL = 603;
+    public static final int SCENE_PLUGINS_MANAGE = 604;
+
+    private static final float STAGE_W = 320f;
+    private static final float STAGE_H = 196f;
+    private static final long CYCLE_DURATION_MS = 3400L;
+    private static final float STATIC_KEYFRAME_PHASE = 0.68f;
+
+    private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint boldPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint monoPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stageBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF rect = new RectF();
+    private final RectF rect2 = new RectF();
+    private final Path path = new Path();
+
+    private Theme.ResourcesProvider resourcesProvider;
+    private ColgramAeroStyler.Palette palette;
+    private LinearGradient cachedStageGradient;
+    private boolean cachedDark;
+    private boolean cachedCyber;
+    private int cachedAccent;
+
+    private int sceneId = SCENE_COLEMAILER_FOLDERS;
+    private float phase = 0f;
+    private boolean paused = false;
+    private boolean motionEnabled = true;
+    private ValueAnimator cycleAnimator;
+
+    public ColgramGuideStageView(Context context) {
+        this(context, null);
+    }
+
+    public ColgramGuideStageView(Context context, Theme.ResourcesProvider rp) {
+        super(context);
+        this.resourcesProvider = rp;
+        this.palette = ColgramAeroStyler.Palette.resolve(rp);
+        fillPaint.setStyle(Paint.Style.FILL);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+
+        textPaint.setTypeface(Typeface.SANS_SERIF);
+        boldPaint.setTypeface(AndroidUtilities.bold());
+        monoPaint.setTypeface(Typeface.MONOSPACE);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+    }
+
+    public void setResourcesProvider(Theme.ResourcesProvider rp) {
+        this.resourcesProvider = rp;
+        this.palette = ColgramAeroStyler.Palette.resolve(rp);
+        cachedStageGradient = null;
+        invalidate();
+    }
+
+    public void setScene(int newSceneId) {
+        if (this.sceneId != newSceneId) {
+            this.sceneId = newSceneId;
+            replayStep();
+        } else {
+            invalidate();
+        }
+    }
+
+    public int getSceneId() {
+        return sceneId;
+    }
+
+    public void replayStep() {
+        phase = paused ? STATIC_KEYFRAME_PHASE : 0f;
+        if (cycleAnimator != null) {
+            cancelAnimator();
+        }
+        syncAnimator();
+        invalidate();
+    }
+
+    public void setPaused(boolean paused) {
+        if (this.paused == paused) return;
+        this.paused = paused;
+        if (paused) {
+            cancelAnimator();
+            if (phase < 0.08f) {
+                phase = STATIC_KEYFRAME_PHASE;
+            }
+        } else {
+            syncAnimator();
+        }
+        invalidate();
+    }
+
+    public boolean isPaused() {
+        return paused;
+    }
+
+    public void setMotionEnabled(boolean enabled) {
+        if (this.motionEnabled == enabled) return;
+        this.motionEnabled = enabled;
+        syncAnimator();
+        invalidate();
+    }
+
+    public void stopAndRelease() {
+        paused = true;
+        cancelAnimator();
+    }
+
+    private boolean canAnimateNow() {
+        if (paused || !motionEnabled) return false;
+        if (!isAttachedToWindow() || getVisibility() != VISIBLE || getWindowVisibility() != VISIBLE) {
+            return false;
+        }
+        if (ApplicationLoader.mainInterfacePaused) return false;
+        if (ColgramPowerGuard.isPowerSaveMode(getContext())) return false;
+        if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) return false;
+        return true;
+    }
+
+    private void syncAnimator() {
+        if (canAnimateNow()) {
+            if (cycleAnimator == null) {
+                final float startPhase = phase;
+                cycleAnimator = ValueAnimator.ofFloat(0f, 1f);
+                cycleAnimator.setDuration(CYCLE_DURATION_MS);
+                cycleAnimator.setRepeatCount(ValueAnimator.INFINITE);
+                cycleAnimator.setInterpolator(new LinearInterpolator());
+                cycleAnimator.addUpdateListener(anim -> {
+                    float raw = (float) anim.getAnimatedValue();
+                    phase = (startPhase + raw) % 1f;
+                    invalidate();
+                });
+                cycleAnimator.start();
+            }
+        } else {
+            cancelAnimator();
+            if (!motionEnabled || ColgramPowerGuard.isPowerSaveMode(getContext())
+                    || (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled())) {
+                phase = STATIC_KEYFRAME_PHASE;
+            }
+        }
+    }
+
+    private void cancelAnimator() {
+        if (cycleAnimator != null) {
+            cycleAnimator.cancel();
+            cycleAnimator.removeAllUpdateListeners();
+            cycleAnimator = null;
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        palette = ColgramAeroStyler.Palette.resolve(resourcesProvider);
+        cachedStageGradient = null;
+        syncAnimator();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelAnimator();
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onVisibilityChanged(@NonNull View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility == VISIBLE) {
+            syncAnimator();
+        } else {
+            cancelAnimator();
+        }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE) {
+            syncAnimator();
+        } else {
+            cancelAnimator();
+        }
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int desiredH = AndroidUtilities.dp(194);
+        int w = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
+                ? AndroidUtilities.dp(320)
+                : MeasureSpec.getSize(widthMeasureSpec);
+        int hMode = MeasureSpec.getMode(heightMeasureSpec);
+        int hSize = MeasureSpec.getSize(heightMeasureSpec);
+        int h;
+        if (hMode == MeasureSpec.EXACTLY) {
+            h = hSize;
+        } else if (hMode == MeasureSpec.AT_MOST) {
+            h = Math.min(desiredH, hSize);
+        } else {
+            h = desiredH;
+        }
+        setMeasuredDimension(w, h);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        ColgramAeroStyler.Palette pal = palette != null ? palette : ColgramAeroStyler.Palette.resolve(resourcesProvider);
+        ensureStageShader(pal);
+
+        float scale = Math.min(w / STAGE_W, h / STAGE_H);
+        int outerSave = canvas.save();
+        canvas.translate((w - STAGE_W * scale) * 0.5f, (h - STAGE_H * scale) * 0.5f);
+        canvas.scale(scale, scale);
+
+        // Soft backdrop card with subtle ambient orbs
+        rect.set(0f, 0f, STAGE_W, STAGE_H);
+        canvas.drawRoundRect(rect, 16f, 16f, stageBgPaint);
+
+        int accent = sceneAccent(pal, sceneId);
+        fillPaint.setColor(withAlpha(accent, pal.dark ? 0x1A : 0x10));
+        canvas.drawCircle(56f, 36f, 54f, fillPaint);
+        fillPaint.setColor(withAlpha(pal.semanticCyan, pal.dark ? 0x14 : 0x0C));
+        canvas.drawCircle(STAGE_W - 44f, STAGE_H - 28f, 60f, fillPaint);
+
+        // Subtle grid dots on backdrop
+        fillPaint.setColor(withAlpha(pal.textSecondary, pal.dark ? 0x1C : 0x14));
+        for (int gx = 18; gx < 310; gx += 28) {
+            for (int gy = 18; gy < 190; gy += 28) {
+                canvas.drawCircle(gx, gy, 1.1f, fillPaint);
+            }
+        }
+
+        float t = clamp01(phase);
+        switch (sceneId) {
+            case SCENE_COLEMAILER_FOLDERS:
+                drawColemailerFolders(canvas, pal, accent, t);
+                break;
+            case SCENE_COLEMAILER_TEMPLATE:
+                drawColemailerTemplate(canvas, pal, accent, t);
+                break;
+            case SCENE_COLEMAILER_BANG:
+                drawColemailerBang(canvas, pal, accent, t);
+                break;
+            case SCENE_COLEMAILER_RUN:
+                drawColemailerRun(canvas, pal, accent, t);
+                break;
+
+            case SCENE_VPN_LOCAL:
+                drawVpnLocal(canvas, pal, accent, t);
+                break;
+            case SCENE_VPN_SYSTEM:
+                drawVpnSystem(canvas, pal, accent, t);
+                break;
+            case SCENE_VPN_SUBS:
+                drawVpnSubs(canvas, pal, accent, t);
+                break;
+            case SCENE_VPN_ROUTING:
+                drawVpnRouting(canvas, pal, accent, t);
+                break;
+
+            case SCENE_FAKECHAT_CREATE:
+                drawFakeChatCreate(canvas, pal, accent, t);
+                break;
+            case SCENE_FAKECHAT_SWIPE:
+                drawFakeChatSwipe(canvas, pal, accent, t);
+                break;
+            case SCENE_FAKECHAT_HOLD_SEND:
+                drawFakeChatHoldSend(canvas, pal, accent, t);
+                break;
+            case SCENE_FAKECHAT_STEALTH:
+                drawFakeChatStealth(canvas, pal, accent, t);
+                break;
+
+            case SCENE_PRIVACY_GHOST:
+                drawPrivacyGhost(canvas, pal, accent, t);
+                break;
+            case SCENE_PRIVACY_ANTIDELETE:
+                drawPrivacyAntiDelete(canvas, pal, accent, t);
+                break;
+            case SCENE_PRIVACY_EDIT_HISTORY:
+                drawPrivacyEditHistory(canvas, pal, accent, t);
+                break;
+            case SCENE_PRIVACY_MENTIONS:
+                drawPrivacyMentions(canvas, pal, accent, t);
+                break;
+
+            case SCENE_PROFILE_TOGGLE:
+                drawProfileToggle(canvas, pal, accent, t);
+                break;
+            case SCENE_PROFILE_GIFTS:
+                drawProfileGifts(canvas, pal, accent, t);
+                break;
+            case SCENE_PROFILE_BADGES:
+                drawProfileBadges(canvas, pal, accent, t);
+                break;
+            case SCENE_PROFILE_THEME:
+                drawProfileTheme(canvas, pal, accent, t);
+                break;
+
+            case SCENE_PLUGINS_BUILTIN:
+                drawPluginsBuiltin(canvas, pal, accent, t);
+                break;
+            case SCENE_PLUGINS_CATALOG:
+                drawPluginsCatalog(canvas, pal, accent, t);
+                break;
+            case SCENE_PLUGINS_INSTALL:
+                drawPluginsInstall(canvas, pal, accent, t);
+                break;
+            case SCENE_PLUGINS_MANAGE:
+            default:
+                drawPluginsManage(canvas, pal, accent, t);
+                break;
+        }
+
+        // Pause indicator overlay pill when paused
+        if (paused) {
+            drawBadgePill(canvas, STAGE_W - 62f, 10f, 52f, 18f,
+                    pal.dark ? 0xCC0B0E16 : 0xCCFFFFFF, pal.borderSubtle, "ПАУЗА", pal.textSecondary, 7.5f);
+        }
+
+        canvas.restoreToCount(outerSave);
+    }
+
+    private void ensureStageShader(ColgramAeroStyler.Palette pal) {
+        if (cachedStageGradient != null
+                && cachedDark == pal.dark
+                && cachedCyber == pal.cyber
+                && cachedAccent == pal.accentPrimary) {
+            return;
+        }
+        cachedDark = pal.dark;
+        cachedCyber = pal.cyber;
+        cachedAccent = pal.accentPrimary;
+        int top = pal.cyber ? 0xFF141620 : (pal.dark ? 0xFF121726 : 0xFFEFF3FA);
+        int bot = pal.cyber ? 0xFF0A0B10 : (pal.dark ? 0xFF0B0E16 : 0xFFE3EAF6);
+        cachedStageGradient = new LinearGradient(0f, 0f, STAGE_W, STAGE_H, top, bot, Shader.TileMode.CLAMP);
+        stageBgPaint.setShader(cachedStageGradient);
+    }
+
+    private static int sceneAccent(ColgramAeroStyler.Palette pal, int id) {
+        if (id >= 100 && id < 200) return pal.semanticCyan;
+        if (id >= 200 && id < 300) return pal.semanticEmerald;
+        if (id >= 300 && id < 400) return pal.accentPrimary;
+        if (id >= 400 && id < 500) return pal.accentSecondary;
+        if (id >= 500 && id < 600) return pal.semanticAmber;
+        return 0xFF8B5CF6;
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Phone Frame & UI Primitives (Zero Allocations)
+    // -------------------------------------------------------------------------
+
+    private void drawPhoneFrame(Canvas c, ColgramAeroStyler.Palette pal, String headerTitle, int accent, String rightPill) {
+        // Outer phone bezel
+        float px = 28f;
+        float py = 10f;
+        float pw = STAGE_W - 56f;
+        float ph = STAGE_H - 20f;
+
+        fillPaint.setColor(pal.dark ? 0xFF0C101A : 0xFFFFFFFF);
+        rect.set(px, py, px + pw, py + ph);
+        c.drawRoundRect(rect, 18f, 18f, fillPaint);
+
+        strokePaint.setColor(pal.dark ? 0x30FFFFFF : 0x240F172A);
+        strokePaint.setStrokeWidth(1.4f);
+        c.drawRoundRect(rect, 18f, 18f, strokePaint);
+
+        // Mini ActionBar header
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(px + 2f, py + 2f, px + pw - 2f, py + 32f);
+        c.drawRoundRect(rect, 15f, 15f, fillPaint);
+        fillPaint.setColor(pal.cardSurface);
+        c.drawRect(px + 2f, py + 18f, px + pw - 2f, py + 32f, fillPaint);
+
+        // Header bottom divider
+        fillPaint.setColor(pal.borderSubtle);
+        c.drawRect(px + 2f, py + 32f, px + pw - 2f, py + 33f, fillPaint);
+
+        // Back arrow
+        strokePaint.setColor(pal.textPrimary);
+        strokePaint.setStrokeWidth(1.8f);
+        c.drawLine(px + 14f, py + 17f, px + 22f, py + 17f, strokePaint);
+        c.drawLine(px + 14f, py + 17f, px + 18f, py + 13.5f, strokePaint);
+        c.drawLine(px + 14f, py + 17f, px + 18f, py + 20.5f, strokePaint);
+
+        // Header title
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(10.5f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText(headerTitle, px + 30f, py + 20.5f, boldPaint);
+
+        if (rightPill != null && !rightPill.isEmpty()) {
+            drawBadgePill(c, px + pw - 68f, py + 9f, 58f, 16f,
+                    withAlpha(accent, pal.dark ? 0x30 : 0x1A),
+                    withAlpha(accent, 0x66), rightPill, accent, 7.8f);
+        }
+    }
+
+    private void drawToggleRow(Canvas c, ColgramAeroStyler.Palette pal, float y, String title, String sub,
+                               float toggleT, int accent) {
+        float x = 38f;
+        float w = STAGE_W - 76f;
+        float h = 30f;
+
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(x, y, x + w, y + h);
+        c.drawRoundRect(rect, 9f, 9f, fillPaint);
+        strokePaint.setColor(toggleT > 0.5f ? withAlpha(accent, 0x55) : pal.borderSubtle);
+        strokePaint.setStrokeWidth(1f);
+        c.drawRoundRect(rect, 9f, 9f, strokePaint);
+
+        // Icon dot
+        fillPaint.setColor(withAlpha(accent, pal.dark ? 0x2E : 0x1B));
+        rect2.set(x + 7f, y + 6f, x + 25f, y + 24f);
+        c.drawRoundRect(rect2, 6f, 6f, fillPaint);
+        fillPaint.setColor(accent);
+        c.drawCircle(x + 16f, y + 15f, 3.6f, fillPaint);
+
+        // Texts
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(8.8f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText(title, x + 32f, y + (sub == null ? 18f : 13.5f), boldPaint);
+        if (sub != null) {
+            textPaint.setColor(pal.textSecondary);
+            textPaint.setTextSize(7.2f);
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText(sub, x + 32f, y + 23.5f, textPaint);
+        }
+
+        // Toggle switch
+        float sx = x + w - 34f;
+        float sy = y + 8f;
+        float sw = 26f;
+        float sh = 14f;
+        int offTrack = pal.dark ? 0xFF334155 : 0xFFCBD5E1;
+        fillPaint.setColor(lerpColor(offTrack, accent, clamp01(toggleT)));
+        rect2.set(sx, sy, sx + sw, sy + sh);
+        c.drawRoundRect(rect2, 7f, 7f, fillPaint);
+
+        float thumbX = sx + 7f + clamp01(toggleT) * 12f;
+        fillPaint.setColor(0xFFFFFFFF);
+        c.drawCircle(thumbX, sy + 7f, 5.2f, fillPaint);
+    }
+
+    private void drawBadgePill(Canvas c, float x, float y, float w, float h, int bg, int stroke,
+                               String label, int textCol, float textSize) {
+        fillPaint.setColor(bg);
+        rect2.set(x, y, x + w, y + h);
+        c.drawRoundRect(rect2, h * 0.5f, h * 0.5f, fillPaint);
+        if (stroke != 0) {
+            strokePaint.setColor(stroke);
+            strokePaint.setStrokeWidth(0.9f);
+            c.drawRoundRect(rect2, h * 0.5f, h * 0.5f, strokePaint);
+        }
+        boldPaint.setColor(textCol);
+        boldPaint.setTextSize(textSize);
+        boldPaint.setTextAlign(Paint.Align.CENTER);
+        c.drawText(label, x + w * 0.5f, y + h * 0.5f + textSize * 0.34f, boldPaint);
+    }
+
+    private void drawBubble(Canvas c, ColgramAeroStyler.Palette pal, float x, float y, float w, float h,
+                            boolean outgoing, int accent, String line1, String line2, String timeStr) {
+        int bg = outgoing
+                ? (pal.dark ? lerpColor(pal.cardElevated, accent, 0.34f) : lerpColor(0xFFFFFFFF, accent, 0.16f))
+                : pal.cardElevated;
+        fillPaint.setColor(bg);
+        rect.set(x, y, x + w, y + h);
+        c.drawRoundRect(rect, 10f, 10f, fillPaint);
+        strokePaint.setColor(outgoing ? withAlpha(accent, 0x55) : pal.borderSubtle);
+        strokePaint.setStrokeWidth(0.9f);
+        c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(8.5f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText(line1, x + 9f, y + 13.5f, boldPaint);
+        if (line2 != null && !line2.isEmpty()) {
+            textPaint.setColor(pal.textSecondary);
+            textPaint.setTextSize(7.4f);
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText(line2, x + 9f, y + 24f, textPaint);
+        }
+        if (timeStr != null && !timeStr.isEmpty()) {
+            textPaint.setColor(outgoing ? accent : pal.textSecondary);
+            textPaint.setTextSize(6.6f);
+            textPaint.setTextAlign(Paint.Align.RIGHT);
+            c.drawText(timeStr, x + w - 7f, y + h - 5f, textPaint);
+        }
+    }
+
+    private void drawFingerTap(Canvas c, float x, float y, float press01, float ripple01, int accent) {
+        if (ripple01 > 0.01f && ripple01 < 0.99f) {
+            float rr = 7f + ripple01 * 20f;
+            strokePaint.setColor(withAlpha(accent, Math.round((1f - ripple01) * 190f)));
+            strokePaint.setStrokeWidth(2f - ripple01 * 1.1f);
+            c.drawCircle(x, y, rr, strokePaint);
+        }
+        float r = 8.5f - press01 * 1.8f;
+        fillPaint.setColor(withAlpha(accent, 0x44));
+        c.drawCircle(x, y, r + 3.5f, fillPaint);
+        fillPaint.setColor(0xF2FFFFFF);
+        c.drawCircle(x, y, r, fillPaint);
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(1.8f);
+        c.drawCircle(x, y, r, strokePaint);
+    }
+
+    private void drawHoldRing(Canvas c, float x, float y, float holdProgress01, int accent) {
+        if (holdProgress01 <= 0.01f) return;
+        float r = 15f;
+        strokePaint.setColor(withAlpha(accent, 0x45));
+        strokePaint.setStrokeWidth(2.6f);
+        c.drawCircle(x, y, r, strokePaint);
+
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(2.8f);
+        rect2.set(x - r, y - r, x + r, y + r);
+        c.drawArc(rect2, -90f, 360f * clamp01(holdProgress01), false, strokePaint);
+    }
+
+    // -------------------------------------------------------------------------
+    // Guide 1: Colemailer (Рассылка)
+    // -------------------------------------------------------------------------
+
+    private void drawColemailerFolders(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float row1On = smoothstep(0.18f, 0.34f, t);
+        float row2On = smoothstep(0.50f, 0.66f, t);
+        int count = (row1On > 0.5f ? 11 : 0) + (row2On > 0.5f ? 7 : 0);
+        drawPhoneFrame(c, pal, "Рассыльщик по папкам", accent, count + " чатов");
+
+        drawToggleRow(c, pal, 50f, "Папка «Клиенты»", "11 диалогов · группы и ЛС", row1On, accent);
+        drawToggleRow(c, pal, 86f, "Папка «VIP»", "7 диалогов · без ботов", row2On, pal.semanticEmerald);
+        drawToggleRow(c, pal, 122f, "Пропускать архив и мут", "Умный фильтр получателей", 1f, pal.semanticAmber);
+
+        // Counter chip at bottom
+        drawBadgePill(c, 74f, 158f, 172f, 20f,
+                withAlpha(accent, pal.dark ? 0x2E : 0x18), withAlpha(accent, 0x55),
+                "Готово к отправке: " + count + " чатов", accent, 8.2f);
+
+        // Animated finger tapping first then second folder toggle
+        float fx = 262f;
+        float fy = t < 0.45f ? 65f : lerp(65f, 101f, smoothstep(0.38f, 0.52f, t));
+        float press = (t > 0.16f && t < 0.28f) || (t > 0.48f && t < 0.60f) ? 1f : 0f;
+        float rip = t < 0.45f ? clamp01((t - 0.18f) / 0.24f) : clamp01((t - 0.50f) / 0.26f);
+        drawFingerTap(c, fx, fy, press, rip, accent);
+    }
+
+    private void drawColemailerTemplate(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Шаблон и интервал", accent, "2–6 сек");
+
+        // Template card
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(38f, 50f, STAGE_W - 38f, 114f);
+        c.drawRoundRect(rect, 10f, 10f, fillPaint);
+        strokePaint.setColor(withAlpha(accent, 0x55));
+        strokePaint.setStrokeWidth(1f);
+        c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+        String full = "Привет, {first_name}! Новое предложение";
+        int shown = Math.max(4, Math.min(full.length(), Math.round(full.length() * smoothstep(0.05f, 0.58f, t))));
+        String typed = full.substring(0, shown);
+        boldPaint.setColor(pal.textSecondary);
+        boldPaint.setTextSize(7.4f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("Текст рассылки:", 48f, 64f, boldPaint);
+
+        textPaint.setColor(pal.textPrimary);
+        textPaint.setTextSize(8.6f);
+        c.drawText(typed + (((int) (t * 10f) % 2 == 0) ? "|" : ""), 48f, 80f, textPaint);
+
+        // Variable pills
+        drawBadgePill(c, 48f, 90f, 64f, 16f, withAlpha(accent, 0x26), withAlpha(accent, 0x55), "{first_name}", accent, 7.2f);
+        drawBadgePill(c, 118f, 90f, 52f, 16f, pal.chipSurface, pal.borderSubtle, "{time}", pal.textSecondary, 7.2f);
+        drawBadgePill(c, 176f, 90f, 64f, 16f, pal.chipSurface, pal.borderSubtle, "+ Медиа", pal.textSecondary, 7.2f);
+
+        // Jitter slider card
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(38f, 122f, STAGE_W - 38f, 174f);
+        c.drawRoundRect(rect, 10f, 10f, fillPaint);
+        strokePaint.setColor(pal.borderSubtle);
+        strokePaint.setStrokeWidth(1f);
+        c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(8.4f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("Анти-флуд пауза (джиттер)", 48f, 138f, boldPaint);
+
+        float sliderT = smoothstep(0.55f, 0.85f, t);
+        float tx1 = 48f;
+        float tx2 = STAGE_W - 48f;
+        fillPaint.setColor(pal.chipSurface);
+        rect2.set(tx1, 150f, tx2, 156f);
+        c.drawRoundRect(rect2, 3f, 3f, fillPaint);
+
+        float knobX = lerp(tx1 + 54f, tx1 + 144f, sliderT);
+        fillPaint.setColor(accent);
+        rect2.set(tx1, 150f, knobX, 156f);
+        c.drawRoundRect(rect2, 3f, 3f, fillPaint);
+
+        fillPaint.setColor(0xFFFFFFFF);
+        c.drawCircle(knobX, 153f, 6f, fillPaint);
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(2f);
+        c.drawCircle(knobX, 153f, 6f, strokePaint);
+
+        drawFingerTap(c, knobX, 156f, sliderT > 0.05f && sliderT < 0.95f ? 1f : 0f,
+                clamp01((t - 0.55f) / 0.30f), accent);
+    }
+
+    private void drawColemailerBang(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Избранное (Saved)", accent, "!команды");
+
+        // Typing bar at bottom
+        String cmd = "!инструкция";
+        float typeT = smoothstep(0.06f, 0.42f, t);
+        boolean sent = t >= 0.48f;
+        int len = Math.max(1, Math.min(cmd.length(), Math.round(cmd.length() * typeT)));
+
+        if (sent) {
+            float pop = easeOutBack(clamp01((t - 0.48f) / 0.16f));
+            c.save();
+            c.scale(0.92f + 0.08f * pop, 0.92f + 0.08f * pop, 224f, 64f);
+            drawBubble(c, pal, 166f, 48f, 114f, 28f, true, accent, "!инструкция", null, "12:04 ✓✓");
+            c.restore();
+        }
+        if (t >= 0.62f) {
+            float pop2 = easeOutBack(clamp01((t - 0.62f) / 0.18f));
+            c.save();
+            c.scale(0.94f + 0.06f * pop2, 0.94f + 0.06f * pop2, 126f, 114f);
+            drawBubble(c, pal, 40f, 84f, 198f, 56f, false, pal.semanticEmerald,
+                    "Colemailer · Команды",
+                    "!папки · !текст · !интервал 2-6 · !старт",
+                    "локально");
+            c.restore();
+        }
+
+        // Composer input bar
+        fillPaint.setColor(pal.inputSurface);
+        rect.set(38f, 152f, STAGE_W - 72f, 176f);
+        c.drawRoundRect(rect, 12f, 12f, fillPaint);
+        strokePaint.setColor(pal.borderSubtle);
+        strokePaint.setStrokeWidth(1f);
+        c.drawRoundRect(rect, 12f, 12f, strokePaint);
+
+        monoPaint.setColor(sent ? pal.textSecondary : accent);
+        monoPaint.setTextSize(8.8f);
+        monoPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText(sent ? "Сообщение…" : cmd.substring(0, len), 48f, 167f, monoPaint);
+
+        // Send button
+        fillPaint.setColor(accent);
+        c.drawCircle(STAGE_W - 52f, 164f, 11f, fillPaint);
+        path.reset();
+        path.moveTo(STAGE_W - 56f, 160f);
+        path.lineTo(STAGE_W - 47f, 164f);
+        path.lineTo(STAGE_W - 56f, 168f);
+        path.close();
+        fillPaint.setColor(0xFFFFFFFF);
+        c.drawPath(path, fillPaint);
+
+        if (t >= 0.40f && t <= 0.66f) {
+            drawFingerTap(c, STAGE_W - 52f, 164f, t < 0.50f ? 1f : 0f,
+                    clamp01((t - 0.46f) / 0.20f), accent);
+        }
+    }
+
+    private void drawColemailerRun(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float prog = smoothstep(0.08f, 0.88f, t);
+        int sentCount = Math.max(1, Math.round(prog * 18f));
+        drawPhoneFrame(c, pal, "Ход рассылки", pal.semanticEmerald, sentCount + " / 18");
+
+        // Progress card
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(38f, 50f, STAGE_W - 38f, 100f);
+        c.drawRoundRect(rect, 10f, 10f, fillPaint);
+        strokePaint.setColor(withAlpha(pal.semanticEmerald, 0x55));
+        strokePaint.setStrokeWidth(1f);
+        c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(9.2f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("Отправка… " + sentCount + " из 18 чатов", 48f, 67f, boldPaint);
+
+        fillPaint.setColor(pal.chipSurface);
+        rect2.set(48f, 76f, STAGE_W - 48f, 84f);
+        c.drawRoundRect(rect2, 4f, 4f, fillPaint);
+        fillPaint.setColor(pal.semanticEmerald);
+        rect2.set(48f, 76f, 48f + (STAGE_W - 96f) * Math.max(0.08f, prog), 84f);
+        c.drawRoundRect(rect2, 4f, 4f, fillPaint);
+
+        // Live log rows
+        drawBadgePill(c, 38f, 108f, 118f, 20f, withAlpha(pal.semanticEmerald, 0x22),
+                withAlpha(pal.semanticEmerald, 0x55), "✓ Клиенты · sent", pal.semanticEmerald, 7.6f);
+        drawBadgePill(c, 162f, 108f, 120f, 20f, withAlpha(pal.semanticAmber, 0x22),
+                withAlpha(pal.semanticAmber, 0x55), "⏳ Пауза 3.4с", pal.semanticAmber, 7.6f);
+
+        // Pause / Stop buttons
+        drawBadgePill(c, 38f, 146f, 116f, 24f, pal.cardElevated, pal.borderSubtle, "⏸ Пауза", pal.textPrimary, 8.4f);
+        drawBadgePill(c, 164f, 146f, 118f, 24f, withAlpha(pal.semanticCrimson, 0x22),
+                withAlpha(pal.semanticCrimson, 0x55), "■ Стоп", pal.semanticCrimson, 8.4f);
+    }
+
+    // -------------------------------------------------------------------------
+    // Guide 2: Bypass & VPN
+    // -------------------------------------------------------------------------
+
+    private void drawVpnLocal(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Локальный обход DPI", accent, "38 ms");
+
+        // Shield center
+        float cx = 104f;
+        float cy = 108f;
+        for (int i = 0; i < 3; i++) {
+            float rp = (t + i * 0.33f) % 1f;
+            strokePaint.setColor(withAlpha(accent, Math.round((1f - rp) * 140f)));
+            strokePaint.setStrokeWidth(1.6f);
+            c.drawCircle(cx, cy, 18f + rp * 26f, strokePaint);
+        }
+        fillPaint.setColor(withAlpha(accent, pal.dark ? 0x35 : 0x20));
+        c.drawCircle(cx, cy, 22f, fillPaint);
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(2.2f);
+        c.drawCircle(cx, cy, 22f, strokePaint);
+
+        // Shield icon inside circle
+        path.reset();
+        path.moveTo(cx, cy - 11f);
+        path.lineTo(cx + 9f, cy - 6.5f);
+        path.lineTo(cx + 8f, cy + 3f);
+        path.quadTo(cx, cy + 12f, cx, cy + 12f);
+        path.quadTo(cx, cy + 12f, cx - 8f, cy + 3f);
+        path.lineTo(cx - 9f, cy - 6.5f);
+        path.close();
+        fillPaint.setColor(accent);
+        c.drawPath(path, fillPaint);
+
+        // Bypass arc curving cleanly around red block
+        float wallX = 186f;
+        fillPaint.setColor(withAlpha(pal.semanticCrimson, 0x36));
+        rect2.set(wallX - 6f, 88f, wallX + 6f, 132f);
+        c.drawRoundRect(rect2, 4f, 4f, fillPaint);
+        strokePaint.setColor(pal.semanticCrimson);
+        strokePaint.setStrokeWidth(1.2f);
+        c.drawRoundRect(rect2, 4f, 4f, strokePaint);
+
+        path.reset();
+        path.moveTo(132f, 108f);
+        path.cubicTo(156f, 64f, 214f, 64f, 250f, 108f);
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(2.4f);
+        c.drawPath(path, strokePaint);
+
+        // Animated packet dot gliding along arc
+        float pt = t;
+        float px = lerp(132f, 250f, pt);
+        float py = 108f - 33f * (float) Math.sin(pt * Math.PI);
+        fillPaint.setColor(0xFFFFFFFF);
+        c.drawCircle(px, py, 4.5f, fillPaint);
+        fillPaint.setColor(accent);
+        c.drawCircle(px, py, 2.8f, fillPaint);
+
+        drawBadgePill(c, 50f, 152f, 220f, 20f, withAlpha(accent, 0x22), withAlpha(accent, 0x55),
+                "Только Telegram · без потери скорости", accent, 7.8f);
+    }
+
+    private void drawVpnSystem(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float onT = smoothstep(0.24f, 0.44f, t);
+        drawPhoneFrame(c, pal, "VPN для всех приложений", accent, onT > 0.5f ? "VPN ON" : "ВЫКЛ");
+
+        drawToggleRow(c, pal, 52f, "Обход для всех приложений", "Системный TUN · весь трафик", onT, accent);
+
+        // 3 app cards lighting up green when switch turns ON
+        String[] apps = {"Telegram", "YouTube", "Браузер"};
+        for (int i = 0; i < 3; i++) {
+            float ax = 42f + i * 80f;
+            float lit = smoothstep(0.42f + i * 0.10f, 0.60f + i * 0.10f, t);
+            int col = lerpColor(pal.textSecondary, accent, lit);
+            fillPaint.setColor(lerpColor(pal.cardSurface, withAlpha(accent, pal.dark ? 0x2E : 0x16), lit));
+            rect.set(ax, 98f, ax + 72f, 148f);
+            c.drawRoundRect(rect, 10f, 10f, fillPaint);
+            strokePaint.setColor(lit > 0.5f ? withAlpha(accent, 0x77) : pal.borderSubtle);
+            strokePaint.setStrokeWidth(1.1f);
+            c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+            fillPaint.setColor(col);
+            c.drawCircle(ax + 36f, 116f, 8f, fillPaint);
+            boldPaint.setColor(pal.textPrimary);
+            boldPaint.setTextSize(8f);
+            boldPaint.setTextAlign(Paint.Align.CENTER);
+            c.drawText(apps[i], ax + 36f, 138f, boldPaint);
+        }
+
+        drawFingerTap(c, 260f, 67f, (t > 0.20f && t < 0.34f) ? 1f : 0f,
+                clamp01((t - 0.24f) / 0.26f), accent);
+    }
+
+    private void drawVpnSubs(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        int activeNode = t < 0.48f ? 0 : 1;
+        drawPhoneFrame(c, pal, "Подписки и WARP", accent, activeNode == 0 ? "DE · 42ms" : "WARP+");
+
+        drawBadgePill(c, 42f, 52f, 236f, 24f, pal.cardSurface, withAlpha(accent, 0x55),
+                "+ Импорт VLESS / VMess / Hysteria / WARP", pal.textPrimary, 8f);
+
+        String[] nodes = {"DE · Франкфурт", "Cloudflare WARP", "NL · Амстердам"};
+        String[] pings = {"42 ms", "31 ms", "55 ms"};
+        for (int i = 0; i < 3; i++) {
+            float ny = 84f + i * 31f;
+            boolean sel = i == activeNode;
+            fillPaint.setColor(sel ? withAlpha(accent, pal.dark ? 0x2C : 0x16) : pal.cardSurface);
+            rect.set(42f, ny, STAGE_W - 42f, ny + 25f);
+            c.drawRoundRect(rect, 8f, 8f, fillPaint);
+            strokePaint.setColor(sel ? withAlpha(accent, 0x77) : pal.borderSubtle);
+            strokePaint.setStrokeWidth(1f);
+            c.drawRoundRect(rect, 8f, 8f, strokePaint);
+
+            boldPaint.setColor(pal.textPrimary);
+            boldPaint.setTextSize(8.4f);
+            boldPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText(nodes[i], 54f, ny + 15.5f, boldPaint);
+
+            boldPaint.setColor(sel ? accent : pal.textSecondary);
+            boldPaint.setTextAlign(Paint.Align.RIGHT);
+            c.drawText(pings[i], STAGE_W - 54f, ny + 15.5f, boldPaint);
+        }
+
+        drawFingerTap(c, 160f, 128f, (t > 0.40f && t < 0.54f) ? 1f : 0f,
+                clamp01((t - 0.45f) / 0.25f), accent);
+    }
+
+    private void drawVpnRouting(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Маршруты и телеметрия", accent, "LIVE");
+
+        drawToggleRow(c, pal, 52f, "Звонки Telegram", "Через активный туннель", smoothstep(0.15f, 0.35f, t), accent);
+        drawToggleRow(c, pal, 88f, "Встроенный браузер", "Локальный обходник по умолчанию", 1f, pal.semanticCyan);
+
+        // Live telemetry strip
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(38f, 128f, STAGE_W - 38f, 174f);
+        c.drawRoundRect(rect, 10f, 10f, fillPaint);
+        strokePaint.setColor(withAlpha(accent, 0x55));
+        strokePaint.setStrokeWidth(1f);
+        c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+        boldPaint.setColor(accent);
+        boldPaint.setTextSize(8.2f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("● Подключено · TLS-Fragment · 38 ms", 48f, 145f, boldPaint);
+
+        // Mini sparkline waveform
+        path.reset();
+        for (int i = 0; i <= 16; i++) {
+            float fx = 48f + (STAGE_W - 96f) * (i / 16f);
+            float fy = 162f - 6f * (float) Math.sin(i * 0.7f + t * Math.PI * 2.0);
+            if (i == 0) path.moveTo(fx, fy);
+            else path.lineTo(fx, fy);
+        }
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(1.8f);
+        c.drawPath(path, strokePaint);
+    }
+
+    // -------------------------------------------------------------------------
+    // Guide 3: FakeChat (Песочница)
+    // -------------------------------------------------------------------------
+
+    private void drawFakeChatCreate(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Фейк-чат (Песочница)", accent, "ОФЛАЙН");
+
+        drawBadgePill(c, 42f, 52f, 114f, 24f, withAlpha(accent, 0x26), withAlpha(accent, 0x66),
+                "+ Создать чат", accent, 8.2f);
+        drawBadgePill(c, 162f, 52f, 116f, 24f, pal.cardSurface, pal.borderSubtle,
+                "⇄ Перенести чат", pal.textPrimary, 8.2f);
+
+        float appear = easeOutBack(clamp01((t - 0.32f) / 0.24f));
+        if (appear > 0.02f) {
+            c.save();
+            c.scale(0.94f + 0.06f * appear, 0.94f + 0.06f * appear, 160f, 110f);
+            drawToggleRow(c, pal, 86f, "Алексей (Локальный)", "Только на устройстве · 0 байт в сеть", 1f, accent);
+            c.restore();
+        }
+        drawBadgePill(c, 58f, 134f, 204f, 22f, withAlpha(pal.semanticEmerald, 0x22),
+                withAlpha(pal.semanticEmerald, 0x55), "Ничего не отправляется в Telegram", pal.semanticEmerald, 7.8f);
+
+        drawFingerTap(c, 98f, 64f, (t > 0.16f && t < 0.30f) ? 1f : 0f,
+                clamp01((t - 0.22f) / 0.24f), accent);
+    }
+
+    private void drawFakeChatSwipe(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Свайп-ответ в чате", accent, "1:1 UI");
+
+        // Incoming bubble swiping left, then snapping back with reply quote bar
+        float swipeOut = smoothstep(0.14f, 0.44f, t);
+        float snapBack = smoothstep(0.50f, 0.68f, t);
+        float dx = -34f * swipeOut * (1f - snapBack);
+
+        drawBubble(c, pal, 42f + dx, 54f, 182f, 34f, false, accent,
+                "Во сколько встречаемся сегодня?", "Собеседник", "18:20");
+
+        // Circular reply icon ring popping on right edge during swipe
+        float ringVis = swipeOut * (1f - snapBack);
+        if (ringVis > 0.05f) {
+            float rx = 248f;
+            float ry = 71f;
+            fillPaint.setColor(withAlpha(accent, Math.round(ringVis * 220f)));
+            c.drawCircle(rx, ry, 10f * ringVis, fillPaint);
+            strokePaint.setColor(0xFFFFFFFF);
+            strokePaint.setStrokeWidth(1.6f);
+            c.drawLine(rx - 4f, ry, rx + 4f, ry, strokePaint);
+            c.drawLine(rx - 4f, ry, rx - 1f, ry - 3f, strokePaint);
+            c.drawLine(rx - 4f, ry, rx - 1f, ry + 3f, strokePaint);
+        }
+
+        // Reply quote bar snapping above composer after swipe
+        float quoteT = smoothstep(0.56f, 0.72f, t);
+        if (quoteT > 0.02f) {
+            float qy = lerp(152f, 130f, quoteT);
+            fillPaint.setColor(pal.cardSurface);
+            rect.set(38f, qy, STAGE_W - 38f, qy + 22f);
+            c.drawRoundRect(rect, 7f, 7f, fillPaint);
+            fillPaint.setColor(accent);
+            rect2.set(42f, qy + 3f, 45f, qy + 19f);
+            c.drawRoundRect(rect2, 1.5f, 1.5f, fillPaint);
+            boldPaint.setColor(accent);
+            boldPaint.setTextSize(7.4f);
+            boldPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText("Ответ · Во сколько встречаемся сегодня?", 52f, qy + 13.5f, boldPaint);
+        }
+
+        // Bottom composer bar
+        fillPaint.setColor(pal.inputSurface);
+        rect.set(38f, 156f, STAGE_W - 38f, 176f);
+        c.drawRoundRect(rect, 10f, 10f, fillPaint);
+        textPaint.setColor(pal.textSecondary);
+        textPaint.setTextSize(8f);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("В 19:00 у входа!", 48f, 169f, textPaint);
+
+        if (t < 0.62f) {
+            float fx = lerp(196f, 134f, swipeOut);
+            drawFingerTap(c, fx, 72f, swipeOut > 0.05f && snapBack < 0.2f ? 1f : 0f, 0f, accent);
+        }
+    }
+
+    private void drawFakeChatHoldSend(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        boolean switchedToPeer = t >= 0.56f;
+        drawPhoneFrame(c, pal, "Смена отправителя", accent, switchedToPeer ? "СОБЕСЕДНИК" : "ОТ СЕБЯ");
+
+        // Bubble preview showing side switch
+        if (!switchedToPeer) {
+            drawBubble(c, pal, 118f, 52f, 160f, 30f, true, accent, "Привет, как дела?", null, "18:21 ✓✓");
+        } else {
+            drawBubble(c, pal, 42f, 52f, 160f, 30f, false, accent, "Отлично, уже иду!", "От собеседника", "18:22");
+        }
+
+        // Sender popup above Send button during hold
+        float popupT = smoothstep(0.36f, 0.52f, t);
+        if (popupT > 0.02f) {
+            float py = lerp(142f, 102f, popupT);
+            fillPaint.setColor(pal.cardElevated);
+            rect.set(138f, py, STAGE_W - 40f, py + 42f);
+            c.drawRoundRect(rect, 10f, 10f, fillPaint);
+            strokePaint.setColor(withAlpha(accent, 0x77));
+            strokePaint.setStrokeWidth(1.2f);
+            c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+            boldPaint.setColor(switchedToPeer ? pal.textSecondary : accent);
+            boldPaint.setTextSize(8f);
+            boldPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText("• От себя", 150f, py + 16f, boldPaint);
+
+            boldPaint.setColor(switchedToPeer ? accent : pal.textPrimary);
+            c.drawText("✓ От собеседника", 150f, py + 32f, boldPaint);
+        }
+
+        // Composer + Send button
+        fillPaint.setColor(pal.inputSurface);
+        rect.set(38f, 152f, STAGE_W - 72f, 176f);
+        c.drawRoundRect(rect, 12f, 12f, fillPaint);
+        textPaint.setColor(pal.textPrimary);
+        textPaint.setTextSize(8f);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("Удерживайте кнопку Отправить", 48f, 167f, textPaint);
+
+        float sendX = STAGE_W - 52f;
+        float sendY = 164f;
+        fillPaint.setColor(accent);
+        c.drawCircle(sendX, sendY, 11f, fillPaint);
+        path.reset();
+        path.moveTo(sendX - 4f, sendY - 4f);
+        path.lineTo(sendX + 5f, sendY);
+        path.lineTo(sendX - 4f, sendY + 4f);
+        path.close();
+        fillPaint.setColor(0xFFFFFFFF);
+        c.drawPath(path, fillPaint);
+
+        // Long-press hold ring around Send button
+        float holdP = clamp01((t - 0.12f) / 0.36f);
+        if (t >= 0.12f && t <= 0.60f) {
+            drawHoldRing(c, sendX, sendY, holdP, accent);
+            drawFingerTap(c, sendX, sendY, 1f, 0f, accent);
+        }
+    }
+
+    private void drawFakeChatStealth(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float stealthOn = smoothstep(0.26f, 0.48f, t);
+        drawPhoneFrame(c, pal, stealthOn > 0.5f ? "Алексей" : "Песочница · Алексей",
+                accent, stealthOn > 0.5f ? "был(а) недавно" : "SANDBOX");
+
+        drawToggleRow(c, pal, 52f, "Режим без палева", "Скрывает плашку песочницы", stealthOn, pal.semanticEmerald);
+
+        drawBubble(c, pal, 42f, 94f, 152f, 28f, false, accent, "Выглядит как реальный чат", null, "18:25");
+        drawBubble(c, pal, 128f, 128f, 150f, 28f, true, accent, "1:1 шрифты и статусы", null, "18:26 ✓✓");
+
+        drawFingerTap(c, 260f, 67f, (t > 0.22f && t < 0.36f) ? 1f : 0f,
+                clamp01((t - 0.26f) / 0.26f), pal.semanticEmerald);
+    }
+
+    // -------------------------------------------------------------------------
+    // Guide 4: Privacy (Невидимка и Анти-удаление)
+    // -------------------------------------------------------------------------
+
+    private void drawPrivacyGhost(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float ghostOn = smoothstep(0.20f, 0.42f, t);
+        drawPhoneFrame(c, pal, "Режим призрака", accent, ghostOn > 0.5f ? "АКТИВЕН" : "ВЫКЛ");
+
+        drawToggleRow(c, pal, 52f, "Невидимка (Ghost Mode)", "Не читать · Не печатать · Офлайн", ghostOn, accent);
+
+        String[] perks = {"Не читать", "Не печатать", "Скрыть онлайн"};
+        for (int i = 0; i < 3; i++) {
+            float lit = smoothstep(0.42f + i * 0.12f, 0.58f + i * 0.12f, t);
+            float bx = 38f + i * 82f;
+            drawBadgePill(c, bx, 96f, 78f, 22f,
+                    lerpColor(pal.cardSurface, withAlpha(accent, pal.dark ? 0x2E : 0x18), lit),
+                    lit > 0.5f ? withAlpha(accent, 0x66) : pal.borderSubtle,
+                    perks[i], lit > 0.5f ? accent : pal.textSecondary, 7.3f);
+        }
+
+        drawBadgePill(c, 52f, 134f, 216f, 24f, pal.cardSurface, pal.borderSubtle,
+                "Быстрый переключатель в QuickBar сверху", pal.textSecondary, 7.6f);
+
+        drawFingerTap(c, 260f, 67f, (t > 0.18f && t < 0.32f) ? 1f : 0f,
+                clamp01((t - 0.20f) / 0.25f), accent);
+    }
+
+    private void drawPrivacyAntiDelete(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        boolean saved = t >= 0.42f;
+        drawPhoneFrame(c, pal, "Анти-удаление", pal.semanticCrimson, saved ? "СОХРАНЕНО" : "АКТИВНО");
+
+        float shake = (t > 0.30f && t < 0.44f) ? (float) Math.sin(t * 95f) * 3f : 0f;
+        drawBubble(c, pal, 42f + shake, 54f, 214f, 44f, false, pal.semanticCrimson,
+                "Собеседник удалил это сообщение",
+                saved ? "🛡 Перехвачено и сохранено локально" : "Попытка удаления…",
+                saved ? "[Удалено] 14:12" : "14:12");
+
+        drawToggleRow(c, pal, 112f, "Анти-удаление по чатам", "Вкл/выкл для каналов и групп", 1f, pal.semanticEmerald);
+
+        if (saved) {
+            drawBadgePill(c, 68f, 152f, 184f, 20f, withAlpha(pal.semanticCrimson, 0x24),
+                    withAlpha(pal.semanticCrimson, 0x66), "Удалённые посты отмечены бейджем", pal.semanticCrimson, 7.5f);
+        }
+    }
+
+    private void drawPrivacyEditHistory(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "История правок", accent, "2 версии");
+
+        drawBubble(c, pal, 42f, 50f, 232f, 34f, false, accent,
+                "Текущая: Встреча в 19:00", "изменено · нажмите для истории", "15:10");
+
+        float reveal = smoothstep(0.32f, 0.56f, t);
+        if (reveal > 0.02f) {
+            float cy = lerp(128f, 94f, reveal);
+            fillPaint.setColor(pal.cardSurface);
+            rect.set(42f, cy, STAGE_W - 42f, cy + 56f);
+            c.drawRoundRect(rect, 10f, 10f, fillPaint);
+            strokePaint.setColor(withAlpha(accent, 0x66));
+            strokePaint.setStrokeWidth(1.1f);
+            c.drawRoundRect(rect, 10f, 10f, strokePaint);
+
+            drawBadgePill(c, 50f, cy + 7f, 66f, 14f, withAlpha(accent, 0x26), 0, "Оригинал #1", accent, 6.8f);
+            textPaint.setColor(pal.textPrimary);
+            textPaint.setTextSize(8.2f);
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText("Встреча в 17:30 у офиса", 52f, cy + 36f, textPaint);
+            textPaint.setColor(pal.textSecondary);
+            textPaint.setTextSize(7f);
+            c.drawText("Сохраняет текст и заменённые фото", 52f, cy + 48f, textPaint);
+        }
+
+        drawFingerTap(c, 224f, 68f, (t > 0.18f && t < 0.30f) ? 1f : 0f,
+                clamp01((t - 0.22f) / 0.24f), accent);
+    }
+
+    private void drawPrivacyMentions(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float shieldOn = smoothstep(0.24f, 0.44f, t);
+        drawPhoneFrame(c, pal, "Защита упоминаний", pal.semanticCyan, shieldOn > 0.5f ? "ТИШИНА" : "ШУМ");
+
+        drawToggleRow(c, pal, 52f, "Анти-реакции и упоминания", "Фильтр по чатам и папкам", shieldOn, pal.semanticCyan);
+
+        // Unwanted badges fading out when shield turns ON
+        float fade = 1f - smoothstep(0.42f, 0.72f, t);
+        if (fade > 0.04f) {
+            int a = Math.round(fade * 255f);
+            drawBadgePill(c, 56f, 102f, 92f, 24f, withAlpha(pal.semanticCrimson, Math.round(fade * 52f)),
+                    withAlpha(pal.semanticCrimson, Math.round(fade * 130f)), "@mention · 12",
+                    withAlpha(pal.semanticCrimson, a), 8.2f);
+            drawBadgePill(c, 162f, 102f, 98f, 24f, withAlpha(pal.semanticAmber, Math.round(fade * 52f)),
+                    withAlpha(pal.semanticAmber, Math.round(fade * 130f)), "❤ Реакции · 9",
+                    withAlpha(pal.semanticAmber, a), 8.2f);
+        } else {
+            drawBadgePill(c, 64f, 102f, 192f, 24f, withAlpha(pal.semanticEmerald, 0x24),
+                    withAlpha(pal.semanticEmerald, 0x66), "✓ Бесполезные пинги скрыты", pal.semanticEmerald, 8.2f);
+        }
+
+        drawBadgePill(c, 48f, 142f, 224f, 20f, pal.cardSurface, pal.borderSubtle,
+                "Настраивается отдельно для каждого чата (⋮)", pal.textSecondary, 7.4f);
+
+        drawFingerTap(c, 260f, 67f, (t > 0.20f && t < 0.34f) ? 1f : 0f,
+                clamp01((t - 0.24f) / 0.24f), pal.semanticCyan);
+    }
+
+    // -------------------------------------------------------------------------
+    // Guide 5: Local Profile & Gifts
+    // -------------------------------------------------------------------------
+
+    private void drawProfileToggle(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float onT = smoothstep(0.22f, 0.44f, t);
+        drawPhoneFrame(c, pal, "Профиль и подарки", accent, onT > 0.5f ? "ВКЛ" : "ВЫКЛ");
+
+        drawToggleRow(c, pal, 52f, "Локальное оформление", "Видите только вы · без запросов", onT, accent);
+        drawBadgePill(c, 52f, 96f, 216f, 24f, withAlpha(accent, pal.dark ? 0x26 : 0x16),
+                withAlpha(accent, 0x55), "Экспорт / Импорт настроек в JSON", accent, 8f);
+        drawBadgePill(c, 64f, 132f, 192f, 22f, pal.cardSurface, pal.borderSubtle,
+                "Мгновенный возврат при выключении", pal.textSecondary, 7.6f);
+
+        drawFingerTap(c, 260f, 67f, (t > 0.18f && t < 0.32f) ? 1f : 0f,
+                clamp01((t - 0.22f) / 0.25f), accent);
+    }
+
+    private void drawProfileGifts(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Локальные NFT-подарки", accent, "12 слотов");
+
+        float cx = 160f;
+        float cy = 104f;
+
+        // Profile avatar circle in center
+        fillPaint.setColor(withAlpha(accent, 0x35));
+        c.drawCircle(cx, cy, 24f, fillPaint);
+        fillPaint.setColor(accent);
+        c.drawCircle(cx, cy - 4f, 7.5f, fillPaint);
+        rect2.set(cx - 12f, cy + 5f, cx + 12f, cy + 17f);
+        c.drawRoundRect(rect2, 6f, 6f, fillPaint);
+
+        // Orbiting gift badges around avatar
+        int[] giftCols = {0xFFF59E0B, 0xFFEC4899, 0xFF38BDF8, 0xFF34D399, 0xFFA855F7, 0xFFEF4444};
+        for (int i = 0; i < 6; i++) {
+            double ang = (i / 6.0) * Math.PI * 2.0 + t * Math.PI * 2.0 * 0.25;
+            float gx = cx + (float) Math.cos(ang) * 64f;
+            float gy = cy + (float) Math.sin(ang) * 34f;
+            fillPaint.setColor(withAlpha(giftCols[i], pal.dark ? 0x44 : 0x26));
+            c.drawCircle(gx, gy, 12f, fillPaint);
+            strokePaint.setColor(giftCols[i]);
+            strokePaint.setStrokeWidth(1.4f);
+            c.drawCircle(gx, gy, 12f, strokePaint);
+            boldPaint.setColor(giftCols[i]);
+            boldPaint.setTextSize(8.5f);
+            boldPaint.setTextAlign(Paint.Align.CENTER);
+            c.drawText("★", gx, gy + 3f, boldPaint);
+        }
+
+        drawBadgePill(c, 58f, 152f, 204f, 20f, withAlpha(accent, 0x22), withAlpha(accent, 0x55),
+                "Каталог Telegram · Конструктор NFT · Стикеры", accent, 7.3f);
+    }
+
+    private void drawProfileBadges(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Бейджи и статусы", accent, "PREMIUM");
+
+        // Profile name card
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(42f, 54f, STAGE_W - 42f, 114f);
+        c.drawRoundRect(rect, 12f, 12f, fillPaint);
+        strokePaint.setColor(withAlpha(accent, 0x55));
+        strokePaint.setStrokeWidth(1f);
+        c.drawRoundRect(rect, 12f, 12f, strokePaint);
+
+        fillPaint.setColor(accent);
+        c.drawCircle(72f, 84f, 17f, fillPaint);
+
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(11f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("Ваш Профиль", 98f, 80f, boldPaint);
+
+        // Animated badges next to name
+        float b1 = smoothstep(0.12f, 0.30f, t);
+        float b2 = smoothstep(0.40f, 0.58f, t);
+        drawBadgePill(c, 98f, 88f, 52f, 16f, withAlpha(accent, Math.round(45 * b1 + 10)),
+                withAlpha(accent, 0x77), "★ Prem", accent, 7.2f);
+        drawBadgePill(c, 156f, 88f, 56f, 16f, withAlpha(pal.semanticCyan, Math.round(45 * b2 + 10)),
+                withAlpha(pal.semanticCyan, 0x77), "✓ Verif", pal.semanticCyan, 7.2f);
+        drawBadgePill(c, 218f, 88f, 48f, 16f, withAlpha(pal.semanticEmerald, 0x28),
+                withAlpha(pal.semanticEmerald, 0x66), "⚡ Lvl 9", pal.semanticEmerald, 7.2f);
+
+        drawBadgePill(c, 50f, 130f, 220f, 22f, pal.cardSurface, pal.borderSubtle,
+                "Звезда Premium · Галочка · Эмодзи-статус · Bio", pal.textSecondary, 7.4f);
+    }
+
+    private void drawProfileTheme(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        int[] swatches = {0xFF7C3AED, 0xFFE11D48, 0xFF0EA5E9, 0xFFF59E0B};
+        int activeIdx = Math.min(3, (int) (t * 4f));
+        int curCol = swatches[activeIdx];
+        drawPhoneFrame(c, pal, "Цвет шапки профиля", curCol, "HEX / 24");
+
+        // Morphing profile header preview
+        fillPaint.setColor(withAlpha(curCol, pal.dark ? 0x66 : 0x3A));
+        rect.set(42f, 50f, STAGE_W - 42f, 114f);
+        c.drawRoundRect(rect, 12f, 12f, fillPaint);
+        strokePaint.setColor(curCol);
+        strokePaint.setStrokeWidth(1.4f);
+        c.drawRoundRect(rect, 12f, 12f, strokePaint);
+
+        fillPaint.setColor(0xFFFFFFFF);
+        c.drawCircle(160f, 78f, 14f, fillPaint);
+        boldPaint.setColor(pal.dark ? 0xFFFFFFFF : 0xFF0F172A);
+        boldPaint.setTextSize(9f);
+        boldPaint.setTextAlign(Paint.Align.CENTER);
+        c.drawText("Палитра шапки + узор", 160f, 105f, boldPaint);
+
+        // 4 color swatches
+        for (int i = 0; i < 4; i++) {
+            float sx = 86f + i * 48f;
+            float sy = 142f;
+            fillPaint.setColor(swatches[i]);
+            c.drawCircle(sx, sy, i == activeIdx ? 13f : 10f, fillPaint);
+            if (i == activeIdx) {
+                strokePaint.setColor(0xFFFFFFFF);
+                strokePaint.setStrokeWidth(2.2f);
+                c.drawCircle(sx, sy, 15.5f, strokePaint);
+            }
+        }
+        drawFingerTap(c, 86f + activeIdx * 48f, 144f, 0.6f, (t * 4f) % 1f, curCol);
+    }
+
+    // -------------------------------------------------------------------------
+    // Guide 6: Plugins
+    // -------------------------------------------------------------------------
+
+    private void drawPluginsBuiltin(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Плагины Colgram", accent, "5 встроен.");
+
+        drawToggleRow(c, pal, 50f, "Автоответчик", "Отвечает за вас в ЛС и группах", smoothstep(0.15f, 0.35f, t), pal.semanticCyan);
+        drawToggleRow(c, pal, 86f, "Ключевые слова", "Уведомления о нужных фразах", smoothstep(0.45f, 0.65f, t), pal.semanticAmber);
+        drawToggleRow(c, pal, 122f, "Журнал и .export", "Локальная история и экспорт HTML", 1f, pal.semanticEmerald);
+
+        drawFingerTap(c, 260f, t < 0.42f ? 65f : 101f,
+                (t > 0.14f && t < 0.26f) || (t > 0.44f && t < 0.56f) ? 1f : 0f,
+                t < 0.42f ? clamp01((t - 0.15f) / 0.24f) : clamp01((t - 0.45f) / 0.24f), accent);
+    }
+
+    private void drawPluginsCatalog(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        boolean installed = t >= 0.54f;
+        drawPhoneFrame(c, pal, "Каталог расширений", accent, "ОНЛАЙН");
+
+        fillPaint.setColor(pal.cardSurface);
+        rect.set(40f, 52f, STAGE_W - 40f, 114f);
+        c.drawRoundRect(rect, 11f, 11f, fillPaint);
+        strokePaint.setColor(installed ? withAlpha(pal.semanticEmerald, 0x77) : withAlpha(accent, 0x55));
+        strokePaint.setStrokeWidth(1.1f);
+        c.drawRoundRect(rect, 11f, 11f, strokePaint);
+
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(9.5f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("translator_pro.py", 52f, 70f, boldPaint);
+        textPaint.setColor(pal.textSecondary);
+        textPaint.setTextSize(7.6f);
+        c.drawText("Автоперевод сообщений в 1 тап", 52f, 84f, textPaint);
+
+        drawBadgePill(c, 52f, 92f, 94f, 16f,
+                withAlpha(installed ? pal.semanticEmerald : accent, 0x28),
+                withAlpha(installed ? pal.semanticEmerald : accent, 0x66),
+                installed ? "✓ Установлен" : "↓ Установить",
+                installed ? pal.semanticEmerald : accent, 7.6f);
+
+        drawBadgePill(c, 48f, 132f, 224f, 22f, pal.cardSurface, pal.borderSubtle,
+                "Офлайн-набор доступен даже без сети", pal.textSecondary, 7.5f);
+
+        if (t >= 0.18f && t <= 0.58f) {
+            drawFingerTap(c, 98f, 100f, t < 0.34f ? 1f : 0f, clamp01((t - 0.24f) / 0.28f), accent);
+        }
+    }
+
+    private void drawPluginsInstall(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Установка .py плагина", accent, "+ ДОБАВИТЬ");
+
+        int hi = Math.min(2, (int) (t * 3f));
+        String[] paths = {"✎ Написать код вручную", "🔗 Установить по ссылке (.py)", "📁 Выбрать .py / .plugin файл"};
+        for (int i = 0; i < 3; i++) {
+            float py = 54f + i * 36f;
+            boolean sel = i == hi;
+            fillPaint.setColor(sel ? withAlpha(accent, pal.dark ? 0x2C : 0x16) : pal.cardSurface);
+            rect.set(42f, py, STAGE_W - 42f, py + 28f);
+            c.drawRoundRect(rect, 9f, 9f, fillPaint);
+            strokePaint.setColor(sel ? withAlpha(accent, 0x77) : pal.borderSubtle);
+            strokePaint.setStrokeWidth(1.1f);
+            c.drawRoundRect(rect, 9f, 9f, strokePaint);
+
+            boldPaint.setColor(sel ? accent : pal.textPrimary);
+            boldPaint.setTextSize(8.6f);
+            boldPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText(paths[i], 54f, py + 17f, boldPaint);
+        }
+        drawFingerTap(c, 224f, 68f + hi * 36f, 0.7f, (t * 3f) % 1f, accent);
+    }
+
+    private void drawPluginsManage(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Управление плагинами", accent, "ДОЛГ. ТАП");
+
+        drawToggleRow(c, pal, 52f, "my_helper.py (.cmd)", "Удерживайте для меню действий", 1f, accent);
+
+        float sheetT = smoothstep(0.34f, 0.56f, t);
+        if (sheetT > 0.02f) {
+            float sy = lerp(164f, 98f, sheetT);
+            fillPaint.setColor(pal.cardElevated);
+            rect.set(52f, sy, STAGE_W - 52f, sy + 68f);
+            c.drawRoundRect(rect, 11f, 11f, fillPaint);
+            strokePaint.setColor(withAlpha(accent, 0x66));
+            strokePaint.setStrokeWidth(1.1f);
+            c.drawRoundRect(rect, 11f, 11f, strokePaint);
+
+            boldPaint.setColor(pal.textPrimary);
+            boldPaint.setTextSize(8.2f);
+            boldPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText("⚙ Настройки плагина", 66f, sy + 19f, boldPaint);
+            c.drawText("✎ Редактировать код", 66f, sy + 38f, boldPaint);
+            boldPaint.setColor(pal.semanticCrimson);
+            c.drawText("✕ Удалить плагин", 66f, sy + 57f, boldPaint);
+        }
+
+        if (t < 0.52f) {
+            drawHoldRing(c, 130f, 67f, clamp01(t / 0.36f), accent);
+            drawFingerTap(c, 130f, 67f, 1f, 0f, accent);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Math & Color Helpers
+    // -------------------------------------------------------------------------
+
+    private static float clamp01(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
+    }
+
+    private static float lerp(float a, float b, float t) {
+        return a + (b - a) * clamp01(t);
+    }
+
+    private static float smoothstep(float edge0, float edge1, float x) {
+        float t = clamp01((x - edge0) / Math.max(0.0001f, edge1 - edge0));
+        return t * t * (3f - 2f * t);
+    }
+
+    private static float easeOutBack(float t) {
+        float x = clamp01(t) - 1f;
+        float s = 1.70158f;
+        return 1f + (s + 1f) * x * x * x + s * x * x;
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        int a = Math.max(0, Math.min(255, alpha));
+        return (color & 0x00FFFFFF) | (a << 24);
+    }
+
+    private static int lerpColor(int a, int b, float t) {
+        float k = clamp01(t);
+        int aa = Math.round(Color.alpha(a) + (Color.alpha(b) - Color.alpha(a)) * k);
+        int rr = Math.round(Color.red(a) + (Color.red(b) - Color.red(a)) * k);
+        int gg = Math.round(Color.green(a) + (Color.green(b) - Color.green(a)) * k);
+        int bb = Math.round(Color.blue(a) + (Color.blue(b) - Color.blue(a)) * k);
+        return Color.argb(aa, rr, gg, bb);
+    }
+}

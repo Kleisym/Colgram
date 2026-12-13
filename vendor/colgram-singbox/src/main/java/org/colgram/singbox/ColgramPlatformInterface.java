@@ -338,6 +338,26 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                         initialActive, initCaps, manager.getLinkProperties(initialActive)));
             }
         }
+        // When VPN is already active/reloading, getActiveNetwork() returns the TUN itself (lacking NOT_VPN).
+        // Seed trackedNetworks from all physical NOT_VPN+INTERNET networks so libbox immediately knows the
+        // real underlying interface instead of waiting or falling into LOST_DEBOUNCE_MS empty state.
+        if (trackedNetworks.isEmpty()) {
+            try {
+                Network[] all = manager.getAllNetworks();
+                if (all != null) {
+                    for (Network net : all) {
+                        if (net == null) continue;
+                        NetworkCapabilities caps = manager.getNetworkCapabilities(net);
+                        if (caps != null
+                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            trackedNetworks.put(net, new TrackedNetwork(
+                                    net, caps, manager.getLinkProperties(net)));
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
         final ConnectivityManager.NetworkCallback activeCb = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {

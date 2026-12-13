@@ -137,6 +137,15 @@ public class ColgramDpiBypass {
             createBoundedDaemonPool(MAX_WORKER_POOL_THREADS, 90L, "colgram-dpi-worker-",
                     android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
 
+    private static final int MAX_OVERFLOW_WORKER_THREADS = 160;
+    private static final ExecutorService overflowWorkerPool =
+            createBoundedDaemonPool(MAX_OVERFLOW_WORKER_THREADS, 45L, "colgram-dpi-worker-burst-",
+                    android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
+
+    static int overflowWorkerPoolCapacityForTest() {
+        return MAX_OVERFLOW_WORKER_THREADS;
+    }
+
     private static final int MAX_SYSTEM_WIDE_WORKER_THREADS = 512;
     private static final ExecutorService systemWideWorkerPool =
             createBoundedDaemonPool(MAX_SYSTEM_WIDE_WORKER_THREADS, 60L, "colgram-sysvpn-worker-",
@@ -157,13 +166,22 @@ public class ColgramDpiBypass {
     }
 
     static boolean executeWorker(Runnable task) {
-        return submitToPool(workerPool, task, "worker");
+        if (task == null) return false;
+        try {
+            workerPool.execute(task);
+            return true;
+        } catch (Throwable rejected) {
+            // Primary pool full (e.g. burst of channel audio + main DC WSS streams):
+            // reap stale sessions and spill into bounded burst pool so live sessions post-05 00 OK never die.
+            reapStaleSessions(45_000L, 0L);
+            return submitToPool(overflowWorkerPool, task, "worker-burst");
+        }
     }
 
     static boolean executeWorker(Runnable task, boolean systemWide) {
         return systemWide
                 ? submitToPool(systemWideWorkerPool, task, "syswide-worker")
-                : submitToPool(workerPool, task, "worker");
+                : executeWorker(task);
     }
 
     private static final int MAX_HANDSHAKE_POOL_THREADS = 48;
@@ -650,16 +668,22 @@ public class ColgramDpiBypass {
         return sock != null && ColgramNativeDesync.isSocketTcpStalled(sock);
     }
 
+    static final long MEDIA_DC_STALLED_REAP_QUIET_RX_MS = 8_000L;
+
     /**
      * Unified TCP stall predicate shared across all stall/stale session checks and live Main-DC
      * probes: suppresses transient stall hints on established Main-DC sessions with fresh RX
-     * (< MAIN_DC_STALLED_REAP_QUIET_RX_MS) so brief LTE packet loss never tears down live chats.
+     * (< MAIN_DC_STALLED_REAP_QUIET_RX_MS) and active media/system-wide streams with recent RX
+     * (< MEDIA_DC_STALLED_REAP_QUIET_RX_MS) so brief LTE packet loss never tears down live chats
+     * or channel audio mid-stream.
      */
     static boolean isSessionEffectivelyStalled(ActiveSession s, long nowMs) {
         if (s == null || !isSessionUpstreamTcpStalled(s)) return false;
-        if (s.mainDc && s.hasReceivedUpstreamRx
-                && (nowMs - s.lastRxAtMs) < MAIN_DC_STALLED_REAP_QUIET_RX_MS) {
-            return false;
+        if (s.hasReceivedUpstreamRx) {
+            long graceMs = s.mainDc ? MAIN_DC_STALLED_REAP_QUIET_RX_MS : MEDIA_DC_STALLED_REAP_QUIET_RX_MS;
+            if ((nowMs - s.lastRxAtMs) < graceMs) {
+                return false;
+            }
         }
         return true;
     }
@@ -1036,7 +1060,7 @@ public class ColgramDpiBypass {
         for (ActiveSession s : SYSTEM_WIDE_SESSIONS) {
             if (s == null) continue;
             boolean deadClient = s.client == null || s.client.isClosed();
-            boolean tcpStalled = !deadClient && isSessionUpstreamTcpStalled(s);
+            boolean tcpStalled = !deadClient && isSessionEffectivelyStalled(s, nowMs);
             boolean pendingStall = !deadClient && !s.writingUpstream
                     && s.pendingReplySinceMs > 0L
                     && (nowMs - s.pendingReplySinceMs) >= 45_000L
@@ -2328,6 +2352,19 @@ public class ColgramDpiBypass {
         lastTunCheckAt = 0L;
     }
 
+    public static boolean hasActiveSystemDpiListener() {
+        CallListener l = activeSystemDpiListener;
+        return l != null && !l.closed && l.listener != null && !l.listener.isClosed();
+    }
+
+    public static void closeActiveSystemDpiListener() {
+        CallListener l = activeSystemDpiListener;
+        activeSystemDpiListener = null;
+        if (l != null) {
+            try { l.close(); } catch (Throwable ignored) {}
+        }
+    }
+
     public static void invalidateOverlayVpnCache() {
         lastTunCheckAt = 0L;
     }
@@ -2486,8 +2523,21 @@ public class ColgramDpiBypass {
                     }
                 }
             } finally {
+                boolean unexpectedExit = systemWide && !closed;
+                android.net.VpnService ownerVpn = vpn;
                 close();
+                if (unexpectedExit && ownerVpn != null) {
+                    notifySystemDpiVpnListenerDied(ownerVpn);
+                }
             }
+        }
+
+        private static void notifySystemDpiVpnListenerDied(android.net.VpnService ownerVpn) {
+            try {
+                Class.forName("org.colgram.singbox.ColgramVpnService")
+                        .getMethod("notifySystemDpiListenerClosed", android.net.VpnService.class)
+                        .invoke(null, ownerVpn);
+            } catch (Throwable ignored) {}
         }
 
         boolean track(Socket socket) {
@@ -2967,7 +3017,9 @@ public class ColgramDpiBypass {
             boolean viaL3Relay = false;
             boolean wsViaL3Relay = false;
             boolean triedL3Race = false;
-            android.net.VpnService activeProtVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
+            // Self-excluded Colgram sockets (call == null) bypass colgram0 natively by UID;
+            // only CallListener sockets (call != null) require explicit VpnService.protect().
+            android.net.VpnService activeProtVpn = (call != null) ? call.vpn : null;
             ColgramDohResolver.SocketProtector l3Protector = activeProtVpn != null ? activeProtVpn::protect : null;
             boolean isTelegramTarget = !proxyHop && ((normSignedDc > 0) || isTelegramDcIp(destHost));
             boolean sysWideCall = (call != null && call.systemWide);
@@ -3102,19 +3154,19 @@ public class ColgramDpiBypass {
                 if (call != null && !unifiedTelegram) {
                     targetSocket = call.connect(destHost, destPort);
                 } else {
-                    boolean wantProtPrewarm = activeSystemDpiVpn != null || sysWideCall;
+                    boolean wantProtPrewarm = sysWideCall;
                     boolean selfExcluded = (call == null);
                     boolean hasPrewarm = wsCapableDest && !overlayActive && !strictL3ActiveWithRelays
                             && normSignedDc > 0
                             && (skipRawForWs || dcRawReplied.get(dcBucket) == 0)
                             && ColgramTelegramWsBridge.hasPrewarmed(
-                                    normSignedDc, isMedia, wantProtPrewarm, selfExcluded);
+                                    normSignedDc, isMedia, wantProtPrewarm, selfExcluded || sysWideCall);
                     if (hasPrewarm) {
-                        android.net.VpnService dialVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
+                        android.net.VpnService dialVpn = (call != null) ? call.vpn : null;
                         coldWsAlreadyTried = true;
                         wsSession = (dialVpn != null)
                                 ? ColgramTelegramWsBridge.dialProtected(
-                                        destHost, destPort, dialVpn::protect, dialVpn::protect, isMedia, selfExcluded)
+                                        destHost, destPort, dialVpn::protect, dialVpn::protect, isMedia, selfExcluded || sysWideCall)
                                 : ColgramTelegramWsBridge.dial(destHost, destPort, isMedia);
                         if (wsSession != null && startEpoch == currentNetworkEpoch()) {
                             onDirectLayer1Success();
@@ -3166,10 +3218,10 @@ public class ColgramDpiBypass {
             if ((call == null || unifiedTelegram) && !proxyHop && !coldWsAlreadyTried && !strictL3ShortCircuited
                     && targetSocket == null && wsSession == null && wsCapableDest
                     && !(triedL3Race && strictL3ActiveWithRelays && !activeL3RelayLabel.isEmpty())) {
-                android.net.VpnService dialVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
+                android.net.VpnService dialVpn = (call != null) ? call.vpn : null;
                 wsSession = (dialVpn != null)
                         ? ColgramTelegramWsBridge.dialProtected(
-                                destHost, destPort, dialVpn::protect, dialVpn::protect, isMedia, call == null)
+                                destHost, destPort, dialVpn::protect, dialVpn::protect, isMedia, call == null || sysWideCall)
                         : ColgramTelegramWsBridge.dial(destHost, destPort, isMedia);
                 if (wsSession != null && startEpoch == currentNetworkEpoch()) {
                     onDirectLayer1Success();
@@ -3333,6 +3385,7 @@ public class ColgramDpiBypass {
                         + destHost + ":" + destPort);
                 out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
                 out.flush();
+                call.untrackUpstream(targetSocket);
                 closeQuietly(targetSocket);
                 targetSocket = null;
                 closeQuietly(client);
@@ -3538,10 +3591,10 @@ public class ColgramDpiBypass {
                         return;
                     }
                 }
-                android.net.VpnService dialVpn = (call != null && call.vpn != null) ? call.vpn : activeSystemDpiVpn;
+                android.net.VpnService dialVpn = (call != null && call.vpn != null) ? call.vpn : null;
                 candidateWs = (dialVpn != null)
                         ? ColgramTelegramWsBridge.dialProtected(
-                                destHost, destPort, dialVpn::protect, dialVpn::protect, isMedia, call == null)
+                                destHost, destPort, dialVpn::protect, dialVpn::protect, isMedia, call == null || (call != null && call.systemWide))
                         : ColgramTelegramWsBridge.dial(destHost, destPort, isMedia);
                 synchronized (gate) {
                     if (!decided[0] && candidateWs != null && isSessionListenerAlive(call, generation)) {
@@ -4148,7 +4201,7 @@ public class ColgramDpiBypass {
                         || (rawReplied == 0 && rawFailed >= 1 && (!overlayActive || wsWorked || cellularNetwork)));
     }
 
-    static boolean isOverlayVpnActive() {
+    public static boolean isOverlayVpnActive() {
         // Bypass DPI/WSS handling ONLY when WARP or an EXTERNAL Android VPN is active on the
         // default network (NetworkCapabilities.TRANSPORT_VPN), excluding our own whole-device
         // local DPI VPN across starting/running/stopping states. NEVER scan NetworkInterface for tun*/ppp*/wg*.
@@ -7168,7 +7221,7 @@ public class ColgramDpiBypass {
         final java.util.concurrent.CountDownLatch s2cDoneLatch = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean handedOffFallback =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
-        final android.net.VpnService retryVpn = (call != null) ? call.vpn : activeSystemDpiVpn;
+        final android.net.VpnService retryVpn = (call != null) ? call.vpn : null;
         final ColgramDohResolver.SocketProtector retryProt = retryVpn != null ? retryVpn::protect : null;
         final ColgramNativeDesync.FdProtector retryFdProt = retryVpn != null ? retryVpn::protect : null;
         final boolean initialMainDc = !ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(
@@ -7764,6 +7817,12 @@ public class ColgramDpiBypass {
      *   - Immediately unclamps {@code TCP_WINDOW_CLAMP} on the winning {@link ColgramNativeDesync.NativeSocket}
      *     so post-handshake video/media streaming runs at full 4G/Wi-Fi speed.
      */
+    static int replayWaveWidth(boolean cellular, android.content.Context ctx) {
+        boolean throttled = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
+        boolean bgCellular = cellular && ctx != null && !ColgramUiBridge.isForegroundOrLaunching();
+        return (throttled || bgCellular) ? 2 : 3;
+    }
+
     static ReplayOutcome executeParallelReplayPlan(Socket initialDest, int initialMss, int initialWclamp,
                                                    byte[] firstPayload, boolean looksTls,
                                                    int[] plan, ParallelReplayDialer dialer,
@@ -7832,12 +7891,13 @@ public class ColgramDpiBypass {
         // single-socket head-start on Wave 1 (waking lanes 1..2 immediately if lane 0 fails early)
         // so normal CDN/API hosts never open 3 parallel TCP sockets unnecessarily.
         final boolean sysWideHeadStart = (call != null && call.systemWide && !hostConfirmed);
+        final int waveWidth = replayWaveWidth(cellularNetwork, appContext);
         final long[] defaultStaggerMs = {0L, 80L, 180L};
         final long[] sysWideWave1StaggerMs = {0L, 350L, 550L};
-        for (int waveStart = startIdx; waveStart < plan.length; waveStart += 3) {
+        for (int waveStart = startIdx; waveStart < plan.length; waveStart += waveWidth) {
             long now = System.currentTimeMillis();
             if (now + 700L >= deadline) break;
-            final int waveSize = Math.min(3, plan.length - waveStart);
+            final int waveSize = Math.min(waveWidth, plan.length - waveStart);
             final long waveBudget = Math.min(waveTimeoutMs, Math.max(700L, deadline - now));
             final long[] staggerMs = (sysWideHeadStart && waveStart == startIdx)
                     ? sysWideWave1StaggerMs : defaultStaggerMs;

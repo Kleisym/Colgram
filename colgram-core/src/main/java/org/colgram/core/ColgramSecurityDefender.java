@@ -30,6 +30,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ColgramSecurityDefender {
 
     private static final String TAG = "ColgramDefender";
+    private static final String PREFS_DEFENDER = "colgram_defender_prefs";
+    private static final String KEY_LAST_AUTO_AUDIT_MS = "last_auto_audit_ms";
+    static final long STARTUP_AUDIT_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
     private static final int MAX_FEED_EVENTS = 64;
     private static final long SQLITE_WAL_BLOAT_BYTES = 16L * 1024L * 1024L;
     private static final long OTA_PART_STALE_MS = 2L * 60L * 60L * 1000L;
@@ -102,11 +105,32 @@ public final class ColgramSecurityDefender {
         return !isBackgroundDefenderTrigger(trigger);
     }
 
-    /** Runs initial startup protection audit safely off the critical UI startup path (+20s). */
+    static boolean shouldSkipStartupAutoHeal(long lastAuditMs, long nowMs) {
+        return lastAuditMs > 0L && nowMs >= lastAuditMs
+                && (nowMs - lastAuditMs) < STARTUP_AUDIT_COOLDOWN_MS;
+    }
+
+    /** Runs initial startup protection audit safely off the critical UI startup path (+20s), rate-limited to once per 24h. */
     public static void runStartupAutoHeal(final Context context) {
         if (context == null) return;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        ColgramOptimizer.scheduleAfterStartup(() -> runFullAuditAndHeal(app, "auto-startup"));
+        try {
+            long lastAuditMs = app.getSharedPreferences(PREFS_DEFENDER, Context.MODE_PRIVATE)
+                    .getLong(KEY_LAST_AUTO_AUDIT_MS, 0L);
+            if (shouldSkipStartupAutoHeal(lastAuditMs, System.currentTimeMillis())) {
+                return;
+            }
+        } catch (Throwable ignored) {}
+        ColgramOptimizer.scheduleAfterStartup(() -> {
+            try {
+                long lastAuditMs = app.getSharedPreferences(PREFS_DEFENDER, Context.MODE_PRIVATE)
+                        .getLong(KEY_LAST_AUTO_AUDIT_MS, 0L);
+                if (shouldSkipStartupAutoHeal(lastAuditMs, System.currentTimeMillis())) {
+                    return;
+                }
+            } catch (Throwable ignored) {}
+            runFullAuditAndHeal(app, "auto-startup");
+        });
     }
 
     /** Returns the most recent completed audit report (or null if none has run yet). */
@@ -820,6 +844,14 @@ public final class ColgramSecurityDefender {
 
         long now = System.currentTimeMillis();
         ColgramConfig.setDefenderLastScanMs(now);
+        if (app != null && (trigger == null || !trigger.startsWith("toggle-"))) {
+            try {
+                app.getSharedPreferences(PREFS_DEFENDER, Context.MODE_PRIVATE)
+                        .edit()
+                        .putLong(KEY_LAST_AUTO_AUDIT_MS, now)
+                        .apply();
+            } catch (Throwable ignored) {}
+        }
         if (autoFixed > 0) {
             ColgramConfig.addDefenderFixedCount(autoFixed);
         }

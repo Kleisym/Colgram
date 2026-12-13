@@ -68,11 +68,17 @@ public final class ColgramCg29FixesTest {
             mediaSess.onUpstreamRx(10_000L);
 
             boolean[] reapedMain = {false};
+            // CG34 added MEDIA_DC_STALLED_REAP_QUIET_RX_MS (8s) so active media/audio streams
+            // survive transient 5s LTE packet loss and reap once quiet >= 8s.
             int reapedAt15s = ColgramDpiBypass.reapStalledTcpSessionsAt(15_000L, reapedMain);
-            check(reapedAt15s == 1, "Only stalled media session should reap at 5s RX age, got " + reapedAt15s);
-            check(mediaClosed[0], "Stalled media socket must close immediately");
+            check(reapedAt15s == 0 && !mediaClosed[0] && !mainClosed[0] && !reapedMain[0],
+                    "Media (<8s) and Main DC (<20s) with fresh RX must NOT reap at 5s RX age, got " + reapedAt15s);
+
+            int reapedAt19s = ColgramDpiBypass.reapStalledTcpSessionsAt(19_000L, reapedMain);
+            check(reapedAt19s == 1, "Only stalled media session should reap at 9s RX age, got " + reapedAt19s);
+            check(mediaClosed[0], "Stalled media socket must close once quiet >= 8s");
             check(!mainClosed[0] && !reapedMain[0],
-                    "Healthy Main DC with recent RX (<15s) must NOT be killed on transient TCP stall hint");
+                    "Healthy Main DC with recent RX (<20s) must NOT be killed on transient TCP stall hint");
 
             // CG30 raised MAIN_DC_STALLED_REAP_QUIET_RX_MS to 20s: at 16s quiet (26s) Main DC stays alive,
             // and once Main DC has gone quiet >= 20s (31s) AND kernel reports TCP stall, reap it cleanly.

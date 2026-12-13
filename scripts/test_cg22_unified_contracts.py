@@ -60,7 +60,8 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
             self.assertIn(sym, pm, f"ColgramProxyManager.java missing CG22 Pillar 2 token: {sym}")
 
         tun = _read(CORE / "ColgramCallSocksTunnel.java")
-        self.assertIn('"stopping".equals(systemDpiStatus(app))', tun)
+        self.assertIn("boolean ownSystemDpi = isSystemDpiActiveOrStopping(app);", tun)
+        self.assertIn('"starting".equals(st) || "running".equals(st) || "stopping".equals(st)', tun)
         self.assertIn("ColgramProxyManager.invalidateSystemVpnCache();", tun)
 
         vpn = _read(VENDOR / "ColgramVpnService.java")
@@ -98,7 +99,7 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
             "private void toggleSystemDpiFromSettings()",
             "ColgramDpiBypass.unifiedUserStatus(",
             "!org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(ctx)",
-            "isSystemDpiStartingOrRunning(context)",
+            "isSystemDpiActiveOrStopping(context)",
         ):
             self.assertIn(sym, settings, f"ColgramSettingsActivity.java missing CG22 token: {sym}")
 

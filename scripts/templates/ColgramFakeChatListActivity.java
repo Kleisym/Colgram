@@ -83,6 +83,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
     private static final int MENU_SEARCH = 1;
     private static final int MENU_ADD = 2;
+    private static final int MENU_GUIDE = 3;
     private static final int SUB_PICK_USER = 10;
     private static final int SUB_CREATE_CUSTOM = 11;
     private static final int SUB_IMPORT_JSON = 12;
@@ -222,7 +223,11 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 });
         searchItem.setSearchFieldHint("Поиск фейк-чатов...");
 
+        ActionBarMenuItem guideItem = menu.addItem(MENU_GUIDE, R.drawable.msg_info);
+        guideItem.setContentDescription("Гайд по фейк-чатам");
+
         ActionBarMenuItem addItem = menu.addItem(MENU_ADD, R.drawable.msg_add);
+        addItem.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_fakechat_create");
         addItem.setContentDescription("Новый фейк-чат");
         addItem.addSubItem(SUB_PICK_USER, R.drawable.msg_contacts, "Перенести из чата / группы / канала");
         addItem.addSubItem(SUB_CREATE_CUSTOM, R.drawable.msg_contact_add, "Создать своего собеседника");
@@ -234,6 +239,8 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             public void onItemClick(int id) {
                 if (id == -1) {
                     finishFragment();
+                } else if (id == MENU_GUIDE) {
+                    ColgramGuideSheet.showGuide(ColgramFakeChatListActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT);
                 } else if (id == SUB_PICK_USER) {
                     openTelegramUserPicker();
                 } else if (id == SUB_CREATE_CUSTOM) {
@@ -1638,6 +1645,8 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 case TYPE_CHECK: {
                     TextCheckCell tc = (TextCheckCell) holder.itemView;
                     tc.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
+                    tc.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY,
+                            row.id == CHK_STEALTH_MODE ? "guide_fakechat_stealth" : null);
                     if (!TextUtils.isEmpty(row.value)) {
                         tc.setTextAndValueAndCheck(row.title, row.value, row.checked, true, divider);
                     } else {
@@ -1648,13 +1657,18 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 case TYPE_ACTION: {
                     TextSettingsCell ts = (TextSettingsCell) holder.itemView;
                     ts.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
+                    ts.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY,
+                            row.id == ACT_PICK_TELEGRAM_USER ? "guide_fakechat_create" : null);
                     ColgramMenuChrome.applySettingIcon(ts, row.iconRes, row.iconColor);
                     ts.setTextAndValue(row.title, row.value == null ? "" : row.value, divider);
                     break;
                 }
                 case TYPE_THREAD: {
                     if (row.thread != null) {
-                        ((FakeThreadCell) holder.itemView).bind(row.thread, divider);
+                        FakeThreadCell ftc = (FakeThreadCell) holder.itemView;
+                        ftc.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY,
+                                (position > 0 && rows.get(position - 1).type != TYPE_THREAD) ? "guide_fakechat_list" : null);
+                        ftc.bind(row.thread, divider);
                     }
                     break;
                 }

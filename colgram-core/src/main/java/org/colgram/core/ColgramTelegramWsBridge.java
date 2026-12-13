@@ -1100,7 +1100,7 @@ public final class ColgramTelegramWsBridge {
         int norm = Obfuscated2FrameSplitter.normalizeDcId(dcId);
         if (norm < 1 || norm > 5) return false;
         boolean wantProtected = ColgramDpiBypass.activeSystemDpiVpn() != null;
-        return PREWARMED_POOL.hasUsable(norm, media, wantProtected, System.currentTimeMillis());
+        return PREWARMED_POOL.hasUsable(norm, media, wantProtected, wantProtected, System.currentTimeMillis());
     }
 
     static boolean hasPrewarmed(int dcId, boolean media, boolean wantProtected) {
@@ -1117,7 +1117,7 @@ public final class ColgramTelegramWsBridge {
 
     public static WsSession takePrewarmed(int normDc, boolean media) {
         boolean wantProtected = ColgramDpiBypass.activeSystemDpiVpn() != null;
-        return takePrewarmed(normDc, media, wantProtected);
+        return takePrewarmed(normDc, media, wantProtected, wantProtected);
     }
 
     static WsSession takePrewarmed(int normDc, boolean media, boolean wantProtected) {
@@ -1175,8 +1175,9 @@ public final class ColgramTelegramWsBridge {
         }
         final int bucket = bucketFor(normDc, media);
         if (System.currentTimeMillis() < cooldownUntilByDc.get(bucket)) return;
-        final android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
-        final boolean wantProtected = sysVpn != null;
+        // PREWARM_POOL runs inside Colgram's own self-excluded UID, so sockets bypass colgram0
+        // natively without redundant VpnService.protect() IPC or EPERM during TUN bringup.
+        final boolean wantProtected = false;
         final long now = System.currentTimeMillis();
         PREWARMED_POOL.evictExpired(now);
         final int capForBucket = effectivePrewarmCapFor(normDc, media);
@@ -1187,8 +1188,8 @@ public final class ColgramTelegramWsBridge {
         if (deficit <= 0) return;
 
         final long gen = PREWARMED_POOL.currentGeneration();
-        final ColgramDohResolver.SocketProtector protector = sysVpn != null ? sysVpn::protect : null;
-        final ColgramNativeDesync.FdProtector fdProtector = sysVpn != null ? sysVpn::protect : null;
+        final ColgramDohResolver.SocketProtector protector = null;
+        final ColgramNativeDesync.FdProtector fdProtector = null;
         for (int i = 0; i < deficit; i++) {
             if (PREWARMED_POOL.inFlight.incrementAndGet(bucket) > capForBucket) {
                 PREWARMED_POOL.inFlight.decrementAndGet(bucket);
@@ -1618,13 +1619,16 @@ public final class ColgramTelegramWsBridge {
                     deprioritizedUntil.put(tcp.endpoint.key(), System.currentTimeMillis() + ttlMs);
                 }
             }
-            if (System.currentTimeMillis() + 600L >= deadlineMs) {
+            if (!media && System.currentTimeMillis() + 300L >= deadlineMs) {
                 int streak = dc135DeadStreak.incrementAndGet(bucket);
-                if (streak >= 2) {
-                    long backoff = Math.min(DC135_MAX_BACKOFF_MS, DC135_DEAD_COOLDOWN_MS << Math.min(2, Math.max(0, streak - 2)));
+                if (streak >= 3) {
+                    long backoff = Math.min(DC135_MAX_BACKOFF_MS, DC135_DEAD_COOLDOWN_MS << Math.min(2, Math.max(0, streak - 3)));
                     dc135DeadUntil.set(bucket, System.currentTimeMillis() + backoff);
                 }
                 return null;
+            }
+            if (media) {
+                deadlineMs = Math.max(deadlineMs, System.currentTimeMillis() + (cellularNetwork ? 2400L : 1800L));
             }
         }
 
@@ -1638,8 +1642,8 @@ public final class ColgramTelegramWsBridge {
             List<EdgeEndpoint> fastCands = candidateEndpointsFor(normDc, media);
             if (fastCands.isEmpty()) {
                 int streak = dc135DeadStreak.incrementAndGet(bucket);
-                if (streak >= 2) {
-                    long backoff = Math.min(DC135_MAX_BACKOFF_MS, DC135_DEAD_COOLDOWN_MS << Math.min(2, Math.max(0, streak - 2)));
+                if (streak >= 3) {
+                    long backoff = Math.min(DC135_MAX_BACKOFF_MS, DC135_DEAD_COOLDOWN_MS << Math.min(2, Math.max(0, streak - 3)));
                     dc135DeadUntil.set(bucket, now + backoff);
                 }
                 return null;
@@ -1647,8 +1651,8 @@ public final class ColgramTelegramWsBridge {
             List<EdgeEndpoint> topCands = fastCands.subList(0, Math.min(4, fastCands.size()));
             int[] dc135Modes = buildSecondaryDcRaceModes(preferredFragMode, canNative);
             long[] dc135DelaysMs = buildSecondaryDcRaceDelaysMs(dc135Modes.length);
-            long remDc135 = Math.max(700L, deadlineMs - now);
-            long dc135Budget = Math.min(cellularNetwork ? 2200L : 1700L, remDc135);
+            long remDc135 = Math.max(media ? 1500L : 900L, deadlineMs - now);
+            long dc135Budget = Math.min(cellularNetwork ? 3200L : 2600L, remDc135);
             WsSession dc135Winner = raceHandshakeModes(
                     topCands, normDc, media, dc135Modes, dc135DelaysMs,
                     protector, fdProtector, dc135Budget, forPrewarm, softProtectFallback);
@@ -1658,8 +1662,8 @@ public final class ColgramTelegramWsBridge {
                 return dc135Winner;
             }
             int streak = dc135DeadStreak.incrementAndGet(bucket);
-            if (streak >= 2) {
-                long backoff = Math.min(DC135_MAX_BACKOFF_MS, DC135_DEAD_COOLDOWN_MS << Math.min(2, Math.max(0, streak - 2)));
+            if (streak >= 3) {
+                long backoff = Math.min(DC135_MAX_BACKOFF_MS, DC135_DEAD_COOLDOWN_MS << Math.min(2, Math.max(0, streak - 3)));
                 dc135DeadUntil.set(bucket, System.currentTimeMillis() + backoff);
             }
             return null;
@@ -2382,7 +2386,12 @@ public final class ColgramTelegramWsBridge {
                 int existingRawDc = (short) (((data[60] ^ ks[60]) & 0xff)
                         | (((data[61] ^ ks[61]) & 0xff) << 8));
                 int effectiveRawDc = existingRawDc;
-                if ((forcePatchDc && normalizeDcId(dcId) > 0) || normalizeDcId(existingRawDc) <= 0) {
+                // Preserve an already-valid negative media DC id on the same DC when a prefix heuristic
+                // only inferred a positive generic DC id (prevents breaking media_only channel audio).
+                boolean preserveValidMediaSign = existingRawDc < 0 && dcId > 0
+                        && normalizeDcId(existingRawDc) == normalizeDcId(dcId);
+                if (!preserveValidMediaSign
+                        && ((forcePatchDc && normalizeDcId(dcId) > 0) || normalizeDcId(existingRawDc) <= 0)) {
                     data[60] = (byte) ((dcId & 0xff) ^ (ks[60] & 0xff));
                     data[61] = (byte) (((dcId >> 8) & 0xff) ^ (ks[61] & 0xff));
                     effectiveRawDc = (short) dcId;

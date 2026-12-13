@@ -2120,6 +2120,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             dataChanged = true;
         }""",
         "ChatMessageCell.java rebuild collapsed spam stub state and text layout cleanly",
+        superseded_marker="isMessageMarkedDeleted(currentAccount, messageObject.getDialogId(), messageObject.getId())",
     )
     _patch_eol_variants(
         eol_patch_fn,

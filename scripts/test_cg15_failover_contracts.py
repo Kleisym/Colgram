@@ -253,6 +253,7 @@ class Cg15FailoverContractsTest(unittest.TestCase):
         ap_spec.loader.exec_module(ap)
 
         sys.path.insert(0, str(SCRIPTS))
+        import cg34_net_theme_patches
         from test_bypass_bg_contracts import TRACK_A_TELEGRAM_RELS
 
         def _assert_converged(proxy_src: str) -> None:
@@ -286,10 +287,12 @@ class Cg15FailoverContractsTest(unittest.TestCase):
             ap.PATCH_MISSES.clear()
             ap.inject_bypass_boot_and_manifest_hotfixes(str(tmp_path))
             bypass_bg_patches.apply(str(tmp_path), ap.patch_file, ap._patch_file_eol)
+            cg34_net_theme_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci204 Pass 1 misses: {ap.PATCH_MISSES}")
             proxy_rel = "TMessagesProj/src/main/java/org/telegram/ui/ProxyListActivity.java"
             snap1 = _read(tmp_path / proxy_rel)
             bypass_bg_patches.apply(str(tmp_path), ap.patch_file, ap._patch_file_eol)
+            cg34_net_theme_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci204 Pass 2 misses: {ap.PATCH_MISSES}")
             snap2 = _read(tmp_path / proxy_rel)
             self.assertEqual(snap1, snap2, "ci204 Pass 2 drifted on ProxyListActivity.java")
@@ -306,6 +309,76 @@ class Cg15FailoverContractsTest(unittest.TestCase):
             proxy_path = tmp2_path / "TMessagesProj/src/main/java/org/telegram/ui/ProxyListActivity.java"
             proxy_txt = _read(proxy_path).replace("\r\n", "\n")
             # Revert ProxyListActivity back to pre-bypass_bg_patches (clean 010 + koliti) state
+            cg34_status_toggle_block = """    // COLGRAM_CG34_SYSVPN_FORCE_STOP = 1
+    private String colgramSystemDpiStatus() {
+        Context ctx = getContext();
+        String st = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(ctx);
+        if ("running".equals(st)) {
+            return "Активен для всего телефона (SNI-разрез + DoH + QUIC-блок)";
+        }
+        if ("stopping".equals(st)) {
+            return "Остановка системного обхода… · нажмите для сброса";
+        }
+        if ("starting".equals(st) || colgramSystemDpiPending) {
+            return "Запуск системного локального обхода…";
+        }
+        if (org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(ctx)) {
+            return "Туннель завис в фоне · нажмите для отключения";
+        }
+        if ("failed".equals(st)) {
+            String err = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(ctx);
+            return (err != null && !err.isEmpty())
+                    ? ("Ошибка запуска (" + err + ") · нажмите для повтора")
+                    : "Не удалось запустить · нажмите для повтора";
+        }
+        return "YouTube, Discord, браузеры и звонки • без внешнего VPN";
+    }
+
+    private void toggleSystemDpiFromProxyScreen() {
+        Context ctx = getContext();
+        if (ctx == null || getParentActivity() == null) return;
+        Context app = ctx.getApplicationContext();
+        String st = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(app);
+        if ("running".equals(st) || "starting".equals(st) || "stopping".equals(st)
+                || colgramSystemDpiPending
+                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(app)) {
+            colgramSystemDpiPending = false;
+            org.colgram.core.ColgramRouteEpoch.next();
+            warpOperations.execute(() -> {
+                org.colgram.core.ColgramCallSocksTunnel.forceStopSystemDpi(app);
+                org.colgram.core.ColgramCallSocksTunnel.awaitStopped(app, 2500L);
+                refreshWarpState();
+            });
+            refreshWarpState();
+            return;
+        }"""
+            clean_010_status_toggle_block = """    private String colgramSystemDpiStatus() {
+        Context ctx = getContext();
+        String st = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(ctx);
+        if ("running".equals(st)) {
+            return "Активен для всего телефона (SNI-разрез + DoH + QUIC-блок)";
+        }
+        if ("starting".equals(st) || colgramSystemDpiPending) {
+            return "Запуск системного локального обхода…";
+        }
+        return "YouTube, Discord, браузеры и звонки • без внешнего VPN";
+    }
+
+    private void toggleSystemDpiFromProxyScreen() {
+        Context ctx = getContext();
+        if (ctx == null || getParentActivity() == null) return;
+        Context app = ctx.getApplicationContext();
+        String st = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(app);
+        if ("running".equals(st) || "starting".equals(st) || colgramSystemDpiPending) {
+            colgramSystemDpiPending = false;
+            org.colgram.core.ColgramRouteEpoch.next();
+            warpOperations.execute(() -> {
+                org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(app);
+                refreshWarpState();
+            });
+            refreshWarpState();
+            return;
+        }"""
             failed_status_block = """        if ("failed".equals(st)) {
             String err = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(ctx);
             return (err != null && !err.isEmpty())
@@ -313,7 +386,10 @@ class Cg15FailoverContractsTest(unittest.TestCase):
                     : "Не удалось запустить · нажмите для повтора";
         }
 """
-            proxy_txt = proxy_txt.replace(failed_status_block, "", 1)
+            if cg34_status_toggle_block in proxy_txt:
+                proxy_txt = proxy_txt.replace(cg34_status_toggle_block, clean_010_status_toggle_block, 1)
+            else:
+                proxy_txt = proxy_txt.replace(failed_status_block, "", 1)
 
             patched_start_sys = """    private void startSystemDpiNow(Context app) {
         colgramSystemDpiPending = true;
@@ -408,9 +484,11 @@ class Cg15FailoverContractsTest(unittest.TestCase):
 
             ap.PATCH_MISSES.clear()
             bypass_bg_patches.apply(str(tmp2_path), ap.patch_file, ap._patch_file_eol)
+            cg34_net_theme_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010-baseline Pass 1 misses: {ap.PATCH_MISSES}")
             snap_a = _read(proxy_path)
             bypass_bg_patches.apply(str(tmp2_path), ap.patch_file, ap._patch_file_eol)
+            cg34_net_theme_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010-baseline Pass 2 misses: {ap.PATCH_MISSES}")
             snap_b = _read(proxy_path)
             self.assertEqual(snap_a, snap_b, "010-baseline Pass 2 drifted on ProxyListActivity.java")

@@ -380,6 +380,57 @@ public final class ColgramCg30FakeChatTest {
         check(ColgramFakeChatStore.parseThreadBackupJson("{}") == null, "missing thread returns null");
     }
 
+    private static void testChronologicalSortOrderAndReplyQuoteMeta() {
+        ColgramFakeChatStore.FakeMessage mLate = new ColgramFakeChatStore.FakeMessage();
+        mLate.id = 10L;
+        mLate.dateSec = 1730002000;
+        mLate.sortOrder = 1L;
+        mLate.text = "Later message";
+
+        ColgramFakeChatStore.FakeMessage mBackdated = new ColgramFakeChatStore.FakeMessage();
+        mBackdated.id = 11L;
+        mBackdated.dateSec = 1730001000;
+        mBackdated.sortOrder = 2L;
+        mBackdated.text = "Backdated earlier message";
+
+        ColgramFakeChatStore.FakeMessage mSameSec = new ColgramFakeChatStore.FakeMessage();
+        mSameSec.id = 12L;
+        mSameSec.dateSec = 1730002000;
+        mSameSec.sortOrder = 3L;
+        mSameSec.replyToMsgId = 11L;
+        mSameSec.setReplyQuoteText("earlier message");
+        mSameSec.setReplyDeletedFallbackName("Алиса");
+
+        List<ColgramFakeChatStore.FakeMessage> list = new ArrayList<>(Arrays.asList(mLate, mBackdated, mSameSec));
+        check(ColgramFakeChatStore.normalizeChronologicalSortOrders(list), "backdated list requires resequencing");
+        checkEq(11L, list.get(0).id, "backdated message sorted first");
+        checkEq(1L, list.get(0).sortOrder, "first sortOrder normalized to 1");
+        checkEq(10L, list.get(1).id, "earlier sortOrder within same second kept before tie");
+        checkEq(2L, list.get(1).sortOrder, "second sortOrder normalized to 2");
+        checkEq(12L, list.get(2).id, "third message last");
+        checkEq(3L, list.get(2).sortOrder, "third sortOrder normalized to 3");
+        check(!ColgramFakeChatStore.normalizeChronologicalSortOrders(list), "second pass is idempotent");
+
+        // Quote & deleted-target fallback metadata survive copy + JSON export/import cleanly with DB_VERSION=3
+        checkEq("earlier message", mSameSec.getReplyQuoteText(), "reply quote stored in serviceMeta");
+        checkEq("Алиса", mSameSec.getReplyDeletedFallbackName(), "deleted fallback author stored in serviceMeta");
+        ColgramFakeChatStore.FakeMessage copied = mSameSec.copy();
+        checkEq("earlier message", copied.getReplyQuoteText(), "reply quote preserved across copy()");
+        checkEq("Алиса", copied.getReplyDeletedFallbackName(), "deleted fallback preserved across copy()");
+
+        ColgramFakeChatStore.FakeThread t = new ColgramFakeChatStore.FakeThread();
+        t.id = 9L;
+        t.customName = "Group Test";
+        String json = ColgramFakeChatStore.exportThreadToJson(t, list);
+        ColgramFakeChatStore.ThreadBackupBundle restored = ColgramFakeChatStore.parseThreadBackupJson(json);
+        check(restored != null && restored.messages.size() == 3, "chronological + quote bundle parsed");
+        checkEq("earlier message", restored.messages.get(2).getReplyQuoteText(), "reply quote JSON round-trip");
+        checkEq("Алиса", restored.messages.get(2).getReplyDeletedFallbackName(), "deleted fallback JSON round-trip");
+
+        mSameSec.setReplyQuoteText("");
+        checkEq("", mSameSec.getReplyQuoteText(), "blank quote clears metadata");
+    }
+
     private static void verifyUpgradePlanOrder(String label, Set<String> startThreadCols, Set<String> startMsgCols) {
         Set<String> simThreads = new HashSet<>(startThreadCols);
         Set<String> simMsgs = new HashSet<>(startMsgCols);
@@ -470,7 +521,15 @@ public final class ColgramCg30FakeChatTest {
         check(chatSrc.contains("showFakeCallPreviewSheet("), "Local Fake Call preview sheet present");
         check(chatSrc.contains("class FakeProfileFragment extends BaseFragment"), "1:1 FakeProfileFragment present");
         check(chatSrc.contains("ChatUnreadCell"), "Native ChatUnreadCell unread divider supported");
-        check(chatSrc.contains("ItemTouchHelper"), "Swipe-to-reply gesture supported");
+        check(!chatSrc.contains("ItemTouchHelper"), "AndroidX ItemTouchHelper removed in favor of bounded FakeChatListView");
+        check(chatSrc.contains("class FakeChatListView extends RecyclerListView"), "Bounded FakeChatListView swipe-to-reply + gradient draw present");
+        check(chatSrc.contains("SpringAnimation"), "SpringAnimation snap-back present");
+        check(chatSrc.contains("cell.setSlidingOffset(0f);") && chatSrc.contains("cell.setTranslationX(0f);"), "Defensive swipe offset reset in onBindViewHolder");
+        check(chatSrc.contains("buildDeletedReplyStub("), "Deleted-target reply stub present");
+        check(chatSrc.contains("resolveReplyAuthorTitle("), "Group reply banner sender resolution present");
+        check(chatSrc.contains("BlurredBackgroundSourceRenderNode"), "Liquid glass RenderNode blur present");
+        check(chatSrc.contains("chatAdapter.setHasStableIds(true)"), "ChatAdapter enables stable IDs");
+        check(chatSrc.contains("cell.replyImageReceiver.setImage("), "Local reply photo thumbnail bound to replyImageReceiver");
         check(chatSrc.contains("RoundStatusDrawable"), "Recording video status drawable supported");
         check(chatSrc.contains("SendingFileDrawable"), "Uploading photo status drawable supported");
         check(chatSrc.contains("ChoosingStickerStatusDrawable"), "Choosing sticker status drawable supported");
@@ -510,6 +569,7 @@ public final class ColgramCg30FakeChatTest {
         testAutoReplySpecAndUnreadKind();
         testSchemaMigrationSql();
         testBackupJsonExportAndParseRoundTrip();
+        testChronologicalSortOrderAndReplyQuoteMeta();
         testCg30SourceContracts();
         System.out.println("ColgramCg30FakeChatTest PASSED (" + checks + " checks)");
     }
