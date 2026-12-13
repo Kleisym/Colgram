@@ -695,14 +695,7 @@ public final class ColgramPostButtonsSheet {
         row.addView(botStatusPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                 Gravity.CENTER_VERTICAL, 6, 0, 8, 0));
 
-        TextView closeBtn = new TextView(activity);
-        closeBtn.setText("✕");
-        closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setTextColor(pal.textSecondary);
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
-        ColgramMenuChrome.attachTactileFeedback(closeBtn, 99, pal.chipSurface, pal.borderSubtle,
-                pal.dark ? 0x28FFFFFF : 0x180F172A);
-        closeBtn.setOnClickListener(v -> dismissQuietly());
+        ImageView closeBtn = ColgramMenuChrome.makeSheetCloseButton(activity, pal, this::dismissQuietly);
         row.addView(closeBtn, LayoutHelper.createLinear(32, 32));
         return row;
     }
@@ -976,11 +969,11 @@ public final class ColgramPostButtonsSheet {
         btnValueHintView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
         editorCard.addView(btnValueHintView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
-        // Optional Custom Emoji ID + live AnimatedEmojiDrawable preview badge + ✨ picker + ✕ clear
+        // Optional Custom Emoji ID + live AnimatedEmojiDrawable preview badge + picker + clear
         btnIconInput = ColgramUiKit.makeStyledEditText(
                 activity, resourcesProvider, pal,
-                ru ? "Custom Emoji ID (или ✨)"
-                        : "Custom Emoji ID (or ✨)",
+                ru ? "Custom Emoji ID (или выбрать)"
+                        : "Custom Emoji ID (or pick)",
                 "",
                 InputType.TYPE_CLASS_NUMBER, true);
         attachCloseEmojiOnFocus(btnIconInput);
@@ -1036,11 +1029,11 @@ public final class ColgramPostButtonsSheet {
         btnIconRow.addView(btnIconPreviewView, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
         TextView btnIconPickerBtn = ColgramUiKit.makePillChip(
-                activity, "✨",
-                ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x2A : 0x18),
+                activity, ru ? "Эмодзи" : "Emoji",
+                ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x28 : 0x16),
                 pal.accentPrimary,
-                ColgramUiKit.withAlpha(pal.accentPrimary, 0x4A));
-        btnIconPickerBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+                0);
+        btnIconPickerBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
         btnIconPickerBtn.setMinHeight(dp(34));
         btnIconPickerBtn.setPadding(dp(11), dp(7), dp(11), dp(7));
         btnIconPickerBtn.setOnClickListener(v -> {
@@ -1056,8 +1049,8 @@ public final class ColgramPostButtonsSheet {
                 LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 0, 0, 0, 0));
 
         btnIconClearBtn = ColgramUiKit.makePillChip(
-                activity, "✕",
-                pal.chipSurface, pal.semanticCrimson, pal.borderSubtle);
+                activity, ru ? "Сброс" : "Clear",
+                pal.chipSurface, pal.semanticCrimson, 0);
         btnIconClearBtn.setMinHeight(dp(34));
         btnIconClearBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
         btnIconClearBtn.setVisibility(View.GONE);
@@ -1126,7 +1119,7 @@ public final class ColgramPostButtonsSheet {
         fmtBar.setOrientation(LinearLayout.HORIZONTAL);
         fmtBar.setGravity(Gravity.CENTER_VERTICAL);
 
-        fmtEmojiBtn = makeFormatPill("😀", null, 0);
+        fmtEmojiBtn = makeFormatPill(ru ? "Эмодзи" : "Emoji", null, 0);
         fmtEmojiBtn.setOnClickListener(v -> {
             if (emojiTarget == EMOJI_TARGET_POST_TEXT
                     && emojiDrawerContainer != null
@@ -1155,15 +1148,15 @@ public final class ColgramPostButtonsSheet {
         fmtMonoBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_MONO));
         fmtSpoilerBtn = makeFormatPill("||", AndroidUtilities.bold(), 0);
         fmtSpoilerBtn.setOnClickListener(v -> togglePostStyle(TextStyleSpan.FLAG_STYLE_SPOILER));
-        fmtQuoteBtn = makeFormatPill("❝", AndroidUtilities.bold(), 0);
+        fmtQuoteBtn = makeFormatPill(ru ? "Цитата" : "Quote", AndroidUtilities.bold(), 0);
         fmtQuoteBtn.setOnClickListener(v -> handleQuoteToolbarTap());
         fmtQuoteBtn.setOnLongClickListener(v -> {
             handleQuoteToolbarLongPress();
             return true;
         });
-        fmtLinkBtn = makeFormatPill("🔗", null, 0);
+        fmtLinkBtn = makeFormatPill(ru ? "Ссылка" : "Link", null, 0);
         fmtLinkBtn.setOnClickListener(v -> handleLinkToolbarTap());
-        fmtClearBtn = makeFormatPill("✕", AndroidUtilities.bold(), 0);
+        fmtClearBtn = makeFormatPill(ru ? "Сброс" : "Clear", AndroidUtilities.bold(), 0);
         fmtClearBtn.setOnClickListener(v -> handleClearFormattingTap());
 
         TextView[] fmtButtons = new TextView[]{
@@ -1342,8 +1335,8 @@ public final class ColgramPostButtonsSheet {
         mediaRow.addView(pickBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 6, 0, 0, 0));
 
         mediaClearBtn = ColgramUiKit.makePillChip(
-                activity, "✕",
-                pal.chipSurface, pal.semanticCrimson, pal.borderSubtle);
+                activity, ru ? "Убрать" : "Clear",
+                pal.chipSurface, pal.semanticCrimson, 0);
         mediaClearBtn.setOnClickListener(v -> {
             if (!ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
                 deleteStagedFileQuietly(stagedMediaFile);
@@ -1429,12 +1422,12 @@ public final class ColgramPostButtonsSheet {
     private void refreshBotSection() {
         if (ColgramPostButtonsBridge.isBotAccount(currentAccount)) {
             if (botStatusPill != null) {
-                botStatusPill.setText("🤖 MTProto");
+                botStatusPill.setText("MTProto");
                 botStatusPill.setTextColor(pal.semanticEmerald);
                 botStatusPill.setBackground(ColgramUiKit.makeRoundedBg(
                         ColgramUiKit.withAlpha(pal.semanticEmerald, pal.dark ? 0x28 : 0x16),
                         ColgramUiKit.PILL_RADIUS_DP,
-                        ColgramUiKit.withAlpha(pal.semanticEmerald, 0x4A), 1f));
+                        0, 0f));
             }
             return;
         }
@@ -1448,7 +1441,7 @@ public final class ColgramPostButtonsSheet {
             boolean hasBot = eff != null && eff.hasValidToken();
             int pillColor = hasBot ? pal.semanticEmerald : pal.semanticAmber;
             String label = hasBot
-                    ? (eff.displayHandle() + (eff.channelOverride ? " ★" : " • OK"))
+                    ? (eff.displayHandle() + (eff.channelOverride ? " • Канал" : " • OK"))
                     : (ru ? "Нет бота" : "Setup Bot");
             botStatusPill.setText(label);
             botStatusPill.setTextColor(pillColor);
@@ -1474,8 +1467,7 @@ public final class ColgramPostButtonsSheet {
                 boolean isActiveScoped = scoped != null && db.token.equals(scoped.token);
                 boolean isActiveEff = eff != null && db.token.equals(eff.token);
                 String srcSuffix = db.sourceLabel.isEmpty() ? "" : (" · " + db.sourceLabel);
-                String chipTitle = (isActiveScoped || isActiveEff ? "✓ " : "")
-                        + (ru ? "Подключить " : "Connect ")
+                String chipTitle = (isActiveScoped || isActiveEff ? (ru ? "Активен: " : "Active: ") : (ru ? "Подключить " : "Connect "))
                         + db.displayHandle()
                         + srcSuffix;
                 int fg = (isActiveScoped || isActiveEff) ? pal.semanticEmerald : pal.accentPrimary;
@@ -1533,8 +1525,8 @@ public final class ColgramPostButtonsSheet {
             final ColgramPostButtonsModel.Preset p = presets.get(i);
             TextView chip = ColgramUiKit.makePillChip(
                     activity,
-                    p.builtIn ? p.name : ("★ " + p.name),
-                    pal.chipSurface, pal.textPrimary, pal.borderSubtle);
+                    p.name,
+                    pal.chipSurface, pal.textPrimary, 0);
             chip.setPadding(dp(11), dp(6), dp(11), dp(6));
             chip.setOnClickListener(v -> {
                 grid = p.grid;
@@ -1590,8 +1582,8 @@ public final class ColgramPostButtonsSheet {
                     : 0;
             if (badCount > 0) {
                 forwardWarnText.setText(ru
-                        ? "При пересылке в ЛС/Избранном сохраняются только URL и Inline (⚠ " + badCount + ")."
-                        : "PM/Saved forwarding only keeps URL and Inline buttons (⚠ " + badCount + ").");
+                        ? "При пересылке в ЛС/Избранном сохраняются только URL и Inline (несовместимо: " + badCount + ")."
+                        : "PM/Saved forwarding only keeps URL and Inline buttons (incompatible: " + badCount + ").");
                 forwardWarnBanner.setVisibility(View.VISIBLE);
             } else {
                 forwardWarnBanner.setVisibility(View.GONE);
@@ -1635,8 +1627,8 @@ public final class ColgramPostButtonsSheet {
 
                 TextView cell = new TextView(activity);
                 String prefix = typeGlyph(btn.type);
-                String warnTag = forwardIncompatible ? "⚠ " : "";
-                String emojiTag = btn.iconCustomEmojiId != 0L ? "★ " : "";
+                String warnTag = forwardIncompatible ? "! " : "";
+                String emojiTag = btn.iconCustomEmojiId != 0L ? "[ID] " : "";
                 String label = btn.text.trim().isEmpty() ? (ru ? "Без текста" : "Untitled") : btn.text.trim();
                 cell.setText(warnTag + emojiTag + label + prefix);
                 cell.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
@@ -1648,7 +1640,7 @@ public final class ColgramPostButtonsSheet {
 
                 int fillColor = btn.style != null && btn.style.argb != 0
                         ? btn.style.argb
-                        : (pal.dark ? 0x553A4456 : 0x261E293B);
+                        : pal.chipSurface;
                 int inkColor = btn.style != null && btn.style.argb != 0
                         ? ColgramThemePolicy.contrastInkOn(fillColor)
                         : pal.textPrimary;
@@ -1658,11 +1650,11 @@ public final class ColgramPostButtonsSheet {
                 bg.setColor(fillColor);
                 bg.setCornerRadius(dp(9));
                 if (isSelected) {
-                    bg.setStroke(Math.max(2, dp(2f)), pal.dark ? 0xFFFFFFFF : 0xFF0F172A);
+                    bg.setStroke(Math.max(2, dp(2f)), pal.accentPrimary);
                 } else if (forwardIncompatible) {
                     bg.setStroke(Math.max(2, dp(1.5f)), pal.semanticAmber);
                 } else {
-                    bg.setStroke(Math.max(1, dp(0.75f)), pal.borderSubtle);
+                    bg.setStroke(1, pal.borderSubtle);
                 }
                 cell.setBackground(bg);
                 cell.setOnClickListener(v -> {
@@ -1774,10 +1766,13 @@ public final class ColgramPostButtonsSheet {
             String label = styleLabel(st);
             int fill = st.argb != 0 ? st.argb : pal.chipSurface;
             int ink = st.argb != 0 ? ColgramThemePolicy.contrastInkOn(fill) : pal.textPrimary;
-            int stroke = selected ? (pal.dark ? 0xFFFFFFFF : 0xFF0F172A) : pal.borderSubtle;
+            int stroke = selected ? pal.accentPrimary : 0;
 
             TextView chip = ColgramUiKit.makePillChip(
-                    activity, (selected ? "✓ " : "") + label, fill, ink, stroke);
+                    activity, label, fill, ink, stroke);
+            if (selected) {
+                chip.setBackground(ColgramUiKit.makeRoundedBg(fill, ColgramUiKit.PILL_RADIUS_DP, pal.accentPrimary, 1.5f));
+            }
             chip.setPadding(dp(10), dp(6), dp(10), dp(6));
             chip.setOnClickListener(v -> {
                 ColgramPostButtonsModel.ButtonSpec cur = currentSelectedButton();
@@ -1904,7 +1899,7 @@ public final class ColgramPostButtonsSheet {
     }
 
     private void addOptionChip(String label, boolean enabled, Runnable toggle) {
-        TextView chip = makeToggleChip((enabled ? "✓ " : "") + label);
+        TextView chip = makeToggleChip(label);
         styleToggleChip(chip, enabled);
         chip.setOnClickListener(v -> {
             toggle.run();
@@ -2330,12 +2325,12 @@ public final class ColgramPostButtonsSheet {
 
     private String typeGlyph(ColgramPostButtonsModel.ButtonType t) {
         switch (t) {
-            case URL: return " ↗";
-            case COPY_TEXT: return " ❐";
-            case WEB_APP: return " ⌘";
-            case CALLBACK: return " ⚡";
+            case URL: return " [URL]";
+            case COPY_TEXT: return " [Copy]";
+            case WEB_APP: return " [App]";
+            case CALLBACK: return " [CB]";
             case SWITCH_INLINE:
-            case SWITCH_INLINE_CURRENT: return " ↪";
+            case SWITCH_INLINE_CURRENT: return " [Inline]";
         }
         return "";
     }
@@ -2683,7 +2678,7 @@ public final class ColgramPostButtonsSheet {
                 && emojiDrawerContainer != null
                 && emojiDrawerContainer.getVisibility() == View.VISIBLE;
         if (fmtEmojiBtn != null) {
-            fmtEmojiBtn.setText(emojiOpenForPost ? "⌨" : "😀");
+            fmtEmojiBtn.setText(emojiOpenForPost ? (ru ? "Клавиатура" : "Keyboard") : (ru ? "Эмодзи" : "Emoji"));
             styleFormatPill(fmtEmojiBtn, emojiOpenForPost);
         }
         if (postTextInput == null) return;

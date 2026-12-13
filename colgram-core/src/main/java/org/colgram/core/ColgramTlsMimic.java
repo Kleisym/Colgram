@@ -391,6 +391,96 @@ public final class ColgramTlsMimic {
     }
 
     /**
+     * Detects Post-Quantum TLS 1.3 ClientHellos (Chrome 131+ / BoringSSL / Cronet X25519MLKEM768
+     * keyshare 0x11EC or legacy X25519Kyber768 0x6399, or oversized >= 1100B hellos that span
+     * 2 TCP segments over a 1280B mobile/TUN MTU).
+     */
+    public static boolean isPostQuantumClientHello(byte[] data, int len) {
+        if (data == null || len < 11 || !looksLikeClientHello(data)) return false;
+        int recEnd = expectedClientHelloLength(data, len);
+        if (recEnd >= 1100) return true;
+        int limit = Math.min(len, recEnd > 0 ? recEnd : len);
+        for (int i = 44; i + 1 < limit; i++) {
+            int hi = data[i] & 0xFF;
+            int lo = data[i + 1] & 0xFF;
+            // NamedGroup X25519MLKEM768 (0x11EC) or X25519Kyber768Draft00 (0x6399)
+            if ((hi == 0x11 && lo == 0xEC) || (hi == 0x63 && lo == 0x99)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * NetPulse-parity Post-Quantum ML-KEM Segment-1+2 TLS record splitter.
+     *
+     * Handles large (~1600-2100B) X25519MLKEM768 ClientHellos whose SNI may appear either early
+     * in Segment 1 OR late in Segment 2 after the 1216B ML-KEM keyshare (BoringSSL randomizes
+     * extension order!). Emits RFC 8446-valid TLS records sliced across BOTH:
+     *   - an early Segment-1 cut (so TSPU cannot match a monolithic ClientHello in Segment 1)
+     *   - the exact SNI SLD midpoint (even when SNI sits past offset 1200 in Segment 2!)
+     * while keeping every emitted record comfortably below mobile 1280B TUN MTU.
+     */
+    public static byte[][] splitPostQuantumTlsRecords(byte[] data, int len) {
+        if (data == null || len < 64) return null;
+        int recEnd = expectedClientHelloLength(data, len);
+        if (recEnd < 0 || len < recEnd) return null;
+        int[] sni = findTlsSniSpan(data, recEnd);
+        if (sni == null) return null;
+        int sldMid = findSldMidpoint(data, sni[0], sni[1]);
+        if (sldMid <= 6 || sldMid >= recEnd - 1) return null;
+        int trailingLen = len - recEnd;
+
+        // Build strictly increasing cut offsets inside [6 .. recEnd-2]
+        // Always include sldMid, plus a Segment-1 MTU-safe cut (<= 900B) when the record spans > 1050B.
+        int[] rawCuts = new int[3];
+        int cutCount = 0;
+        if (sldMid > 900) {
+            // SNI is in Segment 2 (after ML-KEM keyshare): cut Segment 1 early (e.g. offset ~72)
+            // AND cut Segment 1/2 boundary (~900) AND cut SNI SLD midpoint in Segment 2!
+            rawCuts[cutCount++] = Math.min(72, sldMid - 2);
+            if (sldMid - 900 > 16) {
+                rawCuts[cutCount++] = 900;
+            }
+            rawCuts[cutCount++] = sldMid;
+        } else {
+            // SNI is in Segment 1: cut inside SNI+2, SLD midpoint, and split the ML-KEM tail (~1050)
+            int sniEarly = Math.min(sni[0] + 2, sldMid - 1);
+            if (sniEarly > 6 && sniEarly < sldMid) {
+                rawCuts[cutCount++] = sniEarly;
+            }
+            rawCuts[cutCount++] = sldMid;
+            if (recEnd - sldMid > 1050) {
+                rawCuts[cutCount++] = sldMid + 900;
+            }
+        }
+        // Filter strictly valid monotonic cuts
+        int[] cuts = new int[cutCount];
+        int valid = 0;
+        int prev = 5;
+        for (int i = 0; i < cutCount; i++) {
+            int c = rawCuts[i];
+            if (c > prev && c < recEnd - 1) {
+                cuts[valid++] = c;
+                prev = c;
+            }
+        }
+        if (valid == 0) {
+            return splitTlsRecordAtSni(data, 2);
+        }
+        byte[][] out = new byte[valid + 1][];
+        int pos = 5;
+        for (int i = 0; i < valid; i++) {
+            int c = cuts[i];
+            out[i] = buildTlsRecord(data[0], data[1], data[2], data, pos, c - pos, null, 0, 0);
+            pos = c;
+        }
+        out[valid] = buildTlsRecord(data[0], data[1], data[2], data, pos, recEnd - pos,
+                trailingLen > 0 ? data : null, recEnd, trailingLen);
+        return out;
+    }
+
+    /**
      * Splits a complete TLS ClientHello record into 2 or 3 RFC-valid 0x16 TLS records sliced
      * directly inside the SNI hostname (at the SLD midpoint, and near SNI start for 3-record mode).
      * Preserves any trailing bytes pipelined after the ClientHello record. Returns null when data

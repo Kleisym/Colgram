@@ -67,6 +67,44 @@ public final class ColgramUdpTunnel {
 
     private static volatile ServerSocket listener;
     private static volatile int boundPort = -1;
+    private static final int COPY_BUF_SIZE = 16 * 1024;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> COPY_BUF_POOL =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger COPY_BUF_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.ExecutorService TUNNEL_POOL = createTunnelPool();
+
+    private static java.util.concurrent.ExecutorService createTunnelPool() {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                0, 32, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "colgram-udp-tunnel-worker");
+                    t.setDaemon(true);
+                    t.setUncaughtExceptionHandler((th, ex) -> {});
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    private static byte[] borrowCopyBuf() {
+        byte[] b = COPY_BUF_POOL.poll();
+        if (b != null) {
+            COPY_BUF_COUNT.decrementAndGet();
+            return b;
+        }
+        return new byte[COPY_BUF_SIZE];
+    }
+
+    private static void recycleCopyBuf(byte[] b) {
+        if (b == null || b.length != COPY_BUF_SIZE) return;
+        if (COPY_BUF_COUNT.incrementAndGet() <= 16) {
+            COPY_BUF_POOL.offer(b);
+        } else {
+            COPY_BUF_COUNT.decrementAndGet();
+        }
+    }
 
     private ColgramUdpTunnel() {}
 
@@ -74,7 +112,9 @@ public final class ColgramUdpTunnel {
     public static synchronized int start() {
         if (boundPort > 0) return boundPort;
         try {
-            ServerSocket ss = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            ServerSocket ss = new ServerSocket();
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 16);
             listener = ss;
             boundPort = ss.getLocalPort();
             Thread t = new Thread(ColgramUdpTunnel::acceptLoop, "colgram-udp-tunnel");
@@ -148,9 +188,11 @@ public final class ColgramUdpTunnel {
                 if (listener == null) return;
                 continue;
             }
-            Thread t = new Thread(() -> serve(client), "colgram-udp-tunnel-conn");
-            t.setDaemon(true);
-            t.start();
+            try {
+                TUNNEL_POOL.execute(() -> serve(client));
+            } catch (Throwable rejected) {
+                try { client.close(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -252,10 +294,11 @@ public final class ColgramUdpTunnel {
             // A final handle for the reader. upstream is assigned in this method and cleared in
             // its finally block, so it is not effectively final and a lambda may not capture it.
             final DatagramSocket socket = upstream;
-            Thread back = new Thread(() -> pumpBack(socket, out, client, relay),
-                    "colgram-udp-tunnel-back");
-            back.setDaemon(true);
-            back.start();
+            try {
+                TUNNEL_POOL.execute(() -> pumpBack(socket, out, client, relay));
+            } catch (Throwable rejected) {
+                return;
+            }
 
             pumpFront(socket, in, relay);
         } catch (Throwable t) {
@@ -346,19 +389,26 @@ public final class ColgramUdpTunnel {
         java.io.InputStream uin = up.getInputStream();
         java.io.OutputStream uout = up.getOutputStream();
         java.io.OutputStream cout = client.getOutputStream();
-        Thread a = new Thread(() -> copyStream(cin, uout), "colgram-connect-out");
-        Thread b = new Thread(() -> copyStream(uin, cout), "colgram-connect-in");
-        a.setDaemon(true);
-        b.setDaemon(true);
-        a.start();
-        b.start();
-        a.join();
-        b.join();
+        java.util.concurrent.CountDownLatch backDone = new java.util.concurrent.CountDownLatch(1);
+        try {
+            TUNNEL_POOL.execute(() -> {
+                try {
+                    copyStream(uin, cout);
+                } finally {
+                    backDone.countDown();
+                }
+            });
+        } catch (Throwable rejected) {
+            backDone.countDown();
+            return;
+        }
+        copyStream(cin, uout);
+        backDone.await();
     }
 
     private static void copyStream(java.io.InputStream in, java.io.OutputStream out) {
+        byte[] buf = borrowCopyBuf();
         try {
-            byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) >= 0) {
                 if (n > 0) {
@@ -366,7 +416,10 @@ public final class ColgramUdpTunnel {
                     out.flush();
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            recycleCopyBuf(buf);
+        }
     }
 
     private static byte[] readFully(InputStream in, int n) throws IOException {

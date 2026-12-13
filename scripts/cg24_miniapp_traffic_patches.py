@@ -478,7 +478,7 @@ def _patch_download_controller(repo_path: str, eol_patch_fn=None) -> None:
         marker="public int canDownloadMediaType(MessageObject messageObject, long overrideSize) {\n        if (isColgramAutoDownloadBlocked(messageObject, overrideSize)) {\n            return 0;\n        }\n        if (messageObject.type == MessageObject.TYPE_STORY) {\n            if (!SharedConfig.isAutoplayVideo() || !canPreloadStories()) return 0;",
     )
 
-    # 5. Gate canPreloadStories() on HideStories, PowerSave, DataSaver, and Android RestrictBackgroundStatus
+    # 5. Gate canPreloadStories() on HideStories, PowerSave, DataSaver, Android RestrictBackgroundStatus, and CG35 TrafficSaver
     _patch_eol_variants(
         path,
         [
@@ -506,6 +506,11 @@ def _patch_download_controller(repo_path: str, eol_patch_fn=None) -> None:
                 }
             } catch (Throwable ignored) {}
         }
+        org.colgram.core.ColgramTrafficSaver.init(ctx);
+        if (org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(
+                true, 0L, ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI)) {
+            return true;
+        }
         return false;
     }
 
@@ -519,6 +524,159 @@ def _patch_download_controller(repo_path: str, eol_patch_fn=None) -> None:
         marker="public boolean isColgramStoryTrafficBlocked()",
     )
 
+    # 6. CG35 TrafficSaver story gate upgrade when isColgramStoryTrafficBlocked already exists
+    _patch_eol_variants(
+        path,
+        [
+            """                if (cm != null && cm.isActiveNetworkMetered()
+                        && cm.getRestrictBackgroundStatus() == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    public boolean canPreloadStories() {""",
+        ],
+        """                if (cm != null && cm.isActiveNetworkMetered()
+                        && cm.getRestrictBackgroundStatus() == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        org.colgram.core.ColgramTrafficSaver.init(ctx);
+        if (org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(
+                true, 0L, ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI)) {
+            return true;
+        }
+        return false;
+    }
+
+    public boolean canPreloadStories() {""",
+        "DownloadController.isColgramStoryTrafficBlocked wire CG35 ColgramTrafficSaver story gate",
+        eol_patch_fn=eol_patch_fn,
+        marker="org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(",
+    )
+
+    # 7. CG35 TrafficSaver auto-download policy with strict Anti-Delete Media Exemption
+    _patch_eol_variants(
+        path,
+        [
+            """        TLRPC.Document doc = messageObject.getDocument();
+        String name = doc != null ? FileLoader.getDocumentFileName(doc) : null;
+        String mime = doc != null ? doc.mime_type : null;
+        long sz = overrideSize >= 0L ? overrideSize : (doc != null ? doc.size : MessageObject.getMessageSize(messageObject.messageOwner));
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }
+
+    private boolean isColgramRawMessageBlocked(TLRPC.Message message, TLRPC.MessageMedia media) {
+        if (message == null) {
+            return true;
+        }
+        org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+        TLRPC.Document doc = media != null ? media.document : MessageObject.getDocument(message);
+        String name = doc != null ? FileLoader.getDocumentFileName(doc) : null;
+        String mime = doc != null ? doc.mime_type : null;
+        long sz = media != null ? MessageObject.getMediaSize(media) : MessageObject.getMessageSize(message);
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }""",
+        ],
+        """        TLRPC.Document doc = messageObject.getDocument();
+        String name = doc != null ? FileLoader.getDocumentFileName(doc) : null;
+        String mime = doc != null ? doc.mime_type : null;
+        long sz = overrideSize >= 0L ? overrideSize : (doc != null ? doc.size : MessageObject.getMessageSize(messageObject.messageOwner));
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        boolean colgramWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        boolean colgramFg = !ApplicationLoader.mainInterfacePaused && org.colgram.core.ColgramUiBridge.isAppInForeground();
+        long colgramDid = messageObject.getDialogId();
+        boolean colgramPmOrSmall = colgramDid > 0L
+                || (messageObject.messageOwner != null && messageObject.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+        boolean colgramTtl = messageObject.messageOwner != null
+                && (messageObject.messageOwner.ttl > 0
+                        || (messageObject.messageOwner.media != null && messageObject.messageOwner.media.ttl_seconds > 0));
+        boolean colgramAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+        int colgramKind;
+        if (messageObject.isVoice()) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+        } else if (messageObject.isRoundVideo()) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+        } else if (messageObject.isGif()) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+        } else if (messageObject.isAnimatedSticker() || messageObject.isVideoSticker()) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+        } else if (messageObject.isVideo()) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+        } else if (messageObject.isPhoto()) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+        } else {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        }
+        if (org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                colgramKind, sz, colgramWifi, colgramFg, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            return true;
+        }
+        if (org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                colgramKind, sz, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                    ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+            return org.colgram.core.ColgramFileSafetyPolicy.shouldBlockAutoDownload(
+                    name, mime, sz, colgramWifi, capBytes);
+        }
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }
+
+    private boolean isColgramRawMessageBlocked(TLRPC.Message message, TLRPC.MessageMedia media) {
+        if (message == null) {
+            return true;
+        }
+        org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+        TLRPC.Document doc = media != null ? media.document : MessageObject.getDocument(message);
+        String name = doc != null ? FileLoader.getDocumentFileName(doc) : null;
+        String mime = doc != null ? doc.mime_type : null;
+        long sz = media != null ? MessageObject.getMediaSize(media) : MessageObject.getMessageSize(message);
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        boolean colgramWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        boolean colgramFg = !ApplicationLoader.mainInterfacePaused && org.colgram.core.ColgramUiBridge.isAppInForeground();
+        boolean colgramPmOrSmall = message.peer_id instanceof TLRPC.TL_peerUser
+                || message.peer_id instanceof TLRPC.TL_peerChat;
+        TLRPC.MessageMedia effMedia = media != null ? media : message.media;
+        boolean colgramTtl = message.ttl > 0 || (effMedia != null && effMedia.ttl_seconds > 0);
+        boolean colgramAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+        int colgramKind;
+        if (MessageObject.isVoiceDocument(doc)) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+        } else if (MessageObject.isRoundVideoDocument(doc)) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+        } else if (MessageObject.isGifDocument(doc)) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+        } else if ("application/x-tgsticker".equals(mime) || "video/webm".equals(mime)) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+        } else if (MessageObject.isVideoDocument(doc)) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+        } else if (effMedia instanceof TLRPC.TL_messageMediaPhoto) {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+        } else {
+            colgramKind = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        }
+        if (org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                colgramKind, sz, colgramWifi, colgramFg, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            return true;
+        }
+        if (org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                colgramKind, sz, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                    ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+            return org.colgram.core.ColgramFileSafetyPolicy.shouldBlockAutoDownload(
+                    name, mime, sz, colgramWifi, capBytes);
+        }
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }""",
+        "DownloadController wire CG35 ColgramTrafficSaver with Anti-Delete media exemption",
+        eol_patch_fn=eol_patch_fn,
+        marker="org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(",
+    )
+
 
 def _patch_stories_controller(repo_path: str, eol_patch_fn=None) -> None:
     path = os.path.join(
@@ -526,6 +684,33 @@ def _patch_stories_controller(repo_path: str, eol_patch_fn=None) -> None:
     )
     if not os.path.isfile(path):
         return
+
+    _patch_eol_variants(
+        path,
+        [
+            """    private void preloadStory(long dialogId, TL_stories.StoryItem storyItem) {
+        if (storyItem.attachPath != null) {
+            return;
+        }
+        boolean canPreloadStories = DownloadController.getInstance(currentAccount).canPreloadStories();""",
+        ],
+        """    private void preloadStory(long dialogId, TL_stories.StoryItem storyItem) {
+        if (storyItem.attachPath != null) {
+            return;
+        }
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        boolean colgramStoryWifi = ApplicationLoader.getAutodownloadNetworkType() == org.telegram.messenger.StatsController.TYPE_WIFI;
+        boolean colgramStoryIsVideo = storyItem.media != null && MessageObject.isVideoDocument(storyItem.media.getDocument());
+        long colgramStoryBytes = (colgramStoryIsVideo && storyItem.media.getDocument() != null)
+                ? storyItem.media.getDocument().size : (512L * 1024L);
+        if (org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(colgramStoryIsVideo, colgramStoryBytes, colgramStoryWifi)) {
+            return;
+        }
+        boolean canPreloadStories = DownloadController.getInstance(currentAccount).canPreloadStories();""",
+        "StoriesController.preloadStory block and meter story preloads via ColgramTrafficSaver",
+        eol_patch_fn=eol_patch_fn,
+        marker="org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(colgramStoryIsVideo, colgramStoryBytes, colgramStoryWifi)",
+    )
 
     _patch_eol_variants(
         path,
@@ -587,6 +772,20 @@ def _patch_file_load_operation(repo_path: str, eol_patch_fn=None) -> None:
     _patch_eol_variants(
         path,
         [
+            """        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).getfileExperimentalParams;""",
+        ],
+        """        if (boost && org.colgram.core.ColgramTrafficSaver.shouldSuppressSpeedBoost(
+                isPreloadVideoOperation, colgramNetType == StatsController.TYPE_WIFI, priority <= FileLoader.PRIORITY_LOW)) {
+            boost = false;
+        }
+        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).getfileExperimentalParams;""",
+        "FileLoadOperation.updateParams suppress speed boost under ColgramTrafficSaver",
+        eol_patch_fn=eol_patch_fn,
+        marker="org.colgram.core.ColgramTrafficSaver.shouldSuppressSpeedBoost(",
+    )
+    _patch_eol_variants(
+        path,
+        [
             """        } else if (experimental && !forceSmallChunk) {
             downloadChunkSize = 1024 * 32;
             downloadChunkSizeBig = 1024 * 512;
@@ -604,6 +803,80 @@ def _patch_file_load_operation(repo_path: str, eol_patch_fn=None) -> None:
     )
 
 
+def _patch_file_loader(repo_path: str, eol_patch_fn=None) -> None:
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoader.java"
+    )
+    if not os.path.isfile(path):
+        return
+
+    norm, _eol = _read_norm(path)
+    # 1. Deduplicate redundant reconnect auto-download retries via ColgramTrafficSaver (never blocks user taps)
+    if "final boolean isAutoDownload" in norm:
+        _patch_eol_variants(
+            path,
+            [
+                """        Runnable runnable = () -> loadFileInternal(document, secureDocument, webDocument, location, imageLocation, parentObject, locationExt, locationSize, priority, null, 0, false, cacheType, isAutoDownload);
+        if (cacheType != 10 && !TextUtils.isEmpty(fileName) && !fileName.contains("" + Integer.MIN_VALUE)) {""",
+            ],
+            """        if (isAutoDownload && !TextUtils.isEmpty(fileName)) {
+            long colgramExpectedBytes = document != null ? document.size : locationSize;
+            if (org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransfer(
+                    fileName, colgramExpectedBytes, System.currentTimeMillis())) {
+                return;
+            }
+        }
+        Runnable runnable = () -> loadFileInternal(document, secureDocument, webDocument, location, imageLocation, parentObject, locationExt, locationSize, priority, null, 0, false, cacheType, isAutoDownload);
+        if (cacheType != 10 && !TextUtils.isEmpty(fileName) && !fileName.contains("" + Integer.MIN_VALUE)) {""",
+            "FileLoader.loadFile skip duplicate reconnect auto-download retries via ColgramTrafficSaver",
+            eol_patch_fn=eol_patch_fn,
+            marker="org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransfer(",
+        )
+
+    # 2. Record completed transfers & automatically pin incoming PM/small-chat/TTL Anti-Delete media
+    _patch_eol_variants(
+        path,
+        [
+            """                if (parentObject instanceof MessageObject) {
+                    MessageObject messageObject = (MessageObject) parentObject;
+                    if (document != null && messageObject.putInDownloadsStore) {
+                        getDownloadController().onDownloadComplete(messageObject);
+                    }
+                }
+
+                if (!operation.isPreloadVideoOperation()) {""",
+        ],
+        """                if (parentObject instanceof MessageObject) {
+                    MessageObject messageObject = (MessageObject) parentObject;
+                    if (document != null && messageObject.putInDownloadsStore) {
+                        getDownloadController().onDownloadComplete(messageObject);
+                    }
+                }
+
+                org.colgram.core.ColgramTrafficSaver.markTransferCompleted(fileName, System.currentTimeMillis());
+                if (finalFile != null && finalFile.isFile()
+                        && parentObject instanceof MessageObject
+                        && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {
+                    MessageObject colgramMo = (MessageObject) parentObject;
+                    long colgramDid = colgramMo.getDialogId();
+                    boolean colgramPmOrSmall = colgramDid > 0L
+                            || (colgramMo.messageOwner != null && colgramMo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+                    boolean colgramTtl = colgramMo.messageOwner != null
+                            && (colgramMo.messageOwner.ttl > 0
+                                    || (colgramMo.messageOwner.media != null && colgramMo.messageOwner.media.ttl_seconds > 0));
+                    if ((colgramPmOrSmall || colgramTtl)
+                            && finalFile.length() <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {
+                        org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(
+                                ApplicationLoader.applicationContext, colgramDid, colgramMo.getId(), finalFile);
+                    }
+                }
+                if (!operation.isPreloadVideoOperation()) {""",
+        "FileLoader.didFinishLoadingFile record transfer and pin Anti-Delete media",
+        eol_patch_fn=eol_patch_fn,
+        marker="org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(",
+    )
+
+
 def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:
     """Apply CG24 mini-app floating persistence and traffic/data-saver patches idempotently."""
     _patch_bot_web_view_sheet(repo_path, eol_patch_fn=eol_patch_fn)
@@ -612,3 +885,4 @@ def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:
     _patch_download_controller(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_stories_controller(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_file_load_operation(repo_path, eol_patch_fn=eol_patch_fn)
+    _patch_file_loader(repo_path, eol_patch_fn=eol_patch_fn)

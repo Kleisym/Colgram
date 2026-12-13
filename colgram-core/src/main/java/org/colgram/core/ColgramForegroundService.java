@@ -226,8 +226,16 @@ public class ColgramForegroundService extends Service {
     @Override
     public void onDestroy() {
         stopHeartbeat();
+        foregroundStarted = false;
         serviceRunning = false;
         if (activeInstance == this) activeInstance = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(Service.STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {}
         // Do NOT tear the pollers down here. onDestroy can fire on a config change or a
         // system-initiated restart, and killing the pollers would then lose updates until the
         // user next opened the app - the exact failure this service exists to prevent.
@@ -603,6 +611,21 @@ public class ColgramForegroundService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
+        if (!ColgramConfig.isAlwaysBackgroundEnabled() && !hasAnyBotTokens()) {
+            stopHeartbeat();
+            foregroundStarted = false;
+            serviceRunning = false;
+            if (activeInstance == this) activeInstance = null;
+            try {
+                if (Build.VERSION.SDK_INT >= 24) {
+                    stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                } else {
+                    stopForeground(true);
+                }
+            } catch (Throwable ignored) {}
+            try { stopSelf(); } catch (Throwable ignored) {}
+            return;
+        }
         if (!ColgramConfig.isAlwaysBackgroundEnabled() && ColgramDpiBypass.wasExplicitlyStopped()) return;
         try {
             ColgramBootJobService.schedule(this);

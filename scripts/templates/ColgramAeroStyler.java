@@ -108,90 +108,116 @@ public final class ColgramAeroStyler {
             int semanticEmerald, semanticAmber, semanticCyan, semanticCrimson;
 
             if (cyber) {
-                sheetBgTop = 0xFF101116; sheetBgBottom = 0xFF0A0B0F;
+                sheetBgTop = 0xFF101116; sheetBgBottom = 0xFF101116;
                 cardSurface = 0xFF161820; cardElevated = 0xFF1C1F2A;
                 inputSurface = 0xFF1B1E28; chipSurface = 0xFF212430;
-                borderSubtle = 0x26FFFFFF; borderAccent = 0x66FF3344;
+                borderSubtle = 0x1AFFFFFF; borderAccent = 0x52FF3344;
                 textPrimary = 0xFFF8FAFC; textSecondary = 0xFFA1A8B8;
-                accentPrimary = 0xFFFF3344; accentSecondary = 0xFFFF6B7A; accentSoft = 0x2AFF3344;
-                semanticEmerald = 0xFF34D399; semanticAmber = 0xFFFBBF24; semanticCyan = 0xFF38BDF8; semanticCrimson = 0xFFFF4D5E;
+                accentPrimary = 0xFFFF3344; accentSecondary = 0xFFFF6B7A; accentSoft = 0x26FF3344;
+                semanticEmerald = 0xFF34C759; semanticAmber = 0xFFFFB340; semanticCyan = 0xFF5AC8FA; semanticCrimson = 0xFFFF5A66;
             } else if (dark) {
                 int tgGray = Theme.getColor(Theme.key_windowBackgroundGray, rp);
                 int tgWhite = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
                 int tgDialog = Theme.getColor(Theme.key_dialogBackground, rp);
                 int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp);
                 int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp);
-                int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFF0B0E16;
-                int baseCard = (customSurface == 0 && (tgWhite >>> 24) >= 0xE0) ? (0xFF000000 | tgWhite) : 0xFF171C2A;
+                int tgDivider = Theme.getColor(Theme.key_divider, rp);
+                int tgAccent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+                if ((tgAccent >>> 24) < 0xE0) {
+                    tgAccent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp);
+                }
+                if ((tgAccent >>> 24) < 0xE0) {
+                    tgAccent = 0xFF52A8FF;
+                } else {
+                    tgAccent = 0xFF000000 | tgAccent;
+                }
+                int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFF14181F;
+                int baseCard = (customSurface == 0 && (tgWhite >>> 24) >= 0xE0) ? (0xFF000000 | tgWhite) : 0xFF1C242F;
                 if (customSurface == 0 && baseCard == baseBg) {
                     baseCard = blendRgb(baseBg, 0xFFFFFFFF, 0.055f);
                 }
                 int baseDialog = (customSurface == 0 && (tgDialog >>> 24) >= 0xE0) ? (0xFF000000 | tgDialog) : baseCard;
-                sheetBgTop = blendRgb(baseDialog, 0xFFFFFFFF, 0.03f);
-                sheetBgBottom = baseBg;
+                sheetBgTop = baseDialog;
+                sheetBgBottom = baseDialog;
                 cardSurface = baseCard;
-                cardElevated = blendRgb(baseCard, 0xFFFFFFFF, 0.06f);
-                inputSurface = blendRgb(baseCard, 0xFFFFFFFF, 0.05f);
-                chipSurface = blendRgb(baseCard, 0xFFFFFFFF, 0.09f);
-                borderSubtle = 0x20FFFFFF; borderAccent = 0x5CE11D48;
+                cardElevated = blendRgb(baseCard, 0xFFFFFFFF, 0.045f);
+                inputSurface = blendRgb(baseDialog, 0xFFFFFFFF, 0.06f);
+                chipSurface = blendRgb(baseCard, 0xFFFFFFFF, 0.075f);
+                borderSubtle = (tgDivider != 0) ? tgDivider : 0x16FFFFFF;
+                borderAccent = (tgAccent & 0x00FFFFFF) | 0x44000000;
                 textPrimary = (customSurface == 0 && (tgText >>> 24) >= 0xE0) ? (0xFF000000 | tgText) : 0xFFF3F6FC;
-                textSecondary = (customSurface == 0 && (tgSub >>> 24) >= 0xE0) ? (0xFF000000 | tgSub) : 0xFF9AA5BA;
-                accentPrimary = 0xFFE11D48; accentSecondary = 0xFFFB7185; accentSoft = 0x24E11D48;
-                semanticEmerald = 0xFF34D399; semanticAmber = 0xFFFBBF24; semanticCyan = 0xFF38BDF8; semanticCrimson = 0xFFFB7185;
+                textSecondary = (customSurface == 0 && (tgSub >>> 24) >= 0xE0) ? (0xFF000000 | tgSub) : 0xFF8C9AA8;
+                accentPrimary = tgAccent;
+                accentSecondary = blendRgb(tgAccent, 0xFFFFFFFF, 0.22f);
+                accentSoft = (tgAccent & 0x00FFFFFF) | 0x24000000;
+                semanticEmerald = 0xFF34C759; semanticAmber = 0xFFFFB340; semanticCyan = 0xFF5AC8FA; semanticCrimson = 0xFFFF5A66;
             } else {
                 int tgGray = Theme.getColor(Theme.key_windowBackgroundGray, rp);
                 int tgWhite = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
                 int tgDialog = Theme.getColor(Theme.key_dialogBackground, rp);
                 int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp);
                 int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp);
-                int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFFF4F6FA;
+                int tgDivider = Theme.getColor(Theme.key_divider, rp);
+                int tgAccent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+                if ((tgAccent >>> 24) < 0xE0) {
+                    tgAccent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp);
+                }
+                if ((tgAccent >>> 24) < 0xE0) {
+                    tgAccent = 0xFF2481CC;
+                } else {
+                    tgAccent = 0xFF000000 | tgAccent;
+                }
+                int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFFF0F2F5;
                 int baseCard = (customSurface == 0 && (tgWhite >>> 24) >= 0xE0) ? (0xFF000000 | tgWhite) : 0xFFFFFFFF;
                 int baseDialog = (customSurface == 0 && (tgDialog >>> 24) >= 0xE0) ? (0xFF000000 | tgDialog) : baseCard;
-                sheetBgTop = blendRgb(baseDialog, 0xFFFFFFFF, 0.45f);
-                sheetBgBottom = baseBg;
+                sheetBgTop = baseDialog;
+                sheetBgBottom = baseDialog;
                 cardSurface = baseCard;
-                cardElevated = blendRgb(baseBg, 0xFF0F172A, 0.035f);
-                inputSurface = blendRgb(baseBg, 0xFF0F172A, 0.045f);
-                chipSurface = blendRgb(baseBg, 0xFF0F172A, 0.065f);
-                borderSubtle = 0x1E0F172A; borderAccent = 0x4DE11D48;
-                textPrimary = (customSurface == 0 && (tgText >>> 24) >= 0xE0) ? (0xFF000000 | tgText) : 0xFF0F172A;
-                textSecondary = (customSurface == 0 && (tgSub >>> 24) >= 0xE0) ? (0xFF000000 | tgSub) : 0xFF526075;
-                accentPrimary = 0xFFD81B45; accentSecondary = 0xFFE11D48; accentSoft = 0x16E11D48;
-                semanticEmerald = 0xFF047857; semanticAmber = 0xFFB45309; semanticCyan = 0xFF0369A1; semanticCrimson = 0xFFBE123C;
+                cardElevated = blendRgb(baseBg, 0xFF000000, 0.025f);
+                inputSurface = blendRgb(baseBg, 0xFF000000, 0.03f);
+                chipSurface = blendRgb(baseBg, 0xFF000000, 0.045f);
+                borderSubtle = (tgDivider != 0) ? tgDivider : 0x14000000;
+                borderAccent = (tgAccent & 0x00FFFFFF) | 0x30000000;
+                textPrimary = (customSurface == 0 && (tgText >>> 24) >= 0xE0) ? (0xFF000000 | tgText) : 0xFF111820;
+                textSecondary = (customSurface == 0 && (tgSub >>> 24) >= 0xE0) ? (0xFF000000 | tgSub) : 0xFF6B7885;
+                accentPrimary = tgAccent;
+                accentSecondary = blendRgb(tgAccent, 0xFF000000, 0.10f);
+                accentSoft = (tgAccent & 0x00FFFFFF) | 0x16000000;
+                semanticEmerald = 0xFF248A3D; semanticAmber = 0xFFB25000; semanticCyan = 0xFF0071A4; semanticCrimson = 0xFFD70015;
             }
 
             if (customSurface != 0) {
                 if (dark) {
                     sheetBgBottom = customSurface;
-                    sheetBgTop = blendRgb(customSurface, 0xFFFFFFFF, 0.045f);
-                    cardSurface = blendRgb(customSurface, 0xFFFFFFFF, 0.07f);
-                    cardElevated = blendRgb(customSurface, 0xFFFFFFFF, 0.11f);
-                    inputSurface = blendRgb(customSurface, 0xFFFFFFFF, 0.09f);
-                    chipSurface = blendRgb(customSurface, 0xFFFFFFFF, 0.13f);
+                    sheetBgTop = blendRgb(customSurface, 0xFFFFFFFF, 0.035f);
+                    cardSurface = blendRgb(customSurface, 0xFFFFFFFF, 0.06f);
+                    cardElevated = blendRgb(customSurface, 0xFFFFFFFF, 0.095f);
+                    inputSurface = blendRgb(customSurface, 0xFFFFFFFF, 0.08f);
+                    chipSurface = blendRgb(customSurface, 0xFFFFFFFF, 0.11f);
                 } else {
-                    sheetBgTop = blendRgb(customSurface, 0xFFFFFFFF, 0.45f);
-                    sheetBgBottom = customSurface;
+                    sheetBgTop = 0xFFFFFFFF;
+                    sheetBgBottom = 0xFFFFFFFF;
                     cardSurface = 0xFFFFFFFF;
-                    cardElevated = blendRgb(customSurface, 0xFF0F172A, 0.04f);
-                    inputSurface = blendRgb(customSurface, 0xFF0F172A, 0.05f);
-                    chipSurface = blendRgb(customSurface, 0xFF0F172A, 0.07f);
+                    cardElevated = blendRgb(customSurface, 0xFF000000, 0.03f);
+                    inputSurface = blendRgb(customSurface, 0xFF000000, 0.04f);
+                    chipSurface = blendRgb(customSurface, 0xFF000000, 0.055f);
                 }
             }
 
             int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
             if (customAccent != 0) {
                 accentPrimary = customAccent;
-                accentSecondary = dark ? blendRgb(customAccent, 0xFFFFFFFF, 0.28f) : blendRgb(customAccent, 0xFF000000, 0.12f);
-                accentSoft = (customAccent & 0x00FFFFFF) | ((dark ? 0x2A : 0x18) << 24);
-                borderAccent = (customAccent & 0x00FFFFFF) | ((dark ? 0x68 : 0x52) << 24);
+                accentSecondary = dark ? blendRgb(customAccent, 0xFFFFFFFF, 0.24f) : blendRgb(customAccent, 0xFF000000, 0.12f);
+                accentSoft = (customAccent & 0x00FFFFFF) | ((dark ? 0x26 : 0x16) << 24);
+                borderAccent = (customAccent & 0x00FFFFFF) | ((dark ? 0x52 : 0x38) << 24);
             }
 
-            // Guarantee WCAG AA contrast across custom / mid-grey / Aero surfaces so text & semantic
-            // accents can never drop into grey-on-grey on any card, sheet, or input fill.
+            // Guarantee WCAG AA contrast across custom / mid-grey / native Telegram surfaces so text & semantic
+            // accents remain crisp on Day, Night, Dark Blue, Cyber, and custom themes.
             textPrimary = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurfaces(
-                    textPrimary, cardSurface, sheetBgBottom, 0xFFF8FAFC, 0xFF0F172A, 7.0);
+                    textPrimary, cardSurface, sheetBgBottom, 0xFFF8FAFC, 0xFF111820, 7.0);
             textSecondary = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurfaces(
-                    textSecondary, cardSurface, sheetBgBottom, 0xFFDCE4F0, 0xFF2C3542, 4.5);
+                    textSecondary, cardSurface, sheetBgBottom, 0xFFD0DAE5, 0xFF42505E, 4.5);
             accentPrimary = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
                     accentPrimary, cardSurface, 0xFF7EC8FF, 0xFF1565C0, 4.5);
             accentSecondary = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
@@ -460,9 +486,9 @@ public final class ColgramAeroStyler {
     private ColgramAeroStyler() {}
 
     /**
-     * Applies unified flagship BottomSheet chrome: removes Telegram's nested double-rounded
-     * shadow frame, applies crisp 24dp top-rounded surface + subtle hairline border, and tints
-     * the system navigation bar cleanly in Light, Dark, and Cyber themes.
+     * Applies native Telegram 12.x BottomSheet chrome: clean solid dialog surface,
+     * crisp 20dp top corners without artificial outer stroke borders, and edge-to-edge
+     * navigation bar tinting across Day, Night, Dark Blue, Cyber, and custom themes.
      */
     public static void applyFlagshipSheetChrome(BottomSheet sheet, View root, Palette p) {
         if (sheet == null || root == null || p == null) return;
@@ -474,15 +500,12 @@ public final class ColgramAeroStyler {
         try {
             sheet.fixNavigationBar(p.sheetBgBottom);
         } catch (Throwable ignored) {}
-        GradientDrawable bg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{p.sheetBgTop, p.sheetBgBottom}
-        );
-        bg.setCornerRadii(new float[]{dp(24), dp(24), dp(24), dp(24), 0, 0, 0, 0});
-        bg.setStroke(Math.max(1, dp(0.75f)), p.borderSubtle);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(p.sheetBgTop);
+        bg.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
         root.setBackground(bg);
         if (Build.VERSION.SDK_INT >= 21) {
-            root.setElevation(dp(10));
+            root.setElevation(dp(12));
         }
     }
 
@@ -539,15 +562,12 @@ public final class ColgramAeroStyler {
         }
     }
 
-    /** Styles sheet container background matching current Light / Dark / Cyber palette. */
+    /** Styles sheet container background matching active Telegram Day / Night / Cyber surface. */
     public static GradientDrawable createAeroSheetDrawable(boolean dark) {
         Palette p = Palette.resolve();
-        GradientDrawable gd = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{p.sheetBgTop, p.sheetBgBottom}
-        );
-        gd.setCornerRadii(new float[]{dp(24), dp(24), dp(24), dp(24), 0, 0, 0, 0});
-        gd.setStroke(Math.max(1, dp(0.75f)), p.borderSubtle);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(p.sheetBgTop);
+        gd.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
         return gd;
     }
 
@@ -566,7 +586,8 @@ public final class ColgramAeroStyler {
         int cardStyle = org.colgram.core.ColgramDesignConfig.getCardStyle();
         cachedRowCardStyle = cardStyle;
         int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
-        int accentRgb = (customAccent != 0 ? customAccent : (cyber ? 0xFFFF3344 : 0xFFE11D48)) & 0x00FFFFFF;
+        int baseAccent = customAccent != 0 ? customAccent : Palette.resolve().accentPrimary;
+        int accentRgb = baseAccent & 0x00FFFFFF;
         float neonMul = org.colgram.core.ColgramDesignConfig.getNeonMultiplier();
         cachedRowNeonMul = neonMul;
         cachedRowRadius = dp(cardStyle == org.colgram.core.ColgramDesignConfig.CARD_STYLE_SOFT_PILL
@@ -575,30 +596,30 @@ public final class ColgramAeroStyler {
         cachedRowPadX = dp(cardStyle == org.colgram.core.ColgramDesignConfig.CARD_STYLE_SOFT_PILL ? 10 : 8);
         cachedRowPadY = dp(2.5f);
         cachedRowStrokeW = Math.max(1f, AndroidUtilities.dpf2(
-                cardStyle == org.colgram.core.ColgramDesignConfig.CARD_STYLE_NEON_BORDER ? 1.15f : 0.75f));
+                cardStyle == org.colgram.core.ColgramDesignConfig.CARD_STYLE_NEON_BORDER ? 1.0f : 0.65f));
         cachedRowBarInsetTop = dp(14);
         cachedRowBarThin = dp(1.5f);
         cachedRowBarThick = dp(4f);
         cachedRowBarRadius = dp(1.5f);
 
-        cachedRowBgSel = ((dark ? 0x24 : 0x16) << 24) | accentRgb;
-        cachedRowStrokeSel = (Math.min(255, Math.round((dark ? 0x62 : 0x48) * Math.max(0.6f, neonMul))) << 24) | accentRgb;
+        cachedRowBgSel = ((dark ? 0x20 : 0x14) << 24) | accentRgb;
+        cachedRowStrokeSel = (Math.min(255, Math.round((dark ? 0x48 : 0x36) * Math.max(0.5f, neonMul))) << 24) | accentRgb;
 
-        cachedRowBgNeon = dark ? 0x0AFFFFFF : 0x050F172A;
-        cachedRowStrokeNeonPinned = (Math.min(255, Math.round(0x5A * Math.max(0.4f, neonMul))) << 24) | accentRgb;
-        cachedRowStrokeNeonNormal = (Math.min(255, Math.round(0x36 * Math.max(0.4f, neonMul))) << 24) | accentRgb;
+        cachedRowBgNeon = dark ? 0x08FFFFFF : 0x04000000;
+        cachedRowStrokeNeonPinned = (Math.min(255, Math.round(0x46 * Math.max(0.35f, neonMul))) << 24) | accentRgb;
+        cachedRowStrokeNeonNormal = (Math.min(255, Math.round(0x28 * Math.max(0.35f, neonMul))) << 24) | accentRgb;
 
         cachedRowBgPinned = (cyber || customAccent != 0)
-                ? (((dark ? 0x11 : 0x09) << 24) | accentRgb)
-                : (dark ? 0x0FFFFFFF : 0x060F172A);
-        int aPin = Math.min(255, Math.round((dark ? 0x28 : 0x1A) * Math.max(0.35f, neonMul)));
-        cachedRowStrokePinned = (cyber || customAccent != 0) ? ((aPin << 24) | accentRgb) : (dark ? 0x18FFFFFF : 0x120F172A);
+                ? (((dark ? 0x0E : 0x08) << 24) | accentRgb)
+                : (dark ? 0x0BFFFFFF : 0x05000000);
+        int aPin = Math.min(255, Math.round((dark ? 0x20 : 0x14) * Math.max(0.3f, neonMul)));
+        cachedRowStrokePinned = (cyber || customAccent != 0) ? ((aPin << 24) | accentRgb) : (dark ? 0x14FFFFFF : 0x0E000000);
 
-        cachedRowBgNormal = dark ? 0x07FFFFFF : 0x00000000;
-        cachedRowStrokeNormal = dark ? 0x0EFFFFFF : 0x0A0F172A;
+        cachedRowBgNormal = dark ? 0x05FFFFFF : 0x00000000;
+        cachedRowStrokeNormal = dark ? 0x0BFFFFFF : 0x08000000;
 
         cachedRowAccentActive = 0xFF000000 | accentRgb;
-        cachedRowAccentIdle = dark ? 0x8894A3B8 : 0x8864748B;
+        cachedRowAccentIdle = dark ? 0x8094A3B8 : 0x8064748B;
     }
 
     /**
@@ -676,11 +697,11 @@ public final class ColgramAeroStyler {
             cachedBadgeCyber = cyber;
             cachedBadgeAccent = customAccent;
             int[] cols;
+            Palette resolvedPal = Palette.resolve();
             if (customAccent != 0) {
-                int light = Palette.resolve().accentSecondary;
-                cols = new int[]{customAccent, light};
+                cols = new int[]{customAccent, resolvedPal.accentSecondary};
             } else {
-                cols = cyber ? new int[]{0xFFFF2438, 0xFFFF6B7A} : new int[]{0xFFE11D48, 0xFFFB7185};
+                cols = new int[]{resolvedPal.accentPrimary, resolvedPal.accentSecondary};
             }
             cachedBadgeShader = new LinearGradient(
                     -dp(18), -dp(10), dp(18), dp(10),
@@ -802,17 +823,10 @@ public final class ColgramAeroStyler {
                 cachedCyber = cyber;
                 cachedAccent = customAccent;
                 int[] cols;
-                if (customAccent != 0) {
-                    int rgb = customAccent & 0x00FFFFFF;
-                    int soft = Palette.resolve().accentSecondary & 0x00FFFFFF;
-                    cols = new int[]{rgb, 0x88000000 | rgb, 0xEE000000 | soft, 0x88000000 | rgb, rgb};
-                } else {
-                    cols = cyber
-                            ? new int[]{0x00FF3344, 0x88FF3344, 0xEEFFD580, 0x88FB7185, 0x00FF3344}
-                            : (dark
-                            ? new int[]{0x0038BDF8, 0x7738BDF8, 0xDDE2E8F0, 0x77E11D48, 0x0038BDF8}
-                            : new int[]{0x002AABEE, 0x772AABEE, 0xDD38BDF8, 0x66E11D48, 0x002AABEE});
-                }
+                Palette resolvedPal = Palette.resolve();
+                int rgb = (customAccent != 0 ? customAccent : resolvedPal.accentPrimary) & 0x00FFFFFF;
+                int soft = resolvedPal.accentSecondary & 0x00FFFFFF;
+                cols = new int[]{rgb, 0x38000000 | rgb, 0x72000000 | soft, 0x38000000 | rgb, rgb};
                 cachedGradient = new LinearGradient(
                         -w * 0.42f, 0, w * 0.42f, 0,
                         cols,

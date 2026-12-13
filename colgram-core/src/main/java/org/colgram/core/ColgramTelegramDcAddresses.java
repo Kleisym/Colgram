@@ -246,6 +246,8 @@ public final class ColgramTelegramDcAddresses {
         if (lower.startsWith("2001:b28:f23d:f003:")) return 3;
         if (lower.startsWith("2001:67c:4e8:f004:")) return 4;
         if (lower.startsWith("2001:b28:f23f:f005:")) return 5;
+        int ipv6Dc = dcIdForIpv6Ranges(lower);
+        if (ipv6Dc > 0) return ipv6Dc;
         return 0;
     }
 
@@ -285,6 +287,14 @@ public final class ColgramTelegramDcAddresses {
             oct[i] = v;
         }
         int a = oct[0], b = oct[1], c = oct[2];
+        // Full 149.154.160.0/20 Telegram DC block (149.154.160.0 .. 149.154.175.255)
+        if (a == 149 && b == 154 && c >= 160 && c <= 175) {
+            if (c <= 166) return 4;
+            if (c <= 169) return 2;
+            if (c <= 171) return 5;
+            if (c <= 173) return 1;
+            return 3;
+        }
         // 95.161.64.0/20 -> DC2
         if (a == 95 && b == 161 && c >= 64 && c <= 79) return 2;
         // 91.108.4.0/22 + 91.108.8.0/22 -> DC4; 91.108.12.0/22 + 91.108.20.0/22 -> DC2;
@@ -293,6 +303,36 @@ public final class ColgramTelegramDcAddresses {
             if (c >= 4 && c <= 11) return 4;
             if ((c >= 12 && c <= 15) || (c >= 20 && c <= 23)) return 2;
             if ((c >= 16 && c <= 19) || (c >= 56 && c <= 59)) return 5;
+        }
+        return 0;
+    }
+
+    private static int dcIdForIpv6Ranges(String normIpv6) {
+        if (normIpv6 == null || normIpv6.indexOf(':') < 0 || !isIpv6LiteralChars(normIpv6)) return 0;
+        try {
+            InetAddress addr = InetAddress.getByName(normIpv6);
+            byte[] raw = addr.getAddress();
+            if (raw == null || raw.length != 16) return 0;
+            if ((raw[0] & 0xFF) != 0x20 || (raw[1] & 0xFF) != 0x01) return 0;
+            int b2 = raw[2] & 0xFF;
+            int b3 = raw[3] & 0xFF;
+            int b4 = raw[4] & 0xFF;
+            int b5 = raw[5] & 0xFF;
+            // 2001:67c:4e8::/48 -> European Telegram DC2/DC4
+            if (b2 == 0x06 && b3 == 0x7C && b4 == 0x04 && b5 == 0xE8) {
+                int group3 = ((raw[6] & 0xFF) << 8) | (raw[7] & 0xFF);
+                return group3 == 0xF004 ? 4 : 2;
+            }
+            // 2001:b28:f23c::/47 (f23c + f23d) -> US Telegram DC1/DC3
+            if (b2 == 0x0B && b3 == 0x28 && b4 == 0xF2 && (b5 & 0xFE) == 0x3C) {
+                int group3 = ((raw[6] & 0xFF) << 8) | (raw[7] & 0xFF);
+                return group3 == 0xF003 ? 3 : 1;
+            }
+            // 2001:b28:f23f::/48 -> Singapore Telegram DC5
+            if (b2 == 0x0B && b3 == 0x28 && b4 == 0xF2 && b5 == 0x3F) {
+                return 5;
+            }
+        } catch (Exception ignored) {
         }
         return 0;
     }
@@ -378,8 +418,15 @@ public final class ColgramTelegramDcAddresses {
     public static boolean isKnownAddress(String host) {
         if (host == null || host.isEmpty()) return false;
         if (dcIdFor(host) > 0) return true;
-        String lower = host.trim().toLowerCase(Locale.US);
-        return lower.startsWith("149.154.") || lower.startsWith("91.108.") || lower.startsWith("185.76.151.");
+        String lower = normalizeAddress(host);
+        if (lower.isEmpty()) return false;
+        return lower.startsWith("149.154.")
+                || lower.startsWith("91.108.")
+                || lower.startsWith("185.76.151.")
+                || lower.startsWith("2001:67c:4e8:")
+                || lower.startsWith("2001:b28:f23c:")
+                || lower.startsWith("2001:b28:f23d:")
+                || lower.startsWith("2001:b28:f23f:");
     }
 
     private static boolean isIpv6LiteralChars(String s) {

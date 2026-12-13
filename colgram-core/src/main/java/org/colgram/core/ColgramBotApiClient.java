@@ -416,7 +416,9 @@ public final class ColgramBotApiClient {
             boolean chunkedUpload,
             BodyWriter writer,
             boolean ru) throws IOException {
-        try (ServerSocket bridge = new ServerSocket(0, 4, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))) {
+        try (ServerSocket bridge = new ServerSocket()) {
+            bridge.setReuseAddress(true);
+            bridge.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), 0), 4);
             bridge.setSoTimeout(CONNECT_TIMEOUT_MS + 1000);
             final int localPort = bridge.getLocalPort();
             Thread relayThread = new Thread(() -> runSingleConnectBridge(

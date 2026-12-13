@@ -519,12 +519,9 @@ public final class ColgramBottomBarConfig {
         root.setPadding(dp(16), dp(10), dp(16), dp(16));
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
 
-        View handle = new View(act);
-        GradientDrawable hBg = new GradientDrawable();
-        hBg.setColor(dark ? 0x38FFFFFF : 0x260F172A);
-        hBg.setCornerRadius(dp(99));
-        handle.setBackground(hBg);
-        root.addView(handle, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12));
+        root.addView(ColgramUiKit.makeDragHandle(act, pal),
+                LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
+                        Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12));
 
         TextView titleTv = new TextView(act);
         titleTv.setText("Нижняя панель и вкладки");
@@ -555,7 +552,7 @@ public final class ColgramBottomBarConfig {
         // Quick preset buttons ("Сбросить", "Популярные (+4)")
         LinearLayout presetsRow = new LinearLayout(act);
         presetsRow.setOrientation(LinearLayout.HORIZONTAL);
-        TextView resetQuickBtn = makeQuickPresetBtn(act, "Сбросить", dark ? 0x20FFFFFF : 0x100F172A, cTextPrimary);
+        TextView resetQuickBtn = makeQuickPresetBtn(act, "Сбросить", pal.chipSurface, cTextPrimary);
         TextView popularQuickBtn = makeQuickPresetBtn(act, "Популярные (+4)", withAlpha(pal.accentPrimary, dark ? 0x32 : 0x1C), dark ? lighten(pal.accentPrimary) : pal.accentPrimary);
         presetsRow.addView(resetQuickBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
         presetsRow.addView(popularQuickBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.3f));
@@ -623,26 +620,31 @@ public final class ColgramBottomBarConfig {
             textCol.addView(sub);
             row.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
 
-            TextView badge = new TextView(act);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
-            badge.setTypeface(AndroidUtilities.bold());
-            badge.setPadding(dp(10), dp(4), dp(10), dp(4));
-            row.addView(badge, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            final org.telegram.ui.Components.Switch sw = entry.lockedOn ? null
+                    : new org.telegram.ui.Components.Switch(act, hostFragment.getResourceProvider());
+            TextView lockedBadge = null;
+            if (sw != null) {
+                sw.setColors(Theme.key_switchTrack, Theme.key_switchTrackChecked,
+                        Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhite);
+                sw.setClickable(false);
+                sw.setFocusable(false);
+                sw.setChecked(nativeEnabled[nIdx], false);
+                row.addView(sw, LayoutHelper.createLinear(37, 20, Gravity.CENTER_VERTICAL, 6, 0, 2, 0));
+            } else {
+                lockedBadge = ColgramUiKit.makePillChip(act, "Всегда", withAlpha(accent, dark ? 0x24 : 0x16),
+                        dark ? lighten(accent) : accent, 0);
+                row.addView(lockedBadge, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            }
 
             Runnable syncNativeRow = () -> {
                 boolean on = entry.lockedOn || nativeEnabled[nIdx];
                 GradientDrawable rBg = new GradientDrawable();
                 rBg.setCornerRadius(dp(14));
-                rBg.setColor(on ? withAlpha(accent, dark ? 0x20 : 0x12) : cCard);
-                rBg.setStroke(dp(1), on ? withAlpha(accent, dark ? 0x55 : 0x44) : cBorder);
+                rBg.setColor(on ? withAlpha(accent, dark ? 0x1A : 0x0E) : cCard);
                 row.setBackground(rBg);
-
-                badge.setText(entry.lockedOn ? "ВСЕГДА" : (on ? "ВКЛ" : "ВЫКЛ"));
-                badge.setTextColor(on ? (dark ? lighten(accent) : accent) : cTextSecondary);
-                GradientDrawable bBg = new GradientDrawable();
-                bBg.setCornerRadius(dp(999));
-                bBg.setColor(on ? withAlpha(accent, dark ? 0x2C : 0x1A) : (dark ? 0x14FFFFFF : 0x0C0F172A));
-                badge.setBackground(bBg);
+                if (sw != null) {
+                    sw.setChecked(on, true);
+                }
             };
             nativeSyncs[nIdx] = syncNativeRow;
             syncNativeRow.run();
@@ -708,26 +710,22 @@ public final class ColgramBottomBarConfig {
             textCol.addView(sub);
             row.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
 
-            TextView badge = new TextView(act);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
-            badge.setTypeface(AndroidUtilities.bold());
-            badge.setPadding(dp(10), dp(4), dp(10), dp(4));
-            row.addView(badge, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            final org.telegram.ui.Components.Switch sw =
+                    new org.telegram.ui.Components.Switch(act, hostFragment.getResourceProvider());
+            sw.setColors(Theme.key_switchTrack, Theme.key_switchTrackChecked,
+                    Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhite);
+            sw.setClickable(false);
+            sw.setFocusable(false);
+            sw.setChecked(checked[idx], false);
+            row.addView(sw, LayoutHelper.createLinear(37, 20, Gravity.CENTER_VERTICAL, 6, 0, 2, 0));
 
             Runnable syncRowStyle = () -> {
                 boolean on = checked[idx];
                 GradientDrawable rBg = new GradientDrawable();
                 rBg.setCornerRadius(dp(14));
-                rBg.setColor(on ? withAlpha(def.accentColor, dark ? 0x20 : 0x12) : cCard);
-                rBg.setStroke(dp(1), on ? withAlpha(def.accentColor, dark ? 0x55 : 0x44) : cBorder);
+                rBg.setColor(on ? withAlpha(def.accentColor, dark ? 0x1A : 0x0E) : cCard);
                 row.setBackground(rBg);
-
-                badge.setText(on ? "ВКЛ" : "ВЫКЛ");
-                badge.setTextColor(on ? (dark ? lighten(def.accentColor) : def.accentColor) : cTextSecondary);
-                GradientDrawable bBg = new GradientDrawable();
-                bBg.setCornerRadius(dp(999));
-                bBg.setColor(on ? withAlpha(def.accentColor, dark ? 0x2C : 0x1A) : (dark ? 0x14FFFFFF : 0x0C0F172A));
-                badge.setBackground(bBg);
+                sw.setChecked(on, true);
             };
             rowSyncs[idx] = syncRowStyle;
             syncRowStyle.run();

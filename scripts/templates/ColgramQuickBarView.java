@@ -305,8 +305,8 @@ public class ColgramQuickBarView extends FrameLayout {
             collapseBtn.setPadding(dp(10), 0, dp(10), 0);
             GradientDrawable cgd = new GradientDrawable();
             cgd.setCornerRadius(dp(16));
-            cgd.setColor(pal.dark ? 0xAA161922 : 0xD8FFFFFF);
-            cgd.setStroke(Math.max(1, dp(0.8f)), pal.dark ? 0x26FFFFFF : 0x1E0F172A);
+            cgd.setColor(pal.cardSurface);
+            cgd.setStroke(1, pal.borderSubtle);
             collapseBtn.setBackground(cgd);
             collapseBtn.setTag("colgram_quick_collapse");
             collapseBtn.setContentDescription("Свернуть панель в кнопку");
@@ -442,13 +442,13 @@ public class ColgramQuickBarView extends FrameLayout {
 
         if (customizePillView != null && customizePillBg != null) {
             customizePillView.setTextColor(pal.textPrimary);
-            customizePillBg.setColor(pal.dark ? 0xBB161922 : 0xE6FFFFFF);
-            customizePillBg.setStroke(strokeW, pal.dark ? 0x33FFFFFF : 0x240F172A);
+            customizePillBg.setColor(pal.cardSurface);
+            customizePillBg.setStroke(1, pal.borderSubtle);
         }
         if (collapsePillView != null && collapsePillBg != null) {
             collapsePillView.setTextColor(pal.textSecondary);
-            collapsePillBg.setColor(pal.dark ? 0xAA161922 : 0xD8FFFFFF);
-            collapsePillBg.setStroke(Math.max(1, dp(0.8f)), pal.dark ? 0x26FFFFFF : 0x1E0F172A);
+            collapsePillBg.setColor(pal.cardSurface);
+            collapsePillBg.setStroke(1, pal.borderSubtle);
         }
     }
 
@@ -558,8 +558,8 @@ public class ColgramQuickBarView extends FrameLayout {
         btn.setPadding(dp(11), 0, dp(11), 0);
         GradientDrawable gd = new GradientDrawable();
         gd.setCornerRadius(dp(16));
-        gd.setColor(pal.dark ? 0xBB161922 : 0xE6FFFFFF);
-        gd.setStroke(Math.max(1, dp(0.9f)), pal.dark ? 0x33FFFFFF : 0x240F172A);
+        gd.setColor(pal.cardSurface);
+        gd.setStroke(1, pal.borderSubtle);
         btn.setBackground(gd);
         btn.setTag("colgram_quick_customize");
         btn.setContentDescription("Настроить панель быстрого доступа");
@@ -780,10 +780,10 @@ public class ColgramQuickBarView extends FrameLayout {
 
         ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
         boolean dark = pal.dark;
-        int cTextPrimary = dark ? 0xFFF8FAFC : 0xFF0F172A;
-        int cTextSecondary = dark ? 0xFF94A3B8 : 0xFF64748B;
-        int cCard = dark ? 0x16FFFFFF : 0x0A0F172A;
-        int cBorder = dark ? 0x22FFFFFF : 0x160F172A;
+        int cTextPrimary = pal.textPrimary;
+        int cTextSecondary = pal.textSecondary;
+        int cCard = pal.chipSurface;
+        int cBorder = pal.borderSubtle;
 
         org.telegram.ui.ActionBar.BottomSheet sheet = new org.telegram.ui.ActionBar.BottomSheet(act, false);
         LinearLayout root = new LinearLayout(act);
@@ -791,12 +791,9 @@ public class ColgramQuickBarView extends FrameLayout {
         root.setPadding(dp(16), dp(10), dp(16), dp(16));
         ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
 
-        View handle = new View(act);
-        GradientDrawable hBg = new GradientDrawable();
-        hBg.setColor(dark ? 0x38FFFFFF : 0x260F172A);
-        hBg.setCornerRadius(dp(99));
-        handle.setBackground(hBg);
-        root.addView(handle, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12));
+        root.addView(ColgramUiKit.makeDragHandle(act, pal),
+                LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
+                        Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12));
 
         TextView titleTv = new TextView(act);
         titleTv.setText("Панель быстрого доступа");
@@ -866,27 +863,22 @@ public class ColgramQuickBarView extends FrameLayout {
             lbl.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(lbl, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
 
-            TextView badge = new TextView(act);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
-            badge.setTypeface(AndroidUtilities.bold());
-            badge.setPadding(dp(10), dp(4), dp(10), dp(4));
-            row.addView(badge, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            final org.telegram.ui.Components.Switch sw = new org.telegram.ui.Components.Switch(act);
+            sw.setColors(Theme.key_switchTrack, Theme.key_switchTrackChecked,
+                    Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhite);
+            sw.setClickable(false);
+            sw.setFocusable(false);
+            row.addView(sw, LayoutHelper.createLinear(37, 20, Gravity.CENTER_VERTICAL, 6, 0, 2, 0));
 
             Runnable syncRowStyle = () -> {
                 boolean on = checked[idx];
                 GradientDrawable rBg = new GradientDrawable();
                 rBg.setCornerRadius(dp(14));
-                rBg.setColor(on ? withAlpha(def.accentColor, dark ? 0x20 : 0x12) : cCard);
-                rBg.setStroke(dp(1), on ? withAlpha(def.accentColor, dark ? 0x55 : 0x44) : cBorder);
+                rBg.setColor(on ? withAlpha(def.accentColor, dark ? 0x1A : 0x0E) : cCard);
                 row.setBackground(rBg);
-
-                badge.setText(on ? "ВКЛ" : "ВЫКЛ");
-                badge.setTextColor(on ? (dark ? lighten(def.accentColor) : def.accentColor) : cTextSecondary);
-                GradientDrawable bBg = new GradientDrawable();
-                bBg.setCornerRadius(dp(999));
-                bBg.setColor(on ? withAlpha(def.accentColor, dark ? 0x2C : 0x1A) : (dark ? 0x14FFFFFF : 0x0C0F172A));
-                badge.setBackground(bBg);
+                sw.setChecked(on, true);
             };
+            sw.setChecked(checked[idx], false);
             syncRowStyle.run();
             ColgramMenuChrome.attachSpringPress(row);
             row.setOnClickListener(v -> {

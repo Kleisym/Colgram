@@ -46,7 +46,9 @@ final class ColgramLocalDnsProxy implements Closeable {
             "i.ytimg.com",
             "discord.com",
             "gateway.discord.gg",
-            "instagram.com"
+            "instagram.com",
+            "telegram.org",
+            "t.me"
     };
 
     interface WireForwarder {
@@ -78,6 +80,8 @@ final class ColgramLocalDnsProxy implements Closeable {
     private final Thread acceptThread;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile VpnService vpn;
+    private final byte[] fastReplyScratch = new byte[MAX_PACKET];
+    private final DatagramPacket fastReplyPacket = new DatagramPacket(fastReplyScratch, fastReplyScratch.length);
 
     ColgramLocalDnsProxy(boolean ipv4Only) throws IOException {
         this(ipv4Only, null, null);
@@ -148,6 +152,10 @@ final class ColgramLocalDnsProxy implements Closeable {
     }
 
     private void prewarmHotDomains() {
+        android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+        if (ctx != null && (ColgramPowerGuard.shouldThrottle(ctx) || !ColgramPowerGuard.isScreenInteractive(ctx))) {
+            return;
+        }
         for (String host : PREWARM_DOMAINS) {
             if (closed.get() || vpn == null) return;
             String key = host + "|1";
@@ -243,23 +251,41 @@ final class ColgramLocalDnsProxy implements Closeable {
             if (hit != null && hit.reply.length >= 12) {
                 long now = System.currentTimeMillis();
                 if (now < hit.expiresAt) {
-                    byte[] patched = hit.reply.clone();
-                    patched[0] = query[0];
-                    patched[1] = query[1];
-                    sendReply(patched, clientAddr, clientPort);
+                    sendCachedReplyZeroAlloc(hit.reply, query[0], query[1], clientAddr, clientPort);
                     return true;
                 }
                 if (now < hit.staleUntil) {
-                    byte[] patched = hit.reply.clone();
-                    patched[0] = query[0];
-                    patched[1] = query[1];
-                    sendReply(patched, clientAddr, clientPort);
+                    sendCachedReplyZeroAlloc(hit.reply, query[0], query[1], clientAddr, clientPort);
                     triggerBackgroundRefresh(key, q, query.clone());
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private void sendCachedReplyZeroAlloc(byte[] cachedReply, byte id0, byte id1,
+                                          InetAddress addr, int port) {
+        if (cachedReply == null || closed.get() || socket.isClosed()) return;
+        int len = cachedReply.length;
+        if (len > fastReplyScratch.length) {
+            byte[] patched = cachedReply.clone();
+            patched[0] = id0;
+            patched[1] = id1;
+            sendReply(patched, addr, port);
+            return;
+        }
+        synchronized (fastReplyScratch) {
+            System.arraycopy(cachedReply, 0, fastReplyScratch, 0, len);
+            fastReplyScratch[0] = id0;
+            fastReplyScratch[1] = id1;
+            fastReplyPacket.setData(fastReplyScratch, 0, len);
+            fastReplyPacket.setAddress(addr);
+            fastReplyPacket.setPort(port);
+            try {
+                socket.send(fastReplyPacket);
+            } catch (IOException ignored) {}
+        }
     }
 
     private void handleUncachedQuery(Question q, byte[] query, InetAddress clientAddr, int clientPort) {

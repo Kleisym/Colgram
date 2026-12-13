@@ -140,16 +140,15 @@ public class ColgramQRLoginBottomSheet {
                 AndroidUtilities.dp(22));
 
         // Drag handle
-        View pill = new View(context);
-        pill.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(2.5f), pal.dark ? 0x44FFFFFF : 0x300F172A));
-        container.addView(pill, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
+        container.addView(ColgramUiKit.makeDragHandle(context, pal),
+                LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
+                        Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
 
         // Colgram QR badge
         FrameLayout badge = new FrameLayout(context);
         GradientDrawable badgeBg = new GradientDrawable();
         badgeBg.setCornerRadius(AndroidUtilities.dp(24));
         badgeBg.setColor((accentColor & 0x00FFFFFF) | 0x1A000000);
-        badgeBg.setStroke(AndroidUtilities.dp(1), (accentColor & 0x00FFFFFF) | 0x44000000);
         badge.setBackground(badgeBg);
         ImageView badgeIcon = new ImageView(context);
         badgeIcon.setImageResource(R.drawable.msg_qrcode);
@@ -183,7 +182,7 @@ public class ColgramQRLoginBottomSheet {
         GradientDrawable qrCardBg = new GradientDrawable();
         qrCardBg.setColor(0xFFFFFFFF);
         qrCardBg.setCornerRadius(AndroidUtilities.dp(18));
-        qrCardBg.setStroke(AndroidUtilities.dp(1), pal.dark ? 0x22FFFFFF : 0x220F172A);
+        qrCardBg.setStroke(1, pal.borderSubtle);
         qrFrame.setBackground(qrCardBg);
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             qrFrame.setElevation(AndroidUtilities.dp(4));
@@ -248,7 +247,7 @@ public class ColgramQRLoginBottomSheet {
         cancelBtn.setMinHeight(AndroidUtilities.dp(44));
         cancelBtn.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(10), AndroidUtilities.dp(16), AndroidUtilities.dp(10));
         ColgramMenuChrome.attachTactileFeedback(cancelBtn, 12,
-                pal.chipSurface, pal.borderSubtle, pal.dark ? 0x26FFFFFF : 0x180F172A);
+                pal.chipSurface, 0, Theme.getColor(Theme.key_listSelector));
         container.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 4));
 
         ScrollView scrollView = new ScrollView(context);

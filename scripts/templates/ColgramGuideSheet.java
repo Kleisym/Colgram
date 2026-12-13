@@ -52,6 +52,9 @@ public final class ColgramGuideSheet {
     public static final String GUIDE_PRIVACY = "privacy";
     public static final String GUIDE_LOCAL_PROFILE = "local_profile";
     public static final String GUIDE_PLUGINS = "plugins";
+    public static final String GUIDE_NEWS = "news";
+    public static final String GUIDE_CHATS_FILTERS = "chats_filters";
+    public static final String GUIDE_BATTERY_BACKUP = "battery_backup";
 
     public static final long AUTO_ADVANCE_MS = 3500L;
     private static final String PREFS_NAME = "colgram_guides_v1";
@@ -200,30 +203,30 @@ public final class ColgramGuideSheet {
             new GuideSpec(
                     GUIDE_FAKECHAT,
                     "Фейк-чат (Песочница)",
-                    "Создание и перенос диалога, свайп-ответ, смена отправителя долгим нажатием и режим без палева",
+                    "Перенос чата, редактирование, мультивыделение сообщений, свайп-ответ и режим без палева",
                     R.drawable.msg_secret,
                     ColgramMenuChrome.COLOR_CRIMSON,
                     Arrays.asList(
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_FAKECHAT_CREATE,
                                     "Создайте или перенесите чат",
-                                    "Создайте новый локальный диалог с нуля или скопируйте историю из реального чата. Всё хранится строго на устройстве — 0 байт уходит в сеть.",
+                                    "Создайте новый локальный диалог с нуля или перенесите историю из реального чата. Обои и тема наследуются, 0 байт уходит в сеть.",
                                     "Реальный собеседник никогда не узнает о песочнице.",
                                     "guide_fakechat_create", 0, "Создать",
                                     "Нажмите, чтобы создать фейк-чат"
                             ),
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_FAKECHAT_SWIPE,
-                                    "Свайп-ответ и цитаты 1:1",
-                                    "Свайпните любое сообщение влево, как в настоящем Telegram — появится кольцо ответа и баннер цитаты, а тап по ответу плавно перенесёт к оригиналу.",
-                                    "Поддерживаются групповые чаты, фото, кружки и редактирование времени.",
+                                    "Выделение, правка и свайп-ответ",
+                                    "Зажмите сообщение для мультивыделения (копировать, переслать, сменить сторону, удалить), тапните для меню правок или свайпните влево для ответа.",
+                                    "Поддерживаются групповые чаты, фото, кружки, а также редактирование времени и статуса прочтения.",
                                     "guide_fakechat_list", 0, "Фейк-чат",
-                                    "Откройте любой чат и свайпните сообщение"
+                                    "Откройте чат, тапните или зажмите сообщение"
                             ),
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_FAKECHAT_HOLD_SEND,
                                     "Смена отправителя удержанием Отправить",
-                                    "Зажмите кнопку отправки (➤) на полсекунды, чтобы переключить сторону: писать «От себя» или «От собеседника» без лишних панелей.",
+                                    "Зажмите кнопку отправки или переключите сторону в панели ввода, чтобы писать «От себя» или «От собеседника».",
                                     "Также можно зажать скрепку для локальной отправки медиа от нужной стороны.",
                                     "guide_fakechat_send", 0, "Отправить",
                                     "Удерживайте кнопку Отправить внутри чата"
@@ -366,6 +369,135 @@ public final class ColgramGuideSheet {
                                     "Долгий тап по плагину открывает меню"
                             )
                     )
+            ),
+
+            // 7. Новости как в Telegram Premium
+            new GuideSpec(
+                    GUIDE_NEWS,
+                    "Новости как в Telegram Premium",
+                    "Вкладки «Для Вас» и «Добавлены», компактный дайджест, автоперевод и быстрый кэш",
+                    R.drawable.msg_channel,
+                    ColgramMenuChrome.COLOR_BLUE,
+                    Arrays.asList(
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_NEWS_TABS,
+                                    "Вкладки «Для Вас» и «Добавлены»",
+                                    "Лента мгновенно открывается из локального кэша без пустых экранов. Переключайтесь между общей лентой «Для Вас» и своей подборкой «Добавлены».",
+                                    "Избранные каналы и вкладку по умолчанию можно задать в «Настройки Colgram → Новости и лента».",
+                                    "guide_news_tabs", 0, "Добавлены",
+                                    "Переключатель вкладок в верхней панели"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_NEWS_COMPACT,
+                                    "Компактный дайджест и полный вид",
+                                    "Нажмите кнопку раскрытия в правом верхнем углу ленты, чтобы переключаться между компактными строками как в Telegram Premium и полным чтением постов.",
+                                    "Тап по любой публикации откроет её прямо в оригинальном канале.",
+                                    "guide_news_compact", 0, "Компактный",
+                                    "Нажмите ⤢ для смены режима отображения"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_NEWS_TRANSLATE,
+                                    "Автоперевод иностранных постов",
+                                    "Если в ленте встречаются каналы на других языках, нажмите «Переводить» на встроенном баннере — Colgram переведёт тексты прямо в ленте.",
+                                    "Автоперевод можно включить на постоянной основе в настройках раздела «Новости и лента».",
+                                    "guide_news_translate", 0, "Автоперевод",
+                                    "Включите автоперевод одним тапом"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_NEWS_FILTER,
+                                    "Поиск, фильтры и скрытие шумных каналов",
+                                    "Используйте строку поиска под шапкой для мгновенной фильтрации, а кнопку слайдеров слева — чтобы добавить нужные каналы или скрыть лишние.",
+                                    "Скрытые каналы и кэш ленты легко сбросить в «Настройки Colgram → Новости и лента».",
+                                    "guide_news_filter", 0, "Новости",
+                                    "Кнопка фильтров открывает настройку каналов"
+                            )
+                    )
+            ),
+
+            // 8. Антипинг, антиреакции и блокировка рекламы
+            new GuideSpec(
+                    GUIDE_CHATS_FILTERS,
+                    "Антипинг, антиреакции и реклама",
+                    "Защита от спам-упоминаний, скрытие реакций, блокировка рекламы и цвет выделения сообщений",
+                    R.drawable.msg_policy,
+                    ColgramMenuChrome.COLOR_ROSE,
+                    Arrays.asList(
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_CHATS_ANTIPING,
+                                    "Анти-пинг в больших группах",
+                                    "Отключите шумные @упоминания от незнакомцев в группах 100+ участников и сворачивайте цепочки спам-пингов автоматически.",
+                                    "Настройка находится в «Настройки Colgram → Чаты и сообщения».",
+                                    "guide_chats_antiping", 0, "Анти-пинг",
+                                    "Включите защиту от спам-пингов"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_CHATS_ANTIREACTIONS,
+                                    "Анти-реакции: глобально, папка или чат",
+                                    "Скрывайте навязчивые реакции сразу везде, для выбранной папки (долгий тап по вкладке) или точечно в меню чата (⋮).",
+                                    "Можно оставить реакции только в личных диалогах и убрать в каналах.",
+                                    "guide_chats_antireactions", 0, "Анти-реакции",
+                                    "Настройте правила скрытия реакций"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_CHATS_ADBLOCK,
+                                    "Блокировщик рекламы Telegram",
+                                    "Вырезает спонсорские посты в каналах, промо-диалоги и встроенную видеорекламу без подписки Premium.",
+                                    "Работает сразу при старте и очищает уже закэшированные рекламные блоки.",
+                                    "guide_chats_adblock", 0, "Блокировать рекламу",
+                                    "Убедитесь, что блокировщик рекламы включён"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_CHATS_SELECTION_ACCENT,
+                                    "Цвет кружка выделения сообщений",
+                                    "При выделении сообщений кружок с галочкой всегда повторяет акцент вашей темы Telegram (синий, фиолетовый, алый и т.д.) вместо старого зелёного.",
+                                    "Вы можете выбрать свой цвет кружка в «Интерфейс и внешний вид».",
+                                    "guide_chats_selection_circle", 0, "Цвет кружка выделения",
+                                    "Выберите «Акцент темы» или свой цвет"
+                            )
+                    )
+            ),
+
+            // 9. Оптимизация батареи, трафика, Бесконечное хранилище и бэкап
+            new GuideSpec(
+                    GUIDE_BATTERY_BACKUP,
+                    "Батарея, трафик, облако и бэкап",
+                    "Энергосбережение без нагрева, экономия трафика, Бесконечное хранилище и перенос настроек",
+                    R.drawable.msg_download,
+                    ColgramMenuChrome.COLOR_EMERALD,
+                    Arrays.asList(
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_BATTERY_OPTIMIZE,
+                                    "Оптимизация батареи и охлаждение",
+                                    "Включите «Чистый режим» для отключения лишних эффектов меню и проверьте режим фоновой работы — Colgram засыпает при выключенном экране.",
+                                    "В режиме энергосбережения Android анимации автоматически останавливаются.",
+                                    "guide_battery_mode", 0, "Эффекты меню",
+                                    "Отключите лишние эффекты для макс. автономности"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_TRAFFIC_SAVER,
+                                    "Экономия трафика (без лишних загрузок)",
+                                    "Умный фильтр режет фоновую предзагрузку историй, тяжёлых GIF и авто-видео, оставляя открытые фото и ленту Новостей мгновенными.",
+                                    "Счётчик в «Обход и сеть» показывает реально сэкономленные мегабайты.",
+                                    "guide_traffic_saver", 0, "Экономия трафика",
+                                    "Включите режим экономии трафика"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_INFINITE_STORAGE,
+                                    "Бесконечное хранилище и лимит кэша",
+                                    "Задайте жёсткий потолок локального кэша (128 МБ – 1 ГБ) и используйте безлимитное облако Telegram: телефон остаётся пустым, а файлы возвращаются по тапу.",
+                                    "Временные .tmp файлы и дубликаты очищаются автоматически.",
+                                    "guide_infinite_storage", 0, "Бесконечное хранилище",
+                                    "Настройте лимит кэша и облачное хранилище"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_SETTINGS_BACKUP,
+                                    "Бэкап и перенос настроек",
+                                    "Сохраните все настройки Colgram, палитру дизайна, фильтры и зашифрованный сейф аккаунтов в один файл для переноса за 10 секунд.",
+                                    "Для сейфа аккаунтов используется локальное шифрование паролем.",
+                                    "guide_settings_backup", 0, "Резервная копия",
+                                    "Создайте или восстановите бэкап настроек"
+                            )
+                    )
             )
     ));
 
@@ -432,6 +564,18 @@ public final class ColgramGuideSheet {
         } catch (Throwable ignored) {}
     }
 
+    public static BottomSheet show(Context context, String guideId) {
+        BaseFragment current = null;
+        try {
+            current = LaunchActivity.getSafeLastFragment();
+        } catch (Throwable ignored) {}
+        return showGuide(context, current, guideId, 0);
+    }
+
+    public static BottomSheet show(BaseFragment fragment, String guideId) {
+        return showGuide(fragment, guideId);
+    }
+
     public static BottomSheet showGuide(BaseFragment fragment, String guideId) {
         Context ctx = fragment != null ? fragment.getParentActivity() : null;
         return showGuide(ctx, fragment, guideId, 0);
@@ -474,6 +618,8 @@ public final class ColgramGuideSheet {
     ) {
         dismissActiveSheet();
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
+        final int readableAccent = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                guide.accentColor, pal.cardSurface, 0xFF93C5FD, 0xFF1D4ED8, 4.5);
         final int totalSteps = guide.steps.size();
         final int[] curIndex = {Math.max(0, Math.min(totalSteps - 1, initialStep))};
         final boolean[] autoPlaying = {true};
@@ -516,8 +662,8 @@ public final class ColgramGuideSheet {
 
         FrameLayout badge = ColgramUiKit.makeIconBadge(
                 act, guide.iconRes, guide.accentColor,
-                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x2A : 0x16),
-                ColgramUiKit.withAlpha(guide.accentColor, 0x4C)
+                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x26 : 0x16),
+                0
         );
         headerRow.addView(badge, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
@@ -545,41 +691,33 @@ public final class ColgramGuideSheet {
         final TextView stepBadgePill = ColgramUiKit.makePillChip(
                 act,
                 "Шаг 1/" + totalSteps,
-                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x2C : 0x16),
-                guide.accentColor,
-                ColgramUiKit.withAlpha(guide.accentColor, 0x50)
+                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x28 : 0x16),
+                readableAccent,
+                0
         );
         headerRow.addView(stepBadgePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                 Gravity.CENTER_VERTICAL, 6, 0, 8, 0));
 
-        TextView closeBtn = new TextView(act);
-        closeBtn.setText("✕");
-        closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setTextColor(pal.textSecondary);
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
-        ColgramMenuChrome.attachTactileFeedback(closeBtn, 99, pal.chipSurface, pal.borderSubtle,
-                pal.dark ? 0x28FFFFFF : 0x180F172A);
-        closeBtn.setOnClickListener(v -> sheet.dismiss());
+        android.widget.ImageView closeBtn = ColgramMenuChrome.makeSheetCloseButton(act, pal, sheet::dismiss);
         headerRow.addView(closeBtn, LayoutHelper.createLinear(32, 32));
 
         // Animated 60fps Canvas Stage container
         FrameLayout stageWrap = new FrameLayout(act);
         stageWrap.setPadding(dp(2), dp(2), dp(2), dp(2));
         stageWrap.setBackground(ColgramUiKit.makeRoundedBg(
-                pal.cardSurface, 18f,
-                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x4C : 0x30), 1f));
+                pal.chipSurface, 16f, pal.borderSubtle, 0.5f));
         final ColgramGuideStageView stageView = new ColgramGuideStageView(act, rp);
         stageWrap.addView(stageView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 192));
         root.addView(stageWrap, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-        // Step indicator pills + Prev / Play-Pause / Next control row
+        // Step indicator pills + Prev / Play-Pause / Next control row (compact so narrow 320dp screens never clip)
         LinearLayout controlsRow = new LinearLayout(act);
         controlsRow.setOrientation(LinearLayout.HORIZONTAL);
         controlsRow.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(controlsRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-        final TextView prevBtn = makeCompactControlBtn(act, pal, "‹ Назад", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
-        controlsRow.addView(prevBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+        final TextView prevBtn = makeCompactControlBtn(act, pal, "Назад", pal.chipSurface, pal.textPrimary, 0);
+        controlsRow.addView(prevBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 4, 0));
 
         final LinearLayout pillsRow = new LinearLayout(act);
         pillsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -588,26 +726,31 @@ public final class ColgramGuideSheet {
 
         final TextView[] stepPills = new TextView[totalSteps];
         for (int i = 0; i < totalSteps; i++) {
-            final int pillIdx = i;
             TextView pill = new TextView(act);
             pill.setText(String.valueOf(i + 1));
             pill.setGravity(Gravity.CENTER);
             pill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
             pill.setTypeface(AndroidUtilities.bold());
-            pill.setPadding(dp(9), dp(4), dp(9), dp(4));
+            pill.setPadding(dp(7), dp(4), dp(7), dp(4));
             stepPills[i] = pill;
             pillsRow.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
-                    i == 0 ? 0 : 4, 0, 0, 0));
+                    i == 0 ? 0 : 3, 0, 0, 0));
         }
 
-        final TextView playPauseBtn = makeCompactControlBtn(
-                act, pal, "⏸ Авто",
-                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x26 : 0x14),
-                guide.accentColor,
-                ColgramUiKit.withAlpha(guide.accentColor, 0x48));
-        controlsRow.addView(playPauseBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 6, 0, 6, 0));
+        final android.widget.ImageView playPauseBtn = new android.widget.ImageView(act);
+        playPauseBtn.setImageResource(R.drawable.msg_round_pause_m);
+        playPauseBtn.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+        playPauseBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
+        playPauseBtn.setColorFilter(readableAccent, android.graphics.PorterDuff.Mode.SRC_IN);
+        ColgramMenuChrome.attachTactileFeedback(
+                playPauseBtn, 99f,
+                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x26 : 0x16),
+                0,
+                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x38 : 0x24));
+        playPauseBtn.setContentDescription("Пауза / Автопоказ");
+        controlsRow.addView(playPauseBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 4, 0, 4, 0));
 
-        final TextView nextBtn = makeCompactControlBtn(act, pal, "Далее ›", pal.chipSurface, pal.textPrimary, pal.borderSubtle);
+        final TextView nextBtn = makeCompactControlBtn(act, pal, "Далее", pal.chipSurface, pal.textPrimary, 0);
         controlsRow.addView(nextBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
 
         // Step instruction card
@@ -625,15 +768,15 @@ public final class ColgramGuideSheet {
         infoCard.addView(stepBodyView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
         final TextView stepTipView = new TextView(act);
-        stepTipView.setTextColor(guide.accentColor);
-        stepTipView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
-        stepTipView.setTypeface(AndroidUtilities.bold());
-        stepTipView.setPadding(dp(10), dp(6), dp(10), dp(6));
+        stepTipView.setTextColor(readableAccent);
+        stepTipView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        stepTipView.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
+        stepTipView.setPadding(dp(10), dp(7), dp(10), dp(7));
         stepTipView.setBackground(ColgramUiKit.makeRoundedBg(
-                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x1E : 0x10),
+                ColgramUiKit.withAlpha(guide.accentColor, pal.dark ? 0x1E : 0x12),
                 10f,
-                ColgramUiKit.withAlpha(guide.accentColor, 0x38),
-                1f
+                0,
+                0f
         ));
         infoCard.addView(stepTipView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         root.addView(infoCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
@@ -662,7 +805,7 @@ public final class ColgramGuideSheet {
             }
             stageView.setScene(st.sceneId);
             stageView.setPaused(!autoPlaying[0]);
-            playPauseBtn.setText(autoPlaying[0] ? "⏸ Авто" : "▶ Старт");
+            playPauseBtn.setImageResource(autoPlaying[0] ? R.drawable.msg_round_pause_m : R.drawable.msg_round_play_m);
 
             for (int i = 0; i < totalSteps; i++) {
                 boolean active = i == curIndex[0];
@@ -670,12 +813,12 @@ public final class ColgramGuideSheet {
                 stepPills[i].setBackground(ColgramUiKit.makeRoundedBg(
                         active ? guide.accentColor : pal.chipSurface,
                         999f,
-                        active ? 0 : pal.borderSubtle,
-                        active ? 0f : 1f
+                        0,
+                        0f
                 ));
             }
             prevBtn.setAlpha(curIndex[0] > 0 ? 1f : 0.45f);
-            nextBtn.setText(curIndex[0] + 1 < totalSteps ? "Далее ›" : "Повтор ↻");
+            nextBtn.setText(curIndex[0] + 1 < totalSteps ? "Далее" : "Повтор");
             if (curIndex[0] == totalSteps - 1) {
                 markGuideSeen(act, guide.id);
             }
@@ -712,7 +855,7 @@ public final class ColgramGuideSheet {
         Runnable togglePlayPause = () -> {
             autoPlaying[0] = !autoPlaying[0];
             stageView.setPaused(!autoPlaying[0]);
-            playPauseBtn.setText(autoPlaying[0] ? "⏸ Авто" : "▶ Старт");
+            playPauseBtn.setImageResource(autoPlaying[0] ? R.drawable.msg_round_pause_m : R.drawable.msg_round_play_m);
             if (autoPlaying[0]) {
                 scheduleAutoAdvance.run();
             } else if (autoTickRef[0] != null) {
@@ -820,11 +963,18 @@ public final class ColgramGuideSheet {
                 LayoutHelper.createFrame(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP, Gravity.CENTER));
         root.addView(handleZone, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
+        int seenTotal = 0;
+        for (int i = 0; i < ALL_GUIDES.size(); i++) {
+            if (hasSeenGuide(act, ALL_GUIDES.get(i).id)) seenTotal++;
+        }
+        String hubBadge = seenTotal > 0
+                ? (seenTotal + "/" + ALL_GUIDES.size() + " пройдено")
+                : (ALL_GUIDES.size() + " гайдов");
         root.addView(ColgramUiKit.makeSheetHeader(
                 act, pal, R.drawable.msg_info, pal.accentPrimary,
                 "Интерактивные гайды Colgram",
                 "Анимированный показ и пошаговые подсказки прямо на экране",
-                ALL_GUIDES.size() + " гайдов"
+                hubBadge
         ), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         int screenH = AndroidUtilities.displaySize != null && AndroidUtilities.displaySize.y > 0
@@ -843,7 +993,21 @@ public final class ColgramGuideSheet {
 
         LinearLayout listCol = new LinearLayout(act);
         listCol.setOrientation(LinearLayout.VERTICAL);
+        listCol.setBackground(ColgramUiKit.makeRoundedBg(pal.chipSurface, ColgramUiKit.CARD_RADIUS_DP, 0, 0f));
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            listCol.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, android.graphics.Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(ColgramUiKit.CARD_RADIUS_DP));
+                }
+            });
+            listCol.setClipToOutline(true);
+        }
         scroll.addView(listCol, LayoutHelper.createScroll(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+
+        int hubSelector = Theme.getColor(Theme.key_listSelector, rp);
+        int hubDivider = Theme.getColor(Theme.key_divider, rp);
+        if (hubDivider == 0) hubDivider = pal.borderSubtle;
 
         for (int i = 0; i < ALL_GUIDES.size(); i++) {
             final GuideSpec g = ALL_GUIDES.get(i);
@@ -852,21 +1016,15 @@ public final class ColgramGuideSheet {
             LinearLayout card = new LinearLayout(act);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(13), dp(11), dp(13), dp(11));
-            ColgramMenuChrome.attachTactileFeedback(
-                    card,
-                    ColgramUiKit.INNER_CARD_RADIUS_DP,
-                    pal.cardSurface,
-                    seen ? ColgramUiKit.withAlpha(pal.semanticEmerald, 0x45) : pal.borderSubtle,
-                    ColgramUiKit.withAlpha(g.accentColor, pal.dark ? 0x2A : 0x18)
-            );
+            card.setPadding(dp(14), dp(12), dp(14), dp(12));
+            card.setBackground(Theme.createSelectorDrawable(hubSelector, Theme.RIPPLE_MASK_ALL));
 
             FrameLayout iconBadge = ColgramUiKit.makeIconBadge(
                     act, g.iconRes, g.accentColor,
                     ColgramUiKit.withAlpha(g.accentColor, pal.dark ? 0x26 : 0x16),
-                    ColgramUiKit.withAlpha(g.accentColor, 0x42)
+                    0
             );
-            card.addView(iconBadge, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
+            card.addView(iconBadge, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
 
             LinearLayout texts = new LinearLayout(act);
             texts.setOrientation(LinearLayout.VERTICAL);
@@ -875,25 +1033,28 @@ public final class ColgramGuideSheet {
             TextView titleTv = new TextView(act);
             titleTv.setText(g.title);
             titleTv.setTextColor(pal.textPrimary);
-            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
-            titleTv.setTypeface(AndroidUtilities.bold());
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
+            titleTv.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
             texts.addView(titleTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             TextView subTv = new TextView(act);
             subTv.setText(g.shortSummary);
             subTv.setTextColor(pal.textSecondary);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
             subTv.setMaxLines(2);
             subTv.setEllipsize(TextUtils.TruncateAt.END);
             subTv.setLineSpacing(dp(1.5f), 1.0f);
             texts.addView(subTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
+            int pillColor = seen ? pal.semanticEmerald : g.accentColor;
+            int pillTextColor = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                    pillColor, pal.chipSurface, 0xFF93C5FD, 0xFF1D4ED8, 4.5);
             TextView pill = ColgramUiKit.makePillChip(
                     act,
-                    seen ? "✓ Пройден" : (g.steps.size() + " шага"),
-                    ColgramUiKit.withAlpha(seen ? pal.semanticEmerald : g.accentColor, pal.dark ? 0x28 : 0x15),
-                    seen ? pal.semanticEmerald : g.accentColor,
-                    ColgramUiKit.withAlpha(seen ? pal.semanticEmerald : g.accentColor, 0x44)
+                    seen ? "Пройден" : formatStepCountRu(g.steps.size()),
+                    ColgramUiKit.withAlpha(pillColor, pal.dark ? 0x26 : 0x16),
+                    pillTextColor,
+                    0
             );
             card.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                     Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
@@ -903,8 +1064,12 @@ public final class ColgramGuideSheet {
                 UI_HANDLER.postDelayed(() -> openGuidePlayerSheet(act, fragment, rp, g, 0), 150L);
             });
             listCol.addView(card, LayoutHelper.createLinear(
-                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT,
-                    0, 0, 0, i == ALL_GUIDES.size() - 1 ? 0 : 8));
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            if (i < ALL_GUIDES.size() - 1) {
+                View sep = new View(act);
+                sep.setBackgroundColor(hubDivider);
+                listCol.addView(sep, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 60, 0, 0, 0));
+            }
         }
 
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
@@ -1005,6 +1170,11 @@ public final class ColgramGuideSheet {
                 return "ColgramLocalProfileActivity".equals(cls);
             case GUIDE_PLUGINS:
                 return "ColgramPluginsActivity".equals(cls);
+            case GUIDE_NEWS:
+                return "ColgramNewsFeedActivity".equals(cls);
+            case GUIDE_CHATS_FILTERS:
+            case GUIDE_BATTERY_BACKUP:
+                return "ColgramSettingsActivity".equals(cls);
             default:
                 return false;
         }
@@ -1020,14 +1190,29 @@ public final class ColgramGuideSheet {
             case GUIDE_FAKECHAT:
                 return new ColgramFakeChatListActivity();
             case GUIDE_PRIVACY:
-                return new ColgramSettingsActivity();
+                return ColgramSettingsActivity.forCategory(ColgramSettingsActivity.CATEGORY_PRIVACY);
             case GUIDE_LOCAL_PROFILE:
                 return new ColgramLocalProfileActivity();
             case GUIDE_PLUGINS:
                 return new ColgramPluginsActivity();
+            case GUIDE_NEWS:
+                return new ColgramNewsFeedActivity();
+            case GUIDE_CHATS_FILTERS:
+                return ColgramSettingsActivity.forCategory(ColgramSettingsActivity.CATEGORY_CHATS);
+            case GUIDE_BATTERY_BACKUP:
+                return ColgramSettingsActivity.forCategory(ColgramSettingsActivity.CATEGORY_TOOLS);
             default:
                 return null;
         }
+    }
+
+    private static String formatStepCountRu(int count) {
+        int mod100 = Math.abs(count) % 100;
+        int mod10 = mod100 % 10;
+        if (mod100 >= 11 && mod100 <= 14) return count + " шагов";
+        if (mod10 == 1) return count + " шаг";
+        if (mod10 >= 2 && mod10 <= 4) return count + " шага";
+        return count + " шагов";
     }
 
     // -------------------------------------------------------------------------
@@ -1043,7 +1228,7 @@ public final class ColgramGuideSheet {
         btn.setTypeface(AndroidUtilities.bold());
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
-        btn.setPadding(dp(11), dp(7), dp(11), dp(7));
+        btn.setPadding(dp(9), dp(7), dp(9), dp(7));
         ColgramMenuChrome.attachTactileFeedback(btn, 999f, bg, stroke,
                 ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x2A : 0x18));
         return btn;

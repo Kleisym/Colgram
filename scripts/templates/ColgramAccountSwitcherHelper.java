@@ -188,7 +188,7 @@ public final class ColgramAccountSwitcherHelper {
             openAddAccount(fragment, currentAccount);
         });
 
-        String vaultTitle = "\uD83D\uDD10 \u0421\u0435\u0439\u0444 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u043E\u0432 (" + (activeCount + vaultCount) + ")";
+        String vaultTitle = "\u0421\u0435\u0439\u0444 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u043E\u0432 (" + (activeCount + vaultCount) + ")";
         o.add(R.drawable.msg_secret, vaultTitle, () -> {
             o.dismiss();
             showAccountVaultSheet(fragment, currentAccount);
@@ -317,9 +317,9 @@ public final class ColgramAccountSwitcherHelper {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), dp(12), dp(18), dp(18));
 
-        View handle = new View(activity);
-        handle.setBackground(Theme.createRoundRectDrawable(dp(2.5f), pal.dark ? 0x44FFFFFF : 0x300F172A));
-        root.addView(handle, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
+        root.addView(ColgramUiKit.makeDragHandle(activity, pal),
+                LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
+                        Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
 
         TextView sheetTitle = new TextView(activity);
         sheetTitle.setText("Сейф аккаунтов · без лимита");
@@ -763,9 +763,9 @@ public final class ColgramAccountSwitcherHelper {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), dp(12), dp(18), dp(18));
 
-        View handle = new View(activity);
-        handle.setBackground(Theme.createRoundRectDrawable(dp(2.5f), pal.dark ? 0x44FFFFFF : 0x300F172A));
-        root.addView(handle, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
+        root.addView(ColgramUiKit.makeDragHandle(activity, pal),
+                LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
+                        Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
 
         TextView sheetTitle = new TextView(activity);
         sheetTitle.setText("Экспорт и импорт аккаунтов");
@@ -780,14 +780,13 @@ public final class ColgramAccountSwitcherHelper {
         GradientDrawable infoBg = new GradientDrawable();
         infoBg.setColor(pal.chipSurface);
         infoBg.setCornerRadius(dp(12));
-        infoBg.setStroke(dp(1), pal.borderSubtle);
         infoCard.setBackground(infoBg);
         infoCard.setPadding(dp(12), dp(10), dp(12), dp(10));
 
         TextView sandboxNote = new TextView(activity);
-        sandboxNote.setText("🛡 " + ColgramAccountVaultPolicy.SANDBOX_ISOLATION_NOTICE_RU
-                + "\n\n⚠️ " + ColgramAccountVaultPolicy.DUPLICATE_AUTH_KEY_WARNING_RU
-                + "\n\n💡 Для входа с Telegram Desktop / официального клиента без выгрузки ключа используйте вход по QR-коду (Настройки -> Устройства).");
+        sandboxNote.setText(ColgramAccountVaultPolicy.SANDBOX_ISOLATION_NOTICE_RU
+                + "\n\n" + ColgramAccountVaultPolicy.DUPLICATE_AUTH_KEY_WARNING_RU
+                + "\n\nДля входа с Telegram Desktop / официального клиента без выгрузки ключа используйте вход по QR-коду (Настройки -> Устройства).");
         sandboxNote.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
         sandboxNote.setTextColor(pal.textSecondary);
         infoCard.addView(sandboxNote);

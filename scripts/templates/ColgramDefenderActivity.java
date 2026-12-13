@@ -122,6 +122,7 @@ public class ColgramDefenderActivity extends BaseFragment {
         ActionBarMenu menu = actionBar.createMenu();
         menu.addItem(MENU_SCAN, R.drawable.msg_retry).setContentDescription("Сканировать дыры сейчас");
         menu.addItem(MENU_CLEAN, R.drawable.msg_delete).setContentDescription("Очистить следы слежки");
+        menu.addItem(901, R.drawable.msg_info).setContentDescription("Интерактивный гайд");
 
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
@@ -132,6 +133,8 @@ public class ColgramDefenderActivity extends BaseFragment {
                     runScanAsync("manual-menu");
                 } else if (id == MENU_CLEAN) {
                     runCleanTracesAsync();
+                } else if (id == 901) {
+                    ColgramGuideSheet.showGuide(ColgramDefenderActivity.this, ColgramGuideSheet.GUIDE_PRIVACY);
                 }
             }
         });

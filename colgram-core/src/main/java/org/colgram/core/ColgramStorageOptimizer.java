@@ -159,6 +159,9 @@ public final class ColgramStorageOptimizer {
         if (parent != null && isExcludedDirectoryName(parent.getName())) {
             return true;
         }
+        if (ColgramInfiniteStorage.isAntiDeletePinned(file)) {
+            return true;
+        }
         if (isPathActive(file, activePaths)) {
             return true;
         }

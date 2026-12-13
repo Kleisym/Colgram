@@ -1572,6 +1572,9 @@ public final class ColgramStorageCapEnforcer {
         if (normLower.contains("/koliti_media/") && (lowerName.endsWith(".bin") || lowerName.endsWith(".pt"))) {
             return true;
         }
+        if (ColgramInfiniteStorage.isAntiDeletePinned(file)) {
+            return true;
+        }
         if (ColgramStorageOptimizer.isPathActive(file, activePaths)) {
             return true;
         }

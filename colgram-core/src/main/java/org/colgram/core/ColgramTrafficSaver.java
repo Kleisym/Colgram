@@ -1,0 +1,591 @@
+package org.colgram.core;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * ColgramTrafficSaver — Ultra-Low Data Usage engine for Colgram.
+ *
+ * Cuts wasteful Telegram background traffic dramatically (unviewed giant channel videos,
+ * stories prefetch, large GIFs, profile videos, animated sticker/emoji preloads, adjacent
+ * media preload bursts, and duplicate reconnect re-transfers) while:
+ * 1. Keeping visible chat photos, avatars, and opened News thumbnails instant & crisp.
+ * 2. Preserving incoming PM & small-chat Anti-Delete media (photos, voice notes, round
+ *    video notes, TTL/self-destructing media, and videos <= 20 MB) whenever Anti-Delete
+ *    and {@code preserveAntiDeleteMedia} (default ON) are enabled!
+ */
+public final class ColgramTrafficSaver {
+
+    public static final int MODE_OFF = 0;
+    public static final int MODE_SMART = 1;
+    public static final int MODE_ULTRA = 2;
+
+    public static final int CAT_VIDEO = 1;
+    public static final int CAT_STORY = 2;
+    public static final int CAT_GIF = 3;
+    public static final int CAT_PROFILE_VIDEO = 4;
+    public static final int CAT_ADJACENT_PRELOAD = 5;
+    public static final int CAT_DUPLICATE_RETRY = 6;
+    public static final int CAT_DOCUMENT = 7;
+
+    /** Media classification constants for policy evaluation. */
+    public static final int MEDIA_PHOTO = 1;
+    public static final int MEDIA_VIDEO = 2;
+    public static final int MEDIA_GIF = 3;
+    public static final int MEDIA_VOICE_AUDIO = 4;
+    public static final int MEDIA_DOCUMENT = 5;
+    public static final int MEDIA_STORY = 6;
+    public static final int MEDIA_AVATAR = 7;
+    public static final int MEDIA_PROFILE_VIDEO = 8;
+    public static final int MEDIA_NEWS_THUMB = 9;
+    public static final int MEDIA_ROUND_VIDEO = 10;
+
+    public static final long SMART_MAX_GIF_BYTES = 512L * 1024L;
+    public static final long ULTRA_MAX_PHOTO_MOBILE_BYTES = 512L * 1024L;
+    public static final long SMART_MAX_DOC_MOBILE_BYTES = 2L * 1024L * 1024L;
+    public static final long ULTRA_MAX_DOC_MOBILE_BYTES = 256L * 1024L;
+    /** Generous cap (20 MB) for incoming PM / small-chat Anti-Delete media auto-caching. */
+    public static final long ANTI_DELETE_MAX_VIDEO_BYTES = 20L * 1024L * 1024L;
+    public static final long DUPLICATE_RETRY_WINDOW_MS = 25_000L;
+
+    private static final String PREFS_NAME = "colgram_traffic_saver";
+    private static final String KEY_MODE = "traffic_saver_mode";
+    private static final String KEY_BLOCK_AUTO_VIDEO = "block_auto_video";
+    private static final String KEY_BLOCK_STORIES_PREFETCH = "block_stories_prefetch";
+    private static final String KEY_BLOCK_LARGE_GIFS = "block_large_gifs";
+    private static final String KEY_BLOCK_PROFILE_VIDEOS = "block_profile_videos";
+    private static final String KEY_BLOCK_ADJACENT_PRELOAD = "block_adjacent_preload";
+    private static final String KEY_PRESERVE_ANTI_DELETE_MEDIA = "preserve_anti_delete_media";
+    private static final String KEY_SAVED_BYTES_TOTAL = "saved_bytes_total";
+    private static final String KEY_BLOCKED_COUNT_TOTAL = "blocked_count_total";
+
+    private static volatile SharedPreferences prefs;
+    private static volatile int mode = MODE_SMART;
+    private static volatile boolean blockAutoVideo = true;
+    private static volatile boolean blockStoriesPrefetch = true;
+    private static volatile boolean blockLargeGifs = true;
+    private static volatile boolean blockProfileVideos = true;
+    private static volatile boolean blockAdjacentPreload = true;
+    private static volatile boolean preserveAntiDeleteMedia = true;
+
+    private static final AtomicLong savedBytesTotal = new AtomicLong(0L);
+    private static final AtomicLong savedBytesSession = new AtomicLong(0L);
+    private static final AtomicLong blockedCountTotal = new AtomicLong(0L);
+    private static final AtomicInteger blockedVideosCount = new AtomicInteger(0);
+    private static final AtomicInteger blockedStoriesCount = new AtomicInteger(0);
+    private static final AtomicInteger blockedGifsCount = new AtomicInteger(0);
+    private static final AtomicInteger blockedDuplicatesCount = new AtomicInteger(0);
+    private static volatile long lastPersistAtMs = 0L;
+
+    /** Tracks recently finished/in-flight file keys to prevent duplicate reconnect re-transfers. */
+    private static final ConcurrentHashMap<String, Long> recentCompletedTransfers = new ConcurrentHashMap<>();
+    private static final int MAX_RECENT_TRANSFERS = 512;
+
+    public static final class TrafficStats {
+        public final int mode;
+        public final long savedBytesTotal;
+        public final long savedBytesSession;
+        public final long blockedCountTotal;
+        public final int blockedVideos;
+        public final int blockedStories;
+        public final int blockedGifs;
+        public final int blockedDuplicates;
+        public final boolean preserveAntiDeleteMedia;
+
+        public TrafficStats(int mode, long savedBytesTotal, long savedBytesSession,
+                            long blockedCountTotal, int blockedVideos, int blockedStories,
+                            int blockedGifs, int blockedDuplicates, boolean preserveAntiDeleteMedia) {
+            this.mode = mode;
+            this.savedBytesTotal = savedBytesTotal;
+            this.savedBytesSession = savedBytesSession;
+            this.blockedCountTotal = blockedCountTotal;
+            this.blockedVideos = blockedVideos;
+            this.blockedStories = blockedStories;
+            this.blockedGifs = blockedGifs;
+            this.blockedDuplicates = blockedDuplicates;
+            this.preserveAntiDeleteMedia = preserveAntiDeleteMedia;
+        }
+    }
+
+    private ColgramTrafficSaver() {}
+
+    public static void init(Context ctx) {
+        if (ctx == null || prefs != null) return;
+        synchronized (ColgramTrafficSaver.class) {
+            if (prefs != null) return;
+            Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            mode = clampMode(sp.getInt(KEY_MODE, MODE_SMART));
+            blockAutoVideo = sp.getBoolean(KEY_BLOCK_AUTO_VIDEO, true);
+            blockStoriesPrefetch = sp.getBoolean(KEY_BLOCK_STORIES_PREFETCH, true);
+            blockLargeGifs = sp.getBoolean(KEY_BLOCK_LARGE_GIFS, true);
+            blockProfileVideos = sp.getBoolean(KEY_BLOCK_PROFILE_VIDEOS, true);
+            blockAdjacentPreload = sp.getBoolean(KEY_BLOCK_ADJACENT_PRELOAD, true);
+            preserveAntiDeleteMedia = sp.getBoolean(KEY_PRESERVE_ANTI_DELETE_MEDIA, true);
+            savedBytesTotal.set(Math.max(0L, sp.getLong(KEY_SAVED_BYTES_TOTAL, 0L)));
+            blockedCountTotal.set(Math.max(0L, sp.getLong(KEY_BLOCKED_COUNT_TOTAL, 0L)));
+            prefs = sp;
+        }
+    }
+
+    private static int clampMode(int m) {
+        if (m < MODE_OFF) return MODE_OFF;
+        if (m > MODE_ULTRA) return MODE_ULTRA;
+        return m;
+    }
+
+    public static boolean isEnabled() {
+        return mode != MODE_OFF || ColgramShieldConfig.isDataSaverModeEnabled();
+    }
+
+    public static boolean isEnabled(Context ctx) {
+        init(ctx);
+        return isEnabled();
+    }
+
+    public static void setEnabled(Context ctx, boolean enabled) {
+        setMode(ctx, enabled ? (mode == MODE_OFF ? MODE_SMART : mode) : MODE_OFF);
+    }
+
+    public static int getMode() {
+        if (mode == MODE_OFF && ColgramShieldConfig.isDataSaverModeEnabled()) {
+            return MODE_SMART;
+        }
+        return mode;
+    }
+
+    public static int getMode(Context ctx) {
+        init(ctx);
+        return getMode();
+    }
+
+    public static void setMode(Context ctx, int newMode) {
+        init(ctx);
+        int clamped = clampMode(newMode);
+        mode = clamped;
+        SharedPreferences sp = prefs;
+        if (sp != null) {
+            sp.edit().putInt(KEY_MODE, clamped).apply();
+        }
+        try {
+            if (ctx != null) ColgramShieldConfig.init(ctx);
+            ColgramShieldConfig.setDataSaverModeEnabled(clamped == MODE_ULTRA);
+        } catch (Throwable ignored) {}
+    }
+
+    public static String getModeLabel(Context ctx) {
+        int m = getMode(ctx);
+        if (m == MODE_ULTRA) return "Ультра (минимум трафика)";
+        if (m == MODE_SMART) return "Умная экономия";
+        return "Выкл (стандартный Telegram)";
+    }
+
+    /**
+     * When ON (default true) and Anti-Delete is enabled, incoming PM / small-chat photos,
+     * voice notes, round video notes (кружки), TTL/view-once media, and videos <= 20 MB are
+     * ALWAYS exempt from Traffic Saver blocking so deleted media is already saved locally!
+     */
+    public static boolean isPreserveAntiDeleteMedia(Context ctx) {
+        init(ctx);
+        return preserveAntiDeleteMedia;
+    }
+
+    public static boolean isPreserveAntiDeleteMedia() {
+        return preserveAntiDeleteMedia;
+    }
+
+    public static void setPreserveAntiDeleteMedia(Context ctx, boolean enabled) {
+        init(ctx);
+        preserveAntiDeleteMedia = enabled;
+        SharedPreferences sp = prefs;
+        if (sp != null) sp.edit().putBoolean(KEY_PRESERVE_ANTI_DELETE_MEDIA, enabled).apply();
+    }
+
+    public static boolean isBlockAutoVideoEnabled(Context ctx) {
+        init(ctx);
+        return mode != MODE_OFF && (mode == MODE_ULTRA || blockAutoVideo);
+    }
+
+    public static void setBlockAutoVideoEnabled(Context ctx, boolean enabled) {
+        init(ctx);
+        blockAutoVideo = enabled;
+        SharedPreferences sp = prefs;
+        if (sp != null) sp.edit().putBoolean(KEY_BLOCK_AUTO_VIDEO, enabled).apply();
+    }
+
+    public static boolean isBlockStoriesPrefetchEnabled(Context ctx) {
+        init(ctx);
+        return mode != MODE_OFF && (mode == MODE_ULTRA || blockStoriesPrefetch);
+    }
+
+    public static void setBlockStoriesPrefetchEnabled(Context ctx, boolean enabled) {
+        init(ctx);
+        blockStoriesPrefetch = enabled;
+        SharedPreferences sp = prefs;
+        if (sp != null) sp.edit().putBoolean(KEY_BLOCK_STORIES_PREFETCH, enabled).apply();
+    }
+
+    public static boolean isBlockLargeGifsEnabled(Context ctx) {
+        init(ctx);
+        return mode != MODE_OFF && (mode == MODE_ULTRA || blockLargeGifs);
+    }
+
+    public static void setBlockLargeGifsEnabled(Context ctx, boolean enabled) {
+        init(ctx);
+        blockLargeGifs = enabled;
+        SharedPreferences sp = prefs;
+        if (sp != null) sp.edit().putBoolean(KEY_BLOCK_LARGE_GIFS, enabled).apply();
+    }
+
+    public static boolean isBlockProfileVideosEnabled(Context ctx) {
+        init(ctx);
+        return mode != MODE_OFF && (mode == MODE_ULTRA || blockProfileVideos);
+    }
+
+    public static void setBlockProfileVideosEnabled(Context ctx, boolean enabled) {
+        init(ctx);
+        blockProfileVideos = enabled;
+        SharedPreferences sp = prefs;
+        if (sp != null) sp.edit().putBoolean(KEY_BLOCK_PROFILE_VIDEOS, enabled).apply();
+    }
+
+    public static boolean isBlockAdjacentPreloadEnabled(Context ctx) {
+        init(ctx);
+        return mode != MODE_OFF && (mode == MODE_ULTRA || blockAdjacentPreload);
+    }
+
+    public static void setBlockAdjacentPreloadEnabled(Context ctx, boolean enabled) {
+        init(ctx);
+        blockAdjacentPreload = enabled;
+        SharedPreferences sp = prefs;
+        if (sp != null) sp.edit().putBoolean(KEY_BLOCK_ADJACENT_PRELOAD, enabled).apply();
+    }
+
+    /**
+     * Non-negotiable Anti-Delete Media Exemption:
+     * Returns true when incoming PM / small-chat media (photos, voice notes, round video notes,
+     * TTL/view-once self-destructing media, and videos <= 20 MB) MUST be allowed to auto-cache
+     * so deleting the message seconds later never loses the media.
+     */
+    public static boolean isExemptForAntiDelete(int mediaType, long sizeBytes,
+                                                boolean isPmOrSmallChat,
+                                                boolean isTtlOrViewOnce,
+                                                boolean antiDeleteEnabled) {
+        if (!antiDeleteEnabled || !preserveAntiDeleteMedia) return false;
+        if (isTtlOrViewOnce) {
+            return sizeBytes <= 0L || sizeBytes <= ANTI_DELETE_MAX_VIDEO_BYTES;
+        }
+        if (!isPmOrSmallChat) return false;
+        if (mediaType == MEDIA_PHOTO || mediaType == MEDIA_VOICE_AUDIO || mediaType == MEDIA_ROUND_VIDEO) {
+            return sizeBytes <= 0L || sizeBytes <= ANTI_DELETE_MAX_VIDEO_BYTES;
+        }
+        if (mediaType == MEDIA_VIDEO) {
+            return sizeBytes <= 0L || sizeBytes <= ANTI_DELETE_MAX_VIDEO_BYTES;
+        }
+        return false;
+    }
+
+    /** Convenience overload reading live ColgramConfig.isAntiDeleteEnabled(). */
+    public static boolean isExemptForAntiDelete(int mediaType, long sizeBytes,
+                                                boolean isPmOrSmallChat,
+                                                boolean isTtlOrViewOnce) {
+        return isExemptForAntiDelete(mediaType, sizeBytes, isPmOrSmallChat,
+                isTtlOrViewOnce, ColgramConfig.isAntiDeleteEnabled());
+    }
+
+    /**
+     * Evaluates whether an automatic/background media download should be blocked.
+     * NEVER blocks visible avatars, opened News thumbnails, or Anti-Delete exempt PM/small-chat/TTL media.
+     */
+    public static boolean shouldBlockAutoDownload(int mediaType, long sizeBytes,
+                                                  boolean isWifi, boolean isForeground) {
+        return shouldBlockAutoDownload(mediaType, sizeBytes, isWifi, isForeground,
+                false, false, ColgramConfig.isAntiDeleteEnabled());
+    }
+
+    public static boolean shouldBlockAutoDownload(int mediaType, long sizeBytes,
+                                                  boolean isWifi, boolean isForeground,
+                                                  boolean isPmOrSmallChat,
+                                                  boolean isTtlOrViewOnce,
+                                                  boolean antiDeleteEnabled) {
+        int m = getMode();
+        if (m == MODE_OFF) return false;
+        if (mediaType == MEDIA_AVATAR || mediaType == MEDIA_NEWS_THUMB) {
+            return false;
+        }
+        if (isExemptForAntiDelete(mediaType, sizeBytes, isPmOrSmallChat, isTtlOrViewOnce, antiDeleteEnabled)) {
+            return false;
+        }
+        // Background downloads on non-WiFi or in ULTRA mode: block heavy non-critical background pulls
+        if (!isForeground && (!isWifi || m == MODE_ULTRA)) {
+            if (mediaType == MEDIA_VIDEO || mediaType == MEDIA_STORY
+                    || mediaType == MEDIA_GIF || mediaType == MEDIA_PROFILE_VIDEO
+                    || (mediaType == MEDIA_DOCUMENT && sizeBytes > 256L * 1024L)) {
+                recordBlockedBytes(categoryForMedia(mediaType), estimateBytes(mediaType, sizeBytes));
+                return true;
+            }
+        }
+        if (mediaType == MEDIA_STORY && (m == MODE_ULTRA || blockStoriesPrefetch)) {
+            recordBlockedBytes(CAT_STORY, estimateBytes(MEDIA_STORY, sizeBytes));
+            return true;
+        }
+        if (mediaType == MEDIA_PROFILE_VIDEO && (m == MODE_ULTRA || blockProfileVideos)) {
+            recordBlockedBytes(CAT_PROFILE_VIDEO, estimateBytes(MEDIA_PROFILE_VIDEO, sizeBytes));
+            return true;
+        }
+        if (mediaType == MEDIA_VIDEO && (m == MODE_ULTRA || blockAutoVideo)) {
+            if (m == MODE_ULTRA || !isWifi || sizeBytes <= 0L || sizeBytes > 512L * 1024L) {
+                recordBlockedBytes(CAT_VIDEO, estimateBytes(MEDIA_VIDEO, sizeBytes));
+                return true;
+            }
+        }
+        if (mediaType == MEDIA_GIF && (m == MODE_ULTRA || blockLargeGifs)) {
+            long gifCap = (m == MODE_ULTRA) ? (128L * 1024L) : SMART_MAX_GIF_BYTES;
+            if (sizeBytes <= 0L || sizeBytes > gifCap) {
+                recordBlockedBytes(CAT_GIF, estimateBytes(MEDIA_GIF, sizeBytes));
+                return true;
+            }
+        }
+        if (mediaType == MEDIA_DOCUMENT) {
+            long docCap = (m == MODE_ULTRA)
+                    ? (isWifi ? 1024L * 1024L : ULTRA_MAX_DOC_MOBILE_BYTES)
+                    : (isWifi ? 10L * 1024L * 1024L : SMART_MAX_DOC_MOBILE_BYTES);
+            if (sizeBytes > docCap) {
+                recordBlockedBytes(CAT_DOCUMENT, sizeBytes);
+                return true;
+            }
+        }
+        if (mediaType == MEDIA_PHOTO) {
+            if (m == MODE_ULTRA && !isWifi && !isForeground && sizeBytes > ULTRA_MAX_PHOTO_MOBILE_BYTES) {
+                recordBlockedBytes(CAT_ADJACENT_PRELOAD, sizeBytes);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /** Policy gate for unviewed story preloads (StoriesController.preloadStory). */
+    public static boolean shouldBlockStoryPreload(boolean isVideo, long sizeBytes, boolean isWifi) {
+        int m = getMode();
+        if (m == MODE_OFF) return false;
+        if (m == MODE_ULTRA || blockStoriesPrefetch || (isVideo && blockAutoVideo)) {
+            long est = sizeBytes > 0L ? sizeBytes : (isVideo ? 1_800_000L : 220_000L);
+            recordBlockedBytes(CAT_STORY, est);
+            return true;
+        }
+        return !isWifi && isVideo;
+    }
+
+    /** Policy gate for background video/adjacent media preloads in FileLoadOperation / FileLoader. */
+    public static boolean shouldBlockBackgroundPreload(boolean isPreloadVideo, boolean isLowPriority,
+                                                       boolean isAvatarOrThumb, boolean isGifOrAnim,
+                                                       long totalBytes, boolean isWifi) {
+        return shouldBlockBackgroundPreload(isPreloadVideo, isLowPriority, isAvatarOrThumb,
+                isGifOrAnim, totalBytes, isWifi, false);
+    }
+
+    public static boolean shouldBlockBackgroundPreload(boolean isPreloadVideo, boolean isLowPriority,
+                                                       boolean isAvatarOrThumb, boolean isGifOrAnim,
+                                                       long totalBytes, boolean isWifi,
+                                                       boolean isAntiDeleteCritical) {
+        int m = getMode();
+        if (m == MODE_OFF) return false;
+        if (isAvatarOrThumb) return false;
+        if (isAntiDeleteCritical && preserveAntiDeleteMedia && ColgramConfig.isAntiDeleteEnabled()
+                && (totalBytes <= 0L || totalBytes <= ANTI_DELETE_MAX_VIDEO_BYTES)) {
+            return false;
+        }
+        if (isPreloadVideo && (m == MODE_ULTRA || blockAutoVideo || blockAdjacentPreload)) {
+            long est = totalBytes > 0L ? Math.min(totalBytes, 2L * 1024L * 1024L) : 1_200_000L;
+            recordBlockedBytes(CAT_VIDEO, est);
+            return true;
+        }
+        if (isLowPriority && isGifOrAnim && (m == MODE_ULTRA || blockLargeGifs)) {
+            long cap = (m == MODE_ULTRA) ? (128L * 1024L) : SMART_MAX_GIF_BYTES;
+            if (totalBytes <= 0L || totalBytes > cap) {
+                recordBlockedBytes(CAT_GIF, totalBytes > 0L ? totalBytes : 800_000L);
+                return true;
+            }
+        }
+        if (isLowPriority && (m == MODE_ULTRA || blockAdjacentPreload) && (!isWifi || m == MODE_ULTRA)) {
+            if (totalBytes > (m == MODE_ULTRA ? 256L * 1024L : 1024L * 1024L)) {
+                recordBlockedBytes(CAT_ADJACENT_PRELOAD, totalBytes);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Whether parallel speed boost should be suppressed for this operation to avoid multi-stream waste. */
+    public static boolean shouldSuppressSpeedBoost(boolean isPreloadVideo, boolean isWifi, boolean isLowPriority) {
+        int m = getMode();
+        if (m == MODE_OFF) return false;
+        if (isPreloadVideo) return true;
+        if (m == MODE_ULTRA) return !isWifi || isLowPriority;
+        return !isWifi && isLowPriority;
+    }
+
+    public static void markTransferCompleted(String fileKey, long nowMs) {
+        if (fileKey == null || fileKey.isEmpty()) return;
+        if (recentCompletedTransfers.size() >= MAX_RECENT_TRANSFERS) {
+            recentCompletedTransfers.entrySet().removeIf(
+                    e -> nowMs - e.getValue() >= DUPLICATE_RETRY_WINDOW_MS);
+            if (recentCompletedTransfers.size() >= MAX_RECENT_TRANSFERS) {
+                recentCompletedTransfers.clear();
+            }
+        }
+        recentCompletedTransfers.put(fileKey, nowMs);
+    }
+
+    public static boolean isDuplicateRecentTransfer(String fileKey, long sizeBytes, long nowMs) {
+        if (getMode() == MODE_OFF || fileKey == null || fileKey.isEmpty()) return false;
+        Long ts = recentCompletedTransfers.get(fileKey);
+        if (ts == null) return false;
+        if (nowMs - ts < DUPLICATE_RETRY_WINDOW_MS) {
+            recordBlockedBytes(CAT_DUPLICATE_RETRY, sizeBytes > 0L ? sizeBytes : 128L * 1024L);
+            return true;
+        }
+        recentCompletedTransfers.remove(fileKey, ts);
+        return false;
+    }
+
+    public static void recordBlockedBytes(int category, long bytes) {
+        long safe = Math.max(0L, bytes);
+        if (safe > 0L) {
+            savedBytesTotal.addAndGet(safe);
+            savedBytesSession.addAndGet(safe);
+        }
+        blockedCountTotal.incrementAndGet();
+        if (category == CAT_VIDEO || category == CAT_PROFILE_VIDEO) blockedVideosCount.incrementAndGet();
+        else if (category == CAT_STORY) blockedStoriesCount.incrementAndGet();
+        else if (category == CAT_GIF) blockedGifsCount.incrementAndGet();
+        else if (category == CAT_DUPLICATE_RETRY) blockedDuplicatesCount.incrementAndGet();
+        persistCountersDebounced();
+    }
+
+    private static void persistCountersDebounced() {
+        SharedPreferences sp = prefs;
+        if (sp == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastPersistAtMs < 5_000L) return;
+        lastPersistAtMs = now;
+        try {
+            sp.edit()
+                    .putLong(KEY_SAVED_BYTES_TOTAL, savedBytesTotal.get())
+                    .putLong(KEY_BLOCKED_COUNT_TOTAL, blockedCountTotal.get())
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    public static long getSavedBytesTotal(Context ctx) {
+        init(ctx);
+        return savedBytesTotal.get();
+    }
+
+    public static long getSavedBytesSession() {
+        return savedBytesSession.get();
+    }
+
+    public static long getBlockedCountTotal(Context ctx) {
+        init(ctx);
+        return blockedCountTotal.get();
+    }
+
+    public static TrafficStats getStats(Context ctx) {
+        init(ctx);
+        return new TrafficStats(
+                getMode(),
+                savedBytesTotal.get(),
+                savedBytesSession.get(),
+                blockedCountTotal.get(),
+                blockedVideosCount.get(),
+                blockedStoriesCount.get(),
+                blockedGifsCount.get(),
+                blockedDuplicatesCount.get(),
+                preserveAntiDeleteMedia);
+    }
+
+    public static void resetStats(Context ctx) {
+        init(ctx);
+        savedBytesTotal.set(0L);
+        savedBytesSession.set(0L);
+        blockedCountTotal.set(0L);
+        blockedVideosCount.set(0);
+        blockedStoriesCount.set(0);
+        blockedGifsCount.set(0);
+        blockedDuplicatesCount.set(0);
+        SharedPreferences sp = prefs;
+        if (sp != null) {
+            sp.edit()
+                    .putLong(KEY_SAVED_BYTES_TOTAL, 0L)
+                    .putLong(KEY_BLOCKED_COUNT_TOTAL, 0L)
+                    .apply();
+        }
+    }
+
+    public static String formatSavedSummary(Context ctx) {
+        init(ctx);
+        long saved = savedBytesTotal.get();
+        int m = getMode();
+        String modeStr = m == MODE_ULTRA ? "Ультра" : (m == MODE_SMART ? "Умная" : "Выкл");
+        String ad = preserveAntiDeleteMedia ? " · Антиудаление защищено" : "";
+        if (saved <= 0L) {
+            return modeStr + ad;
+        }
+        return modeStr + " · Сэкономлено: " + formatBytes(saved) + ad;
+    }
+
+    public static String formatBytes(long bytes) {
+        if (bytes < 1024L) return bytes + " Б";
+        if (bytes < 1024L * 1024L) return String.format(Locale.US, "%.1f КБ", bytes / 1024.0d);
+        if (bytes < 1024L * 1024L * 1024L) return String.format(Locale.US, "%.1f МБ", bytes / (1024.0d * 1024.0d));
+        return String.format(Locale.US, "%.2f ГБ", bytes / (1024.0d * 1024.0d * 1024.0d));
+    }
+
+    private static int categoryForMedia(int mediaType) {
+        if (mediaType == MEDIA_STORY) return CAT_STORY;
+        if (mediaType == MEDIA_GIF) return CAT_GIF;
+        if (mediaType == MEDIA_PROFILE_VIDEO) return CAT_PROFILE_VIDEO;
+        if (mediaType == MEDIA_DOCUMENT) return CAT_DOCUMENT;
+        return CAT_VIDEO;
+    }
+
+    private static long estimateBytes(int mediaType, long declared) {
+        if (declared > 0L) return declared;
+        switch (mediaType) {
+            case MEDIA_VIDEO: return 2_500_000L;
+            case MEDIA_STORY: return 1_500_000L;
+            case MEDIA_GIF: return 900_000L;
+            case MEDIA_PROFILE_VIDEO: return 700_000L;
+            case MEDIA_DOCUMENT: return 1_000_000L;
+            default: return 256_000L;
+        }
+    }
+
+    /** Pure-JVM test reset. */
+    public static void resetForTest() {
+        prefs = null;
+        mode = MODE_SMART;
+        blockAutoVideo = true;
+        blockStoriesPrefetch = true;
+        blockLargeGifs = true;
+        blockProfileVideos = true;
+        blockAdjacentPreload = true;
+        preserveAntiDeleteMedia = true;
+        savedBytesTotal.set(0L);
+        savedBytesSession.set(0L);
+        blockedCountTotal.set(0L);
+        blockedVideosCount.set(0);
+        blockedStoriesCount.set(0);
+        blockedGifsCount.set(0);
+        blockedDuplicatesCount.set(0);
+        recentCompletedTransfers.clear();
+        lastPersistAtMs = 0L;
+    }
+}

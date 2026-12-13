@@ -120,7 +120,9 @@ public final class ColgramDcRemap {
         synchronized (ColgramDcRemap.class) {
             if (boundPort > 0) return boundPort;
             try {
-                ServerSocket ss = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
+                ServerSocket ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 64);
                 boundPort = ss.getLocalPort();
                 listener = ss;
                 Thread t = new Thread(() -> {

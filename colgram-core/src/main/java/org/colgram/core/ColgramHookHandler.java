@@ -134,10 +134,9 @@ public class ColgramHookHandler {
                         ColgramWarpTunnel.bringUp(appContext, restoreEpoch);
                     } catch (Throwable t) {
                         ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
-                            ColgramConfig.setWarpEnabled(false);
-                            ColgramProxyManager.notifyProxySettingsChanged();
+                            ColgramWarpTunnel.engageBypassFailover(appContext, t.getMessage(), true);
                         });
-                        android.util.Log.w("ColgramHookHandler", "WARP restore failed: " + t.getMessage());
+                        android.util.Log.w("ColgramHookHandler", "WARP restore failed (bypass failover active): " + t.getMessage());
                     }
                 }, "colgram-warp-restore").start();
             }
@@ -146,10 +145,10 @@ public class ColgramHookHandler {
         }
     }
 
-    /** True when built-in DPI bypass may be auto-restarted (not WARP and not explicitly stopped). */
+    /** True when built-in DPI bypass may be auto-restarted (not actively carried by WARP and not explicitly stopped). */
     public static boolean canAutoRestartDpiBypass() {
         return ColgramConfig.isBuiltinProxyEnabled()
-                && !ColgramConfig.isWarpEnabled()
+                && (!ColgramConfig.isWarpEnabled() || !ColgramWarpTunnel.isUp())
                 && !ColgramDpiBypass.wasExplicitlyStopped();
     }
 
@@ -1784,6 +1783,102 @@ public class ColgramHookHandler {
     }
 
     /**
+     * Builds the canonical set of dialog keys (PM, group, or channel negative + legacy positive ID)
+     * for bulk-cleaning locally preserved deleted messages without touching any other dialog.
+     */
+    public static java.util.ArrayList<Long> buildCleanupDialogKeys(long dialogId, long channelId) {
+        java.util.ArrayList<Long> keys = new java.util.ArrayList<>(3);
+        if (channelId > 0L) {
+            long negChan = -channelId;
+            keys.add(negChan);
+            if (dialogId != 0L && dialogId != negChan) {
+                keys.add(dialogId);
+            }
+            if (channelId != dialogId) {
+                keys.add(channelId);
+            }
+        } else if (dialogId != 0L) {
+            keys.add(dialogId);
+        }
+        return keys;
+    }
+
+    /**
+     * Collects ALL locally saved deleted message IDs for the given chat/group/channel regardless
+     * of whether anti-delete is currently toggled on/off for that dialog.
+     */
+    public static java.util.ArrayList<Integer> collectSavedDeletedMessageIdsForCleanup(
+            int account, long dialogId, long channelId) {
+        java.util.ArrayList<Integer> result = new java.util.ArrayList<>();
+        if (appContext == null) return result;
+        java.util.ArrayList<Long> keys = buildCleanupDialogKeys(dialogId, channelId);
+        if (keys.isEmpty()) return result;
+        int acc = resolveAccountOrSelected(account);
+        ColgramDatabase db = ColgramDatabase.getInstance(appContext);
+        java.util.LinkedHashSet<Integer> seen = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < keys.size(); i++) {
+            java.util.List<Integer> ids = db.getDeletedMessageIdsForDialog(acc, keys.get(i));
+            if (ids == null) continue;
+            for (int j = 0; j < ids.size(); j++) {
+                Integer mid = ids.get(j);
+                if (mid != null && mid > 0) {
+                    seen.add(mid);
+                }
+            }
+        }
+        result.addAll(seen);
+        return result;
+    }
+
+    /**
+     * Permanently purges a confirmed batch of locally saved deleted messages from ColgramDatabase
+     * (in-memory tombstones synchronously + SQLite/preview files asynchronously) across canonical
+     * and legacy channel dialog keys without touching real non-deleted messages or other dialogs.
+     */
+    public static int purgeSavedDeletedMessagesBatch(
+            int account, long dialogId, long channelId, java.util.Collection<Integer> messageIds) {
+        if (messageIds == null || messageIds.isEmpty()) return 0;
+        java.util.ArrayList<Long> keys = buildCleanupDialogKeys(dialogId, channelId);
+        if (keys.isEmpty()) return 0;
+        java.util.LinkedHashSet<Integer> uniquePositive = new java.util.LinkedHashSet<>();
+        for (Integer mid : messageIds) {
+            if (mid != null && mid > 0) {
+                uniquePositive.add(mid);
+            }
+        }
+        if (uniquePositive.isEmpty()) return 0;
+        java.util.ArrayList<Integer> batch = new java.util.ArrayList<>(uniquePositive);
+        int acc = resolveAccountOrSelected(account);
+        for (int i = 0; i < keys.size(); i++) {
+            long key = keys.get(i);
+            purgeMessagesCompletely(acc, key, batch);
+            if (appContext != null) {
+                try {
+                    ColgramInfiniteStorage.unpinAntiDeleteMessages(appContext, key, batch);
+                } catch (Throwable ignored) {}
+            }
+        }
+        return batch.size();
+    }
+
+    /** Formats a Russian pluralized count for bulk-cleared deleted messages (e.g. "5 удалённых сообщений"). */
+    public static String formatDeletedCleanupCountRu(int count) {
+        int abs = Math.abs(count);
+        int mod100 = abs % 100;
+        int mod10 = mod100 % 10;
+        if (mod100 >= 11 && mod100 <= 14) {
+            return count + " удалённых сообщений";
+        }
+        if (mod10 == 1) {
+            return count + " удалённое сообщение";
+        }
+        if (mod10 >= 2 && mod10 <= 4) {
+            return count + " удалённых сообщения";
+        }
+        return count + " удалённых сообщений";
+    }
+
+    /**
      * HOOK: Called when user clicks "История правок" in context menu.
      *
      * NOTE ON MODULE BOUNDARIES: colgram-core compiles BEFORE TMessagesProj, so it
@@ -2034,7 +2129,13 @@ public class ColgramHookHandler {
      * Prevents unlinking media for preserved messages.
      */
     public static boolean shouldPreventMediaDeletion(File file) {
-        if (!ColgramConfig.isPreserveMediaEnabled() || file == null || !file.exists()) {
+        if (file == null || !file.exists()) {
+            return false;
+        }
+        if (ColgramInfiniteStorage.isAntiDeletePinned(file)) {
+            return true;
+        }
+        if (!ColgramConfig.isPreserveMediaEnabled()) {
             return false;
         }
         // Only protect preserved revision archives, wallpapers, and explicitly vaulted media —

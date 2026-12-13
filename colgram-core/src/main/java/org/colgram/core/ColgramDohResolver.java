@@ -2187,8 +2187,9 @@ public final class ColgramDohResolver {
             final InetAddress pinnedAddr,
             final int connectTimeoutMs,
             final int readTimeoutMs) throws java.io.IOException {
-        final java.net.ServerSocket ss = new java.net.ServerSocket(
-                0, 8, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+        final java.net.ServerSocket ss = new java.net.ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new java.net.InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), 0), 8);
         final int acceptTimeout = Math.max(5000, connectTimeoutMs + 2000);
         ss.setSoTimeout(acceptTimeout);
         Runnable worker = () -> runProtectedProxyBridge(

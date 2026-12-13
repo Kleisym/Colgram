@@ -398,17 +398,17 @@ public final class ColgramAiSheet {
         this.cTextPrimary = pal.textPrimary;
         this.cTextSecondary = pal.textSecondary;
         if (isDark) {
-            cCodeBg = pal.cyber ? 0xFF0A0B0F : 0xFF0D111A;
-            cCodeFg = 0xFFFDA4AF;
-            cMathBg = 0x2438BDF8;
-            cMathFg = 0xFFF1F5F9;
-            cIconMuted = 0xFFCBD5E1;
+            cCodeBg = pal.inputSurface;
+            cCodeFg = pal.accentSecondary;
+            cMathBg = pal.accentSoft;
+            cMathFg = pal.textPrimary;
+            cIconMuted = pal.textSecondary;
         } else {
-            cCodeBg = 0xFFEDF2F7;
-            cCodeFg = 0xFFBE123C;
-            cMathBg = 0x16E11D48;
-            cMathFg = 0xFF0F172A;
-            cIconMuted = 0xFF475569;
+            cCodeBg = pal.inputSurface;
+            cCodeFg = pal.accentPrimary;
+            cMathBg = pal.accentSoft;
+            cMathFg = pal.textPrimary;
+            cIconMuted = pal.textSecondary;
         }
 
         this.sheet = new BottomSheet(act, true) {
@@ -453,12 +453,8 @@ public final class ColgramAiSheet {
             else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) allowHandleSwipeDismiss = false;
             return false;
         });
-        View handle = new View(act);
-        GradientDrawable handleBg = new GradientDrawable();
-        handleBg.setColor(isDark ? 0x38FFFFFF : 0x260F172A);
-        handleBg.setCornerRadius(dp(99));
-        handle.setBackground(handleBg);
-        handleZone.addView(handle, LayoutHelper.createFrame(40, 4.5f, Gravity.CENTER));
+        handleZone.addView(ColgramUiKit.makeDragHandle(act, pal),
+                LayoutHelper.createFrame(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP, Gravity.CENTER));
         root.addView(handleZone, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         // Sleek minimal Header
@@ -578,7 +574,7 @@ public final class ColgramAiSheet {
             if (ColgramKolitiVoice.isSpeakingNow()) {
                 ColgramKolitiVoice.stopSpeaking();
                 updateVoiceOverPillUi(act);
-                Toast.makeText(act, "⏹ Озвучка остановлена", Toast.LENGTH_SHORT).show();
+                Toast.makeText(act, "Озвучка остановлена", Toast.LENGTH_SHORT).show();
                 return;
             }
             boolean next = !ColgramAiConfig.isVoiceOverEnabled(act);
@@ -588,8 +584,8 @@ public final class ColgramAiSheet {
             }
             updateVoiceOverPillUi(act);
             Toast.makeText(act,
-                    next ? ("🔊 Озвучка включена (" + ColgramKolitiVoice.getVoiceEngineSummary(act) + ")")
-                            : "🔇 Озвучка ответов отключена",
+                    next ? ("Озвучка включена (" + ColgramKolitiVoice.getVoiceEngineSummary(act) + ")")
+                            : "Озвучка ответов отключена",
                     Toast.LENGTH_SHORT).show();
         });
         voiceOverPill.setOnLongClickListener(v -> {
@@ -829,7 +825,7 @@ public final class ColgramAiSheet {
             updateVoiceOverPillUi(act);
             if (!busyGenerating) {
                 if (active && label != null && !label.isEmpty()) {
-                    statusLine.setText("🔊 " + label);
+                    statusLine.setText("Озвучка: " + label);
                 } else {
                     statusLine.setText(ColgramAiEngine.getInstance().buildStatusSummary(act));
                 }
@@ -1461,7 +1457,7 @@ public final class ColgramAiSheet {
                     }
                     String caption = (finalText != null && !finalText.trim().isEmpty())
                             ? finalText.trim()
-                            : "🎵 Ладно, держи мою фирменную песню!";
+                            : "Ладно, держи мою фирменную песню!";
                     String songFooter = "Koliti • Фирменная песня";
                     lastFooterTelemetry = footerInfo == null ? "" : footerInfo;
                     if (activeSession != null) {
@@ -1469,7 +1465,7 @@ public final class ColgramAiSheet {
                                 java.util.Collections.singletonList(ColgramKolitiVoice.MEDIA_TAG_SONG));
                     }
                     addKolitiAudioBubble(false, caption, songFooter, ColgramKolitiVoice.MEDIA_TAG_SONG, R.raw.koliti_song, null, true);
-                    statusLine.setText("🎵 Koliti поёт свою песню…");
+                    statusLine.setText("Koliti поёт свою песню…");
                     scrollToBottomSmooth();
                     return;
                 }
@@ -2863,16 +2859,14 @@ public final class ColgramAiSheet {
                 itemWrap.addView(docCard, LayoutHelper.createFrame(134, 58, Gravity.BOTTOM | Gravity.START, 0, 6, 6, 0));
             }
 
-            TextView removeBtn = new TextView(ctx);
-            removeBtn.setText("×");
-            removeBtn.setTextColor(Color.WHITE);
-            removeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
-            removeBtn.setTypeface(AndroidUtilities.bold());
-            removeBtn.setGravity(Gravity.CENTER);
+            ImageView removeBtn = new ImageView(ctx);
+            removeBtn.setImageResource(R.drawable.msg_close);
+            removeBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            removeBtn.setPadding(dp(5), dp(5), dp(5), dp(5));
+            removeBtn.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
             GradientDrawable rmBg = new GradientDrawable();
             rmBg.setShape(GradientDrawable.OVAL);
-            rmBg.setColor(0xE6111827);
-            rmBg.setStroke(dp(1), 0x99FFFFFF);
+            rmBg.setColor(0xCC000000);
             removeBtn.setBackground(rmBg);
             removeBtn.setOnClickListener(v -> {
                 if (attachedPaths.remove(path)) {
@@ -3240,12 +3234,12 @@ public final class ColgramAiSheet {
                 }
             });
 
-            TextView close = new TextView(ctx);
-            close.setText("✕");
-            close.setTextColor(Color.WHITE);
-            close.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f);
-            close.setGravity(Gravity.CENTER);
-            ColgramMenuChrome.attachTactileFeedback(close, 99, 0xA60F172A, 0x33FFFFFF, 0x33FFFFFF);
+            ImageView close = new ImageView(ctx);
+            close.setImageResource(R.drawable.msg_close);
+            close.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            close.setPadding(dp(10), dp(10), dp(10), dp(10));
+            close.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            ColgramMenuChrome.attachTactileFeedback(close, 99, 0x80000000, 0, 0x33FFFFFF);
             close.setOnClickListener(v -> dlg.dismiss());
             FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP | Gravity.END);
             closeLp.topMargin = AndroidUtilities.statusBarHeight + dp(12);
@@ -3487,7 +3481,7 @@ public final class ColgramAiSheet {
             actionsRow.addView(openPlug, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 30, 0, 0, 7, 0));
         }
         if (canWriteToActiveChat()) {
-            String label = alreadyInserted ? "✓ В поле ввода" : "Вставить";
+            String label = alreadyInserted ? "В поле ввода" : "Вставить";
             View insertBtn = makeIconTextPill(ctx, R.drawable.msg_edit, label,
                     alreadyInserted ? (isDark ? 0xFF0F3B2E : 0xFFD1FAE5) : (isDark ? 0xFF2D1422 : 0xFFFFE4E6),
                     alreadyInserted ? (isDark ? 0xFF34D399 : 0xFF047857) : ACCENT_CRIMSON);
@@ -3621,11 +3615,10 @@ public final class ColgramAiSheet {
         }
         foot.setVisibility(View.VISIBLE);
         foot.setText(display);
-        foot.setTextColor(isDark ? 0xFF94A3B8 : 0xFF475569);
+        foot.setTextColor(pal.textSecondary);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(999));
-        bg.setColor(isDark ? 0x16FFFFFF : 0x0C0F172A);
-        bg.setStroke(dp(1), isDark ? 0x22FFFFFF : 0x180F172A);
+        bg.setColor(pal.chipSurface);
         foot.setBackground(bg);
         ColgramMenuChrome.attachSpringPress(foot);
         final String capturedRaw = rawFooter;
@@ -3660,24 +3653,18 @@ public final class ColgramAiSheet {
         ColgramAeroStyler.applyFlagshipSheetChrome(infoSheet, box, pal);
 
         // Top handle
-        View handle = new View(act);
-        GradientDrawable hBg = new GradientDrawable();
-        hBg.setColor(isDark ? 0x38FFFFFF : 0x260F172A);
-        hBg.setCornerRadius(dp(99));
-        handle.setBackground(hBg);
-        box.addView(handle, LayoutHelper.createLinear(40, 4, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
+        box.addView(ColgramUiKit.makeDragHandle(act, pal),
+                LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
+                        Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
 
-        // Hero Header Card with Glowing Avatar + Live RAM Pill
+        // Clean native Telegram-style Header Card
         LinearLayout hero = new LinearLayout(act);
         hero.setOrientation(LinearLayout.HORIZONTAL);
         hero.setGravity(Gravity.CENTER_VERTICAL);
         hero.setPadding(dp(14), dp(13), dp(14), dp(13));
-        GradientDrawable heroBg = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                isDark ? new int[]{0x2CE11D48, 0x1E6366F1} : new int[]{0x18E11D48, 0x126366F1}
-        );
-        heroBg.setCornerRadius(dp(20));
-        heroBg.setStroke(dp(1), isDark ? 0x44FB7185 : 0x33E11D48);
+        GradientDrawable heroBg = new GradientDrawable();
+        heroBg.setColor(pal.chipSurface);
+        heroBg.setCornerRadius(dp(16));
         hero.setBackground(heroBg);
         box.addView(hero, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
 
@@ -3729,26 +3716,26 @@ public final class ColgramAiSheet {
             } catch (Throwable ignored) {}
         }
 
-        // 2x2 Flagship Metric Grid
+        // 2x2 Metric Grid
         boolean thinkModeOn = ColgramAiConfig.isThinkingEnabled(act);
         LinearLayout row1 = new LinearLayout(act);
         row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.addView(makeInfoMetricTile(act, "⚡ Скорость", tps.isEmpty() ? "Локально" : (tps + " tok/s"),
-                genTok.isEmpty() ? "Офлайн ядро" : (genTok + " токенов"), ACCENT_AMBER),
+        row1.addView(makeInfoMetricTile(act, "Скорость", tps.isEmpty() ? "Локально" : (tps + " tok/s"),
+                genTok.isEmpty() ? "Офлайн ядро" : (genTok + " токенов"), pal.semanticAmber),
                 LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
-        row1.addView(makeInfoMetricTile(act, "🧠 Режим", thinkModeOn ? "Мышление" : "Турбо",
-                (thinkModeOn ? "CoT" : "Мгновенный") + " · Q" + ColgramAiConfig.getKvQuantBits(act), ACCENT_CRIMSON),
+        row1.addView(makeInfoMetricTile(act, "Режим", thinkModeOn ? "Мышление" : "Турбо",
+                (thinkModeOn ? "CoT" : "Мгновенный") + " · Q" + ColgramAiConfig.getKvQuantBits(act), pal.accentPrimary),
                 LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         box.addView(row1, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
 
         boolean voiceOn = ColgramAiConfig.isVoiceOverEnabled(act);
         LinearLayout row2 = new LinearLayout(act);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(makeInfoMetricTile(act, "🎙 Озвучка", voiceOn ? "Включена" : "Выключена",
-                ColgramKolitiVoice.getVoiceEngineSummary(act), ACCENT_EMERALD),
+        row2.addView(makeInfoMetricTile(act, "Озвучка", voiceOn ? "Включена" : "Выключена",
+                ColgramKolitiVoice.getVoiceEngineSummary(act), pal.semanticEmerald),
                 LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
-        row2.addView(makeInfoMetricTile(act, "⏱ TTFT / KV", prefillFmt.isEmpty() ? "Готово" : prefillFmt,
-                reuseTok.isEmpty() ? "FlashAttention" : ("Повтор кэша: " + reuseTok + " tok"), 0xFF3B82F6),
+        row2.addView(makeInfoMetricTile(act, "TTFT / KV", prefillFmt.isEmpty() ? "Готово" : prefillFmt,
+                reuseTok.isEmpty() ? "FlashAttention" : ("Повтор кэша: " + reuseTok + " tok"), pal.semanticCyan),
                 LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         box.addView(row2, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
 
@@ -3995,8 +3982,8 @@ public final class ColgramAiSheet {
 
         final VoiceWaveformView waveform = new VoiceWaveformView(
                 ctx,
-                fromUser ? Color.WHITE : ACCENT_CRIMSON,
-                fromUser ? 0x55FFFFFF : (isDark ? 0x40FFFFFF : 0x260F172A),
+                fromUser ? Color.WHITE : pal.accentPrimary,
+                fromUser ? 0x55FFFFFF : pal.borderSubtle,
                 Math.abs(baseKey.hashCode())
         );
         waveCol.addView(waveform, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 24));
@@ -4004,11 +3991,11 @@ public final class ColgramAiSheet {
         final TextView timerView = new TextView(ctx);
         String defaultTimerLabel;
         if (rawResId == R.raw.koliti_song) {
-            defaultTimerLabel = "🎵 0:15 • Песня Koliti";
+            defaultTimerLabel = "0:15 • Песня Koliti";
         } else if (fromUser) {
-            defaultTimerLabel = (footer != null && !footer.trim().isEmpty()) ? footer.trim() : "🎙 Ваше голосовое";
+            defaultTimerLabel = (footer != null && !footer.trim().isEmpty()) ? footer.trim() : "Ваше голосовое";
         } else {
-            defaultTimerLabel = "🎙 Голосовое Koliti";
+            defaultTimerLabel = "Голосовое Koliti";
         }
         timerView.setText(defaultTimerLabel);
         timerView.setTextColor(fromUser ? 0xF2FFFFFF : cTextSecondary);
@@ -4134,7 +4121,7 @@ public final class ColgramAiSheet {
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act);
             listeningSpeech = true;
             updateMicButtonUi();
-            statusLine.setText("🎙 Слушаю вас…");
+            statusLine.setText("Слушаю вас…");
 
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
@@ -4146,7 +4133,7 @@ public final class ColgramAiSheet {
                 @Override public void onReadyForSpeech(Bundle params) {
                     AndroidUtilities.runOnUIThread(() -> {
                         if (cleanedUp.get() || act.isFinishing() || act.isDestroyed()) return;
-                        statusLine.setText("🎙 Говорите…");
+                        statusLine.setText("Говорите…");
                     });
                 }
                 @Override public void onBeginningOfSpeech() {}
@@ -4236,7 +4223,7 @@ public final class ColgramAiSheet {
                 ColgramKolitiVoice.warmUpOfflineAsrAsync(act);
                 ColgramAiEngine.getInstance().warmUpAsync(act);
                 updateMicButtonUi();
-                statusLine.setText("🔴 Запись голоса… Нажмите микрофон или Отправить");
+                statusLine.setText("Запись голоса… Нажмите микрофон или Отправить");
             } else {
                 Toast.makeText(act, "Микрофон недоступен на этом устройстве", Toast.LENGTH_SHORT).show();
             }
@@ -4253,8 +4240,8 @@ public final class ColgramAiSheet {
                 }
                 final String tag = ColgramKolitiVoice.MEDIA_PREFIX_AUDIO_FILE + recorded.getAbsolutePath();
                 String durTitle = recDurMs > 0L
-                        ? ("🎙 " + ColgramKolitiVoice.formatDurationMs((int) recDurMs) + " • Ваше ГС")
-                        : "🎙 Ваше голосовое";
+                        ? (ColgramKolitiVoice.formatDurationMs((int) recDurMs) + " • Ваше ГС")
+                        : "Ваше голосовое";
                 final TextView captionView = addKolitiAudioBubble(
                         true,
                         "Распознаю речь…",
@@ -4275,7 +4262,7 @@ public final class ColgramAiSheet {
                     createStreamingAssistantCard(preRow, preAns, preFoot, preAct, preWave, true);
                     setBusyUi(true);
                 }
-                statusLine.setText("🎙 Слушаю ваше ГС…");
+                statusLine.setText("Слушаю ваше ГС…");
                 setOrbState(ColgramAiOrbView.State.THINKING);
                 // 100% offline Vosk Zipformer ASR — Koliti hears and replies immediately!
                 ColgramKolitiVoice.transcribeAudioFileAsync(act, recorded, transcript -> AndroidUtilities.runOnUIThread(() -> {

@@ -185,13 +185,17 @@ public final class ColgramUiKit {
 
     public static View makeDragHandle(Context ctx, ColgramAeroStyler.Palette pal) {
         View pill = new View(ctx);
-        pill.setBackground(makeRoundedBg(pal.dark ? 0x3DFFFFFF : 0x260F172A, PILL_RADIUS_DP, 0, 0f));
+        int handleCol = Theme.getColor(Theme.key_sheet_scrollUp);
+        if (handleCol == 0) {
+            handleCol = pal.dark ? 0x38FFFFFF : 0x22000000;
+        }
+        pill.setBackground(makeRoundedBg(handleCol, PILL_RADIUS_DP, 0, 0f));
         return pill;
     }
 
     public static FrameLayout makeIconBadge(Context ctx, int iconRes, int tintColor, int bgColor, int strokeColor) {
         FrameLayout badge = new FrameLayout(ctx);
-        badge.setBackground(makeRoundedBg(bgColor, ICON_BADGE_RADIUS_DP, strokeColor, strokeColor != 0 ? 1f : 0f));
+        badge.setBackground(makeRoundedBg(bgColor, ICON_BADGE_RADIUS_DP, 0, 0f));
         if (iconRes != 0) {
             ImageView iv = new ImageView(ctx);
             iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -206,13 +210,13 @@ public final class ColgramUiKit {
         TextView chip = new TextView(ctx);
         chip.setText(text);
         chip.setTextColor(textColor);
-        chip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
-        chip.setTypeface(AndroidUtilities.bold());
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+        chip.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
         chip.setSingleLine(true);
         chip.setEllipsize(TextUtils.TruncateAt.END);
         chip.setGravity(Gravity.CENTER);
         chip.setPadding(dp(10), dp(4), dp(10), dp(4));
-        chip.setBackground(makeRoundedBg(bgColor, PILL_RADIUS_DP, strokeColor, strokeColor != 0 ? 1f : 0f));
+        chip.setBackground(makeRoundedBg(bgColor, PILL_RADIUS_DP, 0, 0f));
         return chip;
     }
 
@@ -232,7 +236,7 @@ public final class ColgramUiKit {
         TextView btn = new TextView(ctx);
         btn.setText(text);
         btn.setTextColor(resolvedTextColor);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
         btn.setTypeface(AndroidUtilities.bold());
         btn.setGravity(Gravity.CENTER);
         btn.setMinHeight(dp(CTA_HEIGHT_DP));
@@ -240,12 +244,12 @@ public final class ColgramUiKit {
         btn.setMaxLines(2);
         btn.setLineSpacing(0f, 1.05f);
         btn.setEllipsize(TextUtils.TruncateAt.END);
-        int bg = outlined ? pal.cardSurface : fillColor;
-        int stroke = outlined ? (strokeColor != 0 ? strokeColor : pal.borderSubtle) : 0;
+        int bg = outlined ? pal.chipSurface : fillColor;
+        int stroke = 0;
         int ripple = outlined
-                ? withAlpha(pal.accentPrimary, pal.dark ? 0x28 : 0x1A)
+                ? withAlpha(pal.accentPrimary, pal.dark ? 0x24 : 0x16)
                 : withAlpha(ColgramThemePolicy.contrastInkOn(fillColor), 0x33);
-        ColgramMenuChrome.attachTactileFeedback(btn, INNER_CARD_RADIUS_DP, bg, stroke, ripple);
+        ColgramMenuChrome.attachTactileFeedback(btn, 12f, bg, stroke, ripple);
         return btn;
     }
 
@@ -300,10 +304,10 @@ public final class ColgramUiKit {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         card.setBackground(makeRoundedBg(
-                elevated ? pal.cardElevated : pal.cardSurface,
+                elevated ? pal.cardElevated : pal.chipSurface,
                 CARD_RADIUS_DP,
-                pal.borderSubtle,
-                1f
+                0,
+                0f
         ));
         return card;
     }
@@ -313,7 +317,7 @@ public final class ColgramUiKit {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(SHEET_PAD_H_DP), dp(SHEET_PAD_T_DP), dp(SHEET_PAD_H_DP), dp(SHEET_PAD_B_DP));
         root.addView(makeDragHandle(ctx, pal),
-                LayoutHelper.createLinear(HANDLE_WIDTH_DP, HANDLE_HEIGHT_DP, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12));
+                LayoutHelper.createLinear(HANDLE_WIDTH_DP, HANDLE_HEIGHT_DP, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
         return root;
     }
 
@@ -322,6 +326,7 @@ public final class ColgramUiKit {
                                              CharSequence title, CharSequence subtitle, CharSequence badgeText) {
         LinearLayout wrap = new LinearLayout(ctx);
         wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(0, 0, 0, dp(14));
 
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -332,8 +337,8 @@ public final class ColgramUiKit {
         if (iconRes != 0) {
             FrameLayout badge = makeIconBadge(
                     ctx, iconRes, tint,
-                    withAlpha(tint, pal.dark ? 0x28 : 0x16),
-                    withAlpha(tint, pal.dark ? 0x45 : 0x2A)
+                    withAlpha(tint, pal.dark ? 0x26 : 0x16),
+                    0
             );
             row.addView(badge, LayoutHelper.createLinear(ICON_BADGE_SIZE_DP, ICON_BADGE_SIZE_DP,
                     Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
@@ -346,7 +351,7 @@ public final class ColgramUiKit {
         TextView titleView = new TextView(ctx);
         titleView.setText(title == null ? "" : title);
         titleView.setTextColor(pal.textPrimary);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19f);
         titleView.setTypeface(AndroidUtilities.bold());
         titles.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
@@ -354,22 +359,19 @@ public final class ColgramUiKit {
             TextView subView = new TextView(ctx);
             subView.setText(subtitle);
             subView.setTextColor(pal.textSecondary);
-            subView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            subView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
             subView.setLineSpacing(dp(2), 1.0f);
             titles.addView(subView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
         }
 
         if (!TextUtils.isEmpty(badgeText)) {
-            TextView pill = makePillChip(ctx, badgeText, withAlpha(tint, pal.dark ? 0x26 : 0x14),
-                    tint, withAlpha(tint, 0x44));
+            TextView pill = makePillChip(ctx, badgeText, withAlpha(tint, pal.dark ? 0x24 : 0x14),
+                    tint, 0);
             pill.setMaxWidth(dp(128));
             row.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                     Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
         }
 
-        View sep = new View(ctx);
-        sep.setBackgroundColor(pal.borderSubtle);
-        wrap.addView(sep, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 0, 12, 0, 12));
         return wrap;
     }
 
@@ -411,8 +413,11 @@ public final class ColgramUiKit {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(14), dp(10), dp(10), dp(10));
-        box.setBackground(makeRoundedBg(pal.inputSurface, INNER_CARD_RADIUS_DP, pal.borderSubtle, 1f));
+        box.setPadding(dp(14), dp(11), dp(10), dp(11));
+        final GradientDrawable idleBg = makeRoundedBg(pal.inputSurface, 12f, pal.borderSubtle, 1f);
+        final GradientDrawable focusedBg = makeRoundedBg(pal.inputSurface, 12f, pal.accentPrimary, 1.5f);
+        box.setBackground(idleBg);
+        editText.setOnFocusChangeListener((v, hasFocus) -> box.setBackground(hasFocus ? focusedBg : idleBg));
         box.addView(editText, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
         if (passwordMode) {
@@ -466,15 +471,7 @@ public final class ColgramUiKit {
 
     private static BottomSheet createFlagshipSheet(Activity act, Theme.ResourcesProvider rp, boolean needFocus,
                                                    boolean secureWindow, LinearLayout root) {
-        BottomSheet.Builder b = new BottomSheet.Builder(act, needFocus, rp);
-        b.setApplyTopPadding(false);
-        b.setApplyBottomPadding(false);
-        b.setCustomView(root);
-        BottomSheet sheet = b.create();
-        sheet.openInterpolator = CubicBezierInterpolator.EASE_OUT_QUINT;
-        sheet.openDuration = 300;
-        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
-        ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
+        BottomSheet sheet = ColgramMenuChrome.createTelegramSheet(act, rp, needFocus, root);
         if (secureWindow && sheet.getWindow() != null) {
             sheet.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
@@ -540,8 +537,23 @@ public final class ColgramUiKit {
 
         LinearLayout listWrap = new LinearLayout(act);
         listWrap.setOrientation(LinearLayout.VERTICAL);
+        listWrap.setBackground(makeRoundedBg(pal.chipSurface, CARD_RADIUS_DP, 0, 0f));
+        if (Build.VERSION.SDK_INT >= 21) {
+            listWrap.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, android.graphics.Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(CARD_RADIUS_DP));
+                }
+            });
+            listWrap.setClipToOutline(true);
+        }
 
         final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
+        int selectorColor = Theme.getColor(Theme.key_listSelector, rp);
+        int dividerColor = Theme.getColor(Theme.key_divider, rp);
+        if (dividerColor == 0) {
+            dividerColor = pal.borderSubtle;
+        }
 
         for (int i = 0; i < items.size(); i++) {
             final int idx = i;
@@ -550,45 +562,38 @@ public final class ColgramUiKit {
                     ? pal.semanticCrimson
                     : (item.iconTint != 0 ? item.iconTint : pal.accentPrimary);
 
-            LinearLayout card = new LinearLayout(act);
-            card.setOrientation(LinearLayout.HORIZONTAL);
-            card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(14), dp(11), dp(14), dp(11));
-
-            int fill = item.selected
-                    ? withAlpha(accent, pal.dark ? 0x24 : 0x12)
-                    : pal.cardSurface;
-            int stroke = item.selected
-                    ? withAlpha(accent, pal.dark ? 0x66 : 0x48)
-                    : pal.borderSubtle;
-            int ripple = withAlpha(accent, pal.dark ? 0x2A : 0x18);
-            ColgramMenuChrome.attachTactileFeedback(card, INNER_CARD_RADIUS_DP, fill, stroke, ripple);
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(50));
+            row.setPadding(dp(14), dp(11), dp(14), dp(11));
+            row.setBackground(Theme.createSelectorDrawable(selectorColor, Theme.RIPPLE_MASK_ALL));
 
             if (item.iconRes != 0) {
                 FrameLayout badge = makeIconBadge(
                         act, item.iconRes, accent,
-                        withAlpha(accent, pal.dark ? 0x24 : 0x14),
-                        withAlpha(accent, 0x38)
+                        withAlpha(accent, pal.dark ? 0x24 : 0x16),
+                        0
                 );
-                card.addView(badge, LayoutHelper.createLinear(ICON_BADGE_SIZE_DP, ICON_BADGE_SIZE_DP,
+                row.addView(badge, LayoutHelper.createLinear(ICON_BADGE_SIZE_DP, ICON_BADGE_SIZE_DP,
                         Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
             }
 
             LinearLayout texts = new LinearLayout(act);
             texts.setOrientation(LinearLayout.VERTICAL);
-            card.addView(texts, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+            row.addView(texts, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
             TextView tvTitle = new TextView(act);
             tvTitle.setText(item.title);
-            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
-            tvTitle.setTypeface(AndroidUtilities.bold());
-            tvTitle.setTextColor(item.destructive ? pal.semanticCrimson : pal.textPrimary);
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f);
+            tvTitle.setTypeface(item.selected ? AndroidUtilities.bold() : AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
+            tvTitle.setTextColor(item.destructive ? pal.semanticCrimson : (item.selected ? accent : pal.textPrimary));
             texts.addView(tvTitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             if (!TextUtils.isEmpty(item.subtitle)) {
                 TextView tvSub = new TextView(act);
                 tvSub.setText(item.subtitle);
-                tvSub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+                tvSub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
                 tvSub.setTextColor(pal.textSecondary);
                 tvSub.setLineSpacing(dp(1.5f), 1.0f);
                 texts.addView(tvSub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
@@ -596,26 +601,34 @@ public final class ColgramUiKit {
 
             if (!TextUtils.isEmpty(item.badge)) {
                 TextView pill = makePillChip(act, item.badge, withAlpha(accent, pal.dark ? 0x24 : 0x14),
-                        accent, withAlpha(accent, 0x40));
-                card.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                        accent, 0);
+                row.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                         Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
             } else if (item.selected) {
-                TextView checkPill = makePillChip(act, isRu() ? "Активно" : "Active", withAlpha(accent, pal.dark ? 0x2C : 0x18),
-                        accent, withAlpha(accent, 0x4A));
-                card.addView(checkPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
-                        Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
+                ImageView checkIv = new ImageView(act);
+                checkIv.setImageResource(R.drawable.msg_check_s);
+                checkIv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                checkIv.setColorFilter(accent, PorterDuff.Mode.SRC_IN);
+                row.addView(checkIv, LayoutHelper.createLinear(22, 22, Gravity.CENTER_VERTICAL, 8, 0, 2, 0));
             }
 
-            card.setOnClickListener(v -> {
+            row.setOnClickListener(v -> {
                 sheet.dismiss();
                 if (listener != null) {
                     listener.onSelected(idx);
                 }
             });
-            listWrap.addView(card, LayoutHelper.createLinear(
-                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT,
-                    0, 0, 0, i == items.size() - 1 ? 0 : 8
+            listWrap.addView(row, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT
             ));
+            if (i < items.size() - 1) {
+                View sep = new View(act);
+                sep.setBackgroundColor(dividerColor);
+                listWrap.addView(sep, LayoutHelper.createLinear(
+                        LayoutHelper.MATCH_PARENT, 1,
+                        item.iconRes != 0 ? 58 : 16, 0, 0, 0
+                ));
+            }
         }
 
         MaxHeightScrollView scroll = new MaxHeightScrollView(act);
@@ -653,16 +666,15 @@ public final class ColgramUiKit {
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         if (!TextUtils.isEmpty(message)) {
-            LinearLayout msgCard = makeCard(act, pal, false);
             TextView msgView = new TextView(act);
             msgView.setText(message);
-            msgView.setTextColor(pal.textPrimary);
-            msgView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+            msgView.setTextColor(pal.textSecondary);
+            msgView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
             msgView.setLineSpacing(dp(3), 1.0f);
-            msgCard.addView(msgView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            msgView.setPadding(dp(2), 0, dp(2), dp(2));
             MaxHeightScrollView scroll = new MaxHeightScrollView(act);
-            scroll.addView(msgCard);
-            root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 14));
+            scroll.addView(msgView);
+            root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 16));
         }
 
         final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
@@ -2059,22 +2071,28 @@ public final class ColgramUiKit {
             }
 
             private void applySurface(ColgramAeroStyler.Palette pal, int accent, int iconRes) {
-                int surface = withAlpha(pal.cardElevated, 0xF2);
-                int border = withAlpha(accent, pal.dark ? 0x52 : 0x34);
-                setBackground(makeRoundedBg(surface, 18f, border, 1f));
-                iconBadge.setBackground(makeRoundedBg(withAlpha(accent, 0x22), 10f, withAlpha(accent, 0x44), 1f));
+                int tgUndo = Theme.getColor(Theme.key_undo_background);
+                int surface = (tgUndo != 0) ? withAlpha(tgUndo, 0xF5) : withAlpha(pal.cardElevated, 0xF5);
+                boolean darkSurface = ColgramThemePolicy.isDarkColor(surface);
+                int inkPrimary = ColgramThemePolicy.ensureReadableOnSurface(
+                        Theme.getColor(Theme.key_undo_infoColor), surface, 0xFFFFFFFF, 0xFF111820, 7.0);
+                int inkSecondary = darkSurface ? 0xFFB8C4D0 : 0xFF5A6875;
+                int readableAccent = ColgramThemePolicy.ensureAccentReadable(
+                        accent, surface, 0xFF7EC8FF, 0xFF1565C0, 4.0);
+                setBackground(makeRoundedBg(surface, 14f, darkSurface ? 0x16FFFFFF : 0x12000000, 0.5f));
+                iconBadge.setBackground(makeRoundedBg(withAlpha(readableAccent, 0x24), 10f, 0, 0f));
                 if (iconRes != 0) {
                     iconView.setImageResource(iconRes);
                 }
-                iconView.setColorFilter(accent, PorterDuff.Mode.SRC_IN);
-                titleView.setTextColor(pal.textPrimary);
-                subtitleView.setTextColor(pal.textSecondary);
+                iconView.setColorFilter(readableAccent, PorterDuff.Mode.SRC_IN);
+                titleView.setTextColor(inkPrimary);
+                subtitleView.setTextColor(inkSecondary);
                 if (metaView != null) {
-                    metaView.setTextColor(pal.textSecondary);
+                    metaView.setTextColor(inkSecondary);
                 }
-                closeBtn.setBackground(makeRoundedBg(withAlpha(pal.textPrimary, pal.dark ? 0x16 : 0x0E),
-                        PILL_RADIUS_DP, 0, 0f));
-                closeBtn.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
+                closeBtn.setBackground(Theme.createSelectorDrawable(
+                        darkSurface ? 0x22FFFFFF : 0x14000000, Theme.RIPPLE_MASK_CIRCLE_20DP));
+                closeBtn.setColorFilter(inkSecondary, PorterDuff.Mode.SRC_IN);
             }
 
             void bindBanner(ColgramAeroStyler.Palette pal, int iconRes, int accent,
@@ -2365,22 +2383,27 @@ public final class ColgramUiKit {
         public void bindTheme() {
             setBackgroundColor(android.graphics.Color.TRANSPARENT);
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
-            ColgramMenuChrome.attachTactileFeedback(card, CARD_RADIUS_DP, pal.cardSurface, pal.borderSubtle,
-                    withAlpha(pal.accentPrimary, pal.dark ? 0x26 : 0x16));
-            badge.setBackground(makeRoundedBg(withAlpha(pal.accentPrimary, pal.dark ? 0x26 : 0x16),
-                    ICON_BADGE_RADIUS_DP, withAlpha(pal.accentPrimary, 0x42), 1f));
+            int surfaceCol = Theme.getColor(Theme.key_windowBackgroundWhite);
+            if ((surfaceCol >>> 24) < 0xE0) {
+                surfaceCol = pal.cardSurface;
+            }
+            int dividerCol = Theme.getColor(Theme.key_divider);
+            ColgramMenuChrome.attachTactileFeedback(card, CARD_RADIUS_DP, surfaceCol, dividerCol,
+                    withAlpha(pal.accentPrimary, pal.dark ? 0x20 : 0x12));
+            badge.setBackground(makeRoundedBg(withAlpha(pal.accentPrimary, pal.dark ? 0x24 : 0x16),
+                    ICON_BADGE_RADIUS_DP, 0, 0f));
             if (badge.getChildCount() > 0 && badge.getChildAt(0) instanceof ImageView) {
                 ((ImageView) badge.getChildAt(0)).setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
             }
             titleView.setTextColor(pal.textPrimary);
             lineStealth.setTextColor(pal.textSecondary);
             lineBridge.setTextColor(pal.textSecondary);
-            chipRtt.setBackground(makeRoundedBg(pal.chipSurface, PILL_RADIUS_DP, pal.borderSubtle, 1f));
-            chipSni.setBackground(makeRoundedBg(pal.chipSurface, PILL_RADIUS_DP, pal.borderSubtle, 1f));
-            chipSessions.setBackground(makeRoundedBg(pal.chipSurface, PILL_RADIUS_DP, pal.borderSubtle, 1f));
-            chipRtt.setTextColor(pal.textPrimary);
-            chipSni.setTextColor(pal.textPrimary);
-            chipSessions.setTextColor(pal.textPrimary);
+            chipRtt.setBackground(makeRoundedBg(pal.chipSurface, 8f, 0, 0f));
+            chipSni.setBackground(makeRoundedBg(pal.chipSurface, 8f, 0, 0f));
+            chipSessions.setBackground(makeRoundedBg(pal.chipSurface, 8f, 0, 0f));
+            chipRtt.setTextColor(pal.textSecondary);
+            chipSni.setTextColor(pal.textSecondary);
+            chipSessions.setTextColor(pal.textSecondary);
         }
 
         public void refreshTelemetry() {
@@ -2448,7 +2471,7 @@ public final class ColgramUiKit {
                     : (TextUtils.isEmpty(modeLabel) ? (bound ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ") : modeLabel));
             modePill.setTextColor(pillColor);
             modePill.setBackground(makeRoundedBg(withAlpha(pillColor, pal.dark ? 0x26 : 0x16),
-                    PILL_RADIUS_DP, withAlpha(pillColor, 0x48), 1f));
+                    PILL_RADIUS_DP, 0, 0f));
 
             chipRtt.setText(rttMs >= 0 ? ("RTT " + rttMs + (isRu() ? "мс" : "ms")) : "RTT —");
             chipSni.setText("SNI " + sniCount);

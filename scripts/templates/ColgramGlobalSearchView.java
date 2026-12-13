@@ -1310,7 +1310,7 @@ public class ColgramGlobalSearchView extends FrameLayout {
         private LinearLayout rootLayout;
         private GradientDrawable barBg;
         private ImageView searchIcon;
-        private TextView clearBtn;
+        private ImageView clearBtn;
 
         @Override
         public View createView(Context context) {
@@ -1365,11 +1365,13 @@ public class ColgramGlobalSearchView extends FrameLayout {
             searchInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             bar.addView(searchInput, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
-            clearBtn = new TextView(context);
-            clearBtn.setText("✕");
-            clearBtn.setGravity(Gravity.CENTER);
-            clearBtn.setTextColor(pal.textSecondary);
-            clearBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            clearBtn = new ImageView(context);
+            clearBtn.setImageResource(R.drawable.msg_close);
+            clearBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            clearBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
+            clearBtn.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
+            clearBtn.setBackground(Theme.createSelectorDrawable(
+                    Theme.getColor(Theme.key_listSelector, resourceProvider), Theme.RIPPLE_MASK_CIRCLE_20DP));
             clearBtn.setVisibility(GONE);
             clearBtn.setOnClickListener(v -> {
                 searchInput.setText("");
@@ -1435,7 +1437,7 @@ public class ColgramGlobalSearchView extends FrameLayout {
                 searchInput.setCursorColor(pal.accentPrimary);
             }
             if (clearBtn != null) {
-                clearBtn.setTextColor(pal.textSecondary);
+                clearBtn.setColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN);
             }
             if (searchView != null) {
                 searchView.refreshTheme();

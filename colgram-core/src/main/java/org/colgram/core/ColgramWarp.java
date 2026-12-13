@@ -70,39 +70,163 @@ public final class ColgramWarp {
      */
     private static final String REG_URL = "https://api.cloudflareclient.com/v0a4471/reg";
 
-    /** Alternate UDP ports, newest first. Fallback when the registration carries none:
-     *  the API itself lists these in config.peers[0].endpoint.ports. */
-    private static final int[] ALTERNATE_PORTS = {2408, 500, 1701, 4500};
+    /** Alternate UDP ports, newest first. Fallback and merged set so rotation covers all Cloudflare WARP ports. */
+    private static final int[] ALTERNATE_PORTS = {
+            2408, 500, 4500, 1701, 854, 859, 894, 908, 939, 987, 1074, 2371, 4198, 7156, 8854
+    };
+
+    /** Alternate MASQUE/QUIC/H2 ports ordered by RU ISP pass-through reliability. */
+    private static final int[] MASQUE_PORTS = {
+            443, 4500, 500, 8443, 4443, 8095, 2408, 1701, 854, 859, 894, 908, 939, 987, 1074, 2371, 4198, 7156, 8854
+    };
+
+    /** Multi-subnet Cloudflare WARP/MASQUE anycast IPv4 pool used when ISP DNS is blocked or poisoned. */
+    private static final String[] FALLBACK_WARP_IPS = {
+            "162.159.198.2", "162.159.198.1",
+            "162.159.192.1", "162.159.192.2", "162.159.192.3", "162.159.192.7",
+            "162.159.193.1", "162.159.193.2", "162.159.193.5", "162.159.193.10",
+            "162.159.195.1", "162.159.195.2", "162.159.195.5", "162.159.195.10",
+            "188.114.96.1", "188.114.96.2", "188.114.96.3", "188.114.96.7",
+            "188.114.97.1", "188.114.97.2", "188.114.97.3", "188.114.97.7"
+    };
 
     private static volatile int[] portCache = null;
 
-    /** Ports the edge answers WireGuard on, taken from the registration when present. */
+    /** Returns a copy of the curated Cloudflare WARP alternate UDP port list. */
+    public static int[] wireguardAlternatePorts() {
+        return ALTERNATE_PORTS.clone();
+    }
+
+    /** Returns a copy of the curated Cloudflare MASQUE port list. */
+    public static int[] masqueAlternatePorts() {
+        return MASQUE_PORTS.clone();
+    }
+
+    /** Returns a copy of the curated multi-subnet Cloudflare WARP/MASQUE fallback IPv4 pool. */
+    public static String[] fallbackWarpIps() {
+        return FALLBACK_WARP_IPS.clone();
+    }
+
+    /**
+     * Validates that an IPv4 literal belongs to Cloudflare's public WARP/edge ranges and is NOT
+     * a loopback, private, CGNAT, link-local, or ISP sinkhole/blockpage redirect address.
+     */
+    public static boolean isPlausibleCloudflareWarpIp(String ip) {
+        if (ip == null) return false;
+        String trimmed = ip.trim();
+        if (trimmed.isEmpty() || trimmed.indexOf(':') >= 0) return false;
+        String[] parts = trimmed.split("\\.");
+        if (parts.length != 4) return false;
+        int[] o = new int[4];
+        for (int i = 0; i < 4; i++) {
+            try {
+                int v = Integer.parseInt(parts[i]);
+                if (v < 0 || v > 255) return false;
+                o[i] = v;
+            } catch (NumberFormatException bad) {
+                return false;
+            }
+        }
+        if (o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224) return false;
+        if (o[0] == 169 && o[1] == 254) return false;
+        if (o[0] == 192 && o[1] == 168) return false;
+        if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return false;
+        if (o[0] == 100 && o[1] >= 64 && o[1] <= 127) return false;
+        // Cloudflare WARP & Anycast edge public ranges:
+        // 162.159.0.0/16, 188.114.96.0/20, 104.16.0.0/12, 172.64.0.0/13, 198.41.128.0/17
+        if (o[0] == 162 && o[1] == 159) return true;
+        if (o[0] == 188 && o[1] == 114 && o[2] >= 96 && o[2] <= 111) return true;
+        if (o[0] == 104 && o[1] >= 16 && o[1] <= 31) return true;
+        if (o[0] == 172 && o[1] >= 64 && o[1] <= 71) return true;
+        if (o[0] == 198 && o[1] == 41 && o[2] >= 128) return true;
+        return false;
+    }
+
+    /**
+     * Builds an ordered, deduplicated list of MASQUE {@code ip:port} edge candidates across
+     * multiple Cloudflare WARP subnets and alternate ports. Respects {@code explicitOverride}
+     * verbatim when the user configured a custom edge/relay.
+     */
+    public static String[] buildMasqueEdgeCandidates(String[] resolvedIps, String explicitOverride) {
+        if (explicitOverride != null && !explicitOverride.trim().isEmpty()) {
+            return new String[]{explicitOverride.trim()};
+        }
+        java.util.LinkedHashSet<String> edges = new java.util.LinkedHashSet<>();
+        // Primary MASQUE edge & top alternate ports first (H3/QUIC + H2/TCP capable).
+        String[] primaryEdges = {
+                "162.159.198.2:443", "162.159.198.2:4500", "162.159.198.1:443",
+                "162.159.198.2:500", "162.159.198.2:8443", "162.159.198.2:4443",
+                "162.159.198.2:8095", "162.159.198.1:4500", "162.159.198.1:500"
+        };
+        for (String e : primaryEdges) edges.add(e);
+
+        // Live DoH-resolved Cloudflare IPs paired with primary MASQUE ports.
+        if (resolvedIps != null) {
+            int[] livePorts = {443, 4500, 500, 2408, 8443};
+            for (String raw : resolvedIps) {
+                if (!isPlausibleCloudflareWarpIp(raw)) continue;
+                String ip = raw.trim();
+                for (int p : livePorts) {
+                    edges.add(ip + ":" + p);
+                }
+            }
+        }
+
+        // Diverse subnet x port rotation across 162.159.192/193/195/198.x and 188.114.96/97.x
+        // paired with Cloudflare WARP/MASQUE alternate ports so ISP per-subnet or per-port drops
+        // rotate cleanly across distinct ranges.
+        String[] subnetReps = {
+                "162.159.192.1", "162.159.193.1", "162.159.195.1",
+                "188.114.96.1", "188.114.97.1",
+                "162.159.192.7", "162.159.193.10", "162.159.195.10",
+                "188.114.96.7", "188.114.97.7"
+        };
+        for (int pIdx = 0; pIdx < MASQUE_PORTS.length; pIdx++) {
+            int port = MASQUE_PORTS[pIdx];
+            String ip = subnetReps[pIdx % subnetReps.length];
+            edges.add(ip + ":" + port);
+            String ip2 = subnetReps[(pIdx + 3) % subnetReps.length];
+            edges.add(ip2 + ":" + port);
+        }
+        return edges.toArray(new String[0]);
+    }
+
+    /** Multi-endpoint/multi-port MASQUE candidate list for the current device/network. */
+    public static String[] masqueEdgeCandidates(String explicitOverride) {
+        if (explicitOverride != null && !explicitOverride.trim().isEmpty()) {
+            return new String[]{explicitOverride.trim()};
+        }
+        return buildMasqueEdgeCandidates(endpointIps(), null);
+    }
+
+    /** Ports the edge answers WireGuard on, merging registration-advertised ports with all alternate WARP ports. */
     private static int[] endpointPorts() {
         if (portCache != null) return portCache;
         String reg = getRegistration();
-        int[] fallback = ALTERNATE_PORTS;
+        java.util.LinkedHashSet<Integer> unique = new java.util.LinkedHashSet<>();
         if (reg != null) {
             try {
                 org.json.JSONArray ports = new org.json.JSONObject(reg)
                         .getJSONObject("config").getJSONArray("peers").getJSONObject(0)
                         .getJSONObject("endpoint").optJSONArray("ports");
                 if (ports != null && ports.length() > 0) {
-                    java.util.LinkedHashSet<Integer> unique = new java.util.LinkedHashSet<>();
                     for (int i = 0; i < ports.length(); i++) {
                         int port = ports.optInt(i, 2408);
                         if (port > 0 && port <= 65535) unique.add(port);
                     }
-                    if (!unique.isEmpty()) {
-                        int[] out = new int[unique.size()];
-                        int i = 0;
-                        for (Integer port : unique) out[i++] = port;
-                        portCache = out;
-                        return out;
-                    }
                 }
             } catch (Throwable ignored) {}
         }
-        return fallback;
+        for (int port : ALTERNATE_PORTS) {
+            unique.add(port);
+        }
+        int[] out = new int[unique.size()];
+        int i = 0;
+        for (Integer port : unique) out[i++] = port;
+        if (reg != null) {
+            portCache = out;
+        }
+        return out;
     }
 
     /** Number of distinct endpoint attempts advertised by Cloudflare for this registration. */
@@ -122,45 +246,59 @@ public final class ColgramWarp {
      */
     private static String[] endpointIps() {
         Context ctx = ColgramPythonEngine.appContext();
-        if (ctx == null) return new String[0];
-        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        long now = System.currentTimeMillis();
-        long at = prefs.getLong(KEY_ENDPOINT_IPS_AT, 0L);
-        if (at > 0 && now - at < ENDPOINT_IPS_TTL_MS) {
-            String cached = prefs.getString(KEY_ENDPOINT_IPS, null);
-            if (cached != null && !cached.trim().isEmpty()) return cached.split(",");
-        }
-        String host = endpointHost();
-        if (host == null || host.trim().isEmpty()) return new String[0];
-        java.net.InetAddress[] resolved = null;
-        try {
-            // DoH first, and the system resolver second: the endpoint name has to resolve even when
-            // the network's own resolver is the thing being filtered.
-            resolved = ColgramDohResolver.resolve(host);
-            if (resolved == null || resolved.length == 0) {
-                resolved = ColgramDohResolver.resolveOrSystem(host);
-            }
-        } catch (Throwable ignored) {
-            // A resolver that throws is a resolver that has no answer; the name is used below.
-        }
-        if (resolved == null || resolved.length == 0) return new String[0];
+        SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         java.util.LinkedHashSet<String> unique = new java.util.LinkedHashSet<>();
-        for (java.net.InetAddress address : resolved) {
-            if (address == null) continue;
-            // A v4 literal only. A v6 peer in the same object is not something the rotator can
-            // index, and mixing families would make one counter walk two different products.
-            String ip = address.getHostAddress();
-            if (ip == null) continue;
-            if (ip.indexOf(':') >= 0) continue;
-            unique.add(ip);
+        long now = System.currentTimeMillis();
+        boolean usedCache = false;
+        if (prefs != null) {
+            long at = prefs.getLong(KEY_ENDPOINT_IPS_AT, 0L);
+            if (at > 0 && now - at < ENDPOINT_IPS_TTL_MS) {
+                String cached = prefs.getString(KEY_ENDPOINT_IPS, null);
+                if (cached != null && !cached.trim().isEmpty()) {
+                    for (String ip : cached.split(",")) {
+                        if (isPlausibleCloudflareWarpIp(ip)) {
+                            unique.add(ip.trim());
+                        }
+                    }
+                    usedCache = !unique.isEmpty();
+                }
+            }
         }
-        if (unique.isEmpty()) return new String[0];
-        String[] out = unique.toArray(new String[0]);
-        prefs.edit().putString(KEY_ENDPOINT_IPS, String.join(",", out))
-                .putLong(KEY_ENDPOINT_IPS_AT, now).apply();
-        Log.i(TAG, "the WARP endpoint name resolved to " + out.length + " address(es): "
-                + String.join(",", out));
-        return out;
+        if (!usedCache) {
+            String host = endpointHost();
+            if (host != null && !host.trim().isEmpty()) {
+                java.net.InetAddress[] resolved = null;
+                try {
+                    // DoH first to avoid ISP-poisoned DNS; validate every IP against Cloudflare ranges.
+                    resolved = ColgramDohResolver.resolve(host);
+                    if (resolved == null || resolved.length == 0) {
+                        resolved = ColgramDohResolver.resolveOrSystem(host);
+                    }
+                } catch (Throwable ignored) {}
+                if (resolved != null) {
+                    for (java.net.InetAddress address : resolved) {
+                        if (address == null) continue;
+                        String ip = address.getHostAddress();
+                        if (isPlausibleCloudflareWarpIp(ip)) {
+                            unique.add(ip.trim());
+                        }
+                    }
+                }
+                if (!unique.isEmpty() && prefs != null) {
+                    String[] liveOnly = unique.toArray(new String[0]);
+                    prefs.edit().putString(KEY_ENDPOINT_IPS, String.join(",", liveOnly))
+                            .putLong(KEY_ENDPOINT_IPS_AT, now).apply();
+                    Log.i(TAG, "the WARP endpoint name resolved to " + liveOnly.length + " address(es): "
+                            + String.join(",", liveOnly));
+                }
+            }
+        }
+        // Always append curated multi-subnet Cloudflare WARP anycast IPs so rotation never
+        // starves when ISP DNS is blocked or poisoned.
+        for (String fallbackIp : FALLBACK_WARP_IPS) {
+            unique.add(fallbackIp);
+        }
+        return unique.toArray(new String[0]);
     }
 
     /** How many endpoint addresses are available to rotate through right now. */
@@ -269,7 +407,24 @@ public final class ColgramWarp {
         body.put("device_type", "Android");
         body.put("key", pubB64);
 
-        ColgramHttp.Response r = ColgramHttp.post(REG_URL, body.toString(), null);
+        // Ensure Colgram's local DPI bypass and DoH resolver are warm BEFORE dialing
+        // api.cloudflareclient.com so RU TSPU DNS poisoning and SNI drops never fail registration.
+        prepareBypassForRegistration();
+        ColgramHttp.Response r;
+        try {
+            r = ColgramHttp.post(REG_URL, body.toString(), null);
+        } catch (java.io.IOException firstFailure) {
+            Log.w(TAG, "WARP registration attempt 1 failed (" + firstFailure.getMessage()
+                    + "); refreshing DoH/DPI bypass and retrying");
+            try {
+                ColgramDohResolver.onNetworkChanged();
+                if (!ColgramDpiBypass.wasExplicitlyStopped()) {
+                    ColgramDpiBypass.restartIfDeadAndWait(2_000L);
+                }
+                ColgramDohResolver.resolve("api.cloudflareclient.com");
+            } catch (Throwable ignored) {}
+            r = ColgramHttp.post(REG_URL, body.toString(), null);
+        }
         if (r.code == 409) throw new Exception("устройство уже зарегистрировано");
         if (r.code == 429) throw new Exception("Cloudflare ограничил запросы, попробуйте позже");
         if (r.code < 200 || r.code >= 300) {
@@ -290,7 +445,21 @@ public final class ColgramWarp {
                 .apply();
         cachedPrivateKey = privB64;
         cachedRegistration = resp.toString();
+        portCache = null;
         Log.i(TAG, "WARP registration stored (account " + resp.optString("id") + ")");
+    }
+
+    /** Ensures DoH and local DPI bypass are ready so WARP API enrolment survives RU TSPU filtering. */
+    private static void prepareBypassForRegistration() {
+        try {
+            if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
+                ColgramDpiBypass.startImmediately();
+                ColgramDpiBypass.awaitReady(2_500L);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            ColgramDohResolver.resolve("api.cloudflareclient.com");
+        } catch (Throwable ignored) {}
     }
 
     /** The endpoint host Cloudflare assigned this registration (usually engage.cloudflareclient.com). */

@@ -597,12 +597,12 @@ public final class ColgramPostButtonsBridge {
         } else {
             int modeColor = forwardCompatWarn ? pal.semanticAmber : pal.accentPrimary;
             String modeTxt = deliveryModeLabel(mode, currentAccount, dialogId, ru)
-                    + (forwardCompatWarn ? " ⚠" : "");
+                    + (forwardCompatWarn ? " (!)" : "");
             TextView modeBadge = ColgramUiKit.makePillChip(
                     ctx, modeTxt,
                     ColgramUiKit.withAlpha(modeColor, pal.dark ? 0x2A : 0x16),
                     modeColor,
-                    ColgramUiKit.withAlpha(modeColor, 0x4A));
+                    0);
             modeBadge.setPadding(AndroidUtilities.dp(8), AndroidUtilities.dp(3), AndroidUtilities.dp(8), AndroidUtilities.dp(3));
             modeBadge.setOnClickListener(v -> chat.colgramOpenPostButtonsSheet(null));
             row.addView(modeBadge, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
@@ -612,12 +612,12 @@ public final class ColgramPostButtonsBridge {
         if (hasPendingStagedMedia(currentAccount, dialogId)) {
             ColgramBotApiPayload.MediaKind mk = ColgramBotApiPayload.detectMediaKind(
                     draft.stagedMediaName, draft.stagedMediaMime);
-            String mediaLabel = "📎 " + shortMediaTag(mk, ru);
+            String mediaLabel = shortMediaTag(mk, ru);
             TextView mediaChip = ColgramUiKit.makePillChip(
                     ctx, mediaLabel,
                     ColgramUiKit.withAlpha(pal.semanticEmerald, pal.dark ? 0x26 : 0x15),
                     pal.semanticEmerald,
-                    ColgramUiKit.withAlpha(pal.semanticEmerald, 0x44));
+                    0);
             mediaChip.setPadding(AndroidUtilities.dp(7), AndroidUtilities.dp(3), AndroidUtilities.dp(7), AndroidUtilities.dp(3));
             mediaChip.setOnClickListener(v -> chat.colgramOpenPostButtonsSheet(null));
             row.addView(mediaChip, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
@@ -637,7 +637,7 @@ public final class ColgramPostButtonsBridge {
                 ColgramPostButtonsModel.ButtonSpec btn = rowSpec.buttons.get(c);
                 int fill = (btn.style != null && btn.style.argb != 0)
                         ? btn.style.argb
-                        : (pal.dark ? 0x553A4456 : 0x261E293B);
+                        : pal.chipSurface;
                 int ink = (btn.style != null && btn.style.argb != 0)
                         ? ColgramThemePolicy.contrastInkOn(fill)
                         : pal.textPrimary;
@@ -649,7 +649,7 @@ public final class ColgramPostButtonsBridge {
                 }
                 TextView pill = new TextView(ctx);
                 String label = btn.text.trim().isEmpty() ? "…" : btn.text.trim();
-                pill.setText((incompat ? "⚠ " : "") + label);
+                pill.setText((incompat ? "! " : "") + label);
                 pill.setTextColor(ink);
                 pill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
                 pill.setTypeface(AndroidUtilities.bold());

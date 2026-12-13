@@ -17,7 +17,30 @@ import java.util.concurrent.Semaphore;
 public final class ColgramLocalTcpFront implements AutoCloseable {
     private static final int SOCKET_BUFFER_BYTES = 262144;
     private static final int STREAM_COPY_BUFFER_BYTES = 64 * 1024;
+    private static final int MAX_POOLED_COPY_BUFFERS = 24;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> COPY_BUFFER_POOL =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger COPY_BUFFER_POOL_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private static final Semaphore SLOTS = new Semaphore(64);
+
+    private static byte[] borrowCopyBuffer() {
+        byte[] buf = COPY_BUFFER_POOL.poll();
+        if (buf != null) {
+            COPY_BUFFER_POOL_COUNT.decrementAndGet();
+            return buf;
+        }
+        return new byte[STREAM_COPY_BUFFER_BYTES];
+    }
+
+    private static void recycleCopyBuffer(byte[] buf) {
+        if (buf == null || buf.length != STREAM_COPY_BUFFER_BYTES) return;
+        if (COPY_BUFFER_POOL_COUNT.incrementAndGet() <= MAX_POOLED_COPY_BUFFERS) {
+            COPY_BUFFER_POOL.offer(buf);
+        } else {
+            COPY_BUFFER_POOL_COUNT.decrementAndGet();
+        }
+    }
     private static final ExecutorService IO = new java.util.concurrent.ThreadPoolExecutor(
             0, 192, 30L, java.util.concurrent.TimeUnit.SECONDS,
             new java.util.concurrent.SynchronousQueue<>(),
@@ -54,7 +77,9 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         this.host = host.trim();
         this.targetPort = port;
         this.viaLocalBypass = viaLocalBypass;
-        listener = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
+        listener = new ServerSocket();
+        listener.setReuseAddress(true);
+        listener.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 64);
         ACTIVE_FRONT_PORTS.add(listener.getLocalPort());
         try {
             IO.execute(this::accept);
@@ -193,52 +218,56 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
     }
 
     private static void copy(InputStream in, OutputStream out, boolean shape) throws IOException {
-        byte[] buffer = new byte[STREAM_COPY_BUFFER_BYTES];
-        int count, shaped = 0;
-        while ((count = in.read(buffer)) != -1) {
-            // Shape SOCKS5 CONNECT requests (10-byte IPv4 / 22-byte IPv6 / domain) into
-            // 2-byte TSPU-evading TCP segments so carrier DPI never sees `05 01 00 01 149.154.*`
-            // or `kws*.web.telegram.org` in a single TCP segment.
-            boolean socksConnect = count >= 8 && count <= 262
-                    && buffer[0] == 5 && buffer[1] == 1 && buffer[2] == 0
-                    && (buffer[3] == 1 || buffer[3] == 3 || buffer[3] == 4);
-            if (shape && socksConnect && shaped < 4) {
-                for (int off = 0; off < count; ) {
-                    int step = Math.min(2, count - off);
-                    out.write(buffer, off, step);
-                    out.flush();
-                    off += step;
-                    if (off < count) sleepQuiet(6);
-                }
-                shaped++;
-                continue;
-            }
-            // Shape only the beginning and an actual TLS/FakeTLS ClientHello after SOCKS negotiation.
-            // 100% byte-preserving: no injected bytes, no TLS rewriting, no HMAC breakage — slices
-            // directly at byte 1 + SNI midpoint so TSPU cannot extract the full FakeTLS/TLS SNI.
-            boolean hello = count > 11 && buffer[0] == 22 && buffer[1] == 3 && buffer[5] == 1;
-            if (shape && count > 16 && (shaped == 0 || (hello && shaped < 4))) {
-                int[] sni = hello ? ColgramTlsMimic.findTlsSniSpan(buffer, count) : null;
-                if (sni != null) {
-                    int sniMid = sni[0] + Math.max(1, (sni[1] - sni[0]) / 2);
-                    if (sniMid > 1 && sniMid < count) {
-                        out.write(buffer, 0, 1); out.flush();
-                        sleepQuiet(1);
-                        out.write(buffer, 1, sniMid - 1); out.flush();
-                        sleepQuiet(2);
-                        out.write(buffer, sniMid, count - sniMid); out.flush();
-                        shaped++;
-                        continue;
+        byte[] buffer = borrowCopyBuffer();
+        try {
+            int count, shaped = 0;
+            while ((count = in.read(buffer)) != -1) {
+                // Shape SOCKS5 CONNECT requests (10-byte IPv4 / 22-byte IPv6 / domain) into
+                // 2-byte TSPU-evading TCP segments so carrier DPI never sees `05 01 00 01 149.154.*`
+                // or `kws*.web.telegram.org` in a single TCP segment.
+                boolean socksConnect = count >= 8 && count <= 262
+                        && buffer[0] == 5 && buffer[1] == 1 && buffer[2] == 0
+                        && (buffer[3] == 1 || buffer[3] == 3 || buffer[3] == 4);
+                if (shape && socksConnect && shaped < 4) {
+                    for (int off = 0; off < count; ) {
+                        int step = Math.min(2, count - off);
+                        out.write(buffer, off, step);
+                        out.flush();
+                        off += step;
+                        if (off < count) sleepQuiet(6);
                     }
+                    shaped++;
+                    continue;
                 }
-                int cut = hello ? 1 : Math.min(32, count / 2);
-                out.write(buffer, 0, cut); out.flush();
-                sleepQuiet(2);
-                out.write(buffer, cut, count - cut); shaped++;
-            } else out.write(buffer, 0, count);
-            flushIfDrained(in, out);
+                // Shape only the beginning and an actual TLS/FakeTLS ClientHello after SOCKS negotiation.
+                // 100% byte-preserving: no injected bytes, no TLS rewriting, no HMAC breakage — slices
+                // directly at byte 1 + SNI midpoint so TSPU cannot extract the full FakeTLS/TLS SNI.
+                boolean hello = count > 11 && buffer[0] == 22 && buffer[1] == 3 && buffer[5] == 1;
+                if (shape && count > 16 && (shaped == 0 || (hello && shaped < 4))) {
+                    int[] sni = hello ? ColgramTlsMimic.findTlsSniSpan(buffer, count) : null;
+                    if (sni != null) {
+                        int sniMid = sni[0] + Math.max(1, (sni[1] - sni[0]) / 2);
+                        if (sniMid > 1 && sniMid < count) {
+                            out.write(buffer, 0, 1); out.flush();
+                            sleepQuiet(1);
+                            out.write(buffer, 1, sniMid - 1); out.flush();
+                            sleepQuiet(2);
+                            out.write(buffer, sniMid, count - sniMid); out.flush();
+                            shaped++;
+                            continue;
+                        }
+                    }
+                    int cut = hello ? 1 : Math.min(32, count / 2);
+                    out.write(buffer, 0, cut); out.flush();
+                    sleepQuiet(2);
+                    out.write(buffer, cut, count - cut); shaped++;
+                } else out.write(buffer, 0, count);
+                flushIfDrained(in, out);
+            }
+            out.flush();
+        } finally {
+            recycleCopyBuffer(buffer);
         }
-        out.flush();
     }
 
     private static void tuneSocketBuffers(Socket socket) {

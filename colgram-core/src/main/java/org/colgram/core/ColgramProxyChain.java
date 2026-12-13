@@ -353,7 +353,9 @@ public final class ColgramProxyChain {
             if (f != null) f.close();
         }
         try {
-            ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+            ServerSocket server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8);
             Forwarder forwarder = new Forwarder(server, targetHost, targetPort, relay);
             forwarders.put(key, forwarder);
             forwarder.start();
@@ -464,7 +466,9 @@ public final class ColgramProxyChain {
             return existing.port();
         }
         try {
-            ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+            ServerSocket server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8);
             Front front = new Front(server, relay);
             forwarders.put(key, front);
             front.start();
@@ -489,7 +493,9 @@ public final class ColgramProxyChain {
             return existing.port();
         }
         try {
-            ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+            ServerSocket server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8);
             SocksFront front = new SocksFront(server, relay);
             forwarders.put(key, front);
             front.start();
@@ -1013,7 +1019,9 @@ public final class ColgramProxyChain {
             if (f != null) f.close();
         }
         try {
-            ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+            ServerSocket server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8);
             MimicFront front = new MimicFront(server, targetHost, targetPort);
             forwarders.put(key, front);
             front.start();

@@ -439,6 +439,98 @@ public final class ColgramThemePolicy {
         return ensureReadableOnSurfaces(currentFgArgb, solidActive, solidMuted, WHITE, 0xff101418, 5.5);
     }
 
+    /**
+     * Detects stock Telegram's legacy green checkbox fill ({@code 0xff5ec245}, {@code 0xff4fae4e},
+     * {@code 0xff4caf50}, etc.) or any saturated green checkbox color so message selection circles
+     * never render bright green instead of the active Telegram theme accent.
+     */
+    public static boolean isLegacyGreenCheckbox(int argb) {
+        if (argb == 0) {
+            return true;
+        }
+        int rgb = argb & 0x00ffffff;
+        if (rgb == 0x5ec245 || rgb == 0x4fae4e || rgb == 0x52ba4c
+                || rgb == 0x4caf50 || rgb == 0x52c41a || rgb == 0x45b649
+                || rgb == 0x4ecc5e || rgb == 0x34c759 || rgb == 0x2eab4e) {
+            return true;
+        }
+        if ((argb >>> 24) < 0x80) {
+            return false;
+        }
+        int r = (argb >>> 16) & 255;
+        int g = (argb >>> 8) & 255;
+        int b = argb & 255;
+        return g >= 120 && (g - r) >= 35 && (g - b) >= 35;
+    }
+
+    /**
+     * Resolves the message/dialog selection checkmark circle fill color ({@code Theme.key_checkbox})
+     * across Day, Night, Dark Blue, Cyber, and Custom themes.
+     *
+     * Modes:
+     *   0 = Active theme accent (Telegram blue / custom accent / Cyber red — never legacy green)
+     *   1 = Telegram Blue
+     *   2 = Violet
+     *   3 = Crimson / Rose
+     *   4 = Cyan / Teal
+     *   5 = Amber / Gold
+     */
+    public static int resolveSelectionCheckboxColor(int rawColor,
+                                                    int themeAccent,
+                                                    int customAccent,
+                                                    int selectionMode,
+                                                    boolean cyber,
+                                                    boolean darkSurface) {
+        switch (selectionMode) {
+            case ColgramDesignConfig.SELECTION_CIRCLE_TELEGRAM_BLUE:
+                return darkSurface ? 0xff52a8ff : 0xff229af0;
+            case ColgramDesignConfig.SELECTION_CIRCLE_VIOLET:
+                return darkSurface ? 0xffa78bfa : 0xff7c3aed;
+            case ColgramDesignConfig.SELECTION_CIRCLE_CRIMSON:
+                return darkSurface ? 0xfff43f5e : 0xffe11d48;
+            case ColgramDesignConfig.SELECTION_CIRCLE_CYAN:
+                return darkSurface ? 0xff22d3ee : 0xff0891b2;
+            case ColgramDesignConfig.SELECTION_CIRCLE_AMBER:
+                return darkSurface ? 0xfffbbf24 : 0xffd97706;
+            case ColgramDesignConfig.SELECTION_CIRCLE_THEME_ACCENT:
+            default:
+                break;
+        }
+        if (customAccent != 0) {
+            return customAccent | 0xff000000;
+        }
+        if (cyber) {
+            return 0xffff3344;
+        }
+        if (!isLegacyGreenCheckbox(rawColor) && (rawColor >>> 24) >= 0xd0 && chroma(rawColor) >= 24) {
+            return rawColor | 0xff000000;
+        }
+        if (!isLegacyGreenCheckbox(themeAccent) && (themeAccent >>> 24) >= 0xd0 && chroma(themeAccent) >= 20) {
+            return themeAccent | 0xff000000;
+        }
+        return darkSurface ? 0xff52a8ff : 0xff229af0;
+    }
+
+    /**
+     * Resolves the checkmark stroke ink ({@code Theme.key_checkboxCheck}) inside the selection circle.
+     * Saturated colored circles (Telegram blue, Cyber crimson, violet, teal, etc. with {@code L < 0.58})
+     * and dark circles always receive crisp WHITE ({@code 0xffffffff}) matching native Telegram UI;
+     * genuinely light/pastel/yellow fills ({@code L >= 0.58}) switch to dark charcoal ink ({@code 0xff101418})
+     * with >= 4.5:1 WCAG contrast (never red-on-red or white-on-yellow).
+     */
+    public static int resolveSelectionCheckmarkInk(int rawCheck, int circleFill) {
+        int solidCircle = solidSurface(circleFill);
+        double bgLum = luminance(solidCircle);
+        if (bgLum < LIGHT_BUBBLE_LUMINANCE
+                && (chroma(solidCircle) >= SATURATED_BUBBLE_CHROMA || bgLum <= DARK_NEUTRAL_LUMINANCE)) {
+            return WHITE;
+        }
+        if ((rawCheck >>> 24) >= 0xe0 && chroma(rawCheck) < 20 && contrast(rawCheck, solidCircle) >= TEXT) {
+            return rawCheck | 0xff000000;
+        }
+        return contrastInkOn(solidCircle);
+    }
+
     public static int perceivedLuma(int color) {
         int r = (color >>> 16) & 255;
         int g = (color >>> 8) & 255;

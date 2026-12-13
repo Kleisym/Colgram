@@ -133,8 +133,19 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
     }
 
+    private static boolean isFgsStartRestricted(Throwable t) {
+        if (t == null) return false;
+        if (Build.VERSION.SDK_INT >= 31
+                && t instanceof android.app.ForegroundServiceStartNotAllowedException) {
+            return true;
+        }
+        String name = t.getClass().getSimpleName();
+        return name != null && name.contains("ForegroundServiceStartNotAllowed");
+    }
+
     private static String classifyStartError(Throwable t) {
         if (t == null) return "VPN_START_FAILED";
+        if (isFgsStartRestricted(t)) return "FGS_BG_RESTRICTED";
         if (t instanceof SecurityException) return "VPN_SECURITY_DENIED";
         if (t instanceof FgsStartException) return "FGS_START_FAILED";
         if (t instanceof IllegalStateException && "TUN_ESTABLISH_FAILED".equals(lastErrorCode)) {
@@ -368,6 +379,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        ensureNotificationChannel();
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         runningService = this;
         String action = intent == null ? null : intent.getAction();
@@ -388,6 +405,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     if (generation == controlGeneration) stopProfile(this, profilePath);
                 }
             } else if (profilePath == null) {
+                try { stopForeground(true); } catch (Throwable ignored) {}
                 stopSelf(startId);
             }
             return START_NOT_STICKY;
@@ -746,7 +764,23 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
     }
 
+    private void ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                String channel = "colgram_vpn_status";
+                android.app.NotificationManager manager =
+                        (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (manager != null && manager.getNotificationChannel(channel) == null) {
+                    android.app.NotificationChannel created = new android.app.NotificationChannel(
+                            channel, "VPN", android.app.NotificationManager.IMPORTANCE_LOW);
+                    manager.createNotificationChannel(created);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private Notification buildOngoingNotification() {
+        ensureNotificationChannel();
         String channel = "colgram_vpn_status";
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, channel)
@@ -877,6 +911,21 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        // Never leave a zombie foreground notification if no active VPN is running;
+        // if an active TUN is established, keep the user's VPN alive across recents swipe.
+        boolean active;
+        synchronized (ColgramVpnService.class) {
+            active = hasLiveTunInternal() || "running".equals(controlState) || "starting".equals(controlState);
+        }
+        if (!active) {
+            try { stopForeground(true); } catch (Throwable ignored) {}
+            try { stopSelf(); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
     public void onRevoke() {
         // Clear activeSystemDpiVpn synchronously BEFORE queuing async teardown so outbound dials
         // never skip/misdetect system VPN state during the revoke->stop window.
@@ -896,7 +945,8 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         // be routing traffic the user has just said no to.
         markLastProfileInactive();
         Log.i(TAG, "consent revoked; taking the tunnel down");
-        stop(this);
+        try { stopForeground(true); } catch (Throwable ignored) {}
+        try { stop(this); } catch (Throwable ignored) {}
         super.onRevoke();
     }
 
@@ -965,6 +1015,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
         lastPhysicalNetworkHandle = handle;
         lastPhysicalCellular = cellular;
+        updateNetworkWinnerFingerprintViaCore(physical, cellular);
         try {
             Class<?> pm = Class.forName("org.colgram.core.ColgramProxyManager");
             pm.getMethod("onVpnPhysicalNetworkChanged", boolean.class, boolean.class)
@@ -972,6 +1023,74 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         } catch (Throwable ignored) {}
         if ("colgram-system-dpi".equals(profilePath) && hasNetwork) {
             syncSystemDpiIpv6State();
+        }
+    }
+
+    private void updateNetworkWinnerFingerprintViaCore(android.net.Network physical, boolean cellular) {
+        if (physical == null) return;
+        try {
+            android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+            android.net.LinkProperties lp = cm != null ? cm.getLinkProperties(physical) : null;
+            String iface = lp != null && lp.getInterfaceName() != null ? lp.getInterfaceName() : "";
+            String linkTok = String.valueOf(networkHandleOf(physical));
+            Class<?> cacheCls = Class.forName("org.colgram.core.ColgramNetworkWinnerCache");
+            String fp = (String) cacheCls.getMethod("buildFingerprint",
+                    boolean.class, boolean.class, String.class, String.class)
+                    .invoke(null, cellular, false, iface, linkTok);
+            cacheCls.getMethod("setActiveFingerprint", String.class).invoke(null, fp);
+        } catch (Throwable ignored) {}
+    }
+
+    /** True when whole-device system-dpi zero-lag NetPulse-parity mode is active. */
+    public static synchronized boolean isNetPulseZeroLagActive() {
+        return "colgram-system-dpi".equals(controlProfile) && hasLiveTun();
+    }
+
+    /**
+     * Stock and third-party Telegram Android clients that MUST stay routed through Colgram's
+     * system-wide bypass TUN so their raw MTProto2 / Obfuscated2 / FakeTLS connections to Telegram
+     * DC CIDRs are transparently tunneled via Colgram's local MTProto-WSS bridge instead of getting
+     * blackholed directly on RU TSPU.
+     */
+    public static boolean isStockTelegramClientPackage(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return false;
+        String pkg = packageName.trim();
+        return "org.telegram.messenger".equals(pkg)
+                || "org.telegram.messenger.web".equals(pkg)
+                || "org.telegram.messenger.beta".equals(pkg)
+                || "org.telegram.plus".equals(pkg)
+                || "org.thunderdog.challegram".equals(pkg)
+                || "tw.nekomimi.nekogram".equals(pkg)
+                || "nekox.messenger".equals(pkg)
+                || "com.radolyn.ayugram".equals(pkg)
+                || "uz.unnarsx.cherrygram".equals(pkg)
+                || "app.nicegram".equals(pkg)
+                || "xyz.nextalone.nagram".equals(pkg)
+                || "org.telegram.BifToGram".equals(pkg)
+                || "org.vidogram.messenger".equals(pkg)
+                || pkg.startsWith("org.telegram.messenger.");
+    }
+
+    /**
+     * In whole-device system-dpi mode, ONLY Colgram's own package ({@code ownPackage}) is
+     * disallowed to prevent a VPN routing loop; stock/third-party Telegram clients stay INCLUDED
+     * so their Telegram DC traffic routes transparently into Colgram's local MTProto-WSS bridge.
+     */
+    public static boolean shouldExcludePackageInSystemDpi(String ownPackage, String candidatePackage) {
+        if (candidatePackage == null || candidatePackage.isEmpty()) return false;
+        if (ownPackage != null && ownPackage.equals(candidatePackage)) return true;
+        return !isStockTelegramClientPackage(candidatePackage);
+    }
+
+    /** Builds a synthetic <0.2ms QUIC Version Negotiation / ICMP Port Unreachable TUN reply via core. */
+    public static byte[] buildSyntheticQuicRejectForTun(byte[] outboundIpPacket, int len) {
+        try {
+            Object res = Class.forName("org.colgram.core.ColgramQuicRejector")
+                    .getMethod("buildSyntheticTunRejectPacket", byte[].class, int.class)
+                    .invoke(null, outboundIpPacket, len);
+            return (res instanceof byte[]) ? (byte[]) res : null;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -1456,7 +1575,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 if (systemDpi) {
                     applyPackage(builder, getPackageName(), false);
                 }
-                for (String name : drainStrings(options.getExcludePackage())) applyPackage(builder, name, false);
+                for (String name : drainStrings(options.getExcludePackage())) {
+                    if (systemDpi && !shouldExcludePackageInSystemDpi(getPackageName(), name)) {
+                        continue;
+                    }
+                    applyPackage(builder, name, false);
+                }
                 for (String name : drainStrings(options.getIncludePackage())) applyPackage(builder, name, true);
             }
             ParcelFileDescriptor descriptor = builder.establish();

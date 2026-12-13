@@ -462,6 +462,11 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
                 ),
             ],
         }
+        cg35_chat_field_ext = (
+            "    // COLGRAM_CG35_CLEAR_DELETED_FIELD = 1\n"
+            "    private final static int colgram_clear_deleted_messages = 200;\n"
+            "    private ActionBarMenuItem.Item colgramClearDeletedItem;\n"
+        )
 
         with tempfile.TemporaryDirectory(prefix="cg34-msg-adblock-pre-") as tmp:
             work = Path(tmp)
@@ -470,10 +475,13 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
             for rel in TARGET_RELS:
                 src = TG_SRC / rel
                 raw = src.read_bytes()
-                live_shas[rel] = hashlib.sha256(raw).hexdigest()
                 use_crlf = b"\r\n" in raw
                 orig_crlf[rel] = use_crlf
                 norm = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+                if rel == TARGET_RELS[5] and cg35_chat_field_ext in norm:
+                    norm = norm.replace(cg35_chat_field_ext, "", 1)
+                expected_bytes = (norm.replace("\n", "\r\n") if use_crlf else norm).encode("utf-8")
+                live_shas[rel] = hashlib.sha256(expected_bytes).hexdigest()
                 for patched_blk, pre_blk, marker in strip_pairs[rel]:
                     self.assertIn(patched_blk, norm, f"Live {rel} missing CG34 block for {marker}")
                     norm = norm.replace(patched_blk, pre_blk, 1)

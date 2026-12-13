@@ -101,10 +101,12 @@ public class ColgramAutoReplyActivity extends BaseFragment {
         actionBar.setAllowOverlayTitle(true);
         actionBar.setTitle("Автоответчик (Business)");
         ColgramMenuChrome.styleActionBar(actionBar);
+        actionBar.createMenu().addItem(901, R.drawable.msg_info).setContentDescription("Интерактивный гайд");
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
             public void onItemClick(int id) {
                 if (id == -1) finishFragment();
+                else if (id == 901) ColgramGuideSheet.showGuide(ColgramAutoReplyActivity.this, ColgramGuideSheet.GUIDE_COLEMAILER);
             }
         });
 

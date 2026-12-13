@@ -519,6 +519,41 @@ public class ColgramProxyManager {
     private static volatile boolean defaultNetworkLost = false;
     private static volatile boolean lastNetworkValidated = false;
     private static volatile String lastLinkSignature = "";
+    static final long MIN_WATCHDOG_FORCE_RECONNECT_COOLDOWN_MS = 35_000L;
+    private static volatile long lastWatchdogForceReconnectElapsedMs = 0L;
+
+    /** True when Android reported default network loss (airplane mode / zero connectivity). */
+    public static boolean isNetworkOffline() {
+        return defaultNetworkLost;
+    }
+
+    static void setNetworkOfflineForTest(boolean offline) {
+        defaultNetworkLost = offline;
+    }
+
+    private static void publishNetworkWinnerFingerprint(boolean cellular, String iface, boolean overlayVpn) {
+        try {
+            String fp = ColgramNetworkWinnerCache.buildFingerprint(cellular, iface, overlayVpn);
+            ColgramNetworkWinnerCache.setActiveFingerprint(appContext, fp);
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean shouldSkipWatchdogTick(boolean warpEnabled, boolean inForeground,
+                                          boolean networkOffline, boolean screenInteractive) {
+        return warpEnabled || !inForeground || networkOffline || !screenInteractive;
+    }
+
+    static boolean shouldSuppressWatchdogForceReconnect(boolean hasLiveMainDc,
+                                                        boolean hasRecentRx,
+                                                        long lastForceReconnectAtMs,
+                                                        long nowElapsedMs) {
+        if (hasLiveMainDc || hasRecentRx) {
+            return true;
+        }
+        return lastForceReconnectAtMs > 0L
+                && nowElapsedMs >= lastForceReconnectAtMs
+                && (nowElapsedMs - lastForceReconnectAtMs) < MIN_WATCHDOG_FORCE_RECONNECT_COOLDOWN_MS;
+    }
 
     private static long networkHandleOf(Network network) {
         if (network == null) return -1L;
@@ -1044,12 +1079,30 @@ public class ColgramProxyManager {
                     lastNetworkValidated = validated;
                     if (!newIface.isEmpty()) lastConfirmedIface = newIface;
                     if (!linkSig.isEmpty()) lastLinkSignature = linkSig;
+                    publishNetworkWinnerFingerprint(
+                            ColgramDpiBypass.isCellularNetwork(),
+                            lastConfirmedIface,
+                            lastThirdPartyVpnActive);
                     if (firstStartup) {
                         // Initial registration callback on startup: record handle without wiping learned state.
                         if (crossTransport) {
                             invalidateNetworkProbeState("cellular transport changed");
                         }
                         return;
+                    }
+                    if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
+                        executor.execute(() -> {
+                            if (ColgramDpiBypass.restartIfDeadAndWait(1_500L) && appContext != null && mainHandler != null) {
+                                mainHandler.post(() -> ensureLocalBaseRoute(appContext));
+                            }
+                        });
+                    }
+                    if (appContext != null) {
+                        ColgramWarpTunnel.onNetworkAvailableForAutoRecovery(appContext);
+                    }
+                    ProxyItem activeOnAvailable = currentActiveProxy;
+                    if (activeOnAvailable != null && !activeOnAvailable.isLocalDpi() && activeOnAvailable != dcRemapItem) {
+                        executor.execute(() -> checkAndFailoverActiveProxyFast("network-available"));
                     }
                     long nowMs = SystemClock.elapsedRealtime();
                     if (!crossTransport) {
@@ -1193,6 +1246,10 @@ public class ColgramProxyManager {
                     if (newSig.isEmpty()) return;
                     String iface = interfaceNameOf(newSig);
                     if (!iface.isEmpty()) lastConfirmedIface = iface;
+                    publishNetworkWinnerFingerprint(
+                            ColgramDpiBypass.isCellularNetwork(),
+                            lastConfirmedIface,
+                            lastThirdPartyVpnActive);
                     String prevSig = lastLinkSignature;
                     lastLinkSignature = newSig;
                     if (initialNetworkSeen && !prevSig.isEmpty() && !prevSig.equals(newSig)) {
@@ -1544,14 +1601,14 @@ public class ColgramProxyManager {
                 localRouteUnavailableUntil = 0L;
                 if (networkSwitched) {
                     if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
-                        ColgramDpiBypass.startImmediately();
+                        ColgramDpiBypass.restartIfDead();
                     }
                     if (active != null && active.autoSelected && !active.isLocalDpi()
-                            && !ColgramConfig.isAutoProxyEnabled() && !ColgramConfig.isWarpEnabled()
+                            && !ColgramConfig.isAutoProxyEnabled() && !isWarpActivelyOwningRoute()
                             && !isUserProxyDisabled() && currentActiveProxy == active) {
                         currentActiveProxy = null;
                         ensureLocalBaseRoute(appContext);
-                    } else if (currentActiveProxy == null && !ColgramConfig.isWarpEnabled() && !isUserProxyDisabled()) {
+                    } else if (currentActiveProxy == null && !isWarpActivelyOwningRoute() && !isUserProxyDisabled()) {
                         ensureLocalBaseRoute(appContext);
                     }
                 }
@@ -1637,6 +1694,7 @@ public class ColgramProxyManager {
         boolean prevCellular = ColgramDpiBypass.isCellularNetwork();
         defaultNetworkLost = false;
         lastConfirmedTransport = newTransport;
+        publishNetworkWinnerFingerprint(cellular, lastConfirmedIface, false);
         ColgramDpiBypass.setCellularNetwork(cellular);
         boolean transportChanged = (cellular != prevCellular)
                 || (prevTransport != TRANSPORT_NONE && prevTransport != newTransport);
@@ -1665,6 +1723,7 @@ public class ColgramProxyManager {
         lastPhysicalTransitionTransport = TRANSPORT_NONE;
         lastActiveNetworkHandle = -1L;
         lastNetworkValidated = false;
+        lastWatchdogForceReconnectElapsedMs = 0L;
     }
 
     private static final ExecutorService STARTUP_DEFERRED = newBgPool(1, "colgram-proxy-deferred");
@@ -1773,7 +1832,7 @@ public class ColgramProxyManager {
                 if (!ColgramDpiBypass.wasExplicitlyStopped()
                         && (!ColgramDpiBypass.isBound()
                             || (inFg && currentActiveProxy == null))) {
-                    ColgramDpiBypass.startImmediately();
+                    ColgramDpiBypass.restartIfDead();
                     mainHandler.post(() -> ensureLocalBaseRoute(appContext));
                 }
                 try {
@@ -1782,6 +1841,10 @@ public class ColgramProxyManager {
                         ColgramDpiBypass.reapStaleSystemWideSessions();
                     }
                     if (!isTelegramConnected()) {
+                        ProxyItem bgActive = currentActiveProxy;
+                        if (bgActive != null && !bgActive.isLocalDpi() && bgActive != dcRemapItem) {
+                            checkAndFailoverActiveProxyFast("bg-local-watch");
+                        }
                         if (!inFg && ColgramConfig.isAlwaysBackgroundEnabled() && !throttled) {
                             ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
                             tgnetSoftResume("bg-local-watch");
@@ -2030,9 +2093,21 @@ public class ColgramProxyManager {
         } catch (Throwable ignored) {}
     }
 
+    private static boolean isWarpActivelyOwningRoute() {
+        return ColgramConfig.isWarpEnabled()
+                && (ColgramWarpTunnel.isUp() || ColgramRouteControl.WARP_GATE.isPending());
+    }
+
     private static void connectionWatchdogTick() {
         Context ctx = appContext;
-        if (ctx == null || ColgramConfig.isWarpEnabled() || !ColgramUiBridge.isAppInForeground()) return;
+        if (ctx == null) return;
+        if (shouldSkipWatchdogTick(
+                ColgramConfig.isWarpEnabled() && ColgramWarpTunnel.isUp(),
+                ColgramUiBridge.isAppInForeground(),
+                defaultNetworkLost,
+                ColgramPowerGuard.isScreenInteractive(ctx))) {
+            return;
+        }
         int state = tgnetConnectionState();
         long nowElapsed = SystemClock.elapsedRealtime();
         if (state == TG_STATE_CONNECTED) {
@@ -2070,11 +2145,15 @@ public class ColgramProxyManager {
                     applied.nativeFailures = 0;
                     applied.failedVerdicts = 0;
                     if (!hasSystemVpn(ctx)) {
-                        ColgramDpiBypass.reapStalledTcpSessions();
-                        if ((++healthyWatchdogTicks % 3) == 1) {
+                        boolean throttled = ColgramPowerGuard.shouldThrottle(ctx);
+                        int tick = ++healthyWatchdogTicks;
+                        if ((tick % (throttled ? 4 : 2)) == 1) {
+                            ColgramDpiBypass.reapStalledTcpSessions();
+                        }
+                        if ((tick % (throttled ? 6 : 3)) == 1) {
                             ColgramTelegramWsBridge.maintainForegroundPrewarmIfNeeded(ctx);
                         }
-                        if ((healthyWatchdogTicks % 4) == 0
+                        if ((tick % (throttled ? 8 : 4)) == 0
                                 && (ColgramDpiBypass.activeSystemDpiVpn() != null
                                         || ColgramDpiBypass.systemWideSessionCountForTest() > 0)) {
                             ColgramDpiBypass.reapStaleSystemWideSessions();
@@ -2109,9 +2188,22 @@ public class ColgramProxyManager {
                 return;
             }
             if (state == TG_STATE_UPDATING && updatingAction == UPDATING_WATCHDOG_HARD_REFRESH) {
+                boolean suppressHard = shouldSuppressWatchdogForceReconnect(
+                        ColgramDpiBypass.hasLiveEstablishedMainDcSession(),
+                        ColgramDpiBypass.hasRecentRxWithin(20_000L),
+                        lastWatchdogForceReconnectElapsedMs,
+                        nowElapsed);
+                if (suppressHard) {
+                    Log.i(TAG, "TG_STATE_UPDATING >=75s: preserving live main-DC/RX (soft recovery instead of reconnect loop)");
+                    ColgramDpiBypass.clearTransientCooldowns();
+                    triggerMessagesControllerDifferenceRecovery();
+                    tgnetSoftResume("continuous updating >=75s live-session guard");
+                    return;
+                }
                 Log.w(TAG, "TG_STATE_UPDATING continuous >=75s; refreshing bypass after local stall and reconnecting");
                 localBaseSoftResumed = false;
                 mainDcStallSinceMs = nowElapsed;
+                lastWatchdogForceReconnectElapsedMs = nowElapsed;
                 refreshBypassAfterLocalStall();
                 triggerMessagesControllerDifferenceRecovery();
                 tgnetForceReconnect("continuous updating >=75s stall");
@@ -2142,10 +2234,15 @@ public class ColgramProxyManager {
                     }
                     localBaseSoftResumed = false;
                     mainDcStallSinceMs = nowElapsed;
-                    if (ColgramDpiBypass.hasLiveEstablishedMainDcSession()) {
-                        tgnetSoftResume("local base updating live main-dc session");
+                    if (shouldSuppressWatchdogForceReconnect(
+                            ColgramDpiBypass.hasLiveEstablishedMainDcSession(),
+                            ColgramDpiBypass.hasRecentRxWithin(20_000L),
+                            lastWatchdogForceReconnectElapsedMs,
+                            nowElapsed)) {
+                        tgnetSoftResume("local base updating live/cooldown guard");
                     } else {
                         Log.w(TAG, "local base stuck in TG_STATE_UPDATING (zero main-DC RX >=16s); reaping stale sessions and resetting tgnet");
+                        lastWatchdogForceReconnectElapsedMs = nowElapsed;
                         refreshBypassAfterLocalStall();
                         tgnetForceReconnect("local base updating stalled");
                     }
@@ -2166,9 +2263,14 @@ public class ColgramProxyManager {
                 }
                 localBaseSoftResumed = false;
                 mainDcStallSinceMs = nowElapsed;
-                if (ColgramDpiBypass.hasLiveEstablishedMainDcSession()) {
-                    tgnetSoftResume("local base live main-dc session");
+                if (shouldSuppressWatchdogForceReconnect(
+                        ColgramDpiBypass.hasLiveEstablishedMainDcSession(),
+                        ColgramDpiBypass.hasRecentRxWithin(20_000L),
+                        lastWatchdogForceReconnectElapsedMs,
+                        nowElapsed)) {
+                    tgnetSoftResume("local base live/cooldown guard");
                 } else {
+                    lastWatchdogForceReconnectElapsedMs = nowElapsed;
                     refreshBypassAfterLocalStall();
                     tgnetForceReconnect("local base stalled");
                 }
@@ -2636,7 +2738,9 @@ public class ColgramProxyManager {
         long now = safeClockMs();
         boolean hardNetworkChange = isHardNetworkChangeReason(reason);
         updateReconnectCircuitBreaker(tgnetConnectionState(), now);
-        if (!hardNetworkChange && isTelegramConnected() && ColgramDpiBypass.hasRecentRxWithin(25_000L)) {
+        if (!hardNetworkChange
+                && (ColgramDpiBypass.hasLiveEstablishedMainDcSession()
+                        || (isTelegramConnected() && ColgramDpiBypass.hasRecentRxWithin(25_000L)))) {
             tgnetSoftResume(reason + " (connected+rx)");
             return;
         }
@@ -4614,7 +4718,7 @@ public static void reportProxyFailure() {
     public static synchronized void switchToNextProxy(boolean force) {
         final long routeEpoch = ColgramRouteEpoch.snapshot();
         Context rotateCtx = appContext;
-        if (!force && ColgramConfig.isWarpEnabled()) {
+        if (!force && isWarpActivelyOwningRoute()) {
             Log.i(TAG, "WARP is selected; background proxy rotation is suppressed");
             return;
         }
@@ -6431,7 +6535,7 @@ public static void reportProxyFailure() {
         // A probe/rotation can finish after the user enabled WARP. Never let a background
         // proxy result silently turn their selected VPN off; explicit proxy actions clear WARP
         // in their UI entry point before reaching this method.
-        if (ColgramConfig.isWarpEnabled() && !proxy.isLocalDpi()) {
+        if (isWarpActivelyOwningRoute() && !proxy.isLocalDpi()) {
             Log.i(TAG, "WARP is selected; ignoring background remote proxy application");
             return;
         }
@@ -6968,10 +7072,156 @@ public static void reportProxyFailure() {
         mainHandler.post(() -> finishScheduledCatalogCheck(false));
     }
 
+    static final int FAST_WAKE_PROXY_PROBE_TIMEOUT_MS = 220;
+    private static final AtomicBoolean fastProxyFailoverInFlight = new AtomicBoolean(false);
+
+    /** Checks whether a remote proxy's local loopback front/chain hop is still alive (0ms check). */
+    static boolean isLoopbackFrontAlive(ProxyItem proxy) {
+        if (proxy == null) return false;
+        if (proxy.baseFront != null) {
+            int frontPort = proxy.baseFront.port();
+            if (frontPort <= 0 || !ColgramLocalTcpFront.isActiveFrontPort(frontPort)) {
+                return false;
+            }
+        }
+        if (proxy.chainPort > 0 && !ColgramProxyChain.isOpen(proxy.chainPort)) {
+            return false;
+        }
+        return true;
+    }
+
+    static void setBaseFrontForTest(ProxyItem proxy, ColgramLocalTcpFront front) {
+        if (proxy != null) {
+            proxy.baseFront = front;
+        }
+    }
+
+    /**
+     * Fast (<300ms) active proxy liveness check used on wake/resume/network-available so a
+     * built-in/external proxy that died in background fails over immediately without stalling.
+     */
+    static boolean isActiveRemoteProxyReachableFast(ProxyItem proxy, int timeoutMs) {
+        if (proxy == null || proxy.isLocalDpi() || proxy == dcRemapItem) return true;
+        if (!isLoopbackFrontAlive(proxy)) return false;
+        int clampedMs = Math.max(50, Math.min(250, timeoutMs));
+        if (proxy.type == 2) {
+            if (proxy.address == null || proxy.address.trim().isEmpty() || proxy.port <= 0) return false;
+            return testProxy(proxy.address, proxy.port, clampedMs) >= 0;
+        }
+        if (proxy.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS) {
+            if (!ColgramDpiBypass.isBound()) return false;
+            int loopbackPort = proxy.baseFront != null && proxy.baseFront.port() > 0
+                    ? proxy.baseFront.port()
+                    : ColgramDpiBypass.activePort();
+            return testProxy("127.0.0.1", loopbackPort, clampedMs) >= 0;
+        }
+        if (proxy.chainPort > 0) {
+            return testProxy("127.0.0.1", proxy.chainPort, clampedMs) >= 0;
+        }
+        return testProxy(proxy.address, proxy.port, clampedMs) >= 0;
+    }
+
+    /**
+     * Pure failover target selector: chooses the healthiest verified remote proxy from {@code pool}
+     * (excluding {@code deadProxy}), or falls back to the local DPI/WSS bridge ({@code 127.0.0.1:9876})
+     * when no verified remote candidate is ready so messaging never drops into a dead state.
+     */
+    static ProxyItem selectFastFailoverTarget(ProxyItem deadProxy, List<ProxyItem> pool, boolean localBypassUsable) {
+        ProxyItem bestRemote = null;
+        ProxyItem localDpi = null;
+        if (pool != null) {
+            for (ProxyItem p : pool) {
+                if (p == null) continue;
+                if (p.isLocalDpi()) {
+                    if (localDpi == null) localDpi = p;
+                    continue;
+                }
+                if (p.equals(deadProxy)) continue;
+                if (p.reachability == ProxyItem.Reachability.DEAD) continue;
+                if (p.isAvailable && p.nativeVerified && p.tcpMs != -2) {
+                    if (bestRemote == null || betterCandidate(p, bestRemote)) {
+                        bestRemote = p;
+                    }
+                }
+            }
+        }
+        if (bestRemote != null) return bestRemote;
+        return localBypassUsable ? localDpi : null;
+    }
+
+    /**
+     * Detects a dead built-in/external proxy on wake, resume, or network change in <300ms and
+     * fails over cleanly (never holding any lock across socket I/O) to the next healthy proxy
+     * or to the local DPI/WSS bridge (127.0.0.1:9876).
+     */
+    private static void checkAndFailoverActiveProxyFast(final String reason) {
+        final ProxyItem active = currentActiveProxy;
+        if (active == null || active.isLocalDpi() || active == dcRemapItem) return;
+        if (isWarpActivelyOwningRoute() || isProxySelectionPending()) return;
+        if (!fastProxyFailoverInFlight.compareAndSet(false, true)) return;
+        try {
+            if (isActiveRemoteProxyReachableFast(active, FAST_WAKE_PROXY_PROBE_TIMEOUT_MS)) {
+                return;
+            }
+            Log.w(TAG, "active proxy " + active.address + ":" + active.port
+                    + " dead on " + reason + "; failing over (<300ms)");
+            active.isAvailable = false;
+            active.tcpMs = -2;
+            active.nativeFailures++;
+            if (active.baseFront != null) {
+                try { active.baseFront.close(); } catch (Throwable ignored) {}
+                active.baseFront = null;
+            }
+            final long epoch = ColgramRouteEpoch.snapshot();
+            final List<ProxyItem> snapshot = new ArrayList<>(verifiedPool);
+            ProxyItem candidate = selectFastFailoverTarget(active, snapshot, !ColgramDpiBypass.wasExplicitlyStopped());
+            if (candidate != null && !candidate.isLocalDpi()) {
+                if (!isActiveRemoteProxyReachableFast(candidate, FAST_WAKE_PROXY_PROBE_TIMEOUT_MS)) {
+                    candidate.isAvailable = false;
+                    candidate.tcpMs = -2;
+                    candidate = null;
+                }
+            }
+            final ProxyItem healthyNext = (candidate != null && !candidate.isLocalDpi()) ? candidate : null;
+            if (healthyNext != null) {
+                healthyNext.autoSelected = true;
+                if (mainHandler != null) {
+                    mainHandler.post(() -> ColgramRouteEpoch.runIfCurrent(epoch, () -> {
+                        if (currentActiveProxy != active || isWarpActivelyOwningRoute()) return;
+                        forceApplyProxy(healthyNext);
+                        if (currentActiveProxy == healthyNext) {
+                            proxySelectionStatus = "Прокси переключён: " + healthyNext;
+                        }
+                        executor.execute(() -> tgnetSoftResume("fast-proxy-failover:" + reason));
+                    }));
+                }
+                return;
+            }
+            if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
+                ColgramDpiBypass.restartIfDeadAndWait(250L);
+            }
+            final Context ctx = appContext;
+            if (ctx != null && mainHandler != null) {
+                mainHandler.post(() -> ColgramRouteEpoch.runIfCurrent(epoch, () -> {
+                    if (currentActiveProxy != active || isWarpActivelyOwningRoute()) return;
+                    currentActiveProxy = null;
+                    ensureLocalBaseRoute(ctx);
+                    proxySelectionStatus = "Прокси недоступен · переключено на локальный обход (WSS/DPI)";
+                    notifyProxySettingsChanged();
+                    executor.execute(() -> tgnetSoftResume("fast-local-failover:" + reason));
+                }));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "fast proxy failover error (" + reason + "): " + t.getMessage());
+        } finally {
+            fastProxyFailoverInFlight.set(false);
+        }
+    }
+
     private static volatile long lastBackgroundedAtMs = 0L;
     private static final Runnable postWakeVerifyRunner = () -> {
         if (!ColgramUiBridge.isAppInForeground() || appContext == null) return;
-        if (ColgramConfig.isWarpEnabled() || hasSystemVpn(appContext)) return;
+        if (isWarpActivelyOwningRoute() || hasSystemVpn(appContext)) return;
         int state = tgnetConnectionState();
         if (state == TG_STATE_CONNECTED || state == TG_STATE_WAITING_FOR_NETWORK || state < 0) return;
         boolean healthyRx = (state == TG_STATE_UPDATING)
@@ -6985,9 +7235,10 @@ public static void reportProxyFailure() {
             ColgramDpiBypass.reapStaleSessions(25_000L, 120_000L);
             ColgramDpiBypass.clearTransientCooldowns();
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
-                ColgramDpiBypass.startImmediately();
+                ColgramDpiBypass.restartIfDeadAndWait(1_500L);
                 mainHandler.post(() -> ensureLocalBaseRoute(appContext));
             }
+            checkAndFailoverActiveProxyFast("post-wake");
             tgnetSoftResume("post-wake soft-resume state=" + curState);
         });
     };
@@ -7044,6 +7295,7 @@ public static void reportProxyFailure() {
             return;
         }
         executor.execute(() -> {
+            ColgramWarpTunnel.onForegroundOrWake(appContext);
             ColgramDpiBypass.clearTransientCooldowns();
             ColgramTelegramWsBridge.clearCooldowns();
             boolean[] reapedMainDc = new boolean[1];
@@ -7055,9 +7307,10 @@ public static void reportProxyFailure() {
                 ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, disconnectedIdleMs, reapedMainDc);
             }
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
-                ColgramDpiBypass.startImmediately();
+                ColgramDpiBypass.restartIfDeadAndWait(1_500L);
                 mainHandler.post(() -> ensureLocalBaseRoute(appContext));
             }
+            checkAndFailoverActiveProxyFast("screen-on");
             int state = tgnetConnectionState();
             if (reapedMainDc[0] || (state != TG_STATE_CONNECTED && state != TG_STATE_UPDATING)) {
                 ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
@@ -7097,6 +7350,7 @@ public static void reportProxyFailure() {
             localRouteUnavailableUntil = 0L;
             mainHandler.removeCallbacks(postWakeVerifyRunner);
             executor.execute(() -> {
+                ColgramWarpTunnel.onForegroundOrWake(appContext);
                 ColgramTelegramWsBridge.onForegroundResume();
                 int preState = tgnetConnectionState();
                 boolean[] reapedMainDc = new boolean[1];
@@ -7109,9 +7363,10 @@ public static void reportProxyFailure() {
                     ColgramDpiBypass.reapStalledTcpSessions(reapedMainDc);
                 }
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
-                    ColgramDpiBypass.startImmediately();
+                    ColgramDpiBypass.restartIfDeadAndWait(1_500L);
                     mainHandler.post(() -> ensureLocalBaseRoute(appContext));
                 }
+                checkAndFailoverActiveProxyFast("foreground-resume");
                 int state = tgnetConnectionState();
                 boolean updatingHealthy = !reapedMainDc[0]
                         && (state == TG_STATE_UPDATING

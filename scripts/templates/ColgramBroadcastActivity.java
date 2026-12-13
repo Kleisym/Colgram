@@ -990,14 +990,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
         titleCol.addView(subTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 1, 0, 0));
         headerRow.addView(titleCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
-        TextView closeBtn = new TextView(act);
-        closeBtn.setText("✕");
-        closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setTextColor(pal.textSecondary);
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
-        ColgramMenuChrome.attachTactileFeedback(closeBtn, 99, pal.chipSurface, pal.borderSubtle,
-                pal.dark ? 0x28FFFFFF : 0x180F172A);
-        closeBtn.setOnClickListener(v -> sheet.dismiss());
+        android.widget.ImageView closeBtn = ColgramMenuChrome.makeSheetCloseButton(act, pal, sheet::dismiss);
         headerRow.addView(closeBtn, LayoutHelper.createLinear(32, 32));
         root.addView(headerRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
@@ -1262,7 +1255,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
         // Toolbar updater
         updateToolbarRef[0] = () -> {
             boolean emojiOpen = emojiDrawerContainer.getVisibility() == View.VISIBLE;
-            fmtEmojiBtnRef[0].setText(emojiOpen ? "⌨" : "Эмодзи");
+            fmtEmojiBtnRef[0].setText(emojiOpen ? "Клавиатура" : "Эмодзи");
             styleTemplateFormatPill(fmtEmojiBtnRef[0], pal, emojiOpen);
             Editable ed = editText.getText();
             int[] sel = resolveTemplateSelection(editText, ed, lastSel);
@@ -2261,7 +2254,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
         String tplPreview = TextUtils.isEmpty(camp.text)
                 ? "не задан (нажмите для ввода)"
                 : (camp.text.length() > 28 ? camp.text.substring(0, 28) + "…" : camp.text)
-                        + (richEntityCount > 0 ? (" · ✨" + richEntityCount) : "");
+                        + (richEntityCount > 0 ? (" · стилей: " + richEntityCount) : "");
         rows.add(new Row(ROW_ACTION, "Текст шаблона (эмодзи и стили)", tplPreview, false, ACT_EDIT_TEMPLATE,
                 R.drawable.msg_edit, ColgramMenuChrome.COLOR_EMERALD));
         rows.add(new Row(ROW_ACTION, "Медиа-вложение (фото / файл)",

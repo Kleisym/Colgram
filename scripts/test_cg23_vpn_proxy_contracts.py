@@ -194,7 +194,9 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
 
         udp = _read(CORE / "ColgramUdpTunnel.java")
         self.assertNotIn(".transferTo(", udp)
-        self.assertIn("new byte[8192]", udp)
+        self.assertIn("COPY_BUF_SIZE = 16 * 1024", udp)
+        self.assertIn("new byte[COPY_BUF_SIZE]", udp)
+        self.assertIn("borrowCopyBuf()", udp)
 
         desync_c = _read(ROOT / "colgram-core/src/main/cpp/colgram_desync.c")
         fd_prot = _extract_method(desync_c, "static int invoke_fd_protector(")

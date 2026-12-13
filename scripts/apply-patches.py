@@ -19222,6 +19222,9 @@ _SUPERSEDED_CG24_THEME_MARKERS = {
     "Theme.java CG24 #10 colgramCustomSurfaceOverride helper and colgramEffectiveColor light/dark support": (
         "private static int colgramCustomSurfaceOverride(int key, int customSurface) {"
     ),
+    "Theme.java CG24 #11 colgramEnforceSmartContrast customSurface polarity and svcOverlayInk for stickerReply": (
+        "COLGRAM_CG35_SELECTION_HELPER = 1"
+    ),
 }
 
 
@@ -20403,6 +20406,8 @@ def main():
     inject_cg34_guides_patches(target_repo, patch_file_eol=_patch_file_eol, root_dir=root_dir)
     from cg34_settings_patches import apply as inject_cg34_settings_patches
     inject_cg34_settings_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg35_ui_theme_patches import apply as inject_cg35_ui_theme_patches
+    inject_cg35_ui_theme_patches(target_repo, eol_patch_fn=_patch_file_eol)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

@@ -611,6 +611,30 @@ public final class ColgramTelegramWsBridge {
             return (int) ((x * 0x2545F4914F6CDD1DL) >>> 32);
         }
 
+        private static final int LARGE_SCRATCH_BYTES = 65536;
+        private static final int LARGE_SCRATCH_POOL_MAX = 8;
+        private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> WS_LARGE_SCRATCH_POOL =
+                new java.util.concurrent.ConcurrentLinkedQueue<>();
+        private static final AtomicInteger WS_LARGE_SCRATCH_POOL_SIZE = new AtomicInteger(0);
+
+        private static byte[] borrowLargeScratch() {
+            byte[] b = WS_LARGE_SCRATCH_POOL.poll();
+            if (b != null) {
+                WS_LARGE_SCRATCH_POOL_SIZE.decrementAndGet();
+                return b;
+            }
+            return new byte[LARGE_SCRATCH_BYTES];
+        }
+
+        private static void recycleLargeScratch(byte[] b) {
+            if (b == null || b.length != LARGE_SCRATCH_BYTES) return;
+            if (WS_LARGE_SCRATCH_POOL_SIZE.incrementAndGet() <= LARGE_SCRATCH_POOL_MAX) {
+                WS_LARGE_SCRATCH_POOL.offer(b);
+            } else {
+                WS_LARGE_SCRATCH_POOL_SIZE.decrementAndGet();
+            }
+        }
+
         private void writeFrameLocked(int firstByte, byte[] data, int off, int len, boolean flush) throws IOException {
             if (closed.get()) throw new IOException("WebSocket closed");
             int maskWord = nextMaskInt();
@@ -627,49 +651,62 @@ public final class ColgramTelegramWsBridge {
                 headerLen = 10 + 4;
             }
             int needed = headerLen + len;
-            if (writeScratch.length < needed) {
-                writeScratch = new byte[Math.max(needed, writeScratch.length * 2)];
-            }
-            byte[] frame = writeScratch;
-            frame[0] = (byte) firstByte;
-            int p = 1;
-            if (len < 126) {
-                frame[p++] = (byte) (0x80 | len);
-            } else if (len <= 65535) {
-                frame[p++] = (byte) (0x80 | 126);
-                frame[p++] = (byte) ((len >>> 8) & 0xff);
-                frame[p++] = (byte) (len & 0xff);
+            byte[] pooledLarge = null;
+            byte[] frame;
+            if (needed > 8192 && needed <= LARGE_SCRATCH_BYTES) {
+                pooledLarge = borrowLargeScratch();
+                frame = pooledLarge;
             } else {
-                frame[p++] = (byte) (0x80 | 127);
-                long l = len;
-                for (int shift = 56; shift >= 0; shift -= 8) {
-                    frame[p++] = (byte) ((l >>> shift) & 0xff);
+                if (writeScratch.length < needed) {
+                    writeScratch = new byte[Math.max(needed, writeScratch.length * 2)];
                 }
+                frame = writeScratch;
             }
-            frame[p] = m0;
-            frame[p + 1] = m1;
-            frame[p + 2] = m2;
-            frame[p + 3] = m3;
-            p += 4;
-            int i = 0;
-            int limit4 = len - 3;
-            while (i < limit4) {
-                frame[p + i] = (byte) (data[off + i] ^ m0);
-                frame[p + i + 1] = (byte) (data[off + i + 1] ^ m1);
-                frame[p + i + 2] = (byte) (data[off + i + 2] ^ m2);
-                frame[p + i + 3] = (byte) (data[off + i + 3] ^ m3);
-                i += 4;
-            }
-            while (i < len) {
-                int r = i & 3;
-                byte m = r == 0 ? m0 : (r == 1 ? m1 : (r == 2 ? m2 : m3));
-                frame[p + i] = (byte) (data[off + i] ^ m);
-                i++;
-            }
-            out.write(frame, 0, needed);
-            if (flush) out.flush();
-            if (writeScratch.length > 8192 && needed <= 8192) {
-                writeScratch = new byte[8192];
+            try {
+                frame[0] = (byte) firstByte;
+                int p = 1;
+                if (len < 126) {
+                    frame[p++] = (byte) (0x80 | len);
+                } else if (len <= 65535) {
+                    frame[p++] = (byte) (0x80 | 126);
+                    frame[p++] = (byte) ((len >>> 8) & 0xff);
+                    frame[p++] = (byte) (len & 0xff);
+                } else {
+                    frame[p++] = (byte) (0x80 | 127);
+                    long l = len;
+                    for (int shift = 56; shift >= 0; shift -= 8) {
+                        frame[p++] = (byte) ((l >>> shift) & 0xff);
+                    }
+                }
+                frame[p] = m0;
+                frame[p + 1] = m1;
+                frame[p + 2] = m2;
+                frame[p + 3] = m3;
+                p += 4;
+                int i = 0;
+                int limit4 = len - 3;
+                while (i < limit4) {
+                    frame[p + i] = (byte) (data[off + i] ^ m0);
+                    frame[p + i + 1] = (byte) (data[off + i + 1] ^ m1);
+                    frame[p + i + 2] = (byte) (data[off + i + 2] ^ m2);
+                    frame[p + i + 3] = (byte) (data[off + i + 3] ^ m3);
+                    i += 4;
+                }
+                while (i < len) {
+                    int r = i & 3;
+                    byte m = r == 0 ? m0 : (r == 1 ? m1 : (r == 2 ? m2 : m3));
+                    frame[p + i] = (byte) (data[off + i] ^ m);
+                    i++;
+                }
+                out.write(frame, 0, needed);
+                if (flush) out.flush();
+                if (writeScratch.length > 8192 && needed <= 8192) {
+                    writeScratch = new byte[8192];
+                }
+            } finally {
+                if (pooledLarge != null) {
+                    recycleLargeScratch(pooledLarge);
+                }
             }
         }
 
@@ -1065,12 +1102,15 @@ public final class ColgramTelegramWsBridge {
      */
     public static void maintainForegroundPrewarmIfNeeded(android.content.Context ctx) {
         if (!prewarmEnabled || !ColgramUiBridge.isAppInForeground()) return;
+        if (ColgramProxyManager.isNetworkOffline()) return;
         if (ColgramDpiBypass.wasExplicitlyStopped()
                 || ColgramDpiBypass.isOverlayVpnActive()
                 || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
             return;
         }
-        if (ctx != null && ColgramPowerGuard.shouldThrottle(ctx)) return;
+        if (ctx != null && (!ColgramPowerGuard.isScreenInteractive(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
+            return;
+        }
         if (ColgramShieldConfig.isDataSaverModeEnabled()) return;
         long now = System.currentTimeMillis();
         PREWARMED_POOL.evictExpired(now);
@@ -1395,6 +1435,7 @@ public final class ColgramTelegramWsBridge {
                                             ColgramNativeDesync.FdProtector fdProtector,
                                             boolean allowPrewarm,
                                             boolean selfExcludedSoftFallback) {
+        if (ColgramProxyManager.isNetworkOffline()) return null;
         int bucket = bucketFor(normDc, media);
         long now = System.currentTimeMillis();
         if (now < cooldownUntilByDc.get(bucket)) return null;
@@ -1669,6 +1710,54 @@ public final class ColgramTelegramWsBridge {
             return null;
         }
 
+        // CG35 Sticky per-network winner fast-path: when returning to a known Wi-Fi/LTE/VPN
+        // fingerprint with a verified WSS winner, dial that exact mode first with zero probe storm,
+        // demoting immediately (<250ms on RST/EOF) if TSPU rotated rules on this network.
+        if (!workedOnNetwork) {
+            ColgramNetworkWinnerCache.Winner sticky = ColgramNetworkWinnerCache.getActiveWinner();
+            if (sticky != null && sticky.hasWssWin()) {
+                List<EdgeEndpoint> stickyCands = candidateEndpointsFor(normDc, media);
+                if (!stickyCands.isEmpty()) {
+                    int stickyMode = sticky.wsFragMode;
+                    if (!canNative && isNativeFragMode(stickyMode)) {
+                        stickyMode = FRAG_TLS_RECORD_SNI;
+                    }
+                    if (sticky.wsSniIdx >= 0) {
+                        spoofSniCursor.set(Math.floorMod(sticky.wsSniIdx, WHITELIST_SPOOF_SNIS.length));
+                    }
+                    List<EdgeEndpoint> orderedSticky = stickyCands;
+                    if (sticky.wsEdgeIp != null && !sticky.wsEdgeIp.isEmpty()) {
+                        for (int i = 0; i < stickyCands.size(); i++) {
+                            if (sticky.wsEdgeIp.equals(stickyCands.get(i).ip)) {
+                                if (i > 0) {
+                                    List<EdgeEndpoint> promoted = new ArrayList<>(stickyCands.size());
+                                    promoted.add(stickyCands.get(i));
+                                    for (int j = 0; j < stickyCands.size(); j++) {
+                                        if (j != i) promoted.add(stickyCands.get(j));
+                                    }
+                                    orderedSticky = promoted;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    DialedTcp stickyTcp = connectEdgeRace(
+                            orderedSticky.size() > 2 ? orderedSticky.subList(0, 2) : orderedSticky,
+                            protector, fdProtector, stickyMode, softProtectFallback);
+                    if (stickyTcp != null) {
+                        HandshakeResult stickyRes = tryHandshake(stickyTcp, normDc, media, stickyMode, forPrewarm);
+                        if (stickyRes.session != null) {
+                            setPreferredFragMode(stickyMode);
+                            return stickyRes.session;
+                        }
+                        if (stickyRes.transportFailure || stickyRes.wrapperRejected) {
+                            ColgramNetworkWinnerCache.demoteActiveWssFragMode(stickyMode);
+                        }
+                    }
+                }
+            }
+        }
+
         // Cold-start wave: Wi-Fi races full 4-mode burst; cellular staggers fast {0, 60, 140}ms
         // (or {0, 80}ms with 1 backup when persisted cell_ws_frag is present) across max 2 endpoints.
         if (!workedOnNetwork) {
@@ -1693,7 +1782,7 @@ public final class ColgramTelegramWsBridge {
         }
 
         Set<String> triedIps = new LinkedHashSet<>();
-        int maxAltPerEndpoint = workedOnNetwork ? 1 : 2;
+        int maxAltPerEndpoint = workedOnNetwork ? 2 : 2;
         for (int attempt = 0; attempt < 3; attempt++) {
             if (System.currentTimeMillis() >= deadlineMs) break;
             List<EdgeEndpoint> candidates = filterUnvisitedIps(candidateEndpointsFor(normDc, media), triedIps);
@@ -1712,17 +1801,22 @@ public final class ColgramTelegramWsBridge {
                 setPreferredFragMode(primaryMode);
                 return res.session;
             }
+            if (res.transportFailure || res.wrapperRejected) {
+                ColgramNetworkWinnerCache.demoteActiveWssFragMode(primaryMode);
+            }
 
+            // Instant polymorphic failover: even on the FIRST transport failure/RST/EOF on a proven
+            // network, immediately rotate to a distinct frag mode on the same verified edge (<250ms)
+            // instead of deprioritizing 149.154.167.220 or stalling for a second failure.
             if (!res.hostnameMismatch
-                    && (res.wrapperRejected || !workedOnNetwork
-                            || (res.transportFailure && consecutiveTransportFailures.get() >= 2))
-                    && System.currentTimeMillis() + 700L < deadlineMs) {
+                    && (res.wrapperRejected || res.transportFailure || !workedOnNetwork)
+                    && System.currentTimeMillis() + 500L < deadlineMs) {
                 int[] fallbacks = fallbackFragModes(primaryMode, canNative);
-                int maxFallbacks = consecutiveTransportFailures.get() >= 2 ? 2 : maxAltPerEndpoint;
+                int maxFallbacks = consecutiveTransportFailures.get() >= 2 ? 3 : maxAltPerEndpoint;
                 int altTried = 0;
                 for (int altMode : fallbacks) {
                     if (altTried >= maxFallbacks
-                            || System.currentTimeMillis() + 800L >= deadlineMs) break;
+                            || System.currentTimeMillis() + 550L >= deadlineMs) break;
                     altTried++;
                     DialedTcp altTcp = connectEdgeRace(
                             Collections.singletonList(tcp.endpoint), protector, fdProtector, altMode, softProtectFallback);
@@ -1803,7 +1897,11 @@ public final class ColgramTelegramWsBridge {
                     try {
                         if (delay > 0L) Thread.sleep(delay);
                         if (done.get()) return;
-                        DialedTcp tcp = connectEdgeRace(candidates, protector, fdProtector, mode, softProtectFallback);
+                        // Thermal-safe fan-out cap: at most 2 endpoints per raced mode lane so a
+                        // multi-mode wave never bursts 16 simultaneous TCP+TLS handshakes.
+                        List<EdgeEndpoint> laneCands = (candidates != null && candidates.size() > 2)
+                                ? candidates.subList(0, 2) : candidates;
+                        DialedTcp tcp = connectEdgeRace(laneCands, protector, fdProtector, mode, softProtectFallback);
                         if (tcp == null) {
                             return;
                         }
@@ -2161,6 +2259,12 @@ public final class ColgramTelegramWsBridge {
                 workedOnNetwork = true;
                 ColgramDpiBypass.onDirectLayer1Success();
             }
+            ColgramNetworkWinnerCache.recordWssWin(
+                    ColgramDpiBypass.resolveAppContext(),
+                    fragMode,
+                    Math.floorMod(spoofSniCursor.get(), WHITELIST_SPOOF_SNIS.length),
+                    ip,
+                    rttMs);
             consecutiveTransportFailures.set(0);
             consecutiveFailuresByDc.set(bucket, 0);
             cooldownUntilByDc.set(bucket, 0L);
@@ -2624,7 +2728,8 @@ public final class ColgramTelegramWsBridge {
 
     static void applyAdaptiveWsKeepalive(ColgramNativeDesync.NativeSocket ns) {
         if (ns == null) return;
-        int mode = cellularNetwork ? ColgramDpiBypass.cellularKeepaliveMode(false)
+        boolean sysWide = ColgramDpiBypass.activeSystemDpiVpn() != null;
+        int mode = cellularNetwork ? ColgramDpiBypass.cellularKeepaliveMode(sysWide)
                 : ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE;
         int[] p = ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode);
         ns.setKeepalive(p[0], p[1], p[2], p[3]);
@@ -2632,7 +2737,8 @@ public final class ColgramTelegramWsBridge {
 
     static void applyAdaptiveWsKeepaliveToSocket(Socket s) {
         if (s == null || s.isClosed()) return;
-        int mode = cellularNetwork ? ColgramDpiBypass.cellularKeepaliveMode(false)
+        boolean sysWide = ColgramDpiBypass.activeSystemDpiVpn() != null;
+        int mode = cellularNetwork ? ColgramDpiBypass.cellularKeepaliveMode(sysWide)
                 : ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE;
         int[] p = ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode);
         ColgramNativeDesync.applySocketKeepalive(s, p[0], p[1], p[2], p[3]);
@@ -3586,8 +3692,15 @@ public final class ColgramTelegramWsBridge {
         }
     }
 
+    private static final ThreadLocal<byte[]> DRAIN_SCRATCH = new ThreadLocal<byte[]>() {
+        @Override
+        protected byte[] initialValue() {
+            return new byte[4096];
+        }
+    };
+
     private static void drainPayload(InputStream in, long len) throws IOException {
-        byte[] discard = new byte[4096];
+        byte[] discard = DRAIN_SCRATCH.get();
         long left = len;
         while (left > 0L) {
             int n = in.read(discard, 0, (int) Math.min(left, discard.length));

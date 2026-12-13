@@ -1072,6 +1072,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         fileLoaderQueue.postRunnable(runnable);
     }""",
         "FileLoader.java forward isAutoDownload in private loadFile",
+        superseded_marker="org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransfer(",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1219,6 +1220,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     org.colgram.core.ColgramHookHandler.notifyMediaFileLoaded(finalFile);
                 }""",
         "FileLoader.java hook didFinishLoadingFile & preload accounting for storage cap & Lazy Shadow Vault",
+        superseded_marker="org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(",
     )
     _patch_eol_variants(
         eol_patch_fn,

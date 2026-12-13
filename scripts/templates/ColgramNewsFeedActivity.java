@@ -1,5 +1,6 @@
 package org.telegram.ui;
 
+import android.app.Activity;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -14,23 +15,30 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
 import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.collection.LongSparseArray;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -38,12 +46,15 @@ import androidx.recyclerview.widget.DefaultItemAnimator;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import org.colgram.core.ColgramLocalTranslator;
+import org.colgram.core.ColgramNewsConfig;
 import org.colgram.core.ColgramThemePolicy;
 import org.telegram.SQLite.SQLiteCursor;
 import org.telegram.SQLite.SQLiteDatabase;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.ChatObject;
+import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.ImageLoader;
 import org.telegram.messenger.ImageLocation;
@@ -63,6 +74,7 @@ import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.ActionBarMenu;
 import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeDescription;
 import org.telegram.ui.Components.AvatarDrawable;
@@ -85,19 +97,30 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * ColgramNewsFeedActivity — Native Telegram-grade "Новости" (Channel Feed) bottom tab.
+ * ColgramNewsFeedActivity — 1-to-1 Telegram Premium "Новости" Channel Feed.
  *
- * Integrates native Telegram Liquid Glass blur (getGlassSource + DownscaleScrollableNoiseSuppressor
- * + actionBar.setDrawBlurBackground / setAdaptiveBackground), balanced per-channel SQLite & network
- * queries with pagination, grouped album collages, rich MessageEntity formatting, real BackupImageView
- * media previews, reaction pills, comments/views/share footer actions, and a scroll-preserving
- * RecyclerView channel filter strip with mini-avatars.
+ * Visual & UX parity with Telegram Premium News:
+ *  - Floating glass top bar: Sliders customization button | segmented capsule ("Для Вас" | "Добавлены") |
+ *    Expand/Collapse diagonal-arrows button toggling between Compact Digest mode (default, 1-to-1) and
+ *    Full Expanded Post Reader mode.
+ *  - Full-width rounded "Поиск" pill bar filtering posts in real time.
+ *  - Compact dense rows separated by 1px dividers: 20dp circular channel avatar + bold channel title +
+ *    inline muted relative date ("20 ч.", "вчера", "12 дек.") + 3-line preview text + 76dp rounded-square
+ *    media thumbnail with video duration / album badges.
+ *  - Inline centered translation prompt banner ("Переводить публикации на других языках на Русский?"
+ *    with solid Telegram-blue "Переводить" and translucent "Не сейчас" pills), backed by
+ *    TL_messages_translateText with automatic ColgramLocalTranslator fallback.
+ *  - Bulletproof 4-layer feed loader: instant Frame-1 RAM cache -> deep SQLite dialogs+chats+messages_v2
+ *    balanced scan -> concurrency-capped (3 in-flight) stall-proof TL_messages_getHistory sync with
+ *    18s watchdog, flood-wait guard, progressive UI streaming, and automatic connection-restore retry.
  */
 public class ColgramNewsFeedActivity extends BaseFragment
         implements MainTabsActivity.TabFragmentDelegate, NotificationCenter.NotificationCenterDelegate {
@@ -105,28 +128,86 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private static final int ID_SEARCH = 1;
     private static final int ID_REFRESH = 2;
 
+    private static final int VIEW_TYPE_COMPACT_POST = 0;
+    private static final int VIEW_TYPE_EMPTY = 1;
+    private static final int VIEW_TYPE_TRANSLATE_BANNER = 2;
+    private static final int VIEW_TYPE_EXPANDED_POST = 3;
+    private static final int VIEW_TYPE_SYNC_FOOTER = 4;
+
     private static final int MAX_CACHED_CHANNELS = 60;
     private static final int CACHED_PER_CHANNEL = 12;
     private static final int MAX_FEED_POSTS = 320;
-    private static final int MAX_NETWORK_CHANNELS = 14;
+    private static final int MAX_NETWORK_CHANNELS = 16;
     private static final int NETWORK_LIMIT_PER_CHANNEL = 10;
     private static final int PAGINATION_BATCH_CHANNELS = 6;
     private static final int PAGINATION_LIMIT_PER_CHANNEL = 8;
-    private static final long MIN_NETWORK_REFRESH_MS = 20_000L;
+    private static final int MAX_CONCURRENT_REQUESTS = 3;
+    private static final long BATCH_WATCHDOG_MS = 18_000L;
+    private static final long MIN_NETWORK_REFRESH_MS = 15_000L;
     private static final int MAX_COLLAGE_ITEMS = 4;
     private static final int MAX_REACTION_PILLS = 5;
     private static final int EXPAND_TEXT_THRESHOLD = 280;
+    private static final int AUTO_TRANSLATE_BATCH_LIMIT = 10;
+
+    private static final class NewsColors {
+        final boolean dark;
+        final int bgCanvas;
+        final int headerScrim;
+        final int accentBlue;
+        final int onAccentBlue;
+        final int glassFill;
+        final int glassStroke;
+        final int segmentActiveBg;
+        final int segmentActiveText;
+        final int segmentInactiveText;
+        final int searchBg;
+        final int titleText;
+        final int bodyText;
+        final int metaText;
+        final int divider;
+        final int notNowBg;
+        final int notNowText;
+        final int thumbPlaceholder;
+        final int cardSurface;
+
+        NewsColors(boolean dark, int bgCanvas, int headerScrim, int accentBlue, int onAccentBlue,
+                   int glassFill, int glassStroke, int segmentActiveBg, int segmentActiveText,
+                   int segmentInactiveText, int searchBg, int titleText, int bodyText, int metaText,
+                   int divider, int notNowBg, int notNowText, int thumbPlaceholder, int cardSurface) {
+            this.dark = dark;
+            this.bgCanvas = bgCanvas;
+            this.headerScrim = headerScrim;
+            this.accentBlue = accentBlue;
+            this.onAccentBlue = onAccentBlue;
+            this.glassFill = glassFill;
+            this.glassStroke = glassStroke;
+            this.segmentActiveBg = segmentActiveBg;
+            this.segmentActiveText = segmentActiveText;
+            this.segmentInactiveText = segmentInactiveText;
+            this.searchBg = searchBg;
+            this.titleText = titleText;
+            this.bodyText = bodyText;
+            this.metaText = metaText;
+            this.divider = divider;
+            this.notNowBg = notNowBg;
+            this.notNowText = notNowText;
+            this.thumbPlaceholder = thumbPlaceholder;
+            this.cardSurface = cardSurface;
+        }
+    }
 
     private static final class ChannelInfo {
         final long dialogId;
         final long chatId;
+        final long accessHash;
         final String title;
         final String username;
         final int lastDate;
 
-        ChannelInfo(long dialogId, long chatId, String title, String username, int lastDate) {
+        ChannelInfo(long dialogId, long chatId, long accessHash, String title, String username, int lastDate) {
             this.dialogId = dialogId;
             this.chatId = chatId;
+            this.accessHash = accessHash;
             this.title = title != null ? title : "";
             this.username = username != null ? username : "";
             this.lastDate = lastDate;
@@ -143,10 +224,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
         final TLRPC.Document document;
         final TLRPC.PhotoSize docThumb;
         final TLRPC.Message parentMessage;
+        final Object parentObject;
 
         MediaItem(boolean isVideo, boolean isRoundVideo, int durationSec,
                   TLRPC.Photo photo, TLRPC.PhotoSize fullSize, TLRPC.PhotoSize strippedSize,
-                  TLRPC.Document document, TLRPC.PhotoSize docThumb, TLRPC.Message parentMessage) {
+                  TLRPC.Document document, TLRPC.PhotoSize docThumb,
+                  TLRPC.Message parentMessage, Object parentObject) {
             this.isVideo = isVideo;
             this.isRoundVideo = isRoundVideo;
             this.durationSec = Math.max(0, durationSec);
@@ -156,6 +239,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             this.document = document;
             this.docThumb = docThumb;
             this.parentMessage = parentMessage;
+            this.parentObject = parentObject != null ? parentObject : parentMessage;
         }
     }
 
@@ -193,6 +277,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         final String channelTitle;
         final String channelUsername;
         final String plainText;
+        final String compactPreview;
         final CharSequence formattedText;
         final List<MediaItem> mediaItems;
         final AttachmentSummary attachment;
@@ -214,6 +299,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             this.channelTitle = channelTitle != null ? channelTitle : "";
             this.channelUsername = channelUsername != null ? channelUsername : "";
             this.plainText = plainText != null ? plainText : "";
+            this.compactPreview = ColgramNewsConfig.buildCompactPreviewText(this.plainText);
             this.formattedText = formattedText != null ? formattedText : "";
             this.mediaItems = mediaItems != null ? mediaItems : Collections.emptyList();
             this.attachment = attachment;
@@ -274,11 +360,27 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private volatile boolean destroyed;
     private long lastNetworkRefreshMs;
     private long lastTapMs;
+    private long floodWaitUntilMs;
+    private long observedCacheEpoch;
     private long selectedChannelDialogId;
     private String searchQuery = "";
+    private int activeTab = ColgramNewsConfig.TAB_FOR_YOU;
+    private boolean compactMode = true;
+    private boolean autoTranslateEnabled = false;
+    private boolean translateBannerDismissed = false;
+    private boolean showChannelStripPref = false;
+    private boolean showBookmarksOnly = false;
     private boolean refreshingNetwork;
     private boolean loadingOlderPage;
+    private boolean initialCacheCompleted;
+    private boolean pendingRefreshOnConnect;
+    private boolean dialogsBootstrapTriggered;
     private int networkRoundRobinOffset;
+    private int bannerRowIndex = -1;
+
+    private final AtomicInteger batchGeneration = new AtomicInteger(0);
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private Runnable activeBatchWatchdog;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "colgram-news-feed");
@@ -289,11 +391,40 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private final List<ChannelInfo> channels = new ArrayList<>();
     private final List<FeedPost> allPosts = new ArrayList<>();
     private final List<FeedPost> visiblePosts = new ArrayList<>();
+    private final Set<Long> addedChannelIds = new HashSet<>();
+    private final Set<Long> hiddenChannelIds = new HashSet<>();
+    private final Set<String> bookmarkedKeys = new HashSet<>();
     private final Set<Long> expandedPostIds = new HashSet<>();
     private final Map<Long, Integer> oldestMsgIdByDialog = new HashMap<>();
+    private final Map<Long, CharSequence> translatedByStableId = new ConcurrentHashMap<>();
+    private final Set<Long> translatingStableIds = Collections.synchronizedSet(new HashSet<>());
     private final Set<Integer> activeReqIds = Collections.synchronizedSet(new HashSet<>());
 
     private SizeNotifierFrameLayout rootContainer;
+    private LinearLayout premiumHeaderContainer;
+    private FrameLayout topBarRow;
+    private FrameLayout backGlassBtn;
+    private GradientDrawable backGlassBg;
+    private ImageView backGlassIcon;
+    private FrameLayout slidersGlassBtn;
+    private GradientDrawable slidersGlassBg;
+    private SlidersIconView slidersIconView;
+    private LinearLayout segmentedCapsule;
+    private GradientDrawable segmentedCapsuleBg;
+    private TextView tabForYouBtn;
+    private GradientDrawable tabForYouBg;
+    private TextView tabAddedBtn;
+    private GradientDrawable tabAddedBg;
+    private FrameLayout expandGlassBtn;
+    private GradientDrawable expandGlassBg;
+    private ExpandToggleIconView expandIconView;
+
+    private LinearLayout searchBarContainer;
+    private GradientDrawable searchBarBg;
+    private ImageView searchBarIcon;
+    private EditText searchEditText;
+    private ImageView searchClearBtn;
+
     private FrameLayout channelStripWrapper;
     private RecyclerListView channelStripView;
     private LinearLayoutManager channelStripLm;
@@ -304,6 +435,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private RecyclerListView listView;
     private LinearLayoutManager layoutManager;
     private FeedAdapter adapter;
+    private BottomSheet activeBottomSheet;
 
     private int statusBarTop;
     private int navBarBottom;
@@ -366,21 +498,127 @@ public class ColgramNewsFeedActivity extends BaseFragment
         return "ru".equalsIgnoreCase(Locale.getDefault().getLanguage());
     }
 
+    private Context resolveSafeContext() {
+        Context ctx = getContext();
+        if (ctx != null) {
+            return ctx;
+        }
+        return ApplicationLoader.applicationContext;
+    }
+
+    private void reloadPreferences(Context ctx) {
+        compactMode = ColgramNewsConfig.isCompactMode(ctx);
+        activeTab = ColgramNewsConfig.getDefaultTab(ctx);
+        autoTranslateEnabled = ColgramNewsConfig.isAutoTranslateEnabled(ctx);
+        translateBannerDismissed = ColgramNewsConfig.isTranslateBannerDismissed(ctx);
+        showChannelStripPref = ColgramNewsConfig.isChannelStripVisible(ctx);
+        addedChannelIds.clear();
+        addedChannelIds.addAll(ColgramNewsConfig.getAddedChannels(ctx));
+        hiddenChannelIds.clear();
+        hiddenChannelIds.addAll(ColgramNewsConfig.getHiddenChannels(ctx));
+        bookmarkedKeys.clear();
+        bookmarkedKeys.addAll(ColgramNewsConfig.getBookmarkedKeys(ctx));
+        observedCacheEpoch = ColgramNewsConfig.getCacheEpoch();
+    }
+
+    private NewsColors resolveNewsColors() {
+        int bgWhite = Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider);
+        if ((bgWhite >>> 24) < 0xE0) {
+            bgWhite = Theme.isCurrentThemeDark() ? 0xFF17212B : 0xFFFFFFFF;
+        }
+        boolean dark = ColgramThemePolicy.isDarkColor(bgWhite);
+
+        int accent = Theme.getColor(Theme.key_featuredStickers_addButton, resourceProvider);
+        if ((accent >>> 24) < 0xC0 || accent == bgWhite) {
+            accent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, resourceProvider);
+        }
+        if ((accent >>> 24) < 0xC0) {
+            accent = 0xFF2AABEE;
+        }
+        accent = 0xFF000000 | accent;
+        int onAccent = ColgramThemePolicy.contrastInkOn(accent);
+
+        int titleColor = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider);
+        if ((titleColor >>> 24) < 0xC0) {
+            titleColor = dark ? 0xFFF5F8FC : 0xFF141B24;
+        }
+        int metaColor = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText3, resourceProvider);
+        if ((metaColor >>> 24) < 0xA0) {
+            metaColor = dark ? 0xFF7D8B99 : 0xFF707B88;
+        }
+        int dividerColor = Theme.getColor(Theme.key_divider, resourceProvider);
+        if ((dividerColor >>> 24) == 0) {
+            dividerColor = dark ? 0x16FFFFFF : 0x14000000;
+        }
+
+        int headerScrim = (bgWhite & 0x00FFFFFF) | (dark ? 0xEB000000 : 0xF0000000);
+        int glassFill = dark ? blendRgb(bgWhite, 0xFFFFFFFF, 0.085f) : blendRgb(bgWhite, 0xFF000000, 0.055f);
+        int glassStroke = dark ? 0x1FFFFFFF : 0x14000000;
+        int segActiveBg = dark ? blendRgb(bgWhite, accent, 0.25f) : blendRgb(bgWhite, accent, 0.14f);
+        int segActiveText = dark ? blendRgb(accent, 0xFFFFFFFF, 0.28f) : accent;
+        int segInactiveText = dark ? blendRgb(titleColor, metaColor, 0.58f) : metaColor;
+        int searchBg = dark ? blendRgb(bgWhite, 0xFFFFFFFF, 0.075f) : blendRgb(bgWhite, 0xFF000000, 0.055f);
+        int bodyColor = dark ? blendRgb(titleColor, metaColor, 0.20f) : blendRgb(titleColor, metaColor, 0.10f);
+        int notNowBg = dark ? blendRgb(bgWhite, 0xFFFFFFFF, 0.085f) : blendRgb(bgWhite, 0xFF000000, 0.06f);
+        int notNowText = segActiveText;
+        int thumbPh = dark ? blendRgb(bgWhite, 0xFFFFFFFF, 0.10f) : blendRgb(bgWhite, 0xFF000000, 0.07f);
+        int cardSurf = dark ? blendRgb(bgWhite, 0xFFFFFFFF, 0.04f) : bgWhite;
+
+        return new NewsColors(
+                dark, bgWhite, headerScrim, accent, onAccent,
+                glassFill, glassStroke, segActiveBg, segActiveText, segInactiveText,
+                searchBg, titleColor, bodyColor, metaColor, dividerColor,
+                notNowBg, notNowText, thumbPh, cardSurf);
+    }
+
+    private static int blendRgb(int base, int overlay, float ratio) {
+        float inv = 1f - ratio;
+        int r = Math.round(((base >> 16) & 0xFF) * inv + ((overlay >> 16) & 0xFF) * ratio);
+        int g = Math.round(((base >> 8) & 0xFF) * inv + ((overlay >> 8) & 0xFF) * ratio);
+        int b = Math.round((base & 0xFF) * inv + (overlay & 0xFF) * ratio);
+        return Color.argb(255, clampByte(r), clampByte(g), clampByte(b));
+    }
+
+    private static int clampByte(int v) {
+        return Math.max(0, Math.min(255, v));
+    }
+
     @Override
     public boolean onFragmentCreate() {
         super.onFragmentCreate();
         destroyed = false;
         hasMainTabs = arguments != null && arguments.getBoolean("hasMainTabs", false);
-        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.dialogsNeedReload);
-        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.didReceiveNewMessages);
+        reloadPreferences(resolveSafeContext());
+        NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
+        nc.addObserver(this, NotificationCenter.dialogsNeedReload);
+        nc.addObserver(this, NotificationCenter.didReceiveNewMessages);
+        nc.addObserver(this, NotificationCenter.didUpdateConnectionState);
+        nc.addObserver(this, NotificationCenter.messagesDidLoad);
         return true;
     }
 
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
-        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.dialogsNeedReload);
-        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.didReceiveNewMessages);
+        batchGeneration.incrementAndGet();
+        clearBatchWatchdog();
+        NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
+        nc.removeObserver(this, NotificationCenter.dialogsNeedReload);
+        nc.removeObserver(this, NotificationCenter.didReceiveNewMessages);
+        nc.removeObserver(this, NotificationCenter.didUpdateConnectionState);
+        nc.removeObserver(this, NotificationCenter.messagesDidLoad);
+        cancelAllActiveRequests();
+        if (activeBottomSheet != null) {
+            try {
+                activeBottomSheet.dismiss();
+            } catch (Throwable ignored) {}
+            activeBottomSheet = null;
+        }
+        executor.shutdownNow();
+        super.onFragmentDestroy();
+    }
+
+    private void cancelAllActiveRequests() {
         synchronized (activeReqIds) {
             for (Integer reqId : activeReqIds) {
                 if (reqId != null && reqId != 0) {
@@ -391,8 +629,13 @@ public class ColgramNewsFeedActivity extends BaseFragment
             }
             activeReqIds.clear();
         }
-        executor.shutdownNow();
-        super.onFragmentDestroy();
+    }
+
+    private void clearBatchWatchdog() {
+        if (activeBatchWatchdog != null) {
+            uiHandler.removeCallbacks(activeBatchWatchdog);
+            activeBatchWatchdog = null;
+        }
     }
 
     @Override
@@ -401,12 +644,32 @@ public class ColgramNewsFeedActivity extends BaseFragment
             return;
         }
         if (id == NotificationCenter.dialogsNeedReload) {
-            loadFromCacheAndMaybeRefresh(false);
+            boolean allowNet = allPosts.isEmpty() || channels.isEmpty();
+            loadFromCacheAndMaybeRefresh(allowNet);
         } else if (id == NotificationCenter.didReceiveNewMessages && args != null && args.length >= 2) {
+            if (args[0] instanceof Long) {
+                long did = (Long) args[0];
+                if (did < 0 && (hasChannelDialog(did) || channels.isEmpty())) {
+                    loadFromCacheAndMaybeRefresh(false);
+                }
+            }
+        } else if (id == NotificationCenter.messagesDidLoad && args != null && args.length >= 1) {
             if (args[0] instanceof Long) {
                 long did = (Long) args[0];
                 if (did < 0 && hasChannelDialog(did)) {
                     loadFromCacheAndMaybeRefresh(false);
+                }
+            }
+        } else if (id == NotificationCenter.didUpdateConnectionState) {
+            int state = ConnectionsManager.getInstance(currentAccount).getConnectionState();
+            if (ColgramNewsConfig.isConnectionReadyForSync(state)) {
+                if (pendingRefreshOnConnect || allPosts.isEmpty()) {
+                    pendingRefreshOnConnect = false;
+                    if (channels.isEmpty()) {
+                        loadFromCacheAndMaybeRefresh(true);
+                    } else {
+                        refreshFromNetwork(false);
+                    }
                 }
             }
         }
@@ -448,17 +711,16 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (w <= 0 || h <= 0) {
             return;
         }
-        final int topActionHeight = actionBar != null && actionBar.getMeasuredHeight() > 0
-                ? actionBar.getMeasuredHeight()
-                : (statusBarTop + ActionBar.getCurrentActionBarHeight());
-        final int stripHeight = channelStripWrapper != null && channelStripWrapper.getMeasuredHeight() > 0
-                ? channelStripWrapper.getMeasuredHeight()
-                : dp(48);
+        final int headerHeight = computeHeaderBlockHeight();
+        final int stripHeight = isChannelStripShown()
+                ? (channelStripWrapper != null && channelStripWrapper.getMeasuredHeight() > 0
+                ? channelStripWrapper.getMeasuredHeight() : dp(46))
+                : 0;
         final int additionalList = dp(40);
         final int mainTabBottom = h - navBarBottom - dp(DialogsActivity.MAIN_TABS_MARGIN);
         final int mainTabTop = mainTabBottom - dp(DialogsActivity.MAIN_TABS_HEIGHT);
 
-        iBlur3PositionActionBar.set(0, -additionalList, w, topActionHeight + stripHeight + additionalList);
+        iBlur3PositionActionBar.set(0, -additionalList, w, headerHeight + stripHeight + additionalList);
         iBlur3PositionMainTabs.set(0, mainTabTop, w, mainTabBottom);
         iBlur3PositionMainTabs.inset(0, LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS) ? 0 : -dp(48));
 
@@ -466,19 +728,49 @@ public class ColgramNewsFeedActivity extends BaseFragment
         scrollableViewNoiseSuppressor.invalidateResultRenderNodes(iBlur3Capture, w, h);
     }
 
+    private int computeHeaderBlockHeight() {
+        if (premiumHeaderContainer != null && premiumHeaderContainer.getMeasuredHeight() > 0) {
+            return premiumHeaderContainer.getMeasuredHeight();
+        }
+        int fallbackAction = ActionBar.getCurrentActionBarHeight();
+        return statusBarTop + Math.max(fallbackAction, dp(52)) + dp(52);
+    }
+
+    private boolean isChannelStripShown() {
+        return channelStripWrapper != null
+                && channelStripWrapper.getVisibility() == View.VISIBLE
+                && !channels.isEmpty();
+    }
+
     private boolean isTouchInsideChips(MotionEvent ev) {
-        if (ev == null || channelStripWrapper == null || channelStripWrapper.getVisibility() != View.VISIBLE) {
+        if (ev == null) {
             return false;
         }
         Rect r = new Rect();
-        return channelStripWrapper.getGlobalVisibleRect(r)
-                && r.contains((int) ev.getRawX(), (int) ev.getRawY());
+        if (channelStripWrapper != null && channelStripWrapper.getVisibility() == View.VISIBLE
+                && channelStripWrapper.getGlobalVisibleRect(r)
+                && r.contains((int) ev.getRawX(), (int) ev.getRawY())) {
+            return true;
+        }
+        if (premiumHeaderContainer != null && premiumHeaderContainer.getVisibility() == View.VISIBLE
+                && premiumHeaderContainer.getGlobalVisibleRect(r)
+                && r.contains((int) ev.getRawX(), (int) ev.getRawY())) {
+            return true;
+        }
+        return false;
     }
 
     private void applyLayoutInsets() {
-        int topOffset = hasMainTabs ? (statusBarTop + ActionBar.getCurrentActionBarHeight()) : 0;
-        int stripHeight = (channelStripWrapper != null && channelStripWrapper.getVisibility() == View.VISIBLE)
-                ? (channelStripWrapper.getMeasuredHeight() > 0 ? channelStripWrapper.getMeasuredHeight() : dp(48))
+        if (premiumHeaderContainer != null) {
+            int padTop = statusBarTop + dp(6);
+            if (premiumHeaderContainer.getPaddingTop() != padTop) {
+                premiumHeaderContainer.setPadding(0, padTop, 0, dp(6));
+            }
+        }
+
+        int topOffset = computeHeaderBlockHeight();
+        int stripHeight = isChannelStripShown()
+                ? (channelStripWrapper.getMeasuredHeight() > 0 ? channelStripWrapper.getMeasuredHeight() : dp(46))
                 : 0;
 
         if (channelStripWrapper != null && channelStripWrapper.getLayoutParams() instanceof FrameLayout.LayoutParams) {
@@ -499,7 +791,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
 
         if (listView != null) {
-            int topPad = topOffset + stripHeight + dp(4);
+            int topPad = topOffset + stripHeight;
             int bottomPad = navBarBottom + (hasMainTabs
                     ? (AndroidUtilities.dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS) + dp(12))
                     : dp(16));
@@ -512,8 +804,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
     @Override
     public View createView(Context context) {
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        reloadPreferences(context);
         final boolean ru = isRuLocale();
 
+        /* Configure BaseFragment ActionBar for lifecycle/blur hooks, then hide it so
+           our pixel-exact Telegram Premium floating top bar renders unobstructed. */
         if (!hasMainTabs) {
             actionBar.setBackButtonImage(R.drawable.ic_ab_back);
         } else {
@@ -532,34 +827,14 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 }
             }
         });
-
         ActionBarMenu menu = actionBar.createMenu();
         ActionBarMenuItem searchItem = menu.addItem(ID_SEARCH, R.drawable.msg_search)
-                .setIsSearchField(true)
-                .setActionBarMenuItemSearchListener(new ActionBarMenuItem.ActionBarMenuItemSearchListener() {
-                    @Override
-                    public void onSearchCollapse() {
-                        if (!TextUtils.isEmpty(searchQuery)) {
-                            searchQuery = "";
-                            applyChannelFilterAndNotify();
-                            updateSubtitle();
-                        }
-                    }
-
-                    @Override
-                    public void onTextChanged(EditText editText) {
-                        String next = editText != null && editText.getText() != null
-                                ? editText.getText().toString().trim() : "";
-                        if (!next.equals(searchQuery)) {
-                            searchQuery = next;
-                            applyChannelFilterAndNotify();
-                            updateSubtitle();
-                        }
-                    }
-                });
-        searchItem.setSearchFieldHint(ru ? "Поиск по ленте каналов" : "Search channel feed");
+                .setIsSearchField(true);
+        searchItem.setSearchFieldHint(ru ? "Поиск" : "Search");
         menu.addItem(ID_REFRESH, R.drawable.msg_retry)
                 .setContentDescription(ru ? "Обновить ленту" : "Refresh feed");
+        actionBar.setAddToContainer(false);
+        actionBar.setVisibility(View.GONE);
 
         rootContainer = new SizeNotifierFrameLayout(context) {
             @Override
@@ -647,7 +922,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                             if (!pullingDown) {
                                 if (dy > pullThreshold && dy > Math.abs(dx) * 2.0f) {
                                     pullingDown = true;
-                                    updatePullStatusBanner(ru ? "Отпустите для обновления ленты…" : "Release to refresh feed…", true);
+                                    updatePullStatusBanner(ru ? "Отпустите для обновления…" : "Release to refresh…", true);
                                 }
                             } else if (dy < AndroidUtilities.dp(48)) {
                                 pullingDown = false;
@@ -659,9 +934,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 return super.onInterceptTouchEvent(ev);
             }
         };
-        rootContainer.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray, resourceProvider));
         fragmentView = rootContainer;
 
+        /* Feed ListView */
         listView = new RecyclerListView(context, resourceProvider);
         layoutManager = new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false);
         listView.setLayoutManager(layoutManager);
@@ -670,9 +945,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
         DefaultItemAnimator itemAnimator = new DefaultItemAnimator();
         itemAnimator.setDelayAnimations(false);
         itemAnimator.setSupportsChangeAnimations(false);
-        itemAnimator.setMoveDuration(200L);
-        itemAnimator.setAddDuration(180L);
-        itemAnimator.setRemoveDuration(150L);
+        itemAnimator.setMoveDuration(180L);
+        itemAnimator.setAddDuration(160L);
+        itemAnimator.setRemoveDuration(140L);
         itemAnimator.setTranslationInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
         listView.setItemAnimator(itemAnimator);
         adapter = new FeedAdapter(context);
@@ -681,13 +956,24 @@ public class ColgramNewsFeedActivity extends BaseFragment
         listView.addEdgeEffectListener(() -> listView.postOnAnimation(this::blur3_InvalidateBlur));
         listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override
+            public void onScrollStateChanged(@NonNull RecyclerView recyclerView, int newState) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING && searchEditText != null && searchEditText.hasFocus()) {
+                    AndroidUtilities.hideKeyboard(searchEditText);
+                    searchEditText.clearFocus();
+                }
+            }
+
+            @Override
             public void onScrolled(@NonNull RecyclerView recyclerView, int dx, int dy) {
                 blur3_InvalidateBlur();
                 if (dy > 0 && !loadingOlderPage && !refreshingNetwork && !visiblePosts.isEmpty()) {
                     int lastVisible = layoutManager.findLastVisibleItemPosition();
-                    if (lastVisible >= visiblePosts.size() - 5) {
+                    if (lastVisible >= Math.max(0, adapter.getItemCount() - 5)) {
                         loadOlderPageFromNetwork();
                     }
+                }
+                if (autoTranslateEnabled) {
+                    translateVisibleForeignPostsIfNeeded();
                 }
             }
         });
@@ -696,29 +982,233 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 return;
             }
             if (visiblePosts.isEmpty()) {
-                if (!channels.isEmpty() && TextUtils.isEmpty(searchQuery)) {
+                if (activeTab == ColgramNewsConfig.TAB_ADDED && addedChannelIds.isEmpty() && !channels.isEmpty()) {
+                    showCustomizationSheet(true);
+                } else if (!TextUtils.isEmpty(searchQuery)) {
+                    clearSearchQuery();
+                } else if (showBookmarksOnly) {
+                    showBookmarksOnly = false;
+                    applyChannelFilterAndNotify();
+                } else if (!channels.isEmpty() && TextUtils.isEmpty(searchQuery)) {
                     refreshFromNetwork(true);
+                } else {
+                    loadFromCacheAndMaybeRefresh(true);
                 }
                 return;
             }
-            if (position < 0 || position >= visiblePosts.size()) {
+            FeedPost post = adapter.getPostAtAdapterPosition(position);
+            if (post == null) {
                 return;
             }
-            openChannelPost(visiblePosts.get(position));
+            if (compactMode) {
+                showPostViewerSheet(post);
+            } else {
+                openChannelPost(post);
+            }
+        });
+        listView.setOnItemLongClickListener((view, position) -> {
+            if (destroyed || isFinishing()) {
+                return false;
+            }
+            FeedPost post = adapter.getPostAtAdapterPosition(position);
+            if (post == null) {
+                return false;
+            }
+            showPostQuickActionsSheet(post);
+            return true;
         });
         rootContainer.addView(listView, LayoutHelper.createFrame(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         iBlur3Capture = new ViewGroupPartRenderer(listView, rootContainer, listView::drawChild);
 
-        /* Scroll-preserving horizontal RecyclerView channel filter bar */
+        /* =====================================================================
+           1-to-1 Telegram Premium Floating Header (Top Bar + Rounded Search Pill)
+           ===================================================================== */
+        premiumHeaderContainer = new LinearLayout(context);
+        premiumHeaderContainer.setOrientation(LinearLayout.VERTICAL);
+        premiumHeaderContainer.setClickable(true);
+        premiumHeaderContainer.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            if ((b - t) != (ob - ot)) {
+                applyLayoutInsets();
+                blur3_InvalidateBlur();
+            }
+        });
+
+        topBarRow = new FrameLayout(context);
+        topBarRow.setPadding(dp(12), dp(2), dp(12), dp(2));
+        premiumHeaderContainer.addView(topBarRow, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, 46));
+
+        /* Left circular glass buttons (optional Back in standalone mode + Sliders customization) */
+        LinearLayout leftButtonsRow = new LinearLayout(context);
+        leftButtonsRow.setOrientation(LinearLayout.HORIZONTAL);
+        leftButtonsRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        if (!hasMainTabs) {
+            backGlassBtn = new FrameLayout(context);
+            backGlassBg = new GradientDrawable();
+            backGlassBg.setShape(GradientDrawable.OVAL);
+            backGlassBtn.setBackground(backGlassBg);
+            backGlassBtn.setForeground(Theme.createCircleSelectorDrawable(0x28FFFFFF, 0, 0));
+            backGlassIcon = new ImageView(context);
+            backGlassIcon.setImageResource(R.drawable.ic_ab_back);
+            backGlassIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            backGlassBtn.addView(backGlassIcon, LayoutHelper.createFrame(20, 20, Gravity.CENTER));
+            backGlassBtn.setOnClickListener(v -> finishFragment());
+            leftButtonsRow.addView(backGlassBtn, LayoutHelper.createLinear(40, 40, 0, 0, 8, 0));
+        }
+
+        slidersGlassBtn = new FrameLayout(context);
+        slidersGlassBg = new GradientDrawable();
+        slidersGlassBg.setShape(GradientDrawable.OVAL);
+        slidersGlassBtn.setBackground(slidersGlassBg);
+        slidersGlassBtn.setForeground(Theme.createCircleSelectorDrawable(0x28FFFFFF, 0, 0));
+        slidersGlassBtn.setContentDescription(ru ? "Настройка ленты и каналов" : "Customize feed and channels");
+        slidersIconView = new SlidersIconView(context);
+        slidersGlassBtn.addView(slidersIconView, LayoutHelper.createFrame(22, 22, Gravity.CENTER));
+        slidersGlassBtn.setOnClickListener(v -> showCustomizationSheet(false));
+        leftButtonsRow.addView(slidersGlassBtn, LayoutHelper.createLinear(40, 40));
+
+        topBarRow.addView(leftButtonsRow, LayoutHelper.createFrame(
+                LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL));
+
+        /* Center rounded glass capsule segmented switcher: "Для Вас" | "Добавлены" */
+        segmentedCapsule = new LinearLayout(context);
+        segmentedCapsule.setOrientation(LinearLayout.HORIZONTAL);
+        segmentedCapsule.setGravity(Gravity.CENTER_VERTICAL);
+        segmentedCapsule.setPadding(dp(3), dp(3), dp(3), dp(3));
+        segmentedCapsuleBg = new GradientDrawable();
+        segmentedCapsuleBg.setCornerRadius(dp(999));
+        segmentedCapsule.setBackground(segmentedCapsuleBg);
+
+        tabForYouBtn = new TextView(context);
+        tabForYouBtn.setText(ru ? "Для Вас" : "For You");
+        tabForYouBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        tabForYouBtn.setTypeface(AndroidUtilities.bold());
+        tabForYouBtn.setGravity(Gravity.CENTER);
+        tabForYouBtn.setSingleLine(true);
+        tabForYouBtn.setPadding(dp(15), 0, dp(15), 0);
+        tabForYouBg = new GradientDrawable();
+        tabForYouBg.setCornerRadius(dp(999));
+        tabForYouBtn.setBackground(tabForYouBg);
+        tabForYouBtn.setOnClickListener(v -> selectFeedTab(ColgramNewsConfig.TAB_FOR_YOU));
+        segmentedCapsule.addView(tabForYouBtn, LayoutHelper.createLinear(
+                LayoutHelper.WRAP_CONTENT, 34));
+
+        tabAddedBtn = new TextView(context);
+        tabAddedBtn.setText(ru ? "Добавлены" : "Added");
+        tabAddedBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        tabAddedBtn.setTypeface(AndroidUtilities.bold());
+        tabAddedBtn.setGravity(Gravity.CENTER);
+        tabAddedBtn.setSingleLine(true);
+        tabAddedBtn.setPadding(dp(15), 0, dp(15), 0);
+        tabAddedBg = new GradientDrawable();
+        tabAddedBg.setCornerRadius(dp(999));
+        tabAddedBtn.setBackground(tabAddedBg);
+        tabAddedBtn.setOnClickListener(v -> selectFeedTab(ColgramNewsConfig.TAB_ADDED));
+        segmentedCapsule.addView(tabAddedBtn, LayoutHelper.createLinear(
+                LayoutHelper.WRAP_CONTENT, 34, 2, 0, 0, 0));
+
+        topBarRow.addView(segmentedCapsule, LayoutHelper.createFrame(
+                LayoutHelper.WRAP_CONTENT, 40, Gravity.CENTER));
+
+        /* Right circular glass Expand/Collapse mode toggle button */
+        expandGlassBtn = new FrameLayout(context);
+        expandGlassBg = new GradientDrawable();
+        expandGlassBg.setShape(GradientDrawable.OVAL);
+        expandGlassBtn.setBackground(expandGlassBg);
+        expandGlassBtn.setForeground(Theme.createCircleSelectorDrawable(0x28FFFFFF, 0, 0));
+        expandGlassBtn.setContentDescription(ru ? "Компактный или развёрнутый вид" : "Compact or expanded mode");
+        expandIconView = new ExpandToggleIconView(context);
+        expandIconView.setExpandedMode(!compactMode);
+        expandGlassBtn.addView(expandIconView, LayoutHelper.createFrame(22, 22, Gravity.CENTER));
+        expandGlassBtn.setOnClickListener(v -> toggleCompactMode());
+        topBarRow.addView(expandGlassBtn, LayoutHelper.createFrame(
+                40, 40, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+
+        /* Full-width Rounded Search Pill directly below top bar */
+        searchBarContainer = new LinearLayout(context);
+        searchBarContainer.setOrientation(LinearLayout.HORIZONTAL);
+        searchBarContainer.setGravity(Gravity.CENTER_VERTICAL);
+        searchBarContainer.setPadding(dp(12), 0, dp(6), 0);
+        searchBarBg = new GradientDrawable();
+        searchBarBg.setCornerRadius(dp(999));
+        searchBarContainer.setBackground(searchBarBg);
+
+        searchBarIcon = new ImageView(context);
+        searchBarIcon.setImageResource(R.drawable.msg_search);
+        searchBarIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        searchBarContainer.addView(searchBarIcon, LayoutHelper.createLinear(18, 18, Gravity.CENTER_VERTICAL, 2, 0, 8, 0));
+
+        searchEditText = new EditText(context);
+        searchEditText.setBackground(null);
+        searchEditText.setSingleLine(true);
+        searchEditText.setMaxLines(1);
+        searchEditText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
+        searchEditText.setGravity(Gravity.CENTER_VERTICAL);
+        searchEditText.setHint(ru ? "Поиск" : "Search");
+        searchEditText.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        searchEditText.setPadding(0, 0, dp(4), 0);
+        searchEditText.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                String next = s != null ? s.toString().trim() : "";
+                if (searchClearBtn != null) {
+                    searchClearBtn.setVisibility(TextUtils.isEmpty(next) ? View.GONE : View.VISIBLE);
+                }
+                if (!next.equals(searchQuery)) {
+                    searchQuery = next;
+                    applyChannelFilterAndNotify();
+                    updateSubtitle();
+                }
+            }
+        });
+        searchEditText.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                AndroidUtilities.hideKeyboard(searchEditText);
+                searchEditText.clearFocus();
+                return true;
+            }
+            return false;
+        });
+        searchBarContainer.addView(searchEditText, LayoutHelper.createLinear(
+                0, LayoutHelper.MATCH_PARENT, 1f));
+
+        searchClearBtn = new ImageView(context);
+        searchClearBtn.setImageResource(R.drawable.input_clear);
+        searchClearBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        searchClearBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
+        searchClearBtn.setVisibility(View.GONE);
+        searchClearBtn.setOnClickListener(v -> clearSearchQuery());
+        searchBarContainer.addView(searchClearBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL));
+
+        premiumHeaderContainer.addView(searchBarContainer, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, 38, 12, 8, 12, 2));
+
+        rootContainer.addView(premiumHeaderContainer, LayoutHelper.createFrame(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+
+        /* Scroll-preserving horizontal RecyclerView channel filter bar (opt-in or active filter) */
         channelStripWrapper = new FrameLayout(context);
+        channelStripWrapper.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            if ((b - t) != (ob - ot)) {
+                applyLayoutInsets();
+                blur3_InvalidateBlur();
+            }
+        });
         channelStripView = new RecyclerListView(context, resourceProvider);
         channelStripLm = new LinearLayoutManager(context, LinearLayoutManager.HORIZONTAL, false);
         channelStripView.setLayoutManager(channelStripLm);
         channelStripView.setHorizontalScrollBarEnabled(false);
         channelStripView.setClipToPadding(false);
-        channelStripView.setPadding(dp(10), dp(7), dp(10), dp(7));
+        channelStripView.setPadding(dp(10), dp(6), dp(10), dp(6));
         channelStripView.setItemAnimator(null);
         channelStripAdapter = new ChannelStripAdapter(context);
         channelStripAdapter.setHasStableIds(true);
@@ -740,6 +1230,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 if (newPos >= 0 && newPos != oldPos) {
                     channelStripAdapter.notifyItemChanged(newPos);
                 }
+                rebuildChannelChips();
                 applyChannelFilterAndNotify();
                 updateSubtitle();
                 if (listView != null) {
@@ -757,9 +1248,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
         channelStripWrapper.addView(channelStripDivider, LayoutHelper.createFrame(
                 LayoutHelper.MATCH_PARENT, 1, Gravity.BOTTOM));
 
+        channelStripWrapper.setVisibility(View.GONE);
         rootContainer.addView(channelStripWrapper, LayoutHelper.createFrame(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
 
+        /* Floating pull-to-refresh / sync status pill */
         pullStatusBg = new GradientDrawable();
         pullStatusBg.setCornerRadius(dp(999));
         pullStatusBar = new TextView(context);
@@ -794,6 +1287,59 @@ public class ColgramNewsFeedActivity extends BaseFragment
         return fragmentView;
     }
 
+    private void selectFeedTab(int tab) {
+        int normalized = tab == ColgramNewsConfig.TAB_ADDED
+                ? ColgramNewsConfig.TAB_ADDED : ColgramNewsConfig.TAB_FOR_YOU;
+        boolean changed = (activeTab != normalized) || showBookmarksOnly;
+        activeTab = normalized;
+        showBookmarksOnly = false;
+        ColgramNewsConfig.setDefaultTab(resolveSafeContext(), normalized);
+        applySegmentedStyle(resolveNewsColors());
+        if (changed) {
+            applyChannelFilterAndNotify();
+            updateSubtitle();
+            if (listView != null) {
+                listView.scrollToPosition(0);
+            }
+            if (activeTab == ColgramNewsConfig.TAB_ADDED && !addedChannelIds.isEmpty() && visiblePosts.size() < 4) {
+                refreshFromNetwork(false);
+            }
+        }
+    }
+
+    private void toggleCompactMode() {
+        compactMode = !compactMode;
+        ColgramNewsConfig.setCompactMode(resolveSafeContext(), compactMode);
+        if (expandIconView != null) {
+            expandIconView.setExpandedMode(!compactMode);
+        }
+        if (expandGlassBtn != null) {
+            expandGlassBtn.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80)
+                    .withEndAction(() -> {
+                        if (expandGlassBtn != null) {
+                            expandGlassBtn.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                        }
+                    }).start();
+        }
+        if (adapter != null) {
+            adapter.notifyDataSetChanged();
+        }
+        blur3_InvalidateBlur();
+    }
+
+    private void clearSearchQuery() {
+        if (searchEditText != null) {
+            searchEditText.setText("");
+            AndroidUtilities.hideKeyboard(searchEditText);
+            searchEditText.clearFocus();
+        }
+        if (!TextUtils.isEmpty(searchQuery)) {
+            searchQuery = "";
+            applyChannelFilterAndNotify();
+            updateSubtitle();
+        }
+    }
+
     private void openChannelPost(FeedPost post) {
         if (post == null || destroyed || isFinishing()) {
             return;
@@ -820,9 +1366,90 @@ public class ColgramNewsFeedActivity extends BaseFragment
             AndroidUtilities.addToClipboard(link);
             ColgramUiKit.showNotice(this, R.drawable.msg_copy,
                     isRuLocale() ? "Ссылка на пост скопирована" : "Post link copied", false);
+        } else if (!TextUtils.isEmpty(post.plainText)) {
+            AndroidUtilities.addToClipboard(post.plainText);
+            ColgramUiKit.showNotice(this, R.drawable.msg_copy,
+                    isRuLocale() ? "Текст поста скопирован" : "Post text copied", false);
         } else {
             openChannelPost(post);
         }
+    }
+
+    private void copyPostText(FeedPost post) {
+        if (post == null || destroyed) {
+            return;
+        }
+        CharSequence translated = translatedByStableId.get(post.stableId);
+        String textToCopy = (autoTranslateEnabled && translated != null && translated.length() > 0)
+                ? translated.toString() : post.plainText;
+        if (TextUtils.isEmpty(textToCopy)) {
+            shareOrCopyPostLink(post);
+            return;
+        }
+        AndroidUtilities.addToClipboard(textToCopy);
+        ColgramUiKit.showNotice(this, R.drawable.msg_copy,
+                isRuLocale() ? "Текст публикации скопирован" : "Post text copied", false);
+    }
+
+    private void toggleBookmark(FeedPost post) {
+        if (post == null || destroyed) {
+            return;
+        }
+        String key = ColgramNewsConfig.makePostBookmarkKey(post.dialogId, post.msgId);
+        boolean saved = ColgramNewsConfig.togglePostBookmarked(resolveSafeContext(), key);
+        if (saved) {
+            bookmarkedKeys.add(key);
+        } else {
+            bookmarkedKeys.remove(key);
+        }
+        if (showBookmarksOnly) {
+            applyChannelFilterAndNotify();
+        }
+        boolean ru = isRuLocale();
+        ColgramUiKit.showNotice(this, saved ? R.drawable.msg_fave : R.drawable.msg_unfave,
+                saved ? (ru ? "Сохранено в закладки" : "Saved to bookmarks")
+                        : (ru ? "Удалено из закладок" : "Removed from bookmarks"),
+                false);
+    }
+
+    private void toggleAddedChannel(long dialogId, String channelTitle) {
+        if (dialogId == 0L || destroyed) {
+            return;
+        }
+        boolean nowAdded = !addedChannelIds.contains(dialogId);
+        if (nowAdded) {
+            addedChannelIds.add(dialogId);
+            hiddenChannelIds.remove(dialogId);
+            ColgramNewsConfig.setChannelHidden(resolveSafeContext(), dialogId, false);
+        } else {
+            addedChannelIds.remove(dialogId);
+        }
+        ColgramNewsConfig.setChannelAdded(resolveSafeContext(), dialogId, nowAdded);
+        applyChannelFilterAndNotify();
+        boolean ru = isRuLocale();
+        ColgramUiKit.showNotice(this, R.drawable.msg_channel,
+                nowAdded ? (ru ? ("Канал «" + channelTitle + "» добавлен") : ("Added " + channelTitle))
+                        : (ru ? ("Канал «" + channelTitle + "» убран из «Добавлены»") : ("Removed " + channelTitle)),
+                false);
+    }
+
+    private void hideChannelFromFeed(long dialogId, String channelTitle) {
+        if (dialogId == 0L || destroyed) {
+            return;
+        }
+        hiddenChannelIds.add(dialogId);
+        ColgramNewsConfig.setChannelHidden(resolveSafeContext(), dialogId, true);
+        if (selectedChannelDialogId == dialogId) {
+            selectedChannelDialogId = 0L;
+        }
+        rebuildChannelChips();
+        applyChannelFilterAndNotify();
+        updateSubtitle();
+        boolean ru = isRuLocale();
+        ColgramUiKit.showNotice(this, R.drawable.msg_mute,
+                ru ? ("Канал «" + channelTitle + "» скрыт из ленты")
+                        : ("Hidden " + channelTitle + " from News"),
+                false);
     }
 
     private int findChannelChipPosition(long dialogId) {
@@ -840,9 +1467,27 @@ public class ColgramNewsFeedActivity extends BaseFragment
     @Override
     public void onResume() {
         super.onResume();
+        Context ctx = resolveSafeContext();
+        long epochNow = ColgramNewsConfig.getCacheEpoch();
+        boolean prefsChanged = (compactMode != ColgramNewsConfig.isCompactMode(ctx))
+                || (autoTranslateEnabled != ColgramNewsConfig.isAutoTranslateEnabled(ctx))
+                || (showChannelStripPref != ColgramNewsConfig.isChannelStripVisible(ctx))
+                || (epochNow != observedCacheEpoch);
+        if (prefsChanged) {
+            reloadPreferences(ctx);
+            if (expandIconView != null) {
+                expandIconView.setExpandedMode(!compactMode);
+            }
+            applyThemeToChrome();
+            rebuildChannelChips();
+            applyChannelFilterAndNotify();
+        }
         blur3_InvalidateBlur();
-        if (allPosts.isEmpty()) {
-            loadFromCacheAndMaybeRefresh(false);
+        boolean stale = lastNetworkRefreshMs == 0L || (SystemClock.elapsedRealtime() - lastNetworkRefreshMs) > 60_000L;
+        if (allPosts.isEmpty() || epochNow != observedCacheEpoch || stale) {
+            loadFromCacheAndMaybeRefresh(true);
+        } else if (autoTranslateEnabled) {
+            translateVisibleForeignPostsIfNeeded();
         }
     }
 
@@ -871,21 +1516,37 @@ public class ColgramNewsFeedActivity extends BaseFragment
             return;
         }
         applyLayoutInsets();
-        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
-        pullStatusBg.setColor(pal.cardSurface);
-        pullStatusBg.setStroke(Math.max(1, dp(0.8f)), pal.borderSubtle);
+        NewsColors nc = resolveNewsColors();
+        pullStatusBg.setColor(nc.glassFill);
+        pullStatusBg.setStroke(Math.max(1, dp(0.8f)), nc.glassStroke);
         pullStatusBar.setText(text);
-        pullStatusBar.setTextColor(pal.accentPrimary);
+        pullStatusBar.setTextColor(nc.segmentActiveText);
         pullStatusBar.setVisibility(View.VISIBLE);
     }
 
+    private void applySegmentedStyle(NewsColors nc) {
+        if (segmentedCapsuleBg != null) {
+            segmentedCapsuleBg.setColor(nc.glassFill);
+            segmentedCapsuleBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
+        }
+        boolean forYouActive = activeTab == ColgramNewsConfig.TAB_FOR_YOU;
+        if (tabForYouBtn != null && tabForYouBg != null) {
+            tabForYouBg.setColor(forYouActive ? nc.segmentActiveBg : Color.TRANSPARENT);
+            tabForYouBtn.setTextColor(forYouActive ? nc.segmentActiveText : nc.segmentInactiveText);
+        }
+        if (tabAddedBtn != null && tabAddedBg != null) {
+            tabAddedBg.setColor(!forYouActive ? nc.segmentActiveBg : Color.TRANSPARENT);
+            tabAddedBtn.setTextColor(!forYouActive ? nc.segmentActiveText : nc.segmentInactiveText);
+        }
+    }
+
     private void applyThemeToChrome() {
-        int bgWhite = Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider);
-        int bgGray = Theme.getColor(Theme.key_windowBackgroundGray, resourceProvider);
-        int titleColor = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider);
-        int subColor = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText3, resourceProvider);
-        int iconColor = Theme.getColor(Theme.key_actionBarDefaultIcon, resourceProvider);
-        int dividerColor = Theme.getColor(Theme.key_divider, resourceProvider);
+        NewsColors nc = resolveNewsColors();
+        int bgWhite = nc.bgCanvas;
+        int titleColor = nc.titleText;
+        int subColor = nc.metaText;
+        int iconColor = nc.titleText;
+        int dividerColor = nc.divider;
 
         if (actionBar != null) {
             actionBar.setBackgroundColor(bgWhite);
@@ -895,10 +1556,50 @@ public class ColgramNewsFeedActivity extends BaseFragment
             actionBar.setItemsBackgroundColor(Theme.getColor(Theme.key_actionBarActionModeDefaultSelector, resourceProvider), false);
         }
         if (rootContainer != null) {
-            rootContainer.setBackgroundColor(bgGray);
+            rootContainer.setBackgroundColor(bgWhite);
         }
+        if (premiumHeaderContainer != null) {
+            premiumHeaderContainer.setBackgroundColor(nc.headerScrim);
+        }
+        if (backGlassBg != null) {
+            backGlassBg.setColor(nc.glassFill);
+            backGlassBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
+        }
+        if (backGlassIcon != null) {
+            backGlassIcon.setColorFilter(new PorterDuffColorFilter(titleColor, PorterDuff.Mode.SRC_IN));
+        }
+        if (slidersGlassBg != null) {
+            slidersGlassBg.setColor(nc.glassFill);
+            slidersGlassBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
+        }
+        if (slidersIconView != null) {
+            slidersIconView.setTintColor(titleColor);
+        }
+        if (expandGlassBg != null) {
+            expandGlassBg.setColor(nc.glassFill);
+            expandGlassBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
+        }
+        if (expandIconView != null) {
+            expandIconView.setTintColor(titleColor);
+        }
+        applySegmentedStyle(nc);
+
+        if (searchBarBg != null) {
+            searchBarBg.setColor(nc.searchBg);
+        }
+        if (searchBarIcon != null) {
+            searchBarIcon.setColorFilter(new PorterDuffColorFilter(subColor, PorterDuff.Mode.SRC_IN));
+        }
+        if (searchEditText != null) {
+            searchEditText.setTextColor(titleColor);
+            searchEditText.setHintTextColor(subColor);
+        }
+        if (searchClearBtn != null) {
+            searchClearBtn.setColorFilter(new PorterDuffColorFilter(subColor, PorterDuff.Mode.SRC_IN));
+        }
+
         if (channelStripWrapper != null) {
-            channelStripWrapper.setBackgroundColor((bgWhite & 0x00FFFFFF) | 0xF0000000);
+            channelStripWrapper.setBackgroundColor(nc.headerScrim);
         }
         if (channelStripDivider != null) {
             channelStripDivider.setBackgroundColor(dividerColor);
@@ -912,34 +1613,53 @@ public class ColgramNewsFeedActivity extends BaseFragment
         blur3_InvalidateBlur();
     }
 
-    private List<ChannelInfo> snapshotSubscribedChannels() {
-        List<ChannelInfo> result = new ArrayList<>();
+    /* =========================================================================
+       Bulletproof 4-Layer Channel Discovery & Instant Cache + Capped Sync
+       ========================================================================= */
+
+    private List<ChannelInfo> snapshotSubscribedChannelsFromMemory() {
+        Map<Long, ChannelInfo> byDialog = new LinkedHashMap<>();
         try {
             MessagesController mc = MessagesController.getInstance(currentAccount);
             ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
-            if (dialogs == null) {
-                return result;
-            }
-            ArrayList<TLRPC.Dialog> copy = new ArrayList<>(dialogs);
-            for (int i = 0; i < copy.size(); i++) {
-                TLRPC.Dialog d = copy.get(i);
-                if (d == null || d.id >= 0) {
-                    continue;
+            if (dialogs != null) {
+                ArrayList<TLRPC.Dialog> copy = new ArrayList<>(dialogs);
+                for (int i = 0; i < copy.size(); i++) {
+                    collectChannelFromDialog(mc, copy.get(i), byDialog);
                 }
-                long chatId = -d.id;
-                TLRPC.Chat chat = mc.getChat(chatId);
-                if (chat == null || !ChatObject.isChannelAndNotMegaGroup(chat) || chat.left || chat.kicked) {
-                    continue;
-                }
-                String title = !TextUtils.isEmpty(chat.title) ? chat.title : ("Channel " + chatId);
-                String uname = chat.username != null ? chat.username : "";
-                result.add(new ChannelInfo(d.id, chatId, title, uname, d.last_message_date));
             }
-            Collections.sort(result, (a, b) -> Integer.compare(b.lastDate, a.lastDate));
-            if (result.size() > MAX_CACHED_CHANNELS) {
-                return new ArrayList<>(result.subList(0, MAX_CACHED_CHANNELS));
+            LongSparseArray<TLRPC.Dialog> dict = mc.dialogs_dict;
+            if (dict != null) {
+                for (int i = 0, n = dict.size(); i < n; i++) {
+                    collectChannelFromDialog(mc, dict.valueAt(i), byDialog);
+                }
             }
         } catch (Throwable ignored) {}
+        return sortAndTrimChannels(byDialog);
+    }
+
+    private static void collectChannelFromDialog(MessagesController mc, TLRPC.Dialog d, Map<Long, ChannelInfo> out) {
+        if (d == null || d.id >= 0) {
+            return;
+        }
+        long chatId = -d.id;
+        TLRPC.Chat chat = mc.getChat(chatId);
+        if (chat == null || !ChatObject.isChannelAndNotMegaGroup(chat) || chat.left || chat.kicked) {
+            return;
+        }
+        String title = !TextUtils.isEmpty(chat.title) ? chat.title : ("Channel " + chatId);
+        String uname = chat.username != null ? chat.username : "";
+        ChannelInfo prev = out.get(d.id);
+        int date = prev != null ? Math.max(prev.lastDate, d.last_message_date) : d.last_message_date;
+        out.put(d.id, new ChannelInfo(d.id, chatId, chat.access_hash, title, uname, date));
+    }
+
+    private static List<ChannelInfo> sortAndTrimChannels(Map<Long, ChannelInfo> byDialog) {
+        List<ChannelInfo> result = new ArrayList<>(byDialog.values());
+        Collections.sort(result, (a, b) -> Integer.compare(b.lastDate, a.lastDate));
+        if (result.size() > MAX_CACHED_CHANNELS) {
+            return new ArrayList<>(result.subList(0, MAX_CACHED_CHANNELS));
+        }
         return result;
     }
 
@@ -947,26 +1667,31 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (destroyed) {
             return;
         }
-        final List<ChannelInfo> channelSnap = snapshotSubscribedChannels();
-        final Map<Long, ChannelInfo> byDialog = new LinkedHashMap<>();
-        for (int i = 0; i < channelSnap.size(); i++) {
-            ChannelInfo ch = channelSnap.get(i);
-            byDialog.put(ch.dialogId, ch);
+        final MessagesController mc = MessagesController.getInstance(currentAccount);
+        final List<ChannelInfo> memChannels = snapshotSubscribedChannelsFromMemory();
+
+        /* Trigger Telegram dialog load if memory dialogs are still empty on cold start */
+        if (memChannels.isEmpty() && !mc.dialogsLoaded && !dialogsBootstrapTriggered) {
+            dialogsBootstrapTriggered = true;
+            try {
+                mc.loadDialogs(0, 0, 100, true);
+                mc.loadDialogs(0, 0, 100, false);
+            } catch (Throwable ignored) {}
         }
 
+        /* Layer 0: Instant Frame-1 RAM cache harvest (ZERO wait on storageQueue!) */
         final List<FeedPost> memFallback = new ArrayList<>();
         try {
-            MessagesController mc = MessagesController.getInstance(currentAccount);
-            androidx.collection.LongSparseArray<ArrayList<MessageObject>> dm = mc.dialogMessage;
+            LongSparseArray<ArrayList<MessageObject>> dm = mc.dialogMessage;
             if (dm != null) {
-                for (int i = 0; i < channelSnap.size(); i++) {
-                    ChannelInfo ch = channelSnap.get(i);
+                for (int i = 0; i < memChannels.size(); i++) {
+                    ChannelInfo ch = memChannels.get(i);
                     ArrayList<MessageObject> arr = dm.get(ch.dialogId);
                     if (arr != null) {
                         for (int j = 0; j < arr.size(); j++) {
                             MessageObject mo = arr.get(j);
                             if (mo != null && mo.messageOwner != null) {
-                                FeedPost fp = toFeedPost(ch, mo.messageOwner);
+                                FeedPost fp = toFeedPost(currentAccount, ch, mo.messageOwner, mo);
                                 if (fp != null) {
                                     memFallback.add(fp);
                                 }
@@ -977,31 +1702,95 @@ public class ColgramNewsFeedActivity extends BaseFragment
             }
         } catch (Throwable ignored) {}
 
-        if (channelSnap.isEmpty()) {
+        /* Render Frame-1 RAM posts immediately so the user NEVER sees a blank screen */
+        if (allPosts.isEmpty() && !memChannels.isEmpty()) {
             channels.clear();
-            allPosts.clear();
+            channels.addAll(memChannels);
+            if (!memFallback.isEmpty()) {
+                List<FeedPost> instantMerged = mergeAndSortPosts(memFallback, null);
+                allPosts.clear();
+                allPosts.addAll(instantMerged);
+                rebuildOldestCursors();
+            }
             rebuildChannelChips();
             applyChannelFilterAndNotify();
             updateSubtitle();
-            return;
         }
 
-        MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
+        /* Layer 1: Deep SQLite discovery (dialogs JOIN chats + balanced per-channel messages_v2) */
+        final MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
         storage.getStorageQueue().postRunnable(() -> {
             if (destroyed) {
                 return;
             }
+            final Map<Long, ChannelInfo> mergedChannelMap = new LinkedHashMap<>();
+            for (int i = 0; i < memChannels.size(); i++) {
+                ChannelInfo ch = memChannels.get(i);
+                mergedChannelMap.put(ch.dialogId, ch);
+            }
+            final ArrayList<TLRPC.Chat> discoveredChats = new ArrayList<>();
             final List<FeedPost> loaded = new ArrayList<>();
+
             try {
                 SQLiteDatabase db = storage.getDatabase();
                 if (db != null) {
+                    /* Discover subscribed channels directly from SQLite dialogs + chats tables so
+                       cold-boot / archived / deep channels are NEVER missed even before dialogsLoaded! */
+                    SQLiteCursor chCursor = null;
+                    try {
+                        chCursor = db.queryFinalized(
+                                "SELECT d.did, d.date, c.data FROM dialogs AS d "
+                                        + "INNER JOIN chats AS c ON c.uid = -d.did "
+                                        + "WHERE d.did < 0 ORDER BY d.date DESC LIMIT 160");
+                        while (chCursor.next()) {
+                            if (destroyed) {
+                                break;
+                            }
+                            long did = chCursor.longValue(0);
+                            int dateSec = chCursor.intValue(1);
+                            NativeByteBuffer data = chCursor.byteBufferValue(2);
+                            if (data == null) {
+                                continue;
+                            }
+                            try {
+                                TLRPC.Chat chat = TLRPC.Chat.TLdeserialize(data, data.readInt32(false), false);
+                                if (chat != null && ChatObject.isChannelAndNotMegaGroup(chat)
+                                        && !chat.left && !chat.kicked) {
+                                    long chatId = -did;
+                                    if (mc.getChat(chatId) == null) {
+                                        discoveredChats.add(chat);
+                                    }
+                                    String title = !TextUtils.isEmpty(chat.title) ? chat.title : ("Channel " + chatId);
+                                    String uname = chat.username != null ? chat.username : "";
+                                    ChannelInfo prev = mergedChannelMap.get(did);
+                                    int bestDate = prev != null ? Math.max(prev.lastDate, dateSec) : dateSec;
+                                    long bestHash = chat.access_hash != 0L ? chat.access_hash
+                                            : (prev != null ? prev.accessHash : 0L);
+                                    mergedChannelMap.put(did, new ChannelInfo(did, chatId, bestHash, title, uname, bestDate));
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                data.reuse();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (chCursor != null) {
+                            try {
+                                chCursor.dispose();
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+
+                    final List<ChannelInfo> effectiveChannels = sortAndTrimChannels(mergedChannelMap);
                     long selfId = UserConfig.getInstance(currentAccount).getClientUserId();
+
                     /* Balanced per-channel query prevents 1 noisy channel from starving all others */
-                    for (int i = 0; i < channelSnap.size(); i++) {
+                    for (int i = 0; i < effectiveChannels.size(); i++) {
                         if (destroyed) {
                             break;
                         }
-                        ChannelInfo ch = channelSnap.get(i);
+                        ChannelInfo ch = effectiveChannels.get(i);
                         SQLiteCursor cursor = null;
                         try {
                             cursor = db.queryFinalized(
@@ -1020,7 +1809,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
                                         msg.readAttachPath(data, selfId);
                                         if (msg.id <= 0) msg.id = mid;
                                         if (msg.date <= 0) msg.date = dateSec;
-                                        FeedPost fp = toFeedPost(ch, msg);
+                                        ensureChannelPeerId(msg, ch.chatId);
+                                        FeedPost fp = toFeedPost(currentAccount, ch, msg, null);
                                         if (fp != null) {
                                             loaded.add(fp);
                                         }
@@ -1042,30 +1832,52 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 }
             } catch (Throwable ignored) {}
 
+            final List<ChannelInfo> finalChannels = sortAndTrimChannels(mergedChannelMap);
             safeExecute(() -> {
                 List<FeedPost> merged = mergeAndSortPosts(loaded, memFallback);
                 AndroidUtilities.runOnUIThread(() -> {
                     if (destroyed) {
                         return;
                     }
-                    channels.clear();
-                    channels.addAll(channelSnap);
-                    if (selectedChannelDialogId != 0 && !byDialog.containsKey(selectedChannelDialogId)) {
-                        selectedChannelDialogId = 0;
+                    if (!discoveredChats.isEmpty()) {
+                        try {
+                            mc.putChats(discoveredChats, true);
+                        } catch (Throwable ignored) {}
                     }
+                    initialCacheCompleted = true;
+                    channels.clear();
+                    channels.addAll(finalChannels);
+                    if (selectedChannelDialogId != 0L && !mergedChannelMap.containsKey(selectedChannelDialogId)) {
+                        selectedChannelDialogId = 0L;
+                    }
+                    List<FeedPost> combined = allPosts.isEmpty() ? merged : mergeAndSortPosts(allPosts, merged);
                     allPosts.clear();
-                    allPosts.addAll(merged);
+                    allPosts.addAll(combined);
                     rebuildOldestCursors();
                     rebuildChannelChips();
                     applyChannelFilterAndNotify();
                     updateSubtitle();
-                    if (allowInitialNetworkRefresh
-                            && (allPosts.isEmpty() || (SystemClock.elapsedRealtime() - lastNetworkRefreshMs) > 60_000L)) {
+                    if (allowInitialNetworkRefresh && !channels.isEmpty()
+                            && (allPosts.size() < 8
+                            || (SystemClock.elapsedRealtime() - lastNetworkRefreshMs) > 60_000L)) {
                         refreshFromNetwork(false);
+                    } else if (channels.isEmpty() && allowInitialNetworkRefresh) {
+                        pendingRefreshOnConnect = true;
+                        try {
+                            mc.loadDialogs(0, 0, 100, false);
+                        } catch (Throwable ignored) {}
                     }
                 });
             });
         });
+    }
+
+    private static void ensureChannelPeerId(TLRPC.Message msg, long chatId) {
+        if (msg != null && msg.peer_id == null && chatId > 0) {
+            TLRPC.TL_peerChannel peer = new TLRPC.TL_peerChannel();
+            peer.channel_id = chatId;
+            msg.peer_id = peer;
+        }
     }
 
     private void rebuildOldestCursors() {
@@ -1087,17 +1899,32 @@ public class ColgramNewsFeedActivity extends BaseFragment
             return;
         }
         long now = SystemClock.elapsedRealtime();
+        if (!manual && floodWaitUntilMs > now) {
+            return;
+        }
         if (!manual && lastNetworkRefreshMs > 0 && (now - lastNetworkRefreshMs) < MIN_NETWORK_REFRESH_MS) {
             return;
         }
         if (refreshingNetwork) {
-            return;
+            if (!manual) {
+                return;
+            }
+            // Manual retry cancels any stalled prior batch cleanly
+            batchGeneration.incrementAndGet();
+            clearBatchWatchdog();
+            cancelAllActiveRequests();
+            refreshingNetwork = false;
         }
 
-        final List<ChannelInfo> channelSnap = snapshotSubscribedChannels();
+        final List<ChannelInfo> channelSnap = !channels.isEmpty()
+                ? new ArrayList<>(channels)
+                : snapshotSubscribedChannelsFromMemory();
         if (channelSnap.isEmpty()) {
             updatePullStatusBanner(null, false);
             if (manual) {
+                try {
+                    MessagesController.getInstance(currentAccount).loadDialogs(0, 0, 100, false);
+                } catch (Throwable ignored) {}
                 ColgramUiKit.showNotice(this, R.drawable.msg_channel,
                         isRuLocale() ? "Нет подписанных каналов для ленты" : "No subscribed channels found",
                         false);
@@ -1105,8 +1932,36 @@ public class ColgramNewsFeedActivity extends BaseFragment
             return;
         }
 
+        int connState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
+        if (!ColgramNewsConfig.isConnectionReadyForSync(connState)) {
+            pendingRefreshOnConnect = true;
+            if (manual) {
+                updatePullStatusBanner(isRuLocale() ? "Ожидание подключения к сети…" : "Waiting for network…", true);
+                uiHandler.postDelayed(() -> {
+                    if (!destroyed && !refreshingNetwork) {
+                        updatePullStatusBanner(null, false);
+                    }
+                }, 2400L);
+            }
+            return;
+        }
+
+        final List<ChannelInfo> eligible = new ArrayList<>();
+        for (int i = 0; i < channelSnap.size(); i++) {
+            ChannelInfo ch = channelSnap.get(i);
+            if (hiddenChannelIds.contains(ch.dialogId)) {
+                continue;
+            }
+            if (activeTab == ColgramNewsConfig.TAB_ADDED && !addedChannelIds.isEmpty()
+                    && !addedChannelIds.contains(ch.dialogId)) {
+                continue;
+            }
+            eligible.add(ch);
+        }
+        final List<ChannelInfo> pool = eligible.isEmpty() ? channelSnap : eligible;
+
         final List<ChannelInfo> targets = new ArrayList<>();
-        if (selectedChannelDialogId != 0) {
+        if (selectedChannelDialogId != 0L) {
             for (int i = 0; i < channelSnap.size(); i++) {
                 if (channelSnap.get(i).dialogId == selectedChannelDialogId) {
                     targets.add(channelSnap.get(i));
@@ -1115,31 +1970,44 @@ public class ColgramNewsFeedActivity extends BaseFragment
             }
         }
         if (targets.isEmpty()) {
-            int total = channelSnap.size();
+            int total = pool.size();
             int count = Math.min(MAX_NETWORK_CHANNELS, total);
             int start = total > 0 ? (networkRoundRobinOffset % total) : 0;
             for (int i = 0; i < count; i++) {
-                targets.add(channelSnap.get((start + i) % total));
+                targets.add(pool.get((start + i) % total));
             }
             networkRoundRobinOffset = (start + count) % Math.max(1, total);
         }
 
         refreshingNetwork = true;
+        pendingRefreshOnConnect = false;
         lastNetworkRefreshMs = now;
         if (manual) {
-            updatePullStatusBanner(isRuLocale() ? "Обновление ленты каналов…" : "Refreshing channel feed…", true);
+            updatePullStatusBanner(isRuLocale() ? "Обновление ленты…" : "Refreshing feed…", true);
+        }
+        if (allPosts.isEmpty() && adapter != null) {
+            adapter.notifyDataSetChanged();
         }
 
         fetchHistoryBatch(channelSnap, targets, 0, NETWORK_LIMIT_PER_CHANNEL, manual, false);
     }
 
     private void loadOlderPageFromNetwork() {
-        if (destroyed || loadingOlderPage || refreshingNetwork || channels.isEmpty() || allPosts.size() >= MAX_FEED_POSTS) {
+        if (destroyed || loadingOlderPage || refreshingNetwork || channels.isEmpty()
+                || allPosts.size() >= MAX_FEED_POSTS) {
             return;
         }
+        if (floodWaitUntilMs > SystemClock.elapsedRealtime()) {
+            return;
+        }
+        int connState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
+        if (!ColgramNewsConfig.isConnectionReadyForSync(connState)) {
+            return;
+        }
+
         final List<ChannelInfo> channelSnap = new ArrayList<>(channels);
         final List<ChannelInfo> targets = new ArrayList<>();
-        if (selectedChannelDialogId != 0) {
+        if (selectedChannelDialogId != 0L) {
             for (int i = 0; i < channelSnap.size(); i++) {
                 if (channelSnap.get(i).dialogId == selectedChannelDialogId) {
                     targets.add(channelSnap.get(i));
@@ -1147,9 +2015,15 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 }
             }
         } else {
-            int count = Math.min(PAGINATION_BATCH_CHANNELS, channelSnap.size());
-            for (int i = 0; i < count; i++) {
+            for (int i = 0; i < channelSnap.size() && targets.size() < PAGINATION_BATCH_CHANNELS; i++) {
                 ChannelInfo ch = channelSnap.get(i);
+                if (hiddenChannelIds.contains(ch.dialogId)) {
+                    continue;
+                }
+                if (activeTab == ColgramNewsConfig.TAB_ADDED && !addedChannelIds.isEmpty()
+                        && !addedChannelIds.contains(ch.dialogId)) {
+                    continue;
+                }
                 Integer oldest = oldestMsgIdByDialog.get(ch.dialogId);
                 if (oldest != null && oldest > 1) {
                     targets.add(ch);
@@ -1160,61 +2034,212 @@ public class ColgramNewsFeedActivity extends BaseFragment
             return;
         }
         loadingOlderPage = true;
+        if (adapter != null) {
+            adapter.notifyDataSetChanged();
+        }
         fetchHistoryBatch(channelSnap, targets, -1, PAGINATION_LIMIT_PER_CHANNEL, false, true);
     }
 
+    private static TLRPC.InputPeer resolveChannelInputPeer(MessagesController mc, long dialogId, long chatId, long fallbackHash) {
+        try {
+            TLRPC.Chat chat = mc.getChat(chatId);
+            if (chat != null && chat.access_hash != 0L) {
+                TLRPC.TL_inputPeerChannel peer = new TLRPC.TL_inputPeerChannel();
+                peer.channel_id = chatId;
+                peer.access_hash = chat.access_hash;
+                return peer;
+            }
+            TLRPC.InputPeer resolved = mc.getInputPeer(dialogId);
+            if (resolved instanceof TLRPC.TL_inputPeerChannel && resolved.access_hash != 0L) {
+                return resolved;
+            }
+            if (fallbackHash != 0L && chatId > 0L) {
+                TLRPC.TL_inputPeerChannel peer = new TLRPC.TL_inputPeerChannel();
+                peer.channel_id = chatId;
+                peer.access_hash = fallbackHash;
+                return peer;
+            }
+            if (resolved != null && !(resolved instanceof TLRPC.TL_inputPeerEmpty)) {
+                return resolved;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * Concurrency-capped (MAX_CONCURRENT_REQUESTS = 3) windowed RPC scheduler with
+     * progressive UI streaming, flood-wait guard, and an 18s stall-proof watchdog.
+     */
     private void fetchHistoryBatch(List<ChannelInfo> channelSnap, List<ChannelInfo> targets,
                                    int fixedOffsetId, int limitPerChannel, boolean manual, boolean isPagination) {
+        if (targets.isEmpty()) {
+            finishBatch(channelSnap, Collections.emptyList(), manual, isPagination);
+            return;
+        }
+        final int gen = batchGeneration.incrementAndGet();
         final MessagesController mc = MessagesController.getInstance(currentAccount);
         final ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
-        final AtomicInteger remaining = new AtomicInteger(targets.size());
         final List<FeedPost> fetched = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger nextIndex = new AtomicInteger(0);
+        final AtomicInteger completedCount = new AtomicInteger(0);
+        final AtomicInteger inFlight = new AtomicInteger(0);
+        final AtomicBoolean finalized = new AtomicBoolean(false);
+        final AtomicBoolean floodAborted = new AtomicBoolean(false);
+        final int totalTargets = targets.size();
+        final int rpcFlags = ConnectionsManager.RequestFlagFailOnServerErrors
+                | ConnectionsManager.RequestFlagDoNotWaitFloodWait;
 
-        for (int i = 0; i < targets.size(); i++) {
-            final ChannelInfo ch = targets.get(i);
-            TLRPC.InputPeer peer = mc.getInputPeer(ch.dialogId);
-            if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) {
-                if (remaining.decrementAndGet() == 0) {
-                    finishBatch(channelSnap, fetched, manual, isPagination);
+        clearBatchWatchdog();
+        activeBatchWatchdog = () -> {
+            if (destroyed || batchGeneration.get() != gen) {
+                return;
+            }
+            if (finalized.compareAndSet(false, true)) {
+                cancelAllActiveRequests();
+                pendingRefreshOnConnect = fetched.isEmpty();
+                finishBatch(channelSnap, fetched, manual, isPagination);
+            }
+        };
+        uiHandler.postDelayed(activeBatchWatchdog, BATCH_WATCHDOG_MS);
+
+        final Runnable[] pumpRef = new Runnable[1];
+        pumpRef[0] = () -> {
+            if (destroyed || batchGeneration.get() != gen || finalized.get()) {
+                return;
+            }
+            while (!floodAborted.get() && inFlight.get() < MAX_CONCURRENT_REQUESTS) {
+                int idx = nextIndex.getAndIncrement();
+                if (idx >= totalTargets) {
+                    break;
                 }
-                continue;
-            }
-            int offsetId = fixedOffsetId;
-            if (offsetId < 0) {
-                Integer oldest = oldestMsgIdByDialog.get(ch.dialogId);
-                offsetId = oldest != null ? oldest : 0;
-            }
-            TLRPC.TL_messages_getHistory req = new TLRPC.TL_messages_getHistory();
-            req.peer = peer;
-            req.limit = limitPerChannel;
-            req.offset_id = offsetId;
-            req.offset_date = 0;
-            req.add_offset = 0;
-            req.max_id = 0;
-            req.min_id = 0;
-            req.hash = 0;
+                final ChannelInfo ch = targets.get(idx);
+                TLRPC.InputPeer peer = resolveChannelInputPeer(mc, ch.dialogId, ch.chatId, ch.accessHash);
+                if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) {
+                    completedCount.incrementAndGet();
+                    continue;
+                }
+                int offsetId = fixedOffsetId;
+                if (offsetId < 0) {
+                    Integer oldest = oldestMsgIdByDialog.get(ch.dialogId);
+                    offsetId = oldest != null ? oldest : 0;
+                }
+                TLRPC.TL_messages_getHistory req = new TLRPC.TL_messages_getHistory();
+                req.peer = peer;
+                req.limit = limitPerChannel;
+                req.offset_id = offsetId;
+                req.offset_date = 0;
+                req.add_offset = 0;
+                req.max_id = 0;
+                req.min_id = 0;
+                req.hash = 0;
 
-            final int[] reqIdHolder = new int[1];
-            int reqId = cm.sendRequest(req, (response, error) -> {
-                activeReqIds.remove(reqIdHolder[0]);
-                if (!destroyed && error == null && response instanceof TLRPC.messages_Messages) {
-                    TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
-                    if (res.messages != null) {
-                        for (int m = 0; m < res.messages.size(); m++) {
-                            FeedPost fp = toFeedPost(ch, res.messages.get(m));
-                            if (fp != null) {
-                                fetched.add(fp);
+                inFlight.incrementAndGet();
+                final int[] reqIdHolder = new int[1];
+                int reqId = cm.sendRequest(req, (response, error) -> {
+                    activeReqIds.remove(reqIdHolder[0]);
+                    if (!destroyed && batchGeneration.get() == gen) {
+                        if (error == null && response instanceof TLRPC.messages_Messages) {
+                            TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
+                            if (res.chats != null && !res.chats.isEmpty()) {
+                                AndroidUtilities.runOnUIThread(() -> {
+                                    if (!destroyed) {
+                                        try {
+                                            mc.putChats(res.chats, false);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                            if (res.users != null && !res.users.isEmpty()) {
+                                AndroidUtilities.runOnUIThread(() -> {
+                                    if (!destroyed) {
+                                        try {
+                                            mc.putUsers(res.users, false);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                            if (res.messages != null) {
+                                for (int m = 0; m < res.messages.size(); m++) {
+                                    TLRPC.Message msg = res.messages.get(m);
+                                    ensureChannelPeerId(msg, ch.chatId);
+                                    FeedPost fp = toFeedPost(currentAccount, ch, msg, null);
+                                    if (fp != null) {
+                                        fetched.add(fp);
+                                    }
+                                }
+                            }
+                        } else if (error != null && !TextUtils.isEmpty(error.text)) {
+                            int floodSec = ColgramNewsConfig.parseFloodWaitSeconds(error.text);
+                            if (floodSec > 0) {
+                                floodWaitUntilMs = SystemClock.elapsedRealtime() + floodSec * 1000L;
+                                floodAborted.set(true);
                             }
                         }
                     }
-                }
-                if (remaining.decrementAndGet() == 0) {
+
+                    int done = completedCount.incrementAndGet();
+                    int remainingInFlight = inFlight.decrementAndGet();
+
+                    /* Progressive UI streaming when feed was empty or every 3 channels */
+                    if (!isPagination && !destroyed && batchGeneration.get() == gen
+                            && !fetched.isEmpty() && (allPosts.isEmpty() || (done % 3 == 0))) {
+                        flushPartialPostsToUi(fetched);
+                    }
+
+                    if (destroyed || batchGeneration.get() != gen) {
+                        return;
+                    }
+                    if (!floodAborted.get() && nextIndex.get() < totalTargets) {
+                        pumpRef[0].run();
+                    } else if (remainingInFlight == 0 && (floodAborted.get() || nextIndex.get() >= totalTargets)) {
+                        if (finalized.compareAndSet(false, true)) {
+                            AndroidUtilities.runOnUIThread(this::clearBatchWatchdog);
+                            finishBatch(channelSnap, fetched, manual, isPagination);
+                        }
+                    }
+                }, rpcFlags);
+                reqIdHolder[0] = reqId;
+                activeReqIds.add(reqId);
+            }
+
+            if (inFlight.get() == 0 && (floodAborted.get() || nextIndex.get() >= totalTargets)) {
+                if (finalized.compareAndSet(false, true)) {
+                    AndroidUtilities.runOnUIThread(this::clearBatchWatchdog);
                     finishBatch(channelSnap, fetched, manual, isPagination);
                 }
-            });
-            reqIdHolder[0] = reqId;
-            activeReqIds.add(reqId);
+            }
+        };
+
+        pumpRef[0].run();
+    }
+
+    private void flushPartialPostsToUi(List<FeedPost> fetched) {
+        final List<FeedPost> snapshot;
+        synchronized (fetched) {
+            snapshot = new ArrayList<>(fetched);
         }
+        if (snapshot.isEmpty()) {
+            return;
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            if (destroyed) {
+                return;
+            }
+            final List<FeedPost> existingCopy = new ArrayList<>(allPosts);
+            safeExecute(() -> {
+                List<FeedPost> merged = mergeAndSortPosts(existingCopy, snapshot);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (destroyed) {
+                        return;
+                    }
+                    allPosts.clear();
+                    allPosts.addAll(merged);
+                    rebuildOldestCursors();
+                    applyChannelFilterAndNotify();
+                    updateSubtitle();
+                });
+            });
+        });
     }
 
     private void finishBatch(List<ChannelInfo> channelSnap, List<FeedPost> fetched,
@@ -1224,6 +2249,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 if (destroyed) {
                     return;
                 }
+                clearBatchWatchdog();
                 final List<FeedPost> existingCopy = new ArrayList<>(allPosts);
                 final List<FeedPost> fetchedCopy;
                 synchronized (fetched) {
@@ -1242,6 +2268,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
                             rebuildOldestCursors();
                             applyChannelFilterAndNotify();
                             updateSubtitle();
+                        } else if (adapter != null) {
+                            adapter.notifyDataSetChanged();
                         }
                     });
                 });
@@ -1256,6 +2284,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             if (destroyed) {
                 return;
             }
+            clearBatchWatchdog();
             final List<FeedPost> existingCopy = new ArrayList<>(allPosts);
             final List<FeedPost> fetchedCopy;
             synchronized (fetched) {
@@ -1282,12 +2311,23 @@ public class ColgramNewsFeedActivity extends BaseFragment
         });
     }
 
-    private static FeedPost toFeedPost(ChannelInfo ch, TLRPC.Message msg) {
+    /* =========================================================================
+       Message Parsing, Rich Formatting, Media Extraction & Live Translation
+       ========================================================================= */
+
+    private static FeedPost toFeedPost(int account, ChannelInfo ch, TLRPC.Message msg, @Nullable MessageObject existingMo) {
         if (ch == null || msg == null || msg instanceof TLRPC.TL_messageService) {
             return null;
         }
         String rawText = msg.message != null ? msg.message.trim() : "";
-        List<MediaItem> mediaList = extractMediaItems(msg);
+        MessageObject parentMo = existingMo;
+        if (parentMo == null && msg.media != null && !(msg.media instanceof TLRPC.TL_messageMediaEmpty)) {
+            try {
+                ensureChannelPeerId(msg, ch.chatId);
+                parentMo = new MessageObject(account, msg, false, false);
+            } catch (Throwable ignored) {}
+        }
+        List<MediaItem> mediaList = extractMediaItems(msg, parentMo);
         AttachmentSummary attachment = extractAttachmentSummary(msg.media);
         if (rawText.isEmpty() && mediaList.isEmpty() && attachment == null) {
             return null;
@@ -1329,17 +2369,18 @@ public class ColgramNewsFeedActivity extends BaseFragment
         return sb;
     }
 
-    private static List<MediaItem> extractMediaItems(TLRPC.Message msg) {
+    private static List<MediaItem> extractMediaItems(TLRPC.Message msg, @Nullable Object parentObject) {
         if (msg == null || msg.media == null || msg.media instanceof TLRPC.TL_messageMediaEmpty) {
             return Collections.emptyList();
         }
         TLRPC.MessageMedia media = msg.media;
+        Object owner = parentObject != null ? parentObject : msg;
         if (media instanceof TLRPC.TL_messageMediaPhoto && media.photo != null && media.photo.sizes != null) {
             TLRPC.PhotoSize full = FileLoader.getClosestPhotoSizeWithSize(media.photo.sizes, AndroidUtilities.dp(360));
             TLRPC.PhotoSize stripped = findStrippedSize(media.photo.sizes);
             if (full != null || stripped != null) {
                 return Collections.singletonList(new MediaItem(
-                        false, false, 0, media.photo, full, stripped, null, null, msg));
+                        false, false, 0, media.photo, full, stripped, null, null, msg, owner));
             }
         } else if (media instanceof TLRPC.TL_messageMediaDocument && media.document != null) {
             TLRPC.Document doc = media.document;
@@ -1352,7 +2393,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 TLRPC.PhotoSize stripped = doc.thumbs != null ? findStrippedSize(doc.thumbs) : null;
                 int dur = extractDurationSec(doc);
                 return Collections.singletonList(new MediaItem(
-                        isVideo || isRound, isRound, dur, null, null, stripped, doc, thumb, msg));
+                        isVideo || isRound, isRound, dur, null, null, stripped, doc, thumb, msg, owner));
             }
         } else if (media instanceof TLRPC.TL_messageMediaWebPage
                 && media.webpage instanceof TLRPC.TL_webPage
@@ -1363,7 +2404,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             TLRPC.PhotoSize stripped = findStrippedSize(photo.sizes);
             if (full != null || stripped != null) {
                 return Collections.singletonList(new MediaItem(
-                        false, false, 0, photo, full, stripped, null, null, msg));
+                        false, false, 0, photo, full, stripped, null, null, msg, media.webpage));
             }
         }
         return Collections.emptyList();
@@ -1530,6 +2571,148 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
     }
 
+    /* =========================================================================
+       Inline Translation Banner & Live TL_messages_translateText + Local Fallback
+       ========================================================================= */
+
+    private void onEnableAutoTranslateFromBanner() {
+        autoTranslateEnabled = true;
+        translateBannerDismissed = false;
+        Context ctx = resolveSafeContext();
+        ColgramNewsConfig.setAutoTranslateEnabled(ctx, true);
+        ColgramNewsConfig.setTranslateBannerDismissed(ctx, false);
+        bannerRowIndex = -1;
+        if (adapter != null) {
+            adapter.notifyDataSetChanged();
+        }
+        translateVisibleForeignPostsIfNeeded();
+    }
+
+    private void onDismissTranslateBanner() {
+        translateBannerDismissed = true;
+        ColgramNewsConfig.setTranslateBannerDismissed(resolveSafeContext(), true);
+        bannerRowIndex = -1;
+        if (adapter != null) {
+            adapter.notifyDataSetChanged();
+        }
+    }
+
+    private void translateVisibleForeignPostsIfNeeded() {
+        if (destroyed || !autoTranslateEnabled || visiblePosts.isEmpty()) {
+            return;
+        }
+        boolean targetRu = isRuLocale();
+        int start = layoutManager != null ? Math.max(0, layoutManager.findFirstVisibleItemPosition() - 2) : 0;
+        int end = layoutManager != null
+                ? Math.min(visiblePosts.size(), layoutManager.findLastVisibleItemPosition() + 6)
+                : Math.min(visiblePosts.size(), AUTO_TRANSLATE_BATCH_LIMIT);
+        int dispatched = 0;
+        for (int i = Math.min(start, visiblePosts.size()); i < end && dispatched < AUTO_TRANSLATE_BATCH_LIMIT; i++) {
+            FeedPost p = visiblePosts.get(i);
+            if (!translatedByStableId.containsKey(p.stableId)
+                    && !translatingStableIds.contains(p.stableId)
+                    && ColgramNewsConfig.isForeignLanguageText(p.plainText, targetRu)) {
+                translateSinglePost(p, null);
+                dispatched++;
+            }
+        }
+    }
+
+    private void translateSinglePost(FeedPost post, @Nullable Runnable onTranslatedUi) {
+        if (post == null || destroyed || TextUtils.isEmpty(post.plainText)) {
+            return;
+        }
+        if (translatedByStableId.containsKey(post.stableId)) {
+            if (onTranslatedUi != null) {
+                AndroidUtilities.runOnUIThread(onTranslatedUi);
+            }
+            return;
+        }
+        if (!translatingStableIds.add(post.stableId)) {
+            return;
+        }
+        final String targetLang = isRuLocale() ? "ru" : "en";
+        final MessagesController mc = MessagesController.getInstance(currentAccount);
+        final ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
+
+        TLRPC.TL_messages_translateText req = new TLRPC.TL_messages_translateText();
+        TLRPC.InputPeer peer = resolveChannelInputPeer(mc, post.dialogId, post.chatId, 0L);
+        if (peer != null && !(peer instanceof TLRPC.TL_inputPeerEmpty) && post.msgId > 0) {
+            req.flags = 1;
+            req.peer = peer;
+            req.id.add(post.msgId);
+        } else {
+            req.flags = 2;
+            TLRPC.TL_textWithEntities twe = new TLRPC.TL_textWithEntities();
+            twe.text = post.plainText;
+            req.text.add(twe);
+        }
+        req.to_lang = targetLang;
+
+        final int[] reqIdHolder = new int[1];
+        int reqId = cm.sendRequest(req, (response, error) -> {
+            activeReqIds.remove(reqIdHolder[0]);
+            if (destroyed) {
+                translatingStableIds.remove(post.stableId);
+                return;
+            }
+            if (error == null && response instanceof TLRPC.TL_messages_translateResult) {
+                TLRPC.TL_messages_translateResult res = (TLRPC.TL_messages_translateResult) response;
+                if (res.result != null && !res.result.isEmpty()
+                        && res.result.get(0) != null && !TextUtils.isEmpty(res.result.get(0).text)) {
+                    TLRPC.TL_textWithEntities out = res.result.get(0);
+                    CharSequence formatted = buildFormattedText(out.text, out.entities);
+                    deliverTranslatedPost(post, formatted, onTranslatedUi);
+                    return;
+                }
+            }
+            /* Graceful fallback via ColgramLocalTranslator (works without paid Telegram Premium) */
+            ColgramLocalTranslator.translateAsync(resolveSafeContext(), post.plainText, "auto", targetLang,
+                    (ok, translatedText, rateLimited) -> {
+                        if (destroyed) {
+                            translatingStableIds.remove(post.stableId);
+                            return;
+                        }
+                        if (ok && !TextUtils.isEmpty(translatedText)) {
+                            deliverTranslatedPost(post, translatedText, onTranslatedUi);
+                        } else {
+                            translatingStableIds.remove(post.stableId);
+                            if (onTranslatedUi != null) {
+                                AndroidUtilities.runOnUIThread(onTranslatedUi);
+                            }
+                        }
+                    });
+        }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);
+        reqIdHolder[0] = reqId;
+        activeReqIds.add(reqId);
+    }
+
+    private void deliverTranslatedPost(FeedPost post, CharSequence translated, @Nullable Runnable onTranslatedUi) {
+        translatingStableIds.remove(post.stableId);
+        if (destroyed || TextUtils.isEmpty(translated)) {
+            return;
+        }
+        translatedByStableId.put(post.stableId, translated);
+        AndroidUtilities.runOnUIThread(() -> {
+            if (destroyed) {
+                return;
+            }
+            if (adapter != null) {
+                int adapterPos = adapter.findAdapterPositionForPost(post.stableId);
+                if (adapterPos >= 0) {
+                    adapter.notifyItemChanged(adapterPos);
+                }
+            }
+            if (onTranslatedUi != null) {
+                onTranslatedUi.run();
+            }
+        });
+    }
+
+    /* =========================================================================
+       Filtering, Subtitles & Channel Strip
+       ========================================================================= */
+
     private void updateSubtitle() {
         if (actionBar == null) {
             return;
@@ -1559,7 +2742,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
     private void rebuildChannelChips() {
         if (channelStripWrapper != null) {
-            channelStripWrapper.setVisibility(channels.isEmpty() ? View.GONE : View.VISIBLE);
+            boolean show = !channels.isEmpty() && (showChannelStripPref || selectedChannelDialogId != 0L);
+            channelStripWrapper.setVisibility(show ? View.VISIBLE : View.GONE);
         }
         applyLayoutInsets();
         if (channelStripAdapter != null) {
@@ -1588,26 +2772,705 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private void applyChannelFilterAndNotify() {
         visiblePosts.clear();
         String q = searchQuery != null ? searchQuery.toLowerCase(Locale.ROOT) : "";
+        boolean targetRu = isRuLocale();
+        boolean hasForeign = false;
+
         for (int i = 0; i < allPosts.size(); i++) {
             FeedPost p = allPosts.get(i);
+            if (hiddenChannelIds.contains(p.dialogId)) {
+                continue;
+            }
+            if (showBookmarksOnly) {
+                String bKey = ColgramNewsConfig.makePostBookmarkKey(p.dialogId, p.msgId);
+                if (!bookmarkedKeys.contains(bKey)) {
+                    continue;
+                }
+            } else if (activeTab == ColgramNewsConfig.TAB_ADDED) {
+                if (!addedChannelIds.contains(p.dialogId)) {
+                    continue;
+                }
+            }
             if (selectedChannelDialogId != 0L && p.dialogId != selectedChannelDialogId) {
                 continue;
             }
             if (!q.isEmpty()) {
+                CharSequence tr = translatedByStableId.get(p.stableId);
                 boolean hit = p.channelTitle.toLowerCase(Locale.ROOT).contains(q)
+                        || p.channelUsername.toLowerCase(Locale.ROOT).contains(q)
                         || p.plainText.toLowerCase(Locale.ROOT).contains(q)
+                        || (tr != null && tr.toString().toLowerCase(Locale.ROOT).contains(q))
                         || (p.attachment != null && p.attachment.title.toLowerCase(Locale.ROOT).contains(q));
                 if (!hit) {
                     continue;
                 }
             }
             visiblePosts.add(p);
+            if (!hasForeign && visiblePosts.size() <= 30
+                    && ColgramNewsConfig.isForeignLanguageText(p.plainText, targetRu)) {
+                hasForeign = true;
+            }
         }
+
+        if (ColgramNewsConfig.shouldShowTranslateBanner(hasForeign, autoTranslateEnabled, translateBannerDismissed)
+                && TextUtils.isEmpty(q)) {
+            bannerRowIndex = ColgramNewsConfig.computeBannerInsertIndex(visiblePosts.size());
+        } else {
+            bannerRowIndex = -1;
+        }
+
         if (adapter != null) {
             adapter.notifyDataSetChanged();
         }
+        if (autoTranslateEnabled) {
+            translateVisibleForeignPostsIfNeeded();
+        }
         blur3_InvalidateBlur();
     }
+
+    /* =========================================================================
+       Sliders Customization Sheet, Channel Picker, Post Viewer & Quick Actions
+       ========================================================================= */
+
+    private void showCustomizationSheet(boolean focusChannelPicker) {
+        Activity act = getParentActivity();
+        if (act == null || destroyed || isFinishing()) {
+            return;
+        }
+        final boolean ru = isRuLocale();
+        final NewsColors nc = resolveNewsColors();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
+
+        LinearLayout content = new LinearLayout(act);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        /* Section 1: Feed Controls */
+        if (!focusChannelPicker) {
+            content.addView(buildSheetToggleRow(act, nc,
+                    ru ? "Компактный дайджест" : "Compact digest mode",
+                    ru ? "Плотное отображение как в Telegram Premium" : "Dense list layout like Telegram Premium",
+                    compactMode, () -> {
+                        toggleCompactMode();
+                    }), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+            content.addView(buildSheetToggleRow(act, nc,
+                    ru ? "Переводить публикации" : "Auto-translate foreign posts",
+                    ru ? "Перевод иностранных постов на Русский" : "Translate foreign posts automatically",
+                    autoTranslateEnabled, () -> {
+                        autoTranslateEnabled = !autoTranslateEnabled;
+                        ColgramNewsConfig.setAutoTranslateEnabled(resolveSafeContext(), autoTranslateEnabled);
+                        if (autoTranslateEnabled) {
+                            translateBannerDismissed = false;
+                            ColgramNewsConfig.setTranslateBannerDismissed(resolveSafeContext(), false);
+                        }
+                        applyChannelFilterAndNotify();
+                    }), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+            content.addView(buildSheetToggleRow(act, nc,
+                    ru ? "Полоса каналов под поиском" : "Channel filter strip",
+                    ru ? "Быстрые чипы каналов над списком" : "Horizontal channel chips bar",
+                    showChannelStripPref, () -> {
+                        showChannelStripPref = !showChannelStripPref;
+                        ColgramNewsConfig.setChannelStripVisible(resolveSafeContext(), showChannelStripPref);
+                        rebuildChannelChips();
+                    }), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+            /* Quick action chips row: Bookmarks, Hidden channels, Guide ? */
+            LinearLayout quickActions = new LinearLayout(act);
+            quickActions.setOrientation(LinearLayout.HORIZONTAL);
+            quickActions.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView bookmarksPill = makeSheetPill(act, nc,
+                    (showBookmarksOnly ? "✓ " : "") + (ru ? ("Закладки (" + bookmarkedKeys.size() + ")")
+                            : ("Saved (" + bookmarkedKeys.size() + ")")),
+                    showBookmarksOnly);
+            bookmarksPill.setOnClickListener(v -> {
+                showBookmarksOnly = !showBookmarksOnly;
+                applyChannelFilterAndNotify();
+                if (activeBottomSheet != null) {
+                    activeBottomSheet.dismiss();
+                }
+            });
+            quickActions.addView(bookmarksPill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
+
+            TextView guidePill = makeSheetPill(act, nc, ru ? "? Как устроены Новости" : "? News Guide", false);
+            guidePill.setOnClickListener(v -> {
+                if (activeBottomSheet != null) {
+                    activeBottomSheet.dismiss();
+                }
+                openNewsGuide();
+            });
+            quickActions.addView(guidePill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 6, 0, 0, 0));
+            content.addView(quickActions, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 10));
+
+            if (!hiddenChannelIds.isEmpty()) {
+                TextView restoreHiddenBtn = makeSheetPill(act, nc,
+                        ru ? ("Показать скрытые каналы (" + hiddenChannelIds.size() + ")")
+                                : ("Restore hidden channels (" + hiddenChannelIds.size() + ")"),
+                        false);
+                restoreHiddenBtn.setOnClickListener(v -> {
+                    hiddenChannelIds.clear();
+                    ColgramNewsConfig.clearHiddenChannels(resolveSafeContext());
+                    applyChannelFilterAndNotify();
+                    updateSubtitle();
+                    ColgramUiKit.showNotice(this, R.drawable.msg_unmute,
+                            ru ? "Скрытые каналы возвращены в ленту" : "Hidden channels restored", false);
+                    if (activeBottomSheet != null) {
+                        activeBottomSheet.dismiss();
+                    }
+                });
+                content.addView(restoreHiddenBtn, LayoutHelper.createLinear(
+                        LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+            }
+        }
+
+        /* Section 2: Channel Picker for "Добавлены" + Hide/Mute noisy channels */
+        TextView secTitle = new TextView(act);
+        secTitle.setText(ru
+                ? ("Каналы для вкладки «Добавлены» (" + addedChannelIds.size() + "/" + channels.size() + ")")
+                : ("Channels in \"Added\" (" + addedChannelIds.size() + "/" + channels.size() + ")"));
+        secTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+        secTitle.setTypeface(AndroidUtilities.bold());
+        secTitle.setTextColor(nc.segmentActiveText);
+        content.addView(secTitle, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 2, 4, 2, 8));
+
+        LinearLayout bulkRow = new LinearLayout(act);
+        bulkRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView selectAllBtn = makeSheetPill(act, nc, ru ? "Добавить все" : "Select all", false);
+        TextView clearAllBtn = makeSheetPill(act, nc, ru ? "Очистить" : "Clear", false);
+        bulkRow.addView(selectAllBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
+        bulkRow.addView(clearAllBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 6, 0, 0, 0));
+        content.addView(bulkRow, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        final LinearLayout channelsListBox = new LinearLayout(act);
+        channelsListBox.setOrientation(LinearLayout.VERTICAL);
+        content.addView(channelsListBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        final Runnable populateChannelRows = () -> {
+            channelsListBox.removeAllViews();
+            secTitle.setText(ru
+                    ? ("Каналы для вкладки «Добавлены» (" + addedChannelIds.size() + "/" + channels.size() + ")")
+                    : ("Channels in \"Added\" (" + addedChannelIds.size() + "/" + channels.size() + ")"));
+            if (channels.isEmpty()) {
+                TextView noneTv = new TextView(act);
+                noneTv.setText(ru ? "Подписанных каналов пока нет" : "No subscribed channels yet");
+                noneTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+                noneTv.setTextColor(nc.metaText);
+                noneTv.setPadding(dp(4), dp(8), dp(4), dp(8));
+                channelsListBox.addView(noneTv);
+                return;
+            }
+            MessagesController mc = MessagesController.getInstance(currentAccount);
+            for (int i = 0; i < channels.size(); i++) {
+                final ChannelInfo ch = channels.get(i);
+                final boolean isAdded = addedChannelIds.contains(ch.dialogId);
+                final boolean isHidden = hiddenChannelIds.contains(ch.dialogId);
+
+                LinearLayout row = new LinearLayout(act);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                GradientDrawable rowBg = ColgramUiKit.makeRoundedBg(
+                        isAdded ? nc.segmentActiveBg : nc.cardSurface, 12f,
+                        isAdded ? nc.accentBlue : nc.glassStroke, 0.7f);
+                row.setBackground(rowBg);
+
+                BackupImageView av = new BackupImageView(act);
+                av.setRoundRadius(dp(15));
+                AvatarDrawable ad = new AvatarDrawable();
+                TLRPC.Chat chat = mc.getChat(ch.chatId);
+                bindChannelAvatar(av, ad, chat, ch.chatId, ch.title);
+                row.addView(av, LayoutHelper.createLinear(30, 30, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
+
+                LinearLayout col = new LinearLayout(act);
+                col.setOrientation(LinearLayout.VERTICAL);
+                TextView nameTv = new TextView(act);
+                nameTv.setText(ch.title);
+                nameTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+                nameTv.setTypeface(AndroidUtilities.bold());
+                nameTv.setMaxLines(1);
+                nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                nameTv.setTextColor(isHidden ? nc.metaText : nc.titleText);
+                col.addView(nameTv);
+
+                if (isHidden || !TextUtils.isEmpty(ch.username)) {
+                    TextView subTv = new TextView(act);
+                    subTv.setText(isHidden ? (ru ? "Скрыт из ленты" : "Hidden") : ("@" + ch.username));
+                    subTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+                    subTv.setMaxLines(1);
+                    subTv.setEllipsize(TextUtils.TruncateAt.END);
+                    subTv.setTextColor(isHidden ? pal.semanticCrimson : nc.metaText);
+                    col.addView(subTv);
+                }
+                row.addView(col, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
+
+                /* Mute / Hide toggle button */
+                ImageView hideBtn = new ImageView(act);
+                hideBtn.setImageResource(isHidden ? R.drawable.msg_unmute : R.drawable.msg_mute);
+                hideBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                hideBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
+                hideBtn.setColorFilter(new PorterDuffColorFilter(
+                        isHidden ? pal.semanticCrimson : nc.metaText, PorterDuff.Mode.SRC_IN));
+                hideBtn.setOnClickListener(v -> {
+                    boolean nextHide = !hiddenChannelIds.contains(ch.dialogId);
+                    if (nextHide) {
+                        hiddenChannelIds.add(ch.dialogId);
+                    } else {
+                        hiddenChannelIds.remove(ch.dialogId);
+                    }
+                    ColgramNewsConfig.setChannelHidden(resolveSafeContext(), ch.dialogId, nextHide);
+                    applyChannelFilterAndNotify();
+                    updateSubtitle();
+                    showCustomizationSheet(focusChannelPicker);
+                });
+                row.addView(hideBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 0, 0, 4, 0));
+
+                /* Curated check indicator */
+                TextView checkPill = new TextView(act);
+                checkPill.setText(isAdded ? "✓" : "+");
+                checkPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+                checkPill.setTypeface(AndroidUtilities.bold());
+                checkPill.setGravity(Gravity.CENTER);
+                checkPill.setTextColor(isAdded ? nc.onAccentBlue : nc.segmentActiveText);
+                checkPill.setBackground(ColgramUiKit.makeRoundedBg(
+                        isAdded ? nc.accentBlue : nc.notNowBg, 999f, 0, 0f));
+                row.addView(checkPill, LayoutHelper.createLinear(28, 28, Gravity.CENTER_VERTICAL));
+
+                row.setOnClickListener(v -> {
+                    boolean nextAdded = !addedChannelIds.contains(ch.dialogId);
+                    if (nextAdded) {
+                        addedChannelIds.add(ch.dialogId);
+                        hiddenChannelIds.remove(ch.dialogId);
+                        ColgramNewsConfig.setChannelHidden(resolveSafeContext(), ch.dialogId, false);
+                    } else {
+                        addedChannelIds.remove(ch.dialogId);
+                    }
+                    ColgramNewsConfig.setChannelAdded(resolveSafeContext(), ch.dialogId, nextAdded);
+                    applyChannelFilterAndNotify();
+                    checkPill.setText(nextAdded ? "✓" : "+");
+                    checkPill.setTextColor(nextAdded ? nc.onAccentBlue : nc.segmentActiveText);
+                    checkPill.setBackground(ColgramUiKit.makeRoundedBg(
+                            nextAdded ? nc.accentBlue : nc.notNowBg, 999f, 0, 0f));
+                    row.setBackground(ColgramUiKit.makeRoundedBg(
+                            nextAdded ? nc.segmentActiveBg : nc.cardSurface, 12f,
+                            nextAdded ? nc.accentBlue : nc.glassStroke, 0.7f));
+                    secTitle.setText(ru
+                            ? ("Каналы для вкладки «Добавлены» (" + addedChannelIds.size() + "/" + channels.size() + ")")
+                            : ("Channels in \"Added\" (" + addedChannelIds.size() + "/" + channels.size() + ")"));
+                });
+
+                channelsListBox.addView(row, LayoutHelper.createLinear(
+                        LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 6));
+            }
+        };
+
+        selectAllBtn.setOnClickListener(v -> {
+            for (int i = 0; i < channels.size(); i++) {
+                long did = channels.get(i).dialogId;
+                if (!hiddenChannelIds.contains(did)) {
+                    addedChannelIds.add(did);
+                }
+            }
+            ColgramNewsConfig.setAddedChannels(resolveSafeContext(), addedChannelIds);
+            applyChannelFilterAndNotify();
+            populateChannelRows.run();
+        });
+        clearAllBtn.setOnClickListener(v -> {
+            addedChannelIds.clear();
+            ColgramNewsConfig.setAddedChannels(resolveSafeContext(), addedChannelIds);
+            applyChannelFilterAndNotify();
+            populateChannelRows.run();
+        });
+        populateChannelRows.run();
+
+        if (activeBottomSheet != null) {
+            try {
+                activeBottomSheet.dismiss();
+            } catch (Throwable ignored) {}
+        }
+        activeBottomSheet = ColgramUiKit.showCustomViewSheet(
+                act, resourceProvider, R.drawable.msg_customize,
+                ru ? "Настройка «Новостей»" : "Customize News",
+                ru ? "Выберите каналы, формат ленты и перевод" : "Choose channels, layout, and translation",
+                content,
+                ru ? "Готово" : "Done", sheet -> true,
+                ru ? "Обновить ленту" : "Refresh feed", sheet -> {
+                    refreshFromNetwork(true);
+                    return true;
+                },
+                null, false, false);
+    }
+
+    private View buildSheetToggleRow(Activity act, NewsColors nc, String title, String subtitle,
+                                     boolean initialChecked, Runnable onToggle) {
+        final boolean[] state = new boolean[]{initialChecked};
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        row.setBackground(ColgramUiKit.makeRoundedBg(nc.cardSurface, 12f, nc.glassStroke, 0.7f));
+
+        LinearLayout col = new LinearLayout(act);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(act);
+        t.setText(title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        t.setTypeface(AndroidUtilities.bold());
+        t.setTextColor(nc.titleText);
+        col.addView(t);
+
+        TextView s = new TextView(act);
+        s.setText(subtitle);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        s.setTextColor(nc.metaText);
+        col.addView(s, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+        row.addView(col, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 10, 0));
+
+        TextView pill = new TextView(act);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        pill.setTypeface(AndroidUtilities.bold());
+        pill.setPadding(dp(10), dp(5), dp(10), dp(5));
+        Runnable stylePill = () -> {
+            boolean on = state[0];
+            pill.setText(on ? (isRuLocale() ? "Вкл" : "On") : (isRuLocale() ? "Выкл" : "Off"));
+            pill.setTextColor(on ? nc.onAccentBlue : nc.metaText);
+            pill.setBackground(ColgramUiKit.makeRoundedBg(on ? nc.accentBlue : nc.notNowBg, 999f, 0, 0f));
+        };
+        stylePill.run();
+        row.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+
+        row.setOnClickListener(v -> {
+            state[0] = !state[0];
+            stylePill.run();
+            onToggle.run();
+        });
+        return row;
+    }
+
+    private TextView makeSheetPill(Activity act, NewsColors nc, String text, boolean active) {
+        TextView tv = new TextView(act);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+        tv.setTypeface(AndroidUtilities.bold());
+        tv.setGravity(Gravity.CENTER);
+        tv.setMaxLines(2);
+        tv.setMinHeight(dp(36));
+        tv.setPadding(dp(12), dp(7), dp(12), dp(7));
+        tv.setTextColor(active ? nc.onAccentBlue : nc.notNowText);
+        tv.setBackground(ColgramUiKit.makeRoundedBg(active ? nc.accentBlue : nc.notNowBg, 999f, 0, 0f));
+        return tv;
+    }
+
+    private void openNewsGuide() {
+        try {
+            ColgramGuideSheet.GuideSpec spec = ColgramGuideSheet.findGuide("news");
+            if (spec != null && "news".equals(spec.id)) {
+                ColgramGuideSheet.showGuide(this, "news");
+                return;
+            }
+        } catch (Throwable ignored) {}
+
+        Activity act = getParentActivity();
+        if (act == null || destroyed) {
+            return;
+        }
+        boolean ru = isRuLocale();
+        ColgramUiKit.showInfoSheet(
+                act, resourceProvider, R.drawable.msg_help,
+                ru ? "Новости Telegram Premium" : "Telegram Premium News",
+                ru ? "• «Для Вас» собирает свежие публикации всех подписанных каналов.\n"
+                        + "• «Добавлены» показывает только каналы, выбранные через кнопку фильтров слева.\n"
+                        + "• Кнопка со стрелками справа мгновенно переключает компактный дайджест и полный вид.\n"
+                        + "• Нажмите на пост для быстрого чтения, перевода, закладки или перехода прямо к сообщению в канале."
+                        : "• \"For You\" aggregates recent posts across your subscribed channels.\n"
+                        + "• \"Added\" displays only channels curated via the top-left sliders button.\n"
+                        + "• Top-right expand icon toggles between Compact Digest and Full Expanded cards.\n"
+                        + "• Tap any post to read, translate, bookmark, or jump directly to the channel message.",
+                ru ? "Понятно" : "Got it", null,
+                null, null,
+                false);
+    }
+
+    private void showPostViewerSheet(FeedPost post) {
+        Activity act = getParentActivity();
+        if (act == null || post == null || destroyed || isFinishing()) {
+            return;
+        }
+        final boolean ru = isRuLocale();
+        final NewsColors nc = resolveNewsColors();
+        final TLRPC.Chat chat = MessagesController.getInstance(currentAccount).getChat(post.chatId);
+
+        LinearLayout content = new LinearLayout(act);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        /* Channel header row (tap jumps directly to channel message) */
+        LinearLayout chHeader = new LinearLayout(act);
+        chHeader.setOrientation(LinearLayout.HORIZONTAL);
+        chHeader.setGravity(Gravity.CENTER_VERTICAL);
+        chHeader.setPadding(dp(2), dp(2), dp(2), dp(10));
+        chHeader.setOnClickListener(v -> {
+            if (activeBottomSheet != null) {
+                activeBottomSheet.dismiss();
+            }
+            openChannelPost(post);
+        });
+
+        BackupImageView av = new BackupImageView(act);
+        av.setRoundRadius(dp(18));
+        AvatarDrawable ad = new AvatarDrawable();
+        bindChannelAvatar(av, ad, chat, post.chatId, post.channelTitle);
+        chHeader.addView(av, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
+
+        LinearLayout titleCol = new LinearLayout(act);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView chTitle = new TextView(act);
+        chTitle.setText(post.channelTitle);
+        chTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
+        chTitle.setTypeface(AndroidUtilities.bold());
+        chTitle.setTextColor(nc.titleText);
+        chTitle.setMaxLines(1);
+        chTitle.setEllipsize(TextUtils.TruncateAt.END);
+        titleCol.addView(chTitle);
+
+        String relDate = ColgramNewsConfig.formatCompactRelativeDate(post.dateSec, System.currentTimeMillis() / 1000L, ru);
+        String metaLine = !TextUtils.isEmpty(post.channelUsername)
+                ? ("@" + post.channelUsername + " · " + relDate) : relDate;
+        if (post.views > 0) {
+            metaLine = metaLine.isEmpty() ? formatViews(post.views) : (metaLine + " · 👁 " + formatViews(post.views));
+        }
+        TextView chMeta = new TextView(act);
+        chMeta.setText(metaLine);
+        chMeta.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        chMeta.setTextColor(nc.metaText);
+        titleCol.addView(chMeta);
+        chHeader.addView(titleCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+        content.addView(chHeader, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        /* Media preview inside post viewer */
+        if (!post.mediaItems.isEmpty()) {
+            FrameLayout mediaWrap = new FrameLayout(act);
+            BackupImageView mediaIv = new BackupImageView(act);
+            mediaIv.setRoundRadius(dp(12));
+            GradientDrawable mediaPh = ColgramUiKit.makeRoundedBg(nc.thumbPlaceholder, 12f, 0, 0f);
+            MediaItem first = post.mediaItems.get(0);
+            bindMediaToImageView(mediaIv, first, "360_240", mediaPh);
+            mediaWrap.addView(mediaIv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 210));
+            if (first.isVideo) {
+                TextView durBadge = new TextView(act);
+                durBadge.setText("▶ " + (first.durationSec > 0 ? formatDuration(first.durationSec) : (ru ? "Видео" : "Video")));
+                durBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+                durBadge.setTypeface(AndroidUtilities.bold());
+                durBadge.setTextColor(Color.WHITE);
+                durBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+                durBadge.setBackground(ColgramUiKit.makeRoundedBg(0xAA000000, 999f, 0, 0f));
+                mediaWrap.addView(durBadge, LayoutHelper.createFrame(
+                        LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                        Gravity.LEFT | Gravity.BOTTOM, 10, 0, 0, 10));
+            }
+            if (post.mediaItems.size() > 1) {
+                TextView cntBadge = new TextView(act);
+                cntBadge.setText("1 / " + post.mediaItems.size());
+                cntBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+                cntBadge.setTypeface(AndroidUtilities.bold());
+                cntBadge.setTextColor(Color.WHITE);
+                cntBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+                cntBadge.setBackground(ColgramUiKit.makeRoundedBg(0xAA000000, 999f, 0, 0f));
+                mediaWrap.addView(cntBadge, LayoutHelper.createFrame(
+                        LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                        Gravity.RIGHT | Gravity.TOP, 0, 10, 10, 0));
+            }
+            mediaWrap.setOnClickListener(v -> {
+                if (activeBottomSheet != null) {
+                    activeBottomSheet.dismiss();
+                }
+                openChannelPost(post);
+            });
+            content.addView(mediaWrap, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        }
+
+        /* Full Post Body with 1-tap live translation toggle */
+        final TextView bodyView = new TextView(act);
+        bodyView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
+        bodyView.setLineSpacing(dp(3f), 1f);
+        bodyView.setTextColor(nc.titleText);
+        bodyView.setLinkTextColor(nc.accentBlue);
+        bodyView.setTextIsSelectable(true);
+        final boolean[] showingTranslated = new boolean[]{
+                autoTranslateEnabled && translatedByStableId.containsKey(post.stableId)
+        };
+        Runnable bindViewerBody = () -> {
+            CharSequence src = showingTranslated[0] && translatedByStableId.containsKey(post.stableId)
+                    ? translatedByStableId.get(post.stableId)
+                    : post.formattedText;
+            if (TextUtils.isEmpty(src) && post.attachment != null) {
+                src = post.attachment.title + (TextUtils.isEmpty(post.attachment.subtitle) ? "" : ("\n" + post.attachment.subtitle));
+            }
+            if (!TextUtils.isEmpty(src)) {
+                bodyView.setVisibility(View.VISIBLE);
+                bodyView.setText(Emoji.replaceEmoji(src, bodyView.getPaint().getFontMetricsInt(), false));
+            } else {
+                bodyView.setVisibility(View.GONE);
+            }
+        };
+        bindViewerBody.run();
+        content.addView(bodyView, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 2, 0, 2, 12));
+
+        /* Action Pills Grid (2 crisp rows: Translate / Save / Share / Copy + Added / Hide) */
+        LinearLayout actRow1 = new LinearLayout(act);
+        actRow1.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView translatePill = makeSheetPill(act, nc,
+                showingTranslated[0] ? (ru ? "Оригинал" : "Original") : (ru ? "Перевести" : "Translate"),
+                showingTranslated[0]);
+        translatePill.setOnClickListener(v -> {
+            if (showingTranslated[0]) {
+                showingTranslated[0] = false;
+                translatePill.setText(ru ? "Перевести" : "Translate");
+                bindViewerBody.run();
+            } else if (translatedByStableId.containsKey(post.stableId)) {
+                showingTranslated[0] = true;
+                translatePill.setText(ru ? "Оригинал" : "Original");
+                bindViewerBody.run();
+            } else {
+                translatePill.setText(ru ? "Перевод…" : "Translating…");
+                translateSinglePost(post, () -> {
+                    if (translatedByStableId.containsKey(post.stableId)) {
+                        showingTranslated[0] = true;
+                        translatePill.setText(ru ? "Оригинал" : "Original");
+                        bindViewerBody.run();
+                    } else {
+                        translatePill.setText(ru ? "Перевести" : "Translate");
+                    }
+                });
+            }
+        });
+
+        final String bKey = ColgramNewsConfig.makePostBookmarkKey(post.dialogId, post.msgId);
+        final boolean[] isSaved = new boolean[]{bookmarkedKeys.contains(bKey)};
+        final TextView savePill = makeSheetPill(act, nc,
+                isSaved[0] ? (ru ? "В закладках ✓" : "Saved ✓") : (ru ? "Сохранить" : "Save"),
+                isSaved[0]);
+        savePill.setOnClickListener(v -> {
+            toggleBookmark(post);
+            isSaved[0] = bookmarkedKeys.contains(bKey);
+            savePill.setText(isSaved[0] ? (ru ? "В закладках ✓" : "Saved ✓") : (ru ? "Сохранить" : "Save"));
+            savePill.setTextColor(isSaved[0] ? nc.onAccentBlue : nc.notNowText);
+            savePill.setBackground(ColgramUiKit.makeRoundedBg(isSaved[0] ? nc.accentBlue : nc.notNowBg, 999f, 0, 0f));
+        });
+
+        TextView copyPill = makeSheetPill(act, nc, ru ? "Копировать" : "Copy", false);
+        copyPill.setOnClickListener(v -> copyPostText(post));
+
+        if (!TextUtils.isEmpty(post.plainText)) {
+            actRow1.addView(translatePill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
+        }
+        actRow1.addView(savePill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
+        actRow1.addView(copyPill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+        content.addView(actRow1, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        LinearLayout actRow2 = new LinearLayout(act);
+        actRow2.setOrientation(LinearLayout.HORIZONTAL);
+        TextView sharePill = makeSheetPill(act, nc, ru ? "Поделиться" : "Share", false);
+        sharePill.setOnClickListener(v -> shareOrCopyPostLink(post));
+
+        final boolean inAdded = addedChannelIds.contains(post.dialogId);
+        TextView addChPill = makeSheetPill(act, nc,
+                inAdded ? (ru ? "В «Добавлены» ✓" : "In Added ✓") : (ru ? "+ Добавлены" : "+ Added"),
+                inAdded);
+        addChPill.setOnClickListener(v -> {
+            toggleAddedChannel(post.dialogId, post.channelTitle);
+            if (activeBottomSheet != null) {
+                activeBottomSheet.dismiss();
+            }
+        });
+
+        TextView hideChPill = makeSheetPill(act, nc, ru ? "Скрыть канал" : "Hide channel", false);
+        hideChPill.setOnClickListener(v -> {
+            hideChannelFromFeed(post.dialogId, post.channelTitle);
+            if (activeBottomSheet != null) {
+                activeBottomSheet.dismiss();
+            }
+        });
+
+        actRow2.addView(sharePill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
+        actRow2.addView(addChPill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
+        actRow2.addView(hideChPill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+        content.addView(actRow2, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 4));
+
+        if (activeBottomSheet != null) {
+            try {
+                activeBottomSheet.dismiss();
+            } catch (Throwable ignored) {}
+        }
+        activeBottomSheet = ColgramUiKit.showCustomViewSheet(
+                act, resourceProvider, R.drawable.msg_channel,
+                ru ? "Публикация" : "Post",
+                post.channelTitle,
+                content,
+                ru ? "Открыть в канале" : "Open in channel", sheet -> {
+                    openChannelPost(post);
+                    return true;
+                },
+                null, null,
+                ru ? "Закрыть" : "Close",
+                false, false);
+    }
+
+    private void showPostQuickActionsSheet(FeedPost post) {
+        Activity act = getParentActivity();
+        if (act == null || post == null || destroyed || isFinishing()) {
+            return;
+        }
+        final boolean ru = isRuLocale();
+        final boolean saved = bookmarkedKeys.contains(ColgramNewsConfig.makePostBookmarkKey(post.dialogId, post.msgId));
+        final boolean inAdded = addedChannelIds.contains(post.dialogId);
+
+        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
+        items.add(ColgramUiKit.ChoiceItem.of(ru ? "Открыть в канале" : "Open in channel", null, R.drawable.msg_openin));
+        items.add(ColgramUiKit.ChoiceItem.of(ru ? "Перевести публикацию" : "Translate post", null, R.drawable.msg_translate));
+        items.add(ColgramUiKit.ChoiceItem.of(ru ? "Копировать текст" : "Copy text", null, R.drawable.msg_copy));
+        items.add(ColgramUiKit.ChoiceItem.of(ru ? "Поделиться ссылкой" : "Share link", null, R.drawable.msg_forward));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                saved ? (ru ? "Убрать из закладок" : "Remove bookmark") : (ru ? "Сохранить в закладки" : "Save bookmark"),
+                null, saved ? R.drawable.msg_unfave : R.drawable.msg_fave));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                inAdded ? (ru ? "Убрать канал из «Добавлены»" : "Remove from Added") : (ru ? "Добавить канал в «Добавлены»" : "Add channel to Added"),
+                null, R.drawable.msg_channel));
+        items.add(ColgramUiKit.ChoiceItem.destructive(
+                ru ? "Скрыть канал из «Новостей»" : "Hide channel from News", null, R.drawable.msg_mute));
+
+        activeBottomSheet = ColgramUiKit.showChoiceSheet(
+                act, resourceProvider, R.drawable.msg_channel,
+                post.channelTitle,
+                ru ? "Действия с публикацией" : "Post actions",
+                items, index -> {
+                    if (index == 0) {
+                        openChannelPost(post);
+                    } else if (index == 1) {
+                        translateSinglePost(post, () -> showPostViewerSheet(post));
+                    } else if (index == 2) {
+                        copyPostText(post);
+                    } else if (index == 3) {
+                        shareOrCopyPostLink(post);
+                    } else if (index == 4) {
+                        toggleBookmark(post);
+                    } else if (index == 5) {
+                        toggleAddedChannel(post.dialogId, post.channelTitle);
+                    } else if (index == 6) {
+                        hideChannelFromFeed(post.dialogId, post.channelTitle);
+                    }
+                });
+    }
+
+    /* =========================================================================
+       Shared Formatting & Media Binding Utilities (Zero per-bind alloc)
+       ========================================================================= */
 
     private static String formatViews(int views) {
         if (views <= 0) {
@@ -1628,6 +3491,22 @@ public class ColgramNewsFeedActivity extends BaseFragment
         return String.format(Locale.US, "%d:%02d", m, s);
     }
 
+    private static void bindChannelAvatar(BackupImageView avatarView, AvatarDrawable avatarDrawable,
+                                          @Nullable TLRPC.Chat chat, long chatId, String channelTitle) {
+        if (chat != null) {
+            avatarDrawable.setInfo(chat);
+            ImageLocation loc = ImageLocation.getForChat(chat, ImageLocation.TYPE_SMALL);
+            if (loc != null) {
+                avatarView.setImage(loc, "50_50", avatarDrawable, chat);
+            } else {
+                avatarView.setForUserOrChat(chat, avatarDrawable);
+            }
+        } else {
+            avatarDrawable.setInfo(chatId, channelTitle, null);
+            avatarView.setImageDrawable(avatarDrawable);
+        }
+    }
+
     private static BitmapDrawable decodeStrippedThumb(TLRPC.PhotoSize strippedSize) {
         if (strippedSize == null || strippedSize.bytes == null || strippedSize.bytes.length == 0) {
             return null;
@@ -1641,28 +3520,136 @@ public class ColgramNewsFeedActivity extends BaseFragment
         return null;
     }
 
-    private static void bindMediaToImageView(BackupImageView iv, MediaItem item, String filter, int placeholderColor) {
+    private static void bindMediaToImageView(BackupImageView iv, MediaItem item, String filter, Drawable fallbackBg) {
         if (iv == null || item == null) {
             return;
         }
         Drawable thumb = decodeStrippedThumb(item.strippedSize);
         if (thumb == null) {
-            GradientDrawable fallback = new GradientDrawable();
-            fallback.setColor(placeholderColor);
-            fallback.setCornerRadius(dp(10));
-            thumb = fallback;
+            thumb = fallbackBg;
         }
+        Object owner = item.parentObject != null ? item.parentObject : item.parentMessage;
         if (item.photo != null && item.fullSize != null) {
             ImageLocation loc = ImageLocation.getForPhoto(item.fullSize, item.photo);
-            iv.setImage(loc, filter, thumb, item.parentMessage);
+            iv.setImage(loc, filter, thumb, owner);
         } else if (item.document != null && item.docThumb != null) {
             ImageLocation loc = ImageLocation.getForDocument(item.docThumb, item.document);
-            iv.setImage(loc, filter, thumb, item.parentMessage);
+            iv.setImage(loc, filter, thumb, owner);
         } else if (item.document != null) {
             ImageLocation loc = ImageLocation.getForDocument(item.document);
-            iv.setImage(loc, filter, thumb, item.parentMessage);
+            iv.setImage(loc, filter, thumb, owner);
         } else {
             iv.setImageDrawable(thumb);
+        }
+    }
+
+    /* =========================================================================
+       Custom Pixel-Exact Vector Canvas Icons (Top-Left Sliders & Top-Right Expand)
+       ========================================================================= */
+
+    private static final class SlidersIconView extends View {
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        SlidersIconView(Context context) {
+            super(context);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setColor(Color.WHITE);
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(Color.WHITE);
+        }
+
+        void setTintColor(int color) {
+            strokePaint.setColor(color);
+            fillPaint.setColor(color);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float sw = Math.max(dp(1.65f), w * 0.08f);
+            strokePaint.setStrokeWidth(sw);
+            float padX = w * 0.12f;
+            float r = w * 0.11f;
+            float[] ys = new float[]{h * 0.24f, h * 0.50f, h * 0.76f};
+            float[] ks = new float[]{w * 0.34f, w * 0.68f, w * 0.44f};
+            for (int i = 0; i < 3; i++) {
+                float y = ys[i];
+                float kx = ks[i];
+                if (kx - r > padX) {
+                    canvas.drawLine(padX, y, kx - r, y, strokePaint);
+                }
+                if (w - padX > kx + r) {
+                    canvas.drawLine(kx + r, y, w - padX, y, strokePaint);
+                }
+                canvas.drawCircle(kx, y, r, strokePaint);
+            }
+        }
+    }
+
+    private static final class ExpandToggleIconView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF boxRect = new RectF();
+        private boolean expandedMode;
+
+        ExpandToggleIconView(Context context) {
+            super(context);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setColor(Color.WHITE);
+        }
+
+        void setTintColor(int color) {
+            paint.setColor(color);
+            invalidate();
+        }
+
+        void setExpandedMode(boolean expanded) {
+            if (this.expandedMode != expanded) {
+                this.expandedMode = expanded;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float sw = Math.max(dp(1.65f), w * 0.08f);
+            paint.setStrokeWidth(sw);
+            float pad = w * 0.14f;
+            boxRect.set(pad, pad, w - pad, h - pad);
+            canvas.drawRoundRect(boxRect, w * 0.18f, w * 0.18f, paint);
+
+            float in1 = w * 0.33f;
+            float in2 = w * 0.67f;
+            float head = w * 0.16f;
+            canvas.drawLine(in1, in2, in2, in1, paint);
+            if (!expandedMode) {
+                // Outward diagonal arrows (Compact -> tap to Expand)
+                canvas.drawLine(in2 - head, in1, in2, in1, paint);
+                canvas.drawLine(in2, in1, in2, in1 + head, paint);
+                canvas.drawLine(in1, in2 - head, in1, in2, paint);
+                canvas.drawLine(in1, in2, in1 + head, in2, paint);
+            } else {
+                // Inward diagonal arrows (Expanded -> tap to Collapse)
+                float mid = w * 0.50f;
+                float off = w * 0.04f;
+                canvas.drawLine(mid + off, mid - off, mid + off + head * 0.85f, mid - off, paint);
+                canvas.drawLine(mid + off, mid - off, mid + off, mid - off - head * 0.85f, paint);
+                canvas.drawLine(mid - off, mid + off, mid - off - head * 0.85f, mid + off, paint);
+                canvas.drawLine(mid - off, mid + off, mid - off, mid + off + head * 0.85f, paint);
+            }
         }
     }
 
@@ -1710,14 +3697,14 @@ public class ColgramNewsFeedActivity extends BaseFragment
         @Override
         public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
             ChannelChipView chip = (ChannelChipView) holder.itemView;
-            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
+            NewsColors nc = resolveNewsColors();
             if (position == 0) {
-                chip.bindAll(isRuLocale() ? "Все" : "All", selectedChannelDialogId == 0L, pal);
+                chip.bindAll(isRuLocale() ? "Все" : "All", selectedChannelDialogId == 0L, nc);
                 return;
             }
             ChannelInfo ch = channels.get(position - 1);
             TLRPC.Chat chat = MessagesController.getInstance(currentAccount).getChat(ch.chatId);
-            chip.bindChannel(ch, chat, selectedChannelDialogId == ch.dialogId, pal);
+            chip.bindChannel(ch, chat, selectedChannelDialogId == ch.dialogId, nc);
         }
     }
 
@@ -1752,44 +3739,37 @@ public class ColgramNewsFeedActivity extends BaseFragment
                     LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
         }
 
-        void bindAll(String label, boolean active, ColgramAeroStyler.Palette pal) {
+        void bindAll(String label, boolean active, NewsColors nc) {
             avatarView.setVisibility(View.GONE);
             allIconView.setVisibility(View.VISIBLE);
-            styleChip(label, active, pal);
-            int iconInk = active ? ColgramThemePolicy.contrastInkOn(pal.accentPrimary) : pal.accentPrimary;
+            styleChip(label, active, nc);
+            int iconInk = active ? nc.onAccentBlue : nc.accentBlue;
             allIconView.setColorFilter(new PorterDuffColorFilter(iconInk, PorterDuff.Mode.SRC_IN));
         }
 
-        void bindChannel(ChannelInfo ch, TLRPC.Chat chat, boolean active, ColgramAeroStyler.Palette pal) {
+        void bindChannel(ChannelInfo ch, TLRPC.Chat chat, boolean active, NewsColors nc) {
             allIconView.setVisibility(View.GONE);
             avatarView.setVisibility(View.VISIBLE);
-            if (chat != null) {
-                avatarDrawable.setInfo(chat);
-                avatarView.setForUserOrChat(chat, avatarDrawable);
-            } else {
-                avatarDrawable.setInfo(ch.chatId, ch.title, null);
-                avatarView.setImageDrawable(avatarDrawable);
-            }
-            styleChip(ch.title, active, pal);
+            bindChannelAvatar(avatarView, avatarDrawable, chat, ch.chatId, ch.title);
+            styleChip(ch.title, active, nc);
         }
 
-        private void styleChip(String label, boolean active, ColgramAeroStyler.Palette pal) {
+        private void styleChip(String label, boolean active, NewsColors nc) {
             labelView.setText(label);
             if (active) {
-                pillBg.setColor(pal.accentPrimary);
+                pillBg.setColor(nc.accentBlue);
                 pillBg.setStroke(0, 0);
-                labelView.setTextColor(ColgramThemePolicy.contrastInkOn(pal.accentPrimary));
+                labelView.setTextColor(nc.onAccentBlue);
             } else {
-                int bg = Theme.getColor(Theme.key_windowBackgroundGray, resourceProvider);
-                pillBg.setColor(bg);
-                pillBg.setStroke(Math.max(1, dp(0.7f)), pal.borderSubtle);
-                labelView.setTextColor(pal.textPrimary);
+                pillBg.setColor(nc.glassFill);
+                pillBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
+                labelView.setTextColor(nc.titleText);
             }
         }
     }
 
     /* =========================================================================
-       Telegram-Native Channel Feed Adapter & Pooled Post Card
+       Unified Adapter: Compact Telegram Premium Rows, Translate Banner, Expanded Cards
        ========================================================================= */
 
     private final class FeedAdapter extends RecyclerListView.SelectionAdapter {
@@ -1801,72 +3781,521 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         @Override
         public int getItemCount() {
-            return visiblePosts.isEmpty() ? 1 : visiblePosts.size();
+            if (visiblePosts.isEmpty()) {
+                return 1;
+            }
+            int count = visiblePosts.size();
+            if (bannerRowIndex >= 0) {
+                count++;
+            }
+            if (loadingOlderPage) {
+                count++;
+            }
+            return count;
         }
 
         @Override
         public int getItemViewType(int position) {
-            return visiblePosts.isEmpty() ? 1 : 0;
+            if (visiblePosts.isEmpty()) {
+                return VIEW_TYPE_EMPTY;
+            }
+            if (bannerRowIndex >= 0 && position == bannerRowIndex) {
+                return VIEW_TYPE_TRANSLATE_BANNER;
+            }
+            if (loadingOlderPage && position == getItemCount() - 1) {
+                return VIEW_TYPE_SYNC_FOOTER;
+            }
+            return compactMode ? VIEW_TYPE_COMPACT_POST : VIEW_TYPE_EXPANDED_POST;
+        }
+
+        @Nullable
+        FeedPost getPostAtAdapterPosition(int position) {
+            if (visiblePosts.isEmpty() || position < 0) {
+                return null;
+            }
+            if (bannerRowIndex >= 0 && position == bannerRowIndex) {
+                return null;
+            }
+            if (loadingOlderPage && position == getItemCount() - 1) {
+                return null;
+            }
+            int idx = (bannerRowIndex >= 0 && position > bannerRowIndex) ? (position - 1) : position;
+            return (idx >= 0 && idx < visiblePosts.size()) ? visiblePosts.get(idx) : null;
+        }
+
+        int findAdapterPositionForPost(long stableId) {
+            for (int i = 0; i < visiblePosts.size(); i++) {
+                if (visiblePosts.get(i).stableId == stableId) {
+                    return (bannerRowIndex >= 0 && i >= bannerRowIndex) ? (i + 1) : i;
+                }
+            }
+            return -1;
         }
 
         @Override
         public long getItemId(int position) {
-            if (visiblePosts.isEmpty()) {
+            int type = getItemViewType(position);
+            if (type == VIEW_TYPE_EMPTY) {
                 return -1L;
             }
-            return visiblePosts.get(position).stableId;
+            if (type == VIEW_TYPE_TRANSLATE_BANNER) {
+                return -2L;
+            }
+            if (type == VIEW_TYPE_SYNC_FOOTER) {
+                return -3L;
+            }
+            FeedPost post = getPostAtAdapterPosition(position);
+            return post != null ? post.stableId : position;
         }
 
         @Override
         public boolean isEnabled(RecyclerView.ViewHolder holder) {
-            return holder.getItemViewType() == 0 || !channels.isEmpty();
+            int type = holder.getItemViewType();
+            if (type == VIEW_TYPE_COMPACT_POST || type == VIEW_TYPE_EXPANDED_POST) {
+                return true;
+            }
+            if (type == VIEW_TYPE_EMPTY) {
+                return true;
+            }
+            return false;
         }
 
         @NonNull
         @Override
         public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            if (viewType == 1) {
+            if (viewType == VIEW_TYPE_EMPTY) {
                 EmptyStateCard card = new EmptyStateCard(mContext);
                 card.setLayoutParams(new RecyclerView.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 return new RecyclerListView.Holder(card);
             }
-            FeedPostCard card = new FeedPostCard(mContext);
-            card.setLayoutParams(new RecyclerView.LayoutParams(
+            if (viewType == VIEW_TYPE_TRANSLATE_BANNER) {
+                TranslatePromptBannerRow banner = new TranslatePromptBannerRow(mContext);
+                banner.setLayoutParams(new RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                return new RecyclerListView.Holder(banner);
+            }
+            if (viewType == VIEW_TYPE_SYNC_FOOTER) {
+                SyncFooterRow footer = new SyncFooterRow(mContext);
+                footer.setLayoutParams(new RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                return new RecyclerListView.Holder(footer);
+            }
+            if (viewType == VIEW_TYPE_EXPANDED_POST) {
+                FeedPostCard card = new FeedPostCard(mContext);
+                card.setLayoutParams(new RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                return new RecyclerListView.Holder(card);
+            }
+            CompactPostRow row = new CompactPostRow(mContext);
+            row.setLayoutParams(new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            return new RecyclerListView.Holder(card);
+            return new RecyclerListView.Holder(row);
         }
 
         @Override
         public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
-            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
-            if (holder.getItemViewType() == 1) {
+            int type = holder.getItemViewType();
+            NewsColors nc = resolveNewsColors();
+            if (type == VIEW_TYPE_TRANSLATE_BANNER) {
+                ((TranslatePromptBannerRow) holder.itemView).bind(nc);
+                return;
+            }
+            if (type == VIEW_TYPE_SYNC_FOOTER) {
+                ((SyncFooterRow) holder.itemView).bind(nc);
+                return;
+            }
+            if (type == VIEW_TYPE_EMPTY) {
                 EmptyStateCard empty = (EmptyStateCard) holder.itemView;
                 boolean ru = isRuLocale();
+                int connState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
+                boolean online = ColgramNewsConfig.isConnectionReadyForSync(connState);
                 String title;
                 String sub;
-                if (channels.isEmpty()) {
-                    title = ru ? "Нет подписанных каналов" : "No subscribed channels";
-                    sub = ru ? "Подпишитесь на каналы Telegram — их публикации появятся здесь в единой ленте."
-                            : "Subscribe to Telegram channels to read their updates here in one unified feed.";
+                String cta;
+                if (showBookmarksOnly) {
+                    title = ru ? "Закладок пока нет" : "No bookmarks yet";
+                    sub = ru ? "Нажмите на любую публикацию и выберите «Сохранить», чтобы вернуться к ней позже."
+                            : "Tap any post and choose Save to keep it here.";
+                    cta = ru ? "Вернуться к ленте" : "Back to feed";
                 } else if (!TextUtils.isEmpty(searchQuery)) {
                     title = ru ? "Ничего не найдено" : "No matching posts";
                     sub = ru ? ("По запросу «" + searchQuery + "» публикаций нет.")
                             : ("No posts matched \"" + searchQuery + "\".");
+                    cta = ru ? "Сбросить поиск" : "Clear search";
+                } else if (activeTab == ColgramNewsConfig.TAB_ADDED && addedChannelIds.isEmpty() && !channels.isEmpty()) {
+                    title = ru ? "Выберите каналы для «Добавлены»" : "Choose channels for \"Added\"";
+                    sub = ru ? "Отметьте любимые каналы, чтобы читать их отдельно от общей ленты «Для Вас»."
+                            : "Pick your favorite channels to read them separately from \"For You\".";
+                    cta = ru ? "Выбрать каналы" : "Pick channels";
+                } else if (channels.isEmpty() && !initialCacheCompleted) {
+                    title = ru ? "Загрузка ленты…" : "Loading news feed…";
+                    sub = ru ? "Собираем свежие публикации ваших каналов."
+                            : "Loading recent posts from your channels.";
+                    cta = "";
+                } else if (channels.isEmpty()) {
+                    title = ru ? "Нет подписанных каналов" : "No subscribed channels";
+                    sub = ru ? "Подпишитесь на каналы Telegram — их публикации появятся здесь в единой ленте."
+                            : "Subscribe to Telegram channels to read their updates here in one unified feed.";
+                    cta = ru ? "Проверить снова" : "Check again";
+                } else if (refreshingNetwork) {
+                    title = ru ? "Загрузка публикаций…" : "Loading posts…";
+                    sub = ru ? "Получаем свежие записи из ваших каналов."
+                            : "Fetching fresh posts from your subscribed channels.";
+                    cta = "";
+                } else if (!online) {
+                    title = ru ? "Нет подключения к сети" : "No network connection";
+                    sub = ru ? "Лента обновится автоматически, как только соединение восстановится."
+                            : "Your feed will refresh automatically once connected.";
+                    cta = ru ? "Повторить" : "Retry";
                 } else {
                     title = ru ? "Посты пока не загружены" : "No cached channel posts yet";
-                    sub = ru ? "Нажмите здесь или потяните вниз, чтобы загрузить свежие публикации каналов."
-                            : "Tap here or pull down to fetch recent channel updates.";
+                    sub = ru ? "Нажмите кнопку ниже или потяните вниз, чтобы загрузить свежие публикации."
+                            : "Tap below or pull down to fetch recent channel updates.";
+                    cta = ru ? "Загрузить новости" : "Load news";
                 }
-                empty.bind(title, sub, pal);
+                empty.bind(title, sub, cta, nc);
                 return;
             }
-            FeedPost post = visiblePosts.get(position);
-            FeedPostCard card = (FeedPostCard) holder.itemView;
+
+            FeedPost post = getPostAtAdapterPosition(position);
+            if (post == null) {
+                return;
+            }
             TLRPC.Chat chat = MessagesController.getInstance(currentAccount).getChat(post.chatId);
-            card.bind(post, chat, pal, expandedPostIds.contains(post.stableId));
+            if (type == VIEW_TYPE_EXPANDED_POST) {
+                ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
+                ((FeedPostCard) holder.itemView).bind(post, chat, pal, expandedPostIds.contains(post.stableId));
+            } else {
+                boolean showDivider = position < getItemCount() - 1;
+                ((CompactPostRow) holder.itemView).bind(post, chat, nc, showDivider);
+            }
         }
     }
+
+    /* =========================================================================
+       1-to-1 Telegram Premium Compact Digest Post Row (Zero per-bind alloc)
+       ========================================================================= */
+
+    private final class CompactPostRow extends FrameLayout {
+        private final LinearLayout rowContent;
+        private final LinearLayout leftCol;
+        private final LinearLayout headerLine;
+        private final BackupImageView avatarView;
+        private final AvatarDrawable avatarDrawable = new AvatarDrawable();
+        private final TextView channelTitleTv;
+        private final TextView timeTv;
+        private final TextView bodyPreviewTv;
+
+        private final FrameLayout rightThumbWrap;
+        private final BackupImageView rightThumbView;
+        private final GradientDrawable thumbPlaceholderBg = new GradientDrawable();
+        private final TextView videoDurationBadge;
+        private final GradientDrawable videoBadgeBg = new GradientDrawable();
+        private final TextView albumCountBadge;
+        private final GradientDrawable albumBadgeBg = new GradientDrawable();
+        private final View bottomDivider;
+
+        private FeedPost boundPost;
+
+        CompactPostRow(Context context) {
+            super(context);
+            setForeground(Theme.getSelectorDrawable(false));
+
+            rowContent = new LinearLayout(context);
+            rowContent.setOrientation(LinearLayout.HORIZONTAL);
+            rowContent.setGravity(Gravity.TOP);
+            rowContent.setPadding(dp(16), dp(11), dp(16), dp(12));
+            addView(rowContent, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            /* Left text column: Header (20dp avatar + bold title + inline relative date) + 3-line body */
+            leftCol = new LinearLayout(context);
+            leftCol.setOrientation(LinearLayout.VERTICAL);
+            rowContent.addView(leftCol, LayoutHelper.createLinear(
+                    0, LayoutHelper.WRAP_CONTENT, 1f));
+
+            headerLine = new LinearLayout(context);
+            headerLine.setOrientation(LinearLayout.HORIZONTAL);
+            headerLine.setGravity(Gravity.CENTER_VERTICAL);
+            headerLine.setOnClickListener(v -> openChannelPost(boundPost));
+            leftCol.addView(headerLine, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            avatarView = new BackupImageView(context);
+            avatarView.setRoundRadius(dp(10));
+            headerLine.addView(avatarView, LayoutHelper.createLinear(
+                    20, 20, Gravity.CENTER_VERTICAL, 0, 0, 7, 0));
+
+            channelTitleTv = new TextView(context);
+            channelTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            channelTitleTv.setTypeface(AndroidUtilities.bold());
+            channelTitleTv.setSingleLine(true);
+            channelTitleTv.setMaxLines(1);
+            channelTitleTv.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            titleLp.weight = 0f;
+            headerLine.addView(channelTitleTv, titleLp);
+
+            timeTv = new TextView(context);
+            timeTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+            timeTv.setSingleLine(true);
+            timeTv.setMaxLines(1);
+            headerLine.addView(timeTv, LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                    Gravity.CENTER_VERTICAL, 6, 0, 0, 0));
+
+            bodyPreviewTv = new TextView(context);
+            bodyPreviewTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
+            bodyPreviewTv.setLineSpacing(dp(2.2f), 1f);
+            bodyPreviewTv.setMaxLines(3);
+            bodyPreviewTv.setEllipsize(TextUtils.TruncateAt.END);
+            leftCol.addView(bodyPreviewTv, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 4, 0, 0));
+
+            /* Right 76dp x 76dp rounded-square (12dp radius) media thumbnail */
+            rightThumbWrap = new FrameLayout(context);
+            rightThumbWrap.setVisibility(View.GONE);
+            rightThumbView = new BackupImageView(context);
+            rightThumbView.setRoundRadius(dp(12));
+            thumbPlaceholderBg.setCornerRadius(dp(12));
+            rightThumbWrap.addView(rightThumbView, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+
+            videoDurationBadge = new TextView(context);
+            videoDurationBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
+            videoDurationBadge.setTypeface(AndroidUtilities.bold());
+            videoDurationBadge.setTextColor(Color.WHITE);
+            videoDurationBadge.setPadding(dp(5), dp(1.5f), dp(5), dp(1.5f));
+            videoBadgeBg.setCornerRadius(dp(6));
+            videoBadgeBg.setColor(0xB8000000);
+            videoDurationBadge.setBackground(videoBadgeBg);
+            videoDurationBadge.setVisibility(View.GONE);
+            rightThumbWrap.addView(videoDurationBadge, LayoutHelper.createFrame(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                    Gravity.LEFT | Gravity.BOTTOM, 4, 0, 0, 4));
+
+            albumCountBadge = new TextView(context);
+            albumCountBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
+            albumCountBadge.setTypeface(AndroidUtilities.bold());
+            albumCountBadge.setTextColor(Color.WHITE);
+            albumCountBadge.setPadding(dp(5), dp(1.5f), dp(5), dp(1.5f));
+            albumBadgeBg.setCornerRadius(dp(6));
+            albumBadgeBg.setColor(0xB8000000);
+            albumCountBadge.setBackground(albumBadgeBg);
+            albumCountBadge.setVisibility(View.GONE);
+            rightThumbWrap.addView(albumCountBadge, LayoutHelper.createFrame(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                    Gravity.RIGHT | Gravity.TOP, 0, 4, 4, 0));
+
+            rowContent.addView(rightThumbWrap, LayoutHelper.createLinear(
+                    76, 76, Gravity.TOP, 12, 2, 0, 0));
+
+            bottomDivider = new View(context);
+            addView(bottomDivider, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, 1, Gravity.BOTTOM));
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            /* Constrain channelTitleTv maxWidth dynamically so inline relative timestamp
+               ALWAYS remains visible right beside long ellipsized channel titles! */
+            int totalW = MeasureSpec.getSize(widthMeasureSpec);
+            if (totalW > 0) {
+                boolean hasThumb = rightThumbWrap.getVisibility() == View.VISIBLE;
+                int reserved = dp(32) + dp(27) + dp(72) + (hasThumb ? dp(88) : 0);
+                int maxTitleW = Math.max(dp(96), totalW - reserved);
+                channelTitleTv.setMaxWidth(maxTitleW);
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+
+        void bind(FeedPost post, @Nullable TLRPC.Chat chat, NewsColors nc, boolean showDivider) {
+            boundPost = post;
+            boolean ru = isRuLocale();
+
+            bindChannelAvatar(avatarView, avatarDrawable, chat, post.chatId, post.channelTitle);
+
+            CharSequence chTitleSeq = Emoji.replaceEmoji(
+                    post.channelTitle, channelTitleTv.getPaint().getFontMetricsInt(), false);
+            channelTitleTv.setText(chTitleSeq);
+            channelTitleTv.setTextColor(nc.titleText);
+
+            String relDate = ColgramNewsConfig.formatCompactRelativeDate(
+                    post.dateSec, System.currentTimeMillis() / 1000L, ru);
+            timeTv.setText(relDate);
+            timeTv.setTextColor(nc.metaText);
+
+            /* Preview text (translated if auto-translate succeeded, else original compact preview) */
+            CharSequence translated = autoTranslateEnabled ? translatedByStableId.get(post.stableId) : null;
+            String previewStr;
+            if (translated != null && translated.length() > 0) {
+                previewStr = ColgramNewsConfig.buildCompactPreviewText(translated.toString());
+            } else if (!TextUtils.isEmpty(post.compactPreview)) {
+                previewStr = post.compactPreview;
+            } else if (post.attachment != null && !TextUtils.isEmpty(post.attachment.title)) {
+                previewStr = post.attachment.title;
+            } else if (!post.mediaItems.isEmpty()) {
+                MediaItem first = post.mediaItems.get(0);
+                previewStr = first.isVideo
+                        ? (ru ? "Видео" : "Video")
+                        : (post.mediaItems.size() > 1
+                        ? (ru ? ("Альбом (" + post.mediaItems.size() + ")") : ("Album (" + post.mediaItems.size() + ")"))
+                        : (ru ? "Фото" : "Photo"));
+            } else {
+                previewStr = "";
+            }
+            if (!TextUtils.isEmpty(previewStr)) {
+                bodyPreviewTv.setVisibility(View.VISIBLE);
+                bodyPreviewTv.setTextColor(nc.bodyText);
+                bodyPreviewTv.setText(Emoji.replaceEmoji(
+                        previewStr, bodyPreviewTv.getPaint().getFontMetricsInt(), false));
+            } else {
+                bodyPreviewTv.setVisibility(View.GONE);
+            }
+
+            /* Right 76dp x 76dp rounded-square media thumbnail */
+            int mediaCount = post.mediaItems.size();
+            if (mediaCount > 0) {
+                rightThumbWrap.setVisibility(View.VISIBLE);
+                thumbPlaceholderBg.setColor(nc.thumbPlaceholder);
+                MediaItem first = post.mediaItems.get(0);
+                bindMediaToImageView(rightThumbView, first, "120_120", thumbPlaceholderBg);
+                if (first.isVideo) {
+                    videoDurationBadge.setVisibility(View.VISIBLE);
+                    videoDurationBadge.setText(first.durationSec > 0
+                            ? formatDuration(first.durationSec) : "▶");
+                } else {
+                    videoDurationBadge.setVisibility(View.GONE);
+                }
+                if (mediaCount > 1) {
+                    albumCountBadge.setVisibility(View.VISIBLE);
+                    albumCountBadge.setText("+" + (mediaCount - 1));
+                } else {
+                    albumCountBadge.setVisibility(View.GONE);
+                }
+            } else {
+                rightThumbWrap.setVisibility(View.GONE);
+                rightThumbView.clearImage();
+            }
+
+            bottomDivider.setVisibility(showDivider ? View.VISIBLE : View.GONE);
+            bottomDivider.setBackgroundColor(nc.divider);
+        }
+    }
+
+    /* =========================================================================
+       1-to-1 Telegram Premium Inline Translation Prompt Banner
+       ========================================================================= */
+
+    private final class TranslatePromptBannerRow extends FrameLayout {
+        private final LinearLayout container;
+        private final TextView promptTv;
+        private final TextView translateBtn;
+        private final GradientDrawable translateBtnBg = new GradientDrawable();
+        private final TextView notNowBtn;
+        private final GradientDrawable notNowBtnBg = new GradientDrawable();
+        private final View bottomDivider;
+
+        TranslatePromptBannerRow(Context context) {
+            super(context);
+            container = new LinearLayout(context);
+            container.setOrientation(LinearLayout.VERTICAL);
+            container.setGravity(Gravity.CENTER_HORIZONTAL);
+            container.setPadding(dp(18), dp(15), dp(18), dp(16));
+            addView(container, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            promptTv = new TextView(context);
+            promptTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            promptTv.setTypeface(AndroidUtilities.bold());
+            promptTv.setGravity(Gravity.CENTER);
+            promptTv.setLineSpacing(dp(2f), 1f);
+            container.addView(promptTv, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
+
+            LinearLayout btnRow = new LinearLayout(context);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setGravity(Gravity.CENTER);
+            container.addView(btnRow, LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+
+            translateBtn = new TextView(context);
+            translateBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            translateBtn.setTypeface(AndroidUtilities.bold());
+            translateBtn.setGravity(Gravity.CENTER);
+            translateBtn.setSingleLine(true);
+            translateBtn.setMinWidth(dp(116));
+            translateBtn.setMinHeight(dp(38));
+            translateBtn.setPadding(dp(20), dp(8), dp(20), dp(8));
+            translateBtnBg.setCornerRadius(dp(999));
+            translateBtn.setBackground(translateBtnBg);
+            translateBtn.setOnClickListener(v -> onEnableAutoTranslateFromBanner());
+            btnRow.addView(translateBtn, LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 10, 0));
+
+            notNowBtn = new TextView(context);
+            notNowBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            notNowBtn.setTypeface(AndroidUtilities.bold());
+            notNowBtn.setGravity(Gravity.CENTER);
+            notNowBtn.setSingleLine(true);
+            notNowBtn.setMinWidth(dp(112));
+            notNowBtn.setMinHeight(dp(38));
+            notNowBtn.setPadding(dp(20), dp(8), dp(20), dp(8));
+            notNowBtnBg.setCornerRadius(dp(999));
+            notNowBtn.setBackground(notNowBtnBg);
+            notNowBtn.setOnClickListener(v -> onDismissTranslateBanner());
+            btnRow.addView(notNowBtn, LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+
+            bottomDivider = new View(context);
+            addView(bottomDivider, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, 1, Gravity.BOTTOM));
+        }
+
+        void bind(NewsColors nc) {
+            boolean ru = isRuLocale();
+            promptTv.setText(ru
+                    ? "Переводить публикации на других языках на Русский?"
+                    : "Translate posts in other languages to English?");
+            promptTv.setTextColor(nc.titleText);
+
+            translateBtn.setText(ru ? "Переводить" : "Translate");
+            translateBtnBg.setColor(nc.accentBlue);
+            translateBtn.setTextColor(nc.onAccentBlue);
+
+            notNowBtn.setText(ru ? "Не сейчас" : "Not now");
+            notNowBtnBg.setColor(nc.notNowBg);
+            notNowBtn.setTextColor(nc.notNowText);
+
+            bottomDivider.setBackgroundColor(nc.divider);
+        }
+    }
+
+    private final class SyncFooterRow extends FrameLayout {
+        private final TextView labelTv;
+
+        SyncFooterRow(Context context) {
+            super(context);
+            setPadding(dp(16), dp(14), dp(16), dp(18));
+            labelTv = new TextView(context);
+            labelTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+            labelTv.setGravity(Gravity.CENTER);
+            addView(labelTv, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER));
+        }
+
+        void bind(NewsColors nc) {
+            labelTv.setText(isRuLocale() ? "Загрузка более ранних публикаций…" : "Loading older posts…");
+            labelTv.setTextColor(nc.metaText);
+        }
+    }
+
+    /* =========================================================================
+       Expanded Full Post Reader Card (Toggled via Top-Right Expand Button)
+       Zero per-bind GradientDrawable allocations!
+       ========================================================================= */
 
     private final class FeedPostCard extends FrameLayout {
         private final LinearLayout cardBox;
@@ -1879,6 +4308,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         private final FrameLayout singleMediaContainer;
         private final BackupImageView singleMediaView;
+        private final GradientDrawable mediaPlaceholderBg = new GradientDrawable();
         private final LinearLayout videoBadgeRow;
         private final GradientDrawable videoBadgeBg = new GradientDrawable();
         private final ImageView videoPlayIcon;
@@ -1911,6 +4341,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         private final ImageView commentsIcon;
         private final TextView commentsTv;
         private final ImageView shareBtn;
+        private final ImageView bookmarkBtn;
         private final ImageView viewsIcon;
         private final TextView viewsTv;
 
@@ -1918,11 +4349,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         FeedPostCard(Context context) {
             super(context);
-            setPadding(dp(8), dp(4), dp(8), dp(4));
+            setPadding(dp(10), dp(5), dp(10), dp(5));
 
             cardBox = new LinearLayout(context);
             cardBox.setOrientation(LinearLayout.VERTICAL);
             cardBg.setCornerRadius(dp(16));
+            mediaPlaceholderBg.setCornerRadius(dp(10));
             cardBox.setBackground(cardBg);
             cardBox.setForeground(Theme.getSelectorDrawable(false));
             addView(cardBox, LayoutHelper.createFrame(
@@ -2077,7 +4509,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             cardBox.addView(attachmentBox, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 12, 0, 12, 8));
 
-            /* Rich Post Body Text (preserves line breaks + entities) */
+            /* Rich Post Body Text (preserves line breaks + entities + emoji) */
             bodyTv = new TextView(context);
             bodyTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
             bodyTv.setLineSpacing(dp(2.5f), 1f);
@@ -2101,9 +4533,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 } else {
                     expandedPostIds.add(sid);
                 }
-                int pos = visiblePosts.indexOf(boundPost);
-                if (pos >= 0 && adapter != null) {
-                    adapter.notifyItemChanged(pos);
+                if (adapter != null) {
+                    int pos = adapter.findAdapterPositionForPost(sid);
+                    if (pos >= 0) {
+                        adapter.notifyItemChanged(pos);
+                    }
                 }
             });
             cardBox.addView(expandTv, LayoutHelper.createLinear(
@@ -2133,7 +4567,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             cardBox.addView(reactionsRow, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-            /* Telegram Footer Action Bar (Comments / Open Post + Share + Views) */
+            /* Telegram Footer Action Bar (Comments / Open Post + Share + Bookmark + Views) */
             footerDivider = new View(context);
             cardBox.addView(footerDivider, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, 1, 14, 2, 14, 0));
@@ -2170,6 +4604,22 @@ public class ColgramNewsFeedActivity extends BaseFragment
             footerRow.addView(shareBtn, LayoutHelper.createLinear(
                     34, 30, Gravity.CENTER_VERTICAL, 4, 0, 0, 0));
 
+            bookmarkBtn = new ImageView(context);
+            bookmarkBtn.setImageResource(R.drawable.msg_fave);
+            bookmarkBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            bookmarkBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+            bookmarkBtn.setOnClickListener(v -> {
+                toggleBookmark(boundPost);
+                if (boundPost != null && adapter != null) {
+                    int pos = adapter.findAdapterPositionForPost(boundPost.stableId);
+                    if (pos >= 0) {
+                        adapter.notifyItemChanged(pos);
+                    }
+                }
+            });
+            footerRow.addView(bookmarkBtn, LayoutHelper.createLinear(
+                    34, 30, Gravity.CENTER_VERTICAL, 2, 0, 0, 0));
+
             View spacer = new View(context);
             footerRow.addView(spacer, LayoutHelper.createLinear(0, 1, 1f));
 
@@ -2189,31 +4639,26 @@ public class ColgramNewsFeedActivity extends BaseFragment
         void bind(FeedPost post, TLRPC.Chat chat, ColgramAeroStyler.Palette pal, boolean expanded) {
             boundPost = post;
             boolean ru = isRuLocale();
-            int cardSurface = Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider);
-            int dividerColor = Theme.getColor(Theme.key_divider, resourceProvider);
-            int accentColor = pal.accentPrimary;
-            int softAccent = (accentColor & 0x00FFFFFF) | (pal.dark ? 0x26000000 : 0x16000000);
-            int placeholderColor = (pal.textSecondary & 0x00FFFFFF) | (pal.dark ? 0x24000000 : 0x18000000);
+            NewsColors nc = resolveNewsColors();
+            int accentColor = nc.accentBlue;
+            int softAccent = (accentColor & 0x00FFFFFF) | (nc.dark ? 0x26000000 : 0x16000000);
+            mediaPlaceholderBg.setColor(nc.thumbPlaceholder);
 
-            cardBg.setColor(cardSurface);
-            cardBg.setStroke(Math.max(1, dp(0.6f)), pal.borderSubtle);
+            cardBg.setColor(nc.cardSurface);
+            cardBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
 
-            if (chat != null) {
-                avatarDrawable.setInfo(chat);
-                avatarView.setForUserOrChat(chat, avatarDrawable);
-            } else {
-                avatarDrawable.setInfo(post.chatId, post.channelTitle, null);
-                avatarView.setImageDrawable(avatarDrawable);
-            }
+            bindChannelAvatar(avatarView, avatarDrawable, chat, post.chatId, post.channelTitle);
 
-            channelTitleTv.setText(post.channelTitle);
-            channelTitleTv.setTextColor(pal.textPrimary);
+            channelTitleTv.setText(Emoji.replaceEmoji(
+                    post.channelTitle, channelTitleTv.getPaint().getFontMetricsInt(), false));
+            channelTitleTv.setTextColor(nc.titleText);
 
-            String dateStr = post.dateSec > 0 ? LocaleController.stringForMessageListDate(post.dateSec) : "";
+            String dateStr = ColgramNewsConfig.formatCompactRelativeDate(
+                    post.dateSec, System.currentTimeMillis() / 1000L, ru);
             String handle = !TextUtils.isEmpty(post.channelUsername) ? ("@" + post.channelUsername) : "";
             metaTv.setText(handle.isEmpty() ? dateStr : (handle + " · " + dateStr));
-            metaTv.setTextColor(pal.textSecondary);
-            openChannelIcon.setColorFilter(new PorterDuffColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN));
+            metaTv.setTextColor(nc.metaText);
+            openChannelIcon.setColorFilter(new PorterDuffColorFilter(nc.metaText, PorterDuff.Mode.SRC_IN));
 
             /* Media rendering: single preview or 2..4+ album collage */
             int mediaCount = post.mediaItems.size();
@@ -2221,7 +4666,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 singleMediaContainer.setVisibility(View.VISIBLE);
                 collageContainer.setVisibility(View.GONE);
                 MediaItem item = post.mediaItems.get(0);
-                bindMediaToImageView(singleMediaView, item, "360_240", placeholderColor);
+                bindMediaToImageView(singleMediaView, item, "360_240", mediaPlaceholderBg);
                 if (item.isVideo) {
                     videoBadgeRow.setVisibility(View.VISIBLE);
                     videoDurationTv.setText(item.durationSec > 0
@@ -2237,7 +4682,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 for (int i = 0; i < MAX_COLLAGE_ITEMS; i++) {
                     if (i < mediaCount) {
                         collageCells[i].setVisibility(View.VISIBLE);
-                        bindMediaToImageView(collageViews[i], post.mediaItems.get(i), "200_160", placeholderColor);
+                        bindMediaToImageView(collageViews[i], post.mediaItems.get(i), "200_160", mediaPlaceholderBg);
                     } else {
                         collageCells[i].setVisibility(View.GONE);
                         collageViews[i].clearImage();
@@ -2263,11 +4708,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 attachmentIcon.setImageResource(post.attachment.iconRes);
                 attachmentIcon.setColorFilter(new PorterDuffColorFilter(accentColor, PorterDuff.Mode.SRC_IN));
                 attachmentTitleTv.setText(post.attachment.title);
-                attachmentTitleTv.setTextColor(pal.textPrimary);
+                attachmentTitleTv.setTextColor(nc.titleText);
                 if (!TextUtils.isEmpty(post.attachment.subtitle)) {
                     attachmentSubTv.setVisibility(View.VISIBLE);
                     attachmentSubTv.setText(post.attachment.subtitle);
-                    attachmentSubTv.setTextColor(pal.textSecondary);
+                    attachmentSubTv.setTextColor(nc.metaText);
                 } else {
                     attachmentSubTv.setVisibility(View.GONE);
                 }
@@ -2275,16 +4720,20 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 attachmentBox.setVisibility(View.GONE);
             }
 
-            /* Rich Post Body Text */
-            if (!TextUtils.isEmpty(post.formattedText)) {
+            /* Rich Post Body Text (translated if auto-translate enabled and available) */
+            CharSequence displayBody = (autoTranslateEnabled && translatedByStableId.containsKey(post.stableId))
+                    ? translatedByStableId.get(post.stableId)
+                    : post.formattedText;
+            if (!TextUtils.isEmpty(displayBody)) {
                 bodyTv.setVisibility(View.VISIBLE);
-                bodyTv.setTextColor(pal.textPrimary);
+                bodyTv.setTextColor(nc.titleText);
                 bodyTv.setLinkTextColor(accentColor);
                 bodyTv.setMaxLines(expanded ? 60 : 6);
-                bodyTv.setText(post.formattedText);
+                bodyTv.setText(Emoji.replaceEmoji(displayBody, bodyTv.getPaint().getFontMetricsInt(), false));
 
-                boolean needsExpand = post.plainText.length() > EXPAND_TEXT_THRESHOLD
-                        || countNewlines(post.plainText) >= 5;
+                String rawStr = displayBody.toString();
+                boolean needsExpand = rawStr.length() > EXPAND_TEXT_THRESHOLD
+                        || countNewlines(rawStr) >= 5;
                 if (needsExpand) {
                     expandTv.setVisibility(View.VISIBLE);
                     expandTv.setTextColor(accentColor);
@@ -2309,7 +4758,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                         reactionViews[i].setText(rp.emoji + " " + formatViews(rp.count));
                         if (rp.chosen) {
                             reactionBgs[i].setColor(accentColor);
-                            reactionViews[i].setTextColor(ColgramThemePolicy.contrastInkOn(accentColor));
+                            reactionViews[i].setTextColor(nc.onAccentBlue);
                         } else {
                             reactionBgs[i].setColor(softAccent);
                             reactionViews[i].setTextColor(accentColor);
@@ -2323,7 +4772,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             }
 
             /* Footer Action Bar */
-            footerDivider.setBackgroundColor(dividerColor);
+            footerDivider.setBackgroundColor(nc.divider);
             commentsIcon.setColorFilter(new PorterDuffColorFilter(accentColor, PorterDuff.Mode.SRC_IN));
             commentsTv.setTextColor(accentColor);
             if (post.hasComments) {
@@ -2335,15 +4784,18 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 commentsIcon.setImageResource(R.drawable.msg_openin);
                 commentsTv.setText(ru ? "Открыть пост" : "Open post");
             }
-            shareBtn.setColorFilter(new PorterDuffColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN));
+            shareBtn.setColorFilter(new PorterDuffColorFilter(nc.metaText, PorterDuff.Mode.SRC_IN));
+            boolean isSaved = bookmarkedKeys.contains(ColgramNewsConfig.makePostBookmarkKey(post.dialogId, post.msgId));
+            bookmarkBtn.setColorFilter(new PorterDuffColorFilter(
+                    isSaved ? accentColor : nc.metaText, PorterDuff.Mode.SRC_IN));
 
             String viewsStr = formatViews(post.views);
             if (!viewsStr.isEmpty()) {
                 viewsIcon.setVisibility(View.VISIBLE);
                 viewsTv.setVisibility(View.VISIBLE);
-                viewsIcon.setColorFilter(new PorterDuffColorFilter(pal.textSecondary, PorterDuff.Mode.SRC_IN));
+                viewsIcon.setColorFilter(new PorterDuffColorFilter(nc.metaText, PorterDuff.Mode.SRC_IN));
                 viewsTv.setText(viewsStr);
-                viewsTv.setTextColor(pal.textSecondary);
+                viewsTv.setTextColor(nc.metaText);
             } else {
                 viewsIcon.setVisibility(View.GONE);
                 viewsTv.setVisibility(View.GONE);
@@ -2367,10 +4819,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
         private final ImageView iconView;
         private final TextView titleTv;
         private final TextView subTv;
+        private final TextView ctaPill;
+        private final GradientDrawable ctaBg = new GradientDrawable();
 
         EmptyStateCard(Context context) {
             super(context);
-            setPadding(dp(14), dp(28), dp(14), dp(28));
+            setPadding(dp(16), dp(36), dp(16), dp(36));
             box = new LinearLayout(context);
             box.setOrientation(LinearLayout.VERTICAL);
             box.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -2398,16 +4852,35 @@ public class ColgramNewsFeedActivity extends BaseFragment
             subTv.setLineSpacing(dp(2), 1f);
             box.addView(subTv, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            ctaPill = new TextView(context);
+            ctaPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            ctaPill.setTypeface(AndroidUtilities.bold());
+            ctaPill.setGravity(Gravity.CENTER);
+            ctaPill.setPadding(dp(22), dp(9), dp(22), dp(9));
+            ctaBg.setCornerRadius(dp(999));
+            ctaPill.setBackground(ctaBg);
+            ctaPill.setVisibility(View.GONE);
+            box.addView(ctaPill, LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 0, 14, 0, 0));
         }
 
-        void bind(String title, String sub, ColgramAeroStyler.Palette pal) {
-            bg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
-            bg.setStroke(Math.max(1, dp(0.7f)), pal.borderSubtle);
-            iconView.setColorFilter(new PorterDuffColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN));
+        void bind(String title, String sub, String ctaText, NewsColors nc) {
+            bg.setColor(nc.cardSurface);
+            bg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
+            iconView.setColorFilter(new PorterDuffColorFilter(nc.accentBlue, PorterDuff.Mode.SRC_IN));
             titleTv.setText(title);
-            titleTv.setTextColor(pal.textPrimary);
+            titleTv.setTextColor(nc.titleText);
             subTv.setText(sub);
-            subTv.setTextColor(pal.textSecondary);
+            subTv.setTextColor(nc.metaText);
+            if (!TextUtils.isEmpty(ctaText)) {
+                ctaPill.setVisibility(View.VISIBLE);
+                ctaPill.setText(ctaText);
+                ctaBg.setColor(nc.accentBlue);
+                ctaPill.setTextColor(nc.onAccentBlue);
+            } else {
+                ctaPill.setVisibility(View.GONE);
+            }
         }
     }
 
@@ -2420,7 +4893,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         ArrayList<ThemeDescription> list = new ArrayList<>();
         ThemeDescription.ThemeDescriptionDelegate delegate = this::applyThemeToChrome;
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
-                null, null, null, null, Theme.key_windowBackgroundGray));
+                null, null, null, null, Theme.key_windowBackgroundWhite));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
                 null, null, null, delegate, Theme.key_listSelector));
         return list;

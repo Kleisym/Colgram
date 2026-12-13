@@ -177,8 +177,9 @@ public final class ColgramEndpoints {
             if (frontPort > 0) return frontPort;
             if (frontFailed) return -1;
             try {
-                java.net.ServerSocket ss = new java.net.ServerSocket(0, 64,
-                        InetAddress.getByName("127.0.0.1"));
+                java.net.ServerSocket ss = new java.net.ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 64);
                 frontPort = ss.getLocalPort();
                 Thread t = new Thread(() -> acceptLoop(ss), "colgram-endpoint-front");
                 t.setDaemon(true);

@@ -474,8 +474,9 @@ public class ColgramBotSync {
             try {
                 // Backlog 64: a burst of concurrent Bot API calls would overflow 8 and
                 // connections would be refused before the accept loop could drain them.
-                java.net.ServerSocket ss = new java.net.ServerSocket(0, 64,
-                        java.net.InetAddress.getByName("127.0.0.1"));
+                java.net.ServerSocket ss = new java.net.ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 64);
                 final int port = ss.getLocalPort();
                 Thread t = new Thread(() -> {
                     try {
@@ -1760,12 +1761,19 @@ public class ColgramBotSync {
 
                 int consecutiveErrors = 0;
                 int applyFailures = 0;
+                int emptyZeroOffsetStreak = 0;
 
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
                         // Check if current user is still a bot on this account (cached reflection handles)
                         if (!isMtprotoBotAccount(account)) {
                             break;
+                        }
+                        // Zero-spin when network is offline: never hammer openConnection on lost link.
+                        if (ColgramProxyManager.isNetworkOffline()) {
+                            long offlineSleepMs = 5_000L * Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
+                            Thread.sleep(Math.min(offlineSleepMs, 30_000L));
+                            continue;
                         }
 
                         token = getBotToken(appContext, account);
@@ -1841,10 +1849,13 @@ public class ColgramBotSync {
                         }
                         consecutiveErrors = 0;
 
+                        boolean gotUpdates = false;
                         JSONObject root = new JSONObject(pollBody);
                         if (root.optBoolean("ok", false)) {
                             JSONArray updates = root.optJSONArray("result");
                             if (updates != null && updates.length() > 0) {
+                                gotUpdates = true;
+                                emptyZeroOffsetStreak = 0;
                                 int maxId = currentOffset;
                                 for (int i = 0; i < updates.length(); i++) {
                                     int uid = updates.getJSONObject(i).optInt("update_id", 0);
@@ -1870,10 +1881,16 @@ public class ColgramBotSync {
                             }
                         }
 
-                        if (ColgramUiBridge.isAppInForeground()) {
-                            Thread.sleep(300L);
+                        int powerFactor = Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
+                        if (currentOffset == 0 && !gotUpdates) {
+                            // Prevent timeout=0 from spinning 3 HTTP requests/sec forever on an idle bot!
+                            emptyZeroOffsetStreak = Math.min(4, emptyZeroOffsetStreak + 1);
+                            long idleWaitMs = Math.min(20_000L, (1_500L << emptyZeroOffsetStreak) * powerFactor);
+                            Thread.sleep(idleWaitMs);
+                        } else if (ColgramUiBridge.isAppInForeground()) {
+                            Thread.sleep(300L * powerFactor);
                         } else {
-                            long bgSleepMs = 1500L * Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
+                            long bgSleepMs = 1500L * powerFactor;
                             if (!ColgramPowerGuard.isScreenInteractive(appContext)) {
                                 bgSleepMs = Math.max(bgSleepMs, 5_000L);
                             }

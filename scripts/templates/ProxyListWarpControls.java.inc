@@ -294,10 +294,13 @@
             warpOperationsGate.finish(token);
             warpStartPending = false;
             if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {
-                org.colgram.core.ColgramConfig.setWarpEnabled(false);
-                warpUiFailure = error == null ? "туннель не запущен" : error;
+                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, true);
+                warpUiFailure = org.colgram.core.ColgramWarpTunnel.failoverStatus();
+                if (warpUiFailure == null || warpUiFailure.isEmpty()) {
+                    warpUiFailure = error == null ? "туннель не запущен · работает авто-обход" : error;
+                }
                 if (getParentActivity() != null && context != null) {
-                    ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, "WARP: " + warpUiFailure, true);
+                    ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, warpUiFailure, false);
                 }
             }
             refreshWarpState();
@@ -313,6 +316,10 @@
         if (org.colgram.core.ColgramWarpTunnel.isConnected()) return org.colgram.core.ColgramProxyManager.isTelegramConnected()
                 ? "WARP подключён · Telegram доступен" : "WARP подключён · ожидаем связь с Telegram";
         if (org.colgram.core.ColgramWarpTunnel.isUp()) return "подключается";
+        if (org.colgram.core.ColgramWarpTunnel.isFailoverBypassActive()) {
+            String failover = org.colgram.core.ColgramWarpTunnel.failoverStatus();
+            if (failover != null && !failover.isEmpty()) return failover;
+        }
         String failure = org.colgram.core.ColgramWarpTunnel.lastFailureReason();
         if (failure == null || failure.isEmpty()) failure = warpUiFailure;
         return failure == null || failure.isEmpty() ? "выключен" : "ошибка: " + failure;

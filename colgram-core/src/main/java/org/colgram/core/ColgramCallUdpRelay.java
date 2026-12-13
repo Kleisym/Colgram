@@ -171,6 +171,32 @@ final class ColgramCallUdpRelay {
                     int payloadLen = request.getLength() - frame.payloadOffset;
                     if (payloadLen <= 0) continue;
 
+                    // Zero-lag (<0.2 ms) NetPulse-parity synthetic QUIC Version Negotiation (0x00000000)
+                    // on UDP/443: forces immediate HTTP/3 -> TCP TLS 1.3 fallback with zero upstream RTT,
+                    // while ALWAYS preserving Telegram DC / *.telegram.org VoIP and STUN UDP packets.
+                    boolean telegramVoipTarget = frame.hostname
+                            ? ColgramQuicRejector.isTelegramVoipExemptHost(frame.hostString())
+                            : ColgramQuicRejector.isTelegramDcAddress(frame.address);
+                    if (frame.port == ColgramQuicRejector.QUIC_PORT
+                            && !telegramVoipTarget
+                            && !ColgramQuicRejector.isStunPacket(bytes, frame.payloadOffset, payloadLen)
+                            && ColgramQuicRejector.isQuicLongHeader(bytes, frame.payloadOffset, payloadLen)) {
+                        byte[] vn = ColgramQuicRejector.buildQuicVersionNegotiationPayload(
+                                bytes, frame.payloadOffset, payloadLen);
+                        if (vn != null && !frame.hostname) {
+                            try {
+                                InetSocketAddress srcEp = new InetSocketAddress(
+                                        InetAddress.getByAddress(frame.address), frame.port);
+                                byte[] hdr = responseHeader(srcEp);
+                                byte[] replyBuf = new byte[hdr.length + vn.length];
+                                System.arraycopy(hdr, 0, replyBuf, 0, hdr.length);
+                                System.arraycopy(vn, 0, replyBuf, hdr.length, vn.length);
+                                relay.send(new DatagramPacket(replyBuf, replyBuf.length, sender));
+                            } catch (Throwable ignored) {}
+                        }
+                        continue;
+                    }
+
                     if (frame.hostname) {
                         String host = frame.hostString();
                         if (!ColgramDohResolver.isIpLiteral(host)) {

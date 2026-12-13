@@ -84,6 +84,15 @@ private static volatile String udpRelay;
         return serviceState.isUp(android.os.SystemClock.elapsedRealtime());
     }
 
+    /** Sends a lightweight non-FGS wake ping so :colgram_masque immediately refreshes heartbeat after Doze. */
+    public static void refreshHeartbeatIfActive(Context ctx) {
+        if (!up && !isUp()) return;
+        Context target = ctx != null ? ctx.getApplicationContext() : serviceContext;
+        if (target != null) {
+            ColgramMasqueVpnService.ping(target);
+        }
+    }
+
     public static String failure() {
         return lastFailure;
     }
@@ -230,9 +239,13 @@ private static volatile String udpRelay;
                     up = false;
                     if (code == ColgramWarpState.FAILED) lastFailure = data == null ? "WARP остановлен" : data.getString("error");
                     persist(serviceContext, lastTrace, false);
-                    if (wasUp) {
+                    final Context ctxForNotify = serviceContext;
+                    if (wasUp || (code == ColgramWarpState.FAILED && ColgramConfig.isWarpEnabled())) {
                         ColgramDpiBypass.clearConnectionFailureBackoff();
-                        final Context ctxForNotify = serviceContext;
+                        ColgramWarpTunnel.onBackgroundWarpDropped(
+                                ctxForNotify,
+                                lastFailure,
+                                code == ColgramWarpState.FAILED);
                         if (ctxForNotify != null) {
                             ColgramProxyManager.onOverlayTransportChanged(ctxForNotify, ColgramRouteEpoch.snapshot());
                         }

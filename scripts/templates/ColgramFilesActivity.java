@@ -384,6 +384,8 @@ public class ColgramFilesActivity extends BaseFragment {
                     promptNewFolder();
                 } else if (id == ID_REFRESH) {
                     reload();
+                } else if (id == 901) {
+                    ColgramGuideSheet.showGuide(ColgramFilesActivity.this, ColgramGuideSheet.GUIDE_BATTERY_BACKUP);
                 }
             }
         });
@@ -414,6 +416,9 @@ public class ColgramFilesActivity extends BaseFragment {
         addMenu.addSubItem(ID_ADD_FILE, R.drawable.msg_add, "Импортировать файлы");
         addMenu.addSubItem(ID_NEW_FOLDER, R.drawable.msg_addfolder, "Создать папку");
         addMenu.addSubItem(ID_REFRESH, R.drawable.msg_retry, "Обновить список");
+        if (!pickMode) {
+            menu.addItem(901, R.drawable.msg_info).setContentDescription("Интерактивный гайд");
+        }
 
         fragmentView = new FrameLayout(context);
         FrameLayout frameLayout = (FrameLayout) fragmentView;

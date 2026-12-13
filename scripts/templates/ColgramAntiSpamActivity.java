@@ -8,8 +8,6 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.CheckBox;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -140,10 +138,12 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         actionBar.setBackButtonImage(R.drawable.ic_ab_back);
         actionBar.setTitle("Colgram Антиспам & Colemailer");
         ColgramMenuChrome.styleActionBar(actionBar);
+        actionBar.createMenu().addItem(901, R.drawable.msg_info).setContentDescription("Интерактивный гайд");
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
             public void onItemClick(int id) {
                 if (id == -1) finishFragment();
+                else if (id == 901) ColgramGuideSheet.showGuide(ColgramAntiSpamActivity.this, ColgramGuideSheet.GUIDE_CHATS_FILTERS);
             }
         });
 
@@ -244,7 +244,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
             }
             String val = status + " · " + modeDesc + " · " + c.targetChats.size() + " ч.";
             if (c.sentCount > 0 || c.failedCount > 0) {
-                val += " · ✓" + c.sentCount + (c.failedCount > 0 ? "/✕" + c.failedCount : "");
+                val += " · отпр. " + c.sentCount + (c.failedCount > 0 ? ", ош. " + c.failedCount : "");
             }
             if (!c.buttons.isEmpty()) val += " · кнопки";
             rows.add(new RowItem(TYPE_SETTING, 0, "Кампания: " + c.name, val, false, c.name));
@@ -900,10 +900,11 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 "Текст поста (опционально внизу кнопки:\n[Сайт](https://example.com) || [Клик](cb:buy))",
                 bodyInit, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, false);
 
-        CheckBox noPreviewCb = new CheckBox(act);
-        noPreviewCb.setText("Отключить предпросмотр ссылок");
-        noPreviewCb.setTextColor(pal.textPrimary);
-        noPreviewCb.setChecked(existing != null && existing.disablePreview);
+        final TextCheckCell noPreviewCell = new TextCheckCell(act, resourceProvider);
+        noPreviewCell.setTextAndCheck("Отключить предпросмотр ссылок", existing != null && existing.disablePreview, false);
+        noPreviewCell.setBackground(Theme.createSelectorDrawable(
+                Theme.getColor(Theme.key_listSelector, resourceProvider), Theme.RIPPLE_MASK_ALL));
+        noPreviewCell.setOnClickListener(v -> noPreviewCell.setChecked(!noPreviewCell.isChecked()));
 
         box.addView(ColgramUiKit.makeInputContainer(act, pal, nameEt, false),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
@@ -914,7 +915,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
         box.addView(ColgramUiKit.makeInputContainer(act, pal, bodyEt, false),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
-        box.addView(noPreviewCb, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        box.addView(noPreviewCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         ColgramUiKit.showCustomViewSheet(
                 act,
@@ -952,14 +953,14 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                             camp.folderNames.add(folderInput);
                         }
                         camp.ownerAccount = currentAccount;
-                        camp.disablePreview = noPreviewCb.isChecked();
+                        camp.disablePreview = noPreviewCell.isChecked();
                         camp.buttons.clear();
                         camp.buttons.addAll(parsed.buttons);
                     } else {
                         camp = new ColgramColemailerEngine.BroadcastCampaign(
                                 name, newBody, spec.mode, spec.intervalSec, spec.counterThreshold, folderInput);
                         camp.ownerAccount = currentAccount;
-                        camp.disablePreview = noPreviewCb.isChecked();
+                        camp.disablePreview = noPreviewCell.isChecked();
                         camp.buttons.addAll(parsed.buttons);
                         if (existing != null) {
                             camp.enabled = existing.enabled;
@@ -1257,8 +1258,8 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         return box;
     }
 
-    private EditText makeStyledEdit(Context ctx, String hint, boolean multiline) {
-        EditText et = ColgramMenuChrome.makeDialogEditText(ctx, resourceProvider, hint, multiline);
+    private EditTextBoldCursor makeStyledEdit(Context ctx, String hint, boolean multiline) {
+        EditTextBoldCursor et = ColgramMenuChrome.makeDialogEditText(ctx, resourceProvider, hint, multiline);
         if (multiline) {
             et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         }

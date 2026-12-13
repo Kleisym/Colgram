@@ -249,7 +249,7 @@ public final class GoBackend implements Backend {
                 Log.d(TAG, "Requesting to start VpnService");
                 try {
                     context.startService(new Intent(context, VpnService.class));
-                } catch (final IllegalStateException e) {
+                } catch (final RuntimeException e) {
                     Log.w(TAG, "Background startService blocked for VpnService: " + e.getMessage());
                     final Exception be = new BackendException(Reason.UNABLE_TO_START_VPN);
                     be.initCause(e);
@@ -447,6 +447,31 @@ public final class GoBackend implements Backend {
                     alwaysOnCallback.alwaysOnTriggered();
             }
             return super.onStartCommand(intent, flags, startId);
+        }
+
+        @Override
+        public void onRevoke() {
+            try {
+                if (owner != null) {
+                    final Tunnel tunnel = owner.currentTunnel;
+                    if (tunnel != null) {
+                        if (owner.currentTunnelHandle != -1) {
+                            wgTurnOff(owner.currentTunnelHandle);
+                        }
+                        owner.currentTunnel = null;
+                        owner.currentTunnelHandle = -1;
+                        owner.currentConfig = null;
+                        tunnel.onStateChange(State.DOWN);
+                    }
+                }
+            } catch (final Throwable t) {
+                Log.w(TAG, "WireGuard onRevoke teardown error: " + t.getMessage());
+            }
+            vpnService = vpnService.newIncompleteFuture();
+            try {
+                stopSelf();
+            } catch (final Throwable ignored) {}
+            super.onRevoke();
         }
 
         public void setOwner(final GoBackend owner) {

@@ -41,6 +41,14 @@ public final class ColgramDesignConfig {
     public static final int DENSITY_NORMAL = 1;
     public static final int DENSITY_COMFORT = 2;
 
+    /** Message selection checkmark circle color mode (never legacy Telegram green by default). */
+    public static final int SELECTION_CIRCLE_THEME_ACCENT = 0;
+    public static final int SELECTION_CIRCLE_TELEGRAM_BLUE = 1;
+    public static final int SELECTION_CIRCLE_VIOLET = 2;
+    public static final int SELECTION_CIRCLE_CRIMSON = 3;
+    public static final int SELECTION_CIRCLE_CYAN = 4;
+    public static final int SELECTION_CIRCLE_AMBER = 5;
+
     public static final int MIN_CORNER_DP = 4;
     public static final int MAX_CORNER_DP = 24;
     public static final int DEFAULT_CORNER_DP = 14;
@@ -71,6 +79,7 @@ public final class ColgramDesignConfig {
     private static final String KEY_MENU_EFFECTS_ENABLED = "menu_effects_enabled";
     private static final String KEY_SMART_COLOR_CONTRAST = "smart_color_contrast";
     private static final String KEY_DOWNLOAD_SPEED_BOOST = "download_speed_boost";
+    private static final String KEY_SELECTION_CIRCLE_MODE = "selection_circle_mode";
 
     private static volatile SharedPreferences prefs;
 
@@ -94,6 +103,7 @@ public final class ColgramDesignConfig {
     private static volatile boolean menuEffectsEnabled = true;
     private static volatile boolean smartColorContrastEnabled = true;
     private static volatile boolean downloadSpeedBoostEnabled = true;
+    private static volatile int selectionCircleMode = SELECTION_CIRCLE_THEME_ACCENT;
     private static volatile long revision = 1L;
 
     private ColgramDesignConfig() {}
@@ -145,6 +155,8 @@ public final class ColgramDesignConfig {
         menuEffectsEnabled = p.getBoolean(KEY_MENU_EFFECTS_ENABLED, true);
         smartColorContrastEnabled = p.getBoolean(KEY_SMART_COLOR_CONTRAST, true);
         downloadSpeedBoostEnabled = p.getBoolean(KEY_DOWNLOAD_SPEED_BOOST, true);
+        selectionCircleMode = clamp(p.getInt(KEY_SELECTION_CIRCLE_MODE, SELECTION_CIRCLE_THEME_ACCENT),
+                SELECTION_CIRCLE_THEME_ACCENT, SELECTION_CIRCLE_AMBER);
         revision++;
     }
 
@@ -330,6 +342,30 @@ public final class ColgramDesignConfig {
         if (p != null) p.edit().putBoolean(KEY_DOWNLOAD_SPEED_BOOST, downloadSpeedBoostEnabled).apply();
     }
 
+    public static int getSelectionCircleMode() {
+        return selectionCircleMode;
+    }
+
+    public static void setSelectionCircleMode(int mode) {
+        selectionCircleMode = clamp(mode, SELECTION_CIRCLE_THEME_ACCENT, SELECTION_CIRCLE_AMBER);
+        revision++;
+        SharedPreferences p = prefs;
+        if (p != null) p.edit().putInt(KEY_SELECTION_CIRCLE_MODE, selectionCircleMode).apply();
+    }
+
+    public static String getSelectionCircleModeLabel(int mode) {
+        switch (mode) {
+            case SELECTION_CIRCLE_TELEGRAM_BLUE: return "Синий Telegram";
+            case SELECTION_CIRCLE_VIOLET: return "Фиолетовый";
+            case SELECTION_CIRCLE_CRIMSON: return "Малиновый";
+            case SELECTION_CIRCLE_CYAN: return "Бирюзовый";
+            case SELECTION_CIRCLE_AMBER: return "Янтарный";
+            case SELECTION_CIRCLE_THEME_ACCENT:
+            default:
+                return "Акцент темы";
+        }
+    }
+
     // ---- Layout & Placement ----
 
     public static int getQuickBarPlacement() {
@@ -469,6 +505,7 @@ public final class ColgramDesignConfig {
         sb.append("  \"chatDensity\": ").append(chatDensity).append(",\n");
         sb.append("  \"hideDividers\": ").append(hideDividers).append(",\n");
         sb.append("  \"menuEffectsEnabled\": ").append(menuEffectsEnabled).append(",\n");
+        sb.append("  \"selectionCircleMode\": ").append(selectionCircleMode).append(",\n");
         sb.append("  \"quickBarPlacement\": ").append(quickBarPlacement).append(",\n");
         sb.append("  \"showHeaderShield\": ").append(showHeaderShield).append(",\n");
         sb.append("  \"headerTitle\": \"").append(escapeJson(customHeaderTitle)).append("\",\n");
@@ -502,6 +539,7 @@ public final class ColgramDesignConfig {
             if (kv.containsKey("chatDensity")) setChatDensity(parseIntSafe(kv.get("chatDensity"), DENSITY_NORMAL));
             if (kv.containsKey("hideDividers")) setHideDividers("true".equalsIgnoreCase(kv.get("hideDividers")));
             if (kv.containsKey("menuEffectsEnabled")) setMenuEffectsEnabled(!"false".equalsIgnoreCase(kv.get("menuEffectsEnabled")));
+            if (kv.containsKey("selectionCircleMode")) setSelectionCircleMode(parseIntSafe(kv.get("selectionCircleMode"), SELECTION_CIRCLE_THEME_ACCENT));
             if (kv.containsKey("quickBarPlacement")) setQuickBarPlacement(parseIntSafe(kv.get("quickBarPlacement"), QUICK_BAR_UNDER_SEARCH));
             if (kv.containsKey("showHeaderShield")) setShowHeaderShield(!"false".equalsIgnoreCase(kv.get("showHeaderShield")));
             if (kv.containsKey("headerTitle")) setCustomHeaderTitle(kv.get("headerTitle"));
@@ -606,6 +644,7 @@ public final class ColgramDesignConfig {
         menuEffectsEnabled = true;
         smartColorContrastEnabled = true;
         downloadSpeedBoostEnabled = true;
+        selectionCircleMode = SELECTION_CIRCLE_THEME_ACCENT;
         ColgramConfig.setQuickBarEnabled(true);
         revision++;
         SharedPreferences p = prefs;

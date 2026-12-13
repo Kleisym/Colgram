@@ -52,6 +52,7 @@ import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeDescription;
 import org.telegram.ui.Cells.HeaderCell;
 import org.telegram.ui.Cells.ShadowSectionCell;
+import org.telegram.ui.Cells.TextCell;
 import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Cells.TextInfoPrivacyCell;
 import org.telegram.ui.Cells.TextSettingsCell;
@@ -91,7 +92,6 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
     public static final int REQ_PICK_AVATAR = 28501;
 
-    private static final int TYPE_HERO = 0;
     private static final int TYPE_HEADER = 1;
     private static final int TYPE_ACTION = 2;
     private static final int TYPE_THREAD = 3;
@@ -364,11 +364,6 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         List<ColgramFakeChatStore.FakeThread> visibleThreads = getFilteredThreads();
 
         if (!searching) {
-            rows.add(new RowItem(TYPE_HERO, 0,
-                    "Студия фейк-чатов",
-                    "1:1 оригинальный интерфейс Telegram и профилей без отличий. 0 сетевых запросов, 0 записей в cache4.db.",
-                    R.drawable.msg_secret, ColgramMenuChrome.COLOR_VIOLET, false, null));
-
             rows.add(new RowItem(TYPE_HEADER, 0, "Режим маскировки", null, 0, 0, false, null));
             boolean stealth = ColgramFakeChatStore.isStealthModeEnabled(ctx);
             boolean sounds = ColgramFakeChatStore.isSoundsEnabled(ctx);
@@ -391,19 +386,19 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             rows.add(new RowItem(TYPE_ACTION, ACT_PICK_TELEGRAM_USER,
                     "Перенести из чата / группы / канала",
                     "Полностью или часть",
-                    R.drawable.msg_contacts, ColgramMenuChrome.COLOR_BLUE, false, null));
+                    R.drawable.msg_contacts, 0, false, null));
             rows.add(new RowItem(TYPE_ACTION, ACT_CREATE_CUSTOM_CONTACT,
                     "Создать своего собеседника",
                     "Имя, фото, статус, профиль",
-                    R.drawable.msg_contact_add, ColgramMenuChrome.COLOR_EMERALD, false, null));
+                    R.drawable.msg_contact_add, 0, false, null));
             rows.add(new RowItem(TYPE_ACTION, ACT_CREATE_CUSTOM_GROUP,
                     "Создать группу или канал",
                     "Участники, посты, просмотры",
-                    R.drawable.msg_groups_create, ColgramMenuChrome.COLOR_VIOLET, false, null));
+                    R.drawable.msg_groups_create, 0, false, null));
             rows.add(new RowItem(TYPE_ACTION, ACT_IMPORT_JSON,
                     "Импортировать чат из JSON",
                     "Резервная копия",
-                    R.drawable.msg_download, ColgramMenuChrome.COLOR_AMBER, false, null));
+                    R.drawable.msg_download, 0, false, null));
 
             rows.add(new RowItem(TYPE_SHADOW, 0, null, null, 0, 0, false, null));
         }
@@ -915,11 +910,13 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
         LinearLayout avatarBtns = new LinearLayout(act);
         avatarBtns.setOrientation(LinearLayout.VERTICAL);
-        TextView pickAvBtn = ColgramUiKit.makePillChip(act, "Выбрать фото аватара",
-                ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x2A : 0x16),
-                pal.accentPrimary, ColgramUiKit.withAlpha(pal.accentPrimary, 0x48));
-        pickAvBtn.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(7), AndroidUtilities.dp(12), AndroidUtilities.dp(7));
-        pickAvBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        TextView pickAvBtn = new TextView(act);
+        pickAvBtn.setText("Выбрать фото аватара");
+        pickAvBtn.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp));
+        pickAvBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        pickAvBtn.setTypeface(AndroidUtilities.bold());
+        pickAvBtn.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), 8, 8));
+        pickAvBtn.setPadding(AndroidUtilities.dp(4), AndroidUtilities.dp(6), AndroidUtilities.dp(8), AndroidUtilities.dp(6));
         pickAvBtn.setOnClickListener(v -> {
             if (avatarLauncher != null) {
                 avatarLauncher.launch(draft.id, localPath -> {
@@ -932,9 +929,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
         TextView clearAvBtn = new TextView(act);
         clearAvBtn.setText("Сбросить локальное фото");
-        clearAvBtn.setTextColor(pal.textSecondary);
-        clearAvBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
-        clearAvBtn.setPadding(AndroidUtilities.dp(2), AndroidUtilities.dp(6), AndroidUtilities.dp(2), AndroidUtilities.dp(2));
+        clearAvBtn.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText3, rp));
+        clearAvBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        clearAvBtn.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), 8, 8));
+        clearAvBtn.setPadding(AndroidUtilities.dp(4), AndroidUtilities.dp(4), AndroidUtilities.dp(8), AndroidUtilities.dp(4));
         clearAvBtn.setOnClickListener(v -> {
             draft.customAvatarPath = "";
             refreshAvatarPreview.run();
@@ -1401,7 +1399,6 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         void bind(ColgramFakeChatStore.FakeThread t, boolean divider) {
             boundThread = t;
             needDivider = divider;
-            ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
             setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
             titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider));
             timeView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText3, resourceProvider));
@@ -1487,9 +1484,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             if (t.messageCount > 0) {
                 countBadgeView.setVisibility(View.VISIBLE);
                 countBadgeView.setText(String.valueOf(t.messageCount));
-                countBadgeView.setTextColor(pal.textSecondary);
-                countBadgeView.setBackground(ColgramUiKit.makeRoundedBg(
-                        pal.chipSurface, ColgramUiKit.PILL_RADIUS_DP, pal.borderSubtle, 1f));
+                countBadgeView.setTextColor(Theme.getColor(Theme.key_chats_unreadCounterText, resourceProvider));
+                countBadgeView.setBackground(Theme.createRoundRectDrawable(
+                        AndroidUtilities.dp(11),
+                        Theme.getColor(Theme.key_chats_unreadCounterMuted, resourceProvider)));
             } else {
                 countBadgeView.setVisibility(View.GONE);
             }
@@ -1588,9 +1586,6 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
             View view;
             switch (viewType) {
-                case TYPE_HERO:
-                    view = new ColgramMenuChrome.HeroBannerCell(mContext);
-                    break;
                 case TYPE_HEADER:
                     view = new HeaderCell(mContext, resourceProvider);
                     view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
@@ -1600,7 +1595,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                     view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
                     break;
                 case TYPE_ACTION:
-                    view = new TextSettingsCell(mContext, resourceProvider);
+                    view = new TextCell(mContext, resourceProvider);
                     view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
                     break;
                 case TYPE_THREAD:
@@ -1627,19 +1622,11 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             RowItem row = rows.get(position);
             boolean divider = position + 1 < rows.size() && rows.get(position + 1).type == row.type;
             switch (row.type) {
-                case TYPE_HERO: {
-                    ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
-                    boolean stealth = ColgramFakeChatStore.isStealthModeEnabled(mContext);
-                    hero.bind(row.iconRes, row.iconColor, row.title, row.value,
-                            threads.size() + " чатов",
-                            stealth ? "Без палева" : "Режиссёр", "Профиль 1:1", "Оффлайн");
-                    break;
-                }
                 case TYPE_HEADER: {
                     HeaderCell hc = (HeaderCell) holder.itemView;
                     hc.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
                     hc.setText(row.title);
-                    ColgramMenuChrome.styleHeader(hc, ColgramMenuChrome.COLOR_VIOLET, 0xFFA78BFA);
+                    hc.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueHeader, resourceProvider));
                     break;
                 }
                 case TYPE_CHECK: {
@@ -1655,12 +1642,12 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                     break;
                 }
                 case TYPE_ACTION: {
-                    TextSettingsCell ts = (TextSettingsCell) holder.itemView;
-                    ts.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
-                    ts.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY,
+                    TextCell tc = (TextCell) holder.itemView;
+                    tc.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
+                    tc.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY,
                             row.id == ACT_PICK_TELEGRAM_USER ? "guide_fakechat_create" : null);
-                    ColgramMenuChrome.applySettingIcon(ts, row.iconRes, row.iconColor);
-                    ts.setTextAndValue(row.title, row.value == null ? "" : row.value, divider);
+                    tc.setColors(Theme.key_windowBackgroundWhiteGrayIcon, Theme.key_windowBackgroundWhiteBlackText);
+                    tc.setTextAndValueAndIcon(row.title, row.value == null ? "" : row.value, row.iconRes, divider);
                     break;
                 }
                 case TYPE_THREAD: {
@@ -1694,12 +1681,22 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 null, null, null, null, Theme.key_windowBackgroundGray));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_SELECTOR,
                 null, null, null, null, Theme.key_listSelector));
+        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND,
+                null, null, null, null, Theme.key_actionBarDefault));
+        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_ITEMSCOLOR,
+                null, null, null, null, Theme.key_actionBarDefaultIcon));
+        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_TITLECOLOR,
+                null, null, null, null, Theme.key_actionBarDefaultTitle));
+        list.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_AB_SELECTORCOLOR,
+                null, null, null, null, Theme.key_actionBarDefaultSelector));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{HeaderCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlueHeader));
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{TextSettingsCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlackText));
+                new Class[]{TextCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlackText));
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{TextSettingsCell.class}, new String[]{"valueTextView"}, null, null, null, Theme.key_windowBackgroundWhiteValueText));
+                new Class[]{TextCell.class}, new String[]{"valueTextView"}, null, null, null, Theme.key_windowBackgroundWhiteValueText));
+        list.add(new ThemeDescription(listView, 0,
+                new Class[]{TextCell.class}, new String[]{"imageView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayIcon));
         list.add(new ThemeDescription(listView, 0,
                 new Class[]{TextCheckCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteBlackText));
         list.add(new ThemeDescription(listView, 0,
@@ -1710,18 +1707,9 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 new Class[]{TextInfoPrivacyCell.class}, new String[]{"textView"}, null, null, null, Theme.key_windowBackgroundWhiteGrayText4));
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
-        // Colgram ActionBar + HeroBanner / FakeThreadCell theme sync LAST so stock ActionBar keys never overwrite it
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{ColgramMenuChrome.HeroBannerCell.class, FakeThreadCell.class, EmptyCardCell.class},
+                new Class[]{FakeThreadCell.class, EmptyCardCell.class},
                 null, null, () -> {
-            if (listView != null) {
-                for (int i = 0; i < listView.getChildCount(); i++) {
-                    View ch = listView.getChildAt(i);
-                    if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
-                        ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
-                    }
-                }
-            }
             if (listAdapter != null) {
                 listAdapter.notifyDataSetChanged();
             }

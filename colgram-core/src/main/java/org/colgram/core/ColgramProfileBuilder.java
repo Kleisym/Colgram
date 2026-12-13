@@ -28,6 +28,100 @@ public final class ColgramProfileBuilder {
     /** The engine's own control API, kept off the tunnel. */
     private static final int MIXED_INBOUND_PORT = 2080;
 
+    /** Explicit sing-box outbound tag forwarding Telegram DC/domain TCP traffic to Colgram's local MTProto-WSS bridge. */
+    public static final String TELEGRAM_BRIDGE_OUTBOUND_TAG = "telegram-bridge";
+
+    private static final String[] TELEGRAM_DC_IPV4_CIDRS = {
+            "149.154.160.0/20",
+            "91.108.4.0/22",
+            "91.108.8.0/22",
+            "91.108.12.0/22",
+            "91.108.16.0/22",
+            "91.108.20.0/22",
+            "91.108.56.0/22",
+            "95.161.64.0/20"
+    };
+
+    private static final String[] TELEGRAM_DC_IPV6_CIDRS = {
+            "2001:67c:4e8::/48",
+            "2001:b28:f23c::/47",
+            "2001:b28:f23f::/48"
+    };
+
+    private static final String[] TELEGRAM_DOMAIN_SUFFIXES = {
+            "telegram.org",
+            "t.me",
+            "telegra.ph",
+            "telesco.pe",
+            "tdesktop.com",
+            "cdn-telegram.org",
+            "telegram.dog",
+            "tx.me"
+    };
+
+    /** Returns official Telegram DC IPv4 (and optionally IPv6) CIDRs for system-wide VPN routing rules. */
+    public static String[] telegramDcIpCidrs(boolean includeIpv6) {
+        if (!includeIpv6) {
+            return TELEGRAM_DC_IPV4_CIDRS.clone();
+        }
+        String[] all = new String[TELEGRAM_DC_IPV4_CIDRS.length + TELEGRAM_DC_IPV6_CIDRS.length];
+        System.arraycopy(TELEGRAM_DC_IPV4_CIDRS, 0, all, 0, TELEGRAM_DC_IPV4_CIDRS.length);
+        System.arraycopy(TELEGRAM_DC_IPV6_CIDRS, 0, all, TELEGRAM_DC_IPV4_CIDRS.length, TELEGRAM_DC_IPV6_CIDRS.length);
+        return all;
+    }
+
+    /** Returns Telegram domain suffixes matched for system-wide TCP bridge routing and VoIP UDP exemption. */
+    public static String[] telegramDomainSuffixes() {
+        return TELEGRAM_DOMAIN_SUFFIXES.clone();
+    }
+
+    private static JSONArray toJsonArray(String[] items) {
+        JSONArray arr = new JSONArray();
+        for (String item : items) {
+            arr.put(item);
+        }
+        return arr;
+    }
+
+    private static JSONObject buildTelegramBridgeOutbound(String host, int port, String username, String password)
+            throws org.json.JSONException {
+        JSONObject bridge = new JSONObject()
+                .put("type", "socks")
+                .put("tag", TELEGRAM_BRIDGE_OUTBOUND_TAG)
+                .put("server", host.trim())
+                .put("server_port", port)
+                .put("version", "5");
+        if (username != null && !username.isEmpty()) {
+            bridge.put("username", username).put("password", password);
+        }
+        return bridge;
+    }
+
+    private static void appendTelegramVoipUdpRules(JSONArray rules) throws org.json.JSONException {
+        // Exempt Telegram VoIP / STUN / DC UDP traffic BEFORE UDP:443 QUIC rejection so calls never drop.
+        rules.put(new JSONObject()
+                .put("network", "udp")
+                .put("ip_cidr", toJsonArray(telegramDcIpCidrs(true)))
+                .put("outbound", "direct"));
+        rules.put(new JSONObject()
+                .put("network", "udp")
+                .put("domain_suffix", toJsonArray(TELEGRAM_DOMAIN_SUFFIXES))
+                .put("outbound", "direct"));
+    }
+
+    private static void appendTelegramTcpBridgeRules(JSONArray rules) throws org.json.JSONException {
+        // Explicitly forward ALL stock Telegram / third-party TG client TCP traffic (DC1..DC5 IPv4+IPv6 CIDRs
+        // on ports 443/80/5222 and Telegram domains) to Colgram's protected local MTProto-WSS bridge.
+        rules.put(new JSONObject()
+                .put("network", "tcp")
+                .put("ip_cidr", toJsonArray(telegramDcIpCidrs(true)))
+                .put("outbound", TELEGRAM_BRIDGE_OUTBOUND_TAG));
+        rules.put(new JSONObject()
+                .put("network", "tcp")
+                .put("domain_suffix", toJsonArray(TELEGRAM_DOMAIN_SUFFIXES))
+                .put("outbound", TELEGRAM_BRIDGE_OUTBOUND_TAG));
+    }
+
     private ColgramProfileBuilder() {}
 
     /**
@@ -712,13 +806,15 @@ public final class ColgramProfileBuilder {
                 finalDnsTag = "sys-dns-adguard";
             }
             JSONArray rules = new JSONArray()
-                    .put(new JSONObject().put("port", 53).put("action", "hijack-dns"))
-                    // Force instant QUIC HTTP/3 -> TCP TLS fallback (crucial for YouTube/Instagram/Discord on TSPU)
-                    .put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
+                    .put(new JSONObject().put("port", 53).put("action", "hijack-dns"));
+            appendTelegramVoipUdpRules(rules);
+            // Force instant QUIC HTTP/3 -> TCP TLS fallback (crucial for YouTube/Instagram/Discord on TSPU)
+            rules.put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
                     // Keep private/LAN traffic working cleanly even on Android < 13 where Builder.excludeRoute is unavailable.
-                    .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"))
-                    // Route remaining non-53/non-443 generic UDP directly so idle app UDP never pins CallListener SOCKS5 slots.
-                    .put(new JSONObject().put("network", "udp").put("outbound", "direct"));
+                    .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"));
+            appendTelegramTcpBridgeRules(rules);
+            // Route remaining non-53/non-443 generic UDP directly so idle app UDP never pins CallListener SOCKS5 slots.
+            rules.put(new JSONObject().put("network", "udp").put("outbound", "direct"));
             // RFC 2544 benchmark range has zero overlap with RFC 1918 / 172.16.0.0/12 exclude CIDRs.
             JSONArray tunAddrs = new JSONArray().put("198.18.0.1/30");
             JSONArray routeAddrs = new JSONArray().put("0.0.0.0/0");
@@ -744,6 +840,7 @@ public final class ColgramProfileBuilder {
                     .put("route_address", routeAddrs)
                     .put("route_exclude_address", routeExcludeAddrs)
                     .put("strict_route", true);
+            JSONObject tgBridgeOutbound = buildTelegramBridgeOutbound(host, port, username, password);
             return new JSONObject()
                     .put("log", new JSONObject().put("level", "warn").put("timestamp", true))
                     .put("dns", new JSONObject()
@@ -751,7 +848,7 @@ public final class ColgramProfileBuilder {
                             .put("final", finalDnsTag)
                             .put("strategy", enableIpv6 ? "prefer_ipv4" : "ipv4_only"))
                     .put("inbounds", new JSONArray().put(sysTun))
-                    .put("outbounds", new JSONArray().put(outbound).put(directOutbound()))
+                    .put("outbounds", new JSONArray().put(outbound).put(tgBridgeOutbound).put(directOutbound()))
                     .put("route", new JSONObject()
                             .put("final", "call-socks")
                             .put("auto_detect_interface", true)

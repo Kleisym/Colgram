@@ -13,10 +13,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -2066,6 +2068,211 @@ public final class ColgramFakeChatStore {
         }
     }
 
+    /**
+     * Atomically deletes multiple selected messages in a thread, cleans unreferenced local media files,
+     * clears pinned_msg_id if any deleted message was pinned, and notifies listeners once.
+     */
+    public static int deleteMessagesBulk(Context ctx, long threadId, Collection<Long> messageIds) {
+        if (threadId <= 0L || messageIds == null || messageIds.isEmpty()) return 0;
+        DbHelper helper = requireHelper(ctx);
+        if (helper == null) return 0;
+        Context resolvedCtx = resolveContext(ctx);
+        synchronized (DB_LOCK) {
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return 0;
+                FakeThread thread = getThreadLocked(db, threadId);
+                List<String> mediaToClean = new ArrayList<>();
+                boolean unpin = false;
+                int deleted = 0;
+                db.beginTransaction();
+                try {
+                    for (Long idObj : messageIds) {
+                        if (idObj == null || idObj <= 0L) continue;
+                        long mid = idObj;
+                        FakeMessage existing = getMessageLocked(db, mid);
+                        if (existing == null || existing.threadId != threadId) continue;
+                        int rows = db.delete("fake_messages", "id = ? AND thread_id = ?",
+                                new String[]{String.valueOf(mid), String.valueOf(threadId)});
+                        if (rows > 0) {
+                            deleted += rows;
+                            if (!existing.mediaPath.isEmpty()) mediaToClean.add(existing.mediaPath);
+                            if (!existing.thumbPath.isEmpty()) mediaToClean.add(existing.thumbPath);
+                            if (thread != null && thread.pinnedMsgId == mid) unpin = true;
+                        }
+                    }
+                    if (unpin) {
+                        ContentValues pcv = new ContentValues();
+                        pcv.put("pinned_msg_id", 0L);
+                        db.update("fake_threads", pcv, "id = ?", new String[]{String.valueOf(threadId)});
+                    }
+                    if (deleted > 0) {
+                        ContentValues tv = new ContentValues();
+                        tv.put("updated_at", System.currentTimeMillis());
+                        db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(threadId)});
+                    }
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                if (deleted > 0) {
+                    if (resolvedCtx != null) {
+                        for (int i = 0; i < mediaToClean.size(); i++) {
+                            deleteFileIfUnreferencedLocked(db, resolvedCtx, mediaToClean.get(i));
+                        }
+                    }
+                    if (thread != null) {
+                        notifyChanged(thread.account);
+                    }
+                }
+                return deleted;
+            } catch (Throwable err) {
+                logErrorQuietly("deleteMessagesBulk", err);
+                return 0;
+            }
+        }
+    }
+
+    /**
+     * Atomically flips `is_out` (Я <-> Собеседник) for all selected messages in a thread.
+     */
+    public static int switchSideBulk(Context ctx, long threadId, Collection<Long> messageIds) {
+        if (threadId <= 0L || messageIds == null || messageIds.isEmpty()) return 0;
+        DbHelper helper = requireHelper(ctx);
+        if (helper == null) return 0;
+        synchronized (DB_LOCK) {
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return 0;
+                FakeThread thread = getThreadLocked(db, threadId);
+                int flipped = 0;
+                db.beginTransaction();
+                try {
+                    for (Long idObj : messageIds) {
+                        if (idObj == null || idObj <= 0L) continue;
+                        long mid = idObj;
+                        FakeMessage existing = getMessageLocked(db, mid);
+                        if (existing == null || existing.threadId != threadId) continue;
+                        if (KIND_UNREAD_DIVIDER.equals(normalizeMsgKind(existing.msgKind))) continue;
+                        ContentValues cv = new ContentValues();
+                        cv.put("is_out", existing.isOut ? 0 : 1);
+                        int rows = db.update("fake_messages", cv, "id = ? AND thread_id = ?",
+                                new String[]{String.valueOf(mid), String.valueOf(threadId)});
+                        flipped += rows;
+                    }
+                    if (flipped > 0) {
+                        ContentValues tv = new ContentValues();
+                        tv.put("updated_at", System.currentTimeMillis());
+                        db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(threadId)});
+                    }
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                if (flipped > 0 && thread != null) {
+                    notifyChanged(thread.account);
+                }
+                return flipped;
+            } catch (Throwable err) {
+                logErrorQuietly("switchSideBulk", err);
+                return 0;
+            }
+        }
+    }
+
+    /**
+     * Copies selected messages (including isolated media files) into another FakeChat thread,
+     * optionally preserving/stamping a "Переслано от" forward header.
+     */
+    public static int forwardMessagesToThread(
+            Context ctx,
+            long targetThreadId,
+            List<FakeMessage> messages,
+            boolean asOut,
+            String forwardFromLabel,
+            long forwardFromUserId,
+            boolean includeForwardHeader) {
+        if (targetThreadId <= 0L || messages == null || messages.isEmpty()) return 0;
+        DbHelper helper = requireHelper(ctx);
+        if (helper == null) return 0;
+        Context resolvedCtx = resolveContext(ctx);
+        synchronized (DB_LOCK) {
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return 0;
+                FakeThread target = getThreadLocked(db, targetThreadId);
+                if (target == null) return 0;
+                long baseSort = queryNextSortOrderLocked(db, targetThreadId);
+                int nowSec = (int) (System.currentTimeMillis() / 1000L);
+                int inserted = 0;
+                db.beginTransaction();
+                try {
+                    for (int i = 0; i < messages.size(); i++) {
+                        FakeMessage src = messages.get(i);
+                        if (src == null) continue;
+                        FakeMessage nm = src.copy();
+                        nm.id = 0L;
+                        nm.threadId = targetThreadId;
+                        nm.isOut = asOut;
+                        nm.replyToMsgId = 0L;
+                        nm.dateSec = nowSec;
+                        nm.readState = READ_READ;
+                        if (includeForwardHeader) {
+                            if (TextUtilsCompat.isEmpty(nm.fwdFromName) && nm.fwdFromUserId == 0L) {
+                                nm.fwdFromName = nonNull(forwardFromLabel).trim();
+                                nm.fwdFromUserId = forwardFromUserId;
+                            }
+                        } else {
+                            nm.fwdFromName = "";
+                            nm.fwdFromUserId = 0L;
+                        }
+                        if (resolvedCtx != null && !src.mediaPath.isEmpty()) {
+                            File mf = new File(src.mediaPath);
+                            if (mf.isFile()) {
+                                nm.mediaPath = copyFileToThreadMedia(resolvedCtx, targetThreadId, mf, "fwd_m");
+                            }
+                        }
+                        if (resolvedCtx != null && !src.thumbPath.isEmpty()) {
+                            if (src.thumbPath.equals(src.mediaPath)) {
+                                nm.thumbPath = nm.mediaPath;
+                            } else {
+                                File tf = new File(src.thumbPath);
+                                if (tf.isFile()) {
+                                    nm.thumbPath = copyFileToThreadMedia(resolvedCtx, targetThreadId, tf, "fwd_t");
+                                }
+                            }
+                        }
+                        ContentValues cv = messageToContentValues(nm, nowSec, baseSort + i);
+                        if (db.insert("fake_messages", null, cv) > 0L) {
+                            inserted++;
+                        }
+                    }
+                    if (inserted > 0) {
+                        ContentValues tv = new ContentValues();
+                        tv.put("updated_at", System.currentTimeMillis());
+                        db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(targetThreadId)});
+                    }
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                if (inserted > 0) {
+                    notifyChanged(target.account);
+                }
+                return inserted;
+            } catch (Throwable err) {
+                logErrorQuietly("forwardMessagesToThread", err);
+                return 0;
+            }
+        }
+    }
+
+    private static final class TextUtilsCompat {
+        static boolean isEmpty(String s) {
+            return s == null || s.trim().isEmpty();
+        }
+    }
+
     public static FakeMessage duplicateMessage(Context ctx, long messageId) {
         if (messageId <= 0L) return null;
         DbHelper helper = requireHelper(ctx);
@@ -3403,5 +3610,519 @@ public final class ColgramFakeChatStore {
             }
             return Long.parseLong(token);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // CG35 Pure-JVM Layout Inset Solver, Selection State Machine & Theme Accent Guard
+    // -------------------------------------------------------------------------
+
+    /**
+     * Computes the exact bottom translation offset (in pixels) for the floating FakeChat composer bar
+     * inside an edge-to-edge (`EdgeToEdgeSupportMode.FULL`) root layout.
+     *
+     * Invariants:
+     * - When the in-app emoji panel is open, returns 0 (emoji container sits at bottom and handles nav inset).
+     * - When keyboard is hidden (`imeBottomPx == 0`) and window insets are active, returns ONLY the true
+     *   system navigation bar inset (`Math.max(0, navBarBottomPx)`) — NEVER double-applied and NEVER stale.
+     * - When keyboard is visible (`imeBottomPx > navBarBottomPx`), returns `imeBottomPx` so the composer
+     *   sits directly flush atop the IME.
+     */
+    public static int computeComposerBottomOffsetPx(
+            int imeBottomPx,
+            int navBarBottomPx,
+            boolean emojiOpen,
+            int fallbackKeyboardHeightPx,
+            boolean hasWindowInsets,
+            int imeThresholdPx) {
+        if (emojiOpen) {
+            return 0;
+        }
+        int safeNav = Math.max(0, navBarBottomPx);
+        int effectiveIme;
+        if (hasWindowInsets) {
+            effectiveIme = Math.max(0, imeBottomPx);
+        } else {
+            int threshold = Math.max(0, imeThresholdPx);
+            effectiveIme = fallbackKeyboardHeightPx > threshold ? fallbackKeyboardHeightPx : 0;
+        }
+        return Math.max(effectiveIme, safeNav);
+    }
+
+    /**
+     * Detects stock Telegram's legacy green checkbox tint (e.g. #5EC245 / #4FAE4E / #4CAF50)
+     * so FakeChat multi-selection circles never render green when the active theme accent is non-green.
+     */
+    public static boolean isLegacyGreenCheckboxColor(int argb) {
+        int r = (argb >>> 16) & 0xFF;
+        int g = (argb >>> 8) & 0xFF;
+        int b = argb & 0xFF;
+        return g >= 0x60 && (g - r) >= 24 && (g - b) >= 24;
+    }
+
+    /**
+     * Resolves the FakeChat selection checkmark circle color using the active Telegram theme accent
+     * (never legacy green unless the user's active theme accent itself is green).
+     */
+    public static int resolveSelectionAccentColor(int checkboxColor, int themeAccentColor) {
+        boolean cbOpaque = (checkboxColor >>> 24) != 0;
+        boolean accentOpaque = (themeAccentColor >>> 24) != 0;
+        if (accentOpaque) {
+            if (!cbOpaque
+                    || (isLegacyGreenCheckboxColor(checkboxColor)
+                    && !isLegacyGreenCheckboxColor(themeAccentColor))) {
+                return themeAccentColor;
+            }
+        }
+        if (cbOpaque && !isLegacyGreenCheckboxColor(checkboxColor)) {
+            return checkboxColor;
+        }
+        return 0xFF24A1DE;
+    }
+
+    /**
+     * Formats 1 or more selected FakeChat messages cleanly for clipboard copy,
+     * mirroring real Telegram ChatActivity's single- and multi-message copy format.
+     */
+    public static String formatSelectedMessagesForCopy(
+            List<FakeMessage> selected,
+            String selfName,
+            String peerName,
+            boolean isGroup) {
+        if (selected == null || selected.isEmpty()) return "";
+        if (selected.size() == 1) {
+            FakeMessage m = selected.get(0);
+            if (m == null) return "";
+            String txt = m.text == null ? "" : m.text.trim();
+            return txt.isEmpty() ? formatMessagePreview(m) : txt;
+        }
+        String safeSelf = (selfName == null || selfName.trim().isEmpty()) ? "Я" : selfName.trim();
+        String safePeer = (peerName == null || peerName.trim().isEmpty()) ? "Собеседник" : peerName.trim();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < selected.size(); i++) {
+            FakeMessage m = selected.get(i);
+            if (m == null) continue;
+            String body = (m.text == null || m.text.trim().isEmpty())
+                    ? formatMessagePreview(m)
+                    : m.text.trim();
+            if (body.isEmpty()) continue;
+            String author;
+            if (m.isOut) {
+                author = safeSelf;
+            } else if (isGroup && m.senderName != null && !m.senderName.trim().isEmpty()) {
+                author = m.senderName.trim();
+            } else {
+                author = safePeer;
+            }
+            if (sb.length() > 0) {
+                sb.append("\n\n");
+            }
+            sb.append(author).append(":\n").append(body);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Pure-JVM multi-selection state machine for FakeChat messages (1:1 real ChatActivity semantics).
+     */
+    public static final class SelectionState {
+        private final LinkedHashSet<Long> selectedIds = new LinkedHashSet<>();
+
+        public boolean isActive() {
+            return !selectedIds.isEmpty();
+        }
+
+        public int count() {
+            return selectedIds.size();
+        }
+
+        public boolean isSelected(long messageId) {
+            return messageId > 0L && selectedIds.contains(messageId);
+        }
+
+        public boolean enterWith(long messageId) {
+            selectedIds.clear();
+            if (messageId > 0L) {
+                selectedIds.add(messageId);
+                return true;
+            }
+            return false;
+        }
+
+        public boolean toggle(long messageId) {
+            if (messageId <= 0L) return false;
+            if (selectedIds.contains(messageId)) {
+                selectedIds.remove(messageId);
+                return false;
+            }
+            selectedIds.add(messageId);
+            return true;
+        }
+
+        public boolean select(long messageId) {
+            return messageId > 0L && selectedIds.add(messageId);
+        }
+
+        public boolean deselect(long messageId) {
+            return messageId > 0L && selectedIds.remove(messageId);
+        }
+
+        public void clear() {
+            selectedIds.clear();
+        }
+
+        public Set<Long> snapshotIds() {
+            return Collections.unmodifiableSet(new LinkedHashSet<>(selectedIds));
+        }
+
+        public int retainExisting(Collection<Long> existingIds) {
+            if (existingIds == null || existingIds.isEmpty()) {
+                selectedIds.clear();
+                return 0;
+            }
+            selectedIds.retainAll(existingIds);
+            return selectedIds.size();
+        }
+
+        public List<FakeMessage> getOrderedSelectedMessages(List<FakeMessage> chronologicalMessages) {
+            List<FakeMessage> out = new ArrayList<>();
+            if (selectedIds.isEmpty() || chronologicalMessages == null || chronologicalMessages.isEmpty()) {
+                return out;
+            }
+            for (int i = 0; i < chronologicalMessages.size(); i++) {
+                FakeMessage m = chronologicalMessages.get(i);
+                if (m != null && selectedIds.contains(m.id)) {
+                    out.add(m);
+                }
+            }
+            return out;
+        }
+
+        public boolean canReplySingle(List<FakeMessage> chronologicalMessages) {
+            if (selectedIds.size() != 1) return false;
+            List<FakeMessage> list = getOrderedSelectedMessages(chronologicalMessages);
+            return list.size() == 1 && KIND_MESSAGE.equals(normalizeMsgKind(list.get(0).msgKind));
+        }
+
+        public boolean canEditSingle(List<FakeMessage> chronologicalMessages) {
+            return canReplySingle(chronologicalMessages);
+        }
+
+        public boolean canSwitchSide(List<FakeMessage> chronologicalMessages) {
+            List<FakeMessage> list = getOrderedSelectedMessages(chronologicalMessages);
+            for (int i = 0; i < list.size(); i++) {
+                if (!KIND_UNREAD_DIVIDER.equals(normalizeMsgKind(list.get(i).msgKind))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public boolean canCopy(List<FakeMessage> chronologicalMessages) {
+            List<FakeMessage> list = getOrderedSelectedMessages(chronologicalMessages);
+            return !list.isEmpty();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // CG35 Pure-JVM Left-Swipe-to-Reply Gesture Tracker & VoIP Call Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Pure-JVM state machine for 1:1 Telegram ChatActivity left-swipe-to-reply.
+     *
+     * Invariants:
+     * - Only left drag (`dx < -touchSlop && |dx| > |dy|`) activates horizontal bubble slide.
+     * - Right drag (`dx > +touchSlop && |dx| > |dy|`) immediately cancels tracking so
+     *   ActionBarLayout swipe-back works freely without interference.
+     * - Vertical drag (`|dy| > touchSlop && |dy| >= |dx|`) immediately yields to RecyclerView scroll.
+     * - Active horizontal offset is strictly bounded in `[-maxDragPx .. 0f]` with smooth rubber-band
+     *   resistance past `softLimitPx`.
+     * - `ACTION_CANCEL` ALWAYS resets offset to `0f` and NEVER triggers reply.
+     */
+    public static final class SwipeReplyTracker {
+        public static final int ACTION_NONE = 0;
+        public static final int ACTION_ACTIVATED = 1;
+        public static final int ACTION_MOVED = 2;
+        public static final int ACTION_CANCELLED = 3;
+        public static final int ACTION_TRIGGER_REPLY = 4;
+        public static final int ACTION_SNAP_BACK = 5;
+
+        private final float touchSlopPx;
+        private final float triggerThresholdPx;
+        private final float softLimitPx;
+        private final float maxDragPx;
+
+        private boolean tracking;
+        private boolean active;
+        private boolean hapticFired;
+        private int pointerId = -1;
+        private long targetMessageId;
+        private float downX;
+        private float downY;
+        private float currentOffsetPx;
+
+        public SwipeReplyTracker(float touchSlopPx, float triggerThresholdPx, float softLimitPx, float maxDragPx) {
+            this.touchSlopPx = Math.max(1f, touchSlopPx);
+            this.triggerThresholdPx = Math.max(1f, triggerThresholdPx);
+            this.softLimitPx = Math.max(this.triggerThresholdPx, softLimitPx);
+            this.maxDragPx = Math.max(this.softLimitPx, maxDragPx);
+        }
+
+        public boolean onDown(int pointerId, long messageId, float x, float y) {
+            reset();
+            if (messageId <= 0L) {
+                return false;
+            }
+            this.pointerId = pointerId;
+            this.targetMessageId = messageId;
+            this.downX = x;
+            this.downY = y;
+            this.currentOffsetPx = 0f;
+            this.tracking = true;
+            this.active = false;
+            this.hapticFired = false;
+            return true;
+        }
+
+        public int onMove(int pointerId, float x, float y, boolean listScrollIdle) {
+            if (!tracking || pointerId != this.pointerId) {
+                return ACTION_NONE;
+            }
+            float dx = x - downX;
+            float dy = y - downY;
+            if (!active) {
+                if (!listScrollIdle) {
+                    reset();
+                    return ACTION_CANCELLED;
+                }
+                float absDx = Math.abs(dx);
+                float absDy = Math.abs(dy);
+                if (dx > touchSlopPx && absDx > absDy) {
+                    reset();
+                    return ACTION_CANCELLED;
+                }
+                if (absDy > touchSlopPx && absDy >= absDx) {
+                    reset();
+                    return ACTION_CANCELLED;
+                }
+                if (dx < -touchSlopPx && absDx > absDy) {
+                    active = true;
+                    currentOffsetPx = computeRubberBandOffsetPx(dx);
+                    return ACTION_ACTIVATED;
+                }
+                return ACTION_NONE;
+            }
+            currentOffsetPx = computeRubberBandOffsetPx(dx);
+            return ACTION_MOVED;
+        }
+
+        public float computeRubberBandOffsetPx(float dx) {
+            float deadzone = Math.min(touchSlopPx * 0.5f, triggerThresholdPx * 0.2f);
+            float rawLeft = Math.max(0f, -dx - deadzone);
+            if (rawLeft <= 0f) {
+                return 0f;
+            }
+            float clamped = rawLeft <= softLimitPx
+                    ? rawLeft
+                    : Math.min(maxDragPx, softLimitPx + (rawLeft - softLimitPx) * 0.25f);
+            return -clamped;
+        }
+
+        public boolean consumeHapticIfCrossed() {
+            if (!active) {
+                return false;
+            }
+            float absOffset = Math.abs(currentOffsetPx);
+            if (!hapticFired && absOffset >= triggerThresholdPx) {
+                hapticFired = true;
+                return true;
+            }
+            if (hapticFired && absOffset < triggerThresholdPx * 0.85f) {
+                hapticFired = false;
+            }
+            return false;
+        }
+
+        public int onUpOrCancel(boolean cancelled) {
+            if (!tracking && !active) {
+                currentOffsetPx = 0f;
+                return ACTION_NONE;
+            }
+            boolean wasActive = active;
+            boolean trigger = !cancelled && wasActive && Math.abs(currentOffsetPx) >= triggerThresholdPx;
+            tracking = false;
+            active = false;
+            hapticFired = false;
+            pointerId = -1;
+            if (cancelled) {
+                currentOffsetPx = 0f;
+                targetMessageId = 0L;
+                return ACTION_CANCELLED;
+            }
+            if (!wasActive) {
+                currentOffsetPx = 0f;
+                targetMessageId = 0L;
+                return ACTION_NONE;
+            }
+            return trigger ? ACTION_TRIGGER_REPLY : ACTION_SNAP_BACK;
+        }
+
+        public void reset() {
+            tracking = false;
+            active = false;
+            hapticFired = false;
+            pointerId = -1;
+            targetMessageId = 0L;
+            downX = 0f;
+            downY = 0f;
+            currentOffsetPx = 0f;
+        }
+
+        public void clearOffset() {
+            currentOffsetPx = 0f;
+        }
+
+        public boolean isTracking() {
+            return tracking;
+        }
+
+        public boolean isActive() {
+            return active;
+        }
+
+        public boolean isHapticFired() {
+            return hapticFired;
+        }
+
+        public int getPointerId() {
+            return pointerId;
+        }
+
+        public long getTargetMessageId() {
+            return targetMessageId;
+        }
+
+        public float getCurrentOffsetPx() {
+            return currentOffsetPx;
+        }
+    }
+
+    public static final int VOIP_MODE_OUTGOING = 0;
+    public static final int VOIP_MODE_INCOMING = 1;
+    public static final int VOIP_MODE_ACTIVE = 2;
+
+    public static final int VOIP_STAGE_RINGING = 0;
+    public static final int VOIP_STAGE_CONNECTING = 1;
+    public static final int VOIP_STAGE_EXCHANGING_KEYS = 2;
+    public static final int VOIP_STAGE_CONNECTED = 3;
+    public static final int VOIP_STAGE_INCOMING = 4;
+
+    private static final String[] DEFAULT_VOIP_KEY_EMOJIS = new String[]{
+            "\uD83E\uDD8A", "\uD83D\uDE80", "\uD83D\uDC8E", "\u26A1"
+    };
+
+    public static String[] defaultVoipKeyEmojis() {
+        return Arrays.copyOf(DEFAULT_VOIP_KEY_EMOJIS, DEFAULT_VOIP_KEY_EMOJIS.length);
+    }
+
+    /**
+     * Parses up to 4 Unicode emoji tokens from user input (whitespace-separated or adjacent),
+     * preserving surrogate pairs, variation selectors (FE0F), and ZWJ sequences, and padding
+     * any missing slots from the authentic default 4-emoji set.
+     */
+    public static String[] parseVoipKeyEmojis(String raw) {
+        String[] out = defaultVoipKeyEmojis();
+        if (raw == null) {
+            return out;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return out;
+        }
+        List<String> tokens = new ArrayList<>(4);
+        String[] parts = trimmed.split("\\s+");
+        if (parts.length >= 2) {
+            for (int i = 0; i < parts.length && tokens.size() < 4; i++) {
+                String p = parts[i].trim();
+                if (!p.isEmpty()) {
+                    tokens.add(p);
+                }
+            }
+        } else {
+            int i = 0;
+            int len = trimmed.length();
+            while (i < len && tokens.size() < 4) {
+                int start = i;
+                int cp = trimmed.codePointAt(i);
+                i += Character.charCount(cp);
+                while (i < len) {
+                    int nextCp = trimmed.codePointAt(i);
+                    if (nextCp == 0xFE0F || nextCp == 0xFE0E
+                            || (nextCp >= 0x1F3FB && nextCp <= 0x1F3FF)) {
+                        i += Character.charCount(nextCp);
+                    } else if (nextCp == 0x200D) {
+                        i += Character.charCount(nextCp);
+                        if (i < len) {
+                            int joined = trimmed.codePointAt(i);
+                            i += Character.charCount(joined);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                String tok = trimmed.substring(start, i).trim();
+                if (!tok.isEmpty()) {
+                    tokens.add(tok);
+                }
+            }
+        }
+        for (int i = 0; i < tokens.size() && i < 4; i++) {
+            out[i] = tokens.get(i);
+        }
+        return out;
+    }
+
+    /** Formats a Telegram VoIP call timer identically to `VoIPTimerView` (`00:01`, `12:34`, `1:05:24`). */
+    public static String formatVoipTimer(int totalSeconds) {
+        int sec = Math.max(0, totalSeconds);
+        int h = sec / 3600;
+        int m = (sec % 3600) / 60;
+        int s = sec % 60;
+        if (h > 0) {
+            return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        }
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
+    /** Parses customizable Fake VoIP start duration from `"95"`, `"05:24"`, or `"1:05:24"`. */
+    public static int parseVoipStartDurationSec(String raw) {
+        if (raw == null) return 0;
+        String s = raw.trim();
+        if (s.isEmpty()) return 0;
+        try {
+            if (!s.contains(":")) {
+                int v = Integer.parseInt(s);
+                return Math.max(0, Math.min(86399, v));
+            }
+            String[] p = s.split(":");
+            if (p.length == 2) {
+                int m = Math.max(0, Integer.parseInt(p[0].trim()));
+                int sec = Math.max(0, Integer.parseInt(p[1].trim()));
+                return Math.max(0, Math.min(86399, m * 60 + sec));
+            }
+            if (p.length == 3) {
+                int h = Math.max(0, Integer.parseInt(p[0].trim()));
+                int m = Math.max(0, Integer.parseInt(p[1].trim()));
+                int sec = Math.max(0, Integer.parseInt(p[2].trim()));
+                return Math.max(0, Math.min(86399, h * 3600 + m * 60 + sec));
+            }
+        } catch (NumberFormatException ignored) {}
+        return 0;
+    }
+
+    public static int clampVoipSignalBars(int bars) {
+        if (bars < 1) return 1;
+        if (bars > 4) return 4;
+        return bars;
     }
 }

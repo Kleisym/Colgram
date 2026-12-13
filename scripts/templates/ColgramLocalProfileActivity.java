@@ -571,7 +571,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 final TL_stars.StarGift cg = filtered.get(i);
                 final TLRPC.Document doc = cg.getDocument();
                 String title = !TextUtils.isEmpty(cg.title) ? cg.title : ("Подарок #" + (i + 1));
-                String priceTag = (cg.stars > 0 ? ("★ " + cg.stars) : "Подарок") + (cg.limited ? " · Lim" : "");
+                String priceTag = (cg.stars > 0 ? (cg.stars + " зв.") : "Подарок") + (cg.limited ? " · Lim" : "");
                 LinearLayout card = makeCatalogGridCard(act, pal, doc, title, priceTag, cg.can_upgrade);
                 card.setOnClickListener(v -> showCatalogGiftQuickActionSheet(cg, sheetRef[0]));
                 row.addView(card, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, i % cols == 0 ? 0 : 6, 0, 0, 0));
@@ -636,7 +636,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 R.drawable.menu_stars_gift));
         items.add(ColgramUiKit.ChoiceItem.of(
                 "Добавить как обычный подарок (1 тап)",
-                "Оригинальный вид Telegram · ★ " + Math.max(1L, cg.stars) + (cg.limited ? " · лимитированный" : ""),
+                "Оригинальный вид Telegram · " + Math.max(1L, cg.stars) + " зв." + (cg.limited ? " · лимитированный" : ""),
                 R.drawable.menu_gift));
         items.add(ColgramUiKit.ChoiceItem.of(
                 "Настроить в конструкторе NFT",
@@ -772,7 +772,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
 
             int ink = draft.isUnique ? ColgramThemePolicy.contrastInkOn(0xFF000000 | draft.centerRgb) : pal.textPrimary;
             String titleStr = TextUtils.isEmpty(draft.title) ? "Подарок" : draft.title;
-            previewTitle.setText(draft.isUnique ? (titleStr + " #" + draft.num) : (titleStr + " · ★ " + Math.max(1L, draft.starsCost)));
+            previewTitle.setText(draft.isUnique ? (titleStr + " #" + draft.num) : (titleStr + " · " + Math.max(1L, draft.starsCost) + " зв."));
             previewTitle.setTextColor(ink);
             StringBuilder sub = new StringBuilder();
             sub.append(draft.isUnique ? ("NFT · " + draft.backdropName) : (draft.limited ? "Лимитированный" : "Обычный"));
@@ -890,7 +890,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         if (cg == null) continue;
                         final TLRPC.Document doc = cg.getDocument();
                         boolean selected = draft.catalogGiftId == cg.id && cg.id != 0L;
-                        String chipTitle = !TextUtils.isEmpty(cg.title) ? cg.title : ("★" + cg.stars);
+                        String chipTitle = !TextUtils.isEmpty(cg.title) ? cg.title : (cg.stars + " зв.");
                         LinearLayout card = makeModelChipCard(act, pal, selected, doc, null, chipTitle);
                         card.setOnClickListener(v -> {
                             applyCatalogGiftToDraft(cg, draft);
@@ -2404,10 +2404,10 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
 
             if (enabled && cos.starRatingEnabled) {
                 ratingPill.setVisibility(VISIBLE);
-                ratingPill.setText("★ Уровень " + cos.starRatingLevel + " · " + cos.starRatingStars);
+                ratingPill.setText("Уровень " + cos.starRatingLevel + " · " + cos.starRatingStars + " зв.");
                 ratingPill.setTextColor(ink);
                 ratingPill.setBackground(ColgramUiKit.makeRoundedBg(
-                        ColgramUiKit.withAlpha(ink, 0x1E), 999f, ColgramUiKit.withAlpha(ink, 0x3A), 1f));
+                        ColgramUiKit.withAlpha(ink, 0x1E), 999f, 0, 0f));
             } else {
                 ratingPill.setVisibility(GONE);
             }
@@ -2563,7 +2563,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
             if (spec.isUnique) {
                 sub.append(spec.backdropName).append(" · ").append(formatRarityLabel(spec));
             } else {
-                sub.append("★ ").append(Math.max(1L, spec.starsCost)).append(spec.limited ? " · Лимитированный" : " · Обычный");
+                sub.append(Math.max(1L, spec.starsCost)).append(" зв.").append(spec.limited ? " · Лимитированный" : " · Обычный");
             }
             subtitleView.setText(sub.toString());
 
@@ -2792,7 +2792,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                             R.drawable.msg_customize, ColgramMenuChrome.COLOR_INDIGO, true);
                 } else if (position == starRatingRow) {
                     String val = cos.starRatingEnabled
-                            ? ("Уровень " + cos.starRatingLevel + " · " + cos.starRatingStars + " ★")
+                            ? ("Уровень " + cos.starRatingLevel + " · " + cos.starRatingStars + " зв.")
                             : "Выключено";
                     ColgramMenuChrome.applyDetailIcon(d, "Локальный рейтинг звёзд", val,
                             R.drawable.filled_rating_crown, ColgramMenuChrome.COLOR_AMBER, true);

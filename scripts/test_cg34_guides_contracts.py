@@ -203,9 +203,9 @@ class Cg34GuidesContractsTest(unittest.TestCase):
         ):
             self.assertIn(sym, src, f"ColgramGuideSheet missing {sym}")
 
-        # Verify exactly 6 GuideSpec entries are registered in ALL_GUIDES
+        # Verify at least the 6 original CG34 GuideSpec entries are registered in ALL_GUIDES (CG35 expands to 9+)
         guide_defs = re.findall(r"new GuideSpec\(", src)
-        self.assertEqual(len(guide_defs), 6, f"Expected 6 GuideSpec entries, found {len(guide_defs)}")
+        self.assertGreaterEqual(len(guide_defs), 6, f"Expected >= 6 GuideSpec entries, found {len(guide_defs)}")
 
     def test_spotlight_overlay_lifecycle_cutout_autoscroll_and_tap_through(self):
         src = _read(TEMPLATES / "ColgramSpotlightOverlay.java")

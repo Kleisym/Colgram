@@ -78,8 +78,156 @@ public final class ColgramWarpTunnel {
     private static volatile boolean rotating;
     /** Why the last attempt died, shown to the user instead of a silent dead toggle. */
     private static volatile String lastFailure;
+    /** Non-fatal failover state: WARP was blocked/dropped so polymorphic WSS/DPI bypass keeps Telegram online. */
+    private static volatile boolean failoverBypassActive;
+    private static volatile boolean autoRecoverWanted;
+    private static volatile String failoverNotice;
+    private static volatile long lastAutoRecoverAttemptAtMs;
+    private static final java.util.concurrent.atomic.AtomicBoolean autoRecoverInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    static final long AUTO_RECOVER_COOLDOWN_MS = 30_000L;
 
     private ColgramWarpTunnel() {}
+
+    public static boolean isFailoverBypassActive() {
+        return failoverBypassActive && !isUp();
+    }
+
+    public static boolean isAutoRecoverWanted() {
+        return autoRecoverWanted && !isUp();
+    }
+
+    public static String failoverStatus() {
+        if (!isFailoverBypassActive()) return null;
+        String msg = failoverNotice;
+        return (msg == null || msg.isEmpty())
+                ? "WARP заблокирован сетью · работает авто-обход (WSS/DPI)"
+                : msg;
+    }
+
+    static String buildFailoverStatusMessage(String reason) {
+        if (reason == null || reason.trim().isEmpty()) {
+            return "WARP недоступен в этой сети · активен авто-обход (WSS/DPI)";
+        }
+        String trimmed = reason.trim();
+        if (trimmed.contains("авто-обход")) return trimmed;
+        if (trimmed.length() > 72) trimmed = trimmed.substring(0, 72) + "…";
+        return "WARP недоступен (" + trimmed + ") · активен авто-обход (WSS/DPI)";
+    }
+
+    /** Pure decision gate for network-change WARP auto-recovery after bypass failover. */
+    static boolean shouldAttemptAutoRecovery(boolean wanted, boolean warpUp, boolean inForeground,
+                                             long lastAttemptMs, long nowMs) {
+        if (!wanted || warpUp || !inForeground) return false;
+        if (lastAttemptMs > 0L && nowMs >= lastAttemptMs
+                && (nowMs - lastAttemptMs) < AUTO_RECOVER_COOLDOWN_MS) {
+            return false;
+        }
+        return true;
+    }
+
+    private static long safeElapsedMs() {
+        try {
+            return android.os.SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {
+            return System.currentTimeMillis();
+        }
+    }
+
+    static void resetFailoverStateForTest() {
+        failoverBypassActive = false;
+        autoRecoverWanted = false;
+        failoverNotice = null;
+        lastAutoRecoverAttemptAtMs = 0L;
+        autoRecoverInFlight.set(false);
+        up = false;
+        connected = false;
+        masqueSession = false;
+        lastFailure = null;
+    }
+
+    /**
+     * Zero-crash automatic failover: when WARP cannot handshake or drops on a hard-blocked carrier,
+     * never crash or leave Telegram dead — immediately keep Telegram connected via Colgram's
+     * polymorphic MTProto-WSS/DPI bypass and remember to auto-recover when the network changes.
+     */
+    public static void engageBypassFailover(Context ctx, String reason, boolean enableAutoRecover) {
+        up = false;
+        connected = false;
+        lastFailure = reason;
+        failoverBypassActive = true;
+        autoRecoverWanted = enableAutoRecover;
+        failoverNotice = buildFailoverStatusMessage(reason);
+        try {
+            if (ctx != null) {
+                ColgramConfig.setWarpEnabled(false);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
+                ColgramDpiBypass.startImmediately();
+            }
+            ColgramDpiBypass.clearConnectionFailureBackoff();
+            ColgramDpiBypass.clearTransientCooldowns();
+        } catch (Throwable ignored) {}
+        if (ctx != null) {
+            final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            try {
+                ColgramProxyManager.ensureLocalBaseRoute(app);
+                ColgramProxyManager.notifyProxySettingsChanged();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    static void onBackgroundWarpDropped(Context ctx, String reason, boolean enableAutoRecover) {
+        Log.w(TAG, "WARP dropped in background (" + reason + "); engaging zero-crash WSS/DPI bypass failover");
+        engageBypassFailover(ctx, reason, enableAutoRecover);
+    }
+
+    /** Refreshes MASQUE heartbeat immediately when waking from Doze / returning to foreground. */
+    public static void onForegroundOrWake(Context ctx) {
+        if (masqueSession && ColgramWarpMasqueTunnel.isUp()) {
+            ColgramWarpMasqueTunnel.refreshHeartbeatIfActive(ctx);
+        }
+    }
+
+    /** Attempts silent background WARP recovery on a new network if previous attempt failed over to bypass. */
+    public static void onNetworkAvailableForAutoRecovery(Context ctx) {
+        if (ctx == null) return;
+        final long now = safeElapsedMs();
+        if (!shouldAttemptAutoRecovery(autoRecoverWanted, isUp(), ColgramUiBridge.isAppInForeground(),
+                lastAutoRecoverAttemptAtMs, now)) {
+            return;
+        }
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        try {
+            if (android.net.VpnService.prepare(app) != null) return;
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (!autoRecoverInFlight.compareAndSet(false, true)) return;
+        lastAutoRecoverAttemptAtMs = now;
+        final long epoch = ColgramRouteEpoch.snapshot();
+        Thread t = new Thread(() -> {
+            try {
+                if (!ColgramRouteEpoch.isCurrent(epoch) || !autoRecoverWanted || isUp()) return;
+                Log.i(TAG, "network changed; attempting silent WARP auto-recovery after bypass failover");
+                bringUp(app, epoch);
+                if (isUp() && ColgramRouteEpoch.isCurrent(epoch)) {
+                    ColgramConfig.setWarpEnabled(true);
+                    ColgramProxyManager.notifyProxySettingsChanged();
+                    Log.i(TAG, "WARP auto-recovery succeeded on new network");
+                }
+            } catch (Throwable failed) {
+                Log.w(TAG, "WARP auto-recovery deferred (staying on WSS/DPI bypass): " + failed.getMessage());
+                engageBypassFailover(app, failed.getMessage(), true);
+            } finally {
+                autoRecoverInFlight.set(false);
+            }
+        }, "colgram-warp-autorecover");
+        t.setDaemon(true);
+        t.start();
+    }
 
     /** Reflectively resolved backend class, or null when the artifact is missing. */
     public static boolean isBackendAvailable() {
@@ -317,40 +465,39 @@ public final class ColgramWarpTunnel {
      */
     private static String resolvedEndpointAddress() {
         String name = ColgramWarp.endpointHost();
-        // The NAME is the primary shape, and this is a correction of an earlier reading of the code.
-        // libwg-go resolves a hostname itself: InetEndpoint.parse marks a non-literal host unresolved
-        // and GoBackend.setState retries DNS_RESOLUTION_RETRIES times before failing with
-        // DNS_RESOLUTION_FAILURE. A pinned literal cannot be changed without restarting the session,
-        // so an anycast address that moves takes the tunnel down with it; a name is re-resolved by the
-        // backend and survives the move without us touching anything.
-        //
-        // The literal is kept as a FALLBACK, and only for the case the name cannot cover: a resolver
-        // the network has filtered, which is a real thing here - this project's own DoH resolver
-        // exists for it. So the pin is what the session uses when the system resolver will not answer.
+        // Prefer a DoH-validated / rotated Cloudflare IP literal whenever ISP DNS fails OR returns
+        // a poisoned/non-Cloudflare sinkhole address (127.0.0.1, RFC1918, ISP blockpage).
         String literal = ColgramWarp.currentEndpointAddress();
-        boolean systemResolverWorks = systemResolves(name);
-        if (systemResolverWorks) {
+        if (systemResolvesToCloudflare(name)) {
             Log.i(TAG, "the endpoint will be dialled by name (" + name
                     + "), so a change of Cloudflare's address needs no restart");
             return name;
         }
         if (literal != null && !literal.trim().isEmpty()) {
-            Log.i(TAG, "the system resolver does not answer for " + name
-                    + ", so the session will use the literal " + literal);
+            Log.i(TAG, "system DNS blocked/poisoned for " + name
+                    + "; using validated Cloudflare literal " + literal);
             return literal.trim();
         }
         Log.w(TAG, "neither the name nor a literal is usable for the WARP endpoint: " + name);
         return name;
     }
 
-    /** Whether the platform resolver can answer for the endpoint's name right now. */
-    private static boolean systemResolves(String name) {
+    /** True only when the platform resolver resolves {@code name} to a genuine Cloudflare WARP IP. */
+    static boolean systemResolvesToCloudflare(String name) {
         if (name == null || name.trim().isEmpty()) return false;
         String trimmed = name.trim();
-        // A literal needs no resolver, so the question does not arise for it.
-        if (trimmed.indexOf(':') < 0 && trimmed.split("\\.").length == 4) return true;
+        if (trimmed.indexOf(':') < 0 && trimmed.split("\\.").length == 4) {
+            return ColgramWarp.isPlausibleCloudflareWarpIp(trimmed);
+        }
         try {
-            return java.net.InetAddress.getByName(trimmed) != null;
+            java.net.InetAddress[] addrs = java.net.InetAddress.getAllByName(trimmed);
+            if (addrs == null || addrs.length == 0) return false;
+            for (java.net.InetAddress addr : addrs) {
+                if (addr != null && ColgramWarp.isPlausibleCloudflareWarpIp(addr.getHostAddress())) {
+                    return true;
+                }
+            }
+            return false;
         } catch (Throwable t) {
             return false;
         }
@@ -411,6 +558,9 @@ public final class ColgramWarpTunnel {
             connected = up;
             if (!up) throw new IllegalStateException(ColgramWarpMasqueTunnel.failure());
             lastFailure = null;
+            failoverBypassActive = false;
+            autoRecoverWanted = false;
+            failoverNotice = null;
             ColgramProxyManager.onOverlayTransportChanged(ctx, routeEpoch);
             Log.i(TAG, "WARP up over MASQUE, verdict " + ColgramWarpMasqueTunnel.trace());
             return;
@@ -490,6 +640,9 @@ public final class ColgramWarpTunnel {
         connected = false;
         masqueSession = false;
         rotating = false;
+        failoverBypassActive = false;
+        autoRecoverWanted = false;
+        failoverNotice = null;
         // The device-wide switch is the fourth thing that has to go down with the tunnel.
         //
         // It is a separate flag, it defaults to ON, and nothing cleared it here, so "WARP off"
@@ -655,6 +808,9 @@ public final class ColgramWarpTunnel {
 
     public static void clearFailure() {
         lastFailure = null;
+        failoverBypassActive = false;
+        autoRecoverWanted = false;
+        failoverNotice = null;
     }
 
     /**
@@ -792,11 +948,9 @@ public final class ColgramWarpTunnel {
     }
 
     private static void disableStalledTunnel(Context ctx, String reason) {
-        Log.e(TAG, "Disabling WARP: " + reason);
-        lastFailure = reason;
+        Log.e(TAG, "Disabling stalled WARP and engaging WSS/DPI bypass failover: " + reason);
         bringDown(ctx);
-        ColgramConfig.setWarpEnabled(false);
-        ColgramProxyManager.notifyProxySettingsChanged();
+        engageBypassFailover(ctx, reason, true);
     }
 
     private static Object stateState(Class<?> stateCls, String name) throws Exception {

@@ -168,12 +168,8 @@ public class ColgramEditHistorySheet {
             else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) allowHandleDismiss[0] = false;
             return false;
         });
-        View pill = new View(act);
-        GradientDrawable pillBg = new GradientDrawable();
-        pillBg.setColor(dark ? 0x44FFFFFF : 0x300F172A);
-        pillBg.setCornerRadius(dp(99));
-        pill.setBackground(pillBg);
-        handleZone.addView(pill, LayoutHelper.createFrame(42, 4.5f, Gravity.CENTER));
+        handleZone.addView(ColgramUiKit.makeDragHandle(act, pal),
+                LayoutHelper.createFrame(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP, Gravity.CENTER));
         root.addView(handleZone, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         // Header row
@@ -199,13 +195,7 @@ public class ColgramEditHistorySheet {
         subtitleView.setTextColor(textSecondary);
         titleCol.addView(subtitleView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
-        TextView closeBtn = new TextView(act);
-        closeBtn.setText("✕");
-        closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setTextColor(textSecondary);
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
-        ColgramMenuChrome.attachTactileFeedback(closeBtn, 99, pal.chipSurface, cardStroke, dark ? 0x28FFFFFF : 0x180F172A);
-        closeBtn.setOnClickListener(v -> sheet.dismiss());
+        ImageView closeBtn = ColgramMenuChrome.makeSheetCloseButton(act, pal, sheet::dismiss);
         headerRow.addView(closeBtn, LayoutHelper.createLinear(34, 34));
 
         final int maxScrollH = Math.max(dp(220), Math.min(dp(540), (int) (AndroidUtilities.displaySize.y * 0.66f)));
@@ -365,7 +355,7 @@ public class ColgramEditHistorySheet {
                             newerTextCompare = item.textEntry.text == null ? null : item.textEntry.text.trim();
                         }
                         View rowWithRail = wrapWithTimelineRail(act, card, i == timeline.size() - 1,
-                                item.isMedia ? pal.semanticCyan : accentColor, dark);
+                                item.isMedia ? pal.semanticCyan : accentColor, pal.borderSubtle);
                         animateCard(rowWithRail, animIdx++);
                         list.addView(rowWithRail, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
                     }
@@ -375,7 +365,7 @@ public class ColgramEditHistorySheet {
         reloadTimeline[0].run();
     }
 
-    private static View wrapWithTimelineRail(Context ctx, View card, boolean isLast, int dotColor, boolean dark) {
+    private static View wrapWithTimelineRail(Context ctx, View card, boolean isLast, int dotColor, int lineColor) {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
 
@@ -393,7 +383,7 @@ public class ColgramEditHistorySheet {
 
         if (!isLast) {
             View line = new View(ctx);
-            line.setBackgroundColor(dark ? 0x24FFFFFF : 0x1E0F172A);
+            line.setBackgroundColor(lineColor);
             rail.addView(line, LayoutHelper.createLinear(2, LayoutHelper.MATCH_PARENT, 0, 5, 0, 0));
         }
 
@@ -585,7 +575,7 @@ public class ColgramEditHistorySheet {
             copyBtn.setSingleLine(true);
             copyBtn.setPadding(dp(9), dp(3.5f), dp(9), dp(3.5f));
             ColgramMenuChrome.attachTactileFeedback(copyBtn, 999,
-                    pal.chipSurface, cardStroke, dark ? 0x28FFFFFF : 0x160F172A);
+                    pal.chipSurface, 0, Theme.getColor(Theme.key_listSelector));
             copyBtn.setOnClickListener(v -> {
                 try {
                     ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
