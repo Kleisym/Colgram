@@ -14,6 +14,7 @@ Verifies:
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import sys
 import tempfile
@@ -155,7 +156,7 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
             _check_java_brace_balance(_read_norm(p), p.name)
 
         for p in (br_path, pr_path):
-            _assert_uniform_eol(self, p, expect_crlf=True)
+            _assert_uniform_eol(self, p, expect_crlf=(os.name == "nt"))
             _check_java_brace_balance(_read_norm(p), p.name)
 
         cfg = _read_norm(cfg_path)
