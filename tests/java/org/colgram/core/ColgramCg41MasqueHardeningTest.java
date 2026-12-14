@@ -332,7 +332,7 @@ public final class ColgramCg41MasqueHardeningTest {
         check(stalled.pollNextWritableFrameForTest() == null,
                 "Exhausted peerConnSendWindow must block data polling");
 
-        long t0 = 100_000L;
+        long t0 = System.nanoTime() / 1_000_000L + 100L;
         check(!stalled.checkWatchdogAt(t0), "First stall observation arms peerWindowStalledSinceMs without closing");
         check(stalled.peerWindowStalledSinceMs() == t0,
                 "peerWindowStalledSinceMs must record t0=" + t0 + ", got " + stalled.peerWindowStalledSinceMs());
@@ -346,14 +346,15 @@ public final class ColgramCg41MasqueHardeningTest {
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2Carrier.createForTest(
                         null, null, new ByteArrayInputStream(new byte[0]),
                         new ByteArrayOutputStream(), null, false);
+        long t1 = System.nanoTime() / 1_000_000L + 100L;
         recovering.setPeerSendWindowsForTest(0L, 65_535L);
         recovering.sendIpPacket(pkt, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.TX_PRIO_BULK);
-        recovering.checkWatchdogAt(t0);
-        check(recovering.peerWindowStalledSinceMs() == t0, "Stall timer armed before WINDOW_UPDATE");
+        recovering.checkWatchdogAt(t1);
+        check(recovering.peerWindowStalledSinceMs() == t1, "Stall timer armed before WINDOW_UPDATE");
         recovering.applyPeerWindowUpdate(0, 65_535);
         check(recovering.peerWindowStalledSinceMs() == 0L,
                 "applyPeerWindowUpdate opening window MUST reset peerWindowStalledSinceMs to 0");
-        check(!recovering.checkWatchdogAt(t0 + 7_000L) && recovering.isOpen(),
+        check(!recovering.checkWatchdogAt(t1 + 7_000L) && recovering.isOpen(),
                 "Recovered carrier must NOT be closed after WINDOW_UPDATE");
     }
 
