@@ -99,6 +99,9 @@ public final class ColgramFakeChatStore {
     public static final String MEDIA_VOICE = "voice";
     public static final String MEDIA_STICKER = "sticker";
     public static final String MEDIA_GIF = "gif";
+    public static final String MEDIA_FILE = "file";
+    public static final String MEDIA_AUDIO = "audio";
+    public static final String MEDIA_LOCATION = "location";
 
     // Service event subtypes
     public static final String SERVICE_CALL_INCOMING = "call_in";
@@ -481,6 +484,11 @@ public final class ColgramFakeChatStore {
         public static final String META_DOC_DC_ID = "doc_dc_id";
         public static final String META_DOC_MIME_TYPE = "doc_mime_type";
         public static final String META_STICKER_ALT = "sticker_alt";
+        public static final String META_FILE_NAME = "file_name";
+        public static final String META_AUDIO_TITLE = "audio_title";
+        public static final String META_AUDIO_PERFORMER = "audio_performer";
+        public static final String META_GEO_LAT = "geo_lat";
+        public static final String META_GEO_LNG = "geo_lng";
 
         public Map<String, String> getServiceMeta() {
             return deserializeServiceMeta(serviceMetaJson);
@@ -521,6 +529,65 @@ public final class ColgramFakeChatStore {
             } else {
                 meta.put(META_REPLY_DELETED_NAME, trimmed);
             }
+            setServiceMeta(meta);
+        }
+
+        public String getFileName() {
+            Map<String, String> meta = getServiceMeta();
+            String n = meta.get(META_FILE_NAME);
+            return n != null ? n : "";
+        }
+
+        public void setFileName(String fileName) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            String trimmed = fileName != null ? fileName.trim() : "";
+            if (trimmed.isEmpty()) {
+                meta.remove(META_FILE_NAME);
+            } else {
+                meta.put(META_FILE_NAME, trimmed);
+            }
+            setServiceMeta(meta);
+        }
+
+        public String getAudioTitle() {
+            Map<String, String> meta = getServiceMeta();
+            String n = meta.get(META_AUDIO_TITLE);
+            return n != null ? n : "";
+        }
+
+        public String getAudioPerformer() {
+            Map<String, String> meta = getServiceMeta();
+            String n = meta.get(META_AUDIO_PERFORMER);
+            return n != null ? n : "";
+        }
+
+        public void setAudioMetadata(String title, String performer) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            String t = title != null ? title.trim() : "";
+            String p = performer != null ? performer.trim() : "";
+            if (t.isEmpty()) meta.remove(META_AUDIO_TITLE);
+            else meta.put(META_AUDIO_TITLE, t);
+            if (p.isEmpty()) meta.remove(META_AUDIO_PERFORMER);
+            else meta.put(META_AUDIO_PERFORMER, p);
+            setServiceMeta(meta);
+        }
+
+        public double getGeoLat() {
+            String raw = getServiceMeta().get(META_GEO_LAT);
+            if (raw == null || raw.isEmpty()) return 0.0;
+            try { return Double.parseDouble(raw); } catch (NumberFormatException ignored) { return 0.0; }
+        }
+
+        public double getGeoLng() {
+            String raw = getServiceMeta().get(META_GEO_LNG);
+            if (raw == null || raw.isEmpty()) return 0.0;
+            try { return Double.parseDouble(raw); } catch (NumberFormatException ignored) { return 0.0; }
+        }
+
+        public void setGeoCoords(double lat, double lng) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            meta.put(META_GEO_LAT, String.valueOf(lat));
+            meta.put(META_GEO_LNG, String.valueOf(lng));
             setServiceMeta(meta);
         }
 
@@ -1412,6 +1479,21 @@ public final class ColgramFakeChatStore {
         }
         if (MEDIA_GIF.equals(m.mediaType)) {
             return body.isEmpty() ? "GIF" : ("GIF: " + body);
+        }
+        if (MEDIA_FILE.equals(m.mediaType)) {
+            String fn = m.getFileName();
+            if (!fn.isEmpty()) return body.isEmpty() ? fn : (fn + ": " + body);
+            return body.isEmpty() ? "Файл" : ("Файл: " + body);
+        }
+        if (MEDIA_AUDIO.equals(m.mediaType)) {
+            String title = m.getAudioTitle();
+            String performer = m.getAudioPerformer();
+            if (!performer.isEmpty() && !title.isEmpty()) return performer + " — " + title;
+            if (!title.isEmpty()) return title;
+            return "Музыка (" + formatDurationMmSs(m.mediaDuration) + ")";
+        }
+        if (MEDIA_LOCATION.equals(m.mediaType)) {
+            return body.isEmpty() ? "Геопозиция" : body;
         }
         return body.isEmpty() ? "Пустое сообщение" : body;
     }
@@ -4394,5 +4476,96 @@ public final class ColgramFakeChatStore {
         if (bars < 1) return 1;
         if (bars > 4) return 4;
         return bars;
+    }
+
+    // -------------------------------------------------------------------------
+    // CG37 Pure-Java Reaction Toggle, Double-Tap Parsing & Reply Header Helpers
+    // -------------------------------------------------------------------------
+
+    public static final String DEFAULT_DOUBLE_TAP_REACTION = "\u2764\uFE0F";
+
+    /**
+     * Toggles a reaction (standard Unicode emoji or Telegram custom emoji documentId)
+     * on a FakeMessage in place and re-normalizes `chosenOrder` indices.
+     *
+     * @return {@code true} if the reaction was added, {@code false} if removed or invalid.
+     */
+    public static boolean toggleReaction(FakeMessage msg, String emoticon, long documentId) {
+        if (msg == null) return false;
+        String normEmoji = emoticon == null ? "" : emoticon.trim();
+        if (documentId == 0L && normEmoji.isEmpty()) return false;
+        List<FakeReaction> list = msg.getReactions();
+        String targetKey = documentId != 0L ? ("doc:" + documentId) : ("emo:" + normEmoji);
+        int foundIdx = -1;
+        for (int i = 0; i < list.size(); i++) {
+            FakeReaction existing = list.get(i);
+            if (existing != null && targetKey.equals(existing.key())) {
+                foundIdx = i;
+                break;
+            }
+        }
+        boolean added;
+        if (foundIdx >= 0) {
+            list.remove(foundIdx);
+            added = false;
+        } else {
+            FakeReaction nr = documentId != 0L
+                    ? FakeReaction.customEmoji(documentId, 1, true)
+                    : FakeReaction.unicode(normEmoji, 1, true);
+            nr.chosen = true;
+            nr.count = 1;
+            list.add(nr);
+            added = true;
+        }
+        for (int i = 0; i < list.size(); i++) {
+            list.get(i).chosenOrder = i;
+        }
+        msg.setReactions(list);
+        return added;
+    }
+
+    /**
+     * Extracts custom emoji documentId from Telegram's `MediaDataController.getDoubleTapReaction()`
+     * format (`"animated_<docId>"`), returning `0L` for standard Unicode emojis or invalid values.
+     */
+    public static long parseAnimatedReactionDocId(String doubleTapSetting) {
+        if (doubleTapSetting == null) return 0L;
+        String trimmed = doubleTapSetting.trim();
+        if (!trimmed.startsWith("animated_")) return 0L;
+        try {
+            long id = Long.parseLong(trimmed.substring(9).trim());
+            return id > 0L ? id : 0L;
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Resolves the Unicode emoticon for a double-tap reaction setting, returning `""` when the
+     * setting points to a custom emoji (`"animated_<docId>"`) and defaulting to red heart when blank.
+     */
+    public static String resolveDoubleTapReactionEmoji(String doubleTapSetting) {
+        if (parseAnimatedReactionDocId(doubleTapSetting) != 0L) {
+            return "";
+        }
+        if (doubleTapSetting == null || doubleTapSetting.trim().isEmpty()) {
+            return DEFAULT_DOUBLE_TAP_REACTION;
+        }
+        String trimmed = doubleTapSetting.trim();
+        if (trimmed.startsWith("animated_")) {
+            return DEFAULT_DOUBLE_TAP_REACTION;
+        }
+        return trimmed;
+    }
+
+    /**
+     * Returns ONLY the clean sender display name for reply preview bars — never prefixes
+     * with AI-slop labels like "Цитата · ", "Ответ · ", or "Ответ (цитата)".
+     */
+    public static String formatCleanReplyAuthor(String primaryName, String fallbackName) {
+        String primary = primaryName == null ? "" : primaryName.trim();
+        if (!primary.isEmpty()) return primary;
+        String fallback = fallbackName == null ? "" : fallbackName.trim();
+        return fallback;
     }
 }

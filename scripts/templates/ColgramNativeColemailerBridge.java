@@ -189,6 +189,8 @@ public final class ColgramNativeColemailerBridge {
     private static volatile String activeRunCurrentTitle = "";
     private static volatile long activeRunStartedAtMs = 0L;
     private static volatile Runnable runProgressListener = null;
+    private static final java.util.concurrent.CopyOnWriteArraySet<Runnable> broadcastStateListeners =
+            new java.util.concurrent.CopyOnWriteArraySet<>();
 
     private static final Map<String, Long> recentIncomingDedupe = new LinkedHashMap<String, Long>(256, 0.75f, true) {
         @Override
@@ -377,6 +379,29 @@ public final class ColgramNativeColemailerBridge {
         runProgressListener = listener;
     }
 
+    public static void addBroadcastStateListener(Runnable listener) {
+        if (listener != null) {
+            broadcastStateListeners.add(listener);
+        }
+    }
+
+    public static void removeBroadcastStateListener(Runnable listener) {
+        if (listener != null) {
+            broadcastStateListeners.remove(listener);
+        }
+    }
+
+    public static void notifyBroadcastStateChanged() {
+        if (broadcastStateListeners.isEmpty()) return;
+        AndroidUtilities.runOnUIThread(() -> {
+            for (Runnable l : broadcastStateListeners) {
+                try {
+                    l.run();
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
     public static RunSnapshot getRunSnapshot() {
         return new RunSnapshot(
                 activeRunRunning, activeRunPaused, activeRunCampaign,
@@ -389,6 +414,7 @@ public final class ColgramNativeColemailerBridge {
         if (l != null) {
             AndroidUtilities.runOnUIThread(l);
         }
+        notifyBroadcastStateChanged();
     }
 
     public static boolean pauseActiveRun() {
@@ -521,6 +547,261 @@ public final class ColgramNativeColemailerBridge {
 
     public static void syncFoldersIntoEngine(int account) {
         syncFoldersIntoEngine(account, true);
+    }
+
+    public static String resolveDialogTitlePublic(int account, long dialogId) {
+        return resolveDialogTitle(account, dialogId);
+    }
+
+    public static boolean isCampaignActivelyRunning(ColgramColemailerEngine.BroadcastCampaign c) {
+        if (c == null) return false;
+        boolean hasPayload = !TextUtils.isEmpty(c.text) || !TextUtils.isEmpty(c.mediaPath);
+        if (c.enabled && hasPayload && ColgramConfig.isBroadcasterEnabled()) {
+            return true;
+        }
+        return activeRunRunning && !activeRunPaused && c.name != null && c.name.equals(activeRunCampaign);
+    }
+
+    public static boolean hasAnyActiveBroadcast(int account) {
+        if (activeRunRunning && !activeRunPaused) {
+            return true;
+        }
+        if (!ColgramConfig.isBroadcasterEnabled()) {
+            return false;
+        }
+        List<ColgramColemailerEngine.BroadcastCampaign> saved =
+                ColgramColemailerEngine.getInstance().listSavedCampaigns(account);
+        for (int i = 0, n = saved.size(); i < n; i++) {
+            if (isCampaignActivelyRunning(saved.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isDialogTargetedByCampaign(
+            int account, ColgramColemailerEngine.BroadcastCampaign c, long dialogId) {
+        if (c == null || dialogId == 0L) return false;
+        if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) return false;
+        if (c.excludeChatIds.contains(dialogId)) return false;
+        if (c.getTargetChatsSnapshot().contains(dialogId) || c.includeChatIds.contains(dialogId)) {
+            return true;
+        }
+        if (c.folderIds.isEmpty() && c.folderNames.isEmpty() && TextUtils.isEmpty(c.folderName)) {
+            return false;
+        }
+        MessagesController mc = MessagesController.getInstance(account);
+        if (mc == null) return false;
+        TLRPC.Dialog d = mc.dialogs_dict.get(dialogId);
+        if (d == null) return false;
+        if ((c.filterFlags & ColgramColemailerEngine.FILTER_SKIP_ARCHIVED) != 0 && d.folder_id == 1) {
+            return false;
+        }
+        if ((c.filterFlags & ColgramColemailerEngine.FILTER_SKIP_MUTED) != 0 && mc.isDialogMuted(dialogId, 0)) {
+            return false;
+        }
+        boolean dmsOnly = (c.filterFlags & ColgramColemailerEngine.FILTER_DMS_ONLY) != 0;
+        boolean groupsOnly = (c.filterFlags & ColgramColemailerEngine.FILTER_GROUPS_ONLY) != 0;
+        if (dmsOnly && !groupsOnly && dialogId < 0L) return false;
+        if (groupsOnly && !dmsOnly && dialogId > 0L) return false;
+        ArrayList<MessagesController.DialogFilter> filters = mc.getDialogFilters();
+        if (filters == null || filters.isEmpty()) return false;
+        AccountInstance ai = AccountInstance.getInstance(account);
+        for (int i = 0, n = filters.size(); i < n; i++) {
+            MessagesController.DialogFilter f = filters.get(i);
+            if (f == null || f.isDefault()) continue;
+            boolean match = c.folderIds.contains(f.id);
+            if (!match && !TextUtils.isEmpty(f.name)) {
+                String fn = f.name.trim();
+                if (!TextUtils.isEmpty(c.folderName) && fn.equalsIgnoreCase(c.folderName.trim())) {
+                    match = true;
+                } else {
+                    for (String wanted : c.folderNames) {
+                        if (wanted != null && fn.equalsIgnoreCase(wanted.trim())) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (match && f.includesDialog(ai, dialogId, d)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static List<ColgramColemailerEngine.BroadcastCampaign> getCampaignsForDialog(int account, long dialogId) {
+        if (dialogId == 0L) return Collections.emptyList();
+        List<ColgramColemailerEngine.BroadcastCampaign> saved =
+                ColgramColemailerEngine.getInstance().listSavedCampaigns(account);
+        if (saved.isEmpty()) return Collections.emptyList();
+        List<ColgramColemailerEngine.BroadcastCampaign> out = new ArrayList<>();
+        for (int i = 0, n = saved.size(); i < n; i++) {
+            ColgramColemailerEngine.BroadcastCampaign c = saved.get(i);
+            if (isDialogTargetedByCampaign(account, c, dialogId)) {
+                out.add(c);
+            }
+        }
+        return out;
+    }
+
+    public static List<ColgramColemailerEngine.BroadcastCampaign> getActiveCampaignsForDialog(int account, long dialogId) {
+        List<ColgramColemailerEngine.BroadcastCampaign> all = getCampaignsForDialog(account, dialogId);
+        if (all.isEmpty()) return Collections.emptyList();
+        List<ColgramColemailerEngine.BroadcastCampaign> active = new ArrayList<>();
+        for (int i = 0, n = all.size(); i < n; i++) {
+            ColgramColemailerEngine.BroadcastCampaign c = all.get(i);
+            if (isCampaignActivelyRunning(c)) {
+                active.add(c);
+            }
+        }
+        return active;
+    }
+
+    /** Pauses all active broadcasts targeting dialogId while keeping 100% of saved settings intact. */
+    public static List<String> pauseCampaignsForDialog(int account, long dialogId) {
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        List<ColgramColemailerEngine.BroadcastCampaign> active = getActiveCampaignsForDialog(account, dialogId);
+        if (active.isEmpty()) return Collections.emptyList();
+        List<String> pausedNames = new ArrayList<>(active.size());
+        for (int i = 0, n = active.size(); i < n; i++) {
+            ColgramColemailerEngine.BroadcastCampaign c = active.get(i);
+            if (c.enabled) {
+                engine.setCampaignEnabled(c.name, false);
+            }
+            pausedNames.add(c.name);
+        }
+        if (activeRunRunning && !activeRunPaused && pausedNames.contains(activeRunCampaign)) {
+            pauseActiveRun();
+        }
+        rescheduleScheduler();
+        notifyBroadcastStateChanged();
+        return pausedNames;
+    }
+
+    /** Resumes paused saved broadcasts targeting dialogId without altering their settings. */
+    public static List<String> resumePausedCampaignsForDialog(int account, long dialogId) {
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        List<ColgramColemailerEngine.BroadcastCampaign> all = getCampaignsForDialog(account, dialogId);
+        if (all.isEmpty()) return Collections.emptyList();
+        List<String> resumedNames = new ArrayList<>();
+        for (int i = 0, n = all.size(); i < n; i++) {
+            ColgramColemailerEngine.BroadcastCampaign c = all.get(i);
+            boolean hasPayload = !TextUtils.isEmpty(c.text) || !TextUtils.isEmpty(c.mediaPath);
+            if (!isCampaignActivelyRunning(c) && hasPayload) {
+                engine.setCampaignEnabled(c.name, true);
+                resumedNames.add(c.name);
+            }
+        }
+        if (!resumedNames.isEmpty()) {
+            ColgramConfig.setBroadcasterEnabled(true);
+            engine.armMissingBaselines(account, System.currentTimeMillis() / 1000L);
+            if (activeRunRunning && activeRunPaused && resumedNames.contains(activeRunCampaign)) {
+                resumeActiveRun();
+            }
+            rescheduleScheduler();
+            notifyBroadcastStateChanged();
+        }
+        return resumedNames;
+    }
+
+    public static int resumeCampaignsByName(int account, List<String> names) {
+        if (names == null || names.isEmpty()) return 0;
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        ColgramConfig.setBroadcasterEnabled(true);
+        int changed = engine.setCampaignsEnabledByName(names, true);
+        if (activeRunRunning && activeRunPaused && names.contains(activeRunCampaign)) {
+            resumeActiveRun();
+            if (changed == 0) changed = 1;
+        }
+        engine.armMissingBaselines(account, System.currentTimeMillis() / 1000L);
+        rescheduleScheduler();
+        notifyBroadcastStateChanged();
+        return changed;
+    }
+
+    /** Pauses EVERY running broadcast (scheduled + live run) while keeping 100% of campaigns saved. */
+    public static List<String> pauseAllActiveCampaigns(int account) {
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        List<String> paused = new ArrayList<>(engine.pauseAllActiveCampaignNames(account));
+        if (activeRunRunning && !activeRunPaused) {
+            String runName = activeRunCampaign;
+            pauseActiveRun();
+            if (!TextUtils.isEmpty(runName) && !paused.contains(runName)) {
+                paused.add(runName);
+            }
+        }
+        rescheduleScheduler();
+        notifyBroadcastStateChanged();
+        return paused;
+    }
+
+    public static boolean setCampaignPausedState(int account, String campaignName, boolean enabled) {
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        boolean ok = engine.setCampaignEnabled(campaignName, enabled);
+        if (!ok) return false;
+        if (enabled) {
+            ColgramConfig.setBroadcasterEnabled(true);
+            engine.armMissingBaselines(account, System.currentTimeMillis() / 1000L);
+            if (activeRunRunning && activeRunPaused && campaignName.equals(activeRunCampaign)) {
+                resumeActiveRun();
+            }
+        } else {
+            if (activeRunRunning && !activeRunPaused && campaignName.equals(activeRunCampaign)) {
+                pauseActiveRun();
+            }
+        }
+        rescheduleScheduler();
+        notifyBroadcastStateChanged();
+        return true;
+    }
+
+    public static boolean excludeDialogFromCampaign(int account, String campaignName, long dialogId) {
+        boolean ok = ColgramColemailerEngine.getInstance().excludeDialogFromCampaign(campaignName, dialogId);
+        if (ok) {
+            rescheduleScheduler();
+            notifyBroadcastStateChanged();
+        }
+        return ok;
+    }
+
+    public static boolean deleteCampaignPermanently(int account, String campaignName) {
+        if (TextUtils.isEmpty(campaignName)) return false;
+        if (activeRunRunning && campaignName.equals(activeRunCampaign)) {
+            stopActiveRun();
+        }
+        boolean removed = ColgramColemailerEngine.getInstance().removeCampaign(campaignName);
+        if (removed) {
+            rescheduleScheduler();
+            notifyBroadcastStateChanged();
+        }
+        return removed;
+    }
+
+    public static String formatCampaignScheduleSummary(ColgramColemailerEngine.BroadcastCampaign c) {
+        if (c == null) return "ручной";
+        if (c.mode == ColgramColemailerEngine.MODE_COUNTER && c.counterThreshold > 0) {
+            return "каждые " + c.counterThreshold + " смс";
+        }
+        if (c.mode == ColgramColemailerEngine.MODE_HYBRID && c.counterThreshold > 0) {
+            return formatIntervalShort(c.intervalSec) + " + " + c.counterThreshold + " смс";
+        }
+        if (c.repeatIntervalMin > 0) {
+            return "каждые " + formatIntervalShort(c.repeatIntervalMin * 60L);
+        }
+        if (!ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME.equals(c.name) && c.intervalSec > 0L) {
+            return "каждые " + formatIntervalShort(c.intervalSec);
+        }
+        return "джиттер " + c.minDelaySec + "–" + c.maxDelaySec + " с";
+    }
+
+    private static String formatIntervalShort(long sec) {
+        if (sec <= 0L) return "ручной";
+        if (sec % 86400L == 0L) return (sec / 86400L) + " д";
+        if (sec % 3600L == 0L) return (sec / 3600L) + " ч";
+        if (sec % 60L == 0L) return (sec / 60L) + " мин";
+        return sec + " с";
     }
 
     private static String resolveDialogTitle(int account, long dialogId) {
@@ -1815,6 +2096,7 @@ public final class ColgramNativeColemailerBridge {
                 if (arg.equals("вкл") || arg.equals("on") || arg.equals("1")) {
                     ColgramConfig.setBroadcasterEnabled(true);
                     rescheduleScheduler();
+                    notifyBroadcastStateChanged();
                     return "📨 Рассыльщик Colgram включён. Для запуска используйте !старт или откройте настройки рассылки.";
                 }
                 if (arg.equals("выкл") || arg.equals("off") || arg.equals("0")) {
@@ -1822,6 +2104,7 @@ public final class ColgramNativeColemailerBridge {
                     camp.enabled = false;
                     engine.addOrUpdateCampaign(camp);
                     ColgramConfig.setBroadcasterEnabled(false);
+                    notifyBroadcastStateChanged();
                     return "📨 Рассыльщик Colgram выключен и остановлен.";
                 }
                 List<ColgramColemailerEngine.DialogCandidate> resolved = resolveCampaignCandidates(account, camp);
@@ -2035,6 +2318,7 @@ public final class ColgramNativeColemailerBridge {
                 }
                 engine.addOrUpdateCampaign(camp);
                 rescheduleScheduler();
+                notifyBroadcastStateChanged();
                 return cmd.intA > 0
                         ? "📨 Автоповтор установлен: каждые " + cmd.intA + " мин."
                         : "📨 Автоповтор отключён.";
@@ -2612,6 +2896,7 @@ public final class ColgramNativeColemailerBridge {
                 engine.armMissingBaselines(account, System.currentTimeMillis() / 1000L);
                 ColgramConfig.setBroadcasterEnabled(true);
                 rescheduleScheduler();
+                notifyBroadcastStateChanged();
                 showToast("Кампания сохранена: " + campName,
                         "Режим " + modeTitle(spec.mode) + ", чатов: " + c.targetChats.size());
                 return true;
@@ -2622,11 +2907,15 @@ public final class ColgramNativeColemailerBridge {
                 if (parts.length > 1) {
                     boolean ok = engine.setCampaignEnabled(parts[1], false);
                     rescheduleScheduler();
-                    showToast(ok ? "Кампания приостановлена" : "Кампания не найдена", parts[1]);
+                    notifyBroadcastStateChanged();
+                    showToast(ok ? "Кампания на паузе (сохранена)" : "Кампания не найдена", parts[1]);
                 } else {
-                    ColgramConfig.setBroadcasterEnabled(false);
-                    stopScheduler();
-                    showToast("Авторассылка остановлена", "Включить: `.продолжить` или в настройках Colgram");
+                    List<String> paused = pauseAllActiveCampaigns(account);
+                    if (paused.isEmpty()) {
+                        ColgramConfig.setBroadcasterEnabled(false);
+                        stopScheduler();
+                    }
+                    showToast("Рассылки на паузе (сохранены)", "Включить: `.продолжить` или в меню чата ⋮");
                 }
                 return true;
             }
@@ -2635,13 +2924,19 @@ public final class ColgramNativeColemailerBridge {
             case ".resume": {
                 if (parts.length > 1) {
                     boolean ok = engine.setCampaignEnabled(parts[1], true);
-                    engine.armMissingBaselines(account, System.currentTimeMillis() / 1000L);
-                    rescheduleScheduler();
-                    showToast(ok ? "Кампания возобновлена" : "Кампания не найдена", parts[1]);
-                } else {
                     ColgramConfig.setBroadcasterEnabled(true);
                     engine.armMissingBaselines(account, System.currentTimeMillis() / 1000L);
                     rescheduleScheduler();
+                    notifyBroadcastStateChanged();
+                    showToast(ok ? "Кампания возобновлена" : "Кампания не найдена", parts[1]);
+                } else {
+                    List<String> resumed = resumePausedCampaignsForDialog(account, dialogId);
+                    if (resumed.isEmpty()) {
+                        ColgramConfig.setBroadcasterEnabled(true);
+                        engine.armMissingBaselines(account, System.currentTimeMillis() / 1000L);
+                        rescheduleScheduler();
+                        notifyBroadcastStateChanged();
+                    }
                     showToast("Авторассылка активна", "Событийный планировщик (0% нагрузки в простое)");
                 }
                 return true;

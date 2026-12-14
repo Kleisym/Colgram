@@ -2,9 +2,10 @@
 """
 update_upstream.py — Check and prepare upstream DrKLO/Telegram updates for Colgram.
 
-Inspects the local Telegram-Src version from gradle.properties / BuildVars.java, queries
-DrKLO/Telegram tags from GitHub, compares semantic versions, and optionally checks
-local Colgram syntax/patch compatibility via scripts/colgram-check.py.
+Inspects the local Telegram-Src version from gradle.properties / BuildVars.java (or
+config/telegram-native.json), queries DrKLO/Telegram tags, commits, and gradle.properties
+(with GITHUB_TOKEN auth & zero-rate-limit raw/redirect fallbacks), resolves commit-backed
+versions into checkoutable refs, and optionally runs scripts/colgram-check.py.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,6 +26,8 @@ DEFAULT_UPSTREAM_REPO = "DrKLO/Telegram"
 DOTTED_VERSION_RE = re.compile(r"(\d+(?:\.\d+)+)")
 COMMIT_UPDATE_VERSION_RE = re.compile(r"\bupdate\s+to\s+(\d+(?:\.\d+)+)", re.IGNORECASE)
 TRAILING_BUILD_RE = re.compile(r"[_-](\d+)$")
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+GRADLE_VERSION_RE = re.compile(r"^\s*APP_VERSION_NAME\s*=\s*([^\r\n#]+)", re.MULTILINE)
 
 
 def parse_semver_tuple(raw: Optional[str]) -> Tuple[int, ...]:
@@ -73,11 +77,114 @@ def parse_commit_update_version(message: Optional[str]) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def parse_gradle_properties_version(content: Optional[str]) -> Optional[str]:
+    """Extracts dotted APP_VERSION_NAME from gradle.properties text."""
+    if not content:
+        return None
+    m = GRADLE_VERSION_RE.search(content)
+    if not m:
+        return None
+    raw = m.group(1).strip().split("-colgram.", 1)[0].strip()
+    dm = DOTTED_VERSION_RE.search(raw)
+    return dm.group(1) if dm else None
+
+
+def _github_headers(accept: str = "application/vnd.github+json") -> Dict[str, str]:
+    headers = {
+        "Accept": accept,
+        "User-Agent": "Colgram-Upstream-Sync",
+    }
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _http_get_json(url: str, timeout: int = 12) -> Any:
+    req = urllib.request.Request(url, headers=_github_headers("application/vnd.github+json"))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return json.loads(raw)
+
+
+def _http_get_text(url: str, timeout: int = 12) -> str:
+    req = urllib.request.Request(url, headers=_github_headers("text/plain, */*"))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_latest_release_redirect_tag(
+    repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12
+) -> Optional[str]:
+    """Resolves /releases/latest HTTP redirect Location into a tag name without GitHub API quota."""
+    url = f"https://github.com/{repo}/releases/latest"
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(url, headers={"User-Agent": "Colgram-Upstream-Sync"}, method="HEAD")
+    try:
+        opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as err:
+        if err.code in (301, 302, 303, 307, 308):
+            loc = err.headers.get("Location") or ""
+            marker = "/releases/tag/"
+            idx = loc.find(marker)
+            if idx >= 0:
+                tail = loc[idx + len(marker) :].split("?", 1)[0].split("#", 1)[0].strip("/")
+                if tail:
+                    return urllib.parse.unquote(tail)
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    return None
+
+
+def fetch_gradle_properties_version(
+    repo: str = DEFAULT_UPSTREAM_REPO, branch: str = "master", timeout: int = 12
+) -> Optional[str]:
+    """Reads APP_VERSION_NAME directly from raw.githubusercontent.com (no API rate limit)."""
+    url = f"https://raw.githubusercontent.com/{repo}/{branch}/gradle.properties"
+    try:
+        text = _http_get_text(url, timeout=timeout)
+        return parse_gradle_properties_version(text)
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+
+def fetch_default_branch_head_sha(
+    repo: str = DEFAULT_UPSTREAM_REPO, branch: str = "master", timeout: int = 12
+) -> Optional[str]:
+    """Resolves the HEAD commit SHA for the upstream default branch (API + git ls-remote fallback)."""
+    try:
+        data = _http_get_json(f"https://api.github.com/repos/{repo}/commits/{branch}", timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("sha"), str) and HEX_SHA_RE.match(data["sha"]):
+            return data["sha"]
+    except (urllib.error.URLError, ValueError, OSError):
+        pass
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", f"https://github.com/{repo}.git", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            sha = proc.stdout.strip().split()[0]
+            if HEX_SHA_RE.match(sha):
+                return sha
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def fetch_latest_commit_release(
     repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12
 ) -> Tuple[Optional[str], Optional[str]]:
     """Checks recent commits for 'update to X.Y.Z' when upstream stops pushing Git tags."""
-    commits_url = f"https://api.github.com/repos/{repo}/commits?per_page=10"
+    commits_url = f"https://api.github.com/repos/{repo}/commits?per_page=30"
     try:
         payload = _http_get_json(commits_url, timeout=timeout)
         if not isinstance(payload, list):
@@ -104,13 +211,13 @@ def fetch_latest_commit_release(
         return None, None
 
 
-def fetch_tag_commit_sha(
+def _resolve_git_tag_sha_only(
     tag: Optional[str], repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12
 ) -> Optional[str]:
-    """Resolves the commit SHA for an upstream Git tag (or commit-fallback version) via GitHub API."""
+    """Resolves a real Git tag ref on upstream into its target commit SHA (or None if not a Git tag)."""
     if not tag:
         return None
-    ref_url = f"https://api.github.com/repos/{repo}/git/ref/tags/{tag}"
+    ref_url = f"https://api.github.com/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}"
     try:
         ref_data = _http_get_json(ref_url, timeout=timeout)
         if isinstance(ref_data, dict):
@@ -126,11 +233,78 @@ def fetch_tag_commit_sha(
                     return sha
     except (urllib.error.URLError, ValueError, OSError):
         pass
+    return None
+
+
+def fetch_tag_commit_sha(
+    tag: Optional[str], repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12
+) -> Optional[str]:
+    """Resolves the commit SHA for an upstream Git tag (or commit-fallback version) via GitHub API."""
+    if not tag:
+        return None
+    if HEX_SHA_RE.match(tag.strip()):
+        return tag.strip()
+
+    tag_sha = _resolve_git_tag_sha_only(tag, repo=repo, timeout=timeout)
+    if tag_sha:
+        return tag_sha
 
     commit_ver, commit_sha = fetch_latest_commit_release(repo=repo, timeout=timeout)
     if commit_ver and commit_sha and parse_semver_tuple(commit_ver) == parse_semver_tuple(tag):
         return commit_sha
+
+    # Final fallback when API commits list didn't contain an explicit "update to X.Y.Z" subject:
+    raw_ver = fetch_gradle_properties_version(repo=repo, timeout=timeout)
+    if raw_ver and parse_semver_tuple(raw_ver) == parse_semver_tuple(tag):
+        return fetch_default_branch_head_sha(repo=repo, timeout=timeout)
     return None
+
+
+def resolve_upstream_ref(
+    spec: str, repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12
+) -> Dict[str, Any]:
+    """Resolves a version string, tag, branch, SHA, or 'upstream-latest' into a checkoutable Git ref."""
+    clean = (spec or "").strip()
+    if not clean or clean in ("latest", "pinned"):
+        return {"spec": clean, "ref_type": "pinned", "checkout_ref": "", "version": None, "commit": None}
+    if HEX_SHA_RE.match(clean):
+        return {"spec": clean, "ref_type": "commit", "checkout_ref": clean, "version": None, "commit": clean}
+
+    if clean == "upstream-latest":
+        latest_tag = fetch_latest_upstream_tag(repo=repo, timeout=timeout)
+        if not latest_tag:
+            head_sha = fetch_default_branch_head_sha(repo=repo, timeout=timeout)
+            return {
+                "spec": clean,
+                "ref_type": "commit" if head_sha else "branch",
+                "checkout_ref": head_sha or "master",
+                "version": None,
+                "commit": head_sha,
+            }
+        clean = latest_tag
+
+    tag_sha = _resolve_git_tag_sha_only(clean, repo=repo, timeout=timeout)
+    if tag_sha:
+        return {
+            "spec": spec,
+            "ref_type": "tag",
+            "checkout_ref": clean,
+            "version": clean,
+            "commit": tag_sha,
+        }
+
+    resolved_sha = fetch_tag_commit_sha(clean, repo=repo, timeout=timeout)
+    if resolved_sha:
+        return {
+            "spec": spec,
+            "ref_type": "commit",
+            "checkout_ref": resolved_sha,
+            "version": clean,
+            "commit": resolved_sha,
+        }
+
+    # Assume caller supplied an explicit branch/tag name if lookup couldn't verify remotely.
+    return {"spec": spec, "ref_type": "branch", "checkout_ref": clean, "version": clean, "commit": None}
 
 
 def read_local_version(telegram_dir: str) -> str:
@@ -173,6 +347,8 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
     ]
     if report.get("remote_commit"):
         lines.append(f"- **Remote commit:** `{report['remote_commit']}`")
+    if report.get("remote_checkout_ref"):
+        lines.append(f"- **Checkout ref:** `{report['remote_checkout_ref']}`")
     if report.get("recommended_ci_command"):
         lines.append(f"- **Rebuild command:** `{report['recommended_ci_command']}`")
     if "syntax_check_ok" in report:
@@ -182,21 +358,8 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _http_get_json(url: str, timeout: int = 12) -> Any:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "Colgram-Upstream-Sync",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    return json.loads(raw)
-
-
 def fetch_latest_upstream_tag(repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 12) -> Optional[str]:
-    """Fetches the highest upstream release version from tags, releases, and /commits fallback."""
+    """Fetches the highest upstream release version from tags, commits, gradle.properties, and releases."""
     candidates: List[str] = []
 
     tags_url = f"https://api.github.com/repos/{repo}/tags?per_page=20"
@@ -214,6 +377,19 @@ def fetch_latest_upstream_tag(repo: str = DEFAULT_UPSTREAM_REPO, timeout: int = 
     commit_ver, _ = fetch_latest_commit_release(repo=repo, timeout=timeout)
     if commit_ver:
         candidates.append(commit_ver)
+
+    if candidates:
+        candidates.sort(key=parse_semver_tuple, reverse=True)
+        return candidates[0]
+
+    # Zero-API-rate-limit fallbacks (triggered if api.github.com returned 403/429 or was unreachable):
+    raw_ver = fetch_gradle_properties_version(repo=repo, timeout=timeout)
+    if raw_ver:
+        candidates.append(raw_ver)
+
+    redirect_tag = fetch_latest_release_redirect_tag(repo=repo, timeout=timeout)
+    if redirect_tag and DOTTED_VERSION_RE.search(redirect_tag):
+        candidates.append(redirect_tag)
 
     if candidates:
         candidates.sort(key=parse_semver_tuple, reverse=True)
@@ -254,26 +430,39 @@ def inspect_upstream_status(
 ) -> Dict[str, Any]:
     """Computes complete upstream sync report without mutating the repository."""
     tg_dir = telegram_dir or os.path.join(repo_root, "Telegram-Src")
+    pinned = read_pinned_config(repo_root)
     local_ver = read_local_version(tg_dir)
     if local_ver == "unknown" and telegram_dir is None:
-        pinned = read_pinned_config(repo_root)
         if isinstance(pinned.get("telegram_version"), str) and pinned["telegram_version"].strip():
             local_ver = pinned["telegram_version"].strip()
+    local_commit = str(pinned.get("telegram_commit") or "").strip() or None
+
     remote_tag = override_remote_tag or fetch_latest_upstream_tag(repo=upstream_repo)
     update_available = bool(remote_tag and is_upstream_newer(local_ver, remote_tag))
-    remote_commit = (
-        fetch_tag_commit_sha(remote_tag, repo=upstream_repo)
-        if (update_available and not override_remote_tag)
-        else None
+    remote_commit = None
+    remote_is_git_tag = False
+    if update_available and not override_remote_tag and remote_tag:
+        tag_sha = _resolve_git_tag_sha_only(remote_tag, repo=upstream_repo)
+        if tag_sha:
+            remote_is_git_tag = True
+            remote_commit = tag_sha
+        else:
+            remote_commit = fetch_tag_commit_sha(remote_tag, repo=upstream_repo)
+
+    remote_checkout_ref = (
+        remote_tag if remote_is_git_tag else (remote_commit or remote_tag)
     )
 
     report: Dict[str, Any] = {
         "upstream_repo": upstream_repo,
         "local_version": local_ver,
+        "local_commit": local_commit,
         "local_semver": list(parse_semver_tuple(local_ver)),
         "remote_tag": remote_tag,
         "remote_semver": list(parse_semver_tuple(remote_tag)) if remote_tag else [],
         "remote_commit": remote_commit,
+        "remote_is_git_tag": remote_is_git_tag,
+        "remote_checkout_ref": remote_checkout_ref,
         "update_available": update_available,
         "recommended_ci_command": (
             f"gh workflow run build-colgram.yml -f telegram_version={remote_tag}"
@@ -295,10 +484,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--telegram-dir", default=None)
     parser.add_argument("--upstream-repo", default=DEFAULT_UPSTREAM_REPO)
     parser.add_argument("--remote-tag", default=None, help="Override remote tag (offline check)")
+    parser.add_argument("--resolve-ref", default=None, help="Resolve a tag/version/SHA into a checkoutable ref")
     parser.add_argument("--check", action="store_true", help="Also run colgram-check.py --syntax --core")
     parser.add_argument("--json", action="store_true", help="Print structured JSON output")
     parser.add_argument("--markdown-out", default=None, help="Write Markdown summary report to path")
     args = parser.parse_args(argv)
+
+    if args.resolve_ref is not None:
+        resolved = resolve_upstream_ref(args.resolve_ref, repo=args.upstream_repo)
+        if args.json:
+            print(json.dumps(resolved, ensure_ascii=False, indent=2))
+        else:
+            print(resolved.get("checkout_ref") or args.resolve_ref)
+        return 0
 
     report = inspect_upstream_status(
         repo_root=args.repo_root,

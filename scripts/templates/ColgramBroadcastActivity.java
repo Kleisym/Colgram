@@ -5,7 +5,9 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
@@ -30,6 +32,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -51,6 +54,7 @@ import org.telegram.messenger.R;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.ActionBarMenu;
+import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
@@ -63,11 +67,13 @@ import org.telegram.ui.Cells.TextInfoPrivacyCell;
 import org.telegram.ui.Cells.TextSettingsCell;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.AnimatedEmojiSpan;
+import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.EditTextCaption;
 import org.telegram.ui.Components.EmojiView;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.QuoteSpan;
 import org.telegram.ui.Components.RecyclerListView;
+import org.telegram.ui.Components.Switch;
 import org.telegram.ui.Components.TextStyleSpan;
 import org.telegram.ui.Components.URLSpanReplacement;
 import org.telegram.ui.Components.URLSpanUserMention;
@@ -111,6 +117,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private static final int ROW_DETAIL = 5;
     private static final int ROW_INFO = 6;
     private static final int ROW_SHADOW = 7;
+    private static final int ROW_SAVED_CAMPAIGN = 8;
 
     private static final int ACT_NONE = 0;
     private static final int ACT_TOGGLE_ENABLED = 1;
@@ -141,11 +148,14 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private static final int ACT_FOCUS_FOLDER_TOGGLE = 26;
     private static final int ACT_FOCUS_FOLDER_ONLY = 27;
     private static final int ACT_SEND_INSTRUCTION_SAVED = 28;
+    private static final int ACT_PAUSE_ALL_ACTIVE = 29;
+    private static final int ACT_SAVED_CAMPAIGN_CLICK = 30;
 
     private static final String ARG_FOCUS_DIALOG_ID = "focus_dialog_id";
     private static final String ARG_FOCUS_TITLE = "focus_title";
     private static final String ARG_FOCUS_FOLDER_ID = "focus_folder_id";
     private static final String ARG_FOCUS_FOLDER_NAME = "focus_folder_name";
+    private static final String ARG_CAMPAIGN_NAME = "campaign_name";
 
     private static final class Row {
         final int viewType;
@@ -157,14 +167,20 @@ public class ColgramBroadcastActivity extends BaseFragment {
         final int iconColor;
         final int folderId;
         final String folderName;
+        final String campaignName;
 
         Row(int viewType, String title, String value, boolean checked, int actionId,
             int iconRes, int iconColor) {
-            this(viewType, title, value, checked, actionId, iconRes, iconColor, 0, null);
+            this(viewType, title, value, checked, actionId, iconRes, iconColor, 0, null, null);
         }
 
         Row(int viewType, String title, String value, boolean checked, int actionId,
             int iconRes, int iconColor, int folderId, String folderName) {
+            this(viewType, title, value, checked, actionId, iconRes, iconColor, folderId, folderName, null);
+        }
+
+        Row(int viewType, String title, String value, boolean checked, int actionId,
+            int iconRes, int iconColor, int folderId, String folderName, String campaignName) {
             this.viewType = viewType;
             this.title = title;
             this.value = value;
@@ -174,6 +190,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
             this.iconColor = iconColor;
             this.folderId = folderId;
             this.folderName = folderName;
+            this.campaignName = campaignName;
         }
     }
 
@@ -192,6 +209,13 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private int focusFolderId = 0;
     private String focusFolderName = "";
     private boolean focusFolderAutoApplied = false;
+    private String editingCampaignName = ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME;
+
+    private final Runnable broadcastStateListener = () -> {
+        if (!destroyed) {
+            refreshFoldersAndCount();
+        }
+    };
 
     private BottomSheet activeTemplateSheet;
     private Runnable activeTemplateCleanup;
@@ -222,6 +246,14 @@ public class ColgramBroadcastActivity extends BaseFragment {
         return new ColgramBroadcastActivity(args);
     }
 
+    public static ColgramBroadcastActivity openForCampaign(String campaignName) {
+        Bundle args = new Bundle();
+        if (!TextUtils.isEmpty(campaignName)) {
+            args.putString(ARG_CAMPAIGN_NAME, campaignName.trim());
+        }
+        return new ColgramBroadcastActivity(args);
+    }
+
     @Override
     public boolean onFragmentCreate() {
         if (!super.onFragmentCreate()) {
@@ -232,6 +264,10 @@ public class ColgramBroadcastActivity extends BaseFragment {
             focusTitle = arguments.getString(ARG_FOCUS_TITLE, "");
             focusFolderId = arguments.getInt(ARG_FOCUS_FOLDER_ID, 0);
             focusFolderName = arguments.getString(ARG_FOCUS_FOLDER_NAME, "");
+            String argCamp = arguments.getString(ARG_CAMPAIGN_NAME, "");
+            if (!TextUtils.isEmpty(argCamp)) {
+                editingCampaignName = argCamp.trim();
+            }
         }
         return true;
     }
@@ -249,7 +285,608 @@ public class ColgramBroadcastActivity extends BaseFragment {
     }
 
     private ColgramColemailerEngine.BroadcastCampaign activeCampaign() {
-        return ColgramColemailerEngine.getInstance().getOrCreateDefaultCampaign(currentAccount);
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        if (!TextUtils.isEmpty(editingCampaignName)
+                && !ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME.equals(editingCampaignName)) {
+            ColgramColemailerEngine.BroadcastCampaign existing = engine.getCampaign(editingCampaignName);
+            if (existing != null) {
+                return existing;
+            }
+            editingCampaignName = ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME;
+        }
+        return engine.getOrCreateDefaultCampaign(currentAccount);
+    }
+
+    private static String formatCampaignDisplayName(ColgramColemailerEngine.BroadcastCampaign c) {
+        if (c == null || TextUtils.isEmpty(c.name) || ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME.equals(c.name)) {
+            return "Основная рассылка";
+        }
+        return c.name;
+    }
+
+    private static String formatChatsCountRu(int count) {
+        int mod100 = Math.abs(count) % 100;
+        int mod10 = mod100 % 10;
+        if (mod100 >= 11 && mod100 <= 14) return count + " чатов";
+        if (mod10 == 1) return count + " чат";
+        if (mod10 >= 2 && mod10 <= 4) return count + " чата";
+        return count + " чатов";
+    }
+
+    public static void showBroadcastBulletin(
+            BaseFragment fragment,
+            String title,
+            String subtitle,
+            String actionLabel,
+            Runnable onAction) {
+        if (fragment == null) return;
+        try {
+            if (BulletinFactory.canShowBulletin(fragment)) {
+                BulletinFactory bf = BulletinFactory.of(fragment);
+                if (!TextUtils.isEmpty(actionLabel) && onAction != null) {
+                    bf.createSimpleBulletin(
+                            R.raw.chats_infotip,
+                            title,
+                            subtitle == null ? "" : subtitle,
+                            actionLabel,
+                            onAction).show();
+                } else if (!TextUtils.isEmpty(subtitle)) {
+                    bf.createSimpleBulletin(R.raw.chats_infotip, title, subtitle).show();
+                } else {
+                    bf.createSimpleBulletin(R.raw.chats_infotip, title).show();
+                }
+                return;
+            }
+        } catch (Throwable ignored) {}
+        String combined = TextUtils.isEmpty(subtitle) ? title : (title + "\n" + subtitle);
+        ColgramUiKit.showNotice(fragment, R.drawable.msg_info, combined, false);
+    }
+
+    public static boolean hasSavedBroadcastsForDialog(int account, long dialogId) {
+        return !ColgramNativeColemailerBridge.getCampaignsForDialog(account, dialogId).isEmpty();
+    }
+
+    public static boolean hasActiveBroadcastsForDialog(int account, long dialogId) {
+        return !ColgramNativeColemailerBridge.getActiveCampaignsForDialog(account, dialogId).isEmpty();
+    }
+
+    public static void bindChatBroadcastMenuItems(
+            int account,
+            long dialogId,
+            boolean eligible,
+            ActionBarMenuItem.Item pauseItem,
+            ActionBarMenuItem.Item manageItem,
+            Theme.ResourcesProvider rp) {
+        if (!eligible || dialogId == 0L) {
+            if (pauseItem != null) {
+                pauseItem.setVisibility(View.GONE);
+            }
+            return;
+        }
+        List<ColgramColemailerEngine.BroadcastCampaign> all =
+                ColgramNativeColemailerBridge.getCampaignsForDialog(account, dialogId);
+        List<ColgramColemailerEngine.BroadcastCampaign> active =
+                ColgramNativeColemailerBridge.getActiveCampaignsForDialog(account, dialogId);
+        if (pauseItem != null) {
+            if (all.isEmpty()) {
+                pauseItem.setVisibility(View.GONE);
+            } else if (!active.isEmpty()) {
+                pauseItem.setVisibility(View.VISIBLE);
+                pauseItem.setIcon(R.drawable.msg_round_pause_m);
+                pauseItem.setText(active.size() > 1
+                        ? ("Приостановить рассылки (" + active.size() + ")")
+                        : "Приостановить рассылку");
+                int textCol = Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, rp);
+                int iconCol = Theme.getColor(Theme.key_color_orange, rp);
+                if (iconCol == 0) iconCol = ColgramMenuChrome.COLOR_AMBER;
+                pauseItem.setColors(textCol, iconCol);
+            } else {
+                pauseItem.setVisibility(View.VISIBLE);
+                pauseItem.setIcon(R.drawable.msg_round_play_m);
+                pauseItem.setText(all.size() > 1
+                        ? ("Возобновить рассылки (" + all.size() + ")")
+                        : "Возобновить рассылку");
+                int textCol = Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, rp);
+                int iconCol = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+                if (iconCol == 0) iconCol = ColgramMenuChrome.COLOR_EMERALD;
+                pauseItem.setColors(textCol, iconCol);
+            }
+        }
+        if (manageItem != null && !all.isEmpty()) {
+            manageItem.setVisibility(View.VISIBLE);
+            manageItem.setText("Управление рассылками");
+        }
+    }
+
+    public static void handleChatQuickPauseAction(
+            BaseFragment fragment,
+            int account,
+            long dialogId,
+            String chatTitle,
+            Runnable onChanged) {
+        if (fragment == null || dialogId == 0L) return;
+        List<ColgramColemailerEngine.BroadcastCampaign> all =
+                ColgramNativeColemailerBridge.getCampaignsForDialog(account, dialogId);
+        if (all.isEmpty()) {
+            fragment.presentFragment(openForChat(dialogId, chatTitle));
+            return;
+        }
+        List<ColgramColemailerEngine.BroadcastCampaign> active =
+                ColgramNativeColemailerBridge.getActiveCampaignsForDialog(account, dialogId);
+        if (active.size() > 1 || (active.isEmpty() && all.size() > 1)) {
+            showChatBroadcastControlSheet(fragment, account, dialogId, chatTitle, onChanged);
+            return;
+        }
+        if (active.size() == 1) {
+            final List<String> pausedNames = ColgramNativeColemailerBridge.pauseCampaignsForDialog(account, dialogId);
+            if (onChanged != null) onChanged.run();
+            showBroadcastBulletin(
+                    fragment,
+                    "Рассылка на паузе (сохранена)",
+                    "Можно снова включить, изменить или удалить",
+                    "Включить",
+                    () -> {
+                        ColgramNativeColemailerBridge.resumeCampaignsByName(account, pausedNames);
+                        if (onChanged != null) onChanged.run();
+                        showBroadcastBulletin(fragment, "Рассылка возобновлена", "Отправка снова активна", null, null);
+                    });
+            return;
+        }
+        final List<String> resumedNames = ColgramNativeColemailerBridge.resumePausedCampaignsForDialog(account, dialogId);
+        if (onChanged != null) onChanged.run();
+        if (!resumedNames.isEmpty()) {
+            showBroadcastBulletin(
+                    fragment,
+                    "Рассылка возобновлена",
+                    "Активна для этого чата",
+                    "Пауза",
+                    () -> {
+                        ColgramNativeColemailerBridge.pauseCampaignsForDialog(account, dialogId);
+                        if (onChanged != null) onChanged.run();
+                        showBroadcastBulletin(
+                                fragment,
+                                "Рассылка на паузе (сохранена)",
+                                "Можно снова включить, изменить или удалить",
+                                null,
+                                null);
+                    });
+        } else {
+            fragment.presentFragment(openForChat(dialogId, chatTitle));
+        }
+    }
+
+    public static void showChatBroadcastControlSheet(
+            BaseFragment fragment,
+            int account,
+            long dialogId,
+            String chatTitle,
+            Runnable onChanged) {
+        if (fragment == null) return;
+        Activity act = fragment.getParentActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        Theme.ResourcesProvider rp = fragment.getResourceProvider();
+        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        List<ColgramColemailerEngine.BroadcastCampaign> all =
+                ColgramNativeColemailerBridge.getCampaignsForDialog(account, dialogId);
+        List<ColgramColemailerEngine.BroadcastCampaign> active =
+                ColgramNativeColemailerBridge.getActiveCampaignsForDialog(account, dialogId);
+        if (all.isEmpty()) {
+            fragment.presentFragment(openForChat(dialogId, chatTitle));
+            return;
+        }
+
+        LinearLayout container = new LinearLayout(act);
+        container.setOrientation(LinearLayout.VERTICAL);
+
+        final BottomSheet[] sheetHolder = new BottomSheet[1];
+
+        if (!active.isEmpty()) {
+            TextView pauseAllInChatBtn = ColgramUiKit.makeCtaButton(
+                    act,
+                    pal,
+                    "Приостановить все в этом чате (сохранить)",
+                    ColgramMenuChrome.COLOR_AMBER,
+                    0xFFFFFFFF,
+                    false,
+                    0);
+            pauseAllInChatBtn.setOnClickListener(v -> {
+                final List<String> pausedNames = ColgramNativeColemailerBridge.pauseCampaignsForDialog(account, dialogId);
+                if (sheetHolder[0] != null) sheetHolder[0].dismiss();
+                if (onChanged != null) onChanged.run();
+                showBroadcastBulletin(
+                        fragment,
+                        "Рассылка на паузе (сохранена)",
+                        "Приостановлено в чате: " + pausedNames.size(),
+                        "Включить",
+                        () -> {
+                            ColgramNativeColemailerBridge.resumeCampaignsByName(account, pausedNames);
+                            if (onChanged != null) onChanged.run();
+                            showBroadcastBulletin(fragment, "Рассылки возобновлены", null, null, null);
+                        });
+            });
+            container.addView(pauseAllInChatBtn,
+                    LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        }
+
+        for (int i = 0, n = all.size(); i < n; i++) {
+            final ColgramColemailerEngine.BroadcastCampaign camp = all.get(i);
+            final boolean isRunning = ColgramNativeColemailerBridge.isCampaignActivelyRunning(camp);
+            final int targetCount = Math.max(camp.getTargetChatsSnapshot().size(),
+                    ColgramNativeColemailerBridge.resolveCampaignCandidates(account, camp).size());
+            final String sched = ColgramNativeColemailerBridge.formatCampaignScheduleSummary(camp);
+            final SavedCampaignRowCell rowView = new SavedCampaignRowCell(act, rp);
+            rowView.bind(
+                    formatCampaignDisplayName(camp),
+                    isRunning,
+                    formatChatsCountRu(targetCount) + " · " + sched,
+                    i + 1 < n,
+                    checked -> {
+                        ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, checked);
+                        if (onChanged != null) onChanged.run();
+                        if (sheetHolder[0] != null) sheetHolder[0].dismiss();
+                        if (!checked) {
+                            showBroadcastBulletin(
+                                    fragment,
+                                    "Рассылка на паузе (сохранена)",
+                                    "«" + formatCampaignDisplayName(camp) + "» — настройки сохранены",
+                                    "Включить",
+                                    () -> {
+                                        ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, true);
+                                        if (onChanged != null) onChanged.run();
+                                    });
+                        } else {
+                            showBroadcastBulletin(
+                                    fragment,
+                                    "Рассылка возобновлена",
+                                    "«" + formatCampaignDisplayName(camp) + "» активна",
+                                    null,
+                                    null);
+                        }
+                    });
+            rowView.setOnRowClickListener(() -> {
+                if (sheetHolder[0] != null) sheetHolder[0].dismiss();
+                showCampaignQuickActionsSheet(
+                        fragment,
+                        account,
+                        camp.name,
+                        dialogId,
+                        chatTitle,
+                        onChanged,
+                        () -> fragment.presentFragment(openForCampaign(camp.name)));
+            });
+            container.addView(rowView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        }
+
+        String sub = (TextUtils.isEmpty(chatTitle) ? ("Чат " + dialogId) : chatTitle)
+                + " · активных: " + active.size() + " из " + all.size();
+        sheetHolder[0] = ColgramUiKit.showCustomViewSheet(
+                act,
+                rp,
+                R.drawable.msg_send,
+                "Рассылки в этом чате",
+                sub,
+                container,
+                "Управление рассылками",
+                s -> {
+                    fragment.presentFragment(openForChat(dialogId, chatTitle));
+                    return true;
+                },
+                null,
+                null,
+                LocaleController.getString(R.string.Cancel),
+                true,
+                false
+        );
+    }
+
+    public static void showCampaignQuickActionsSheet(
+            BaseFragment fragment,
+            int account,
+            String campaignName,
+            long contextDialogId,
+            String contextChatTitle,
+            Runnable onChanged,
+            Runnable onEditCampaign) {
+        if (fragment == null || TextUtils.isEmpty(campaignName)) return;
+        Activity act = fragment.getParentActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        ColgramColemailerEngine.BroadcastCampaign camp =
+                ColgramColemailerEngine.getInstance().getCampaign(campaignName);
+        if (camp == null) return;
+
+        final boolean isRunning = ColgramNativeColemailerBridge.isCampaignActivelyRunning(camp);
+        final String displayName = formatCampaignDisplayName(camp);
+        final List<ColgramColemailerEngine.DialogCandidate> resolved =
+                ColgramNativeColemailerBridge.resolveCampaignCandidates(account, camp);
+        final int targetCount = Math.max(camp.getTargetChatsSnapshot().size(), resolved.size());
+        final boolean showExcludeSingle = targetCount > 1
+                || (contextDialogId != 0L && ColgramNativeColemailerBridge.isDialogTargetedByCampaign(account, camp, contextDialogId));
+
+        final List<ColgramUiKit.ChoiceItem> items = new ArrayList<>(4);
+        final List<Integer> actions = new ArrayList<>(4);
+
+        items.add(ColgramUiKit.ChoiceItem.of(
+                isRunning ? "Приостановить (сохранить)" : "Запустить снова",
+                isRunning ? "Остановит отправку, все настройки останутся сохранены"
+                        : "Возобновит сохранённую рассылку с прежними настройками",
+                isRunning ? R.drawable.msg_round_pause_m : R.drawable.msg_round_play_m));
+        actions.add(1);
+
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Редактировать",
+                "Текст, медиа, чаты и группы, интервал и расписание",
+                R.drawable.msg_edit));
+        actions.add(2);
+
+        if (showExcludeSingle) {
+            String exTitle = (contextDialogId != 0L && targetCount <= 1)
+                    ? "Отключить только в этом чате"
+                    : "Отключить только в чате…";
+            String exSub = (contextDialogId != 0L && !TextUtils.isEmpty(contextChatTitle) && targetCount <= 1)
+                    ? ("Убрать «" + contextChatTitle + "», рассылка останется сохранена")
+                    : "Убрать выбранную группу/чат, сохранив рассылку для остальных";
+            items.add(ColgramUiKit.ChoiceItem.of(exTitle, exSub, R.drawable.msg_chats_remove));
+            actions.add(3);
+        }
+
+        items.add(ColgramUiKit.ChoiceItem.destructive(
+                "Удалить навсегда",
+                "Безвозвратно удалить кампанию и её шаблон",
+                R.drawable.msg_delete));
+        actions.add(4);
+
+        String subtitle = (isRunning ? "Активна" : "На паузе (сохранена)")
+                + " · " + formatChatsCountRu(targetCount)
+                + " · " + ColgramNativeColemailerBridge.formatCampaignScheduleSummary(camp);
+
+        ColgramUiKit.showChoiceSheet(
+                act,
+                fragment.getResourceProvider(),
+                R.drawable.msg_send,
+                displayName,
+                subtitle,
+                items,
+                idx -> {
+                    if (idx < 0 || idx >= actions.size()) return;
+                    int actCode = actions.get(idx);
+                    if (actCode == 1) {
+                        boolean next = !isRunning;
+                        if (next && TextUtils.isEmpty(camp.text) && TextUtils.isEmpty(camp.mediaPath)) {
+                            ColgramUiKit.showNotice(fragment, R.drawable.msg_info,
+                                    "Сначала задайте текст или медиа-вложение", true);
+                            if (onEditCampaign != null) onEditCampaign.run();
+                            return;
+                        }
+                        ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, next);
+                        if (onChanged != null) onChanged.run();
+                        if (!next) {
+                            showBroadcastBulletin(
+                                    fragment,
+                                    "Рассылка на паузе — настройки сохранены",
+                                    "«" + displayName + "» можно снова включить в любой момент",
+                                    "Включить",
+                                    () -> {
+                                        ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, true);
+                                        if (onChanged != null) onChanged.run();
+                                    });
+                        } else {
+                            showBroadcastBulletin(
+                                    fragment,
+                                    "Рассылка возобновлена",
+                                    "«" + displayName + "» снова активна",
+                                    "Пауза",
+                                    () -> {
+                                        ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, false);
+                                        if (onChanged != null) onChanged.run();
+                                    });
+                        }
+                    } else if (actCode == 2) {
+                        if (onEditCampaign != null) {
+                            onEditCampaign.run();
+                        } else {
+                            fragment.presentFragment(openForCampaign(camp.name));
+                        }
+                    } else if (actCode == 3) {
+                        if (contextDialogId != 0L && targetCount <= 1) {
+                            ColgramNativeColemailerBridge.excludeDialogFromCampaign(account, camp.name, contextDialogId);
+                            if (onChanged != null) onChanged.run();
+                            showBroadcastBulletin(
+                                    fragment,
+                                    "Чат отключён от рассылки",
+                                    "Рассылка «" + displayName + "» сохранена",
+                                    null,
+                                    null);
+                        } else {
+                            showExcludeSingleChatSheet(fragment, account, camp, onChanged);
+                        }
+                    } else if (actCode == 4) {
+                        ColgramUiKit.showConfirmSheet(
+                                act,
+                                fragment.getResourceProvider(),
+                                R.drawable.msg_delete,
+                                "Удалить рассылку навсегда?",
+                                "Рассылка «" + displayName + "» будет удалена без возможности восстановления.\n"
+                                        + "Если нужно просто остановить отправку и вернуться позже — используйте паузу.",
+                                "Удалить навсегда",
+                                true,
+                                () -> {
+                                    ColgramNativeColemailerBridge.deleteCampaignPermanently(account, camp.name);
+                                    if (onChanged != null) onChanged.run();
+                                    showBroadcastBulletin(fragment, "Рассылка удалена", "«" + displayName + "»", null, null);
+                                },
+                                LocaleController.getString(R.string.Cancel),
+                                null
+                        );
+                    }
+                }
+        );
+    }
+
+    public static void showExcludeSingleChatSheet(
+            BaseFragment fragment,
+            int account,
+            ColgramColemailerEngine.BroadcastCampaign camp,
+            Runnable onChanged) {
+        if (fragment == null || camp == null) return;
+        Activity act = fragment.getParentActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+
+        java.util.LinkedHashMap<Long, String> targets = new java.util.LinkedHashMap<>();
+        List<ColgramColemailerEngine.DialogCandidate> resolved =
+                ColgramNativeColemailerBridge.resolveCampaignCandidates(account, camp);
+        for (int i = 0, n = resolved.size(); i < n; i++) {
+            ColgramColemailerEngine.DialogCandidate cand = resolved.get(i);
+            if (cand != null && cand.dialogId != 0L) {
+                targets.put(cand.dialogId, TextUtils.isEmpty(cand.title)
+                        ? ColgramNativeColemailerBridge.resolveDialogTitlePublic(account, cand.dialogId)
+                        : cand.title);
+            }
+        }
+        for (Long id : camp.getTargetChatsSnapshot()) {
+            if (id != null && id != 0L && !camp.excludeChatIds.contains(id) && !targets.containsKey(id)) {
+                targets.put(id, ColgramNativeColemailerBridge.resolveDialogTitlePublic(account, id));
+            }
+        }
+        for (Long id : new ArrayList<>(camp.includeChatIds)) {
+            if (id != null && id != 0L && !camp.excludeChatIds.contains(id) && !targets.containsKey(id)) {
+                targets.put(id, ColgramNativeColemailerBridge.resolveDialogTitlePublic(account, id));
+            }
+        }
+        if (targets.isEmpty()) {
+            ColgramUiKit.showNotice(fragment, R.drawable.msg_info, "У этой рассылки нет выбранных чатов", false);
+            return;
+        }
+        final List<Long> dialogIds = new ArrayList<>(targets.keySet());
+        final List<ColgramUiKit.ChoiceItem> items = new ArrayList<>(dialogIds.size());
+        for (int i = 0, n = dialogIds.size(); i < n; i++) {
+            long did = dialogIds.get(i);
+            String title = targets.get(did);
+            items.add(ColgramUiKit.ChoiceItem.of(
+                    title,
+                    (did > 0L ? "Личный чат" : "Группа / канал") + " · нажмите, чтобы отключить",
+                    did > 0L ? R.drawable.msg_contacts : R.drawable.msg_groups));
+        }
+        ColgramUiKit.showChoiceSheet(
+                act,
+                fragment.getResourceProvider(),
+                R.drawable.msg_chats_remove,
+                "Отключить только в чате",
+                "Кампания «" + formatCampaignDisplayName(camp) + "» останется сохранена для остальных чатов",
+                items,
+                idx -> {
+                    if (idx < 0 || idx >= dialogIds.size()) return;
+                    long did = dialogIds.get(idx);
+                    String title = targets.get(did);
+                    ColgramNativeColemailerBridge.excludeDialogFromCampaign(account, camp.name, did);
+                    if (onChanged != null) onChanged.run();
+                    showBroadcastBulletin(
+                            fragment,
+                            "Отключено в чате «" + title + "»",
+                            "Рассылка сохранена для остальных чатов",
+                            null,
+                            null);
+                }
+        );
+    }
+
+    public static View createChatActiveBannerView(
+            BaseFragment fragment,
+            int account,
+            long dialogId,
+            String chatTitle,
+            Theme.ResourcesProvider rp,
+            Runnable onChanged) {
+        Context ctx = fragment != null && fragment.getContext() != null
+                ? fragment.getContext()
+                : (fragment != null ? fragment.getParentActivity() : null);
+        ChatActiveBannerView view = new ChatActiveBannerView(ctx, rp);
+        view.setOnClickListener(v -> showChatBroadcastControlSheet(fragment, account, dialogId, chatTitle, onChanged));
+        view.pauseButton.setOnClickListener(v -> handleChatQuickPauseAction(fragment, account, dialogId, chatTitle, onChanged));
+        view.bind(account, dialogId, rp);
+        return view;
+    }
+
+    public static void bindChatActiveBannerView(
+            View bannerView,
+            int account,
+            long dialogId,
+            Theme.ResourcesProvider rp) {
+        if (bannerView instanceof ChatActiveBannerView) {
+            ((ChatActiveBannerView) bannerView).bind(account, dialogId, rp);
+        }
+    }
+
+    private static final class ChatActiveBannerView extends LinearLayout {
+        private final ImageView iconView;
+        private final TextView titleView;
+        final TextView pauseButton;
+
+        ChatActiveBannerView(Context ctx, Theme.ResourcesProvider rp) {
+            super(ctx);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(4), AndroidUtilities.dp(10), AndroidUtilities.dp(4));
+
+            iconView = new ImageView(ctx);
+            iconView.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            iconView.setImageResource(R.drawable.msg_send);
+            addView(iconView, LayoutHelper.createLinear(18, 18, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
+
+            titleView = new TextView(ctx);
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+            titleView.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
+            titleView.setSingleLine(true);
+            titleView.setEllipsize(TextUtils.TruncateAt.END);
+            addView(titleView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
+
+            pauseButton = new TextView(ctx);
+            pauseButton.setText("Пауза");
+            pauseButton.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            pauseButton.setTypeface(AndroidUtilities.bold());
+            pauseButton.setSingleLine(true);
+            pauseButton.setGravity(Gravity.CENTER);
+            pauseButton.setMinHeight(AndroidUtilities.dp(28));
+            pauseButton.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(4), AndroidUtilities.dp(12), AndroidUtilities.dp(4));
+            addView(pauseButton, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+
+            applyColors(rp);
+        }
+
+        void bind(int account, long dialogId, Theme.ResourcesProvider rp) {
+            List<ColgramColemailerEngine.BroadcastCampaign> active =
+                    ColgramNativeColemailerBridge.getActiveCampaignsForDialog(account, dialogId);
+            if (active.size() > 1) {
+                titleView.setText("Рассылка активна (" + active.size() + ")");
+            } else if (active.size() == 1) {
+                ColgramColemailerEngine.BroadcastCampaign c = active.get(0);
+                if (!TextUtils.isEmpty(c.name) && !ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME.equals(c.name)) {
+                    titleView.setText("Рассылка активна · " + c.name);
+                } else {
+                    titleView.setText("Рассылка активна");
+                }
+            } else {
+                titleView.setText("Рассылка активна");
+            }
+            applyColors(rp);
+        }
+
+        private void applyColors(Theme.ResourcesProvider rp) {
+            setBackground(Theme.createSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), 2));
+            int accent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+            if (accent == 0) accent = ColgramMenuChrome.COLOR_BLUE;
+            iconView.setColorFilter(ColgramMenuChrome.COLOR_EMERALD, PorterDuff.Mode.SRC_IN);
+            int titleColor = Theme.getColor(Theme.key_chat_topPanelTitle, rp);
+            if (titleColor == 0) titleColor = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp);
+            titleView.setTextColor(titleColor);
+            int pauseAccent = ColgramMenuChrome.COLOR_AMBER;
+            int pillBg = ColgramUiKit.withAlpha(pauseAccent, Theme.isCurrentThemeDark() ? 0x36 : 0x22);
+            int pillRipple = ColgramUiKit.withAlpha(pauseAccent, 0x44);
+            pauseButton.setBackground(ColgramUiKit.makeRippleCardBg(pillBg, pillRipple, 999f, 0, 0f));
+            int cardBg = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
+            int pauseInk = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                    pauseAccent, cardBg, 0xFFFDE68A, 0xFFB45309, 4.5);
+            pauseButton.setTextColor(pauseInk);
+        }
     }
 
     @Override
@@ -305,6 +942,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 rebuildRows();
             }
         });
+        ColgramNativeColemailerBridge.addBroadcastStateListener(broadcastStateListener);
 
         if (focusFolderId > 0 && !focusFolderAutoApplied) {
             focusFolderAutoApplied = true;
@@ -339,6 +977,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
         destroyed = true;
         dismissActiveTemplateSheet();
         ColgramNativeColemailerBridge.setRunProgressListener(null);
+        ColgramNativeColemailerBridge.removeBroadcastStateListener(broadcastStateListener);
         mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         super.onFragmentDestroy();
@@ -590,9 +1229,93 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 }
                 break;
             }
+            case ACT_PAUSE_ALL_ACTIVE:
+                pauseAllRunningBroadcasts();
+                break;
+            case ACT_SAVED_CAMPAIGN_CLICK:
+                if (!TextUtils.isEmpty(row.campaignName)) {
+                    showSavedCampaignActionSheet(row.campaignName);
+                }
+                break;
             default:
                 break;
         }
+    }
+
+    private void pauseAllRunningBroadcasts() {
+        final List<String> paused = ColgramNativeColemailerBridge.pauseAllActiveCampaigns(currentAccount);
+        refreshFoldersAndCount();
+        if (paused.isEmpty()) {
+            ColgramUiKit.showNotice(this, R.drawable.msg_info, "Сейчас нет активных рассылок", false);
+            return;
+        }
+        showBroadcastBulletin(
+                this,
+                "Все рассылки на паузе (сохранены)",
+                "Приостановлено: " + paused.size() + " · настройки сохранены",
+                "Включить",
+                () -> {
+                    ColgramNativeColemailerBridge.resumeCampaignsByName(currentAccount, paused);
+                    refreshFoldersAndCount();
+                    showBroadcastBulletin(this, "Рассылки возобновлены", null, null, null);
+                });
+    }
+
+    private void showSavedCampaignActionSheet(String campaignName) {
+        showCampaignQuickActionsSheet(
+                this,
+                currentAccount,
+                campaignName,
+                focusDialogId,
+                focusTitle,
+                this::refreshFoldersAndCount,
+                () -> openEditOptionsForCampaign(campaignName));
+    }
+
+    private void openEditOptionsForCampaign(String campaignName) {
+        Activity act = getParentActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        editingCampaignName = TextUtils.isEmpty(campaignName)
+                ? ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME
+                : campaignName;
+        refreshFoldersAndCount();
+        ColgramColemailerEngine.BroadcastCampaign camp = activeCampaign();
+        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>(4);
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Текст и форматирование",
+                TextUtils.isEmpty(camp.text) ? "Задать текст, эмодзи и кнопки" : camp.text,
+                R.drawable.msg_edit));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Медиа-вложение",
+                TextUtils.isEmpty(camp.mediaPath) ? "Прикрепить фото / видео / файл" : new File(camp.mediaPath).getName(),
+                R.drawable.msg_filehq));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Целевые чаты и группы",
+                "Включить / исключить чаты вручную",
+                R.drawable.msg_groups));
+        items.add(ColgramUiKit.ChoiceItem.of(
+                "Расписание и интервал",
+                ColgramNativeColemailerBridge.formatCampaignScheduleSummary(camp),
+                R.drawable.msg_retry));
+        ColgramUiKit.showChoiceSheet(
+                act,
+                resourceProvider,
+                R.drawable.msg_edit,
+                "Редактировать: " + formatCampaignDisplayName(camp),
+                "Все изменения сохраняются автоматически",
+                items,
+                idx -> {
+                    if (idx == 0) {
+                        showTemplateEditorSheet();
+                    } else if (idx == 1) {
+                        showMediaActionSheet();
+                    } else if (idx == 2) {
+                        showIncludeExcludeSheet();
+                    } else if (idx == 3) {
+                        showRepeatEditorSheet();
+                    }
+                }
+        );
     }
 
     private void toggleFilterFlag(int flag) {
@@ -2107,18 +2830,72 @@ public class ColgramBroadcastActivity extends BaseFragment {
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         ColgramColemailerEngine.BroadcastCampaign camp = activeCampaign();
         ColgramNativeColemailerBridge.RunSnapshot snap = ColgramNativeColemailerBridge.getRunSnapshot();
+        List<ColgramColemailerEngine.BroadcastCampaign> savedCampaigns = engine.listSavedCampaigns(currentAccount);
+        int activeSavedCount = 0;
+        for (int i = 0, n = savedCampaigns.size(); i < n; i++) {
+            if (ColgramNativeColemailerBridge.isCampaignActivelyRunning(savedCampaigns.get(i))) {
+                activeSavedCount++;
+            }
+        }
+        boolean anyRunning = (snap.running && !snap.paused) || activeSavedCount > 0;
 
         rows.add(new Row(ROW_HERO, "Рассыльщик по папкам",
                 snap.running ? (snap.paused ? "На паузе: " + snap.processed + "/" + snap.total
                         : "Отправка: " + snap.processed + "/" + snap.total)
-                        : ("Получателей по фильтрам: " + cachedResolvedCount),
+                        : (activeSavedCount > 0
+                                ? ("Активных рассылок: " + activeSavedCount + " · получателей: " + cachedResolvedCount)
+                                : ("Получателей по фильтрам: " + cachedResolvedCount)),
                 false, ACT_NONE, 0, 0));
 
-        if (snap.running || snap.total > 0) {
+        if (snap.running || snap.total > 0 || anyRunning) {
             rows.add(new Row(ROW_PROGRESS,
-                    snap.running ? (snap.paused ? "Пауза" : "Идёт отправка") : "Последний запуск",
-                    snap.currentChatTitle,
-                    false, ACT_NONE, 0, 0));
+                    snap.running ? (snap.paused ? "Пауза" : "Идёт отправка")
+                            : (anyRunning ? ("Активных рассылок: " + activeSavedCount) : "Последний запуск"),
+                    snap.running ? snap.currentChatTitle
+                            : (anyRunning ? "Можно приостановить все сразу — настройки сохранятся" : snap.currentChatTitle),
+                    anyRunning, ACT_NONE, 0, activeSavedCount));
+        }
+
+        if (!savedCampaigns.isEmpty()) {
+            List<ColgramColemailerEngine.BroadcastCampaign> ordered = new ArrayList<>(savedCampaigns);
+            int inFocusChatCount = 0;
+            if (focusDialogId != 0L) {
+                List<ColgramColemailerEngine.BroadcastCampaign> matching = new ArrayList<>();
+                List<ColgramColemailerEngine.BroadcastCampaign> others = new ArrayList<>();
+                for (int i = 0, n = ordered.size(); i < n; i++) {
+                    ColgramColemailerEngine.BroadcastCampaign sc = ordered.get(i);
+                    if (ColgramNativeColemailerBridge.isDialogTargetedByCampaign(currentAccount, sc, focusDialogId)) {
+                        matching.add(sc);
+                    } else {
+                        others.add(sc);
+                    }
+                }
+                inFocusChatCount = matching.size();
+                ordered.clear();
+                ordered.addAll(matching);
+                ordered.addAll(others);
+            }
+            String savedHeader = (focusDialogId != 0L && inFocusChatCount > 0)
+                    ? ("Сохранённые рассылки (в этом чате: " + inFocusChatCount + " из " + ordered.size() + ")")
+                    : ("Сохранённые рассылки (" + ordered.size() + ")");
+            rows.add(new Row(ROW_HEADER, savedHeader, null, false, ACT_NONE, 0, 0));
+            for (int i = 0, n = ordered.size(); i < n; i++) {
+                ColgramColemailerEngine.BroadcastCampaign sc = ordered.get(i);
+                boolean scRunning = ColgramNativeColemailerBridge.isCampaignActivelyRunning(sc);
+                int targetCnt = Math.max(sc.getTargetChatsSnapshot().size(),
+                        ColgramNativeColemailerBridge.resolveCampaignCandidates(currentAccount, sc).size());
+                String sched = ColgramNativeColemailerBridge.formatCampaignScheduleSummary(sc);
+                boolean hitsFocus = focusDialogId != 0L
+                        && ColgramNativeColemailerBridge.isDialogTargetedByCampaign(currentAccount, sc, focusDialogId);
+                String meta = formatChatsCountRu(targetCnt) + " · " + sched + (hitsFocus ? " · этот чат" : "");
+                rows.add(new Row(ROW_SAVED_CAMPAIGN, formatCampaignDisplayName(sc), meta,
+                        scRunning, ACT_SAVED_CAMPAIGN_CLICK, R.drawable.msg_send,
+                        scRunning ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_SLATE,
+                        0, null, sc.name));
+            }
+            rows.add(new Row(ROW_INFO,
+                    "Выключение тумблера ставит рассылку на паузу без удаления. Нажмите на строку, чтобы приостановить, изменить, убрать один чат или удалить навсегда.",
+                    null, false, ACT_NONE, 0, 0));
         }
 
         int richEntityCount = camp.getEntitiesSnapshot().size();
@@ -2305,9 +3082,10 @@ public class ColgramBroadcastActivity extends BaseFragment {
         private final TextView statusPill;
         private final TextView detailView;
         private final ColgramUiKit.ColgramProgressBarView progressBar;
+        private final TextView pauseAllButton;
         private int lastAccent = ColgramMenuChrome.COLOR_BLUE;
 
-        ProgressCardCell(Context ctx) {
+        ProgressCardCell(Context ctx, Runnable onPauseAllClick) {
             super(ctx);
             setTag(RecyclerListView.TAG_NOT_SECTION);
             setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(6), AndroidUtilities.dp(12), AndroidUtilities.dp(6));
@@ -2351,21 +3129,54 @@ public class ColgramBroadcastActivity extends BaseFragment {
 
             progressBar = new ColgramUiKit.ColgramProgressBarView(ctx);
             card.addView(progressBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 7));
+
+            pauseAllButton = new TextView(ctx);
+            pauseAllButton.setText("Приостановить все рассылки (сохранить)");
+            pauseAllButton.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+            pauseAllButton.setTypeface(AndroidUtilities.bold());
+            pauseAllButton.setGravity(Gravity.CENTER);
+            pauseAllButton.setMinHeight(AndroidUtilities.dp(42));
+            pauseAllButton.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(8), AndroidUtilities.dp(12), AndroidUtilities.dp(8));
+            pauseAllButton.setVisibility(View.GONE);
+            pauseAllButton.setOnClickListener(v -> {
+                if (onPauseAllClick != null) {
+                    onPauseAllClick.run();
+                }
+            });
+            card.addView(pauseAllButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 10, 0, 0));
             updateTheme();
         }
 
-        void bind(ColgramNativeColemailerBridge.RunSnapshot snap) {
-            String st = snap.running ? (snap.paused ? "Пауза" : "Идёт отправка") : "Завершено";
-            lastAccent = snap.running
-                    ? (snap.paused ? ColgramMenuChrome.COLOR_AMBER : ColgramMenuChrome.COLOR_EMERALD)
-                    : ColgramMenuChrome.COLOR_BLUE;
-            titleView.setText(snap.processed + " / " + snap.total + " чатов");
-            statusPill.setText(st);
-            String cur = TextUtils.isEmpty(snap.currentChatTitle) ? "" : (" • " + snap.currentChatTitle);
-            detailView.setText("Отправлено: " + snap.sent + " · Ошибок: " + snap.failed
-                    + " · Пропущено: " + snap.skipped + cur);
-            float frac = snap.total > 0 ? Math.min(1f, Math.max(0f, snap.processed / (float) snap.total)) : 0f;
-            progressBar.setProgressFraction(frac, true);
+        void bind(ColgramNativeColemailerBridge.RunSnapshot snap, boolean anyActive, int activeCount) {
+            if (snap.running) {
+                String st = snap.paused ? "Пауза" : "Идёт отправка";
+                lastAccent = snap.paused ? ColgramMenuChrome.COLOR_AMBER : ColgramMenuChrome.COLOR_EMERALD;
+                titleView.setText(snap.processed + " / " + snap.total + " чатов");
+                statusPill.setText(st);
+                String cur = TextUtils.isEmpty(snap.currentChatTitle) ? "" : (" • " + snap.currentChatTitle);
+                detailView.setText("Отправлено: " + snap.sent + " · Ошибок: " + snap.failed
+                        + " · Пропущено: " + snap.skipped + cur);
+                progressBar.setVisibility(View.VISIBLE);
+                float frac = snap.total > 0 ? Math.min(1f, Math.max(0f, snap.processed / (float) snap.total)) : 0f;
+                progressBar.setProgressFraction(frac, true);
+            } else if (anyActive) {
+                lastAccent = ColgramMenuChrome.COLOR_EMERALD;
+                titleView.setText("Активных рассылок: " + Math.max(1, activeCount));
+                statusPill.setText("Активна");
+                detailView.setText("Нажмите ниже, чтобы поставить все рассылки на паузу без удаления");
+                progressBar.setVisibility(View.GONE);
+            } else {
+                lastAccent = ColgramMenuChrome.COLOR_BLUE;
+                titleView.setText(snap.processed + " / " + snap.total + " чатов");
+                statusPill.setText("Завершено");
+                String cur = TextUtils.isEmpty(snap.currentChatTitle) ? "" : (" • " + snap.currentChatTitle);
+                detailView.setText("Отправлено: " + snap.sent + " · Ошибок: " + snap.failed
+                        + " · Пропущено: " + snap.skipped + cur);
+                progressBar.setVisibility(View.VISIBLE);
+                float frac = snap.total > 0 ? Math.min(1f, Math.max(0f, snap.processed / (float) snap.total)) : 0f;
+                progressBar.setProgressFraction(frac, true);
+            }
+            pauseAllButton.setVisibility(anyActive ? View.VISIBLE : View.GONE);
             updateTheme();
         }
 
@@ -2384,6 +3195,134 @@ public class ColgramBroadcastActivity extends BaseFragment {
             statusPill.setBackground(ColgramUiKit.makeRoundedBg(pillBg, 999f, 0, 0f));
             statusPill.setTextColor(pillText);
             progressBar.setAccentColor(lastAccent, ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x1A : 0x12));
+            int pauseAccent = ColgramMenuChrome.COLOR_AMBER;
+            int btnBg = ColgramUiKit.withAlpha(pauseAccent, pal.dark ? 0x36 : 0x1E);
+            int btnRipple = ColgramUiKit.withAlpha(pauseAccent, 0x44);
+            int btnInk = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                    pauseAccent, cardBg, 0xFFFDE68A, 0xFFB45309, 4.5);
+            pauseAllButton.setBackground(ColgramUiKit.makeRippleCardBg(btnBg, btnRipple, 12f, 0, 0f));
+            pauseAllButton.setTextColor(btnInk);
+        }
+    }
+
+    private interface OnCampaignSwitchListener {
+        void onToggle(boolean nextEnabled);
+    }
+
+    private static final class SavedCampaignRowCell extends FrameLayout {
+        private final Theme.ResourcesProvider rp;
+        private final FrameLayout iconBadge;
+        private final TextView titleView;
+        private final TextView statusBadge;
+        private final TextView subtitleView;
+        private final FrameLayout switchHitBox;
+        private final Switch checkBox;
+        private boolean needDivider;
+        private boolean activeState;
+        private OnCampaignSwitchListener toggleListener;
+
+        SavedCampaignRowCell(Context ctx, Theme.ResourcesProvider rp) {
+            super(ctx);
+            this.rp = rp;
+            setWillNotDraw(false);
+            setMinimumHeight(AndroidUtilities.dp(62));
+
+            iconBadge = ColgramMenuChrome.createIconBadge(ctx, R.drawable.msg_send, ColgramMenuChrome.COLOR_EMERALD);
+            addView(iconBadge, LayoutHelper.createFrame(29, 29, Gravity.LEFT | Gravity.CENTER_VERTICAL, 18, 0, 0, 0));
+
+            LinearLayout textCol = new LinearLayout(ctx);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            addView(textCol, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT,
+                    Gravity.CENTER_VERTICAL, 64, 9, 68, 9));
+
+            LinearLayout topLine = new LinearLayout(ctx);
+            topLine.setOrientation(LinearLayout.HORIZONTAL);
+            topLine.setGravity(Gravity.CENTER_VERTICAL);
+            textCol.addView(topLine, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            titleView = new TextView(ctx);
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f);
+            titleView.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
+            titleView.setSingleLine(true);
+            titleView.setEllipsize(TextUtils.TruncateAt.END);
+            topLine.addView(titleView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+
+            statusBadge = new TextView(ctx);
+            statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
+            statusBadge.setTypeface(AndroidUtilities.bold());
+            statusBadge.setSingleLine(true);
+            statusBadge.setPadding(AndroidUtilities.dp(7), AndroidUtilities.dp(2), AndroidUtilities.dp(7), AndroidUtilities.dp(2));
+            topLine.addView(statusBadge, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+
+            subtitleView = new TextView(ctx);
+            subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            subtitleView.setSingleLine(true);
+            subtitleView.setEllipsize(TextUtils.TruncateAt.END);
+            textCol.addView(subtitleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+
+            switchHitBox = new FrameLayout(ctx);
+            checkBox = new Switch(ctx, rp);
+            checkBox.setColors(Theme.key_switchTrack, Theme.key_switchTrackChecked,
+                    Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhite);
+            switchHitBox.addView(checkBox, LayoutHelper.createFrame(37, 20, Gravity.CENTER));
+            switchHitBox.setOnClickListener(v -> {
+                boolean next = !checkBox.isChecked();
+                checkBox.setChecked(next, true);
+                if (toggleListener != null) {
+                    toggleListener.onToggle(next);
+                }
+            });
+            addView(switchHitBox, LayoutHelper.createFrame(58, LayoutHelper.MATCH_PARENT, Gravity.RIGHT | Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
+
+            updateTheme();
+        }
+
+        void bind(String title, boolean active, String subtitle, boolean divider, OnCampaignSwitchListener onToggle) {
+            this.activeState = active;
+            this.needDivider = divider;
+            this.toggleListener = onToggle;
+            titleView.setText(title);
+            statusBadge.setText(active ? "Активна" : "На паузе (сохранена)");
+            subtitleView.setText(subtitle == null ? "" : subtitle);
+            checkBox.setChecked(active, false);
+            setWillNotDraw(!divider);
+            updateTheme();
+            invalidate();
+        }
+
+        void setOnRowClickListener(Runnable listener) {
+            if (listener != null) {
+                setBackground(Theme.createSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), 2));
+                setOnClickListener(v -> listener.run());
+            } else {
+                setOnClickListener(null);
+                setClickable(false);
+            }
+        }
+
+        void updateTheme() {
+            int accent = activeState ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_SLATE;
+            int bg = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
+            iconBadge.setBackground(ColgramMenuChrome.createTelegramSquircleDrawable(accent, 9f));
+            titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp));
+            subtitleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp));
+            boolean dark = Theme.isCurrentThemeDark();
+            int pillBg = ColgramUiKit.withAlpha(accent, dark ? 0x2E : 0x18);
+            int pillText = activeState
+                    ? org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                            ColgramMenuChrome.COLOR_EMERALD, bg, 0xFF86EFAC, 0xFF15803D, 4.5)
+                    : Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp);
+            statusBadge.setBackground(ColgramUiKit.makeRoundedBg(pillBg, 999f, 0, 0f));
+            statusBadge.setTextColor(pillText);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (needDivider) {
+                canvas.drawLine(AndroidUtilities.dp(64), getMeasuredHeight() - 1, getMeasuredWidth(), getMeasuredHeight() - 1, Theme.dividerPaint);
+            }
         }
     }
 
@@ -2421,7 +3360,10 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
                 case ROW_PROGRESS:
-                    view = new ProgressCardCell(context);
+                    view = new ProgressCardCell(context, ColgramBroadcastActivity.this::pauseAllRunningBroadcasts);
+                    break;
+                case ROW_SAVED_CAMPAIGN:
+                    view = new SavedCampaignRowCell(context, resourceProvider);
                     break;
                 case ROW_HEADER:
                     view = new HeaderCell(context, resourceProvider);
@@ -2459,18 +3401,20 @@ public class ColgramBroadcastActivity extends BaseFragment {
             boolean divider = position + 1 < rows.size()
                     && (rows.get(position + 1).viewType == ROW_CHECK
                         || rows.get(position + 1).viewType == ROW_ACTION
-                        || rows.get(position + 1).viewType == ROW_DETAIL);
+                        || rows.get(position + 1).viewType == ROW_DETAIL
+                        || rows.get(position + 1).viewType == ROW_SAVED_CAMPAIGN);
             switch (holder.getItemViewType()) {
                 case ROW_HERO: {
                     ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
                     ColgramColemailerEngine.BroadcastCampaign camp = activeCampaign();
                     ColgramNativeColemailerBridge.RunSnapshot snap = ColgramNativeColemailerBridge.getRunSnapshot();
-                    int accent = snap.running
-                            ? (snap.paused ? ColgramMenuChrome.COLOR_AMBER : ColgramMenuChrome.COLOR_EMERALD)
+                    boolean anyActive = ColgramNativeColemailerBridge.hasAnyActiveBroadcast(currentAccount);
+                    int accent = (snap.running || anyActive)
+                            ? (snap.running && snap.paused ? ColgramMenuChrome.COLOR_AMBER : ColgramMenuChrome.COLOR_EMERALD)
                             : ColgramMenuChrome.COLOR_BLUE;
                     String pill = snap.running
                             ? (snap.paused ? "Пауза" : (snap.processed + "/" + snap.total))
-                            : (ColgramConfig.isBroadcasterEnabled() ? "Готов" : "Выкл");
+                            : (anyActive ? "Активна" : (ColgramConfig.isBroadcasterEnabled() ? "Готов" : "Выкл"));
                     hero.bind(R.drawable.msg_send, accent,
                             "Рассыльщик по папкам", row.value, pill,
                             "Папок: " + camp.folderNames.size(),
@@ -2479,8 +3423,50 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     break;
                 }
                 case ROW_PROGRESS:
-                    ((ProgressCardCell) holder.itemView).bind(ColgramNativeColemailerBridge.getRunSnapshot());
+                    ((ProgressCardCell) holder.itemView).bind(
+                            ColgramNativeColemailerBridge.getRunSnapshot(),
+                            row.checked,
+                            row.iconColor);
                     break;
+                case ROW_SAVED_CAMPAIGN: {
+                    SavedCampaignRowCell sc = (SavedCampaignRowCell) holder.itemView;
+                    final String campName = row.campaignName;
+                    sc.setOnRowClickListener(null);
+                    sc.bind(row.title, row.checked, row.value, divider, nextEnabled -> {
+                        if (TextUtils.isEmpty(campName)) return;
+                        ColgramColemailerEngine.BroadcastCampaign target =
+                                ColgramColemailerEngine.getInstance().getCampaign(campName);
+                        if (nextEnabled && target != null
+                                && TextUtils.isEmpty(target.text) && TextUtils.isEmpty(target.mediaPath)) {
+                            ColgramUiKit.showNotice(ColgramBroadcastActivity.this, R.drawable.msg_info,
+                                    "Сначала задайте текст или медиа-вложение", true);
+                            openEditOptionsForCampaign(campName);
+                            refreshFoldersAndCount();
+                            return;
+                        }
+                        ColgramNativeColemailerBridge.setCampaignPausedState(currentAccount, campName, nextEnabled);
+                        refreshFoldersAndCount();
+                        if (!nextEnabled) {
+                            showBroadcastBulletin(
+                                    ColgramBroadcastActivity.this,
+                                    "Рассылка на паузе — настройки сохранены",
+                                    "«" + row.title + "» можно включить снова в любой момент",
+                                    "Включить",
+                                    () -> {
+                                        ColgramNativeColemailerBridge.setCampaignPausedState(currentAccount, campName, true);
+                                        refreshFoldersAndCount();
+                                    });
+                        } else {
+                            showBroadcastBulletin(
+                                    ColgramBroadcastActivity.this,
+                                    "Рассылка возобновлена",
+                                    "«" + row.title + "» активна",
+                                    null,
+                                    null);
+                        }
+                    });
+                    break;
+                }
                 case ROW_HEADER: {
                     HeaderCell hc = (HeaderCell) holder.itemView;
                     hc.setText(row.title);
@@ -2545,7 +3531,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ProgressCardCell.class}, null, null, () -> {
+                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ProgressCardCell.class, SavedCampaignRowCell.class}, null, null, () -> {
             if (listView != null) {
                 for (int i = 0; i < listView.getChildCount(); i++) {
                     View ch = listView.getChildAt(i);
@@ -2553,6 +3539,8 @@ public class ColgramBroadcastActivity extends BaseFragment {
                         ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
                     } else if (ch instanceof ProgressCardCell) {
                         ((ProgressCardCell) ch).updateTheme();
+                    } else if (ch instanceof SavedCampaignRowCell) {
+                        ((SavedCampaignRowCell) ch).updateTheme();
                     }
                 }
             }

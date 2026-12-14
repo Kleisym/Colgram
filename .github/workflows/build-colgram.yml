@@ -35,6 +35,7 @@ jobs:
       cache_ref: ${{ steps.resolve_ref.outputs.cache_ref }}
       pinned_commit: ${{ steps.resolve_ref.outputs.pinned_commit }}
       target_version: ${{ steps.resolve_ref.outputs.target_version }}
+      resolved_ref: ${{ steps.resolve_ref.outputs.resolved_ref }}
     steps:
       - name: Checkout Colgram Mod Repository
         uses: actions/checkout@v4
@@ -52,16 +53,24 @@ jobs:
 
       - name: Resolve Upstream Ref for Cache Key
         id: resolve_ref
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TARGET_VERSION="${{ inputs.telegram_version || 'latest' }}"
           PINNED_COMMIT=$(python3 -c "import json; print(json.load(open('config/telegram-native.json'))['telegram_commit'])")
           if [ "$TARGET_VERSION" = "latest" ] || [ "$TARGET_VERSION" = "pinned" ] || [ -z "$TARGET_VERSION" ]; then
+            RESOLVED_REF="$PINNED_COMMIT"
             CACHE_REF="$PINNED_COMMIT"
           else
-            CACHE_REF=$(echo "$TARGET_VERSION" | tr -c 'A-Za-z0-9._-' '_')
+            RESOLVED_REF=$(python3 scripts/update_upstream.py --resolve-ref "$TARGET_VERSION" || printf '%s' "$TARGET_VERSION")
+            RESOLVED_REF="${RESOLVED_REF:-$TARGET_VERSION}"
+            CACHE_REF=$(echo "$RESOLVED_REF" | tr -c 'A-Za-z0-9._-' '_')
           fi
           echo "pinned_commit=$PINNED_COMMIT" >> "$GITHUB_OUTPUT"
           echo "target_version=$TARGET_VERSION" >> "$GITHUB_OUTPUT"
+          echo "resolved_ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
           echo "cache_ref=$CACHE_REF" >> "$GITHUB_OUTPUT"
 
       - name: Cache Host Verify Maven Dependencies
@@ -217,7 +226,8 @@ jobs:
             scripts/test_cg24_sync_auth_contracts.py \
             scripts/test_cg24_ui_bar_contracts.py \
             scripts/test_theme_repairs.py \
-            scripts/test_ui_premium_contracts.py
+            scripts/test_ui_premium_contracts.py \
+            scripts/test_cg37_updater_sync_contracts.py
 
       - name: Run Host JVM Verification
         run: |
@@ -277,22 +287,33 @@ jobs:
           set -euo pipefail
           TARGET_VERSION="${{ needs.host-verify.outputs.target_version }}"
           PINNED_COMMIT="${{ needs.host-verify.outputs.pinned_commit }}"
+          RESOLVED_REF="${{ needs.host-verify.outputs.resolved_ref }}"
           PRISTINE="/tmp/telegram-src-pristine"
-          echo "Target Telegram version: $TARGET_VERSION (pinned commit: $PINNED_COMMIT)"
+          echo "Target Telegram version: $TARGET_VERSION (pinned: $PINNED_COMMIT, resolved: $RESOLVED_REF)"
           if [ ! -d "$PRISTINE/.git" ]; then
             rm -rf "$PRISTINE"
             if [ "$TARGET_VERSION" = "latest" ] || [ "$TARGET_VERSION" = "pinned" ] || [ -z "$TARGET_VERSION" ]; then
               echo "Cloning pinned Telegram release $PINNED_COMMIT from DrKLO/Telegram..."
               git init "$PRISTINE"
+              git -C "$PRISTINE" config core.autocrlf false
               cd "$PRISTINE"
               git remote add origin https://github.com/DrKLO/Telegram.git
               git fetch --depth 1 origin "$PINNED_COMMIT"
               git checkout --detach FETCH_HEAD
               cd - >/dev/null
             else
-              echo "Cloning specific Telegram version $TARGET_VERSION from DrKLO/Telegram..."
-              git clone --depth 1 --no-tags --single-branch --branch "$TARGET_VERSION" https://github.com/DrKLO/Telegram.git "$PRISTINE"
+              echo "Cloning specific Telegram version $TARGET_VERSION (ref: ${RESOLVED_REF:-$TARGET_VERSION}) from DrKLO/Telegram..."
+              if ! git -c core.autocrlf=false clone --depth 1 --no-tags --single-branch --branch "$TARGET_VERSION" https://github.com/DrKLO/Telegram.git "$PRISTINE"; then
+                echo "Ref '$TARGET_VERSION' is not a branch/tag; fetching resolved commit ${RESOLVED_REF:-$TARGET_VERSION}..."
+                rm -rf "$PRISTINE"
+                git init "$PRISTINE"
+                git -C "$PRISTINE" config core.autocrlf false
+                git -C "$PRISTINE" remote add origin https://github.com/DrKLO/Telegram.git
+                git -C "$PRISTINE" fetch --depth 1 origin "${RESOLVED_REF:-$TARGET_VERSION}"
+                git -C "$PRISTINE" checkout --detach FETCH_HEAD
+              fi
             fi
+            git -C "$PRISTINE" config core.autocrlf false
             git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
           else
             echo "Restored pristine Telegram-Src from cache ($PRISTINE)"
@@ -511,22 +532,33 @@ jobs:
           set -euo pipefail
           TARGET_VERSION="${{ needs.host-verify.outputs.target_version }}"
           PINNED_COMMIT="${{ needs.host-verify.outputs.pinned_commit }}"
+          RESOLVED_REF="${{ needs.host-verify.outputs.resolved_ref }}"
           PRISTINE="/tmp/telegram-src-pristine"
-          echo "Target Telegram version: $TARGET_VERSION (pinned commit: $PINNED_COMMIT)"
+          echo "Target Telegram version: $TARGET_VERSION (pinned: $PINNED_COMMIT, resolved: $RESOLVED_REF)"
           if [ ! -d "$PRISTINE/.git" ]; then
             rm -rf "$PRISTINE"
             if [ "$TARGET_VERSION" = "latest" ] || [ "$TARGET_VERSION" = "pinned" ] || [ -z "$TARGET_VERSION" ]; then
               echo "Cloning pinned Telegram release $PINNED_COMMIT from DrKLO/Telegram..."
               git init "$PRISTINE"
+              git -C "$PRISTINE" config core.autocrlf false
               cd "$PRISTINE"
               git remote add origin https://github.com/DrKLO/Telegram.git
               git fetch --depth 1 origin "$PINNED_COMMIT"
               git checkout --detach FETCH_HEAD
               cd - >/dev/null
             else
-              echo "Cloning specific Telegram version $TARGET_VERSION from DrKLO/Telegram..."
-              git clone --depth 1 --no-tags --single-branch --branch "$TARGET_VERSION" https://github.com/DrKLO/Telegram.git "$PRISTINE"
+              echo "Cloning specific Telegram version $TARGET_VERSION (ref: ${RESOLVED_REF:-$TARGET_VERSION}) from DrKLO/Telegram..."
+              if ! git -c core.autocrlf=false clone --depth 1 --no-tags --single-branch --branch "$TARGET_VERSION" https://github.com/DrKLO/Telegram.git "$PRISTINE"; then
+                echo "Ref '$TARGET_VERSION' is not a branch/tag; fetching resolved commit ${RESOLVED_REF:-$TARGET_VERSION}..."
+                rm -rf "$PRISTINE"
+                git init "$PRISTINE"
+                git -C "$PRISTINE" config core.autocrlf false
+                git -C "$PRISTINE" remote add origin https://github.com/DrKLO/Telegram.git
+                git -C "$PRISTINE" fetch --depth 1 origin "${RESOLVED_REF:-$TARGET_VERSION}"
+                git -C "$PRISTINE" checkout --detach FETCH_HEAD
+              fi
             fi
+            git -C "$PRISTINE" config core.autocrlf false
             git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
           else
             echo "Restored pristine Telegram-Src from cache ($PRISTINE)"

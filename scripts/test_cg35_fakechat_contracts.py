@@ -133,22 +133,23 @@ class TestCg35FakeChatContracts(unittest.TestCase):
     def test_04_popup_menu_swipe_snapback_and_visual_parity(self):
         act_txt = (TEMPLATES_DIR / "ColgramFakeChatActivity.java").read_text(encoding="utf-8")
 
-        # Rich single-tap Telegram popup menu actions
-        for label in (
-            '"Ответить"',
-            '"Ответить с цитатой"',
-            '"Копировать"',
-            '"Редактировать"',
-            '"Сменить сторону (→ Собеседник)"',
-            '"Сменить сторону (→ Я)"',
+        # Stock Telegram top-level popup actions + single collapsible FakeChat settings sub-page
+        for sym in (
+            "LocaleController.getString(R.string.Reply)",
+            "LocaleController.getString(R.string.Copy)",
+            "LocaleController.getString(R.string.Forward)",
+            "R.string.PinMessage",
+            "R.string.UnpinMessage",
+            "LocaleController.getString(R.string.Edit)",
+            "LocaleController.getString(R.string.Select)",
+            "LocaleController.getString(R.string.Delete)",
+            '"Настройки сообщения"',
+            '"Сменить сторону"',
             '"Изменить время"',
-            '"Изменить статус (✓ / ✓✓)"',
-            '"Закрепить"',
-            '"Переслать в фейк-чат"',
-            '"Выбрать"',
-            '"Удалить"',
+            '"Статус доставки (✓ / ✓✓)"',
+            '"Дублировать"',
         ):
-            self.assertIn(label, act_txt, f"missing popup menu label: {label}")
+            self.assertIn(sym, act_txt, f"missing popup menu action symbol: {sym}")
 
         # Swipe-to-reply snap-back & zero vanishing bubbles guards
         for sym in (
@@ -414,6 +415,114 @@ class TestCg35FakeChatContracts(unittest.TestCase):
             "R.drawable.msg_gif",
         ):
             self.assertIn(sym, act_txt, f"missing Sticker/GIF picker or rendering symbol: {sym}")
+
+    def test_09_cg37_original_telegram_components_zero_ai_slop_and_reactions(self):
+        act_txt = (TEMPLATES_DIR / "ColgramFakeChatActivity.java").read_text(encoding="utf-8")
+        list_txt = (TEMPLATES_DIR / "ColgramFakeChatListActivity.java").read_text(encoding="utf-8")
+        store_txt = (CORE_DIR / "ColgramFakeChatStore.java").read_text(encoding="utf-8")
+
+        # 1. Zero AI-slop / giveaway strings in live FakeChat view
+        for forbidden in (
+            '"Цитата"',
+            "Цитата · ",
+            "Ответ · ",
+            "Ответить с цитатой",
+            "Изменить цитату",
+            "contextBannerQuoteChip",
+            "Вложение / опция отправки",
+            "buildQuickReactionStrip",
+            "QUICK_REACTIONS",
+            "showAttachSheet(",
+        ):
+            self.assertNotIn(forbidden, act_txt, f"AI-slop artifact must NOT exist in ColgramFakeChatActivity: {forbidden}")
+
+        # 2. Real Original Telegram ChatAttachAlert wiring (Gallery + Camera + File + Music + Location)
+        for sym in (
+            "new ChatAttachAlert(act, this, false, false, true, resourceProvider)",
+            "ChatAttachAlert.ChatAttachViewDelegate",
+            "ChatAttachAlertDocumentLayout.DocumentSelectActivityDelegate",
+            "attachBtn.setOnClickListener(v -> openNativeChatAttachAlert())",
+            "chatAttachAlert.getPhotoLayout().loadGalleryPhotos()",
+            "chatAttachAlert.enableDefaultMode()",
+            "chatAttachAlert.init()",
+            "chatAttachAlert.setDocumentsDelegate(this)",
+            "chatAttachAlert.setAudioSelectDelegate(",
+            "chatAttachAlert.setLocationActivityDelegate(",
+            "chatAttachAlert.onResume()",
+            "chatAttachAlert.onPause()",
+            "chatAttachAlert.onDestroy()",
+            "public void didSelectFiles(",
+            "public void startDocumentSelectActivity()",
+            "importLocalAudioMessages(",
+            "importLocalGeoLocation(",
+            "new TLRPC.TL_documentAttributeFilename()",
+            "new TLRPC.TL_messageMediaGeo()",
+        ):
+            self.assertIn(sym, act_txt, f"missing real ChatAttachAlert wiring: {sym}")
+
+        for sym in (
+            'MEDIA_FILE = "file"',
+            'MEDIA_AUDIO = "audio"',
+            'MEDIA_LOCATION = "location"',
+            "public static boolean toggleReaction(",
+            "public static long parseAnimatedReactionDocId(",
+            "public static String resolveDoubleTapReactionEmoji(",
+            "public static String formatCleanReplyAuthor(",
+        ):
+            self.assertIn(sym, store_txt, f"missing CG37 FakeChatStore helper: {sym}")
+
+        # 3. Real Telegram Scrim + ReactionsContainerLayout + ActionBarPopupWindow + PopupSwipeBackLayout
+        for sym in (
+            "new ReactionsContainerLayout(",
+            "ReactionsContainerLayout.TYPE_DEFAULT",
+            "ReactionsContainerLayout.ReactionsContainerDelegate",
+            "public void onReactionClicked(",
+            "ReactionsLayoutInBubble.VisibleReaction",
+            "reactionsLayout.setMessage(targetMo, null, true)",
+            "finalReactionsLayout.startEnterAnimation(true)",
+            "new ChatScrimPopupContainerLayout(act)",
+            "new ActionBarPopupWindow.ActionBarPopupWindowLayout(",
+            "ActionBarPopupWindow.ActionBarPopupWindowLayout.FLAG_USE_SWIPEBACK",
+            "new ActionBarPopupWindow(",
+            "new ActionBarMenuSubItem(",
+            "popupLayout.addViewToSwipeBack(",
+            "popupLayout.getSwipeBack().openForeground(",
+            "popupLayout.getSwipeBack().closeForeground()",
+            "ScrimOptions.makeGlobalBlurBitmaps(",
+            "Blur3Utils.checkBitmapSourceMatrixScale(",
+            "BlurredBackgroundProviderImpl.messageMenuBackground(resourceProvider)",
+            "BlurredBackgroundProviderImpl.messageMenuReactionsBackground(resourceProvider)",
+            "R.drawable.popup_fixed_alert4",
+            "R.drawable.msg_arrowright",
+            "R.drawable.msg_arrow_back",
+            "R.style.PopupContextAnimation",
+        ):
+            self.assertIn(sym, act_txt, f"missing real Telegram scrim/menu/reaction component: {sym}")
+
+        # 4. Working reactions: MESSAGE_FLAG_REACTIONS bit, reactionsChanged=true, instant cell refresh, double-tap
+        for sym in (
+            "msg.flags |= 1048576;",
+            "mo.reactionsChanged = true;",
+            "row.messageObject.reactionsChanged = true;",
+            "forceRefreshVisibleReactionCell(",
+            "ColgramFakeChatStore.toggleReaction(upd, emoticon, docId)",
+            "public boolean hasDoubleTap(View view, int position)",
+            "public void onDoubleTap(View view, int position, float x, float y)",
+            "getDoubleTapReaction()",
+        ):
+            self.assertIn(sym, act_txt, f"missing working reaction invariant: {sym}")
+
+        # 5. Real Telegram Apple Emojis via Emoji.replaceEmoji across FakeChatActivity & FakeChatListActivity
+        self.assertGreaterEqual(
+            act_txt.count("Emoji.replaceEmoji("),
+            12,
+            "ColgramFakeChatActivity must render Telegram Apple emojis via Emoji.replaceEmoji across all text views",
+        )
+        self.assertGreaterEqual(
+            list_txt.count("Emoji.replaceEmoji("),
+            3,
+            "ColgramFakeChatListActivity must render Telegram Apple emojis via Emoji.replaceEmoji",
+        )
 
 
 if __name__ == "__main__":

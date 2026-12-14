@@ -662,6 +662,13 @@ public final class ColgramHttp {
                 throw new IOException("Прямая загрузка заблокирована режимом максимальной анонимности (требуется внешний SOCKS5 или VPN)");
             }
         } else if (!directOnly) {
+            if (ColgramConfig.isDpiBypassEnabled()
+                    && !ColgramDpiBypass.wasExplicitlyStopped()
+                    && !ColgramDpiBypass.isBound()) {
+                try {
+                    ColgramDpiBypass.startImmediately();
+                } catch (Throwable ignored) {}
+            }
             ColgramProxyManager.ProxyItem relay = ColgramProxyManager.getCurrentActiveProxy();
             if (relay != null && relay.type == 0) {
                 socksHost = relay.address;
@@ -679,7 +686,126 @@ public final class ColgramHttp {
         conn.setInstanceFollowRedirects(false);
         conn.setRequestProperty("User-Agent", ColgramSessionHygiene.getStableAndroidWebUa());
         conn.setRequestProperty("Accept", "application/octet-stream, */*");
+        conn.setRequestProperty("Accept-Encoding", "identity");
         return conn;
+    }
+
+    /** Metadata discovered by probing a binary download URL across HTTP redirects. */
+    public static final class BinaryStreamProbe {
+        public final String resolvedUrl;
+        public final int httpCode;
+        public final long totalBytes;
+        public final boolean acceptsRanges;
+
+        public BinaryStreamProbe(String resolvedUrl, int httpCode, long totalBytes, boolean acceptsRanges) {
+            this.resolvedUrl = resolvedUrl;
+            this.httpCode = httpCode;
+            this.totalBytes = totalBytes;
+            this.acceptsRanges = acceptsRanges;
+        }
+    }
+
+    /**
+     * Resolves redirects for a binary asset and probes exact total size + byte-range support
+     * using a minimal 1-byte Range request ({@code bytes=0-0}) so CDNs (such as GitHub Releases /
+     * Azure Blob) return final signed URL, {@code Content-Range}, and {@code Accept-Ranges}.
+     */
+    public static BinaryStreamProbe probeBinaryStream(
+            String urlStr,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            boolean directOnly
+    ) throws IOException {
+        String currentUrl = urlStr;
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            HttpURLConnection conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, directOnly);
+            conn.setRequestProperty("Range", "bytes=0-0");
+            try {
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) {
+                        throw new IOException("Empty redirect location from " + hostOf(currentUrl));
+                    }
+                    URL prevUrl = new URL(currentUrl);
+                    URL nextUrl = new URL(prevUrl, loc);
+                    String proto = nextUrl.getProtocol();
+                    if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
+                        throw new IOException("Unsupported redirect scheme: " + proto);
+                    }
+                    if (isRedirectDowngrade(prevUrl, nextUrl)) {
+                        throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
+                    }
+                    currentUrl = nextUrl.toString();
+                    continue;
+                }
+                String contentRange = conn.getHeaderField("Content-Range");
+                String acceptRanges = conn.getHeaderField("Accept-Ranges");
+                long contentLen = conn.getContentLengthLong();
+                long total = (code == HttpURLConnection.HTTP_PARTIAL)
+                        ? ColgramUpdatePolicy.parseContentRangeTotal(contentRange, 0L, contentLen)
+                        : contentLen;
+                boolean acceptsRanges = ColgramUpdatePolicy.supportsByteRanges(code, acceptRanges, contentRange);
+                if (code == HttpURLConnection.HTTP_PARTIAL) {
+                    try (InputStream tiny = conn.getInputStream()) {
+                        if (tiny != null) {
+                            // Consume at most the single probed byte so connection closes cleanly.
+                            //noinspection ResultOfMethodCallIgnored
+                            tiny.read();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                return new BinaryStreamProbe(currentUrl, code, total, acceptsRanges);
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw new IOException("Too many redirects (>" + MAX_REDIRECT_HOPS + ")");
+    }
+
+    /**
+     * Resolves a single HTTP redirect target Location (e.g. GitHub {@code /releases/latest} ->
+     * {@code /releases/tag/v12.10.6-ci282}) without consuming API rate-limit quota.
+     */
+    public static String resolveRedirectLocation(
+            String urlStr, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
+        IOException lastErr = null;
+        for (int pass = 0; pass < 2; pass++) {
+            boolean directOnly = (pass == 1);
+            if (directOnly && maxAnon && !isExternalAnonymizingVpnActive()) {
+                break;
+            }
+            HttpURLConnection conn = null;
+            try {
+                conn = openBinaryStream(urlStr, connectTimeoutMs, readTimeoutMs, directOnly);
+                conn.setRequestMethod("HEAD");
+                conn.setRequestProperty("Accept", "text/html, */*");
+                int code = conn.getResponseCode();
+                String loc = conn.getHeaderField("Location");
+                if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                        && loc != null && !loc.trim().isEmpty()) {
+                    return new URL(new URL(urlStr), loc.trim()).toString();
+                }
+                if (code == 405) {
+                    conn.disconnect();
+                    conn = openBinaryStream(urlStr, connectTimeoutMs, readTimeoutMs, directOnly);
+                    conn.setRequestProperty("Accept", "text/html, */*");
+                    int getCode = conn.getResponseCode();
+                    String getLoc = conn.getHeaderField("Location");
+                    if ((getCode == 301 || getCode == 302 || getCode == 303 || getCode == 307 || getCode == 308)
+                            && getLoc != null && !getLoc.trim().isEmpty()) {
+                        return new URL(new URL(urlStr), getLoc.trim()).toString();
+                    }
+                }
+            } catch (IOException err) {
+                lastErr = err;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        if (lastErr != null) throw lastErr;
+        return null;
     }
 
     /**

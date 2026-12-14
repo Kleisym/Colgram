@@ -947,14 +947,30 @@ public final class ColgramUiKit {
     public static final class ProgressSheetHandle {
         private final BottomSheet sheet;
         private final TextView statusView;
-        private final ProgressBar horizontalBar;
+        private final TextView metaView;
+        private final ColgramProgressBarView progressBar;
         private final TextView percentView;
+        private final TextView cancelBtn;
+        private final TextView retryBtn;
+        private final ColgramAeroStyler.Palette pal;
+        private Runnable activeCancelAction;
+        private Runnable activeRetryAction;
+        private boolean inErrorState;
 
-        ProgressSheetHandle(BottomSheet sheet, TextView statusView, ProgressBar horizontalBar, TextView percentView) {
+        ProgressSheetHandle(BottomSheet sheet, TextView statusView, TextView metaView,
+                            ColgramProgressBarView progressBar, TextView percentView,
+                            TextView cancelBtn, TextView retryBtn,
+                            ColgramAeroStyler.Palette pal, Runnable onCancel, Runnable onRetry) {
             this.sheet = sheet;
             this.statusView = statusView;
-            this.horizontalBar = horizontalBar;
+            this.metaView = metaView;
+            this.progressBar = progressBar;
             this.percentView = percentView;
+            this.cancelBtn = cancelBtn;
+            this.retryBtn = retryBtn;
+            this.pal = pal;
+            this.activeCancelAction = onCancel;
+            this.activeRetryAction = onRetry;
         }
 
         public void setStatus(String text) {
@@ -965,18 +981,123 @@ public final class ColgramUiKit {
 
         public void setProgress(int percent, String detail) {
             UI_HANDLER.post(() -> {
+                inErrorState = false;
+                if (retryBtn != null) retryBtn.setVisibility(View.GONE);
+                if (cancelBtn != null) cancelBtn.setText(LocaleController.getString(R.string.Cancel));
                 int clamped = Math.max(0, Math.min(100, percent));
-                if (horizontalBar != null) {
-                    horizontalBar.setIndeterminate(false);
-                    horizontalBar.setProgress(clamped);
+                if (progressBar != null) {
+                    if (percent >= 0) {
+                        progressBar.setIndeterminate(false);
+                        progressBar.setProgressFraction(clamped / 100f, true);
+                    } else {
+                        progressBar.setIndeterminate(true);
+                    }
                 }
                 if (percentView != null) {
-                    percentView.setText(clamped + "%");
+                    percentView.setText(percent >= 0 ? (clamped + "%") : "…");
                 }
                 if (statusView != null && detail != null) {
-                    statusView.setText(detail);
+                    int nl = detail.indexOf('\n');
+                    if (nl > 0 && metaView != null) {
+                        statusView.setText(detail.substring(0, nl).trim());
+                        String sub = detail.substring(nl + 1).trim();
+                        metaView.setText(sub);
+                        metaView.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
+                    } else {
+                        statusView.setText(detail);
+                    }
                 }
             });
+        }
+
+        public void setDownloadProgress(int percent, String primaryLine, String secondaryLine) {
+            UI_HANDLER.post(() -> {
+                inErrorState = false;
+                if (retryBtn != null) retryBtn.setVisibility(View.GONE);
+                if (cancelBtn != null) cancelBtn.setText(LocaleController.getString(R.string.Cancel));
+                if (pal != null && statusView != null) {
+                    statusView.setTextColor(pal.textPrimary);
+                }
+                if (progressBar != null) {
+                    if (percent >= 0) {
+                        int clamped = Math.max(0, Math.min(100, percent));
+                        progressBar.setIndeterminate(false);
+                        progressBar.setProgressFraction(clamped / 100f, true);
+                    } else {
+                        progressBar.setIndeterminate(true);
+                    }
+                }
+                if (percentView != null) {
+                    percentView.setText(percent >= 0 ? (Math.max(0, Math.min(100, percent)) + "%") : "");
+                }
+                if (statusView != null && primaryLine != null && !primaryLine.isEmpty()) {
+                    statusView.setText(primaryLine);
+                }
+                if (metaView != null) {
+                    String safeSub = secondaryLine == null ? "" : secondaryLine.trim();
+                    metaView.setText(safeSub);
+                    metaView.setVisibility(safeSub.isEmpty() ? View.GONE : View.VISIBLE);
+                }
+            });
+        }
+
+        public void resetForRetry(String primaryLine, String secondaryLine) {
+            UI_HANDLER.post(() -> {
+                inErrorState = false;
+                if (retryBtn != null) retryBtn.setVisibility(View.GONE);
+                if (cancelBtn != null) cancelBtn.setText(LocaleController.getString(R.string.Cancel));
+                if (pal != null && statusView != null) {
+                    statusView.setTextColor(pal.textPrimary);
+                }
+                if (progressBar != null) {
+                    progressBar.setIndeterminate(true);
+                }
+                if (percentView != null) {
+                    percentView.setText("");
+                }
+                if (statusView != null) {
+                    statusView.setText(primaryLine == null ? "Повторное подключение…" : primaryLine);
+                }
+                if (metaView != null) {
+                    String safeSub = secondaryLine == null ? "" : secondaryLine.trim();
+                    metaView.setText(safeSub);
+                    metaView.setVisibility(safeSub.isEmpty() ? View.GONE : View.VISIBLE);
+                }
+            });
+        }
+
+        public void showErrorWithRetry(String errorMessage, Runnable onRetry) {
+            UI_HANDLER.post(() -> {
+                inErrorState = true;
+                if (onRetry != null) {
+                    activeRetryAction = onRetry;
+                }
+                if (progressBar != null) {
+                    progressBar.stopAnimations();
+                    progressBar.setIndeterminate(false);
+                }
+                if (statusView != null) {
+                    if (pal != null) statusView.setTextColor(pal.semanticCrimson);
+                    statusView.setText("Не удалось скачать обновление");
+                }
+                if (metaView != null) {
+                    String msg = (errorMessage == null || errorMessage.trim().isEmpty())
+                            ? "Проверьте соединение и нажмите «Повторить»."
+                            : errorMessage.trim();
+                    metaView.setText(msg);
+                    metaView.setVisibility(View.VISIBLE);
+                }
+                if (retryBtn != null && activeRetryAction != null) {
+                    retryBtn.setVisibility(View.VISIBLE);
+                }
+                if (cancelBtn != null) {
+                    cancelBtn.setText(LocaleController.getString(R.string.Close));
+                }
+            });
+        }
+
+        public boolean isInErrorState() {
+            return inErrorState;
         }
 
         public boolean isShowing() {
@@ -990,6 +1111,9 @@ public final class ColgramUiKit {
         public void dismiss() {
             UI_HANDLER.post(() -> {
                 try {
+                    if (progressBar != null) {
+                        progressBar.stopAnimations();
+                    }
                     if (sheet != null && sheet.isShowing()) {
                         sheet.dismiss();
                     }
@@ -1002,6 +1126,13 @@ public final class ColgramUiKit {
     public static ProgressSheetHandle showProgressSheet(Activity act, Theme.ResourcesProvider rp, int iconRes,
                                                         CharSequence title, CharSequence initialStatus,
                                                         boolean horizontalBar, Runnable onCancel) {
+        return showOtaProgressSheet(act, rp, iconRes, title, initialStatus, null, horizontalBar, onCancel, null);
+    }
+
+    public static ProgressSheetHandle showOtaProgressSheet(Activity act, Theme.ResourcesProvider rp, int iconRes,
+                                                           CharSequence title, CharSequence initialPrimary,
+                                                           CharSequence initialSecondary, boolean horizontalBar,
+                                                           Runnable onCancel, Runnable onRetry) {
         if (!isValidActivity(act)) return null;
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
@@ -1009,42 +1140,73 @@ public final class ColgramUiKit {
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         LinearLayout card = makeCard(act, pal, false);
-        TextView statusView = new TextView(act);
-        statusView.setText(initialStatus == null ? "" : initialStatus);
-        statusView.setTextColor(pal.textPrimary);
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
-        card.addView(statusView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        LinearLayout topRow = new LinearLayout(act);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        ProgressBar hBar = null;
+        TextView statusView = new TextView(act);
+        statusView.setText(initialPrimary == null ? "" : initialPrimary);
+        statusView.setTextColor(pal.textPrimary);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
+        statusView.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
+        topRow.addView(statusView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+
         TextView pctView = null;
         if (horizontalBar) {
-            hBar = new ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal);
-            hBar.setMax(100);
-            hBar.setIndeterminate(true);
-            if (hBar.getProgressDrawable() != null) {
-                hBar.getProgressDrawable().setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
-            }
-            if (hBar.getIndeterminateDrawable() != null) {
-                hBar.getIndeterminateDrawable().setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
-            }
-            card.addView(hBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 6, 0, 0, 0, 6));
-
             pctView = new TextView(act);
-            pctView.setText("0%");
-            pctView.setTextColor(pal.textSecondary);
-            pctView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+            pctView.setText("");
+            pctView.setTextColor(pal.accentPrimary);
+            pctView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+            pctView.setTypeface(AndroidUtilities.bold());
             pctView.setGravity(Gravity.END);
-            card.addView(pctView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            topRow.addView(pctView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 8, 0, 0, 0));
+        }
+        card.addView(topRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        ColgramProgressBarView hBar = null;
+        if (horizontalBar) {
+            hBar = new ColgramProgressBarView(act);
+            hBar.setAccentColor(pal.accentPrimary, withAlpha(pal.textPrimary, pal.dark ? 0x22 : 0x14));
+            hBar.setIndeterminate(true);
+            card.addView(hBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 7, 0, 0, 0, 8));
         } else {
             org.telegram.ui.Components.RadialProgressView spinner =
                     new org.telegram.ui.Components.RadialProgressView(act, rp);
             spinner.setSize(dp(28));
             spinner.setProgressColor(pal.accentPrimary);
-            card.addView(spinner, LayoutHelper.createLinear(36, 36, Gravity.CENTER_HORIZONTAL));
+            card.addView(spinner, LayoutHelper.createLinear(36, 36, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 6));
         }
+
+        TextView metaView = new TextView(act);
+        String initSub = initialSecondary == null ? "" : initialSecondary.toString().trim();
+        metaView.setText(initSub);
+        metaView.setTextColor(pal.textSecondary);
+        metaView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        metaView.setLineSpacing(dp(2), 1.0f);
+        metaView.setVisibility(initSub.isEmpty() ? View.GONE : View.VISIBLE);
+        card.addView(metaView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
         root.addView(card, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
 
         final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
+        final ProgressSheetHandle[] handleRef = new ProgressSheetHandle[1];
+
+        TextView retryBtn = null;
+        if (onRetry != null) {
+            retryBtn = makeCtaButton(act, pal, "Повторить", pal.accentPrimary, pal.onAccentPrimary, false, 0);
+            retryBtn.setVisibility(View.GONE);
+            retryBtn.setOnClickListener(v -> {
+                ProgressSheetHandle h = handleRef[0];
+                Runnable r = h != null && h.activeRetryAction != null ? h.activeRetryAction : onRetry;
+                if (h != null) {
+                    h.resetForRetry("Повторное подключение…", "Возобновляем загрузку…");
+                }
+                if (r != null) r.run();
+            });
+            root.addView(retryBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+        }
+
+        TextView cancelBtn = null;
         if (onCancel != null) {
             final AtomicBoolean cancelledOnce = new AtomicBoolean(false);
             final Runnable fireCancelOnce = () -> {
@@ -1053,20 +1215,119 @@ public final class ColgramUiKit {
                 }
             };
             sheet.setCancelable(true);
-            sheet.setOnCancelListener(d -> fireCancelOnce.run());
-            TextView cancelBtn = makeCtaButton(act, pal, LocaleController.getString(R.string.Cancel),
+            sheet.setOnCancelListener(d -> {
+                ProgressSheetHandle h = handleRef[0];
+                if (h == null || !h.isInErrorState()) {
+                    fireCancelOnce.run();
+                }
+            });
+            cancelBtn = makeCtaButton(act, pal, LocaleController.getString(R.string.Cancel),
                     pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
             cancelBtn.setOnClickListener(v -> {
+                ProgressSheetHandle h = handleRef[0];
+                boolean wasError = h != null && h.isInErrorState();
                 sheet.dismiss();
-                fireCancelOnce.run();
+                if (!wasError) {
+                    fireCancelOnce.run();
+                }
             });
             root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         } else {
             sheet.setCancelable(false);
             sheet.setCanceledOnTouchOutside(false);
         }
+
+        ProgressSheetHandle handle = new ProgressSheetHandle(
+                sheet, statusView, metaView, hBar, pctView, cancelBtn, retryBtn, pal, onCancel, onRetry);
+        handleRef[0] = handle;
         presentBottomSheet(act, sheet);
-        return new ProgressSheetHandle(sheet, statusView, hBar, pctView);
+        return handle;
+    }
+
+    /**
+     * Launches an OTA APK download through {@link org.colgram.core.ColgramUpdater} with a live
+     * native Telegram progress sheet displaying exact MB/total, %, speed, ETA, Cancel, and Retry.
+     */
+    public static ProgressSheetHandle startOtaDownloadWithSheet(
+            Activity act,
+            Theme.ResourcesProvider rp,
+            String versionTitle,
+            String apkUrl,
+            String expectedSha256,
+            String sha256Url,
+            long expectedSizeBytes
+    ) {
+        if (!isValidActivity(act) || apkUrl == null || apkUrl.trim().isEmpty()) {
+            return null;
+        }
+        final Context appCtx = act.getApplicationContext();
+        final String safeTitle = (versionTitle == null || versionTitle.trim().isEmpty())
+                ? "Загрузка обновления" : versionTitle.trim();
+        final String initPrimary = expectedSizeBytes > 0L
+                ? org.colgram.core.ColgramUpdatePolicy.formatSizeAndPercent(0L, expectedSizeBytes)
+                : "Подключение к серверу…";
+
+        final ProgressSheetHandle[] handleRef = new ProgressSheetHandle[1];
+        final Runnable[] startDownloadRef = new Runnable[1];
+
+        final org.colgram.core.ColgramUpdater.ExtendedDownloadProgressListener listener =
+                new org.colgram.core.ColgramUpdater.ExtendedDownloadProgressListener() {
+                    @Override
+                    public void onDetailedProgress(int percent, long downloadedBytes, long totalBytes,
+                                                   long bytesPerSec, int streams,
+                                                   String primaryLine, String secondaryLine) {
+                        ProgressSheetHandle h = handleRef[0];
+                        if (h != null && h.isShowing()) {
+                            h.setDownloadProgress(percent, primaryLine, secondaryLine);
+                        }
+                    }
+
+                    @Override
+                    public void onProgress(int percent, long downloadedBytes, long totalBytes, String statusText) {
+                        // Handled cleanly by onDetailedProgress without double redraws.
+                    }
+
+                    @Override
+                    public void onComplete(boolean success, java.io.File apkFile, String message) {
+                        ProgressSheetHandle h = handleRef[0];
+                        if (success) {
+                            if (h != null) h.dismiss();
+                            return;
+                        }
+                        boolean cancelled = message != null && message.contains("отменена");
+                        if (cancelled) {
+                            if (h != null) h.dismiss();
+                            return;
+                        }
+                        if (h != null && h.isShowing()) {
+                            h.showErrorWithRetry(message, startDownloadRef[0]);
+                        } else if (isValidActivity(act)) {
+                            showNotice(act, R.drawable.msg_info,
+                                    message == null || message.isEmpty() ? "Не удалось скачать обновление" : message,
+                                    true);
+                        }
+                    }
+                };
+
+        startDownloadRef[0] = () -> org.colgram.core.ColgramUpdater.downloadAndInstall(
+                appCtx, apkUrl, safeTitle, expectedSha256, sha256Url, expectedSizeBytes, listener);
+
+        ProgressSheetHandle handle = showOtaProgressSheet(
+                act,
+                rp,
+                R.drawable.msg_download,
+                "Обновление " + safeTitle,
+                initPrimary,
+                "Подключение к каналу загрузки…",
+                true,
+                org.colgram.core.ColgramUpdater::cancelActiveDownload,
+                startDownloadRef[0]
+        );
+        handleRef[0] = handle;
+        if (handle != null) {
+            startDownloadRef[0].run();
+        }
+        return handle;
     }
 
     public static void showNotice(BaseFragment fragment, CharSequence text, boolean isError) {

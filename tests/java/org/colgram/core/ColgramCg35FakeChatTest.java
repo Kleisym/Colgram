@@ -456,6 +456,89 @@ public final class ColgramCg35FakeChatTest {
         checkEq("/data/fake/t_1/gif_2.mp4", parsedGif.getLocalMediaPath(), "JSON round-trip GIF localMediaPath");
     }
 
+    private static void testCg37ReactionTogglePersistenceAndMediaModels() {
+        // 1. Reaction add / multi-add / toggle-off / custom emoji / invalid rejection
+        ColgramFakeChatStore.FakeMessage m = makeMsg(501L, false, ColgramFakeChatStore.KIND_MESSAGE, "Привет 👋", "Иван");
+        check(!ColgramFakeChatStore.toggleReaction(m, "", 0L), "empty reaction rejected");
+        checkEq(0, m.getReactions().size(), "no reactions after invalid toggle");
+
+        check(ColgramFakeChatStore.toggleReaction(m, "\u2764\uFE0F", 0L), "heart reaction added");
+        checkEq(1, m.getReactions().size(), "1 reaction present");
+        checkEq("\u2764\uFE0F", m.getReactions().get(0).emoticon, "heart emoticon persisted");
+        check(m.getReactions().get(0).chosen, "heart marked chosen");
+        checkEq(0, m.getReactions().get(0).chosenOrder, "heart chosenOrder 0");
+
+        check(ColgramFakeChatStore.toggleReaction(m, "", 5440621591387980068L), "custom emoji reaction added");
+        checkEq(2, m.getReactions().size(), "2 reactions present");
+        checkEq(5440621591387980068L, m.getReactions().get(1).documentId, "custom emoji documentId persisted");
+        checkEq(1, m.getReactions().get(1).chosenOrder, "custom emoji chosenOrder 1");
+
+        // Toggle off first reaction -> remaining custom emoji re-indexed to chosenOrder 0
+        check(!ColgramFakeChatStore.toggleReaction(m, "\u2764\uFE0F", 0L), "heart reaction toggled off");
+        checkEq(1, m.getReactions().size(), "1 reaction remaining after toggle off");
+        checkEq(5440621591387980068L, m.getReactions().get(0).documentId, "custom emoji kept");
+        checkEq(0, m.getReactions().get(0).chosenOrder, "remaining reaction chosenOrder re-indexed to 0");
+
+        // Toggle off custom emoji -> empty reactions list
+        check(!ColgramFakeChatStore.toggleReaction(m, "", 5440621591387980068L), "custom emoji toggled off");
+        checkEq(0, m.getReactions().size(), "reactions empty after toggling all off");
+
+        // Re-add both for JSON round-trip check
+        check(ColgramFakeChatStore.toggleReaction(m, "\uD83D\uDD25", 0L), "fire reaction added");
+        check(ColgramFakeChatStore.toggleReaction(m, "", 999000111222333L), "second custom reaction added");
+
+        // 2. Double-tap reaction setting parser (standard emoji, animated_<docId>, blank fallback)
+        checkEq(0L, ColgramFakeChatStore.parseAnimatedReactionDocId("\u2764\uFE0F"), "unicode emoji has docId 0");
+        checkEq(5440621591387980068L, ColgramFakeChatStore.parseAnimatedReactionDocId("animated_5440621591387980068"), "animated_ prefix parsed");
+        checkEq(0L, ColgramFakeChatStore.parseAnimatedReactionDocId("animated_invalid"), "malformed animated_ returns 0");
+        checkEq("\uD83D\uDC4D", ColgramFakeChatStore.resolveDoubleTapReactionEmoji("\uD83D\uDC4D"), "thumbs-up resolved");
+        checkEq("", ColgramFakeChatStore.resolveDoubleTapReactionEmoji("animated_5440621591387980068"), "animated custom emoji yields empty emoticon");
+        checkEq(ColgramFakeChatStore.DEFAULT_DOUBLE_TAP_REACTION, ColgramFakeChatStore.resolveDoubleTapReactionEmoji(""), "blank defaults to heart");
+        checkEq(ColgramFakeChatStore.DEFAULT_DOUBLE_TAP_REACTION, ColgramFakeChatStore.resolveDoubleTapReactionEmoji(null), "null defaults to heart");
+
+        // 3. Clean reply author helper (zero AI-slop prefixes)
+        checkEq("Иван", ColgramFakeChatStore.formatCleanReplyAuthor("  Иван  ", "Fallback"), "clean primary reply author");
+        checkEq("Алексей", ColgramFakeChatStore.formatCleanReplyAuthor("", "Алексей"), "clean fallback reply author");
+
+        // 4. New ChatAttachAlert local media types (MEDIA_FILE, MEDIA_AUDIO, MEDIA_LOCATION) + JSON round-trip
+        ColgramFakeChatStore.FakeMessage fileMsg = makeMsg(502L, true, ColgramFakeChatStore.KIND_MESSAGE, "", "");
+        fileMsg.mediaType = ColgramFakeChatStore.MEDIA_FILE;
+        fileMsg.mediaPath = "/data/fake/t_1/report.pdf";
+        fileMsg.mimeType = "application/pdf";
+        fileMsg.mediaSize = 102400;
+        fileMsg.setFileName("report.pdf");
+        checkEq("report.pdf", ColgramFakeChatStore.formatMessagePreview(fileMsg), "file message preview uses file name");
+
+        ColgramFakeChatStore.FakeMessage audioMsg = makeMsg(503L, false, ColgramFakeChatStore.KIND_MESSAGE, "", "");
+        audioMsg.mediaType = ColgramFakeChatStore.MEDIA_AUDIO;
+        audioMsg.mediaPath = "/data/fake/t_1/track.mp3";
+        audioMsg.mediaDuration = 215;
+        audioMsg.setAudioMetadata("Starlight", "Muse");
+        checkEq("Muse — Starlight", ColgramFakeChatStore.formatMessagePreview(audioMsg), "audio preview shows performer and title");
+
+        ColgramFakeChatStore.FakeMessage locMsg = makeMsg(504L, true, ColgramFakeChatStore.KIND_MESSAGE, "", "");
+        locMsg.mediaType = ColgramFakeChatStore.MEDIA_LOCATION;
+        locMsg.setGeoCoords(55.7558, 37.6173);
+        checkEq("Геопозиция", ColgramFakeChatStore.formatMessagePreview(locMsg), "location preview label");
+
+        ColgramFakeChatStore.FakeThread thread = new ColgramFakeChatStore.FakeThread();
+        thread.id = 77L;
+        thread.customName = "Иван";
+        String exported = ColgramFakeChatStore.exportThreadToJson(thread, Arrays.asList(m, fileMsg, audioMsg, locMsg));
+        ColgramFakeChatStore.ThreadBackupBundle bundle = ColgramFakeChatStore.parseThreadBackupJson(exported);
+        check(bundle != null && bundle.messages.size() == 4, "JSON round-trip parsed all 4 CG37 messages");
+
+        List<ColgramFakeChatStore.FakeReaction> restoredReacts = bundle.messages.get(0).getReactions();
+        checkEq(2, restoredReacts.size(), "JSON round-trip preserved 2 reactions");
+        checkEq("\uD83D\uDD25", restoredReacts.get(0).emoticon, "JSON round-trip fire reaction");
+        checkEq(999000111222333L, restoredReacts.get(1).documentId, "JSON round-trip custom emoji reaction");
+        checkEq("report.pdf", bundle.messages.get(1).getFileName(), "JSON round-trip fileName");
+        checkEq("Starlight", bundle.messages.get(2).getAudioTitle(), "JSON round-trip audioTitle");
+        checkEq("Muse", bundle.messages.get(2).getAudioPerformer(), "JSON round-trip audioPerformer");
+        check(Math.abs(bundle.messages.get(3).getGeoLat() - 55.7558) < 1e-4, "JSON round-trip geoLat");
+        check(Math.abs(bundle.messages.get(3).getGeoLng() - 37.6173) < 1e-4, "JSON round-trip geoLng");
+    }
+
     public static void main(String[] args) {
         testZeroLevitationComposerOffset();
         testNonGreenSelectionAccentGuard();
@@ -464,6 +547,7 @@ public final class ColgramCg35FakeChatTest {
         testLeftSwipeToReplyStateMachine();
         testVoipCallHelpers();
         testStickerAndGifPersistenceAndSerialization();
+        testCg37ReactionTogglePersistenceAndMediaModels();
         System.out.println("ColgramCg35FakeChatTest: PASS (" + checks + " checks)");
     }
 }

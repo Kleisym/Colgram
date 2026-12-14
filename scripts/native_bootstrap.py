@@ -27,6 +27,17 @@ def send_request_descriptor(source):
         raise ValueError("native_sendRequest has an unsupported JNI type") from error
 
 
+def check_jni_contract(repo_path, manifest_path=None):
+    """Verify whether ConnectionsManager.native_sendRequest JNI signature still matches the pinned native binary."""
+    repo = Path(repo_path).resolve()
+    manifest_path = Path(manifest_path or Path(__file__).resolve().parents[1] / "config/telegram-native.json")
+    config = json.loads(manifest_path.read_text(encoding="utf-8"))
+    expected = str(config.get("required_jni_descriptor") or "")
+    source = (repo / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java").read_text(encoding="utf-8")
+    actual = send_request_descriptor(source)
+    return actual == expected, actual, expected
+
+
 def ensure_native(repo_path, manifest_path=None, apk_override=None):
     repo = Path(repo_path).resolve()
     manifest_path = Path(manifest_path or Path(__file__).resolve().parents[1] / "config/telegram-native.json")
@@ -106,4 +117,8 @@ def ensure_native(repo_path, manifest_path=None, apk_override=None):
 
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) >= 3 and sys.argv[1] == "--check-jni":
+        ok, actual, expected = check_jni_contract(sys.argv[2])
+        print(f"JNI CONTRACT: {'PASS' if ok else 'CHANGED'} (actual={actual}, pinned={expected})")
+        raise SystemExit(0 if ok else 2)
     ensure_native(sys.argv[1])

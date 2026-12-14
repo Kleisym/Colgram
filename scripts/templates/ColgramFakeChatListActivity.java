@@ -32,6 +32,7 @@ import org.colgram.core.ColgramFakeChatStore;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DialogObject;
+import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLocation;
 import org.telegram.messenger.LocaleController;
@@ -1264,7 +1265,9 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
     private String resolveThreadTitle(ColgramFakeChatStore.FakeThread t) {
         if (t == null) return "Собеседник";
-        if (!TextUtils.isEmpty(t.customName)) return t.customName;
+        if (!TextUtils.isEmpty(t.customName) && !"Собеседник".equals(t.customName.trim())) {
+            return t.customName.trim();
+        }
         if (t.isChatDialog() && t.resolveRealChatId() > 0L) {
             TLRPC.Chat c = MessagesController.getInstance(currentAccount).getChat(t.resolveRealChatId());
             if (c != null && !TextUtils.isEmpty(c.title)) return c.title;
@@ -1276,6 +1279,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 if (!TextUtils.isEmpty(n)) return n;
             }
         }
+        if (!TextUtils.isEmpty(t.customName)) return t.customName.trim();
         return t.displayName();
     }
 
@@ -1417,7 +1421,8 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                     : null;
 
             String title = resolveThreadTitle(t);
-            titleView.setText(title);
+            titleView.setText(Emoji.replaceEmoji(
+                    title, titleView.getPaint() != null ? titleView.getPaint().getFontMetricsInt() : null, false));
 
             boolean verified = t.verified || (realUser != null && realUser.verified) || (realChat != null && realChat.verified);
             boolean premium = t.premium || (realUser != null && realUser.premium);
@@ -1497,10 +1502,18 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
             if (TextUtils.isEmpty(t.lastMessagePreview)) {
                 String tag = t.isChannel() ? "Канал" : (t.isGroup() ? "Группа" : formatStatusModeLabel(t.statusMode));
-                previewView.setText("Нет сообщений · " + tag);
+                String emptyPreview = "Нет сообщений · " + tag;
+                previewView.setText(Emoji.replaceEmoji(
+                        emptyPreview,
+                        previewView.getPaint() != null ? previewView.getPaint().getFontMetricsInt() : null,
+                        false));
             } else {
                 String prefix = t.isChannel() ? "Канал · " : (t.isGroup() ? "Группа · " : (t.lastMessageOut ? "Вы: " : ""));
-                previewView.setText(prefix + t.lastMessagePreview);
+                String fullPreview = prefix + t.lastMessagePreview;
+                previewView.setText(Emoji.replaceEmoji(
+                        fullPreview,
+                        previewView.getPaint() != null ? previewView.getPaint().getFontMetricsInt() : null,
+                        false));
             }
             invalidate();
         }

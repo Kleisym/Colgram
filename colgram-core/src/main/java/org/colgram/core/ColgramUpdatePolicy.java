@@ -20,8 +20,17 @@ public final class ColgramUpdatePolicy {
     private static final Pattern SINGLE_NUMBER_PATTERN = Pattern.compile("(?:^|\\s)v?(\\d+)(?:$|\\s)", Pattern.CASE_INSENSITIVE);
     private static final Pattern LOCAL_STAMP_PATTERN = Pattern.compile("-colgram\\.\\d{8}-\\d{4}$", Pattern.CASE_INSENSITIVE);
     private static final Pattern LOCAL_SUFFIX_PATTERN = Pattern.compile("-colgram\\.local$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CI_BUILD_PATTERN = Pattern.compile("(?:^|[._\\-\\s])ci(\\d+)(?:$|[^0-9])", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BUILD_WORD_PATTERN = Pattern.compile("\\bbuild\\s*#?\\s*(\\d+)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern TRAILING_BUILD_PATTERN = Pattern.compile("(?:[._-]ci|[-_])(\\d+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern COMMIT_UPDATE_VERSION_PATTERN = Pattern.compile("\\bupdate\\s+to\\s+(\\d+(?:\\.\\d+)+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GRADLE_VERSION_NAME_PATTERN = Pattern.compile("(?m)^\\s*APP_VERSION_NAME\\s*=\\s*([^\\r\\n#]+)");
     private static final Pattern SHA256_PATTERN = Pattern.compile("(?:^|[^0-9a-fA-F])([0-9a-fA-F]{64})(?:$|[^0-9a-fA-F])");
+
+    public static final int DEFAULT_PARALLEL_CHUNKS = 4;
+    public static final long MIN_PARALLEL_BYTES = 1024L * 1024L;
+    private static final int SHA_BUFFER_BYTES = 262144;
+    private static volatile Boolean cachedKolitiRuntimePresent;
     private static final Pattern ATOM_ENTRY_PATTERN = Pattern.compile("<entry\\b[^>]*>(.*?)</entry>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
     private static final Pattern ATOM_TITLE_PATTERN = Pattern.compile("<title\\b[^>]*>(.*?)</title>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
     private static final Pattern ATOM_UPDATED_PATTERN = Pattern.compile("<updated\\b[^>]*>(.*?)</updated>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
@@ -45,10 +54,32 @@ public final class ColgramUpdatePolicy {
     public static final class ApkAsset {
         public final String name;
         public final String downloadUrl;
+        public final long sizeBytes;
 
         public ApkAsset(String name, String downloadUrl) {
+            this(name, downloadUrl, -1L);
+        }
+
+        public ApkAsset(String name, String downloadUrl, long sizeBytes) {
             this.name = name == null ? "" : name;
             this.downloadUrl = downloadUrl == null ? "" : downloadUrl;
+            this.sizeBytes = sizeBytes > 0L ? sizeBytes : -1L;
+        }
+    }
+
+    public static final class ChunkRange {
+        public final int index;
+        public final long start;
+        public final long end;
+
+        public ChunkRange(int index, long start, long end) {
+            this.index = index;
+            this.start = start;
+            this.end = end;
+        }
+
+        public long length() {
+            return end >= start ? (end - start + 1L) : 0L;
         }
     }
 
@@ -109,9 +140,75 @@ public final class ColgramUpdatePolicy {
         if (cmp != 0) {
             return cmp > 0;
         }
-        int remoteBuild = extractTrailingBuildNumber(remoteTag);
-        int currentBuild = extractTrailingBuildNumber(currentVersion);
+        int remoteBuild = extractBuildNumber(remoteTag);
+        int currentBuild = extractBuildNumber(currentVersion);
         return remoteBuild >= 0 && currentBuild >= 0 && remoteBuild > currentBuild;
+    }
+
+    /** Compares two Colgram release tags/versions by semver first and CI build number second. */
+    public static int compareReleaseTags(String a, String b) {
+        boolean aEmpty = a == null || a.trim().isEmpty();
+        boolean bEmpty = b == null || b.trim().isEmpty();
+        if (aEmpty && bEmpty) return 0;
+        if (aEmpty) return -1;
+        if (bEmpty) return 1;
+        boolean aDotted = DOTTED_VERSION_PATTERN.matcher(a.trim()).find();
+        boolean bDotted = DOTTED_VERSION_PATTERN.matcher(b.trim()).find();
+        if (aDotted != bDotted) {
+            return aDotted ? 1 : -1;
+        }
+        int cmp = compareSemver(a, b);
+        if (cmp != 0) return cmp;
+        int buildA = extractBuildNumber(a);
+        int buildB = extractBuildNumber(b);
+        return Integer.compare(buildA, buildB);
+    }
+
+    /** Returns true when remoteTag and currentVersion represent the exact same Colgram release & CI build. */
+    public static boolean isSameReleaseTag(String remoteTag, String currentVersion) {
+        if (remoteTag == null || remoteTag.trim().isEmpty()
+                || currentVersion == null || currentVersion.trim().isEmpty()) {
+            return false;
+        }
+        if (!DOTTED_VERSION_PATTERN.matcher(remoteTag.trim()).find()
+                || !DOTTED_VERSION_PATTERN.matcher(currentVersion.trim()).find()) {
+            return false;
+        }
+        if (compareSemver(remoteTag, currentVersion) != 0) {
+            return false;
+        }
+        int rb = extractBuildNumber(remoteTag);
+        int cb = extractBuildNumber(currentVersion);
+        return rb >= 0 && cb >= 0 && rb == cb;
+    }
+
+    /** Pure flavor check: Koliti edition is active only when build flag AND Koliti classes are both present. */
+    public static boolean isKolitiRuntimeFlavor(boolean buildFlagEnabled, boolean kolitiClassPresent) {
+        return buildFlagEnabled && kolitiClassPresent;
+    }
+
+    /** Detects whether the currently running APK is the Koliti AI edition or the standard Main edition. */
+    public static boolean detectKolitiEdition() {
+        if (!ColgramBuildFlags.KOLITI_ENABLED) {
+            return false;
+        }
+        Boolean cached = cachedKolitiRuntimePresent;
+        if (cached == null) {
+            boolean present = false;
+            ClassLoader cl = ColgramUpdatePolicy.class.getClassLoader();
+            try {
+                Class.forName("org.colgram.core.ColgramKolitiVoice", false, cl);
+                present = true;
+            } catch (Throwable ignored) {
+                try {
+                    Class.forName("org.colgram.core.ColgramAiEngine", false, cl);
+                    present = true;
+                } catch (Throwable ignored2) {}
+            }
+            cached = present;
+            cachedKolitiRuntimePresent = cached;
+        }
+        return isKolitiRuntimeFlavor(ColgramBuildFlags.KOLITI_ENABLED, cached);
     }
 
     /** Extracts the first 64-character lowercase SHA-256 hex digest from release notes or .sha256 text. */
@@ -176,12 +273,12 @@ public final class ColgramUpdatePolicy {
         }
     }
 
-    /** Computes lowercase SHA-256 hex digest of a file on disk. */
+    /** Computes lowercase SHA-256 hex digest of a file on disk using 256 KB buffered I/O. */
     public static String sha256Hex(File file) {
         if (file == null || !file.isFile()) return null;
         try (InputStream in = new FileInputStream(file)) {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[SHA_BUFFER_BYTES];
             int read;
             while ((read = in.read(buf)) != -1) {
                 digest.update(buf, 0, read);
@@ -217,7 +314,7 @@ public final class ColgramUpdatePolicy {
             }
         }
         if (hasKolitiAsset) {
-            return pickBestApkAsset(assets, supportedAbis, ColgramBuildFlags.KOLITI_ENABLED);
+            return pickBestApkAsset(assets, supportedAbis, detectKolitiEdition());
         }
         return pickBestByAbi(assets, supportedAbis);
     }
@@ -436,6 +533,195 @@ public final class ColgramUpdatePolicy {
         }
     }
 
+    /** Extracts a GitHub release tag from a /releases/latest redirect Location URL or HTML link. */
+    public static String extractTagFromReleaseLocation(String locationUrl) {
+        if (locationUrl == null || locationUrl.trim().isEmpty()) {
+            return "";
+        }
+        String clean = locationUrl.trim();
+        int idx = clean.indexOf("/releases/tag/");
+        if (idx < 0) {
+            return "";
+        }
+        String tail = clean.substring(idx + "/releases/tag/".length());
+        int slash = tail.indexOf('/');
+        if (slash >= 0) {
+            tail = tail.substring(0, slash);
+        }
+        return urlDecodeTagSegment(tail);
+    }
+
+    /** Extracts upstream Telegram APP_VERSION_NAME from gradle.properties text. */
+    public static String parseUpstreamVersionFromGradleProperties(String content) {
+        if (content == null || content.isEmpty()) return null;
+        Matcher m = GRADLE_VERSION_NAME_PATTERN.matcher(content);
+        if (!m.find()) return null;
+        String val = m.group(1).trim();
+        int dash = val.indexOf("-colgram.");
+        if (dash > 0) val = val.substring(0, dash).trim();
+        return extractDottedVersion(val);
+    }
+
+    /** Extracts upstream Telegram version from DrKLO/Telegram commit titles like "update to 13.4.6 (7412)". */
+    public static String parseCommitUpdateVersion(String commitMessage) {
+        if (commitMessage == null || commitMessage.isEmpty()) return null;
+        int nl = commitMessage.indexOf('\n');
+        String firstLine = (nl >= 0 ? commitMessage.substring(0, nl) : commitMessage).trim();
+        Matcher m = COMMIT_UPDATE_VERSION_PATTERN.matcher(firstLine);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /** Partitions [0, totalBytes - 1] into up to maxChunks non-overlapping contiguous byte ranges. */
+    public static List<ChunkRange> computeChunkRanges(long totalBytes, int maxChunks) {
+        return computeChunkRanges(totalBytes, maxChunks, MIN_PARALLEL_BYTES / DEFAULT_PARALLEL_CHUNKS);
+    }
+
+    /** Partitions [0, totalBytes - 1] into non-overlapping contiguous byte ranges respecting minChunkBytes. */
+    public static List<ChunkRange> computeChunkRanges(long totalBytes, int maxChunks, long minChunkBytes) {
+        java.util.ArrayList<ChunkRange> out = new java.util.ArrayList<>();
+        if (totalBytes <= 0L) {
+            return out;
+        }
+        long safeMin = Math.max(1L, minChunkBytes);
+        int boundedMax = Math.max(1, Math.min(maxChunks, 16));
+        int count = (int) Math.min(boundedMax, Math.max(1L, totalBytes / safeMin));
+        if (count <= 1) {
+            out.add(new ChunkRange(0, 0L, totalBytes - 1L));
+            return out;
+        }
+        long baseSize = totalBytes / count;
+        long remainder = totalBytes % count;
+        long cursor = 0L;
+        for (int i = 0; i < count; i++) {
+            long len = baseSize + (i < remainder ? 1L : 0L);
+            long end = cursor + len - 1L;
+            out.add(new ChunkRange(i, cursor, end));
+            cursor = end + 1L;
+        }
+        return out;
+    }
+
+    /** Parses total byte length from an HTTP Content-Range header (e.g. "bytes 0-0/226529094"). */
+    public static long parseContentRangeTotal(String contentRange, long existingLen, long contentLength) {
+        if (contentRange != null) {
+            int slash = contentRange.lastIndexOf('/');
+            if (slash > 0 && slash + 1 < contentRange.length()) {
+                String tail = contentRange.substring(slash + 1).trim();
+                if (!"*".equals(tail)) {
+                    try {
+                        long parsed = Long.parseLong(tail);
+                        if (parsed > 0L) return parsed;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return contentLength > 0L ? (Math.max(0L, existingLen) + contentLength) : -1L;
+    }
+
+    /** Returns true when HTTP status/headers confirm byte-range downloads are supported. */
+    public static boolean supportsByteRanges(int httpCode, String acceptRangesHeader, String contentRangeHeader) {
+        if (httpCode == 206) {
+            return true;
+        }
+        if (acceptRangesHeader != null && acceptRangesHeader.toLowerCase(Locale.US).contains("bytes")) {
+            return true;
+        }
+        return contentRangeHeader != null
+                && contentRangeHeader.toLowerCase(Locale.US).startsWith("bytes ")
+                && parseContentRangeTotal(contentRangeHeader, 0L, -1L) > 0L;
+    }
+
+    /** Computes download percentage [0..100], or -1 when totalBytes is unknown. */
+    public static int computePercent(long downloadedBytes, long totalBytes) {
+        if (totalBytes <= 0L) return -1;
+        long clamped = Math.max(0L, Math.min(downloadedBytes, totalBytes));
+        return (int) Math.min(100L, (clamped * 100L) / totalBytes);
+    }
+
+    /** Formats human-readable downloaded/total size with percentage, e.g. "48.2 / 216.0 МБ · 22%". */
+    public static String formatSizeAndPercent(long downloadedBytes, long totalBytes) {
+        long safeDone = Math.max(0L, downloadedBytes);
+        final double kb = 1024.0;
+        final double mb = 1024.0 * 1024.0;
+        final double gb = 1024.0 * 1024.0 * 1024.0;
+        if (totalBytes <= 0L) {
+            if (safeDone >= 1024L * 1024L) {
+                return String.format(Locale.US, "%.1f МБ", safeDone / mb);
+            }
+            if (safeDone >= 1024L) {
+                return String.format(Locale.US, "%.0f КБ", safeDone / kb);
+            }
+            return safeDone + " Б";
+        }
+        long clamped = Math.min(safeDone, totalBytes);
+        int pct = computePercent(clamped, totalBytes);
+        if (totalBytes >= 1024L * 1024L * 1024L) {
+            return String.format(Locale.US, "%.2f / %.2f ГБ · %d%%", clamped / gb, totalBytes / gb, pct);
+        }
+        if (totalBytes >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f / %.1f МБ · %d%%", clamped / mb, totalBytes / mb, pct);
+        }
+        return String.format(Locale.US, "%.1f / %.1f КБ · %d%%", clamped / kb, totalBytes / kb, pct);
+    }
+
+    /** Formats transfer speed in Russian units, e.g. "11.4 МБ/с". */
+    public static String formatSpeed(long bytesPerSec) {
+        if (bytesPerSec <= 0L) return "";
+        if (bytesPerSec >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f МБ/с", bytesPerSec / (1024.0 * 1024.0));
+        }
+        if (bytesPerSec >= 1024L) {
+            return String.format(Locale.US, "%.0f КБ/с", bytesPerSec / 1024.0);
+        }
+        return bytesPerSec + " Б/с";
+    }
+
+    /** Formats remaining time estimate in Russian, e.g. "~15 сек" or "~2 мин 10 сек". */
+    public static String formatEta(long remainingBytes, long bytesPerSec) {
+        if (remainingBytes <= 0L || bytesPerSec <= 0L) return "";
+        long secs = Math.max(1L, (remainingBytes + bytesPerSec - 1L) / bytesPerSec);
+        if (secs < 60L) {
+            return "~" + secs + " сек";
+        }
+        long mins = secs / 60L;
+        long remSecs = secs % 60L;
+        if (mins < 60L) {
+            return remSecs > 0L ? ("~" + mins + " мин " + remSecs + " сек") : ("~" + mins + " мин");
+        }
+        long hours = mins / 60L;
+        long remMins = mins % 60L;
+        return remMins > 0L ? ("~" + hours + " ч " + remMins + " мин") : ("~" + hours + " ч");
+    }
+
+    /** Formats secondary live speed + ETA line, e.g. "11.4 МБ/с · ~15 сек". */
+    public static String formatSpeedAndEta(long downloadedBytes, long totalBytes, long bytesPerSec) {
+        String speed = formatSpeed(bytesPerSec);
+        if (speed.isEmpty()) return "";
+        if (totalBytes <= 0L) return speed;
+        long remaining = Math.max(0L, totalBytes - Math.max(0L, downloadedBytes));
+        String eta = formatEta(remaining, bytesPerSec);
+        return eta.isEmpty() ? speed : (speed + " · " + eta);
+    }
+
+    /** Formats compact live download progress: "48.2 / 216.0 МБ · 22% · 11.4 МБ/с". */
+    public static String formatDownloadProgress(long downloadedBytes, long totalBytes, long bytesPerSec) {
+        String sizePart = formatSizeAndPercent(downloadedBytes, totalBytes);
+        String speed = formatSpeed(bytesPerSec);
+        return speed.isEmpty() ? sizePart : (sizePart + " · " + speed);
+    }
+
+    /** Formats full single-line notification progress including ETA: "48.2 / 216.0 МБ · 22% · 11.4 МБ/с · ~15 сек". */
+    public static String formatDownloadProgressWithEta(long downloadedBytes, long totalBytes, long bytesPerSec) {
+        String sizePart = formatSizeAndPercent(downloadedBytes, totalBytes);
+        String speedEta = formatSpeedAndEta(downloadedBytes, totalBytes, bytesPerSec);
+        return speedEta.isEmpty() ? sizePart : (sizePart + " · " + speedEta);
+    }
+
+    /** Extracts CI/build number from tags like v12.10.6-ci282, 12.10.6-colgram.ci282, or "Colgram 12.10.6 (Build 282)". */
+    public static int extractBuildNumber(String tag) {
+        return extractTrailingBuildNumber(tag);
+    }
+
     private static int extractTrailingBuildNumber(String tag) {
         if (tag == null) return -1;
         String trimmed = tag.trim();
@@ -444,6 +730,14 @@ public final class ColgramUpdatePolicy {
         }
         if (LOCAL_SUFFIX_PATTERN.matcher(trimmed).find()) {
             return 0;
+        }
+        Matcher ciMatcher = CI_BUILD_PATTERN.matcher(trimmed);
+        if (ciMatcher.find()) {
+            return parsePositiveIntBounded(ciMatcher.group(1));
+        }
+        Matcher buildWord = BUILD_WORD_PATTERN.matcher(trimmed);
+        if (buildWord.find()) {
+            return parsePositiveIntBounded(buildWord.group(1));
         }
         Matcher m = TRAILING_BUILD_PATTERN.matcher(trimmed);
         if (m.find()) {

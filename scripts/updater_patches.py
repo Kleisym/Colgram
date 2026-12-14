@@ -99,6 +99,49 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     }""",
         "LaunchActivity.java show visible notice when manual OTA update check fails",
     )
+    _patch_eol_variants(
+        eol_patch_fn,
+        launch_act,
+        [
+            """                        org.colgram.core.ColgramUpdater.PendingUpdate pending = org.colgram.core.ColgramUpdater.getPendingUpdate();
+                        String expectedSha = (pending != null && pending.expectedSha256 != null)
+                                ? pending.expectedSha256
+                                : org.colgram.core.ColgramUpdater.extractSha256FromText(releaseNotes);
+                        showColgramPendingUpdateDialog(new org.colgram.core.ColgramUpdater.PendingUpdate(
+                                newVersion, releaseNotes, downloadUrl, expectedSha));"""
+        ],
+        """                        org.colgram.core.ColgramUpdater.PendingUpdate pending = org.colgram.core.ColgramUpdater.getPendingUpdate();
+                        String expectedSha = (pending != null && pending.expectedSha256 != null)
+                                ? pending.expectedSha256
+                                : org.colgram.core.ColgramUpdater.extractSha256FromText(releaseNotes);
+                        long expectedSize = pending != null ? pending.expectedSizeBytes : -1L;
+                        String shaUrl = pending != null ? pending.sha256Url : null;
+                        showColgramPendingUpdateDialog(new org.colgram.core.ColgramUpdater.PendingUpdate(
+                                newVersion, releaseNotes, downloadUrl, expectedSha, expectedSize, shaUrl));""",
+        "LaunchActivity.java preserve expectedSizeBytes and sha256Url on manual OTA dialog",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        launch_act,
+        [
+            """                    "Скачать и установить",
+                    sheet -> {
+                        if (isFinishing() || isDestroyed()) return true;
+                        org.colgram.core.ColgramUpdater.downloadAndInstall(
+                                this, pending.downloadUrl, pending.version, pending.expectedSha256);
+                        return true;
+                    },"""
+        ],
+        """                    "Скачать и установить",
+                    sheet -> {
+                        if (isFinishing() || isDestroyed()) return true;
+                        ColgramUiKit.startOtaDownloadWithSheet(
+                                this, rp, pending.version, pending.downloadUrl,
+                                pending.expectedSha256, pending.sha256Url, pending.expectedSizeBytes);
+                        return true;
+                    },""",
+        "LaunchActivity.java open live OTA download progress sheet with MB/speed/ETA and Cancel/Retry",
+    )
 
     # 3. DataSettingsActivity.java:
     #    - Sync colgramShowMemoryDialog & colgramMemoryRow with ColgramStorageCapEnforcer singular mode

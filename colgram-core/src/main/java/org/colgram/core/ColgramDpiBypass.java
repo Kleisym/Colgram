@@ -673,6 +673,8 @@ public class ColgramDpiBypass {
     static final long LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;
     static final long LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;
     static final long MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;
+    /** CG37: Targeted Main-DC wedged-Updating silent-RX threshold (TCP RST only the wedged socket). */
+    static final long UPDATING_WEDGED_MAIN_DC_SILENT_RX_MS = 8_000L;
     static volatile java.util.function.Predicate<java.io.Closeable> tcpStallProbeForTest;
 
     static void setTcpStallProbeForTest(java.util.function.Predicate<java.io.Closeable> probe) {
@@ -1002,6 +1004,39 @@ public class ColgramDpiBypass {
         }
         if (reaped > 0) {
             safeLogI("REAPED_STALLED_TCP_SESSIONS count=" + reaped + " mainDc=" + reapedMain
+                    + " remaining=" + ACTIVE_SESSIONS.size());
+        }
+        return reaped;
+    }
+
+    /**
+     * CG37 targeted recovery for stuck {@code TG_STATE_UPDATING} ("Обновление..."): immediately
+     * TCP-RSTs ({@code SO_LINGER=0} via {@link ActiveSession#closeNow()}) ONLY Telegram Main-DC
+     * sessions that have received 0 upstream RX bytes for {@code >= maxSilentRxMs} (default 8s),
+     * while leaving healthy Main-DC sessions, Media-DC streams, and the bound 127.0.0.1:9876
+     * loopback listener completely untouched.
+     */
+    public static int reapWedgedUpdatingMainDcSessions(long maxSilentRxMs) {
+        return reapWedgedUpdatingMainDcSessionsAt(safeElapsedRealtime(), maxSilentRxMs);
+    }
+
+    static int reapWedgedUpdatingMainDcSessionsAt(long nowMs, long maxSilentRxMs) {
+        long thresholdMs = Math.max(4_000L, maxSilentRxMs);
+        int reaped = 0;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s == null || !s.telegram || !s.mainDc || s.systemWide) continue;
+            if (s.client == null || s.client.isClosed()) continue;
+            if (s.writingUpstream) continue;
+            long silentRxMs = nowMs >= s.lastRxAtMs ? (nowMs - s.lastRxAtMs) : 0L;
+            if (silentRxMs >= thresholdMs) {
+                if (s.closeNow()) {
+                    reaped++;
+                }
+            }
+        }
+        if (reaped > 0) {
+            safeLogW("REAPED_WEDGED_UPDATING_MAIN_DC count=" + reaped
+                    + " silentThresholdMs=" + thresholdMs
                     + " remaining=" + ACTIVE_SESSIONS.size());
         }
         return reaped;
@@ -3138,15 +3173,24 @@ public class ColgramDpiBypass {
                 }
                 catalogSlotHeld = true;
             }
+            boolean directWorkedNow = isDirectAlreadyWorkingOnEpoch(currentNetworkEpoch());
             boolean allowTelegramL3 = ColgramSessionHygiene.shouldAllowL3RelayFallback(
                     isTelegramTarget,
                     strictL3WhitelistDetected,
                     ColgramConfig.isAutoProxyEnabled(),
                     isInternalL3RelayRescueAllowed(),
-                    ColgramSessionHygiene.getActiveEgressMode());
-            // NEVER route non-Telegram system-wide apps through scraped free L3 relays.
+                    ColgramSessionHygiene.getActiveEgressMode())
+                    && shouldAttemptL3RelayCascadeInDial(
+                            strictL3WhitelistDetected,
+                            ColgramConfig.isAutoProxyEnabled(),
+                            directWorkedNow,
+                            hasLiveEstablishedMainDcSession(),
+                            proxyHop);
+            // NEVER route non-Telegram system-wide apps through scraped free L3 relays, and NEVER
+            // silently degrade working direct local bypass onto slow public third-party relays.
             boolean l3Eligible = isL3RelayEligibleForRequest(
-                    overlayActive, sysWideCall, isTelegramTarget, proxyHop, destHost, destPort, allowTelegramL3);
+                    overlayActive, sysWideCall, isTelegramTarget, proxyHop, destHost, destPort, allowTelegramL3)
+                    && (!isTelegramTarget || allowTelegramL3);
             boolean hasUsableRelaysNow = false;
             if (l3Eligible) {
                 try {
@@ -3377,11 +3421,19 @@ public class ColgramDpiBypass {
                 closeQuietly(client);
                 return;
             }
-            // Layer 1 direct TCP + WSS both failed to TCP-connect -> automatic Layer-2 L3-relay cascade
-            // for encrypted Telegram targets or eligible proxy hops (never non-Telegram system-wide apps).
-            if (targetSocket == null && wsSession == null && l3Eligible && !triedL3Race) {
-                if (!proxyHop && (call == null || unifiedTelegram) && (wsCapableDest || cellularNetwork)) triggerL3WhitelistProbeAsync();
-                if (!proxyHop && (call == null || unifiedTelegram) && (strictL3WhitelistDetected || cellularNetwork)
+            // Layer 1 direct TCP + WSS both failed to TCP-connect -> ONLY escalate to Layer-2 L3
+            // relays when strict L3 carrier SYN-blocking is actually confirmed and direct Layer-1
+            // has NOT succeeded on this network epoch (never degrade working local direct bypass
+            // onto slow third-party relays on a single transient cellular hiccup).
+            if (targetSocket == null && wsSession == null && l3Eligible && !triedL3Race
+                    && shouldAttemptL3RelayCascadeInDial(
+                            strictL3WhitelistDetected,
+                            ColgramConfig.isAutoProxyEnabled(),
+                            isDirectAlreadyWorkingOnEpoch(startEpoch),
+                            hasLiveEstablishedMainDcSession(),
+                            proxyHop)) {
+                if (!proxyHop && (call == null || unifiedTelegram) && strictL3WhitelistDetected
+                        && !isDirectAlreadyWorkingOnEpoch(startEpoch)
                         && !ColgramProxyManager.hasReachableRelays() && isSessionListenerAlive(call, generation)) {
                     ColgramProxyManager.triggerImmediateL3RelayRefresh();
                     awaitL3RelayReady(1_800L);
@@ -4686,6 +4738,29 @@ public class ColgramDpiBypass {
         if (ColgramSessionHygiene.isBotApiHost(trimmed)) return false;
         if (targetPort == 80) return false;
         return isTelegramDcIp(trimmed) || targetPort == 443 || targetPort == 8443 || targetPort == 5222;
+    }
+
+    /**
+     * CG37 strict local-first direct bypass gate: prevents silent degradation from our 100% direct
+     * on-device bypass (.220 TLS 1.3 spoofed-SNI WSS + local polymorphic DPI split) onto slow
+     * third-party SOCKS5/HTTP/MTProxy relays unless strict L3 carrier SYN blackholing is genuinely
+     * confirmed AND direct Layer-1 has NOT worked on this network epoch.
+     */
+    static boolean shouldAttemptL3RelayCascadeInDial(boolean strictL3Detected,
+                                                     boolean autoProxyOptIn,
+                                                     boolean directLayer1WorkedOnEpoch,
+                                                     boolean hasLiveDirectMainDc,
+                                                     boolean proxyHop) {
+        if (proxyHop) {
+            return autoProxyOptIn || strictL3Detected;
+        }
+        if (!strictL3Detected) {
+            return false;
+        }
+        if (directLayer1WorkedOnEpoch || hasLiveDirectMainDc) {
+            return false;
+        }
+        return autoProxyOptIn || isInternalL3RelayRescueAllowed();
     }
 
     static boolean isL3RelayEligibleForRequest(boolean overlayActive, boolean systemWide,
@@ -6892,15 +6967,132 @@ public class ColgramDpiBypass {
         }
     }
 
+    /** Maximum RFC 8446 record wire length emitted by PQ + PSK Seg-2 splitter (fits mobile 1280B TUN MTU and <1459B Ethernet MSS). */
+    static final int PQ_PSK_MAX_RECORD_WIRE_BYTES = 1280;
+    /** NetPulse PC parity: Seg-2 PSK / ML-KEM ClientHello split window up to 1459 B. */
+    static final int PQ_PSK_SEG2_LIMIT_BYTES = 1459;
+
     /**
-     * NetPulse-parity Post-Quantum ML-KEM (X25519MLKEM768) TLS 1.3 Segment-1+2 splitter:
-     * breaks oversized (>1280B) ClientHellos into RFC 8446 records below TUN MTU AND splits
-     * SNI even when placed after the 1184B ML-KEM keyshare.
+     * True for Post-Quantum ML-KEM ({@code X25519MLKEM768} / {@code X25519Kyber768}) OR large
+     * TLS 1.3 PSK ({@code pre_shared_key} ext {@code 0x0029}) ClientHellos spanning Segment 2
+     * (up to and past the 1459 B Ethernet MSS-1 boundary).
+     */
+    static boolean isPostQuantumOrPskClientHello(byte[] buf, int len) {
+        if (buf == null || len < 64) return false;
+        if (ColgramTlsMimic.isPostQuantumClientHello(buf, len)) return true;
+        if (!ColgramTlsMimic.looksLikeClientHello(buf)) return false;
+        int recEnd = ColgramTlsMimic.expectedClientHelloLength(buf, len);
+        if (recEnd < 900 || len < recEnd) return false;
+        // Scan for TLS 1.3 pre_shared_key extension (0x0029) or oversized Seg-2 ClientHello
+        int limit = Math.min(len, recEnd);
+        for (int i = 44; i + 3 < limit; i++) {
+            if ((buf[i] & 0xFF) == 0x00 && (buf[i + 1] & 0xFF) == 0x29) {
+                int extLen = ((buf[i + 2] & 0xFF) << 8) | (buf[i + 3] & 0xFF);
+                if (extLen > 0 && i + 4 + extLen <= limit) {
+                    return true;
+                }
+            }
+        }
+        return recEnd >= 1100;
+    }
+
+    /**
+     * NetPulse PC-parity Post-Quantum {@code X25519MLKEM768} + PSK Seg-2 TLS 1.3 record splitter:
+     * handles Segment-2 SNI offsets up to and beyond 1459 B AND oversized PSK tails while keeping
+     * EVERY emitted RFC 8446 record strictly {@code <= 1280 B} (below TUN MTU and 1459 B Seg-2
+     * ceiling) and splitting the SNI hostname cleanly at the SLD midpoint.
+     */
+    static byte[][] splitPostQuantumAndPskTlsRecords(byte[] buf, int len) {
+        if (buf == null || len < 64) return null;
+        int recEnd = ColgramTlsMimic.expectedClientHelloLength(buf, len);
+        if (recEnd < 0 || len < recEnd) return null;
+        int[] sni = ColgramTlsMimic.findTlsSniSpan(buf, recEnd);
+        if (sni == null) return null;
+        int sldMid = ColgramTlsMimic.findSldMidpoint(buf, sni[0], sni[1]);
+        if (sldMid <= 6 || sldMid >= recEnd - 1) return null;
+        int trailingLen = len - recEnd;
+
+        java.util.ArrayList<Integer> cutList = new java.util.ArrayList<>(8);
+        if (sldMid > 900) {
+            // SNI sits in Segment 2 (after ML-KEM keyshare / extensions, e.g. offset 1200..1459+):
+            // cut Segment 1 early (~72B) and step in <= 900B MTU-safe slices up to sldMid.
+            cutList.add(Math.min(72, sldMid - 2));
+            int cursor = 900;
+            while (cursor < sldMid - 16) {
+                cutList.add(cursor);
+                cursor += 900;
+            }
+            cutList.add(sldMid);
+        } else {
+            int sniEarly = Math.min(sni[0] + 2, sldMid - 1);
+            if (sniEarly > 6 && sniEarly < sldMid) {
+                cutList.add(sniEarly);
+            }
+            cutList.add(sldMid);
+        }
+        // Slice any remaining ML-KEM / PSK tail past sldMid so NO record exceeds 1280 B wire length
+        // (payload max 1275 B; use 900 B steps for comfortable headroom below TUN MTU & 1459 B MSS).
+        int tailCursor = sldMid + 900;
+        while (tailCursor < recEnd - 16) {
+            cutList.add(tailCursor);
+            tailCursor += 900;
+        }
+
+        int[] cuts = new int[cutList.size()];
+        int valid = 0;
+        int prev = 5;
+        for (int i = 0; i < cutList.size(); i++) {
+            int c = cutList.get(i);
+            if (c > prev && c < recEnd - 1) {
+                cuts[valid++] = c;
+                prev = c;
+            }
+        }
+        if (valid == 0) {
+            return ColgramTlsMimic.splitPostQuantumTlsRecords(buf, len);
+        }
+        byte[][] out = new byte[valid + 1][];
+        int pos = 5;
+        for (int i = 0; i < valid; i++) {
+            int c = cuts[i];
+            int segLen = c - pos;
+            byte[] r = new byte[5 + segLen];
+            r[0] = buf[0];
+            r[1] = buf[1];
+            r[2] = buf[2];
+            r[3] = (byte) ((segLen >>> 8) & 0xFF);
+            r[4] = (byte) (segLen & 0xFF);
+            System.arraycopy(buf, pos, r, 5, segLen);
+            out[i] = r;
+            pos = c;
+        }
+        int lastLen = recEnd - pos;
+        byte[] last = new byte[5 + lastLen + trailingLen];
+        last[0] = buf[0];
+        last[1] = buf[1];
+        last[2] = buf[2];
+        last[3] = (byte) ((lastLen >>> 8) & 0xFF);
+        last[4] = (byte) (lastLen & 0xFF);
+        System.arraycopy(buf, pos, last, 5, lastLen);
+        if (trailingLen > 0) {
+            System.arraycopy(buf, recEnd, last, 5 + lastLen, trailingLen);
+        }
+        out[valid] = last;
+        return out;
+    }
+
+    /**
+     * NetPulse-parity Post-Quantum ML-KEM (X25519MLKEM768) + PSK TLS 1.3 Segment-1+2 splitter:
+     * breaks oversized ClientHellos into RFC 8446 records below TUN MTU / 1459 B Seg-2 ceiling AND
+     * splits SNI even when placed after the 1184B ML-KEM keyshare or inside a large PSK extension.
      */
     static boolean writePostQuantumTlsSplit(OutputStream out, byte[] buf, int len) throws java.io.IOException {
         if (out == null || buf == null || len <= 5) return false;
-        if (!ColgramTlsMimic.isPostQuantumClientHello(buf, len)) return false;
-        byte[][] pqRecs = ColgramTlsMimic.splitPostQuantumTlsRecords(buf, len);
+        if (!isPostQuantumOrPskClientHello(buf, len)) return false;
+        byte[][] pqRecs = splitPostQuantumAndPskTlsRecords(buf, len);
+        if (pqRecs == null || pqRecs.length < 2) {
+            pqRecs = ColgramTlsMimic.splitPostQuantumTlsRecords(buf, len);
+        }
         if (pqRecs == null || pqRecs.length < 2) return false;
         for (int i = 0; i < pqRecs.length; i++) {
             out.write(pqRecs[i]);
@@ -6912,7 +7104,7 @@ public class ColgramDpiBypass {
     static void sendDesynced(Socket dest, OutputStream out, byte[] buf, int len, int strategy)
             throws Exception {
         boolean isPqTls = (strategy != STRATEGY_PLAIN_TLS)
-                && ColgramTlsMimic.isPostQuantumClientHello(buf, len);
+                && isPostQuantumOrPskClientHello(buf, len);
         // For Post-Quantum ML-KEM TLS 1.3 ClientHellos (>1100B, e.g. Chrome/YouTube/Discord on
         // Android 14+) using carrier-safe record/split strategies, use NetPulse-parity Segment-1+2
         // RFC 8446 record splitting so every record stays below 1280B TUN MTU and SNI splits cleanly.
@@ -7946,9 +8138,16 @@ public class ColgramDpiBypass {
                 activeProtVpn != null ? activeProtVpn::protect : null;
         final boolean allowTelegramL3 = ColgramSessionHygiene.shouldAllowL3RelayFallback(
                 telegram, strictL3WhitelistDetected, ColgramConfig.isAutoProxyEnabled(),
-                isInternalL3RelayRescueAllowed(), ColgramSessionHygiene.getActiveEgressMode());
+                isInternalL3RelayRescueAllowed(), ColgramSessionHygiene.getActiveEgressMode())
+                && shouldAttemptL3RelayCascadeInDial(
+                        strictL3WhitelistDetected,
+                        ColgramConfig.isAutoProxyEnabled(),
+                        isDirectAlreadyWorkingOnEpoch(startEpoch),
+                        hasLiveEstablishedMainDcSession(),
+                        false);
         final boolean l3Eligible = isL3RelayEligibleForRequest(
-                overlayActive, sysWideCall, telegram, false, destHost, destPort, allowTelegramL3);
+                overlayActive, sysWideCall, telegram, false, destHost, destPort, allowTelegramL3)
+                && (!telegram || allowTelegramL3);
 
         Socket targetSocket = (call != null && !sysWideCall)
                 ? call.connect(destHost, destPort)

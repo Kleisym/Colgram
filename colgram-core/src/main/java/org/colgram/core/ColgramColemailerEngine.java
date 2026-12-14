@@ -934,8 +934,10 @@ public final class ColgramColemailerEngine {
 
     public synchronized boolean removeCampaign(String name) {
         if (name == null) return false;
-        boolean removed = campaigns.remove(name.trim()) != null;
+        String trimmed = name.trim();
+        boolean removed = campaigns.remove(trimmed) != null;
         if (removed) {
+            releaseCampaignInFlightLeases(trimmed);
             recomputeActiveCampaignCountLocked();
             persistIfBound();
         }
@@ -950,13 +952,203 @@ public final class ColgramColemailerEngine {
         return new ArrayList<>(campaigns.values());
     }
 
+    public static boolean isSavedBroadcastCampaign(BroadcastCampaign c) {
+        if (c == null) return false;
+        return !DEFAULT_CAMPAIGN_NAME.equals(c.name)
+                || hasCampaignPayload(c)
+                || !c.targetChats.isEmpty()
+                || !c.includeChatIds.isEmpty()
+                || !c.folderIds.isEmpty()
+                || !c.folderNames.isEmpty()
+                || (c.folderName != null && !c.folderName.isEmpty());
+    }
+
+    public synchronized List<BroadcastCampaign> listSavedCampaigns(int account) {
+        List<BroadcastCampaign> out = new ArrayList<>();
+        for (BroadcastCampaign c : campaigns.values()) {
+            if (!isSavedBroadcastCampaign(c)) continue;
+            if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
+            out.add(c);
+        }
+        return out;
+    }
+
+    public static boolean campaignTargetsDialog(BroadcastCampaign c, long dialogId) {
+        if (c == null || dialogId == 0L) return false;
+        if (c.excludeChatIds.contains(dialogId)) return false;
+        return c.targetChats.contains(dialogId) || c.includeChatIds.contains(dialogId);
+    }
+
+    public synchronized List<BroadcastCampaign> getCampaignsForDialog(long dialogId) {
+        return getCampaignsForDialog(-1, dialogId);
+    }
+
+    public synchronized List<BroadcastCampaign> getCampaignsForDialog(int account, long dialogId) {
+        if (dialogId == 0L || campaigns.isEmpty()) return Collections.emptyList();
+        List<BroadcastCampaign> out = new ArrayList<>();
+        for (BroadcastCampaign c : campaigns.values()) {
+            if (c == null) continue;
+            if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
+            if (campaignTargetsDialog(c, dialogId)) {
+                out.add(c);
+            }
+        }
+        return out;
+    }
+
+    public synchronized List<BroadcastCampaign> getActiveCampaignsForDialog(long dialogId) {
+        return getActiveCampaignsForDialog(-1, dialogId);
+    }
+
+    public synchronized List<BroadcastCampaign> getActiveCampaignsForDialog(int account, long dialogId) {
+        if (dialogId == 0L || activeCampaignCount.get() == 0) return Collections.emptyList();
+        List<BroadcastCampaign> out = new ArrayList<>();
+        for (BroadcastCampaign c : campaigns.values()) {
+            if (c == null || !c.enabled || !hasCampaignPayload(c)) continue;
+            if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
+            if (campaignTargetsDialog(c, dialogId)) {
+                out.add(c);
+            }
+        }
+        return out;
+    }
+
     public synchronized boolean setCampaignEnabled(String name, boolean enabled) {
         BroadcastCampaign c = getCampaign(name);
         if (c == null) return false;
         c.enabled = enabled;
+        if (!enabled) {
+            releaseCampaignInFlightLeases(c.name);
+        }
         recomputeActiveCampaignCountLocked();
         persistIfBound();
         return true;
+    }
+
+    public synchronized int setCampaignsEnabledByName(List<String> names, boolean enabled) {
+        if (names == null || names.isEmpty()) return 0;
+        int changed = 0;
+        for (String name : names) {
+            BroadcastCampaign c = getCampaign(name);
+            if (c == null || c.enabled == enabled) continue;
+            c.enabled = enabled;
+            if (!enabled) {
+                releaseCampaignInFlightLeases(c.name);
+            }
+            changed++;
+        }
+        if (changed > 0) {
+            recomputeActiveCampaignCountLocked();
+            persistIfBound();
+        }
+        return changed;
+    }
+
+    /** Pauses all active campaigns targeting dialogId without deleting or resetting any saved fields. */
+    public synchronized List<String> pauseCampaignsForDialogNames(int account, long dialogId) {
+        if (dialogId == 0L || campaigns.isEmpty()) return Collections.emptyList();
+        List<String> paused = new ArrayList<>();
+        for (BroadcastCampaign c : campaigns.values()) {
+            if (c == null || !c.enabled) continue;
+            if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
+            if (campaignTargetsDialog(c, dialogId)) {
+                c.enabled = false;
+                releaseCampaignInFlightLeases(c.name);
+                paused.add(c.name);
+            }
+        }
+        if (!paused.isEmpty()) {
+            recomputeActiveCampaignCountLocked();
+            persistIfBound();
+        }
+        return paused;
+    }
+
+    public synchronized int pauseCampaignsForDialog(long dialogId) {
+        return pauseCampaignsForDialogNames(-1, dialogId).size();
+    }
+
+    public synchronized int pauseCampaignsForDialog(int account, long dialogId) {
+        return pauseCampaignsForDialogNames(account, dialogId).size();
+    }
+
+    /** Re-enables all paused saved campaigns targeting dialogId without altering their settings. */
+    public synchronized List<String> resumeCampaignsForDialogNames(int account, long dialogId) {
+        if (dialogId == 0L || campaigns.isEmpty()) return Collections.emptyList();
+        List<String> resumed = new ArrayList<>();
+        for (BroadcastCampaign c : campaigns.values()) {
+            if (c == null || c.enabled || !hasCampaignPayload(c)) continue;
+            if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
+            if (campaignTargetsDialog(c, dialogId)) {
+                c.enabled = true;
+                resumed.add(c.name);
+            }
+        }
+        if (!resumed.isEmpty()) {
+            recomputeActiveCampaignCountLocked();
+            persistIfBound();
+        }
+        return resumed;
+    }
+
+    public synchronized int resumeCampaignsForDialog(long dialogId) {
+        return resumeCampaignsForDialogNames(-1, dialogId).size();
+    }
+
+    public synchronized int resumeCampaignsForDialog(int account, long dialogId) {
+        return resumeCampaignsForDialogNames(account, dialogId).size();
+    }
+
+    /** Pauses every active campaign (keeping 100% of saved settings intact) and returns paused campaign names. */
+    public synchronized List<String> pauseAllActiveCampaignNames(int account) {
+        if (campaigns.isEmpty()) return Collections.emptyList();
+        List<String> paused = new ArrayList<>();
+        for (BroadcastCampaign c : campaigns.values()) {
+            if (c == null || !c.enabled) continue;
+            if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
+            c.enabled = false;
+            releaseCampaignInFlightLeases(c.name);
+            paused.add(c.name);
+        }
+        if (!paused.isEmpty()) {
+            recomputeActiveCampaignCountLocked();
+            persistIfBound();
+        }
+        return paused;
+    }
+
+    public synchronized int pauseAllActiveCampaigns() {
+        return pauseAllActiveCampaignNames(-1).size();
+    }
+
+    public synchronized int pauseAllActiveCampaigns(int account) {
+        return pauseAllActiveCampaignNames(account).size();
+    }
+
+    /** Excludes a single chat/group from a saved campaign while keeping the campaign intact for all other targets. */
+    public synchronized boolean excludeDialogFromCampaign(String campaignName, long dialogId) {
+        BroadcastCampaign c = getCampaign(campaignName);
+        if (c == null || dialogId == 0L) return false;
+        c.includeChatIds.remove(dialogId);
+        c.targetChats.remove(dialogId);
+        c.excludeChatIds.add(dialogId);
+        releaseBroadcastInFlight(c.name, dialogId);
+        synchronized (c.counterLock) {
+            c.chatCounters.remove(dialogId);
+            c.chatCounterUpdatedAt.remove(dialogId);
+            c.chatLastSentAt.remove(dialogId);
+        }
+        pruneCampaignChatTracking(c);
+        c.refreshTargetSnapshot();
+        recomputeActiveCampaignCountLocked();
+        persistIfBound();
+        return true;
+    }
+
+    private void releaseCampaignInFlightLeases(String campaignName) {
+        if (inFlightLeaseUntilMs.isEmpty() || campaignName == null) return;
+        String prefix = campaignName + ":";
+        inFlightLeaseUntilMs.keySet().removeIf(k -> k != null && k.startsWith(prefix));
     }
 
     public synchronized void setCampaignButtons(String name, List<List<ButtonSpec>> rows) {

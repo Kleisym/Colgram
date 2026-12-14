@@ -131,6 +131,8 @@ def apply_cg34_settings_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed = _patch_settings_activity(repo_path, eol_patch_fn=eol_patch_fn)
     from cg36_warp_ui_patches import apply as apply_cg36_warp_ui_patches
     changed |= apply_cg36_warp_ui_patches(repo_path, eol_patch_fn=eol_patch_fn)
+    from cg37_mailer_ux_patches import apply as apply_cg37_mailer_ux_patches
+    changed |= apply_cg37_mailer_ux_patches(repo_path, eol_patch_fn=eol_patch_fn)
     return changed
 
 

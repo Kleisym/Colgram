@@ -467,6 +467,13 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
             "    private final static int colgram_clear_deleted_messages = 200;\n"
             "    private ActionBarMenuItem.Item colgramClearDeletedItem;\n"
         )
+        cg37_chat_field_ext = (
+            "    // COLGRAM_CG37_MAILER_PAUSE_FIELD = 1\n"
+            "    private final static int colgram_broadcast_pause_toggle = 201;\n"
+            "    private ActionBarMenuItem.Item colgramBroadcastPauseItem;\n"
+            "    private View colgramBroadcastActiveBanner;\n"
+            "    private Runnable colgramBroadcastStateObserver;\n"
+        )
 
         with tempfile.TemporaryDirectory(prefix="cg34-msg-adblock-pre-") as tmp:
             work = Path(tmp)
@@ -480,6 +487,8 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
                 norm = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
                 if rel == TARGET_RELS[5] and cg35_chat_field_ext in norm:
                     norm = norm.replace(cg35_chat_field_ext, "", 1)
+                if rel == TARGET_RELS[5] and cg37_chat_field_ext in norm:
+                    norm = norm.replace(cg37_chat_field_ext, "", 1)
                 expected_bytes = (norm.replace("\n", "\r\n") if use_crlf else norm).encode("utf-8")
                 live_shas[rel] = hashlib.sha256(expected_bytes).hexdigest()
                 for patched_blk, pre_blk, marker in strip_pairs[rel]:

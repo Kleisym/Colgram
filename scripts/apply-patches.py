@@ -7102,7 +7102,19 @@ def download_official_binaries(repo_path):
     # The source is version-pinned; a moving telegram.org APK can keep the same
     # libtmessages.49.so name while changing RegisterNatives signatures and abort
     # the process before any Java exception can be handled.
-    from native_bootstrap import ensure_native
+    from native_bootstrap import check_jni_contract, ensure_native
+    skip_pin = (
+        "--skip-native-pin" in sys.argv[1:]
+        or str(os.environ.get("COLGRAM_SKIP_NATIVE_PIN", "")).strip().lower() in ("1", "true", "yes")
+    )
+    if skip_pin:
+        try:
+            jni_ok, actual_desc, expected_desc = check_jni_contract(repo_path)
+            status = "PASS" if jni_ok else "CHANGED"
+            print(f" [=] Native .so pin skipped (--skip-native-pin dry-run); JNI contract: {status} ({actual_desc} vs {expected_desc})")
+        except Exception as exc:
+            print(f" [!] Native .so pin skipped (--skip-native-pin dry-run); JNI inspect warning: {exc}")
+        return
     ensure_native(repo_path)
 
 
@@ -20280,7 +20292,7 @@ def main():
     core_dir = os.path.join(root_dir, "colgram-core")
     custom_icon = os.path.join(root_dir, "assets", "app_icon.png")
 
-    cli_args = [a for a in sys.argv[1:] if a not in ("--no-koliti", "--koliti")]
+    cli_args = [a for a in sys.argv[1:] if a not in ("--no-koliti", "--koliti", "--skip-native-pin")]
     target_repo = cli_args[0] if cli_args else os.path.join(root_dir, "Telegram")
     koliti_enabled = resolve_koliti_enabled()
     print(f"[*] Koliti AI Edition: {'ENABLED' if koliti_enabled else 'DISABLED (Main APK)'}")
