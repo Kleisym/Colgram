@@ -1,5 +1,8 @@
 package org.telegram.ui;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -459,8 +462,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private FrameLayout slidersGlassBtn;
     private GradientDrawable slidersGlassBg;
     private SlidersIconView slidersIconView;
-    private LinearLayout segmentedCapsule;
+    private FrameLayout segmentedCapsule;
     private GradientDrawable segmentedCapsuleBg;
+    private View segmentActiveIndicator;
+    private GradientDrawable segmentActiveIndicatorBg;
+    private LinearLayout segmentedButtonsRow;
+    private ValueAnimator segmentSlideAnim;
     private TextView tabForYouBtn;
     private GradientDrawable tabForYouBg;
     private TextView tabAddedBtn;
@@ -474,6 +481,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private ImageView searchBarIcon;
     private EditText searchEditText;
     private ImageView searchClearBtn;
+    private ImageView searchGuideBtn;
 
     private FrameLayout channelStripWrapper;
     private RecyclerListView channelStripView;
@@ -584,7 +592,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             accent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, resourceProvider);
         }
         if ((accent >>> 24) < 0xC0) {
-            accent = 0xFF2AABEE;
+            accent = ColgramMenuChrome.resolveThemeAccentFallback(dark);
         }
         accent = 0xFF000000 | accent;
         int onAccent = ColgramThemePolicy.contrastInkOn(accent);
@@ -662,6 +670,10 @@ public class ColgramNewsFeedActivity extends BaseFragment
         nc.removeObserver(this, NotificationCenter.didUpdateConnectionState);
         nc.removeObserver(this, NotificationCenter.messagesDidLoad);
         cancelAllActiveRequests();
+        if (segmentSlideAnim != null) {
+            segmentSlideAnim.cancel();
+            segmentSlideAnim = null;
+        }
         joiningChatIds.clear();
         chatCacheById.clear();
         if (activeBottomSheet != null) {
@@ -1162,14 +1174,25 @@ public class ColgramNewsFeedActivity extends BaseFragment
         topBarRow.addView(leftButtonsRow, LayoutHelper.createFrame(
                 LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL));
 
-        /* Center rounded glass capsule segmented switcher: "Для Вас" | "Добавлены" */
-        segmentedCapsule = new LinearLayout(context);
-        segmentedCapsule.setOrientation(LinearLayout.HORIZONTAL);
-        segmentedCapsule.setGravity(Gravity.CENTER_VERTICAL);
+        /* Center rounded glass capsule segmented switcher: "Для Вас" | "Добавлены" with sliding indicator */
+        segmentedCapsule = new FrameLayout(context);
         segmentedCapsule.setPadding(dp(3), dp(3), dp(3), dp(3));
         segmentedCapsuleBg = new GradientDrawable();
         segmentedCapsuleBg.setCornerRadius(dp(999));
         segmentedCapsule.setBackground(segmentedCapsuleBg);
+
+        segmentActiveIndicator = new View(context);
+        segmentActiveIndicatorBg = new GradientDrawable();
+        segmentActiveIndicatorBg.setCornerRadius(dp(999));
+        segmentActiveIndicator.setBackground(segmentActiveIndicatorBg);
+        segmentedCapsule.addView(segmentActiveIndicator, LayoutHelper.createFrame(
+                0, 34, Gravity.LEFT | Gravity.CENTER_VERTICAL));
+
+        segmentedButtonsRow = new LinearLayout(context);
+        segmentedButtonsRow.setOrientation(LinearLayout.HORIZONTAL);
+        segmentedButtonsRow.setGravity(Gravity.CENTER_VERTICAL);
+        segmentedCapsule.addView(segmentedButtonsRow, LayoutHelper.createFrame(
+                LayoutHelper.WRAP_CONTENT, 34, Gravity.CENTER_VERTICAL));
 
         tabForYouBtn = new TextView(context);
         tabForYouBtn.setText(ru ? "Для Вас" : "For You");
@@ -1180,9 +1203,10 @@ public class ColgramNewsFeedActivity extends BaseFragment
         tabForYouBtn.setPadding(dp(15), 0, dp(15), 0);
         tabForYouBg = new GradientDrawable();
         tabForYouBg.setCornerRadius(dp(999));
+        tabForYouBg.setColor(Color.TRANSPARENT);
         tabForYouBtn.setBackground(tabForYouBg);
         tabForYouBtn.setOnClickListener(v -> selectFeedTab(ColgramNewsConfig.TAB_FOR_YOU));
-        segmentedCapsule.addView(tabForYouBtn, LayoutHelper.createLinear(
+        segmentedButtonsRow.addView(tabForYouBtn, LayoutHelper.createLinear(
                 LayoutHelper.WRAP_CONTENT, 34));
 
         tabAddedBtn = new TextView(context);
@@ -1194,10 +1218,31 @@ public class ColgramNewsFeedActivity extends BaseFragment
         tabAddedBtn.setPadding(dp(15), 0, dp(15), 0);
         tabAddedBg = new GradientDrawable();
         tabAddedBg.setCornerRadius(dp(999));
+        tabAddedBg.setColor(Color.TRANSPARENT);
         tabAddedBtn.setBackground(tabAddedBg);
         tabAddedBtn.setOnClickListener(v -> selectFeedTab(ColgramNewsConfig.TAB_ADDED));
-        segmentedCapsule.addView(tabAddedBtn, LayoutHelper.createLinear(
+        segmentedButtonsRow.addView(tabAddedBtn, LayoutHelper.createLinear(
                 LayoutHelper.WRAP_CONTENT, 34, 2, 0, 0, 0));
+
+        segmentedCapsule.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            if (segmentSlideAnim == null || !segmentSlideAnim.isRunning()) {
+                updateSlidingSegmentIndicator(false);
+            }
+        });
+        segmentedCapsule.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(@NonNull View v) {
+                v.post(() -> updateSlidingSegmentIndicator(false));
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(@NonNull View v) {
+                if (segmentSlideAnim != null) {
+                    segmentSlideAnim.cancel();
+                    segmentSlideAnim = null;
+                }
+            }
+        });
 
         topBarRow.addView(segmentedCapsule, LayoutHelper.createFrame(
                 LayoutHelper.WRAP_CONTENT, 40, Gravity.CENTER));
@@ -1252,6 +1297,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 if (searchClearBtn != null) {
                     searchClearBtn.setVisibility(TextUtils.isEmpty(next) ? View.GONE : View.VISIBLE);
                 }
+                if (searchGuideBtn != null) {
+                    searchGuideBtn.setVisibility(TextUtils.isEmpty(next) ? View.VISIBLE : View.GONE);
+                }
                 if (!next.equals(searchQuery)) {
                     searchQuery = next;
                     if (TextUtils.isEmpty(searchQuery)) {
@@ -1287,6 +1335,15 @@ public class ColgramNewsFeedActivity extends BaseFragment
         searchClearBtn.setVisibility(View.GONE);
         searchClearBtn.setOnClickListener(v -> clearSearchQuery());
         searchBarContainer.addView(searchClearBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL));
+
+        searchGuideBtn = new ImageView(context);
+        searchGuideBtn.setImageResource(R.drawable.msg_info);
+        searchGuideBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        searchGuideBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
+        searchGuideBtn.setContentDescription(ru ? "Гайд Колити по Новостям" : "Koliti News Guide");
+        ColgramMenuChrome.attachSpringPress(searchGuideBtn);
+        searchGuideBtn.setOnClickListener(v -> openNewsGuide());
+        searchBarContainer.addView(searchGuideBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL));
 
         premiumHeaderContainer.addView(searchBarContainer, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, 38, 12, 8, 12, 2));
@@ -1329,6 +1386,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 if (newPos >= 0 && newPos != oldPos) {
                     channelStripAdapter.notifyItemChanged(newPos);
                 }
+                ColgramMenuChrome.Motion.animatePillStateChange(view, selectedChannelDialogId == clickedDialogId);
                 rebuildChannelChips();
                 applyChannelFilterAndNotify();
                 updateSubtitle();
@@ -1393,7 +1451,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         activeTab = normalized;
         showBookmarksOnly = false;
         ColgramNewsConfig.setDefaultTab(resolveSafeContext(), normalized);
-        applySegmentedStyle(resolveNewsColors());
+        applySegmentedStyle(resolveNewsColors(), changed);
         if (changed) {
             applyChannelFilterAndNotify();
             updateSubtitle();
@@ -1969,19 +2027,92 @@ public class ColgramNewsFeedActivity extends BaseFragment
     }
 
     private void applySegmentedStyle(NewsColors nc) {
+        applySegmentedStyle(nc, false);
+    }
+
+    private void applySegmentedStyle(NewsColors nc, boolean animate) {
         if (segmentedCapsuleBg != null) {
             segmentedCapsuleBg.setColor(nc.glassFill);
             segmentedCapsuleBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
         }
+        if (segmentActiveIndicatorBg != null) {
+            segmentActiveIndicatorBg.setColor(nc.segmentActiveBg);
+        }
         boolean forYouActive = activeTab == ColgramNewsConfig.TAB_FOR_YOU;
         if (tabForYouBtn != null && tabForYouBg != null) {
-            tabForYouBg.setColor(forYouActive ? nc.segmentActiveBg : Color.TRANSPARENT);
+            tabForYouBg.setColor(Color.TRANSPARENT);
             tabForYouBtn.setTextColor(forYouActive ? nc.segmentActiveText : nc.segmentInactiveText);
         }
         if (tabAddedBtn != null && tabAddedBg != null) {
-            tabAddedBg.setColor(!forYouActive ? nc.segmentActiveBg : Color.TRANSPARENT);
+            tabAddedBg.setColor(Color.TRANSPARENT);
             tabAddedBtn.setTextColor(!forYouActive ? nc.segmentActiveText : nc.segmentInactiveText);
         }
+        updateSlidingSegmentIndicator(animate);
+        if (animate) {
+            View activeBtn = forYouActive ? tabForYouBtn : tabAddedBtn;
+            if (activeBtn != null) {
+                ColgramMenuChrome.Motion.animatePillStateChange(activeBtn, true);
+            }
+        }
+    }
+
+    private void updateSlidingSegmentIndicator(boolean animate) {
+        if (segmentActiveIndicator == null || segmentedCapsule == null) return;
+        View target = (activeTab == ColgramNewsConfig.TAB_ADDED) ? tabAddedBtn : tabForYouBtn;
+        if (target == null) return;
+        int targetW = target.getWidth();
+        if (targetW <= 0) return;
+        float targetX = target.getLeft();
+        ViewGroup.LayoutParams rawLp = segmentActiveIndicator.getLayoutParams();
+        if (rawLp == null) return;
+        if (segmentSlideAnim != null) {
+            segmentSlideAnim.cancel();
+            segmentSlideAnim = null;
+        }
+        if (!animate
+                || !segmentedCapsule.isAttachedToWindow()
+                || !ColgramMenuChrome.Motion.isMotionAllowed(segmentedCapsule.getContext())
+                || rawLp.width <= 0) {
+            if (rawLp.width != targetW) {
+                rawLp.width = targetW;
+                segmentActiveIndicator.setLayoutParams(rawLp);
+            }
+            segmentActiveIndicator.setTranslationX(targetX);
+            return;
+        }
+        final float startX = segmentActiveIndicator.getTranslationX();
+        final int startW = rawLp.width > 0 ? rawLp.width : targetW;
+        ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+        anim.setDuration(240L);
+        anim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+        anim.addUpdateListener(a -> {
+            if (segmentActiveIndicator == null) return;
+            float f = (float) a.getAnimatedValue();
+            segmentActiveIndicator.setTranslationX(startX + (targetX - startX) * f);
+            ViewGroup.LayoutParams lp = segmentActiveIndicator.getLayoutParams();
+            int nextW = Math.round(startW + (targetW - startW) * f);
+            if (lp != null && lp.width != nextW) {
+                lp.width = nextW;
+                segmentActiveIndicator.setLayoutParams(lp);
+            }
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (segmentSlideAnim == anim) {
+                    segmentSlideAnim = null;
+                }
+            }
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                if (segmentSlideAnim == anim) {
+                    segmentSlideAnim = null;
+                }
+            }
+        });
+        segmentSlideAnim = anim;
+        anim.start();
     }
 
     private void applyThemeToChrome() {
@@ -2040,6 +2171,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
         if (searchClearBtn != null) {
             searchClearBtn.setColorFilter(new PorterDuffColorFilter(subColor, PorterDuff.Mode.SRC_IN));
+        }
+        if (searchGuideBtn != null) {
+            searchGuideBtn.setColorFilter(new PorterDuffColorFilter(nc.accentBlue, PorterDuff.Mode.SRC_IN));
         }
 
         if (channelStripWrapper != null) {
@@ -3976,6 +4110,22 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         /* Section 1: Feed Controls */
         if (!focusChannelPicker) {
+            content.addView(ColgramUiKit.createKolitiTipBanner(
+                    act,
+                    resourceProvider,
+                    ru ? "Подсказка Колити · Новости" : "Koliti Tip · News",
+                    ru ? "Переключайте «Для Вас» и «Добавлены», автоперевод иностранных постов и компактный дайджест в 1 тап."
+                            : "Switch For You & Added, toggle auto-translate and compact digest in 1 tap.",
+                    ru ? "Показать" : "Guide",
+                    nc.accentBlue,
+                    () -> {
+                        if (activeBottomSheet != null) {
+                            activeBottomSheet.dismiss();
+                        }
+                        openNewsGuide();
+                    }
+            ), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
             content.addView(buildSheetToggleRow(act, nc,
                     ru ? "Компактный дайджест" : "Compact digest mode",
                     ru ? "Плотное отображение как в Telegram Premium" : "Dense list layout like Telegram Premium",
@@ -4308,8 +4458,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
         try {
             ColgramGuideSheet.GuideSpec spec = ColgramGuideSheet.findGuide("news");
-            if (spec != null && "news".equals(spec.id)) {
-                ColgramGuideSheet.showGuide(this, "news");
+            if (spec != null && ColgramGuideSheet.GUIDE_NEWS.equals(spec.id)) {
+                ColgramGuideSheet.showGuide(this, ColgramGuideSheet.GUIDE_NEWS);
                 return;
             }
         } catch (Throwable ignored) {}
@@ -4878,6 +5028,10 @@ public class ColgramNewsFeedActivity extends BaseFragment
         private final AvatarDrawable avatarDrawable = new AvatarDrawable();
         private final ImageView allIconView;
         private final TextView labelView;
+        private boolean hasBoundState = false;
+        private boolean lastActiveState = false;
+        private long boundDialogId = Long.MIN_VALUE;
+        private int lastFillColor = 0;
 
         ChannelChipView(Context context) {
             super(context);
@@ -4886,6 +5040,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             setPadding(dp(7), dp(4), dp(12), dp(4));
             pillBg.setCornerRadius(dp(999));
             setBackground(pillBg);
+            ColgramMenuChrome.attachSpringPress(this);
 
             allIconView = new ImageView(context);
             allIconView.setImageResource(R.drawable.msg_channel);
@@ -4906,7 +5061,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         void bindAll(String label, boolean active, NewsColors nc) {
             avatarView.setVisibility(View.GONE);
             allIconView.setVisibility(View.VISIBLE);
-            styleChip(label, active, nc);
+            styleChip(0L, label, active, nc);
             int iconInk = active ? nc.onAccentBlue : nc.accentBlue;
             allIconView.setColorFilter(new PorterDuffColorFilter(iconInk, PorterDuff.Mode.SRC_IN));
         }
@@ -4915,20 +5070,28 @@ public class ColgramNewsFeedActivity extends BaseFragment
             allIconView.setVisibility(View.GONE);
             avatarView.setVisibility(View.VISIBLE);
             bindChannelAvatar(avatarView, avatarDrawable, chat, ch.chatId, ch.title);
-            styleChip(ch.title, active, nc);
+            styleChip(ch.dialogId, ch.title, active, nc);
         }
 
-        private void styleChip(String label, boolean active, NewsColors nc) {
+        private void styleChip(long dialogId, String label, boolean active, NewsColors nc) {
             labelView.setText(label);
+            int targetFill = active ? nc.accentBlue : nc.glassFill;
             if (active) {
-                pillBg.setColor(nc.accentBlue);
                 pillBg.setStroke(0, 0);
                 labelView.setTextColor(nc.onAccentBlue);
             } else {
-                pillBg.setColor(nc.glassFill);
                 pillBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
                 labelView.setTextColor(nc.titleText);
             }
+            if (hasBoundState && boundDialogId == dialogId && lastActiveState != active && isAttachedToWindow()) {
+                ColgramMenuChrome.Motion.animatePillStateChange(this, active, lastFillColor, targetFill, pillBg);
+            } else {
+                pillBg.setColor(targetFill);
+            }
+            hasBoundState = true;
+            boundDialogId = dialogId;
+            lastActiveState = active;
+            lastFillColor = targetFill;
         }
     }
 

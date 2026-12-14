@@ -559,6 +559,12 @@ def apply_cg35_ui_theme_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= apply_cg36_tg_menus_patches(repo_path, eol_patch_fn=eol_patch_fn)
     from cg36_free_premium_stickers_patches import apply as apply_cg36_free_premium_stickers_patches
     changed |= apply_cg36_free_premium_stickers_patches(repo_path, eol_patch_fn=eol_patch_fn)
+    import pathlib
+    repo_p = pathlib.Path(repo_path)
+    import cg39_theme_bot_patches
+    changed |= cg39_theme_bot_patches.apply(repo_p, eol_patch_fn=eol_patch_fn)
+    import cg39_premium_emoji_patches
+    changed |= cg39_premium_emoji_patches.apply(repo_p, eol_patch_fn=eol_patch_fn)
     return changed
 
 

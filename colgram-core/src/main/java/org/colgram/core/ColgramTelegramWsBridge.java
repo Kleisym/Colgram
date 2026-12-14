@@ -158,6 +158,7 @@ public final class ColgramTelegramWsBridge {
             PREWARMED_POOL.clearAll();
             HOT_MAIN_POOL.clearAll();
             HOT_MEDIA_POOL.clearAll();
+            L3_HOT_POOL.clearAll();
         }
     }
 
@@ -394,6 +395,19 @@ public final class ColgramTelegramWsBridge {
     private static final PrewarmedWsPool PREWARMED_POOL = new PrewarmedWsPool();
     private static final PrewarmedWsPool HOT_MAIN_POOL = new PrewarmedWsPool(true, false);
     private static final PrewarmedWsPool HOT_MEDIA_POOL = new PrewarmedWsPool(true, true);
+    /**
+     * CG39 RC4: Lightweight L3/MASQUE hot WSS prewarm pool (max 1 kws2, 1 kws4, 1 active media
+     * kws2-1/kws4-1; 35s TTL so every pooled socket refreshes well BEFORE Telegram /apiws's 57s
+     * idle cutoff!). Completely isolated from direct Layer-1 HOT_MAIN_POOL / HOT_MEDIA_POOL.
+     */
+    static final long L3_HOT_POOL_TTL_MS = 35_000L;
+    static final long L3_HOT_POOL_REFRESH_MS = 24_000L;
+    static final int[] L3_HOT_DEFAULT_TARGETS = {2, 4, -2};
+    private static final ExecutorService L3_PREWARM_POOL = createWsDaemonPool(
+            2, "colgram-ws-l3-hot", "ws l3 hot err: ", android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    private static final L3HotWsPool L3_HOT_POOL = new L3HotWsPool();
+    private static volatile int lastActiveL3MediaSignedDc = -2;
+    private static volatile java.util.function.BiFunction<Integer, Integer, WsSession> l3HotDialerForTest = null;
     private static volatile boolean prewarmEnabled = true;
 
     public static boolean isClientPingDisabledOnLiveApiws() {
@@ -533,7 +547,8 @@ public final class ColgramTelegramWsBridge {
     }
 
     public static int getPrewarmedTotalCount() {
-        return HOT_MAIN_POOL.totalSize() + HOT_MEDIA_POOL.totalSize() + PREWARMED_POOL.totalSize();
+        return HOT_MAIN_POOL.totalSize() + HOT_MEDIA_POOL.totalSize()
+                + PREWARMED_POOL.totalSize() + L3_HOT_POOL.totalSize();
     }
 
     public static String getLiveTelemetrySummary() {
@@ -1112,6 +1127,191 @@ public final class ColgramTelegramWsBridge {
         }
     }
 
+    private static final class L3HotEntry {
+        final WsSession session;
+        final long createdAtMs;
+        final long generation;
+        final int relayPort;
+        final int signedDc;
+        final int bucket;
+
+        L3HotEntry(WsSession session, long createdAtMs, long generation,
+                   int relayPort, int signedDc, int bucket) {
+            this.session = session;
+            this.createdAtMs = createdAtMs;
+            this.generation = generation;
+            this.relayPort = relayPort;
+            this.signedDc = signedDc;
+            this.bucket = bucket;
+        }
+    }
+
+    /**
+     * Bounded, thread-safe 0ms hot WSS pool backed exclusively by {@code LocalMasqueH2Bridge}
+     * ({@code 127.0.0.1:<masquePort>}). Holds at most 1 socket for {@code kws2}, 1 for
+     * {@code kws4}, and 1 active media socket ({@code kws2-1} or {@code kws4-1}), with strict
+     * 35s TTL so idle sessions are always recycled BEFORE Telegram {@code /apiws}'s 57s cutoff.
+     */
+    private static final class L3HotWsPool {
+        @SuppressWarnings("unchecked")
+        private final java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry>[] buckets =
+                new java.util.concurrent.ConcurrentLinkedDeque[DC_BUCKET_COUNT];
+        private final java.util.concurrent.atomic.AtomicLong generation =
+                new java.util.concurrent.atomic.AtomicLong(1L);
+        private final java.util.concurrent.atomic.AtomicIntegerArray inFlight =
+                new java.util.concurrent.atomic.AtomicIntegerArray(DC_BUCKET_COUNT);
+
+        L3HotWsPool() {
+            for (int i = 0; i < buckets.length; i++) {
+                buckets[i] = new java.util.concurrent.ConcurrentLinkedDeque<>();
+            }
+        }
+
+        static int capForSignedDc(int signedDc) {
+            if (signedDc == 2 || signedDc == 4 || signedDc == -2 || signedDc == -4) return 1;
+            return 0;
+        }
+
+        long currentGeneration() {
+            return generation.get();
+        }
+
+        boolean isUsable(L3HotEntry entry, int expectedRelayPort, long nowMs) {
+            if (entry == null || entry.session == null) return false;
+            if (entry.generation != generation.get()) return false;
+            if (expectedRelayPort <= 0 || entry.relayPort != expectedRelayPort) return false;
+            if (nowMs < entry.createdAtMs || (nowMs - entry.createdAtMs) > L3_HOT_POOL_TTL_MS) {
+                return false;
+            }
+            return ColgramTelegramWsBridge.isPrewarmUsable(entry.session);
+        }
+
+        boolean offer(L3HotEntry entry, long nowMs) {
+            if (entry == null || entry.session == null
+                    || capForSignedDc(entry.signedDc) <= 0
+                    || !isUsable(entry, entry.relayPort, nowMs)) {
+                if (entry != null && entry.session != null) entry.session.close();
+                return false;
+            }
+            // Enforce max 1 total active media socket across kws2-1 / kws4-1
+            if (entry.signedDc == -2 || entry.signedDc == -4) {
+                int otherMediaBucket = dcBucket(entry.signedDc == -2 ? -4 : -2);
+                clearBucket(otherMediaBucket);
+            }
+            java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry> q = buckets[entry.bucket];
+            pruneExpired(q, entry.relayPort, nowMs);
+            synchronized (q) {
+                if (entry.generation != generation.get()) {
+                    entry.session.close();
+                    return false;
+                }
+                while (q.size() >= 1) {
+                    L3HotEntry old = q.pollLast();
+                    if (old != null) old.session.close();
+                }
+                q.offerFirst(entry);
+                return true;
+            }
+        }
+
+        WsSession take(int signedDc, int expectedRelayPort, long nowMs) {
+            if (capForSignedDc(signedDc) <= 0 || expectedRelayPort <= 0) return null;
+            int bucket = dcBucket(signedDc);
+            java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry> q = buckets[bucket];
+            for (L3HotEntry entry : q) {
+                if (entry == null || entry.session == null
+                        || entry.generation != generation.get()
+                        || nowMs < entry.createdAtMs
+                        || (nowMs - entry.createdAtMs) > L3_HOT_POOL_TTL_MS
+                        || !ColgramTelegramWsBridge.isPrewarmUsable(entry.session)) {
+                    if (q.remove(entry) && entry != null && entry.session != null) {
+                        entry.session.close();
+                    }
+                    continue;
+                }
+                if (entry.relayPort == expectedRelayPort && q.remove(entry)) {
+                    return entry.session;
+                }
+            }
+            return null;
+        }
+
+        boolean needsRefresh(int signedDc, int expectedRelayPort, long nowMs) {
+            if (capForSignedDc(signedDc) <= 0 || expectedRelayPort <= 0) return false;
+            int bucket = dcBucket(signedDc);
+            if (inFlight.get(bucket) > 0) return false;
+            java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry> q = buckets[bucket];
+            pruneExpired(q, expectedRelayPort, nowMs);
+            L3HotEntry newest = null;
+            for (L3HotEntry entry : q) {
+                if (isUsable(entry, expectedRelayPort, nowMs)) {
+                    if (newest == null || entry.createdAtMs > newest.createdAtMs) {
+                        newest = entry;
+                    }
+                }
+            }
+            if (newest == null) return true;
+            if ((nowMs - newest.createdAtMs) >= L3_HOT_POOL_REFRESH_MS) {
+                L3HotEntry evicted = q.pollLast();
+                if (evicted != null) evicted.session.close();
+                return true;
+            }
+            return false;
+        }
+
+        int evictExpired(int expectedRelayPort, long nowMs) {
+            int removed = 0;
+            for (java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry> q : buckets) {
+                removed += pruneExpired(q, expectedRelayPort, nowMs);
+            }
+            return removed;
+        }
+
+        int clearBucket(int bucket) {
+            if (bucket < 0 || bucket >= buckets.length) return 0;
+            int closed = 0;
+            L3HotEntry entry;
+            while ((entry = buckets[bucket].pollFirst()) != null) {
+                entry.session.close();
+                closed++;
+            }
+            return closed;
+        }
+
+        int clearAll() {
+            generation.incrementAndGet();
+            int closed = 0;
+            for (java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry> q : buckets) {
+                L3HotEntry entry;
+                while ((entry = q.pollFirst()) != null) {
+                    entry.session.close();
+                    closed++;
+                }
+            }
+            return closed;
+        }
+
+        int totalSize() {
+            int sum = 0;
+            for (java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry> q : buckets) {
+                sum += q.size();
+            }
+            return sum;
+        }
+
+        private int pruneExpired(java.util.concurrent.ConcurrentLinkedDeque<L3HotEntry> q,
+                                 int expectedRelayPort, long nowMs) {
+            int removed = 0;
+            for (L3HotEntry entry : q) {
+                if (!isUsable(entry, expectedRelayPort, nowMs) && q.remove(entry)) {
+                    entry.session.close();
+                    removed++;
+                }
+            }
+            return removed;
+        }
+    }
+
     static volatile java.util.function.Predicate<Socket> rawPrewarmHealthProbeForTest;
 
     static void setRawPrewarmHealthProbeForTest(java.util.function.Predicate<Socket> probe) {
@@ -1174,6 +1374,8 @@ public final class ColgramTelegramWsBridge {
         PREWARMED_POOL.clearAll();
         HOT_MAIN_POOL.clearAll();
         HOT_MEDIA_POOL.clearAll();
+        L3_HOT_POOL.clearAll();
+        l3HotDialerForTest = null;
         lastCellularPrewarmRefreshAtMs = 0L;
         for (int i = 0; i < lastWorkingByDc.length(); i++) {
             lastWorkingByDc.set(i, null);
@@ -1248,6 +1450,7 @@ public final class ColgramTelegramWsBridge {
         PREWARMED_POOL.clearAll();
         HOT_MAIN_POOL.clearAll();
         HOT_MEDIA_POOL.clearAll();
+        L3_HOT_POOL.clearAll();
     }
 
     /** Restores foreground prewarm pool & DoH cache on resume for zero-RTT first chat/avatar loads. */
@@ -1264,8 +1467,11 @@ public final class ColgramTelegramWsBridge {
         if (!prewarmEnabled || !ColgramUiBridge.isForegroundOrLaunching()) return;
         if (ColgramProxyManager.isNetworkOffline()) return;
         if (ColgramDpiBypass.wasExplicitlyStopped()
-                || ColgramDpiBypass.isOverlayVpnActive()
-                || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                || ColgramDpiBypass.isOverlayVpnActive()) {
+            return;
+        }
+        if (ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+            maintainL3HotPrewarmIfNeeded(ctx);
             return;
         }
         if (ctx != null && (!ColgramPowerGuard.isScreenInteractive(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
@@ -1374,7 +1580,8 @@ public final class ColgramTelegramWsBridge {
     }
 
     public static int drainPrewarmedPool() {
-        return HOT_MAIN_POOL.clearAll() + HOT_MEDIA_POOL.clearAll() + PREWARMED_POOL.clearAll();
+        return HOT_MAIN_POOL.clearAll() + HOT_MEDIA_POOL.clearAll()
+                + PREWARMED_POOL.clearAll() + L3_HOT_POOL.clearAll();
     }
 
     public static void evictPrewarmedBucket(int dcId) {
@@ -1382,6 +1589,177 @@ public final class ColgramTelegramWsBridge {
         HOT_MAIN_POOL.clearBucket(b);
         HOT_MEDIA_POOL.clearBucket(b);
         PREWARMED_POOL.clearBucket(b);
+        L3_HOT_POOL.clearBucket(b);
+    }
+
+    /** Pops a live, non-expired (&lt;= 35s TTL) L3/MASQUE hot WSS socket in 0ms and replenishes asynchronously. */
+    public static WsSession takeL3HotPrewarmed(int signedDcId, int masquePort) {
+        return takeL3HotPrewarmedAt(signedDcId, masquePort, System.currentTimeMillis(), true);
+    }
+
+    static WsSession takeL3HotPrewarmedAt(int signedDcId, int masquePort, long nowMs, boolean triggerReplenish) {
+        int norm = Obfuscated2FrameSplitter.normalizeDcId(signedDcId);
+        if (norm < 1 || norm > 5 || masquePort <= 0) return null;
+        int wireDc = Obfuscated2FrameSplitter.isMediaDcId(signedDcId) ? -norm : norm;
+        if (wireDc == -2 || wireDc == -4) {
+            lastActiveL3MediaSignedDc = wireDc;
+        }
+        WsSession hit = L3_HOT_POOL.take(wireDc, masquePort, nowMs);
+        if (hit != null) {
+            hit.fromPrewarm = true;
+            if (triggerReplenish) {
+                replenishL3HotPoolAsync(wireDc, masquePort);
+            }
+        }
+        return hit;
+    }
+
+    /** Asynchronously dials &amp; caches 1 hot WSS socket over {@code LocalMasqueH2Bridge} ({@code 127.0.0.1:<masquePort>}). */
+    public static void replenishL3HotPoolAsync(int signedDcId, int masquePort) {
+        int norm = Obfuscated2FrameSplitter.normalizeDcId(signedDcId);
+        if (norm < 1 || norm > 5 || masquePort <= 0) return;
+        final int wireDc = Obfuscated2FrameSplitter.isMediaDcId(signedDcId) ? -norm : norm;
+        if (L3HotWsPool.capForSignedDc(wireDc) <= 0) return;
+        if (!prewarmEnabled || ColgramProxyManager.isNetworkOffline()) return;
+        if (ColgramDpiBypass.wasExplicitlyStopped() || ColgramDpiBypass.isOverlayVpnActive()) return;
+        if (l3HotDialerForTest == null) {
+            if (!ColgramDpiBypass.isStrictL3WhitelistDetected()
+                    || !ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
+                    || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                    || ColgramWarpMasqueTunnel.activeLocalSocksPort() != masquePort) {
+                return;
+            }
+            if (ColgramShieldConfig.isDataSaverModeEnabled() || !isForegroundActiveForPrewarm()) {
+                return;
+            }
+        }
+        final int bucket = dcBucket(wireDc);
+        final long now = System.currentTimeMillis();
+        if (!L3_HOT_POOL.needsRefresh(wireDc, masquePort, now)) return;
+        if (!L3_HOT_POOL.inFlight.compareAndSet(bucket, 0, 1)) return;
+        final long gen = L3_HOT_POOL.currentGeneration();
+        try {
+            L3_PREWARM_POOL.execute(() -> {
+                WsSession sess = null;
+                try {
+                    if (gen != L3_HOT_POOL.currentGeneration()
+                            || ColgramDpiBypass.wasExplicitlyStopped()
+                            || ColgramProxyManager.isNetworkOffline()) {
+                        return;
+                    }
+                    java.util.function.BiFunction<Integer, Integer, WsSession> testDialer = l3HotDialerForTest;
+                    if (testDialer != null) {
+                        sess = testDialer.apply(wireDc, masquePort);
+                    } else {
+                        if (!ColgramDpiBypass.isStrictL3WhitelistDetected()
+                                || ColgramWarpMasqueTunnel.activeLocalSocksPort() != masquePort
+                                || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
+                            return;
+                        }
+                        sess = dialSingleL3HotOverMasque(wireDc, masquePort);
+                    }
+                    if (sess != null) {
+                        long createdAt = System.currentTimeMillis();
+                        if (gen == L3_HOT_POOL.currentGeneration()
+                                && !ColgramDpiBypass.wasExplicitlyStopped()
+                                && L3_HOT_POOL.offer(
+                                        new L3HotEntry(sess, createdAt, gen, masquePort, wireDc, bucket),
+                                        createdAt)) {
+                            sess = null;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (sess != null) sess.close();
+                    L3_HOT_POOL.inFlight.set(bucket, 0);
+                }
+            });
+        } catch (Throwable rejected) {
+            L3_HOT_POOL.inFlight.set(bucket, 0);
+        }
+    }
+
+    /** Proactively prewarms kws2, kws4, and the active media edge (kws2-1/kws4-1) over LocalMasqueH2Bridge. */
+    public static void prewarmL3HotBucketsAsync(int masquePort) {
+        if (masquePort <= 0) return;
+        replenishL3HotPoolAsync(2, masquePort);
+        replenishL3HotPoolAsync(4, masquePort);
+        int mediaTarget = (lastActiveL3MediaSignedDc == -4) ? -4 : -2;
+        replenishL3HotPoolAsync(mediaTarget, masquePort);
+    }
+
+    /** Foreground watchdog maintenance for L3/MASQUE hot WSS pool (refreshes at 24s, evicts at 35s). */
+    public static void maintainL3HotPrewarmIfNeeded(android.content.Context ctx) {
+        if (!prewarmEnabled || !ColgramUiBridge.isForegroundOrLaunching()) return;
+        if (ColgramProxyManager.isNetworkOffline()) return;
+        if (ColgramDpiBypass.wasExplicitlyStopped()
+                || ColgramDpiBypass.isOverlayVpnActive()
+                || !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+            L3_HOT_POOL.clearAll();
+            return;
+        }
+        int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
+        long now = System.currentTimeMillis();
+        L3_HOT_POOL.evictExpired(masquePort, now);
+        if (masquePort <= 0 || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) return;
+        if (ctx != null && (!ColgramPowerGuard.isScreenInteractive(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
+            return;
+        }
+        if (ColgramShieldConfig.isDataSaverModeEnabled()) return;
+        prewarmL3HotBucketsAsync(masquePort);
+    }
+
+    public static int drainL3HotPool() {
+        return L3_HOT_POOL.clearAll();
+    }
+
+    public static void evictL3HotBucket(int signedDcId) {
+        L3_HOT_POOL.clearBucket(dcBucket(signedDcId));
+    }
+
+    static boolean offerL3HotForTest(int signedDcId, int masquePort, WsSession session, long createdAtMs) {
+        int norm = Obfuscated2FrameSplitter.normalizeDcId(signedDcId);
+        if (norm < 1 || norm > 5) return false;
+        int wireDc = Obfuscated2FrameSplitter.isMediaDcId(signedDcId) ? -norm : norm;
+        int bucket = dcBucket(wireDc);
+        long gen = L3_HOT_POOL.currentGeneration();
+        return L3_HOT_POOL.offer(new L3HotEntry(session, createdAtMs, gen, masquePort, wireDc, bucket), createdAtMs);
+    }
+
+    static void setL3HotDialerForTest(java.util.function.BiFunction<Integer, Integer, WsSession> dialer) {
+        l3HotDialerForTest = dialer;
+    }
+
+    static int l3HotPoolSizeForTest() {
+        return L3_HOT_POOL.totalSize();
+    }
+
+    private static WsSession dialSingleL3HotOverMasque(int wireDc, int masquePort) {
+        String wssHost = primaryWssHostForSignedDc(wireDc);
+        String label = "127.0.0.1:" + masquePort;
+        Socket sock = null;
+        try {
+            sock = new Socket(java.net.Proxy.NO_PROXY);
+            sock.setTcpNoDelay(true);
+            sock.connect(new InetSocketAddress("127.0.0.1", masquePort), 1_500);
+            sock.setSoTimeout(3_500);
+            if (!ColgramSocks5Codec.requestConnectHost(
+                    sock.getOutputStream(), sock.getInputStream(), wssHost, 443, null, null)) {
+                try { sock.close(); } catch (Throwable ignored) {}
+                return null;
+            }
+            WsSession sess = dialViaRelaySocket(sock, wireDc, wssHost, label);
+            if (sess != null) {
+                sock = null;
+                return sess;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (sock != null) {
+                try { sock.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return null;
     }
 
     static volatile java.util.function.IntFunction<WsSession> hotPrewarmMainDialerForTest = null;

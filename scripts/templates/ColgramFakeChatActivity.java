@@ -154,6 +154,7 @@ import org.telegram.ui.Components.ChoosingStickerStatusDrawable;
 import org.telegram.ui.Components.CombinedDrawable;
 import org.telegram.ui.Components.CubicBezierInterpolator;
 import org.telegram.ui.Components.EditTextCaption;
+import org.telegram.ui.Components.EmojiPacksAlert;
 import org.telegram.ui.Components.EmojiView;
 import org.telegram.ui.Components.ItemOptions;
 import org.telegram.ui.Components.LayoutHelper;
@@ -582,6 +583,7 @@ public class ColgramFakeChatActivity extends BaseFragment
     private Bitmap scrimBlurBgBitmap;
     private final BlurredBackgroundSourceBitmap scrimBlur3SourceBitmap = new BlurredBackgroundSourceBitmap();
     private final BlurredBackgroundDrawableViewFactory scrimBlur3Factory = new BlurredBackgroundDrawableViewFactory(scrimBlur3SourceBitmap);
+    private final List<View> activeReactionBursts = new ArrayList<>();
     private boolean pendingEmojiReplace;
 
     private HorizontalScrollView formatScroll;
@@ -606,6 +608,7 @@ public class ColgramFakeChatActivity extends BaseFragment
     private TextView dirEventPill;
     private TextView formatToggleBtn;
     private TextView dirProfilePill;
+    private TextView dirKolitiTipPill;
     private TextView dirHidePill;
     private ImageView emojiToggleBtn;
     private EditTextCaption editText;
@@ -782,6 +785,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             AndroidUtilities.cancelRunOnUIThread(clearHighlightRunnable);
             clearHighlightRunnable = null;
         }
+        clearActiveReactionBursts();
         if (micHoldStartRunnable != null) {
             AndroidUtilities.cancelRunOnUIThread(micHoldStartRunnable);
             micHoldStartRunnable = null;
@@ -1038,7 +1042,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         importRealChatSubItem = moreMenuItem.addSubItem(SUB_IMPORT_REAL_CHAT, R.drawable.msg_download, "Импорт из обычного чата");
         exportJsonSubItem = moreMenuItem.addSubItem(SUB_EXPORT_JSON, R.drawable.msg_share, "Экспорт чата (JSON)");
         directorSubItem = moreMenuItem.addSubItem(SUB_DIRECTOR_TOGGLE, R.drawable.msg_edit, "Доп. инструменты");
-        guideSubItem = moreMenuItem.addSubItem(SUB_GUIDE, R.drawable.msg_help, "Гайд по фейк-чату (?)");
+        guideSubItem = moreMenuItem.addSubItem(SUB_GUIDE, R.drawable.msg_help, "Подсказка Колити · Гайд по фейк-чату");
         updateOverflowMenuItems();
 
         actionBar.setupGlass(
@@ -1118,7 +1122,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                 } else if (id == SUB_DIRECTOR_TOGGLE) {
                     setDirectorBarVisible(!directorBarVisible, true);
                 } else if (id == SUB_GUIDE) {
-                    ColgramGuideSheet.showGuide(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT);
+                    ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT);
                 }
             }
         });
@@ -3368,6 +3372,11 @@ public class ColgramFakeChatActivity extends BaseFragment
         dirProfilePill.setOnClickListener(v -> openContactEditor());
         pillStrip.addView(dirProfilePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
 
+        dirKolitiTipPill = makeFormatPill(context, pal, "Подсказка Колити", AndroidUtilities.bold(), 0);
+        dirKolitiTipPill.setOnClickListener(v ->
+                ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT));
+        pillStrip.addView(dirKolitiTipPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+
         dirHidePill = makeFormatPill(context, pal, "Скрыть", AndroidUtilities.bold(), 0);
         dirHidePill.setOnClickListener(v -> setDirectorBarVisible(false, true));
         pillStrip.addView(dirHidePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
@@ -3559,6 +3568,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                         }
                         Paint.FontMetricsInt fm = editText.getPaint() != null ? editText.getPaint().getFontMetricsInt() : null;
                         Emoji.replaceEmoji(s, fm, false);
+                        editText.updateAnimatedEmoji(true);
                     } finally {
                         applyingPending = false;
                     }
@@ -3989,6 +3999,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         ev.setVisibility(View.GONE);
         try {
             MediaDataController mdc = MediaDataController.getInstance(currentAccount);
+            mdc.checkFeaturedEmoji();
             mdc.checkStickers(MediaDataController.TYPE_EMOJIPACKS);
             mdc.checkStickers(MediaDataController.TYPE_IMAGE);
             mdc.loadRecents(MediaDataController.TYPE_IMAGE, true, true, false);
@@ -4026,6 +4037,9 @@ public class ColgramFakeChatActivity extends BaseFragment
                     if (destroyed || editText == null) return;
                     long docId = document != null ? document.id : documentId;
                     if (docId == 0L) return;
+                    if (document != null) {
+                        AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).putDocument(document);
+                    }
                     Editable ed = editText.getText();
                     if (ed == null) return;
                     int[] sel = resolveSelection(editText, ed, lastSel);
@@ -4108,6 +4122,21 @@ public class ColgramFakeChatActivity extends BaseFragment
             @Override
             public void onShowStickerSet(TLRPC.StickerSet stickerSet, TLRPC.InputStickerSet inputStickerSet, boolean edit) {
                 if (destroyed) return;
+                Activity act = getParentActivity();
+                boolean isEmojiPack = (stickerSet != null && stickerSet.emojis)
+                        || (stickerSet == null && inputStickerSet != null);
+                if (act != null && isEmojiPack) {
+                    TLRPC.InputStickerSet setToOpen = inputStickerSet;
+                    if (setToOpen == null && stickerSet != null) {
+                        setToOpen = MediaDataController.getInputStickerSet(stickerSet);
+                    }
+                    if (setToOpen != null) {
+                        ArrayList<TLRPC.InputStickerSet> sets = new ArrayList<>(1);
+                        sets.add(setToOpen);
+                        showDialog(new EmojiPacksAlert(ColgramFakeChatActivity.this, act, resourceProvider, sets));
+                        return;
+                    }
+                }
                 showStickerGifPickerSheet(0);
             }
         });
@@ -4177,6 +4206,8 @@ public class ColgramFakeChatActivity extends BaseFragment
             opts.add(R.drawable.msg_contacts, "Выбрать участника группы (от кого писать)", this::showGroupSenderPickerSheet);
         }
         opts.add(R.drawable.msg_download, "Импорт из обычного чата / группы", this::openRealChatImportFlow);
+        opts.add(R.drawable.msg_help, "Подсказка Колити (эмодзи, реакции, импорт)", () ->
+                ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT));
         opts.addGap();
         opts.add(R.drawable.msg_secret,
                 directorBarVisible ? "Скрыть панель режиссёра" : "Показать панель режиссёра",
@@ -5366,6 +5397,40 @@ public class ColgramFakeChatActivity extends BaseFragment
         applyActiveSenderAndViews(msg);
 
         clearComposerInput();
+        clearReplyOrEditState();
+        insertMessageAsync(msg, true);
+    }
+
+    public void sendCustomEmojiDirect(TLRPC.Document emoji) {
+        if (destroyed || emoji == null || thread == null || emoji.id == 0L) return;
+        AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).putDocument(emoji);
+        String alt = MessageObject.findAnimatedEmojiEmoticon(emoji, "\uD83D\uDE00");
+        if (TextUtils.isEmpty(alt)) {
+            alt = "\uD83D\uDE00";
+        }
+        List<ColgramFakeChatStore.FakeEntity> fakeEntities = new ArrayList<>(1);
+        fakeEntities.add(ColgramFakeChatStore.FakeEntity.customEmoji(0, alt.length(), emoji.id));
+
+        ColgramFakeChatStore.FakeMessage msg = new ColgramFakeChatStore.FakeMessage();
+        msg.threadId = thread.id;
+        msg.isOut = sendAsOut;
+        msg.msgKind = ColgramFakeChatStore.KIND_MESSAGE;
+        msg.text = alt;
+        msg.setEntities(fakeEntities);
+        msg.dateSec = pendingCustomTimestampSec > 0
+                ? pendingCustomTimestampSec
+                : (int) (System.currentTimeMillis() / 1000L);
+        pendingCustomTimestampSec = 0;
+        if (!TextUtils.isEmpty(pendingForwardName) || pendingForwardUserId > 0L) {
+            msg.fwdFromName = pendingForwardName;
+            msg.fwdFromUserId = pendingForwardUserId;
+            pendingForwardName = "";
+            pendingForwardUserId = 0L;
+        }
+        msg.readState = ColgramFakeChatStore.READ_READ;
+        applyReplyMetadata(msg, replyingToMessage, pendingReplyQuoteText);
+        applyActiveSenderAndViews(msg);
+
         clearReplyOrEditState();
         insertMessageAsync(msg, true);
     }
@@ -7946,6 +8011,9 @@ public class ColgramFakeChatActivity extends BaseFragment
         pickerEmoji.allowEmojisForNonPremium(true);
         pickerEmoji.setAllow(true, false, false, false);
         pickerEmoji.emojiCacheType = AnimatedEmojiDrawable.getCacheTypeForEnterView();
+        try {
+            MediaDataController.getInstance(currentAccount).checkFeaturedEmoji();
+        } catch (Throwable ignored) {}
 
         final AtomicBoolean cleaned = new AtomicBoolean(false);
         final Runnable cleanup = () -> {
@@ -7974,6 +8042,9 @@ public class ColgramFakeChatActivity extends BaseFragment
             public void onCustomEmojiSelected(long documentId, TLRPC.Document document, String emoticon, boolean isRecent) {
                 long docId = document != null ? document.id : documentId;
                 if (docId == 0L) return;
+                if (document != null) {
+                    AnimatedEmojiDrawable.getDocumentFetcher(currentAccount).putDocument(document);
+                }
                 sheet.dismiss();
                 toggleReactionOnMessage(msg, "", docId);
             }
@@ -8000,7 +8071,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         if (msg == null) return;
         ColgramFakeChatStore.FakeMessage current = findStoredMessageById(msg.id);
         ColgramFakeChatStore.FakeMessage upd = (current != null ? current : msg).copy();
-        ColgramFakeChatStore.toggleReaction(upd, emoticon, docId);
+        boolean reactionAdded = ColgramFakeChatStore.toggleReaction(upd, emoticon, docId);
 
         // Optimistic immediate UI update so reaction pills render on the very same frame
         for (int i = 0; i < storedMessages.size(); i++) {
@@ -8010,7 +8081,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             }
         }
         rebuildDisplayRowsAndRefresh(false);
-        forceRefreshVisibleReactionCell(upd.id);
+        forceRefreshVisibleReactionCell(upd.id, emoticon, docId, reactionAdded);
 
         final Context ctx = getParentActivity();
         if (ctx != null && !destroyed && !ioExec.isShutdown()) {
@@ -8019,7 +8090,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
     }
 
-    private void forceRefreshVisibleReactionCell(long rowId) {
+    private void forceRefreshVisibleReactionCell(long rowId, String emoticon, long docId, boolean reactionAdded) {
         if (listView == null || rowId <= 0L) return;
         MessageObject updatedMo = messageObjectByRowId.get(rowId);
         if (updatedMo == null) return;
@@ -8040,8 +8111,194 @@ public class ColgramFakeChatActivity extends BaseFragment
                     cell.setMessageObject(updatedMo, null, bottomNear, topNear, firstInChat);
                     cell.requestLayout();
                     cell.invalidate();
+                    playReactionBurstSpring(cell, row != null ? row.fakeMessage : cellFm, emoticon, docId, reactionAdded);
                     break;
                 }
+            }
+        }
+    }
+
+    private void clearActiveReactionBursts() {
+        for (int i = activeReactionBursts.size() - 1; i >= 0; i--) {
+            View v = activeReactionBursts.get(i);
+            if (v instanceof FakeReactionBurstView) {
+                ((FakeReactionBurstView) v).cancelAndCleanup();
+            }
+            if (v != null && v.getParent() instanceof ViewGroup) {
+                ((ViewGroup) v.getParent()).removeView(v);
+            }
+        }
+        activeReactionBursts.clear();
+    }
+
+    private void playReactionBurstSpring(
+            ChatMessageCell cell, ColgramFakeChatStore.FakeMessage fm,
+            String emoticon, long docId, boolean reactionAdded) {
+        if (destroyed || cell == null) return;
+        try {
+            cell.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        } catch (Throwable ignored) {}
+        if (!SharedConfig.animationsEnabled()) {
+            return;
+        }
+        // Crisp tactile spring bounce on the message cell itself
+        cell.setPivotX(fm != null && fm.isOut ? cell.getWidth() * 0.82f : cell.getWidth() * 0.18f);
+        cell.setPivotY(Math.max(0f, cell.getHeight() - AndroidUtilities.dp(14)));
+        cell.setScaleX(reactionAdded ? 0.972f : 0.986f);
+        cell.setScaleY(reactionAdded ? 0.972f : 0.986f);
+        SpringAnimation sx = new SpringAnimation(cell, SpringAnimation.SCALE_X, 1.0f);
+        sx.getSpring().setStiffness(SpringForce.STIFFNESS_HIGH).setDampingRatio(SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY);
+        sx.addEndListener((anim, canceled, value, velocity) -> cell.setScaleX(1.0f));
+        SpringAnimation sy = new SpringAnimation(cell, SpringAnimation.SCALE_Y, 1.0f);
+        sy.getSpring().setStiffness(SpringForce.STIFFNESS_HIGH).setDampingRatio(SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY);
+        sy.addEndListener((anim, canceled, value, velocity) -> cell.setScaleY(1.0f));
+        sx.start();
+        sy.start();
+
+        if (!reactionAdded || contentView == null || listView == null || getParentActivity() == null) {
+            return;
+        }
+        int burstSize = AndroidUtilities.dp(64);
+        int accent = Theme.getColor(Theme.key_featuredStickers_addButton, fakeChatThemeProvider);
+        FakeReactionBurstView burst = new FakeReactionBurstView(
+                getParentActivity(), currentAccount, emoticon, docId, accent);
+        float centerX = listView.getX() + cell.getX()
+                + (fm != null && fm.isOut
+                ? Math.max(AndroidUtilities.dp(48), cell.getWidth() - AndroidUtilities.dp(64))
+                : Math.min(Math.max(AndroidUtilities.dp(48), cell.getWidth() - AndroidUtilities.dp(48)), AndroidUtilities.dp(88)));
+        float centerY = listView.getY() + cell.getY() + Math.max(AndroidUtilities.dp(20), cell.getHeight() - AndroidUtilities.dp(18));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(burstSize, burstSize, Gravity.LEFT | Gravity.TOP);
+        lp.leftMargin = Math.max(0, Math.round(centerX - burstSize * 0.5f));
+        lp.topMargin = Math.max(0, Math.round(centerY - burstSize * 0.5f));
+        contentView.addView(burst, lp);
+        activeReactionBursts.add(burst);
+        burst.startSpringBurst(() -> {
+            activeReactionBursts.remove(burst);
+            if (burst.getParent() instanceof ViewGroup) {
+                ((ViewGroup) burst.getParent()).removeView(burst);
+            }
+        });
+    }
+
+    private static final class FakeReactionBurstView extends View {
+        private static final int SPARKLE_COUNT = 6;
+        private final Paint sparklePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Drawable unicodeDrawable;
+        private final AnimatedEmojiDrawable animatedDrawable;
+        private SpringAnimation scaleSpring;
+        private ValueAnimator floatAnimator;
+        private float burstScale = 0.32f;
+        private float burstProgress = 0f;
+        private boolean finished;
+
+        FakeReactionBurstView(Context context, int account, String emoticon, long docId, int accentColor) {
+            super(context);
+            sparklePaint.setStyle(Paint.Style.FILL);
+            sparklePaint.setColor(accentColor);
+            if (docId != 0L) {
+                animatedDrawable = AnimatedEmojiDrawable.make(account, AnimatedEmojiDrawable.CACHE_TYPE_MESSAGES, docId);
+                unicodeDrawable = null;
+            } else {
+                animatedDrawable = null;
+                unicodeDrawable = !TextUtils.isEmpty(emoticon) ? Emoji.getEmojiBigDrawable(emoticon) : null;
+            }
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (animatedDrawable != null) {
+                animatedDrawable.addView(this);
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            cancelAndCleanup();
+        }
+
+        void cancelAndCleanup() {
+            finished = true;
+            if (scaleSpring != null) {
+                try { scaleSpring.cancel(); } catch (Throwable ignored) {}
+                scaleSpring = null;
+            }
+            if (floatAnimator != null) {
+                try { floatAnimator.cancel(); } catch (Throwable ignored) {}
+                floatAnimator = null;
+            }
+            if (animatedDrawable != null) {
+                try { animatedDrawable.removeView(this); } catch (Throwable ignored) {}
+            }
+        }
+
+        void startSpringBurst(final Runnable onDone) {
+            scaleSpring = new SpringAnimation(new FloatValueHolder(32f));
+            scaleSpring.setSpring(new SpringForce(100f)
+                    .setStiffness(SpringForce.STIFFNESS_MEDIUM)
+                    .setDampingRatio(SpringForce.DAMPING_RATIO_LOW_BOUNCY));
+            scaleSpring.addUpdateListener((anim, value, velocity) -> {
+                burstScale = Math.max(0.15f, value / 100f);
+                invalidate();
+            });
+            scaleSpring.start();
+
+            floatAnimator = ValueAnimator.ofFloat(0f, 1f);
+            floatAnimator.setDuration(440L);
+            floatAnimator.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+            floatAnimator.addUpdateListener(anim -> {
+                burstProgress = (Float) anim.getAnimatedValue();
+                setTranslationY(-AndroidUtilities.dp(30) * burstProgress);
+                float alpha = burstProgress < 0.65f ? 1f : Math.max(0f, 1f - (burstProgress - 0.65f) / 0.35f);
+                setAlpha(alpha);
+                invalidate();
+            });
+            floatAnimator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (finished) return;
+                    cancelAndCleanup();
+                    if (onDone != null) {
+                        onDone.run();
+                    }
+                }
+            });
+            floatAnimator.start();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+
+            // Radial accent sparkles
+            float ringRadius = AndroidUtilities.dp(10) + AndroidUtilities.dp(18) * burstProgress;
+            float dotRadius = AndroidUtilities.dpf2(2.6f) * (1f - burstProgress * 0.72f);
+            if (dotRadius > 0.3f) {
+                sparklePaint.setAlpha((int) (220 * (1f - burstProgress)));
+                for (int i = 0; i < SPARKLE_COUNT; i++) {
+                    double angle = (Math.PI * 2.0 * i) / SPARKLE_COUNT - Math.PI / 6.0;
+                    float sx = cx + (float) Math.cos(angle) * ringRadius;
+                    float sy = cy + (float) Math.sin(angle) * ringRadius;
+                    canvas.drawCircle(sx, sy, dotRadius, sparklePaint);
+                }
+            }
+
+            Drawable active = animatedDrawable != null ? animatedDrawable : unicodeDrawable;
+            if (active != null) {
+                int half = Math.round(AndroidUtilities.dp(15) * burstScale);
+                canvas.save();
+                active.setBounds(
+                        Math.round(cx - half),
+                        Math.round(cy - half),
+                        Math.round(cx + half),
+                        Math.round(cy + half));
+                active.draw(canvas);
+                canvas.restore();
             }
         }
     }

@@ -19229,7 +19229,8 @@ _SUPERSEDED_CG24_THEME_MARKERS = {
     ),
     "Theme.java CG24 #8 unify light/dark customSurface polarity in colgramGuardImpl": (
         "int bgKey = (key == key_dialogFloatingButton) ? key_dialogBackground : key_windowBackgroundWhite;\n"
-        "                int winBg = colgramEffectiveColor(bgKey, colgramCyber, provider);"
+        "                int winBg = colgramEffectiveColor(bgKey, colgramCyber, provider);",
+        "COLGRAM_CG39_CUSTOM_ACCENT_COMPLETE = 1",
     ),
     "Theme.java CG24 #10 colgramCustomSurfaceOverride helper and colgramEffectiveColor light/dark support": (
         "private static int colgramCustomSurfaceOverride(int key, int customSurface) {"
@@ -19261,7 +19262,8 @@ def inject_cg27_dialogs_ui_patches(repo_path):
         norm = raw.replace("\r\n", "\n")
         old_n = old_block.replace("\r\n", "\n")
         new_n = new_block.replace("\r\n", "\n")
-        if (marker and marker in norm) or (not marker and new_n and new_n in norm):
+        markers = (marker,) if isinstance(marker, str) else (marker or ())
+        if (markers and any(m.replace("\r\n", "\n") in norm for m in markers)) or (not markers and new_n and new_n in norm):
             return False
         if old_n not in norm:
             PATCH_MISSES.append(label)
@@ -19932,7 +19934,8 @@ def inject_cg28_visual_ui_patches(repo_path):
         norm = raw.replace("\r\n", "\n")
         old_n = old_block.replace("\r\n", "\n")
         new_n = new_block.replace("\r\n", "\n")
-        if (marker and marker in norm) or (not marker and new_n and new_n in norm):
+        markers = (marker,) if isinstance(marker, str) else (marker or ())
+        if (markers and any(m.replace("\r\n", "\n") in norm for m in markers)) or (not markers and new_n and new_n in norm):
             return False
         if old_n not in norm:
             PATCH_MISSES.append(label)
@@ -20109,7 +20112,10 @@ def inject_cg28_visual_ui_patches(repo_path):
             }
         }""",
         "Theme.colgramGuardImpl accent readability & polarity-aware isDarkOut",
-        marker="int bgKey = (key == key_dialogFloatingButton) ? key_dialogBackground : key_windowBackgroundWhite;\n                int winBg = colgramEffectiveColor(bgKey, colgramCyber, provider);",
+        marker=(
+            "int bgKey = (key == key_dialogFloatingButton) ? key_dialogBackground : key_windowBackgroundWhite;\n                int winBg = colgramEffectiveColor(bgKey, colgramCyber, provider);",
+            "COLGRAM_CG39_CUSTOM_ACCENT_COMPLETE = 1",
+        ),
     )
     _apply_cg28_eol(
         theme_path,

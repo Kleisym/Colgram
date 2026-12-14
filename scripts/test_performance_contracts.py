@@ -101,7 +101,14 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
             "                                          final CallListener call, final long generation,\n"
             "                                          final boolean viaL3Relay)",
         )
-        ws_after_init = extract_method(dpi, "private static void pipeOverWebSocketAfterInit(")
+        ws_after_init = extract_method(
+            dpi,
+            "private static void pipeOverWebSocketAfterInit(final Socket client,\n"
+            "                                                   final ColgramTelegramWsBridge.WsSession session,\n"
+            "                                                   final ColgramTelegramWsBridge.Obfuscated2FrameSplitter splitter,\n"
+            "                                                   final CallListener call, final long generation,\n"
+            "                                                   final boolean viaL3Relay)",
+        )
         self.assertIn("splitter.feedInitAndTailToSession(", ws_pipe)
         self.assertIn("splitter.feedToSession(", ws_pipe)
         self.assertIn("splitter.feedToSession(", ws_after_init)

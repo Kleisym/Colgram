@@ -98,6 +98,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int rowCount;
     private int heroBannerRow;
     private int liveTelemetryRow;
+    private int kolitiTipRow;
     private int hubCategoriesHeaderRow;
     private int catNetworkRow;
     private int catPrivacyRow;
@@ -392,6 +393,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private void resetAllRowIndices() {
         heroBannerRow = -1;
         liveTelemetryRow = -1;
+        kolitiTipRow = -1;
         hubCategoriesHeaderRow = -1;
         catNetworkRow = -1;
         catPrivacyRow = -1;
@@ -560,9 +562,15 @@ public class ColgramSettingsActivity extends BaseFragment {
         ghostSectionRow = -1;
 
         if (category == CATEGORY_HUB) {
-            // Breathable Telegram-native 9-Category Settings Hub (zero duplicates!)
             heroBannerRow = rowCount++;
             liveTelemetryRow = rowCount++;
+        }
+        if (category != CATEGORY_GUIDES) {
+            kolitiTipRow = rowCount++;
+        }
+
+        if (category == CATEGORY_HUB) {
+            // Breathable Telegram-native 9-Category Settings Hub (zero duplicates!)
             hubCategoriesHeaderRow = rowCount++;
             catNetworkRow = rowCount++;
             catPrivacyRow = rowCount++;
@@ -793,6 +801,11 @@ public class ColgramSettingsActivity extends BaseFragment {
 
         listAdapter = new ListAdapter(context);
         listView.setAdapter(listAdapter);
+        listView.post(() -> {
+            if (listView != null && listView.isAttachedToWindow()) {
+                ColgramMenuChrome.Motion.playSectionIconPop(listView);
+            }
+        });
 
         listView.setOnItemClickListener((view, position) -> {
             if (isFinishing()) return;
@@ -1537,6 +1550,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                         View ch = listView.getChildAt(i);
                         if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
                             ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
+                        } else if (ch instanceof ColgramUiKit.LiveTelemetryCardView) {
+                            ((ColgramUiKit.LiveTelemetryCardView) ch).bindTheme();
+                            ((ColgramUiKit.LiveTelemetryCardView) ch).refreshTelemetry();
                         }
                     }
                     listView.invalidate();
@@ -2782,6 +2798,30 @@ public class ColgramSettingsActivity extends BaseFragment {
         }
     }
 
+    private String getCategoryKolitiTip() {
+        switch (category) {
+            case CATEGORY_NETWORK:
+                return "Локальный обход DPI работает сразу для Telegram. Нужен обход YouTube и браузера — включите системный режим или WARP.";
+            case CATEGORY_PRIVACY:
+                return "Режим призрака и Анти-удаление работают локально: читайте незаметно и сохраняйте удалённые сообщения.";
+            case CATEGORY_CHATS:
+                return "Отключите спам-пинги, рекламу и лишние реакции — Колити-учитель покажет, как всё настроить за 30 секунд.";
+            case CATEGORY_NEWS:
+                return "Переключайте «Для Вас» и «Добавлены», компактный дайджест и автоперевод иностранных постов в 1 тап.";
+            case CATEGORY_APPEARANCE:
+                return "Настройте акцент темы, нижнюю панель, локальный профиль и бесплатный Colgram Premium без синих артефактов.";
+            case CATEGORY_BROADCAST:
+                return "Рассылки можно ставить на паузу в 1 тап без удаления — настройки и чаты полностью сохраняются.";
+            case CATEGORY_TOOLS:
+                return "Ограничьте локальный кэш, тестируйте Фейк-чаты с Premium-эмодзи и делайте бэкап настроек в 1 файл.";
+            case CATEGORY_ABOUT:
+                return "Проверяйте свежие сборки Colgram в «Версии и обновления» — загрузка идёт в 4 потока с проверкой SHA-256.";
+            case CATEGORY_HUB:
+            default:
+                return "Колити-учитель в академической шапке с указкой пошагово покажет обход, Premium, рассылки, Фейк-чат и новости!";
+        }
+    }
+
     private String buildHubNetworkSummary(Context ctx) {
         boolean sysWide = ctx != null && (systemDpiPending || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(ctx));
         boolean warp = ColgramConfig.isWarpEnabled() && org.colgram.core.ColgramWarpTunnel.isConnected();
@@ -3111,6 +3151,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         public int getItemViewType(int position) {
             if (position == heroBannerRow) return 5;
             if (position == liveTelemetryRow) return 6;
+            if (position == kolitiTipRow) return 8;
             if (position == dpiBypassRow) return 4; // Clickable TextInfoPrivacyCell (recheckBypassListener), never a switch.
             if (position == cloakingHeaderRow || position == vaultHeaderRow || position == ghostHeaderRow ||
                 position == chatUiHeaderRow || position == hubCategoriesHeaderRow ||
@@ -3186,6 +3227,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                     view = new ColgramUiKit.LiveTelemetryCardView(mContext);
                     view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
+                case 8:
+                    view = new ColgramUiKit.KolitiTipBannerCell(mContext, resourceProvider);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
+                    break;
             }
             return new RecyclerListView.Holder(view);
         }
@@ -3225,6 +3270,25 @@ public class ColgramSettingsActivity extends BaseFragment {
                     card.refreshTelemetry();
                     break;
                 }
+                case 8: {
+                    ColgramUiKit.KolitiTipBannerCell tipCell = (ColgramUiKit.KolitiTipBannerCell) holder.itemView;
+                    final String gId = (category == CATEGORY_ABOUT)
+                            ? ColgramGuideSheet.GUIDE_UPDATES
+                            : getCategoryGuideId();
+                    tipCell.bind(
+                            "Подсказка Колити-учителя",
+                            getCategoryKolitiTip(),
+                            gId != null ? "Показать" : "Гайды",
+                            category == CATEGORY_NETWORK ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_VIOLET,
+                            () -> {
+                                if (gId != null) {
+                                    ColgramGuideSheet.showGuide(ColgramSettingsActivity.this, gId);
+                                } else {
+                                    ColgramGuideSheet.showAllGuidesHub(getParentActivity(), ColgramSettingsActivity.this);
+                                }
+                            });
+                    break;
+                }
                 case 5: {
                     ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
                     org.colgram.core.ColgramSecurityDefender.AuditReport dr =
@@ -3250,6 +3314,13 @@ public class ColgramSettingsActivity extends BaseFragment {
                             ColgramConfig.isDohEnabled() ? "DoH активен" : "Обычный DNS",
                             ColgramConfig.isAlwaysBackgroundEnabled() ? "Фон 24/7" : "Экономный фон",
                             ColgramBuildFlags.KOLITI_ENABLED ? "Koliti ИИ" : "Стандарт");
+                    boolean bypassLive = "WARP".equals(unifiedStatus)
+                            || "АКТИВЕН".equals(unifiedStatus)
+                            || "ВСЕ ПРИЛОЖЕНИЯ".equals(unifiedStatus)
+                            || "VPN".equals(unifiedStatus)
+                            || "ПРОКСИ".equals(unifiedStatus);
+                    hero.setLivePulse(bypassLive, bypassLive ? ColgramMenuChrome.COLOR_EMERALD : accent);
+                    ColgramMenuChrome.Motion.playHeroEntrance(hero);
                     break;
                 }
                 case 0: {
@@ -3980,7 +4051,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ColgramUiKit.LiveTelemetryCardView.class}, null, null, () -> {
+                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ColgramUiKit.LiveTelemetryCardView.class, ColgramUiKit.KolitiTipBannerCell.class}, null, null, () -> {
             ColgramMenuChrome.styleActionBar(actionBar);
             if (fragmentView != null) {
                 fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
@@ -3993,6 +4064,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
                     } else if (ch instanceof ColgramUiKit.LiveTelemetryCardView) {
                         ((ColgramUiKit.LiveTelemetryCardView) ch).bindTheme();
+                    } else if (ch instanceof ColgramUiKit.KolitiTipBannerCell) {
+                        ((ColgramUiKit.KolitiTipBannerCell) ch).updateTheme();
                     }
                 }
             }

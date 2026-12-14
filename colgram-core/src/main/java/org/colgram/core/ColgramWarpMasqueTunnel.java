@@ -48,14 +48,18 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -171,6 +175,8 @@ private static volatile String udpRelay;
         serviceContext = null;
         lastTrace = Collections.emptyMap();
         localBridgeTestStarter = null;
+        localBridgeRecycleHookForTest = null;
+        testLocalBridgeHealthyOverride = null;
         localBridgeLastFailAtMs = 0L;
         stopLocalSocksBridge();
     }
@@ -985,6 +991,8 @@ private static volatile String udpRelay;
     private static final AtomicBoolean localBridgeStarting = new AtomicBoolean(false);
     private static volatile LocalMasqueH2Bridge activeLocalBridge;
     private static volatile int testLocalBridgePortOverride = 0;
+    private static volatile Boolean testLocalBridgeHealthyOverride = null;
+    private static volatile java.util.function.Consumer<String> localBridgeRecycleHookForTest;
     private static volatile long localBridgeLastFailAtMs = 0L;
     private static volatile LocalBridgeStarter localBridgeTestStarter;
     private static volatile MasqueIdentity cachedLocalIdentity;
@@ -1002,6 +1010,14 @@ private static volatile String udpRelay;
         testLocalBridgePortOverride = Math.max(0, port);
     }
 
+    static void setLocalBridgeHealthyForTest(Boolean healthy) {
+        testLocalBridgeHealthyOverride = healthy;
+    }
+
+    static void setLocalBridgeRecycleHookForTest(java.util.function.Consumer<String> hook) {
+        localBridgeRecycleHookForTest = hook;
+    }
+
     public static int activeLocalSocksPort() {
         int override = testLocalBridgePortOverride;
         if (override > 0) return override;
@@ -1013,12 +1029,49 @@ private static volatile String udpRelay;
         return activeLocalSocksPort() > 0;
     }
 
+    /**
+     * True when the local WARP MASQUE H2 SOCKS5 bridge is bound, its H2 carrier is not wedged
+     * (&gt; 8s TX/PING stall), and consecutive carrier handshake failures are below the health limit.
+     */
+    public static boolean isLocalSocksBridgeHealthy() {
+        Boolean healthOverride = testLocalBridgeHealthyOverride;
+        if (healthOverride != null) return healthOverride;
+        if (testLocalBridgePortOverride > 0) return true;
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        return bridge != null && bridge.isHealthy();
+    }
+
+    /**
+     * Force-closes any wedged/stale H2 carrier inside the local WARP MASQUE SOCKS5 bridge and
+     * proactively brings up a fresh H2 carrier across {@code H2_EDGE_IPS}.
+     */
+    public static void recycleLocalBridgeCarrier(String reason) {
+        String why = (reason != null && !reason.isEmpty()) ? reason : "unspecified";
+        try {
+            ColgramTelegramWsBridge.drainL3HotPool();
+        } catch (Throwable ignored) {}
+        java.util.function.Consumer<String> hook = localBridgeRecycleHookForTest;
+        if (hook != null) {
+            try { hook.accept(why); } catch (Throwable ignored) {}
+        }
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        if (bridge != null && bridge.isAlive()) {
+            bridge.recycleCarrier(why);
+        } else {
+            localBridgeLastFailAtMs = 0L;
+        }
+    }
+
     public static boolean isLocalSocksBridgeStarting() {
         return localBridgeStarting.get();
     }
 
     public static void stopLocalSocksBridge() {
         testLocalBridgePortOverride = 0;
+        testLocalBridgeHealthyOverride = null;
+        try {
+            ColgramTelegramWsBridge.drainL3HotPool();
+        } catch (Throwable ignored) {}
         LocalMasqueH2Bridge old;
         synchronized (LOCAL_BRIDGE_LOCK) {
             old = activeLocalBridge;
@@ -1624,7 +1677,19 @@ private static volatile String udpRelay;
         private static final byte[] H2_PREFACE =
                 "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
         private static final int MAX_TCP_SEG_PAYLOAD = 1100;
-        private static final int RX_BUF_CAPACITY = 262_144;
+        static final int RX_BUF_CAPACITY = 262_144;
+        static final int MAX_BRIDGE_WORKERS = 64;
+        static final int SERVER_SOCKET_BACKLOG = 128;
+        static final int H2_INITIAL_WINDOW_BYTES = 4_194_304;
+        static final int H2_DEFAULT_WINDOW_BYTES = 65_535;
+        static final int H2_INITIAL_CONN_WINDOW_INCREMENT = H2_INITIAL_WINDOW_BYTES - H2_DEFAULT_WINDOW_BYTES;
+        static final int H2_RX_WINDOW_CREDIT_BATCH = 262_144;
+        static final long H2_WRITE_STALL_TIMEOUT_MS = 6_000L;
+        static final long H2_PING_INTERVAL_MS = 15_000L;
+        static final long H2_PING_ACK_TIMEOUT_MS = 6_000L;
+        static final long H2_CARRIER_WEDGED_HEALTH_MS = 8_000L;
+        static final int H2_MAX_HEALTHY_FAIL_STREAK = 4;
+        static final int H2_TX_QUEUE_CAPACITY = 512;
         private static final long PROCESS_ORIGIN_MS = System.nanoTime() / 1_000_000L;
 
         private final MasqueIdentity identity;
@@ -1633,6 +1698,8 @@ private static volatile String udpRelay;
         private volatile ServerSocket server;
         private volatile int boundPort;
         private volatile boolean closed;
+        private final AtomicInteger consecutiveCarrierFailStreak = new AtomicInteger(0);
+        private final AtomicBoolean proactiveReconnectInFlight = new AtomicBoolean(false);
         private final AtomicInteger nextEphemeralPort =
                 new AtomicInteger(49152 + (new SecureRandom().nextInt(16000)));
         private final ConcurrentHashMap<Long, MasqueTcpFlow> tcpFlows = new ConcurrentHashMap<>();
@@ -1649,16 +1716,28 @@ private static volatile String udpRelay;
                 this.expiresAtMs = expiresAtMs;
             }
         }
-        private final ExecutorService workers = Executors.newCachedThreadPool(r -> {
-            Thread t = new Thread(r, "colgram-masque-h2-sock");
-            t.setDaemon(true);
-            return t;
-        });
+        private final ThreadPoolExecutor workers = createBoundedWorkers();
         private final ScheduledExecutorService rtoTimer = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "colgram-masque-h2-rto");
             t.setDaemon(true);
             return t;
         });
+
+        private static ThreadPoolExecutor createBoundedWorkers() {
+            ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                    MAX_BRIDGE_WORKERS,
+                    MAX_BRIDGE_WORKERS,
+                    30L,
+                    TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(MAX_BRIDGE_WORKERS),
+                    r -> {
+                        Thread t = new Thread(r, "colgram-masque-h2-sock");
+                        t.setDaemon(true);
+                        return t;
+                    });
+            exec.allowCoreThreadTimeOut(true);
+            return exec;
+        }
 
         LocalMasqueH2Bridge(MasqueIdentity identity) {
             this.identity = identity;
@@ -1666,19 +1745,66 @@ private static volatile String udpRelay;
 
         int localPort() { return boundPort; }
 
+        int maxWorkerThreadsForTest() { return workers.getMaximumPoolSize(); }
+
         boolean isAlive() {
             ServerSocket ss = server;
             return !closed && ss != null && !ss.isClosed() && boundPort > 0;
+        }
+
+        boolean isHealthy() {
+            return isHealthyAt(nowMs());
+        }
+
+        boolean isHealthyAt(long now) {
+            if (!isAlive()) return false;
+            if (consecutiveCarrierFailStreak.get() >= H2_MAX_HEALTHY_FAIL_STREAK) return false;
+            H2Carrier c = carrier;
+            if (c != null && c.isWedgedAt(now)) return false;
+            return true;
+        }
+
+        void setCarrierForTest(H2Carrier c) {
+            this.carrier = c;
+        }
+
+        void setConsecutiveCarrierFailStreakForTest(int streak) {
+            this.consecutiveCarrierFailStreak.set(Math.max(0, streak));
+        }
+
+        void setBoundForTest(ServerSocket ss) {
+            this.server = ss;
+            this.boundPort = (ss != null && !ss.isClosed()) ? ss.getLocalPort() : 0;
+        }
+
+        void recycleCarrier(String reason) {
+            if (closed) return;
+            safeLogW("LocalMasqueH2Bridge recycleCarrier reason=" + reason);
+            H2Carrier dead;
+            synchronized (carrierLock) {
+                dead = carrier;
+                carrier = null;
+            }
+            if (dead != null) {
+                dead.forceCloseOnStall("recycle:" + reason);
+                for (MasqueTcpFlow flow : tcpFlows.values()) {
+                    if (flow.carrier == dead) {
+                        flow.forceClose();
+                    }
+                }
+            }
+            consecutiveCarrierFailStreak.set(0);
+            scheduleProactiveCarrierReconnect("recycle:" + reason);
         }
 
         void start(long timeoutMs) throws Exception {
             ensureCarrier(timeoutMs);
             ServerSocket ss = new ServerSocket();
             ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32);
+            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), SERVER_SOCKET_BACKLOG);
             server = ss;
             boundPort = ss.getLocalPort();
-            rtoTimer.scheduleWithFixedDelay(this::tickRetransmissions, 250L, 250L, TimeUnit.MILLISECONDS);
+            rtoTimer.scheduleWithFixedDelay(this::tickTimers, 250L, 250L, TimeUnit.MILLISECONDS);
             Thread acceptThread = new Thread(this::acceptLoop, "colgram-masque-h2-accept");
             acceptThread.setDaemon(true);
             acceptThread.start();
@@ -1722,25 +1848,60 @@ private static volatile String udpRelay;
                     try {
                         H2Carrier next = H2Carrier.open(this, identity, ip, 443, perEdge);
                         carrier = next;
+                        consecutiveCarrierFailStreak.set(0);
                         return next;
                     } catch (Exception e) {
                         lastErr = e;
                     }
                 }
+                consecutiveCarrierFailStreak.incrementAndGet();
                 throw lastErr != null ? lastErr : new IOException("all MASQUE H2 edges failed");
             }
         }
 
+        private void scheduleProactiveCarrierReconnect(final String reason) {
+            if (closed || identity == null) return;
+            if (!proactiveReconnectInFlight.compareAndSet(false, true)) return;
+            Thread t = new Thread(() -> {
+                try {
+                    if (closed) return;
+                    int streak = consecutiveCarrierFailStreak.get();
+                    if (streak > 0) {
+                        long delay = Math.min(3_000L, 250L << Math.min(4, streak));
+                        try { Thread.sleep(delay); } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (closed) return;
+                    ensureCarrier(5_000L);
+                    safeLogI("LocalMasqueH2Bridge carrier reconnected proactively (" + reason + ")");
+                } catch (Throwable err) {
+                    safeLogW("LocalMasqueH2Bridge proactive carrier reconnect failed (" + reason + "): "
+                            + err.getMessage());
+                } finally {
+                    proactiveReconnectInFlight.set(false);
+                }
+            }, "colgram-masque-h2-reconn");
+            t.setDaemon(true);
+            t.start();
+        }
+
         private void onCarrierClosed(H2Carrier dead) {
+            boolean detached = false;
             synchronized (carrierLock) {
                 if (carrier == dead) {
                     carrier = null;
+                    detached = true;
                 }
             }
             for (MasqueTcpFlow flow : tcpFlows.values()) {
                 if (flow.carrier == dead) {
                     flow.forceClose();
                 }
+            }
+            if (detached && !closed) {
+                scheduleProactiveCarrierReconnect("carrier-closed");
             }
         }
 
@@ -2046,11 +2207,17 @@ private static volatile String udpRelay;
             }
         }
 
-        private void tickRetransmissions() {
-            if (closed || tcpFlows.isEmpty()) return;
-            long now = System.nanoTime() / 1_000_000L;
-            for (MasqueTcpFlow f : tcpFlows.values()) {
-                f.checkRetransmit(now);
+        private void tickTimers() {
+            if (closed) return;
+            long now = nowMs();
+            H2Carrier c = carrier;
+            if (c != null) {
+                c.checkWatchdogAt(now);
+            }
+            if (!tcpFlows.isEmpty()) {
+                for (MasqueTcpFlow f : tcpFlows.values()) {
+                    f.checkRetransmit(now);
+                }
             }
         }
 
@@ -2081,15 +2248,69 @@ private static volatile String udpRelay;
             }
         }
 
+        static byte[] buildClientPrefaceAndInitialFrames() {
+            ByteArrayOutputStream settings = new ByteArrayOutputStream(30);
+            putH2Setting(settings, 0x2, 0);                        // ENABLE_PUSH=0
+            putH2Setting(settings, 0x4, H2_INITIAL_WINDOW_BYTES);  // INITIAL_WINDOW_SIZE=4MB
+            putH2Setting(settings, 0x5, 16_384);                   // MAX_FRAME_SIZE=16KB
+            putH2Setting(settings, 0x6, 10_485_760);               // MAX_HEADER_LIST_SIZE
+            putH2Setting(settings, 0x8, 1);                        // ENABLE_CONNECT_PROTOCOL=1
+            ByteArrayOutputStream out = new ByteArrayOutputStream(96);
+            try {
+                out.write(H2_PREFACE);
+                writeH2FrameTo(out, 0x4, 0, 0, settings.toByteArray());
+                // RFC 7540 §6.9.2: SETTINGS_INITIAL_WINDOW_SIZE only updates stream windows;
+                // send connection-level WINDOW_UPDATE(stream=0) so Cloudflare gets a full 4MB tunnel window!
+                byte[] connInc = encodeWindowIncrement(H2_INITIAL_CONN_WINDOW_INCREMENT);
+                writeH2FrameTo(out, 0x8, 0, 0, connInc);
+            } catch (IOException ignored) {}
+            return out.toByteArray();
+        }
+
+        private static byte[] encodeWindowIncrement(int delta) {
+            int clamped = delta & 0x7fffffff;
+            return new byte[]{
+                    (byte) (clamped >>> 24), (byte) (clamped >>> 16), (byte) (clamped >>> 8), (byte) clamped
+            };
+        }
+
         static final class H2Carrier {
+            private static final byte[] PING_PAYLOAD = "cgmping!".getBytes(StandardCharsets.US_ASCII);
+
+            private static final class TxItem {
+                final byte[] wireFrame;
+                final int dataPayloadLen;
+                final boolean control;
+
+                TxItem(byte[] wireFrame, int dataPayloadLen, boolean control) {
+                    this.wireFrame = wireFrame;
+                    this.dataPayloadLen = dataPayloadLen;
+                    this.control = control;
+                }
+            }
+
             private final LocalMasqueH2Bridge owner;
             private final Socket rawSock;
             private final SSLSocket sslSock;
             private final DataInputStream in;
             private final OutputStream out;
-            private final Object writeLock = new Object();
+            private final ArrayBlockingQueue<TxItem> txQueue = new ArrayBlockingQueue<>(H2_TX_QUEUE_CAPACITY);
+            private final ConcurrentLinkedQueue<TxItem> ctrlQueue = new ConcurrentLinkedQueue<>();
+            private final Object txWakeLock = new Object();
             private volatile boolean open = true;
+            private volatile boolean asyncTxActive = false;
+            private volatile long writeInFlightSinceMs = 0L;
+            private volatile long lastRxFrameAtMs;
+            private volatile long pingSentAtMs = 0L;
+            private volatile long peerInitialStreamWindow = H2_DEFAULT_WINDOW_BYTES;
+            private volatile long peerConnSendWindow = H2_DEFAULT_WINDOW_BYTES;
+            private volatile long peerStreamSendWindow = H2_DEFAULT_WINDOW_BYTES;
+            private volatile int peerMaxFrameSize = 16_384;
+            private int pendingRxWindowCredit = 0;
+            private boolean seenFramedCapsule = false;
             private byte[] capsuleBuf = new byte[0];
+            private Thread txThread;
+            private java.util.function.Consumer<byte[]> testPacketSink;
 
             private H2Carrier(LocalMasqueH2Bridge owner, Socket rawSock, SSLSocket sslSock,
                               DataInputStream in, OutputStream out) {
@@ -2098,9 +2319,68 @@ private static volatile String udpRelay;
                 this.sslSock = sslSock;
                 this.in = in;
                 this.out = out;
+                this.lastRxFrameAtMs = nowMs();
             }
 
-            boolean isOpen() { return open && !sslSock.isClosed(); }
+            static H2Carrier createForTest(LocalMasqueH2Bridge owner, Socket rawSock,
+                                           InputStream in, OutputStream out,
+                                           java.util.function.Consumer<byte[]> packetSink,
+                                           boolean startIoThreads) {
+                DataInputStream dis = new DataInputStream(in);
+                H2Carrier c = new H2Carrier(owner, rawSock, null, dis, out);
+                c.testPacketSink = packetSink;
+                if (startIoThreads) {
+                    c.startAsyncIoThreads();
+                } else {
+                    c.asyncTxActive = true;
+                }
+                return c;
+            }
+
+            boolean isOpen() {
+                if (!open) return false;
+                if (sslSock != null && sslSock.isClosed()) return false;
+                if (rawSock != null && rawSock.isClosed()) return false;
+                return true;
+            }
+
+            long writeInFlightSinceMs() { return writeInFlightSinceMs; }
+
+            long pingSentAtMs() { return pingSentAtMs; }
+
+            long peerConnSendWindow() { return peerConnSendWindow; }
+
+            long peerStreamSendWindow() { return peerStreamSendWindow; }
+
+            int peerMaxFrameSize() { return peerMaxFrameSize; }
+
+            int pendingRxWindowCredit() { return pendingRxWindowCredit; }
+
+            int queuedTxCount() { return txQueue.size() + ctrlQueue.size(); }
+
+            boolean isWedgedAt(long now) {
+                if (!open) return true;
+                long wStart = writeInFlightSinceMs;
+                if (wStart > 0L && now >= wStart && (now - wStart) > H2_CARRIER_WEDGED_HEALTH_MS) {
+                    return true;
+                }
+                long pStart = pingSentAtMs;
+                if (pStart > 0L && now >= pStart && (now - pStart) > H2_CARRIER_WEDGED_HEALTH_MS) {
+                    return true;
+                }
+                return false;
+            }
+
+            void startAsyncIoThreads() {
+                asyncTxActive = true;
+                Thread writer = new Thread(this::txLoop, "colgram-masque-h2-tx");
+                writer.setDaemon(true);
+                txThread = writer;
+                writer.start();
+                Thread reader = new Thread(this::readLoop, "colgram-masque-h2-rx");
+                reader.setDaemon(true);
+                reader.start();
+            }
 
             static H2Carrier open(LocalMasqueH2Bridge owner, MasqueIdentity id,
                                   String edgeIp, int port, int timeoutMs) throws Exception {
@@ -2145,6 +2425,11 @@ private static volatile String udpRelay;
                     } catch (Throwable ignored) {}
                     protectIfSystemDpi(raw);
                     raw.connect(new InetSocketAddress(edgeIp, port), timeoutMs);
+                    // CG39 RC2: Apply kernel TCP_USER_TIMEOUT (8s) + TCP keepalive (15/5/3) on the
+                    // raw H2 carrier socket so silent LTE NAT/tower blackholes die in <=8s instead of 15 min!
+                    try {
+                        ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, 8_000);
+                    } catch (Throwable ignored) {}
                     raw.setSoTimeout(timeoutMs);
                     Socket split = new HelloRecordSplitSocket(raw, EDGE_SNI);
                     ssl = (SSLSocket) sslCtx.getSocketFactory().createSocket(split, EDGE_SNI, port, true);
@@ -2156,25 +2441,17 @@ private static volatile String udpRelay;
                     DataInputStream dis = new DataInputStream(new BufferedInputStream(ssl.getInputStream(), 65_536));
                     OutputStream os = ssl.getOutputStream();
 
-                    // Send HTTP/2 preface + client SETTINGS
-                    ByteArrayOutputStream settings = new ByteArrayOutputStream(30);
-                    putH2Setting(settings, 0x2, 0);          // ENABLE_PUSH=0
-                    putH2Setting(settings, 0x4, 4_194_304);  // INITIAL_WINDOW_SIZE=4MB
-                    putH2Setting(settings, 0x5, 16_384);     // MAX_FRAME_SIZE=16KB
-                    putH2Setting(settings, 0x6, 10_485_760); // MAX_HEADER_LIST_SIZE
-                    putH2Setting(settings, 0x8, 1);          // ENABLE_CONNECT_PROTOCOL=1
-                    ByteArrayOutputStream prefaceAndSettings = new ByteArrayOutputStream(64);
-                    prefaceAndSettings.write(H2_PREFACE);
-                    writeH2FrameTo(prefaceAndSettings, 0x4, 0, 0, settings.toByteArray());
-                    os.write(prefaceAndSettings.toByteArray());
+                    // Send HTTP/2 preface + client SETTINGS + initial 4MB connection WINDOW_UPDATE(stream=0)
+                    os.write(buildClientPrefaceAndInitialFrames());
                     os.flush();
 
                     H2Carrier carrier = new H2Carrier(owner, raw, ssl, dis, os);
                     carrier.awaitSettingsAndConnect(timeoutMs);
-                    ssl.setSoTimeout(18_000);
-                    Thread reader = new Thread(carrier::readLoop, "colgram-masque-h2-rx");
-                    reader.setDaemon(true);
-                    reader.start();
+                    // CG39 RC2: Clean blocking reads (setSoTimeout(0)) avoid mid-frame SocketTimeoutException
+                    // desync; liveness is enforced by the 15s H2 PING / 6s ACK + 6s TX-write stall watchdog.
+                    ssl.setSoTimeout(0);
+                    try { raw.setSoTimeout(0); } catch (Throwable ignored) {}
+                    carrier.startAsyncIoThreads();
                     ok = true;
                     return carrier;
                 } finally {
@@ -2193,13 +2470,16 @@ private static volatile String udpRelay;
                     H2Frame f = readFrame();
                     if (f.type == 0x4) { // SETTINGS
                         if ((f.flags & 0x1) == 0) {
-                            sendFrame(0x4, 0x1, 0, new byte[0]);
+                            applyPeerSettings(f.payload);
+                            writeFrameSync(0x4, 0x1, 0, new byte[0]);
                         }
                         gotSettings = true;
+                    } else if (f.type == 0x8) {
+                        handleInboundWindowUpdate(f);
                     } else if (f.type == 0x7) {
                         throw new IOException("H2 GOAWAY before SETTINGS");
                     } else if (f.type == 0x6 && (f.flags & 0x1) == 0) {
-                        sendFrame(0x6, 0x1, 0, f.payload);
+                        writeFrameSync(0x6, 0x1, 0, f.payload);
                     }
                 }
                 // Send extended CONNECT on stream 1 (END_HEADERS=0x4, NO END_STREAM)
@@ -2209,7 +2489,7 @@ private static volatile String udpRelay;
                 writeHpackLiteral(hdrs, "cf-connect-proto", "cf-connect-ip");
                 writeHpackLiteral(hdrs, "pq-enabled", "false");
                 writeHpackLiteral(hdrs, "accept-encoding", "gzip");
-                sendFrame(0x1, 0x4, 1, hdrs.toByteArray());
+                writeFrameSync(0x1, 0x4, 1, hdrs.toByteArray());
 
                 while (true) {
                     if (System.nanoTime() > deadline) throw new IOException("H2 CONNECT response timeout");
@@ -2219,17 +2499,67 @@ private static volatile String udpRelay;
                         if (status != 200) {
                             throw new IOException("MASQUE H2 CONNECT status=" + status);
                         }
+                        lastRxFrameAtMs = nowMs();
                         return;
                     } else if (f.type == 0x3 && f.streamId == 1) {
                         throw new IOException("MASQUE H2 RST_STREAM on CONNECT");
                     } else if (f.type == 0x7) {
                         throw new IOException("MASQUE H2 GOAWAY on CONNECT");
                     } else if (f.type == 0x4 && (f.flags & 0x1) == 0) {
-                        sendFrame(0x4, 0x1, 0, new byte[0]);
+                        applyPeerSettings(f.payload);
+                        writeFrameSync(0x4, 0x1, 0, new byte[0]);
+                    } else if (f.type == 0x8) {
+                        handleInboundWindowUpdate(f);
                     } else if (f.type == 0x6 && (f.flags & 0x1) == 0) {
-                        sendFrame(0x6, 0x1, 0, f.payload);
+                        writeFrameSync(0x6, 0x1, 0, f.payload);
                     }
                 }
+            }
+
+            void applyPeerSettings(byte[] payload) {
+                if (payload == null || payload.length < 6) return;
+                synchronized (txWakeLock) {
+                    for (int i = 0; i + 6 <= payload.length; i += 6) {
+                        int id = ((payload[i] & 0xff) << 8) | (payload[i + 1] & 0xff);
+                        long val = ((long) (payload[i + 2] & 0xff) << 24)
+                                | ((long) (payload[i + 3] & 0xff) << 16)
+                                | ((long) (payload[i + 4] & 0xff) << 8)
+                                | (payload[i + 5] & 0xffL);
+                        if (id == 0x4) { // SETTINGS_INITIAL_WINDOW_SIZE
+                            if (val <= 0x7fffffffL) {
+                                long delta = val - peerInitialStreamWindow;
+                                peerInitialStreamWindow = val;
+                                peerStreamSendWindow = Math.min(0x7fffffffL, peerStreamSendWindow + delta);
+                                txWakeLock.notifyAll();
+                            }
+                        } else if (id == 0x5) { // SETTINGS_MAX_FRAME_SIZE
+                            if (val >= 16_384L && val <= 16_777_215L) {
+                                peerMaxFrameSize = (int) val;
+                            }
+                        }
+                    }
+                }
+            }
+
+            void applyPeerWindowUpdate(int streamId, int inc) {
+                if (inc <= 0) return;
+                synchronized (txWakeLock) {
+                    if (streamId == 0) {
+                        peerConnSendWindow = Math.min(0x7fffffffL, peerConnSendWindow + inc);
+                    } else if (streamId == 1) {
+                        peerStreamSendWindow = Math.min(0x7fffffffL, peerStreamSendWindow + inc);
+                    }
+                    txWakeLock.notifyAll();
+                }
+            }
+
+            private void handleInboundWindowUpdate(H2Frame f) {
+                if (f.payload == null || f.payload.length < 4) return;
+                int inc = ((f.payload[0] & 0x7f) << 24)
+                        | ((f.payload[1] & 0xff) << 16)
+                        | ((f.payload[2] & 0xff) << 8)
+                        | (f.payload[3] & 0xff);
+                applyPeerWindowUpdate(f.streamId, inc);
             }
 
             void sendIpPacket(byte[] ipv4) throws IOException {
@@ -2238,31 +2568,159 @@ private static volatile String udpRelay;
                 appendQuicVarint(cap, 0L);
                 appendQuicVarint(cap, ipv4.length);
                 cap.write(ipv4);
-                sendFrame(0x0, 0x0, 1, cap.toByteArray());
-            }
-
-            private void sendFrame(int type, int flags, int streamId, byte[] payload) throws IOException {
-                synchronized (writeLock) {
-                    if (!open) throw new IOException("carrier closed");
-                    ByteArrayOutputStream frame = new ByteArrayOutputStream(9 + payload.length);
-                    writeH2FrameTo(frame, type, flags, streamId, payload);
-                    out.write(frame.toByteArray());
-                    out.flush();
+                byte[] capBytes = cap.toByteArray();
+                byte[] wire = encodeSingleH2Frame(0x0, 0x0, 1, capBytes);
+                if (!asyncTxActive) {
+                    writeRawSync(wire);
+                    return;
+                }
+                TxItem item = new TxItem(wire, capBytes.length, false);
+                if (!txQueue.offer(item)) {
+                    // Never block RX thread (readLoop -> onInboundSegment -> ACK); TCP retransmits cleanly.
+                    return;
+                }
+                synchronized (txWakeLock) {
+                    txWakeLock.notifyAll();
                 }
             }
 
-            private void sendWindowCredit(int delta) throws IOException {
-                if (delta <= 0) return;
-                byte[] inc = new byte[]{
-                        (byte) (delta >>> 24), (byte) (delta >>> 16), (byte) (delta >>> 8), (byte) delta
-                };
-                synchronized (writeLock) {
-                    if (!open) return;
-                    ByteArrayOutputStream both = new ByteArrayOutputStream(26);
-                    writeH2FrameTo(both, 0x8, 0, 0, inc);
-                    writeH2FrameTo(both, 0x8, 0, 1, inc);
-                    out.write(both.toByteArray());
-                    out.flush();
+            private void enqueueControlFrame(int type, int flags, int streamId, byte[] payload) {
+                if (!open) return;
+                byte[] wire = encodeSingleH2Frame(type, flags, streamId, payload);
+                ctrlQueue.offer(new TxItem(wire, 0, true));
+                synchronized (txWakeLock) {
+                    txWakeLock.notifyAll();
+                }
+            }
+
+            private void enqueueWindowCredit(int delta) {
+                if (!open || delta <= 0) return;
+                byte[] inc = encodeWindowIncrement(delta);
+                ByteArrayOutputStream both = new ByteArrayOutputStream(26);
+                writeH2FrameTo(both, 0x8, 0, 0, inc);
+                writeH2FrameTo(both, 0x8, 0, 1, inc);
+                ctrlQueue.offer(new TxItem(both.toByteArray(), 0, true));
+                synchronized (txWakeLock) {
+                    txWakeLock.notifyAll();
+                }
+            }
+
+            private static byte[] encodeSingleH2Frame(int type, int flags, int streamId, byte[] payload) {
+                ByteArrayOutputStream frame = new ByteArrayOutputStream(9 + payload.length);
+                writeH2FrameTo(frame, type, flags, streamId, payload);
+                return frame.toByteArray();
+            }
+
+            private void writeFrameSync(int type, int flags, int streamId, byte[] payload) throws IOException {
+                writeRawSync(encodeSingleH2Frame(type, flags, streamId, payload));
+            }
+
+            private void writeRawSync(byte[] bytes) throws IOException {
+                if (!open) throw new IOException("carrier closed");
+                out.write(bytes);
+                out.flush();
+            }
+
+            private void txLoop() {
+                try {
+                    ByteArrayOutputStream batch = new ByteArrayOutputStream(16_384);
+                    while (open) {
+                        batch.reset();
+                        TxItem next = pollNextWritableItemLocked();
+                        if (next == null) {
+                            synchronized (txWakeLock) {
+                                if (!open) break;
+                                if (ctrlQueue.isEmpty() && (!hasWritableDataLocked())) {
+                                    try {
+                                        txWakeLock.wait(250L);
+                                    } catch (InterruptedException ie) {
+                                        Thread.currentThread().interrupt();
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        batch.write(next.wireFrame);
+                        int frames = 1;
+                        while (open && frames < 16 && batch.size() < 32_768) {
+                            TxItem more = pollNextWritableItemLocked();
+                            if (more == null) break;
+                            batch.write(more.wireFrame);
+                            frames++;
+                        }
+                        byte[] toSend = batch.toByteArray();
+                        writeInFlightSinceMs = nowMs();
+                        try {
+                            out.write(toSend);
+                            out.flush();
+                        } finally {
+                            writeInFlightSinceMs = 0L;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    writeInFlightSinceMs = 0L;
+                    close();
+                    if (owner != null) owner.onCarrierClosed(this);
+                }
+            }
+
+            private boolean hasWritableDataLocked() {
+                TxItem peek = txQueue.peek();
+                if (peek == null) return false;
+                return peerConnSendWindow >= peek.dataPayloadLen
+                        && peerStreamSendWindow >= peek.dataPayloadLen;
+            }
+
+            private TxItem pollNextWritableItemLocked() {
+                TxItem ctrl = ctrlQueue.poll();
+                if (ctrl != null) return ctrl;
+                synchronized (txWakeLock) {
+                    TxItem peek = txQueue.peek();
+                    if (peek == null) return null;
+                    if (peerConnSendWindow < peek.dataPayloadLen
+                            || peerStreamSendWindow < peek.dataPayloadLen) {
+                        return null;
+                    }
+                    TxItem taken = txQueue.poll();
+                    if (taken != null && taken.dataPayloadLen > 0) {
+                        peerConnSendWindow -= taken.dataPayloadLen;
+                        peerStreamSendWindow -= taken.dataPayloadLen;
+                    }
+                    return taken;
+                }
+            }
+
+            boolean checkWatchdogAt(long now) {
+                if (!open) return false;
+                long wStart = writeInFlightSinceMs;
+                if (wStart > 0L && now >= wStart && (now - wStart) > H2_WRITE_STALL_TIMEOUT_MS) {
+                    forceCloseOnStall("tx-write-stall-" + (now - wStart) + "ms");
+                    return true;
+                }
+                long pStart = pingSentAtMs;
+                if (pStart > 0L) {
+                    if (now >= pStart && (now - pStart) > H2_PING_ACK_TIMEOUT_MS) {
+                        forceCloseOnStall("h2-ping-ack-timeout-" + (now - pStart) + "ms");
+                        return true;
+                    }
+                    return false;
+                }
+                long lastRx = lastRxFrameAtMs;
+                if (now >= lastRx && (now - lastRx) >= H2_PING_INTERVAL_MS) {
+                    pingSentAtMs = now;
+                    enqueueControlFrame(0x6, 0x0, 0, PING_PAYLOAD);
+                }
+                return false;
+            }
+
+            void forceCloseOnStall(String reason) {
+                if (!open) return;
+                safeLogW("H2Carrier force-closing stalled carrier: " + reason);
+                close();
+                if (owner != null) {
+                    owner.onCarrierClosed(this);
                 }
             }
 
@@ -2280,30 +2738,20 @@ private static volatile String udpRelay;
             }
 
             private void readLoop() {
-                boolean awaitingPing = false;
                 try {
                     while (open) {
-                        H2Frame f;
-                        try {
-                            f = readFrame();
-                        } catch (SocketTimeoutException timeout) {
-                            if (!awaitingPing) {
-                                awaitingPing = true;
-                                sslSock.setSoTimeout(10_000);
-                                sendFrame(0x6, 0x0, 0, "cgmping!".getBytes(StandardCharsets.US_ASCII));
-                                continue;
-                            }
-                            throw timeout;
-                        }
-                        if (awaitingPing) {
-                            awaitingPing = false;
-                            sslSock.setSoTimeout(18_000);
-                        }
+                        H2Frame f = readFrame();
+                        lastRxFrameAtMs = nowMs();
                         switch (f.type) {
                             case 0x0: // DATA
                                 if (f.streamId != 1) break;
                                 if (f.payload.length > 0) {
-                                    sendWindowCredit(f.payload.length);
+                                    pendingRxWindowCredit += f.payload.length;
+                                    if (pendingRxWindowCredit >= H2_RX_WINDOW_CREDIT_BATCH) {
+                                        int credit = pendingRxWindowCredit;
+                                        pendingRxWindowCredit = 0;
+                                        enqueueWindowCredit(credit);
+                                    }
                                     appendCapsuleBytes(f.payload);
                                     drainCapsules();
                                 }
@@ -2313,13 +2761,19 @@ private static volatile String udpRelay;
                                 break;
                             case 0x4: // SETTINGS
                                 if ((f.flags & 0x1) == 0) {
-                                    sendFrame(0x4, 0x1, 0, new byte[0]);
+                                    applyPeerSettings(f.payload);
+                                    enqueueControlFrame(0x4, 0x1, 0, new byte[0]);
                                 }
                                 break;
                             case 0x6: // PING
-                                if ((f.flags & 0x1) == 0 && f.payload.length == 8) {
-                                    sendFrame(0x6, 0x1, 0, f.payload);
+                                if ((f.flags & 0x1) != 0) {
+                                    pingSentAtMs = 0L;
+                                } else if (f.payload.length == 8) {
+                                    enqueueControlFrame(0x6, 0x1, 0, f.payload);
                                 }
+                                break;
+                            case 0x8: // WINDOW_UPDATE
+                                handleInboundWindowUpdate(f);
                                 break;
                             case 0x3: // RST_STREAM
                                 if (f.streamId == 1) return;
@@ -2333,8 +2787,13 @@ private static volatile String udpRelay;
                 } catch (Throwable ignored) {
                 } finally {
                     close();
-                    owner.onCarrierClosed(this);
+                    if (owner != null) owner.onCarrierClosed(this);
                 }
+            }
+
+            void feedCapsuleBytesForTest(byte[] chunk) {
+                appendCapsuleBytes(chunk);
+                drainCapsules();
             }
 
             private void appendCapsuleBytes(byte[] chunk) {
@@ -2348,19 +2807,51 @@ private static volatile String udpRelay;
                 }
             }
 
+            private void dispatchPacket(byte[] pkt) {
+                java.util.function.Consumer<byte[]> sink = testPacketSink;
+                if (sink != null) {
+                    sink.accept(pkt);
+                } else if (owner != null) {
+                    owner.dispatchInboundIp(pkt);
+                }
+            }
+
             private void drainCapsules() {
                 while (capsuleBuf.length >= 2) {
                     byte[] buf = capsuleBuf;
-                    if (((buf[0] >>> 4) & 0xf) == 4) {
-                        // Bare IPv4 packet
-                        if (buf.length < 20) return;
-                        int ihl = (buf[0] & 0x0f) * 4;
-                        if (ihl < 20 || ihl > 60 || buf.length < ihl) return;
+                    // CG39 RC2: ALWAYS parse RFC 9297/9484 capsule type 0x00 (DATAGRAM) FIRST,
+                    // BEFORE any bare-IPv4 heuristic, so 2-byte QUIC varints (0x40..0x7f) are
+                    // NEVER misparsed as bare IPv4 headers!
+                    if (buf[0] == 0x00) {
+                        long[] typeV = readQuicVarint(buf, 0);
+                        if (typeV == null || typeV[0] != 0L) return;
+                        int typeLen = (int) typeV[1];
+                        long[] lenV = readQuicVarint(buf, typeLen);
+                        if (lenV == null) return;
+                        int lenLen = (int) lenV[1];
+                        int hdrLen = typeLen + lenLen;
+                        long capLenL = lenV[0];
+                        if (capLenL < 0 || capLenL > 65_535L) {
+                            capsuleBuf = new byte[0];
+                            return;
+                        }
+                        int total = hdrLen + (int) capLenL;
+                        if (buf.length < total) return;
+                        seenFramedCapsule = true;
+                        byte[] pkt = Arrays.copyOfRange(buf, hdrLen, total);
+                        capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
+                        dispatchPacket(pkt);
+                        continue;
+                    }
+                    // Parse non-zero QUIC varint capsules (including 2-byte 0x40..0x7f types) cleanly,
+                    // only treating input as bare IPv4 if no framed capsule was ever seen AND the header
+                    // passes strict IPv4 IHL + protocol + header-checksum validation.
+                    if (!seenFramedCapsule && looksLikeBareIpv4Packet(buf)) {
                         int total = ((buf[2] & 0xff) << 8) | (buf[3] & 0xff);
-                        if (total < ihl || buf.length < total) return;
+                        if (buf.length < total) return;
                         byte[] pkt = Arrays.copyOf(buf, total);
                         capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
-                        owner.dispatchInboundIp(pkt);
+                        dispatchPacket(pkt);
                         continue;
                     }
                     long[] typeV = readQuicVarint(buf, 0);
@@ -2377,18 +2868,42 @@ private static volatile String udpRelay;
                     }
                     int total = hdrLen + (int) capLenL;
                     if (buf.length < total) return;
+                    seenFramedCapsule = true;
                     byte[] pkt = (typeV[0] == 0L) ? Arrays.copyOfRange(buf, hdrLen, total) : null;
                     capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
                     if (pkt != null) {
-                        owner.dispatchInboundIp(pkt);
+                        dispatchPacket(pkt);
                     }
                 }
             }
 
+            private static boolean looksLikeBareIpv4Packet(byte[] buf) {
+                if (buf == null || buf.length < 20) return false;
+                if (((buf[0] >>> 4) & 0xf) != 4) return false;
+                int ihl = (buf[0] & 0x0f) * 4;
+                if (ihl < 20 || ihl > 60 || buf.length < ihl) return false;
+                int total = ((buf[2] & 0xff) << 8) | (buf[3] & 0xff);
+                if (total < ihl) return false;
+                int proto = buf[9] & 0xff;
+                if (proto != 6 && proto != 17 && proto != 1) return false;
+                return ipChecksum(buf, 0, ihl) == 0;
+            }
+
             void close() {
                 open = false;
-                try { sslSock.close(); } catch (Throwable ignored) {}
-                try { rawSock.close(); } catch (Throwable ignored) {}
+                synchronized (txWakeLock) {
+                    txWakeLock.notifyAll();
+                }
+                Thread writer = txThread;
+                if (writer != null && writer != Thread.currentThread()) {
+                    writer.interrupt();
+                }
+                if (sslSock != null) {
+                    try { sslSock.close(); } catch (Throwable ignored) {}
+                }
+                if (rawSock != null) {
+                    try { rawSock.close(); } catch (Throwable ignored) {}
+                }
             }
         }
 
@@ -2436,7 +2951,10 @@ private static volatile String udpRelay;
             }
         }
 
-        private static final class MasqueTcpFlow {
+        static final class MasqueTcpFlow {
+            private static final int RX_WINDOW_LOW_WATER_FREE = RX_BUF_CAPACITY / 4;
+            private static final int RX_WINDOW_UPDATE_DELTA = 65_536;
+
             final LocalMasqueH2Bridge owner;
             final H2Carrier carrier;
             final byte[] srcIp;
@@ -2462,10 +2980,16 @@ private static volatile String udpRelay;
             private boolean finSent;
             private boolean hasFinSeq;
             private long finSeq;
-            private final ByteArrayOutputStream rxReady = new ByteArrayOutputStream(8192);
+            // CG39 RC2: Zero-churn fixed ring buffer (replaces O(N^2) ByteArrayOutputStream.toByteArray())
+            private final byte[] rxRing = new byte[RX_BUF_CAPACITY];
+            private int rxHead = 0;
+            private int rxTail = 0;
+            private int rxCount = 0;
+            private int lastAdvertisedRxFree = RX_BUF_CAPACITY;
             private final List<RxPart> rxPending = new ArrayList<>();
             private int rxPendingBytes;
             private final ArrayDeque<TxSeg> txUnacked = new ArrayDeque<>();
+            private java.util.function.Consumer<byte[]> testTxSink;
 
             MasqueTcpFlow(LocalMasqueH2Bridge owner, H2Carrier carrier,
                           byte[] srcIp, byte[] dstIp, int srcPort, int dstPort) {
@@ -2480,6 +3004,66 @@ private static volatile String udpRelay;
                 this.synSeq = isn;
                 this.sndUna = isn;
                 this.sndNxt = isn;
+            }
+
+            void setTestTxSink(java.util.function.Consumer<byte[]> sink) {
+                this.testTxSink = sink;
+            }
+
+            long peerAdvWndForTest() {
+                synchronized (lock) { return peerAdvWnd; }
+            }
+
+            int peerWndScaleForTest() {
+                synchronized (lock) { return peerWndScale; }
+            }
+
+            int rxBufferedBytesForTest() {
+                synchronized (lock) { return rxCount; }
+            }
+
+            long synSeqForTest() {
+                synchronized (lock) { return synSeq; }
+            }
+
+            void emitSynForTest() throws IOException {
+                synchronized (lock) {
+                    emitSegmentLocked(synSeq, null, 0x02, true);
+                    sndNxt = (synSeq + 1L) & 0xffffffffL;
+                }
+            }
+
+            private int rxRingWriteLocked(byte[] data, int off, int len) {
+                int space = RX_BUF_CAPACITY - rxCount;
+                int toWrite = Math.min(len, space);
+                if (toWrite <= 0) return 0;
+                int first = Math.min(toWrite, RX_BUF_CAPACITY - rxTail);
+                System.arraycopy(data, off, rxRing, rxTail, first);
+                int second = toWrite - first;
+                if (second > 0) {
+                    System.arraycopy(data, off + first, rxRing, 0, second);
+                }
+                rxTail = (rxTail + toWrite) % RX_BUF_CAPACITY;
+                rxCount += toWrite;
+                return toWrite;
+            }
+
+            private int rxRingReadLocked(byte[] dst, int off, int len) {
+                int toRead = Math.min(len, rxCount);
+                if (toRead <= 0) return 0;
+                int first = Math.min(toRead, RX_BUF_CAPACITY - rxHead);
+                System.arraycopy(rxRing, rxHead, dst, off, first);
+                int second = toRead - first;
+                if (second > 0) {
+                    System.arraycopy(rxRing, 0, dst, off + first, second);
+                }
+                rxHead = (rxHead + toRead) % RX_BUF_CAPACITY;
+                rxCount -= toRead;
+                if (rxCount == 0) {
+                    rxHead = 0;
+                    rxTail = 0;
+                }
+                return toRead;
             }
 
             boolean handshake(long timeoutMs) throws IOException {
@@ -2510,7 +3094,7 @@ private static volatile String udpRelay;
 
             int read(byte[] dst, int off, int len) throws IOException {
                 synchronized (lock) {
-                    while (rxReady.size() == 0 && !rxEof && !closed) {
+                    while (rxCount == 0 && !rxEof && !closed) {
                         try {
                             lock.wait(250L);
                         } catch (InterruptedException ie) {
@@ -2518,13 +3102,16 @@ private static volatile String udpRelay;
                             return -1;
                         }
                     }
-                    if (rxReady.size() == 0) return -1;
-                    byte[] all = rxReady.toByteArray();
-                    int n = Math.min(len, all.length);
-                    System.arraycopy(all, 0, dst, off, n);
-                    rxReady.reset();
-                    if (n < all.length) {
-                        rxReady.write(all, n, all.length - n);
+                    if (rxCount == 0) return -1;
+                    int n = rxRingReadLocked(dst, off, len);
+                    int nowFree = RX_BUF_CAPACITY - rxCount;
+                    // CG39 RC2: Emit TCP window-update ACK once rxRing drains past low-water mark!
+                    if (synAcked && !closed && !rxEof
+                            && lastAdvertisedRxFree <= RX_WINDOW_LOW_WATER_FREE
+                            && (nowFree - lastAdvertisedRxFree) >= RX_WINDOW_UPDATE_DELTA) {
+                        try {
+                            emitSegmentLocked(sndNxt, null, 0x10, false);
+                        } catch (Throwable ignored) {}
                     }
                     return n;
                 }
@@ -2653,7 +3240,8 @@ private static volatile String udpRelay;
                             rcvNxt = (seq + 1L) & 0xffffffffL;
                             sndUna = ack;
                             synAcked = true;
-                            peerAdvWnd = (long) rawWnd * peerWndScale;
+                            // RFC 7323 §2.2: The window field in SYN and SYN-ACK segments is NEVER scaled.
+                            peerAdvWnd = rawWnd & 0xffffL;
                             try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
                             lock.notifyAll();
                         } else {
@@ -2714,7 +3302,7 @@ private static volatile String udpRelay;
                         hasFinSeq = true;
                     }
                 }
-                int before = rxReady.size();
+                int before = rxCount;
                 if (data.length > 0) {
                     int dist = (int) (seq - rcvNxt);
                     if (dist < 0) {
@@ -2727,8 +3315,8 @@ private static volatile String udpRelay;
                         }
                     }
                     if (data.length > 0 && seq == rcvNxt) {
-                        rxReady.write(data, 0, data.length);
-                        rcvNxt = (rcvNxt + data.length) & 0xffffffffL;
+                        int written = rxRingWriteLocked(data, 0, data.length);
+                        rcvNxt = (rcvNxt + written) & 0xffffffffL;
                     } else if (data.length > 0 && (int) (seq - rcvNxt) > 0
                             && ((seq - rcvNxt) & 0xffffffffL) <= 524_288L) {
                         boolean dup = false;
@@ -2749,14 +3337,24 @@ private static volatile String udpRelay;
                         RxPart p = it.next();
                         int dist = (int) (p.seq - rcvNxt);
                         if (dist > 0) continue;
-                        it.remove();
-                        rxPendingBytes -= p.data.length;
                         int trim = -dist;
-                        if (trim < p.data.length) {
-                            rxReady.write(p.data, trim, p.data.length - trim);
-                            rcvNxt = (rcvNxt + (p.data.length - trim)) & 0xffffffffL;
+                        int avail = p.data.length - trim;
+                        if (avail <= 0) {
+                            it.remove();
+                            rxPendingBytes -= p.data.length;
+                            progressed = true;
+                            break;
                         }
-                        progressed = true;
+                        int written = rxRingWriteLocked(p.data, trim, avail);
+                        if (written <= 0) {
+                            break;
+                        }
+                        rcvNxt = (rcvNxt + written) & 0xffffffffL;
+                        if (written >= avail) {
+                            it.remove();
+                            rxPendingBytes -= p.data.length;
+                            progressed = true;
+                        }
                         break;
                     }
                 }
@@ -2764,7 +3362,7 @@ private static volatile String udpRelay;
                     rcvNxt = (rcvNxt + 1L) & 0xffffffffL;
                     rxEof = true;
                 }
-                return rxReady.size() > before;
+                return rxCount > before;
             }
 
             private void parseInboundTcpOptionsLocked(byte[] buf, int start, int end, boolean isSyn) {
@@ -2791,14 +3389,14 @@ private static volatile String udpRelay;
                 int tsNow = (int) Math.max(1L, (System.nanoTime() / 1_000_000L) - PROCESS_ORIGIN_MS);
                 byte[] opts;
                 if (synPkt) {
+                    // CG39 RC2: Omit SACK-permitted (0x04 0x02) since SACK blocks are not emitted.
                     opts = new byte[]{
                             0x02, 0x04, 0x04, (byte) 0xd8, // MSS 1240
-                            0x04, 0x02,                     // SACK permitted
-                            0x08, 0x0a,                     // Timestamps
+                            0x01, 0x03, 0x03, 0x07,        // NOP + Window scale 7 (128x)
+                            0x01, 0x01,                    // NOP NOP
+                            0x08, 0x0a,                    // Timestamps
                             (byte) (tsNow >>> 24), (byte) (tsNow >>> 16), (byte) (tsNow >>> 8), (byte) tsNow,
-                            0, 0, 0, 0,
-                            0x01,                           // NOP
-                            0x03, 0x03, 0x07                // Window scale 7 (128x)
+                            0, 0, 0, 0
                     };
                 } else if (hasPeerTs) {
                     int echo = peerTsVal;
@@ -2817,7 +3415,7 @@ private static volatile String udpRelay;
                 byte[] pkt = new byte[ipTotal];
 
                 // IPv4 header
-                int ipId = owner.nextIpId.getAndIncrement() & 0xffff;
+                int ipId = (owner != null ? owner.nextIpId.getAndIncrement() : 1) & 0xffff;
                 pkt[0] = 0x45;
                 pkt[2] = (byte) (ipTotal >>> 8);
                 pkt[3] = (byte) ipTotal;
@@ -2845,10 +3443,12 @@ private static volatile String udpRelay;
                 int wnd;
                 if (synPkt) {
                     wnd = 24704;
+                    lastAdvertisedRxFree = RX_BUF_CAPACITY;
                 } else {
-                    int free = Math.max(4096, RX_BUF_CAPACITY - rxReady.size());
+                    int free = Math.max(0, RX_BUF_CAPACITY - rxCount);
+                    lastAdvertisedRxFree = free;
                     wnd = peerHasWndScale
-                            ? Math.max(32, Math.min(65535, free / 128))
+                            ? Math.min(65535, free / 128)
                             : Math.min(65535, free);
                 }
                 pkt[t + 14] = (byte) (wnd >>> 8);
@@ -2861,7 +3461,12 @@ private static volatile String udpRelay;
                 pkt[t + 16] = (byte) (tcpSum >>> 8);
                 pkt[t + 17] = (byte) tcpSum;
 
-                carrier.sendIpPacket(pkt);
+                java.util.function.Consumer<byte[]> sink = testTxSink;
+                if (sink != null) {
+                    sink.accept(pkt);
+                } else if (carrier != null) {
+                    carrier.sendIpPacket(pkt);
+                }
             }
         }
 

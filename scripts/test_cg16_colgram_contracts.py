@@ -92,11 +92,12 @@ class Cg16ColgramContractsTest(unittest.TestCase):
         self.assertIn("1_350L", race_fn)
         self.assertIn("strictL3WhitelistDetected", race_fn)
         pipe_fn = _extract_method(dpi, "private static void pipeViaL3Relay(")
-        # Inspect overload taking 8 arguments (boolean mainDc)
+        # Inspect full overload taking 10 arguments (boolean mainDc, String targetHost, int targetPort)
         idx = dpi.index("private static void pipeViaL3Relay(final Socket client, final Socket relayDest,\n"
                         "                                       final CallListener call, final long generation,\n"
                         "                                       final byte[] initialPayload, final int initialLen,\n"
-                        "                                       final boolean telegramTarget, final boolean mainDc)")
+                        "                                       final boolean telegramTarget, final boolean mainDc,\n"
+                        "                                       final String targetHost, final int targetPort)")
         pipe_full = _extract_method(dpi[idx:], "private static void pipeViaL3Relay(")
         self.assertIn("else if (!telegramTarget)", pipe_full)
         self.assertIn("TCP_IO_BUFFER_BYTES = 262_144", dpi)

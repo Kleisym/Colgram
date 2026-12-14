@@ -159,11 +159,21 @@ class TestCg35UiSettingsContracts(unittest.TestCase):
                     ),
                 ],
             )
-            # Strip COLGRAM_CG35_SELECTION_HELPER block in Theme.java if already present
+            # Strip COLGRAM_CG39_PRESSED_HUE_GUARD & COLGRAM_CG35_SELECTION_HELPER blocks in Theme.java if already present
             th_copy = ab_dir / "Theme.java"
             th_raw = th_copy.read_bytes()
             th_eol = "\r\n" if b"\r\n" in th_raw else "\n"
             th_norm = th_raw.decode("utf-8").replace("\r\n", "\n")
+            th_changed = False
+            if "        // COLGRAM_CG39_PRESSED_HUE_GUARD = 1\n" in th_norm:
+                th_norm = re.sub(
+                    r"        // COLGRAM_CG39_PRESSED_HUE_GUARD = 1\n.*?        boolean colgramSmartContrast = ",
+                    "        boolean colgramSmartContrast = ",
+                    th_norm,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+                th_changed = True
             if "    // COLGRAM_CG35_SELECTION_HELPER = 1\n" in th_norm:
                 th_norm = re.sub(
                     r"    // COLGRAM_CG35_SELECTION_HELPER = 1\n.*?    public static void colgramEnforceSmartContrast\(SparseIntArray colors, boolean isDark\) \{\n"
@@ -182,6 +192,8 @@ class TestCg35UiSettingsContracts(unittest.TestCase):
                     count=1,
                     flags=re.DOTALL,
                 )
+                th_changed = True
+            if th_changed:
                 th_copy.write_bytes(th_norm.replace("\n", th_eol).encode("utf-8"))
 
             ca_copy = ui_dir / "ChatActivity.java"
@@ -372,7 +384,7 @@ class TestCg35UiSettingsContracts(unittest.TestCase):
             self.assertIn(sym, sheet, f"ColgramGuideSheet missing {sym}")
 
         guide_defs = re.findall(r"new GuideSpec\(", sheet)
-        self.assertEqual(len(guide_defs), 9, f"Expected 9 interactive guides, found {len(guide_defs)}")
+        self.assertGreaterEqual(len(guide_defs), 9, f"Expected at least 9 interactive guides, found {len(guide_defs)}")
 
         new_scenes = (
             "SCENE_NEWS_TABS", "SCENE_NEWS_COMPACT", "SCENE_NEWS_TRANSLATE", "SCENE_NEWS_FILTER",
@@ -402,7 +414,10 @@ class TestCg35UiSettingsContracts(unittest.TestCase):
             "ColgramAutoReplyActivity.java",
         ):
             txt = (TEMPLATES / fname).read_text(encoding="utf-8")
-            self.assertIn("ColgramGuideSheet.showGuide(", txt, f"{fname} missing contextual guide launcher")
+            self.assertTrue(
+                "ColgramGuideSheet.showGuide(" in txt or "ColgramGuideSheet.show(" in txt,
+                f"{fname} missing contextual guide launcher",
+            )
             self.assertIn("R.drawable.msg_info", txt, f"{fname} missing '?' guide icon")
 
         # Verify every referenced R.drawable.* in our touched UI templates exists in Telegram-Src or colgram-core

@@ -107,6 +107,8 @@ public final class ColgramAeroStyler {
             int accentPrimary, accentSecondary, accentSoft;
             int semanticEmerald, semanticAmber, semanticCyan, semanticCrimson;
 
+            int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+
             if (cyber) {
                 sheetBgTop = 0xFF101116; sheetBgBottom = 0xFF101116;
                 cardSurface = 0xFF161820; cardElevated = 0xFF1C1F2A;
@@ -122,15 +124,7 @@ public final class ColgramAeroStyler {
                 int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp);
                 int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp);
                 int tgDivider = Theme.getColor(Theme.key_divider, rp);
-                int tgAccent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
-                if ((tgAccent >>> 24) < 0xE0) {
-                    tgAccent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp);
-                }
-                if ((tgAccent >>> 24) < 0xE0) {
-                    tgAccent = 0xFF52A8FF;
-                } else {
-                    tgAccent = 0xFF000000 | tgAccent;
-                }
+                int tgAccent = resolveThemeAccent(rp, true, false, customAccent);
                 int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFF14181F;
                 int baseCard = (customSurface == 0 && (tgWhite >>> 24) >= 0xE0) ? (0xFF000000 | tgWhite) : 0xFF1C242F;
                 if (customSurface == 0 && baseCard == baseBg) {
@@ -158,15 +152,7 @@ public final class ColgramAeroStyler {
                 int tgText = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, rp);
                 int tgSub = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, rp);
                 int tgDivider = Theme.getColor(Theme.key_divider, rp);
-                int tgAccent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
-                if ((tgAccent >>> 24) < 0xE0) {
-                    tgAccent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp);
-                }
-                if ((tgAccent >>> 24) < 0xE0) {
-                    tgAccent = 0xFF2481CC;
-                } else {
-                    tgAccent = 0xFF000000 | tgAccent;
-                }
+                int tgAccent = resolveThemeAccent(rp, false, false, customAccent);
                 int baseBg = (customSurface == 0 && (tgGray >>> 24) >= 0xE0) ? (0xFF000000 | tgGray) : 0xFFF0F2F5;
                 int baseCard = (customSurface == 0 && (tgWhite >>> 24) >= 0xE0) ? (0xFF000000 | tgWhite) : 0xFFFFFFFF;
                 int baseDialog = (customSurface == 0 && (tgDialog >>> 24) >= 0xE0) ? (0xFF000000 | tgDialog) : baseCard;
@@ -204,7 +190,6 @@ public final class ColgramAeroStyler {
                 }
             }
 
-            int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
             if (customAccent != 0) {
                 accentPrimary = customAccent;
                 accentSecondary = dark ? blendRgb(customAccent, 0xFFFFFFFF, 0.24f) : blendRgb(customAccent, 0xFF000000, 0.12f);
@@ -213,15 +198,27 @@ public final class ColgramAeroStyler {
             }
 
             // Guarantee WCAG AA contrast across custom / mid-grey / native Telegram surfaces so text & semantic
-            // accents remain crisp on Day, Night, Dark Blue, Cyber, and custom themes.
+            // accents remain crisp on Day, Night, Dark Blue, Cyber, and custom themes without stock-blue leaks.
             textPrimary = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurfaces(
                     textPrimary, cardSurface, sheetBgBottom, 0xFFF8FAFC, 0xFF111820, 7.0);
             textSecondary = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurfaces(
                     textSecondary, cardSurface, sheetBgBottom, 0xFFD0DAE5, 0xFF42505E, 4.5);
+            int accentBase = (accentPrimary != 0)
+                    ? (0xFF000000 | accentPrimary)
+                    : resolveThemeAccent(rp, dark, cyber, customAccent);
+            int accentFallbackLight = cyber
+                    ? 0xFFFF6B7A
+                    : blendRgb(accentBase, 0xFFFFFFFF, 0.35f);
+            int accentFallbackDark = cyber
+                    ? 0xFFCC2233
+                    : org.colgram.core.ColgramThemePolicy.darkenAccentForPressed(accentBase);
+            if (accentFallbackDark == 0) {
+                accentFallbackDark = 0xFF111820;
+            }
             accentPrimary = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                    accentPrimary, cardSurface, 0xFF7EC8FF, 0xFF1565C0, 4.5);
+                    accentPrimary, cardSurface, accentFallbackLight, accentFallbackDark, 4.5);
             accentSecondary = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                    accentSecondary, cardSurface, 0xFF9CD6FF, 0xFF1565C0, 4.5);
+                    accentSecondary, cardSurface, blendRgb(accentFallbackLight, 0xFFFFFFFF, 0.15f), accentFallbackDark, 4.5);
             semanticEmerald = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
                     semanticEmerald, cardSurface, 0xFF5CE0A8, 0xFF047857, 4.5);
             semanticAmber = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
@@ -239,6 +236,29 @@ public final class ColgramAeroStyler {
                     textPrimary, textSecondary, accentPrimary, onAccentPrimary, accentSecondary, accentSoft,
                     semanticEmerald, semanticAmber, semanticCyan, semanticCrimson
             );
+        }
+
+        private static int resolveThemeAccent(Theme.ResourcesProvider rp, boolean dark, boolean cyber, int customAccent) {
+            if (customAccent != 0) {
+                return 0xFF000000 | customAccent;
+            }
+            if (cyber) {
+                return 0xFFFF3344;
+            }
+            int tgAccent = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+            if ((tgAccent >>> 24) < 0xE0) {
+                tgAccent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp);
+            }
+            if ((tgAccent >>> 24) < 0xE0) {
+                tgAccent = Theme.getColor(Theme.key_chats_actionBackground, rp);
+            }
+            if ((tgAccent >>> 24) < 0xE0) {
+                tgAccent = Theme.getColor(Theme.key_telegram_color, rp);
+            }
+            if ((tgAccent >>> 24) >= 0xE0) {
+                return 0xFF000000 | tgAccent;
+            }
+            return dark ? 0xFFF8FAFC : 0xFF111820;
         }
 
         private static int blendRgb(int base, int target, float amount) {

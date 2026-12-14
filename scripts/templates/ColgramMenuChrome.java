@@ -1,5 +1,8 @@
 package org.telegram.ui;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ArgbEvaluator;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -10,14 +13,17 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
+import android.os.PowerManager;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.view.animation.OvershootInterpolator;
@@ -71,8 +77,76 @@ public final class ColgramMenuChrome {
     public static final int COLOR_SLATE = 0xFF6B7B8C;
 
     private static final int TAG_TRAILING_CHEVRON = 0x636f6c25;
+    private static final int TAG_HERO_ENTRANCE_DONE = 0x636f6c26;
+    private static final int TAG_SHEET_STAGGER_DONE = 0x636f6c27;
+    private static final int TAG_SECTION_POP_DONE = 0x636f6c28;
+    private static final int TAG_PILL_COLOR_ANIM = 0x636f6c29;
+    private static final int TAG_DETACH_CANCEL_BOUND = 0x636f6c2a;
+    private static final int TAG_SPRING_X = 0x636f6c2b;
+    private static final int TAG_SPRING_Y = 0x636f6c2c;
+    private static final int TAG_CROSSFADE_GEN = 0x636f6c2d;
+    private static final int TAG_SHEET_DETACH_BOUND = 0x636f6c2e;
 
     private ColgramMenuChrome() {}
+
+    private static boolean isWarmRedHue(int color) {
+        int r = Color.red(color);
+        int g = Color.green(color);
+        int b = Color.blue(color);
+        return r >= 165 && (r - b) >= 65 && (r - g) >= 55;
+    }
+
+    /**
+     * Resolves a theme-coherent accent fallback respecting Cyber mode, Design Studio custom accent,
+     * and the active Telegram theme accent (never forcing stock Telegram blue on Red/Crimson themes).
+     */
+    public static int resolveThemeAccentFallback(boolean dark) {
+        boolean cyber = Theme.isCurrentThemeDark() && ColgramConfig.isCyberThemeEnabled();
+        if (cyber) {
+            return dark ? 0xFFFF5566 : 0xFFD92638;
+        }
+        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0) {
+            return 0xFF000000 | customAccent;
+        }
+        int tgAccent = Theme.getColor(Theme.key_featuredStickers_addButton);
+        if ((tgAccent >>> 24) >= 0xC0) {
+            return 0xFF000000 | tgAccent;
+        }
+        return dark ? lighten(COLOR_BLUE, 0.24f) : COLOR_BLUE;
+    }
+
+    /**
+     * Ensures an accent color meets WCAG {@code minContrast} on {@code bg} using hue-coherent
+     * light/dark fallbacks instead of hardcoded stock-blue literals.
+     */
+    public static int resolveReadableAccent(int raw, int bg, double minContrast) {
+        boolean dark = Theme.isCurrentThemeDark();
+        boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
+        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        int seed = (raw >>> 24) >= 0xC0 ? raw : resolveThemeAccentFallback(dark);
+        int fallbackLight;
+        int fallbackDark;
+        if (cyber) {
+            fallbackLight = 0xFFFF8A96;
+            fallbackDark = 0xFFB91C3C;
+        } else if (customAccent != 0) {
+            fallbackLight = lighten(customAccent, 0.42f);
+            fallbackDark = darken(customAccent, 0.30f);
+        } else {
+            int maxC = Math.max(Color.red(seed), Math.max(Color.green(seed), Color.blue(seed)));
+            int minC = Math.min(Color.red(seed), Math.min(Color.green(seed), Color.blue(seed)));
+            if (maxC - minC >= 24) {
+                fallbackLight = lighten(seed, 0.42f);
+                fallbackDark = darken(seed, 0.30f);
+            } else {
+                fallbackLight = 0xFFF4F7FA;
+                fallbackDark = 0xFF1C242C;
+            }
+        }
+        return org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                seed, bg, fallbackLight, fallbackDark, minContrast);
+    }
 
     /**
      * Resolves an authentic Telegram 12.x 2-stop vertical gradient pair [topColor, bottomColor]
@@ -81,12 +155,23 @@ public final class ColgramMenuChrome {
     public static int[] resolveSquircleGradient(int rawAccent) {
         boolean dark = Theme.isCurrentThemeDark();
         boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
-        int base = rawAccent != 0 ? rawAccent : Theme.getColor(Theme.key_featuredStickers_addButton);
+        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        int themeAccent = Theme.getColor(Theme.key_featuredStickers_addButton);
+        int base = rawAccent != 0 ? rawAccent : (cyber ? 0xFFFF3344 : (customAccent != 0 ? customAccent : themeAccent));
         if ((base >>> 24) < 0xE0) {
-            base = COLOR_BLUE;
+            base = cyber ? 0xFFFF3344 : (customAccent != 0 ? customAccent : COLOR_BLUE);
         }
-        if (cyber && (base == COLOR_BLUE || base == COLOR_CYAN)) {
+        boolean isStockBlue = (base == COLOR_BLUE || base == COLOR_CYAN);
+        if (cyber && isStockBlue) {
             return new int[]{0xFFFF5263, 0xFFD92638};
+        }
+        if (customAccent != 0 && isStockBlue) {
+            int opaqueCustom = 0xFF000000 | customAccent;
+            return new int[]{lighten(opaqueCustom, 0.12f), darken(opaqueCustom, 0.14f)};
+        }
+        if (!cyber && customAccent == 0 && isStockBlue && (themeAccent >>> 24) >= 0xE0 && isWarmRedHue(themeAccent)) {
+            int opaqueTheme = 0xFF000000 | themeAccent;
+            return new int[]{lighten(opaqueTheme, 0.12f), darken(opaqueTheme, 0.14f)};
         }
         if (base == COLOR_BLUE) return new int[]{0xFF1CA5ED, 0xFF1488E1};
         if (base == COLOR_INDIGO) return new int[]{0xFF558AF7, 0xFF3669E8};
@@ -421,8 +506,7 @@ public final class ColgramMenuChrome {
             raw = (tgHeader != 0) ? tgHeader : (dark ? darkAccent : lightAccent);
         }
         int bg = Theme.getColor(Theme.key_windowBackgroundWhite);
-        cell.setTextColor(org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                raw, bg, 0xFF7EC8FF, 0xFF1565C0, 4.5));
+        cell.setTextColor(resolveReadableAccent(raw, bg, 4.5));
     }
 
     /** Applies authentic native Telegram ActionBar palette (harmonizing across Day, Night, Dark Blue, Cyber & Custom). */
@@ -522,11 +606,450 @@ public final class ColgramMenuChrome {
         attachDynamicListAnimations(listView);
     }
 
+    private static boolean isSystemPowerSaveMode(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 21) return false;
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isPowerSaveMode();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Single-source-of-truth motion gate respecting "Чистый Telegram", OS animator scale, and Power Save mode. */
     public static boolean canRunRichMotion(Context ctx) {
         return org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
                 && ValueAnimator.areAnimatorsEnabled()
-                && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx);
+                && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
+                && !isSystemPowerSaveMode(ctx);
+    }
+
+    /**
+     * Reusable Flagship Motion Kit automatically available to all 40+ Colgram screens & sheets.
+     *
+     * Every animation is strictly gated by {@link #canRunRichMotion(Context)}, Android's
+     * {@link PowerManager#isPowerSaveMode()}, and {@code onViewDetachedFromWindow} cancellation
+     * so idle/background CPU & battery drain stay strictly 0%.
+     */
+    public static final class Motion {
+        private static final long ICON_POP_STAGGER_MS = 18L;
+        private static final long ICON_POP_DURATION_MS = 260L;
+        private static final float ICON_POP_START_SCALE = 0.84f;
+        private static final float ICON_POP_OVERSHOOT = 1.35f;
+
+        private Motion() {}
+
+        public static boolean isMotionAllowed(Context ctx) {
+            return canRunRichMotion(ctx) && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused;
+        }
+
+        /** Cancels any running Motion view-property, spring, or color animators on {@code v}. */
+        public static void cancelViewAnimations(View v) {
+            if (v == null) return;
+            v.animate().setListener(null).cancel();
+            Object sx = v.getTag(TAG_SPRING_X);
+            if (sx instanceof SpringAnimation) {
+                ((SpringAnimation) sx).cancel();
+            }
+            Object sy = v.getTag(TAG_SPRING_Y);
+            if (sy instanceof SpringAnimation) {
+                ((SpringAnimation) sy).cancel();
+            }
+            Object ca = v.getTag(TAG_PILL_COLOR_ANIM);
+            if (ca instanceof ValueAnimator) {
+                ((ValueAnimator) ca).cancel();
+                v.setTag(TAG_PILL_COLOR_ANIM, null);
+            }
+        }
+
+        private static void ensureDetachCancelBound(View v) {
+            if (v == null || Boolean.TRUE.equals(v.getTag(TAG_DETACH_CANCEL_BOUND))) return;
+            v.setTag(TAG_DETACH_CANCEL_BOUND, Boolean.TRUE);
+            v.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(@NonNull View view) {}
+
+                @Override
+                public void onViewDetachedFromWindow(@NonNull View view) {
+                    cancelViewAnimations(view);
+                    view.setAlpha(1f);
+                    view.setTranslationX(0f);
+                    view.setTranslationY(0f);
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
+                    view.setTag(TAG_HERO_ENTRANCE_DONE, null);
+                    view.setTag(TAG_SHEET_STAGGER_DONE, null);
+                    view.setTag(TAG_SECTION_POP_DONE, null);
+                }
+            });
+        }
+
+        /** Locates the inner 29dp Telegram 12.x squircle icon tile inside a settings/campaign row. */
+        static View findRowSquircleIcon(View row) {
+            if (!(row instanceof ViewGroup) || row instanceof HeroBannerCell) return null;
+            ViewGroup vg = (ViewGroup) row;
+            for (int i = 0, n = vg.getChildCount(); i < n; i++) {
+                View ch = vg.getChildAt(i);
+                if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
+                if (ch instanceof org.telegram.ui.Components.RLottieImageView) {
+                    return ch;
+                }
+                if (ch.getBackground() instanceof TelegramSquircleDrawable) {
+                    return ch;
+                }
+            }
+            return null;
+        }
+
+        static void popSquircleIcon(View icon, int staggerIndex) {
+            if (icon == null) return;
+            ensureDetachCancelBound(icon);
+            icon.animate().setListener(null).cancel();
+            if (!isMotionAllowed(icon.getContext())) {
+                icon.setScaleX(1f);
+                icon.setScaleY(1f);
+                return;
+            }
+            long delay = Math.min(Math.max(0, staggerIndex) * ICON_POP_STAGGER_MS, 216L);
+            icon.setScaleX(ICON_POP_START_SCALE);
+            icon.setScaleY(ICON_POP_START_SCALE);
+            icon.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(ICON_POP_DURATION_MS)
+                    .setStartDelay(delay)
+                    .setInterpolator(new OvershootInterpolator(ICON_POP_OVERSHOOT))
+                    .withEndAction(() -> {
+                        icon.setScaleX(1f);
+                        icon.setScaleY(1f);
+                    })
+                    .start();
+        }
+
+        /** Crisp spring translate + alpha + scale overshoot entrance for HeroBannerCell cards. */
+        public static void playHeroEntrance(View hero) {
+            if (hero == null) return;
+            ensureDetachCancelBound(hero);
+            if (!isMotionAllowed(hero.getContext())) {
+                cancelViewAnimations(hero);
+                hero.setAlpha(1f);
+                hero.setTranslationY(0f);
+                hero.setScaleX(1f);
+                hero.setScaleY(1f);
+                return;
+            }
+            if (Boolean.TRUE.equals(hero.getTag(TAG_HERO_ENTRANCE_DONE))) {
+                return;
+            }
+            hero.setTag(TAG_HERO_ENTRANCE_DONE, Boolean.TRUE);
+            cancelViewAnimations(hero);
+            hero.setAlpha(0.08f);
+            hero.setTranslationY(dp(14));
+            hero.setScaleX(0.94f);
+            hero.setScaleY(0.94f);
+
+            hero.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(240L)
+                    .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
+                    .withEndAction(() -> {
+                        hero.setAlpha(1f);
+                        hero.setTranslationY(0f);
+                    })
+                    .start();
+
+            SpringAnimation sx = new SpringAnimation(hero, DynamicAnimation.SCALE_X, 1f);
+            sx.setMinimumVisibleChange(0.002f);
+            sx.setSpring(new SpringForce(1f).setStiffness(380f).setDampingRatio(0.64f));
+            SpringAnimation sy = new SpringAnimation(hero, DynamicAnimation.SCALE_Y, 1f);
+            sy.setMinimumVisibleChange(0.002f);
+            sy.setSpring(new SpringForce(1f).setStiffness(380f).setDampingRatio(0.64f));
+            hero.setTag(TAG_SPRING_X, sx);
+            hero.setTag(TAG_SPRING_Y, sy);
+            sx.start();
+            sy.start();
+        }
+
+        /**
+         * Section-safe entrance choreography for Telegram 12.x sectioned RecyclerViews:
+         * keeps outer section card bounds 100% stationary (zero RecyclerListView tearing) while
+         * staggering inner 29dp squircle icon tiles 0.84 -> 1.0 (18ms stagger, Overshoot 1.35).
+         */
+        public static void playSectionIconPop(RecyclerView recyclerView) {
+            playSectionIconPop((ViewGroup) recyclerView);
+        }
+
+        public static void playSectionIconPop(ViewGroup container) {
+            if (container == null) return;
+            ensureDetachCancelBound(container);
+            boolean allowed = isMotionAllowed(container.getContext());
+            int iconIdx = 0;
+            for (int i = 0, n = Math.min(container.getChildCount(), 14); i < n; i++) {
+                View row = container.getChildAt(i);
+                if (row == null) continue;
+                if (row instanceof HeroBannerCell) {
+                    playHeroEntrance(row);
+                    continue;
+                }
+                row.animate().cancel();
+                row.setAlpha(1f);
+                row.setTranslationX(0f);
+                row.setTranslationY(0f);
+                row.setScaleX(1f);
+                row.setScaleY(1f);
+                View icon = findRowSquircleIcon(row);
+                if (icon != null) {
+                    if (allowed) {
+                        popSquircleIcon(icon, iconIdx++);
+                    } else {
+                        icon.animate().cancel();
+                        icon.setScaleX(1f);
+                        icon.setScaleY(1f);
+                    }
+                }
+            }
+        }
+
+        /** Smooth staggered content entrance for Telegram 12.x bottom sheets with detach cancellation. */
+        public static void playSheetContentStagger(ViewGroup container) {
+            if (container == null) return;
+            ensureDetachCancelBound(container);
+            if (!Boolean.TRUE.equals(container.getTag(TAG_SHEET_DETACH_BOUND))) {
+                container.setTag(TAG_SHEET_DETACH_BOUND, Boolean.TRUE);
+                container.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                    @Override
+                    public void onViewAttachedToWindow(@NonNull View v) {}
+
+                    @Override
+                    public void onViewDetachedFromWindow(@NonNull View v) {
+                        for (int i = 0, n = container.getChildCount(); i < n; i++) {
+                            View ch = container.getChildAt(i);
+                            if (ch != null) {
+                                ch.animate().setListener(null).cancel();
+                                ch.setAlpha(1f);
+                                ch.setTranslationY(0f);
+                                ch.setScaleY(1f);
+                            }
+                        }
+                        container.setTag(TAG_SHEET_STAGGER_DONE, null);
+                    }
+                });
+            }
+            if (Boolean.TRUE.equals(container.getTag(TAG_SHEET_STAGGER_DONE))) {
+                return;
+            }
+            container.setTag(TAG_SHEET_STAGGER_DONE, Boolean.TRUE);
+            if (!isMotionAllowed(container.getContext())) {
+                for (int i = 0, n = container.getChildCount(); i < n; i++) {
+                    View ch = container.getChildAt(i);
+                    if (ch != null) {
+                        ch.setAlpha(1f);
+                        ch.setTranslationY(0f);
+                        ch.setScaleY(1f);
+                    }
+                }
+                return;
+            }
+            int count = Math.min(container.getChildCount(), 8);
+            int startIdx = count > 1 ? 1 : 0;
+            int step = 0;
+            for (int i = startIdx; i < count; i++) {
+                View ch = container.getChildAt(i);
+                if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
+                ch.animate().setListener(null).cancel();
+                ch.setAlpha(0f);
+                ch.setTranslationY(dp(14));
+                ch.setScaleY(0.985f);
+                ch.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .scaleY(1f)
+                        .setDuration(250L)
+                        .setStartDelay(Math.min(step * 22L, 154L))
+                        .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
+                        .withEndAction(() -> {
+                            ch.setAlpha(1f);
+                            ch.setTranslationY(0f);
+                            ch.setScaleY(1f);
+                        })
+                        .start();
+                step++;
+            }
+        }
+
+        /** Tactile spring micro-scale feedback for segmented/filter pill state transitions. */
+        public static void animatePillStateChange(View pill, boolean active) {
+            animatePillStateChange(pill, active, 0, 0, null);
+        }
+
+        /** Spring micro-scale + optional ARGB background color morph for active/inactive pills. */
+        public static void animatePillStateChange(View pill, boolean active,
+                                                  int fromBgColor, int toBgColor,
+                                                  GradientDrawable bgDrawable) {
+            if (pill == null) return;
+            ensureDetachCancelBound(pill);
+            cancelViewAnimations(pill);
+            if (!isMotionAllowed(pill.getContext())) {
+                pill.setScaleX(1f);
+                pill.setScaleY(1f);
+                if (bgDrawable != null && (fromBgColor != 0 || toBgColor != 0)) {
+                    bgDrawable.setColor(toBgColor);
+                }
+                return;
+            }
+            float startScale = active ? 0.91f : 0.96f;
+            float stiffness = active ? 520f : 560f;
+            float damping = active ? 0.58f : 0.78f;
+            pill.setScaleX(startScale);
+            pill.setScaleY(startScale);
+            SpringAnimation sx = new SpringAnimation(pill, DynamicAnimation.SCALE_X, 1f);
+            sx.setMinimumVisibleChange(0.002f);
+            sx.setSpring(new SpringForce(1f).setStiffness(stiffness).setDampingRatio(damping));
+            SpringAnimation sy = new SpringAnimation(pill, DynamicAnimation.SCALE_Y, 1f);
+            sy.setMinimumVisibleChange(0.002f);
+            sy.setSpring(new SpringForce(1f).setStiffness(stiffness).setDampingRatio(damping));
+            pill.setTag(TAG_SPRING_X, sx);
+            pill.setTag(TAG_SPRING_Y, sy);
+            sx.start();
+            sy.start();
+
+            if (bgDrawable != null && fromBgColor != toBgColor) {
+                ValueAnimator colorAnim = ValueAnimator.ofObject(new ArgbEvaluator(), fromBgColor, toBgColor);
+                colorAnim.setDuration(180L);
+                colorAnim.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+                colorAnim.addUpdateListener(a -> {
+                    Object val = a.getAnimatedValue();
+                    if (val instanceof Integer) {
+                        bgDrawable.setColor((Integer) val);
+                    }
+                });
+                colorAnim.addListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        bgDrawable.setColor(toBgColor);
+                        if (pill.getTag(TAG_PILL_COLOR_ANIM) == colorAnim) {
+                            pill.setTag(TAG_PILL_COLOR_ANIM, null);
+                        }
+                    }
+
+                    @Override
+                    public void onAnimationCancel(Animator animation) {
+                        if (pill.getTag(TAG_PILL_COLOR_ANIM) == colorAnim) {
+                            pill.setTag(TAG_PILL_COLOR_ANIM, null);
+                        }
+                    }
+                });
+                pill.setTag(TAG_PILL_COLOR_ANIM, colorAnim);
+                colorAnim.start();
+            }
+        }
+
+        /** Fluid animated crossfade + gentle horizontal glide for guide/walkthrough step transitions. */
+        public static void animateStepCrossfade(View container, Runnable swapContent) {
+            if (container == null) {
+                if (swapContent != null) swapContent.run();
+                return;
+            }
+            ensureDetachCancelBound(container);
+            container.animate().setListener(null).cancel();
+            Object prevGenObj = container.getTag(TAG_CROSSFADE_GEN);
+            final int gen = (prevGenObj instanceof Integer ? (Integer) prevGenObj : 0) + 1;
+            container.setTag(TAG_CROSSFADE_GEN, gen);
+
+            if (!isMotionAllowed(container.getContext()) || !container.isAttachedToWindow()) {
+                if (swapContent != null) swapContent.run();
+                container.setAlpha(1f);
+                container.setTranslationX(0f);
+                container.setScaleX(1f);
+                container.setScaleY(1f);
+                return;
+            }
+            container.animate()
+                    .alpha(0f)
+                    .translationX(-dp(8))
+                    .scaleX(0.985f)
+                    .scaleY(0.985f)
+                    .setDuration(105L)
+                    .setInterpolator(CubicBezierInterpolator.EASE_IN)
+                    .setListener(new AnimatorListenerAdapter() {
+                        private boolean cancelled;
+
+                        @Override
+                        public void onAnimationCancel(Animator animation) {
+                            cancelled = true;
+                        }
+
+                        @Override
+                        public void onAnimationEnd(Animator animation) {
+                            if (cancelled || !container.isAttachedToWindow()) {
+                                return;
+                            }
+                            Object cur = container.getTag(TAG_CROSSFADE_GEN);
+                            if (!(cur instanceof Integer) || (Integer) cur != gen) {
+                                return;
+                            }
+                            if (swapContent != null) {
+                                swapContent.run();
+                            }
+                            container.setAlpha(0f);
+                            container.setTranslationX(dp(8));
+                            container.setScaleX(0.985f);
+                            container.setScaleY(0.985f);
+                            container.animate()
+                                    .setListener(null)
+                                    .alpha(1f)
+                                    .translationX(0f)
+                                    .scaleX(1f)
+                                    .scaleY(1f)
+                                    .setDuration(210L)
+                                    .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
+                                    .withEndAction(() -> {
+                                        container.setAlpha(1f);
+                                        container.setTranslationX(0f);
+                                        container.setScaleX(1f);
+                                        container.setScaleY(1f);
+                                    })
+                                    .start();
+                        }
+                    })
+                    .start();
+        }
+
+        /** Attaches a theme-coherent accent RippleDrawable (zero stock-blue leaks) to any control. */
+        public static void attachPremiumRipple(View v, int accentColor) {
+            attachPremiumRipple(v, accentColor, 14f);
+        }
+
+        public static void attachPremiumRipple(View v, int accentColor, float cornerDp) {
+            if (v == null) return;
+            boolean dark = Theme.isCurrentThemeDark();
+            boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
+            int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+            int effAccent;
+            if (cyber && (accentColor == 0 || accentColor == COLOR_BLUE || accentColor == COLOR_CYAN)) {
+                effAccent = 0xFFFF3344;
+            } else if (accentColor != 0 && (accentColor >>> 24) >= 0xC0) {
+                effAccent = 0xFF000000 | accentColor;
+            } else if (customAccent != 0) {
+                effAccent = 0xFF000000 | customAccent;
+            } else {
+                effAccent = resolveThemeAccentFallback(dark);
+            }
+            int rippleTint = withAlpha(effAccent, dark ? 0x2E : 0x1C);
+            if (Build.VERSION.SDK_INT >= 21) {
+                Drawable existing = v.getBackground();
+                GradientDrawable mask = new GradientDrawable();
+                mask.setCornerRadius(dp(cornerDp));
+                mask.setColor(Color.WHITE);
+                if (existing instanceof RippleDrawable) {
+                    ((RippleDrawable) existing).setColor(ColorStateList.valueOf(rippleTint));
+                } else {
+                    v.setBackground(new RippleDrawable(ColorStateList.valueOf(rippleTint), existing, mask));
+                }
+            }
+            attachSpringPress(v);
+        }
     }
 
     /** Adds one-shot 120Hz staggered entrance choreography without ever dimming alpha or causing scroll jitter. */
@@ -534,9 +1057,77 @@ public final class ColgramMenuChrome {
         if (listView == null || Boolean.TRUE.equals(listView.getTag(0x636f6c02))) return;
         listView.setTag(0x636f6c02, Boolean.TRUE);
         if (listView.hasSections()) {
+            final boolean[] sectionEntranceDone = new boolean[]{false};
+            final boolean[] sectionFinishScheduled = new boolean[]{false};
+            listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
+                @Override
+                public void onScrollStateChanged(@NonNull RecyclerView recyclerView, int newState) {
+                    if (newState != RecyclerView.SCROLL_STATE_IDLE) {
+                        sectionEntranceDone[0] = true;
+                    }
+                }
+            });
+            listView.addOnChildAttachStateChangeListener(new RecyclerView.OnChildAttachStateChangeListener() {
+                private int lastIconPos = -1;
+
+                @Override
+                public void onChildViewAttachedToWindow(@NonNull View view) {
+                    if (view instanceof HeroBannerCell) {
+                        if (!sectionEntranceDone[0] && canRunRichMotion(listView.getContext()) && listView.isShown()) {
+                            Motion.playHeroEntrance(view);
+                        } else {
+                            view.animate().cancel();
+                            view.setAlpha(1f);
+                            view.setTranslationX(0f);
+                            view.setTranslationY(0f);
+                            view.setScaleX(1f);
+                            view.setScaleY(1f);
+                        }
+                        return;
+                    }
+                    // Keep outer section row bounds 100% stationary so RecyclerListView card chrome never tears.
+                    view.animate().cancel();
+                    view.setAlpha(1f);
+                    view.setTranslationX(0f);
+                    view.setTranslationY(0f);
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
+                    if (sectionEntranceDone[0] || !canRunRichMotion(listView.getContext()) || !listView.isShown()) {
+                        return;
+                    }
+                    int pos = listView.getChildAdapterPosition(view);
+                    if (pos > lastIconPos && pos >= 0 && pos < 12) {
+                        lastIconPos = pos;
+                        if (!sectionFinishScheduled[0]) {
+                            sectionFinishScheduled[0] = true;
+                            listView.postDelayed(() -> sectionEntranceDone[0] = true, 440L);
+                        }
+                        View icon = Motion.findRowSquircleIcon(view);
+                        if (icon != null) {
+                            Motion.popSquircleIcon(icon, pos);
+                        }
+                    }
+                }
+
+                @Override
+                public void onChildViewDetachedFromWindow(@NonNull View view) {
+                    Motion.cancelViewAnimations(view);
+                    view.setAlpha(1f);
+                    view.setTranslationX(0f);
+                    view.setTranslationY(0f);
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
+                    View icon = Motion.findRowSquircleIcon(view);
+                    if (icon != null) {
+                        icon.animate().cancel();
+                        icon.setScaleX(1f);
+                        icon.setScaleY(1f);
+                    }
+                }
+            });
             for (int i = 0, n = listView.getChildCount(); i < n; i++) {
                 View view = listView.getChildAt(i);
-                if (view != null) {
+                if (view != null && !(view instanceof HeroBannerCell)) {
                     view.animate().cancel();
                     view.setAlpha(1f);
                     view.setTranslationX(0f);
@@ -545,6 +1136,11 @@ public final class ColgramMenuChrome {
                     view.setScaleY(1f);
                 }
             }
+            listView.post(() -> {
+                if (!sectionEntranceDone[0] && listView.isAttachedToWindow()) {
+                    Motion.playSectionIconPop(listView);
+                }
+            });
             return;
         }
         final boolean[] entranceDone = new boolean[]{false};
@@ -834,6 +1430,8 @@ public final class ColgramMenuChrome {
         private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bubblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pulseHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pulseRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Path[] cachedWavePaths = new android.graphics.Path[]{
                 new android.graphics.Path(), new android.graphics.Path()
         };
@@ -858,6 +1456,10 @@ public final class ColgramMenuChrome {
         private String[] lastChips;
         private ValueAnimator waveAnim;
         private ValueAnimator sheenAnim;
+        private ValueAnimator livePulseAnim;
+        private boolean livePulseActive = false;
+        private int livePulseColor = 0;
+        private float livePulsePhase = 0f;
         private float wavePhase = 0f;
         private float sheenProgress = -1f;
         private boolean sheenPlayed = false;
@@ -880,6 +1482,9 @@ public final class ColgramMenuChrome {
             waveCrestPaint.setStrokeWidth(Math.max(1f, dp(1.0f)));
             ripplePaint.setStyle(Paint.Style.STROKE);
             ripplePaint.setStrokeWidth(dp(1.6f));
+            pulseHaloPaint.setStyle(Paint.Style.FILL);
+            pulseRingPaint.setStyle(Paint.Style.STROKE);
+            pulseRingPaint.setStrokeWidth(dp(1.5f));
 
             card = new LinearLayout(context) {
                 @Override
@@ -891,7 +1496,11 @@ public final class ColgramMenuChrome {
 
                     boolean dark = Theme.isCurrentThemeDark();
                     boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
-                    int effAccent = cyber ? 0xFFFF3344 : currentAccent;
+                    int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+                    int effAccent = cyber
+                            ? 0xFFFF3344
+                            : ((customAccent != 0 && (currentAccent == COLOR_BLUE || currentAccent == COLOR_CYAN))
+                                    ? (0xFF000000 | customAccent) : currentAccent);
                     if (cachedGlow == null || cachedGlowW != w || cachedGlowH != h
                             || cachedGlowAccent != effAccent || cachedGlowDark != dark) {
                         cachedGlowW = w;
@@ -918,6 +1527,28 @@ public final class ColgramMenuChrome {
 
                     // Always draw the soft Telegram-Premium-style radial aura behind the emblem (0 allocs, 0 timers)
                     canvas.drawRect(0, 0, w, h, glowPaint);
+
+                    // Subtle breathing halo behind the hero emblem when live pulse is enabled
+                    if (livePulseActive && badgeIcon.getWidth() > 0) {
+                        int pulseBase = livePulseColor != 0 ? livePulseColor : effAccent;
+                        View parentRow = badgeIcon.getParent() instanceof View ? (View) badgeIcon.getParent() : null;
+                        float cx = (parentRow != null ? parentRow.getLeft() : 0f) + badgeIcon.getLeft() + badgeIcon.getWidth() * 0.5f;
+                        float cy = (parentRow != null ? parentRow.getTop() : 0f) + badgeIcon.getTop() + badgeIcon.getHeight() * 0.5f;
+                        float baseR = Math.max(badgeIcon.getWidth(), badgeIcon.getHeight()) * 0.52f;
+                        float breathe = 0.5f - 0.5f * (float) Math.cos(livePulsePhase * Math.PI * 2.0);
+                        float haloR = baseR + dp(4f + 7f * breathe);
+                        int fillAlpha = Math.round((dark ? 38f : 22f) * (0.45f + 0.55f * (1f - breathe)));
+                        pulseHaloPaint.setColor(withAlpha(pulseBase, fillAlpha));
+                        canvas.drawCircle(cx, cy, haloR, pulseHaloPaint);
+
+                        float ringProgress = livePulsePhase;
+                        float ringR = baseR + dp(2f) + dp(14f) * ringProgress;
+                        int ringAlpha = Math.round((1f - ringProgress) * (dark ? 88f : 56f));
+                        if (ringAlpha > 2) {
+                            pulseRingPaint.setColor(withAlpha(pulseBase, ringAlpha));
+                            canvas.drawCircle(cx, cy, ringR, pulseRingPaint);
+                        }
+                    }
 
                     if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
                             || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) {
@@ -1120,6 +1751,48 @@ public final class ColgramMenuChrome {
             sheenAnim.start();
         }
 
+        /** Enables or stops the subtle breathing halo behind the hero emblem when a feature/bypass is live. */
+        public void setLivePulse(boolean active, int accentColor) {
+            boolean changed = (livePulseActive != active) || (livePulseColor != accentColor);
+            livePulseActive = active;
+            livePulseColor = accentColor;
+            if (changed || (active && livePulseAnim == null)) {
+                syncLivePulseAnim();
+            }
+        }
+
+        private void syncLivePulseAnim() {
+            boolean shouldRun = livePulseActive
+                    && isAttachedToWindow()
+                    && getVisibility() == VISIBLE
+                    && getWindowVisibility() == VISIBLE
+                    && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                    && canRunRichMotion(getContext());
+            if (shouldRun) {
+                if (livePulseAnim == null) {
+                    livePulseAnim = ValueAnimator.ofFloat(0f, 1f);
+                    livePulseAnim.setDuration(2200L);
+                    livePulseAnim.setRepeatCount(ValueAnimator.INFINITE);
+                    livePulseAnim.setInterpolator(new LinearInterpolator());
+                    livePulseAnim.addUpdateListener(a -> {
+                        livePulsePhase = (float) a.getAnimatedValue();
+                        card.invalidate();
+                    });
+                    livePulseAnim.start();
+                }
+            } else {
+                if (livePulseAnim != null) {
+                    livePulseAnim.cancel();
+                    livePulseAnim.removeAllUpdateListeners();
+                    livePulseAnim = null;
+                }
+                livePulsePhase = 0f;
+                if (isAttachedToWindow()) {
+                    card.invalidate();
+                }
+            }
+        }
+
         private void syncWaveAnim(boolean visible) {
             // Static crisp wave phase (0.35f) -> 0 invalidations/sec, 0% idle GPU/CPU drain.
             if (waveAnim != null) {
@@ -1132,6 +1805,7 @@ public final class ColgramMenuChrome {
                 sheenAnim = null;
                 sheenProgress = -1f;
             }
+            syncLivePulseAnim();
             if (visible && isAttachedToWindow()) {
                 card.invalidate();
             }
@@ -1162,6 +1836,12 @@ public final class ColgramMenuChrome {
                 waveAnim.cancel();
                 waveAnim = null;
             }
+            if (livePulseAnim != null) {
+                livePulseAnim.cancel();
+                livePulseAnim.removeAllUpdateListeners();
+                livePulseAnim = null;
+            }
+            livePulsePhase = 0f;
             if (rippleAnim != null) {
                 rippleAnim.cancel();
                 rippleAnim = null;
@@ -1197,7 +1877,11 @@ public final class ColgramMenuChrome {
 
             boolean dark = Theme.isCurrentThemeDark();
             boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
-            int effectiveAccent = cyber ? 0xFFFF3344 : accentColor;
+            int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+            int effectiveAccent = cyber
+                    ? 0xFFFF3344
+                    : ((customAccent != 0 && (accentColor == COLOR_BLUE || accentColor == COLOR_CYAN))
+                            ? (0xFF000000 | customAccent) : accentColor);
             setBackgroundColor(Color.TRANSPARENT);
 
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
@@ -1310,6 +1994,7 @@ public final class ColgramMenuChrome {
             }
             chipsScroll.setVisibility(chipCount == 0 ? GONE : VISIBLE);
             cachedGlowAccent = 0; // refresh subtle radial tint cleanly
+            syncLivePulseAnim();
             card.invalidate();
         }
     }

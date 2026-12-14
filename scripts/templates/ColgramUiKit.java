@@ -11,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -493,33 +494,17 @@ public final class ColgramUiKit {
         root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override
             public void onViewAttachedToWindow(@NonNull View v) {
-                if (Boolean.TRUE.equals(v.getTag(0x636f6c1a))) return;
-                v.setTag(0x636f6c1a, Boolean.TRUE);
-                if (!ColgramMenuChrome.canRunRichMotion(v.getContext())) {
-                    return;
-                }
-                int count = Math.min(root.getChildCount(), 7);
-                for (int i = 1; i < count; i++) {
-                    View ch = root.getChildAt(i);
-                    if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
-                    ch.setTranslationY(dp(16));
-                    ch.setScaleY(0.985f);
-                    ch.animate()
-                            .translationY(0f)
-                            .scaleY(1f)
-                            .setDuration(240L)
-                            .setStartDelay((i - 1) * 18L)
-                            .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
-                            .start();
-                }
+                ColgramMenuChrome.Motion.playSheetContentStagger(root);
             }
 
             @Override
             public void onViewDetachedFromWindow(@NonNull View v) {
+                ColgramMenuChrome.Motion.cancelViewAnimations(root);
                 for (int i = 0; i < root.getChildCount(); i++) {
                     View ch = root.getChildAt(i);
                     if (ch != null) {
-                        ch.animate().cancel();
+                        ColgramMenuChrome.Motion.cancelViewAnimations(ch);
+                        ch.setAlpha(1f);
                         ch.setTranslationY(0f);
                         ch.setScaleY(1f);
                     }
@@ -2360,8 +2345,7 @@ public final class ColgramUiKit {
                 int inkPrimary = ColgramThemePolicy.ensureReadableOnSurface(
                         Theme.getColor(Theme.key_undo_infoColor), surface, 0xFFFFFFFF, 0xFF111820, 7.0);
                 int inkSecondary = darkSurface ? 0xFFB8C4D0 : 0xFF5A6875;
-                int readableAccent = ColgramThemePolicy.ensureAccentReadable(
-                        accent, surface, 0xFF7EC8FF, 0xFF1565C0, 4.0);
+                int readableAccent = ColgramMenuChrome.resolveReadableAccent(accent, surface, 4.0);
                 setBackground(makeRoundedBg(surface, 14f, darkSurface ? 0x16FFFFFF : 0x12000000, 0.5f));
                 iconBadge.setBackground(makeRoundedBg(withAlpha(readableAccent, 0x24), 10f, 0, 0f));
                 if (iconRes != 0) {
@@ -2560,6 +2544,217 @@ public final class ColgramUiKit {
     }
 
     /**
+     * Animated BypassShieldPulseView micro-scene: concentric radar/shield pulse rings
+     * synchronized to live Colgram bypass state (Emerald connected / Amber connecting / Crimson idle).
+     * Strictly gated by Motion/PowerSave and cleanly stopped on detach or visibility loss (0% idle drain).
+     */
+    public static final class BypassShieldPulseView extends View {
+        public static final int STATE_CONNECTED = 0;
+        public static final int STATE_CONNECTING = 1;
+        public static final int STATE_IDLE = 2;
+
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint coreFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint coreRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint shieldFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glyphPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path shieldPath = new Path();
+        private final Path checkPath = new Path();
+
+        private int state = STATE_IDLE;
+        private int stateColor = ColgramMenuChrome.COLOR_CRIMSON;
+        private float pulsePhase = 0f;
+        private ValueAnimator pulseAnim;
+        private int cachedW = -1;
+        private int cachedH = -1;
+
+        public BypassShieldPulseView(@NonNull Context context) {
+            super(context);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(dp(1.5f));
+            coreFillPaint.setStyle(Paint.Style.FILL);
+            coreRimPaint.setStyle(Paint.Style.STROKE);
+            coreRimPaint.setStrokeWidth(dp(1.1f));
+            shieldFillPaint.setStyle(Paint.Style.FILL);
+            glyphPaint.setStyle(Paint.Style.STROKE);
+            glyphPaint.setStrokeCap(Paint.Cap.ROUND);
+            glyphPaint.setStrokeJoin(Paint.Join.ROUND);
+            glyphPaint.setStrokeWidth(dp(1.7f));
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        public void setState(int newState, int color) {
+            int resolvedColor = color != 0 ? color : (newState == STATE_CONNECTED
+                    ? ColgramMenuChrome.COLOR_EMERALD
+                    : (newState == STATE_CONNECTING ? ColgramMenuChrome.COLOR_AMBER : ColgramMenuChrome.COLOR_CRIMSON));
+            boolean stateChanged = (this.state != newState);
+            this.state = newState;
+            this.stateColor = resolvedColor;
+            if (stateChanged && pulseAnim != null) {
+                stopAnimations();
+            }
+            syncAnim();
+            invalidate();
+        }
+
+        public int getState() {
+            return state;
+        }
+
+        private boolean canAnimate() {
+            return isAttachedToWindow()
+                    && getVisibility() == VISIBLE
+                    && getWindowVisibility() == VISIBLE
+                    && !ApplicationLoader.mainInterfacePaused
+                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext())
+                    && ColgramMenuChrome.Motion.isMotionAllowed(getContext());
+        }
+
+        private void syncAnim() {
+            if (canAnimate()) {
+                if (pulseAnim == null) {
+                    long dur = (state == STATE_CONNECTING) ? 1350L : (state == STATE_CONNECTED ? 2200L : 2800L);
+                    pulseAnim = ValueAnimator.ofFloat(0f, 1f);
+                    pulseAnim.setDuration(dur);
+                    pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
+                    pulseAnim.setInterpolator(new LinearInterpolator());
+                    pulseAnim.addUpdateListener(a -> {
+                        pulsePhase = (float) a.getAnimatedValue();
+                        invalidate();
+                    });
+                    pulseAnim.start();
+                }
+            } else {
+                stopAnimations();
+            }
+        }
+
+        public void stopAnimations() {
+            if (pulseAnim != null) {
+                pulseAnim.cancel();
+                pulseAnim.removeAllUpdateListeners();
+                pulseAnim = null;
+            }
+            pulsePhase = 0f;
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            syncAnim();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopAnimations();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onVisibilityChanged(@NonNull View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            if (visibility == VISIBLE) {
+                syncAnim();
+            } else {
+                stopAnimations();
+            }
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (visibility == VISIBLE) {
+                syncAnim();
+            } else {
+                stopAnimations();
+            }
+        }
+
+        private void ensureShieldGeometry(int w, int h) {
+            if (cachedW == w && cachedH == h) return;
+            cachedW = w;
+            cachedH = h;
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float s = Math.min(w, h) * 0.24f;
+            shieldPath.reset();
+            shieldPath.moveTo(cx, cy - s * 1.12f);
+            shieldPath.lineTo(cx + s * 0.96f, cy - s * 0.68f);
+            shieldPath.lineTo(cx + s * 0.96f, cy + s * 0.08f);
+            shieldPath.cubicTo(cx + s * 0.92f, cy + s * 0.72f, cx + s * 0.38f, cy + s * 1.04f, cx, cy + s * 1.22f);
+            shieldPath.cubicTo(cx - s * 0.38f, cy + s * 1.04f, cx - s * 0.92f, cy + s * 0.72f, cx - s * 0.96f, cy + s * 0.08f);
+            shieldPath.lineTo(cx - s * 0.96f, cy - s * 0.68f);
+            shieldPath.close();
+
+            checkPath.reset();
+            checkPath.moveTo(cx - s * 0.42f, cy + s * 0.04f);
+            checkPath.lineTo(cx - s * 0.10f, cy + s * 0.36f);
+            checkPath.lineTo(cx + s * 0.46f, cy - s * 0.28f);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            ensureShieldGeometry(w, h);
+
+            boolean dark = Theme.isCurrentThemeDark();
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float maxR = Math.min(w, h) * 0.47f;
+            float coreR = maxR * 0.60f;
+
+            // Concentric radar / shield pulse rings
+            if (pulseAnim != null) {
+                for (int i = 0; i < 2; i++) {
+                    float p = (pulsePhase + i * 0.5f) % 1f;
+                    float r = coreR + (maxR - coreR) * p;
+                    float fade = 1f - p;
+                    int alpha = Math.round(fade * fade * (dark ? 155f : 120f));
+                    if (alpha > 2) {
+                        ringPaint.setColor(withAlpha(stateColor, alpha));
+                        canvas.drawCircle(cx, cy, r, ringPaint);
+                    }
+                }
+            } else {
+                ringPaint.setColor(withAlpha(stateColor, dark ? 0x44 : 0x30));
+                canvas.drawCircle(cx, cy, coreR + (maxR - coreR) * 0.45f, ringPaint);
+            }
+
+            // Soft circular aura core + rim
+            coreFillPaint.setColor(withAlpha(stateColor, dark ? 0x34 : 0x20));
+            canvas.drawCircle(cx, cy, coreR, coreFillPaint);
+            coreRimPaint.setColor(withAlpha(stateColor, dark ? 0x88 : 0x62));
+            canvas.drawCircle(cx, cy, coreR, coreRimPaint);
+
+            // Crisp central shield emblem
+            shieldFillPaint.setColor(stateColor);
+            canvas.drawPath(shieldPath, shieldFillPaint);
+
+            int ink = ColgramThemePolicy.contrastInkOn(stateColor);
+            glyphPaint.setColor(ink);
+            if (state == STATE_CONNECTED) {
+                canvas.drawPath(checkPath, glyphPaint);
+            } else if (state == STATE_CONNECTING) {
+                float dotY = cy + dp(0.4f);
+                float span = dp(3.1f);
+                float wave = (float) Math.sin(pulsePhase * Math.PI * 2.0);
+                glyphPaint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(cx - span, dotY - Math.max(0f, wave) * dp(1.2f), dp(1.1f), glyphPaint);
+                canvas.drawCircle(cx, dotY - Math.max(0f, -wave) * dp(1.2f), dp(1.1f), glyphPaint);
+                canvas.drawCircle(cx + span, dotY - Math.max(0f, wave) * dp(1.2f), dp(1.1f), glyphPaint);
+                glyphPaint.setStyle(Paint.Style.STROKE);
+            } else {
+                canvas.drawLine(cx, cy - dp(2.6f), cx, cy + dp(1.0f), glyphPaint);
+                glyphPaint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(cx, cy + dp(3.1f), dp(1.05f), glyphPaint);
+                glyphPaint.setStyle(Paint.Style.STROKE);
+            }
+        }
+    }
+
+    /**
      * LiveTelemetryCardView — compact 120fps telemetry card mounted in Colgram Settings and ProxyList.
      *
      * Strictly uses Track 1 public static snapshots (no blocking I/O on main thread,
@@ -2569,7 +2764,7 @@ public final class ColgramUiKit {
         private static final long REFRESH_INTERVAL_MS = 2500L;
 
         private final LinearLayout card;
-        private final FrameLayout badge;
+        private final BypassShieldPulseView shieldPulseView;
         private final TextView titleView;
         private final TextView modePill;
         private final TextView chipRtt;
@@ -2609,9 +2804,8 @@ public final class ColgramUiKit {
             header.setGravity(Gravity.CENTER_VERTICAL);
             card.addView(header, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
-            badge = makeIconBadge(context, R.drawable.msg_speed_fast, pal.accentPrimary,
-                    withAlpha(pal.accentPrimary, 0x22), withAlpha(pal.accentPrimary, 0x44));
-            header.addView(badge, LayoutHelper.createLinear(ICON_BADGE_SIZE_DP, ICON_BADGE_SIZE_DP,
+            shieldPulseView = new BypassShieldPulseView(context);
+            header.addView(shieldPulseView, LayoutHelper.createLinear(40, 40,
                     Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
             titleView = new TextView(context);
@@ -2673,12 +2867,7 @@ public final class ColgramUiKit {
             int subtleRim = pal.dark ? 0x14FFFFFF : 0x0A000000;
             ColgramMenuChrome.attachTactileFeedback(card, CARD_RADIUS_DP, surfaceCol, subtleRim,
                     withAlpha(pal.accentPrimary, pal.dark ? 0x20 : 0x12));
-            int[] grad = ColgramMenuChrome.resolveSquircleGradient(pal.accentPrimary);
-            int iconInk = ColgramThemePolicy.contrastInkOn(grad[0]);
-            badge.setBackground(ColgramMenuChrome.createTelegramSquircleDrawable(pal.accentPrimary, ICON_BADGE_RADIUS_DP));
-            if (badge.getChildCount() > 0 && badge.getChildAt(0) instanceof ImageView) {
-                ((ImageView) badge.getChildAt(0)).setColorFilter(iconInk, PorterDuff.Mode.SRC_IN);
-            }
+            shieldPulseView.invalidate();
             titleView.setTextColor(pal.textPrimary);
             lineStealth.setTextColor(pal.textSecondary);
             lineBridge.setTextColor(pal.textSecondary);
@@ -2743,13 +2932,18 @@ public final class ColgramUiKit {
 
             String unifiedStatus = ColgramDpiBypass.unifiedUserStatus(
                     sysWideActive, externalVpn, warpActive, userProxyActive);
-            int pillColor = ("WARP".equals(unifiedStatus)
+            boolean connected = "WARP".equals(unifiedStatus)
                     || "АКТИВЕН".equals(unifiedStatus)
                     || "ВСЕ ПРИЛОЖЕНИЯ".equals(unifiedStatus)
                     || "VPN".equals(unifiedStatus)
-                    || "ПРОКСИ".equals(unifiedStatus))
+                    || "ПРОКСИ".equals(unifiedStatus);
+            int shieldState = connected
+                    ? BypassShieldPulseView.STATE_CONNECTED
+                    : (bound ? BypassShieldPulseView.STATE_CONNECTING : BypassShieldPulseView.STATE_IDLE);
+            int pillColor = connected
                     ? pal.semanticEmerald
                     : (bound ? pal.semanticAmber : pal.semanticCrimson);
+            shieldPulseView.setState(shieldState, pillColor);
             modePill.setText(!TextUtils.isEmpty(unifiedStatus)
                     ? unifiedStatus
                     : (TextUtils.isEmpty(modeLabel) ? (bound ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ") : modeLabel));
@@ -2813,6 +3007,7 @@ public final class ColgramUiKit {
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
             refreshHandler.removeCallbacks(refreshTick);
+            shieldPulseView.stopAnimations();
         }
 
         @Override
@@ -2825,6 +3020,131 @@ public final class ColgramUiKit {
         protected void onVisibilityChanged(@NonNull View changedView, int visibility) {
             super.onVisibilityChanged(changedView, visibility);
             syncPolling();
+        }
+    }
+
+    /**
+     * Reusable contextual Professor Koliti tip banner with tactile accent CTA opening an interactive guide.
+     * Clean native Telegram 12.x card chrome — zero AI-slop hexes, zero emoji spam, theme-coherent across
+     * Day / Night / Cyber / Custom accents.
+     */
+    public static LinearLayout createKolitiTipBanner(Context ctx, String tipText, Runnable onOpenGuide) {
+        return createKolitiTipBanner(ctx, null,
+                isRu() ? "Подсказка Колити" : "Koliti Tip",
+                tipText,
+                isRu() ? "Показать" : "Show guide",
+                0,
+                onOpenGuide);
+    }
+
+    public static LinearLayout createKolitiTipBanner(Context ctx, Theme.ResourcesProvider rp,
+                                                     String title, String tipText, String ctaLabel,
+                                                     int accentColor, Runnable onOpenGuide) {
+        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
+        int surface = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
+        if ((surface >>> 24) < 0xE0) {
+            surface = pal.cardSurface;
+        }
+        int effAccent = accentColor != 0 ? accentColor : pal.accentPrimary;
+        int readableAccent = ColgramMenuChrome.resolveReadableAccent(effAccent, surface, 4.5);
+
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        int subtleRim = withAlpha(effAccent, pal.dark ? 0x3A : 0x24);
+        card.setBackground(makeRoundedBg(surface, CARD_RADIUS_DP, subtleRim, 0.85f));
+
+        FrameLayout badge = makeIconBadge(ctx, R.drawable.msg_info, effAccent,
+                withAlpha(effAccent, pal.dark ? 0x28 : 0x16), 0);
+        card.addView(badge, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
+
+        LinearLayout textCol = new LinearLayout(ctx);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        card.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
+
+        TextView titleTv = new TextView(ctx);
+        titleTv.setText(TextUtils.isEmpty(title) ? (isRu() ? "Подсказка Колити" : "Koliti Tip") : title);
+        titleTv.setTextColor(readableAccent);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        titleTv.setTypeface(AndroidUtilities.bold());
+        titleTv.setMaxLines(1);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        textCol.addView(titleTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView tipTv = new TextView(ctx);
+        tipTv.setText(tipText == null ? "" : tipText);
+        tipTv.setTextColor(pal.textSecondary);
+        tipTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.2f);
+        tipTv.setLineSpacing(dp(1.5f), 1.0f);
+        tipTv.setMaxLines(3);
+        tipTv.setEllipsize(TextUtils.TruncateAt.END);
+        textCol.addView(tipTv, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+
+        if (onOpenGuide != null) {
+            TextView cta = new TextView(ctx);
+            cta.setText(TextUtils.isEmpty(ctaLabel) ? (isRu() ? "Гайд" : "Guide") : ctaLabel);
+            cta.setTextColor(readableAccent);
+            cta.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.8f);
+            cta.setTypeface(AndroidUtilities.bold());
+            cta.setSingleLine(true);
+            cta.setGravity(Gravity.CENTER);
+            cta.setPadding(dp(10), dp(6), dp(10), dp(6));
+            cta.setBackground(makeRoundedBg(withAlpha(effAccent, pal.dark ? 0x28 : 0x16), PILL_RADIUS_DP, 0, 0f));
+            ColgramMenuChrome.Motion.attachPremiumRipple(cta, effAccent, PILL_RADIUS_DP);
+            cta.setOnClickListener(v -> onOpenGuide.run());
+            card.addView(cta, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+
+            ColgramMenuChrome.Motion.attachPremiumRipple(card, effAccent, CARD_RADIUS_DP);
+            card.setOnClickListener(v -> onOpenGuide.run());
+        }
+        return card;
+    }
+
+    /** Section-safe RecyclerListView cell hosting a live theme-aware contextual Koliti tip banner. */
+    public static final class KolitiTipBannerCell extends FrameLayout {
+        private final Theme.ResourcesProvider rp;
+        private String lastTitle = "";
+        private String lastTip = "";
+        private String lastCta = "";
+        private int lastAccent = 0;
+        private Runnable lastAction;
+
+        public KolitiTipBannerCell(@NonNull Context context) {
+            this(context, null);
+        }
+
+        public KolitiTipBannerCell(@NonNull Context context, Theme.ResourcesProvider rp) {
+            super(context);
+            this.rp = rp;
+            setTag(org.telegram.ui.Components.RecyclerListView.TAG_NOT_SECTION);
+            setLayoutParams(new RecyclerView.LayoutParams(
+                    RecyclerView.LayoutParams.MATCH_PARENT,
+                    RecyclerView.LayoutParams.WRAP_CONTENT
+            ));
+            setPadding(dp(12), dp(4), dp(12), dp(8));
+        }
+
+        public void bind(String title, String tipText, String ctaLabel, int accentColor, Runnable onOpenGuide) {
+            this.lastTitle = title;
+            this.lastTip = tipText;
+            this.lastCta = ctaLabel;
+            this.lastAccent = accentColor;
+            this.lastAction = onOpenGuide;
+            rebuild();
+        }
+
+        public void updateTheme() {
+            if (!TextUtils.isEmpty(lastTip) || !TextUtils.isEmpty(lastTitle)) {
+                rebuild();
+            }
+        }
+
+        private void rebuild() {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            removeAllViews();
+            LinearLayout banner = createKolitiTipBanner(getContext(), rp, lastTitle, lastTip, lastCta, lastAccent, lastAction);
+            addView(banner, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         }
     }
 }

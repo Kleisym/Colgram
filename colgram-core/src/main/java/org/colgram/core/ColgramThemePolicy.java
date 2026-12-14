@@ -531,6 +531,130 @@ public final class ColgramThemePolicy {
         return contrastInkOn(solidCircle);
     }
 
+    /**
+     * Detects stock Telegram azure/sky/cobalt blue accent & pressed colors (e.g. {@code 0xff229af0},
+     * {@code 0xff2288d1}, {@code 0xff569dd6}, {@code 0xff52a8ff}, {@code 0xff3390ec}) so non-blue
+     * themes (Cyber Red, Crimson, Purple, Green, Amber, custom {@code .attheme} accents) never flash
+     * stock blue on press.
+     */
+    public static boolean isStockTelegramBlue(int argb) {
+        if ((argb >>> 24) < 0x20) {
+            return false;
+        }
+        int rgb = argb & 0x00ffffff;
+        if (rgb == 0x229af0 || rgb == 0x2288d1 || rgb == 0x569dd6 || rgb == 0x52a8ff
+                || rgb == 0x3390ec || rgb == 0x2481cc || rgb == 0x3799e7 || rgb == 0x448ccc
+                || rgb == 0x5dade8 || rgb == 0x1f89db || rgb == 0x3a95d4 || rgb == 0x1c93e3
+                || rgb == 0x1e88d3 || rgb == 0x298acf || rgb == 0x50a8eb || rgb == 0x64b5ef
+                || rgb == 0x56baf0 || rgb == 0x459bd8 || rgb == 0x1565c0 || rgb == 0x7ec8ff) {
+            return true;
+        }
+        int r = (argb >>> 16) & 255;
+        int g = (argb >>> 8) & 255;
+        int b = argb & 255;
+        if (chroma(argb) < 28 || b <= r + 24 || b < g) {
+            return false;
+        }
+        double h = hueDegrees(argb);
+        return h >= 195.0 && h <= 232.0;
+    }
+
+    /**
+     * Derives a hue-coherent darkened press shade from {@code baseColor} (or lifts ultra-dark
+     * bases slightly toward white) so pressed buttons stay visibly distinct with crisp contrast
+     * while preserving exact accent hue and alpha.
+     */
+    public static int darkenAccentForPressed(int baseColor) {
+        if (baseColor == 0) {
+            return 0;
+        }
+        int alpha = baseColor >>> 24;
+        if (alpha == 0) {
+            alpha = 0xff;
+        }
+        int solid = baseColor | 0xff000000;
+        int shifted = luminance(solid) < 0.045
+                ? mix(solid, WHITE, 0.16)
+                : mix(solid, BLACK, 0.20);
+        return (shifted & 0x00ffffff) | (alpha << 24);
+    }
+
+    /**
+     * Universal pressed-hue guard: whenever {@code rawPressed} (e.g.
+     * {@code key_featuredStickers_addButtonPressed} or {@code key_chats_actionPressedBackground})
+     * leaks stock Telegram blue or drifts > 40 deg in hue while {@code baseColor} is a non-blue
+     * accent (Cyber Red, Crimson, Purple, Green, Amber, or custom {@code .attheme}), returns a
+     * hue-coherent darkened press shade via {@link #darkenAccentForPressed(int)}. Preserves stock
+     * blue pressed shades when {@code baseColor} is itself blue, and preserves hue-neutral ripples.
+     */
+    public static int resolvePressedAccent(int baseColor, int rawPressed) {
+        if (baseColor == 0 || (baseColor >>> 24) < 0x20) {
+            return rawPressed;
+        }
+        int solidBase = solidSurface(baseColor);
+        int rawAlpha = rawPressed >>> 24;
+        if (rawPressed == 0 || rawAlpha == 0) {
+            return darkenAccentForPressed(solidBase);
+        }
+        int solidPressed = rawPressed | 0xff000000;
+        int baseChroma = chroma(solidBase);
+        int pressedChroma = chroma(solidPressed);
+
+        if (pressedChroma < 20) {
+            if (rawAlpha >= 0xe0 && solidPressed == solidBase) {
+                return darkenAccentForPressed(solidBase);
+            }
+            return rawPressed;
+        }
+
+        double baseHue = hueDegrees(solidBase);
+        double pressedHue = hueDegrees(solidPressed);
+        boolean baseIsBlue = baseChroma >= 20 && baseHue >= 190.0 && baseHue <= 245.0;
+        boolean pressedIsStockBlue = isStockTelegramBlue(solidPressed);
+
+        if (!baseIsBlue && pressedIsStockBlue) {
+            int derived = darkenAccentForPressed(solidBase);
+            return rawAlpha >= 0xe0 ? derived : ((derived & 0x00ffffff) | (rawAlpha << 24));
+        }
+        if (baseChroma >= 24 && baseHue >= 0.0 && pressedHue >= 0.0 && hueDistance(baseHue, pressedHue) > 40.0) {
+            int derived = darkenAccentForPressed(solidBase);
+            return rawAlpha >= 0xe0 ? derived : ((derived & 0x00ffffff) | (rawAlpha << 24));
+        }
+        if (rawAlpha >= 0xe0 && solidPressed == solidBase) {
+            return darkenAccentForPressed(solidBase);
+        }
+        return rawPressed;
+    }
+
+    private static double hueDegrees(int color) {
+        int r = (color >>> 16) & 255;
+        int g = (color >>> 8) & 255;
+        int b = color & 255;
+        int max = Math.max(r, Math.max(g, b));
+        int min = Math.min(r, Math.min(g, b));
+        int delta = max - min;
+        if (delta == 0) {
+            return -1.0;
+        }
+        double h;
+        if (max == r) {
+            h = 60.0 * (((g - b) / (double) delta) % 6.0);
+        } else if (max == g) {
+            h = 60.0 * (((b - r) / (double) delta) + 2.0);
+        } else {
+            h = 60.0 * (((r - g) / (double) delta) + 4.0);
+        }
+        if (h < 0.0) {
+            h += 360.0;
+        }
+        return h;
+    }
+
+    private static double hueDistance(double h1, double h2) {
+        double d = Math.abs(h1 - h2);
+        return d > 180.0 ? 360.0 - d : d;
+    }
+
     public static int perceivedLuma(int color) {
         int r = (color >>> 16) & 255;
         int g = (color >>> 8) & 255;

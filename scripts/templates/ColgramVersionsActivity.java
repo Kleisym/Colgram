@@ -1,5 +1,7 @@
 package org.telegram.ui;
 
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +12,7 @@ import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.LinearInterpolator;
 import android.widget.FrameLayout;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -28,6 +31,7 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.browser.Browser;
 import org.telegram.ui.ActionBar.ActionBar;
+import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeDescription;
@@ -85,6 +89,7 @@ public class ColgramVersionsActivity extends BaseFragment {
     private static final String UPSTREAM_REPO = "DrKLO/Telegram";
 
     private static final int MENU_REFRESH = 1;
+    private static final int MENU_GUIDE = 2;
 
     private static final int ACTION_NONE = 0;
     private static final int ACTION_TOGGLE_AUTO = 1;
@@ -96,6 +101,8 @@ public class ColgramVersionsActivity extends BaseFragment {
 
     private RecyclerListView listView;
     private ListAdapter listAdapter;
+    private ActionBarMenuItem refreshMenuItem;
+    private ObjectAnimator refreshSpinAnim;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -164,7 +171,21 @@ public class ColgramVersionsActivity extends BaseFragment {
         actionBar.setAllowOverlayTitle(true);
         actionBar.setTitle("Версии и обновления");
         ColgramMenuChrome.styleActionBar(actionBar);
-        actionBar.createMenu().addItem(MENU_REFRESH, R.drawable.msg_retry).setContentDescription("Проверить обновления");
+        org.telegram.ui.ActionBar.ActionBarMenu actionMenu = actionBar.createMenu();
+        refreshMenuItem = actionMenu.addItem(MENU_REFRESH, R.drawable.msg_retry);
+        refreshMenuItem.setContentDescription("Проверить обновления");
+        refreshMenuItem.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                syncRefreshSpinAnim();
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                stopRefreshSpinAnim();
+            }
+        });
+        actionMenu.addItem(MENU_GUIDE, R.drawable.msg_info).setContentDescription("Гайд Колити по версиям");
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
             public void onItemClick(int id) {
@@ -172,6 +193,8 @@ public class ColgramVersionsActivity extends BaseFragment {
                     finishFragment();
                 } else if (id == MENU_REFRESH) {
                     triggerManualCheck();
+                } else if (id == MENU_GUIDE) {
+                    ColgramGuideSheet.showGuide(ColgramVersionsActivity.this, ColgramGuideSheet.GUIDE_UPDATES);
                 }
             }
         });
@@ -188,6 +211,11 @@ public class ColgramVersionsActivity extends BaseFragment {
 
         listAdapter = new ListAdapter(context);
         listView.setAdapter(listAdapter);
+        listView.post(() -> {
+            if (listView != null && listView.isAttachedToWindow()) {
+                ColgramMenuChrome.Motion.playSectionIconPop(listView);
+            }
+        });
 
         listView.setOnItemClickListener((view, position) -> {
             if (position < 0 || position >= rows.size()) return;
@@ -237,10 +265,45 @@ public class ColgramVersionsActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        stopRefreshSpinAnim();
         ColgramUpdater.attachProgressListener(null);
         mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         super.onFragmentDestroy();
+    }
+
+    private void syncRefreshSpinAnim() {
+        if (destroyed || refreshMenuItem == null) {
+            stopRefreshSpinAnim();
+            return;
+        }
+        View target = refreshMenuItem.getContentView() != null ? refreshMenuItem.getContentView() : refreshMenuItem;
+        boolean spinning = (releasesLoading || tagsLoading)
+                && target.isAttachedToWindow()
+                && target.getVisibility() == View.VISIBLE
+                && ColgramMenuChrome.Motion.isMotionAllowed(target.getContext());
+        if (spinning) {
+            if (refreshSpinAnim == null) {
+                refreshSpinAnim = ObjectAnimator.ofFloat(target, View.ROTATION, 0f, 360f);
+                refreshSpinAnim.setDuration(860L);
+                refreshSpinAnim.setRepeatCount(ValueAnimator.INFINITE);
+                refreshSpinAnim.setInterpolator(new LinearInterpolator());
+                refreshSpinAnim.start();
+            }
+        } else {
+            stopRefreshSpinAnim();
+        }
+    }
+
+    private void stopRefreshSpinAnim() {
+        if (refreshSpinAnim != null) {
+            refreshSpinAnim.cancel();
+            refreshSpinAnim = null;
+        }
+        if (refreshMenuItem != null) {
+            View target = refreshMenuItem.getContentView() != null ? refreshMenuItem.getContentView() : refreshMenuItem;
+            target.setRotation(0f);
+        }
     }
 
     private boolean safeExecute(Runnable task) {
@@ -262,6 +325,7 @@ public class ColgramVersionsActivity extends BaseFragment {
         rows.clear();
 
         rows.add(new Row(10, "hero", null, null, null, null));
+        rows.add(new Row(11, "koliti_tip", null, null, null, null));
         ColgramUpdater.DownloadSnapshot activeDl = ColgramUpdater.getActiveDownloadSnapshot();
         if (ColgramUpdater.isDownloadActive() && activeDl != null && activeDl.active) {
             String dlSub = activeDl.secondaryText.isEmpty()
@@ -343,6 +407,7 @@ public class ColgramVersionsActivity extends BaseFragment {
         rows.add(new Row(5, null, null, null, null, null));
 
         if (listAdapter != null) listAdapter.notifyDataSetChanged();
+        syncRefreshSpinAnim();
     }
 
     private String findNewestUpstreamTag() {
@@ -1129,7 +1194,7 @@ public class ColgramVersionsActivity extends BaseFragment {
             int pos = holder.getAdapterPosition();
             if (pos < 0 || pos >= rows.size()) return false;
             Row r = rows.get(pos);
-            if (r.type == 0 || r.type == 5 || r.type == 10) return false;
+            if (r.type == 0 || r.type == 5 || r.type == 10 || r.type == 11) return false;
             if (r.type == 4 && r.actionId == ACTION_NONE && r.url == null) return false;
             return true;
         }
@@ -1140,6 +1205,7 @@ public class ColgramVersionsActivity extends BaseFragment {
             Row row = rows.get(position);
             int type = row.type;
             if (type == 10) return 10;
+            if (type == 11) return 11;
             if (type == 0) return 0;
             if (type == 1) return 1;
             if (type == 5) return 5;
@@ -1151,6 +1217,9 @@ public class ColgramVersionsActivity extends BaseFragment {
             View view;
             if (viewType == 10) {
                 view = new ColgramMenuChrome.HeroBannerCell(mContext);
+                view.setTag(RecyclerListView.TAG_NOT_SECTION);
+            } else if (viewType == 11) {
+                view = new ColgramUiKit.KolitiTipBannerCell(mContext, resourceProvider);
                 view.setTag(RecyclerListView.TAG_NOT_SECTION);
             } else if (viewType == 0) {
                 view = new HeaderCell(mContext);
@@ -1193,6 +1262,20 @@ public class ColgramVersionsActivity extends BaseFragment {
                         "Релизы: " + releases.size(),
                         "Теги: " + upstreamTags.size(),
                         ColgramConfig.isAutoUpdateEnabled() ? "Авто: ВКЛ" : "Авто: ВЫКЛ");
+                boolean heroLive = releasesLoading || tagsLoading || upstreamNewer || ColgramUpdater.isDownloadActive();
+                hero.setLivePulse(heroLive, accent);
+                ColgramMenuChrome.Motion.playHeroEntrance(hero);
+            } else if (vt == 11) {
+                ColgramUiKit.KolitiTipBannerCell tipCell = (ColgramUiKit.KolitiTipBannerCell) holder.itemView;
+                String editionHint = isKolitiFlavor()
+                        ? "У вас редакция Koliti AI (с ассистентом). Обновления качаются в 4 потока с проверкой SHA-256 без потери чатов."
+                        : "У вас лёгкая «Основная» редакция без весов ИИ. Релизы качаются в 4 потока с SHA-256 поверх текущей версии.";
+                tipCell.bind(
+                        "Подсказка Колити · Основная vs Koliti AI",
+                        editionHint,
+                        "Гайд",
+                        ColgramMenuChrome.COLOR_EMERALD,
+                        () -> ColgramGuideSheet.showGuide(ColgramVersionsActivity.this, ColgramGuideSheet.GUIDE_UPDATES));
             } else if (vt == 0) {
                 HeaderCell hc = (HeaderCell) holder.itemView;
                 hc.setText(row.title);
@@ -1244,6 +1327,8 @@ public class ColgramVersionsActivity extends BaseFragment {
                     View ch = listView.getChildAt(i);
                     if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
                         ((ColgramMenuChrome.HeroBannerCell) ch).updateTheme();
+                    } else if (ch instanceof ColgramUiKit.KolitiTipBannerCell) {
+                        ((ColgramUiKit.KolitiTipBannerCell) ch).updateTheme();
                     }
                 }
             }

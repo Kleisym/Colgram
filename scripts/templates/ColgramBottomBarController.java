@@ -210,7 +210,13 @@ public final class ColgramBottomBarController {
     public void onBlurColorsUpdated() {
         int unselected = activity.getThemedColor(Theme.key_glass_tabUnselected);
         int selected = activity.getThemedColor(Theme.key_glass_tabSelected);
+        if (selected == 0) {
+            selected = resolveActiveDockAccent(resourceProvider);
+        }
         int selectedText = activity.getThemedColor(Theme.key_glass_tabSelectedText);
+        if (selectedText == 0) {
+            selectedText = selected;
+        }
         int defaultText = activity.getThemedColor(Theme.key_glass_defaultText);
         if (defaultText == 0) {
             defaultText = unselected;
@@ -267,12 +273,39 @@ public final class ColgramBottomBarController {
         }
         int unselected = activity.getThemedColor(Theme.key_glass_tabUnselected);
         int selected = activity.getThemedColor(Theme.key_glass_tabSelected);
+        if (selected == 0) {
+            selected = resolveActiveDockAccent(resourceProvider);
+        }
         int selectedText = activity.getThemedColor(Theme.key_glass_tabSelectedText);
+        if (selectedText == 0) {
+            selectedText = selected;
+        }
         int defaultText = activity.getThemedColor(Theme.key_glass_defaultText);
         if (defaultText == 0) {
             defaultText = unselected;
         }
         updateExtraTabsPalette(unselected, selected, selectedText, defaultText);
+    }
+
+    private static int resolveActiveDockAccent(Theme.ResourcesProvider rp) {
+        int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        if (customAccent != 0) {
+            return 0xFF000000 | customAccent;
+        }
+        boolean dark = rp != null ? rp.isDark() : Theme.isCurrentThemeDark();
+        if (dark && org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {
+            return 0xFFFF3344;
+        }
+        int acc = Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+        if (acc != 0) {
+            return acc;
+        }
+        acc = Theme.getColor(Theme.key_chats_actionBackground, rp);
+        if (acc != 0) {
+            return acc;
+        }
+        acc = Theme.getColor(Theme.key_telegram_color, rp);
+        return acc != 0 ? acc : (dark ? 0xFFF8FAFC : 0xFF111820);
     }
 
     private void onConfigChanged() {
@@ -1138,7 +1171,7 @@ public final class ColgramBottomBarController {
         private final RectF pillRect = new RectF();
         private int pageCount = 1;
         private float scrollProgress = 0f;
-        private int activeColor = 0xFF3390EC;
+        private int activeColor;
         private int inactiveColor = 0x55888888;
 
         ColgramPageDotsView(Context context) {
@@ -1162,7 +1195,7 @@ public final class ColgramBottomBarController {
         }
 
         void updateThemeColors(int selected, int unselected) {
-            this.activeColor = selected != 0 ? selected : 0xFF3390EC;
+            this.activeColor = selected != 0 ? selected : resolveActiveDockAccent(null);
             this.inactiveColor = Theme.multAlpha(unselected != 0 ? unselected : 0xFF94A3B8, 0.42f);
             invalidate();
         }

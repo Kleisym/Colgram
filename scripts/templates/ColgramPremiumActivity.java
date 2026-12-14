@@ -15,6 +15,8 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramBuildFlags;
 import org.colgram.core.ColgramConfig;
+import org.colgram.core.ColgramDesignConfig;
+import org.colgram.core.ColgramFreePremiumStickers;
 import org.colgram.core.ColgramPremiumConfig;
 import org.colgram.core.ColgramSavedTagsStore;
 import org.colgram.core.ColgramShieldConfig;
@@ -53,6 +55,15 @@ public class ColgramPremiumActivity extends BaseFragment {
     private int rowCount;
     private int heroRow;
 
+    private int unlocksHeaderRow;
+    private int freePremiumStickersRow;
+    private int downloadSpeedBoostRow;
+    private int hidePremiumUpsellsRow;
+    private int localProfileCosmeticsRow;
+    private int fakeChatPremiumEmojiRow;
+    private int kolitiGuideTipRow;
+    private int unlocksSectionRow;
+
     private int savedHeaderRow;
     private int savedTagsToggleRow;
     private int savedTagsExportRow;
@@ -90,6 +101,8 @@ public class ColgramPremiumActivity extends BaseFragment {
         super.onFragmentCreate();
         Context ctx = getParentActivity() != null ? getParentActivity() : org.telegram.messenger.ApplicationLoader.applicationContext;
         ColgramPremiumConfig.init(ctx);
+        ColgramDesignConfig.init(ctx);
+        ColgramFreePremiumStickers.isEnabled(ctx);
         ColgramSavedTagsStore.init(ctx);
         ColgramShieldConfig.init(ctx);
         updateRows();
@@ -99,6 +112,15 @@ public class ColgramPremiumActivity extends BaseFragment {
     private void updateRows() {
         rowCount = 0;
         heroRow = rowCount++;
+
+        unlocksHeaderRow = rowCount++;
+        freePremiumStickersRow = rowCount++;
+        downloadSpeedBoostRow = rowCount++;
+        hidePremiumUpsellsRow = rowCount++;
+        localProfileCosmeticsRow = rowCount++;
+        fakeChatPremiumEmojiRow = rowCount++;
+        kolitiGuideTipRow = rowCount++;
+        unlocksSectionRow = rowCount++;
 
         savedHeaderRow = rowCount++;
         savedTagsToggleRow = rowCount++;
@@ -150,7 +172,7 @@ public class ColgramPremiumActivity extends BaseFragment {
                 if (id == -1) {
                     finishFragment();
                 } else if (id == 901) {
-                    ColgramGuideSheet.showGuide(ColgramPremiumActivity.this, ColgramGuideSheet.GUIDE_CHATS_FILTERS);
+                    ColgramGuideSheet.show(ColgramPremiumActivity.this, "premium");
                 }
             }
         });
@@ -187,7 +209,38 @@ public class ColgramPremiumActivity extends BaseFragment {
 
     private void handleRowClick(View view, int position) {
         Activity act = getParentActivity();
-        if (position == savedTagsToggleRow) {
+        Context appCtx = act != null ? act.getApplicationContext() : org.telegram.messenger.ApplicationLoader.applicationContext;
+        if (position == freePremiumStickersRow) {
+            boolean next = !ColgramFreePremiumStickers.isEnabled(appCtx);
+            ColgramFreePremiumStickers.setEnabled(appCtx, next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
+            ColgramUiKit.showNotice(this, R.drawable.msg_sticker,
+                    next ? "Бесплатные Premium-стикеры включены" : "Бесплатные Premium-стикеры отключены", false);
+        } else if (position == downloadSpeedBoostRow) {
+            boolean next = !ColgramDesignConfig.isDownloadSpeedBoostEnabled();
+            ColgramDesignConfig.setDownloadSpeedBoostEnabled(next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
+            ColgramUiKit.showNotice(this, R.drawable.msg_speed,
+                    next ? "Ускорение скачивания файлов активно" : "Ускорение скачивания отключено", false);
+        } else if (position == hidePremiumUpsellsRow) {
+            boolean next = !ColgramPremiumConfig.isHidePremiumUpsellsEnabled();
+            ColgramPremiumConfig.setHidePremiumUpsellsEnabled(next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
+            ColgramUiKit.showNotice(this, R.drawable.msg_block,
+                    next ? "Навязчивые баннеры покупки Premium скрыты" : "Подсказки Telegram Premium возвращены", false);
+        } else if (position == localProfileCosmeticsRow) {
+            if (!canNavigateNow()) return;
+            presentFragment(new ColgramLocalProfileActivity());
+        } else if (position == fakeChatPremiumEmojiRow) {
+            if (!canNavigateNow()) return;
+            presentFragment(new ColgramFakeChatListActivity());
+        } else if (position == kolitiGuideTipRow) {
+            ColgramGuideSheet.show(ColgramPremiumActivity.this, "premium");
+        } else if (position == savedTagsToggleRow) {
             boolean next = !ColgramPremiumConfig.isSavedTagsEnabled();
             ColgramPremiumConfig.setSavedTagsEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
@@ -247,22 +300,27 @@ public class ColgramPremiumActivity extends BaseFragment {
             boolean next = !ColgramPremiumConfig.isBypassNoForwardsEnabled();
             ColgramPremiumConfig.setBypassNoForwardsEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
         } else if (position == localSttRow) {
             boolean next = !ColgramPremiumConfig.isLocalVoiceTranscribeEnabled();
             ColgramPremiumConfig.setLocalVoiceTranscribeEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
         } else if (position == localSttFirstRow) {
             boolean next = !ColgramPremiumConfig.isLocalVoiceTranscribeLocalFirst();
             ColgramPremiumConfig.setLocalVoiceTranscribeLocalFirst(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
         } else if (position == localTranslatorRow) {
             boolean next = !ColgramPremiumConfig.isLocalTranslatorEnabled();
             ColgramPremiumConfig.setLocalTranslatorEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
         } else if (position == hideStoriesRow) {
             boolean next = !ColgramPremiumConfig.isHideStoriesEnabled();
             ColgramPremiumConfig.setHideStoriesEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.storiesEnabledUpdate);
             ColgramUiKit.showNotice(this, R.drawable.msg_stories_archive,
                     next ? "Лента историй скрыта" : "Лента историй возвращена", false);
@@ -270,6 +328,7 @@ public class ColgramPremiumActivity extends BaseFragment {
             boolean next = !ColgramPremiumConfig.isAutoHideArchiveEnabled();
             ColgramPremiumConfig.setAutoHideArchiveEnabled(next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            if (listAdapter != null && heroRow >= 0) listAdapter.notifyItemChanged(heroRow);
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogsNeedReload);
         } else if (position == startFolderRow) {
             showStartFolderPicker();
@@ -425,17 +484,19 @@ public class ColgramPremiumActivity extends BaseFragment {
         @Override
         public int getItemViewType(int position) {
             if (position == heroRow) return 5;
-            if (position == savedHeaderRow || position == adsLimitsHeaderRow
+            if (position == unlocksHeaderRow || position == savedHeaderRow || position == adsLimitsHeaderRow
                     || position == voiceTranslateHeaderRow || position == comfortHeaderRow
                     || position == privacyStorageHeaderRow) {
                 return 0;
             }
-            if (position == savedSectionRow || position == adsLimitsSectionRow
+            if (position == unlocksSectionRow || position == savedSectionRow || position == adsLimitsSectionRow
                     || position == voiceTranslateSectionRow || position == comfortSectionRow) {
                 return 2;
             }
             if (position == footerInfoRow) return 4;
-            if (position == savedTagsExportRow || position == savedTagsImportRow
+            if (position == localProfileCosmeticsRow || position == fakeChatPremiumEmojiRow
+                    || position == kolitiGuideTipRow
+                    || position == savedTagsExportRow || position == savedTagsImportRow
                     || position == startFolderRow || position == doubleTapReactionRow
                     || position == appIconsRow || position == infiniteStorageRow
                     || position == ghostHubRow || position == antiSpamHubRow || position == defenderHubRow) {
@@ -482,20 +543,27 @@ public class ColgramPremiumActivity extends BaseFragment {
 
             if (type == 5) {
                 ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
+                Context ctx = mContext != null ? mContext : org.telegram.messenger.ApplicationLoader.applicationContext;
+                boolean freeStickers = ColgramFreePremiumStickers.isEnabled(ctx);
+                boolean speedBoost = ColgramDesignConfig.isDownloadSpeedBoostEnabled();
+                int activeCount = ColgramPremiumConfig.getActiveFeatureCount(freeStickers, speedBoost);
                 int taggedCount = ColgramSavedTagsStore.getTotalTaggedMessagesCount(currentAccount);
                 hero.bind(
                         R.drawable.msg_reactions,
                         ColgramMenuChrome.COLOR_VIOLET,
                         "Colgram Premium+",
-                        "Локальные улучшения чатов и интерфейса",
-                        "АКТИВНО",
+                        "Бесплатные локальные функции Telegram Premium",
+                        "АКТИВНО: " + activeCount,
+                        freeStickers ? "Стикеры FREE" : "Стикеры выкл",
                         ColgramPremiumConfig.isBlockSponsoredAdsEnabled() ? "Без рекламы" : "Реклама вкл",
-                        "Тегов: " + taggedCount,
-                        ColgramBuildFlags.KOLITI_ENABLED ? "Офлайн STT (Koliti)" : "Локальный STT + Перевод"
+                        "Тегов: " + taggedCount + " · " + (ColgramBuildFlags.KOLITI_ENABLED ? "Koliti STT" : "Локальный STT")
                 );
             } else if (type == 0) {
                 HeaderCell hc = (HeaderCell) holder.itemView;
-                if (position == savedHeaderRow) {
+                if (position == unlocksHeaderRow) {
+                    hc.setText("Бесплатный Premium-центр");
+                    ColgramMenuChrome.styleHeader(hc, ColgramMenuChrome.COLOR_AMBER, 0xFFFBBF24);
+                } else if (position == savedHeaderRow) {
                     hc.setText("Избранное и теги");
                     ColgramMenuChrome.styleHeader(hc, ColgramMenuChrome.COLOR_VIOLET, 0xFFA78BFA);
                 } else if (position == adsLimitsHeaderRow) {
@@ -513,7 +581,23 @@ public class ColgramPremiumActivity extends BaseFragment {
                 }
             } else if (type == 1) {
                 TextCheckCell tc = (TextCheckCell) holder.itemView;
-                if (position == savedTagsToggleRow) {
+                Context ctx = mContext != null ? mContext : org.telegram.messenger.ApplicationLoader.applicationContext;
+                if (position == freePremiumStickersRow) {
+                    ColgramMenuChrome.applyCheckIcon(tc, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_sticker);
+                    tc.setTextAndValueAndCheck("Бесплатные Premium-стикеры",
+                            "Отправка любых Premium-стикеров в реальных чатах без подписки",
+                            ColgramFreePremiumStickers.isEnabled(ctx), true, divider);
+                } else if (position == downloadSpeedBoostRow) {
+                    ColgramMenuChrome.applyCheckIcon(tc, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_speed);
+                    tc.setTextAndValueAndCheck("Ускорение скачивания файлов",
+                            "Максимальные потоки загрузки без лимита скорости Telegram",
+                            ColgramDesignConfig.isDownloadSpeedBoostEnabled(), true, divider);
+                } else if (position == hidePremiumUpsellsRow) {
+                    ColgramMenuChrome.applyCheckIcon(tc, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.msg_block);
+                    tc.setTextAndValueAndCheck("Скрывать баннеры покупки Premium",
+                            "Убирает промо-строки, напоминания и подсказки подписки в списке и чатах",
+                            ColgramPremiumConfig.isHidePremiumUpsellsEnabled(), true, divider);
+                } else if (position == savedTagsToggleRow) {
                     ColgramMenuChrome.applyCheckIcon(tc, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_reactions);
                     tc.setTextAndValueAndCheck("Нативные теги в Избранном",
                             "Родные теги Telegram под сообщениями, фильтр в поиске и свои названия",
@@ -542,8 +626,8 @@ public class ColgramPremiumActivity extends BaseFragment {
                             ColgramPremiumConfig.isLocalVoiceTranscribeLocalFirst(), true, divider);
                 } else if (position == localTranslatorRow) {
                     ColgramMenuChrome.applyCheckIcon(tc, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_translate);
-                    tc.setTextAndValueAndCheck("Перевод сообщений и всего чата",
-                            "Бесшовный локальный перевод через прокси без лимитов Premium",
+                    tc.setTextAndValueAndCheck("Мгновенный перевод сообщений и всего чата",
+                            "Панель «Перевести чат» в 1 тап и локальный перевод без лимитов Premium",
                             ColgramPremiumConfig.isLocalTranslatorEnabled(), true, divider);
                 } else if (position == hideStoriesRow) {
                     ColgramMenuChrome.applyCheckIcon(tc, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_stories_archive);
@@ -558,7 +642,19 @@ public class ColgramPremiumActivity extends BaseFragment {
                 }
             } else if (type == 3) {
                 TextDetailSettingsCell td = (TextDetailSettingsCell) holder.itemView;
-                if (position == savedTagsExportRow) {
+                if (position == localProfileCosmeticsRow) {
+                    ColgramMenuChrome.applyDetailIcon(td, "Локальный профиль и косметика",
+                            "Звезда Premium, эмодзи-статус, цвет профиля, ответов и подарки",
+                            R.drawable.msg_settings_premium, ColgramMenuChrome.COLOR_VIOLET, divider, true);
+                } else if (position == fakeChatPremiumEmojiRow) {
+                    ColgramMenuChrome.applyDetailIcon(td, "Фейк-чаты и Premium-эмодзи",
+                            "Все кастомные эмодзи и реакции Telegram разблокированы в FakeChat",
+                            R.drawable.msg_emoji_smiles, ColgramMenuChrome.COLOR_BLUE, divider, true);
+                } else if (position == kolitiGuideTipRow) {
+                    ColgramMenuChrome.applyDetailIcon(td, "Подсказка Колити · Пошаговый гайд",
+                            "Колити-учитель покажет бесплатные стикеры, перевод чатов, Ghost Stories и защиту",
+                            R.drawable.msg_info, ColgramMenuChrome.COLOR_CYAN, divider, true);
+                } else if (position == savedTagsExportRow) {
                     int tagged = ColgramSavedTagsStore.getTotalTaggedMessagesCount(currentAccount);
                     ColgramMenuChrome.applyDetailIcon(td, "Экспорт тегов Избранного (JSON)",
                             "Сохранено тегов для " + tagged + " сообщений · скопировать в буфер",

@@ -21,6 +21,7 @@ public final class ColgramPremiumConfig {
     private static final String KEY_AUTO_HIDE_ARCHIVE = "auto_hide_archive";
     private static final String KEY_DEFAULT_START_FOLDER_ID = "default_start_folder_id";
     private static final String KEY_LOCAL_DOUBLE_TAP_REACTION = "local_double_tap_reaction";
+    private static final String KEY_HIDE_PREMIUM_UPSELLS = "hide_premium_upsells";
 
     private static volatile SharedPreferences prefs;
     private static volatile Object prefListener;
@@ -35,6 +36,7 @@ public final class ColgramPremiumConfig {
     private static volatile boolean autoHideArchiveEnabled = false;
     private static volatile int defaultStartFolderId = 0;
     private static volatile String localDoubleTapReaction = "";
+    private static volatile boolean hidePremiumUpsellsEnabled = true;
 
     private ColgramPremiumConfig() {}
 
@@ -106,6 +108,7 @@ public final class ColgramPremiumConfig {
         defaultStartFolderId = sp.getInt(KEY_DEFAULT_START_FOLDER_ID, 0);
         String rx = sp.getString(KEY_LOCAL_DOUBLE_TAP_REACTION, "");
         localDoubleTapReaction = rx == null ? "" : rx.trim();
+        hidePremiumUpsellsEnabled = sp.getBoolean(KEY_HIDE_PREMIUM_UPSELLS, true);
     }
 
     public static boolean isBlockSponsoredAdsEnabled() {
@@ -210,6 +213,40 @@ public final class ColgramPremiumConfig {
         if (sp != null) sp.edit().putString(KEY_LOCAL_DOUBLE_TAP_REACTION, norm).apply();
     }
 
+    public static boolean isHidePremiumUpsellsEnabled() {
+        return hidePremiumUpsellsEnabled;
+    }
+
+    public static void setHidePremiumUpsellsEnabled(boolean v) {
+        hidePremiumUpsellsEnabled = v;
+        SharedPreferences sp = prefs;
+        if (sp != null) sp.edit().putBoolean(KEY_HIDE_PREMIUM_UPSELLS, v).apply();
+    }
+
+    /** Returns count of currently enabled local Premium capabilities in ColgramPremiumConfig. */
+    public static int getActiveFeatureCount() {
+        int count = 0;
+        if (blockSponsoredAdsEnabled) count++;
+        if (localVoiceTranscribeEnabled) count++;
+        if (localTranslatorEnabled) count++;
+        if (bypassNoForwardsEnabled) count++;
+        if (savedTagsEnabled) count++;
+        if (hidePremiumUpsellsEnabled) count++;
+        if (hideStoriesEnabled) count++;
+        if (autoHideArchiveEnabled) count++;
+        if (defaultStartFolderId > 0) count++;
+        if (localDoubleTapReaction != null && !localDoubleTapReaction.isEmpty()) count++;
+        return count;
+    }
+
+    /** Returns combined active local Premium capability count including cross-config toggles. */
+    public static int getActiveFeatureCount(boolean freeStickersEnabled, boolean downloadSpeedBoostEnabled) {
+        int count = getActiveFeatureCount();
+        if (freeStickersEnabled) count++;
+        if (downloadSpeedBoostEnabled) count++;
+        return count;
+    }
+
     public static void resetForTests() {
         prefs = null;
         prefListener = null;
@@ -223,5 +260,6 @@ public final class ColgramPremiumConfig {
         autoHideArchiveEnabled = false;
         defaultStartFolderId = 0;
         localDoubleTapReaction = "";
+        hidePremiumUpsellsEnabled = true;
     }
 }

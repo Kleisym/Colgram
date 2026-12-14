@@ -1439,6 +1439,44 @@ public class ColgramDpiBypass {
 
     private static final java.util.Map<Socket, String> l3RelayLabelsBySocket =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final java.util.Map<Socket, ColgramProxyChain.Relay> l3DeferredSuccessRelayBySocket =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    // CG39 RC2: Track consecutive loopback WARP MASQUE H2 dial failures to trigger carrier recycle
+    static final int LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD = 3;
+    static final long LOOPBACK_BRIDGE_FAIL_WINDOW_MS = 10_000L;
+    private static final Object LOOPBACK_BRIDGE_FAIL_LOCK = new Object();
+    private static long loopbackBridgeFailWindowStartMs = 0L;
+    private static int loopbackBridgeFailCount = 0;
+
+    static void resetLoopbackBridgeFailStreak() {
+        synchronized (LOOPBACK_BRIDGE_FAIL_LOCK) {
+            loopbackBridgeFailWindowStartMs = 0L;
+            loopbackBridgeFailCount = 0;
+        }
+    }
+
+    static boolean recordLoopbackBridgeDialFailureAt(long nowMs) {
+        boolean recycle = false;
+        synchronized (LOOPBACK_BRIDGE_FAIL_LOCK) {
+            if (loopbackBridgeFailWindowStartMs == 0L || nowMs < loopbackBridgeFailWindowStartMs
+                    || (nowMs - loopbackBridgeFailWindowStartMs) > LOOPBACK_BRIDGE_FAIL_WINDOW_MS) {
+                loopbackBridgeFailWindowStartMs = nowMs;
+                loopbackBridgeFailCount = 1;
+            } else {
+                loopbackBridgeFailCount++;
+            }
+            if (loopbackBridgeFailCount >= LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD) {
+                loopbackBridgeFailWindowStartMs = 0L;
+                loopbackBridgeFailCount = 0;
+                recycle = true;
+            }
+        }
+        if (recycle) {
+            ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("dpi-fail-streak");
+        }
+        return recycle;
+    }
 
     public static void setAppContext(android.content.Context context) {
         if (context != null) {
@@ -1804,7 +1842,9 @@ public class ColgramDpiBypass {
 
     static void markRelayFailed(String host, int port) {
         if (isLoopbackHost(host) && port > 0 && ColgramWarpMasqueTunnel.activeLocalSocksPort() == port) {
-            // Never penalize our own healthy local WARP MASQUE H2 bridge on a single target timeout.
+            // CG39 RC2: Never blacklist loopback permanently, but recycle a wedged MASQUE H2
+            // carrier after >= 3 consecutive loopback dial failures within 10s!
+            recordLoopbackBridgeDialFailureAt(safeElapsedRealtime());
             return;
         }
         String key = normalizeRelayKey(host, port);
@@ -3284,6 +3324,16 @@ public class ColgramDpiBypass {
                 closeQuietly(client);
                 return;
             }
+            // CG39 RC1: Fast-reject tripped silent non-WSS endpoints (e.g. 194.221.250.50:443 after
+            // 3 consecutive 0-byte closes within 15s) for 120s with 500ms pacing, ZERO MASQUE dial,
+            // and ZERO L3_RELAY_CASCADE_OK spam so tgnet leaves dead DNS-TXT temp DC IPs immediately!
+            if (!proxyHop && isSilentNonWssEndpointTripped(destHost, destPort)) {
+                sleep(SILENT_NON_WSS_REJECT_PACE_MS);
+                out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
+                out.flush();
+                closeQuietly(client);
+                return;
+            }
             // CG36: Main-DC & Media-DC instant hot-pool fast-path!
             // Hot Media-DC prewarmed sockets check out in 0ms WITHOUT contending for BULK_MEDIA_DIAL_SLOTS
             // so opening chats with 20+ photos/videos never triggers 0x04 starvation or infinite spinners.
@@ -3293,14 +3343,31 @@ public class ColgramDpiBypass {
             if (preferWssPrimary) {
                 skipRawForWs = true;
             }
-            // CG38 RC6: On ambiguous media-candidate IPs (e.g. 149.154.167.92) where tgnet may
-            // actually send a Main-DC (+4) Obfuscated2 header, peek the client's 64-byte header
-            // BEFORE dialing kws4 vs kws4-1 (and before contending on BULK_MEDIA_DIAL_SLOTS) so
-            // Main-DC traffic never gets misrouted to kws4-1 or excluded from Main-DC RX tracking.
-            if (unifiedTelegram && wsCapableDest && !overlayActive && !strictL3WhitelistDetected
-                    && (preferWssPrimary || skipRawForWs)
+            // CG38 RC6 + CG39 RC3: On ambiguous media-candidate IPs (e.g. 149.154.167.92) where
+            // tgnet may actually send a Main-DC (+4) Obfuscated2 header, peek the client's 64-byte
+            // header BEFORE dialing kws4 vs kws4-1 — on BOTH direct Layer-1 AND strict-L3 / L3 relay
+            // (so Main-DC +4 never misroutes to media-only kws4-1 under strict-L3!).
+            boolean strictL3AmbiguousEligible = false;
+            if (unifiedTelegram && wsCapableDest && !overlayActive && strictL3WhitelistDetected
+                    && ColgramTelegramDcAddresses.isAmbiguousMediaCandidateHost(destHost)) {
+                boolean allowL3Peek = ColgramSessionHygiene.shouldAllowL3RelayFallback(
+                        isTelegramTarget,
+                        true,
+                        ColgramConfig.isAutoProxyEnabled(),
+                        isInternalL3RelayRescueAllowed(),
+                        ColgramSessionHygiene.getActiveEgressMode());
+                if (allowL3Peek) {
+                    try {
+                        strictL3AmbiguousEligible = ColgramProxyManager.hasReachableRelays();
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (unifiedTelegram && wsCapableDest && !overlayActive
+                    && ((!strictL3WhitelistDetected && (preferWssPrimary || skipRawForWs))
+                            || strictL3AmbiguousEligible)
                     && ColgramTelegramDcAddresses.isAmbiguousMediaCandidateHost(destHost)) {
                 final long peekStartEpoch = currentNetworkEpoch();
+                final boolean peekViaL3 = strictL3AmbiguousEligible;
                 out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
                 out.flush();
                 client.setSoTimeout(0);
@@ -3314,10 +3381,10 @@ public class ColgramDpiBypass {
                     int effectiveSignedDc = ColgramTelegramDcAddresses.resolveEffectiveSignedDc(destHost, clientRawDc);
                     boolean effectiveMedia = effectiveSignedDc < 0;
                     int effectiveNormDc = Math.abs(effectiveSignedDc);
-                    boolean canHotEffective = effectiveNormDc > 0
+                    boolean canHotEffective = !peekViaL3 && effectiveNormDc > 0
                             && ColgramTelegramWsBridge.hasPrewarmed(
                                     effectiveNormDc, effectiveMedia, sysWideCall, (call == null) || sysWideCall);
-                    if (effectiveMedia && !canHotEffective) {
+                    if (effectiveMedia && !canHotEffective && !peekViaL3) {
                         if (!BULK_MEDIA_DIAL_SLOTS.tryAcquire(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                             abortClientSocketFast(client);
                             return;
@@ -3326,8 +3393,10 @@ public class ColgramDpiBypass {
                     }
                     ColgramDohResolver.SocketProtector peekProt = activeProtVpn != null ? activeProtVpn::protect : null;
                     ColgramNativeDesync.FdProtector peekFdProt = activeProtVpn != null ? activeProtVpn::protect : null;
-                    ColgramTelegramWsBridge.WsSession peekWs = ColgramTelegramWsBridge.dialSignedDc(
-                            effectiveSignedDc, peekProt, peekFdProt, (call == null) || sysWideCall);
+                    ColgramTelegramWsBridge.WsSession peekWs = peekViaL3
+                            ? dialWssViaL3RelayCascade(destHost, destPort, effectiveMedia, peekProt)
+                            : ColgramTelegramWsBridge.dialSignedDc(
+                                    effectiveSignedDc, peekProt, peekFdProt, (call == null) || sysWideCall);
                     if (peekWs != null) {
                         boolean forcePatch = ((call == null || call.systemWide) && !wsEdgeHost && effectiveSignedDc != 0);
                         peekWs.forcePatchDc = forcePatch;
@@ -3348,7 +3417,7 @@ public class ColgramDpiBypass {
                                 boolean wasPrewarm = peekWs.fromPrewarm;
                                 closeQuietly(peekWs);
                                 peekWs = null;
-                                if (wasPrewarm && isSessionListenerAlive(call, generation) && !client.isClosed()) {
+                                if (!peekViaL3 && wasPrewarm && isSessionListenerAlive(call, generation) && !client.isClosed()) {
                                     ColgramTelegramWsBridge.evictPrewarmedBucket(effectiveSignedDc);
                                     peekWs = ColgramTelegramWsBridge.dialFreshForDc(
                                             effectiveSignedDc, peekProt, peekFdProt, (call == null) || sysWideCall);
@@ -3370,7 +3439,7 @@ public class ColgramDpiBypass {
                                 }
                             }
                             if (sent && peekWs != null && splitter != null) {
-                                if (peekStartEpoch == currentNetworkEpoch()) {
+                                if (!peekViaL3 && peekStartEpoch == currentNetworkEpoch()) {
                                     onDirectLayer1Success();
                                     int wsBucket = dcBucketForSignedDc(splitter.rawDcId());
                                     if (wsBucket == 0) wsBucket = dcBucket;
@@ -3381,7 +3450,7 @@ public class ColgramDpiBypass {
                                     publishUpstream(generation, UPSTREAM_SOCKET);
                                     relayedConnections.incrementAndGet();
                                 }
-                                pipeOverWebSocketAfterInit(client, peekWs, splitter, call, generation);
+                                pipeOverWebSocketAfterInit(client, peekWs, splitter, call, generation, peekViaL3);
                                 handedOff = true;
                                 return;
                             }
@@ -3390,7 +3459,7 @@ public class ColgramDpiBypass {
                             return;
                         }
                         closeQuietly(peekWs);
-                    } else {
+                    } else if (!peekViaL3) {
                         triggerL3WhitelistProbeAsync();
                     }
                 }
@@ -3856,7 +3925,8 @@ public class ColgramDpiBypass {
                 boolean tgRelayTarget = !proxyHop && (call == null || call.systemWide) && isTelegramDcIp(destHost);
                 pipeViaL3Relay(client, targetSocket, call, generation, null, 0,
                         tgRelayTarget,
-                        tgRelayTarget && !isMedia);
+                        tgRelayTarget && !isMedia,
+                        destHost, destPort);
             } else {
                 if (catalogSlotHeld) {
                     PENDING_CATALOG_SLOT.set(Boolean.TRUE);
@@ -4227,6 +4297,21 @@ public class ColgramDpiBypass {
     private static final java.util.concurrent.ConcurrentHashMap<String, Long> nonWssEndpoints =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    // CG39 RC1: Circuit-breaker for non-WSS endpoints that accept TCP and immediately RST / 0-byte close
+    // (e.g. 194.221.250.50:443 Google DNS TXT temp DC IP). After 3 consecutive 0-byte closes within 15s,
+    // fast-reject with SOCKS5 0x04 (500ms pace, zero MASQUE dial, zero L3_RELAY_CASCADE_OK spam) for 120s!
+    static final int SILENT_NON_WSS_FAIL_THRESHOLD = 3;
+    static final long SILENT_NON_WSS_WINDOW_MS = 15_000L;
+    static final long SILENT_NON_WSS_TRIP_TTL_MS = 120_000L;
+    static final long SILENT_NON_WSS_REJECT_PACE_MS = 500L;
+    private static final class SilentNonWssState {
+        long windowStartMs;
+        int strikes;
+        long trippedUntilMs;
+    }
+    private static final java.util.concurrent.ConcurrentHashMap<String, SilentNonWssState> silentNonWssEndpoints =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     static boolean isNonWssEndpoint(String host, int port) {
         if (host == null || host.isEmpty() || port <= 0) return false;
         String key = host.toLowerCase(java.util.Locale.US) + ":" + port;
@@ -4252,8 +4337,83 @@ public class ColgramDpiBypass {
         nonWssEndpoints.put(key, safeElapsedRealtime() + NON_WSS_ENDPOINT_TTL_MS);
     }
 
+    static boolean recordSilentNonWssEndpointFailure(String host, int port) {
+        return recordSilentNonWssEndpointFailureAt(host, port, safeElapsedRealtime());
+    }
+
+    static boolean recordSilentNonWssEndpointFailureAt(String host, int port, long nowMs) {
+        if (host == null || host.isEmpty() || port <= 0) return false;
+        String key = host.toLowerCase(java.util.Locale.US) + ":" + port;
+        if (silentNonWssEndpoints.size() >= MAX_NON_WSS_ENDPOINTS) {
+            silentNonWssEndpoints.entrySet().removeIf(e -> {
+                SilentNonWssState st = e.getValue();
+                if (st == null) return true;
+                synchronized (st) {
+                    return st.trippedUntilMs <= nowMs
+                            && (st.windowStartMs == 0L || (nowMs - st.windowStartMs) > SILENT_NON_WSS_WINDOW_MS);
+                }
+            });
+            if (silentNonWssEndpoints.size() >= MAX_NON_WSS_ENDPOINTS) {
+                silentNonWssEndpoints.clear();
+            }
+        }
+        SilentNonWssState st = silentNonWssEndpoints.computeIfAbsent(key, k -> new SilentNonWssState());
+        boolean newlyTripped = false;
+        boolean tripped;
+        synchronized (st) {
+            if (st.trippedUntilMs > nowMs) {
+                return true;
+            }
+            if (st.windowStartMs == 0L || nowMs < st.windowStartMs
+                    || (nowMs - st.windowStartMs) > SILENT_NON_WSS_WINDOW_MS) {
+                st.windowStartMs = nowMs;
+                st.strikes = 1;
+            } else {
+                st.strikes++;
+            }
+            if (st.strikes >= SILENT_NON_WSS_FAIL_THRESHOLD) {
+                st.trippedUntilMs = nowMs + SILENT_NON_WSS_TRIP_TTL_MS;
+                st.strikes = 0;
+                st.windowStartMs = 0L;
+                newlyTripped = true;
+            }
+            tripped = st.trippedUntilMs > nowMs;
+        }
+        if (newlyTripped) {
+            safeLogW("SILENT_NON_WSS_CIRCUIT_OPEN endpoint=" + key + " ttlMs=" + SILENT_NON_WSS_TRIP_TTL_MS);
+        }
+        return tripped;
+    }
+
+    static boolean isSilentNonWssEndpointTripped(String host, int port) {
+        return isSilentNonWssEndpointTrippedAt(host, port, safeElapsedRealtime());
+    }
+
+    static boolean isSilentNonWssEndpointTrippedAt(String host, int port, long nowMs) {
+        if (host == null || host.isEmpty() || port <= 0) return false;
+        String key = host.toLowerCase(java.util.Locale.US) + ":" + port;
+        SilentNonWssState st = silentNonWssEndpoints.get(key);
+        if (st == null) return false;
+        synchronized (st) {
+            if (st.trippedUntilMs > nowMs) return true;
+            if (st.trippedUntilMs > 0L) {
+                st.trippedUntilMs = 0L;
+                st.strikes = 0;
+                st.windowStartMs = 0L;
+            }
+            return false;
+        }
+    }
+
+    static void clearSilentNonWssEndpoint(String host, int port) {
+        if (host == null || host.isEmpty() || port <= 0) return;
+        silentNonWssEndpoints.remove(host.toLowerCase(java.util.Locale.US) + ":" + port);
+    }
+
     static void clearNonWssEndpointsForTest() {
         nonWssEndpoints.clear();
+        silentNonWssEndpoints.clear();
+        resetLoopbackBridgeFailStreak();
     }
 
     private static final ThreadLocal<CallListener> CURRENT_DIAL_CALL = new ThreadLocal<>();
@@ -4413,6 +4573,8 @@ public class ColgramDpiBypass {
         }
         l3RelayPenaltyUntil.clear();
         l3RelayFailWindowStartMs.clear();
+        silentNonWssEndpoints.clear();
+        resetLoopbackBridgeFailStreak();
         l3RawMtprotoSilentStreak.set(0);
         lastTunCheckAt = 0L;
         lastDirectLayer1SuccessEpoch = -1L;
@@ -4580,6 +4742,8 @@ public class ColgramDpiBypass {
         }
         l3RelayPenaltyUntil.clear();
         l3RelayFailWindowStartMs.clear();
+        silentNonWssEndpoints.clear();
+        resetLoopbackBridgeFailStreak();
         l3RawMtprotoSilentStreak.set(0);
         lastTunCheckAt = 0L;
         hostStrategies.clear();
@@ -5162,6 +5326,7 @@ public class ColgramDpiBypass {
                                            java.util.List<ColgramProxyChain.Relay> relays,
                                            boolean isProxyHop) {
         if (!isEligibleForL3RelayCascade(targetHost, targetPort, isProxyHop)) return null;
+        final boolean deferNonWssSuccess = !isProxyHop && isNonWssEndpoint(targetHost, targetPort);
         final boolean telegramTarget = !isProxyHop && isTelegramDcIp(targetHost);
         final ColgramDohResolver.SocketProtector finalProtector = resolveRelayProtector(protector);
         final int maxPerRelay = l3RelayTimeoutMs();
@@ -5202,7 +5367,11 @@ public class ColgramDpiBypass {
                     Socket pinnedSock = dialThroughSingleRelay(pinned, targetHost, targetPort, perRelayTimeout, finalProtector);
                     if (pinnedSock != null) {
                         l3RelayLabelsBySocket.put(pinnedSock, pinned.host + ":" + pinned.port);
-                        recordL3RelaySuccess(pinned, targetHost, targetPort);
+                        if (deferNonWssSuccess) {
+                            l3DeferredSuccessRelayBySocket.put(pinnedSock, pinned);
+                        } else {
+                            recordL3RelaySuccess(pinned, targetHost, targetPort);
+                        }
                         return pinnedSock;
                     }
                     failedPinnedKey = normalizeRelayKey(pinned.host, pinned.port);
@@ -5232,7 +5401,11 @@ public class ColgramDpiBypass {
                 if (s != null) {
                     l3RelayLabelsBySocket.put(s, only.host + ":" + only.port);
                     if (telegramTarget) pinnedTelegramL3Relay = only;
-                    recordL3RelaySuccess(only, targetHost, targetPort);
+                    if (deferNonWssSuccess) {
+                        l3DeferredSuccessRelayBySocket.put(s, only);
+                    } else {
+                        recordL3RelaySuccess(only, targetHost, targetPort);
+                    }
                 } else {
                     markRelayFailed(only.host, only.port);
                 }
@@ -5307,7 +5480,11 @@ public class ColgramDpiBypass {
             if (result != null && chosen != null) {
                 l3RelayLabelsBySocket.put(result, chosen.host + ":" + chosen.port);
                 if (telegramTarget) pinnedTelegramL3Relay = chosen;
-                recordL3RelaySuccess(chosen, targetHost, targetPort);
+                if (deferNonWssSuccess) {
+                    l3DeferredSuccessRelayBySocket.put(result, chosen);
+                } else {
+                    recordL3RelaySuccess(chosen, targetHost, targetPort);
+                }
             }
             return result;
         } finally {
@@ -5333,7 +5510,9 @@ public class ColgramDpiBypass {
             ColgramSessionHygiene.recordEgressMode(
                     ColgramSessionHygiene.EgressMode.PINNED_L3_RELAY, activeL3RelayLabel);
         }
-        if (!isLoopbackHost(relay.host)) {
+        if (isLoopbackHost(relay.host)) {
+            resetLoopbackBridgeFailStreak();
+        } else {
             ColgramProxyManager.rememberProvenL3Relay(relay);
         }
         notifyUiBypassStatusChangedDebounced();
@@ -5353,7 +5532,9 @@ public class ColgramDpiBypass {
             persistCellularStrictL3Hint(true);
         }
         ColgramProxyChain.recordRelaySuccess(relay.host, relay.port);
-        if (!isLoopbackHost(relay.host)) {
+        if (isLoopbackHost(relay.host)) {
+            resetLoopbackBridgeFailStreak();
+        } else {
             ColgramProxyManager.rememberProvenL3Relay(relay);
         }
         ColgramSessionHygiene.recordEgressMode(
@@ -5520,6 +5701,17 @@ public class ColgramDpiBypass {
             ColgramProxyChain.Relay relay, int signedDcId, String wssHost,
             int perRelayTimeout, ColgramDohResolver.SocketProtector finalProtector) {
         String label = relay.host + ":" + relay.port;
+        boolean isActiveMasqueLoopback = isLoopbackHost(relay.host)
+                && relay.port > 0
+                && relay.port == ColgramWarpMasqueTunnel.activeLocalSocksPort();
+        if (isActiveMasqueLoopback) {
+            // CG39 RC4: 0ms checkout from L3_HOT_POOL (TTL 35s) + async replenish!
+            ColgramTelegramWsBridge.WsSession hot =
+                    ColgramTelegramWsBridge.takeL3HotPrewarmed(signedDcId, relay.port);
+            if (hot != null) {
+                return hot;
+            }
+        }
         int cappedTimeout = isLoopbackHost(relay.host)
                 ? Math.min(Math.max(2500, perRelayTimeout), 4000)
                 : Math.min(Math.max(800, perRelayTimeout), 2400);
@@ -5528,7 +5720,12 @@ public class ColgramDpiBypass {
         if (hostSock != null) {
             ColgramTelegramWsBridge.WsSession sess =
                     ColgramTelegramWsBridge.dialViaRelaySocket(hostSock, signedDcId, wssHost, label);
-            if (sess != null) return sess;
+            if (sess != null) {
+                if (isActiveMasqueLoopback) {
+                    ColgramTelegramWsBridge.replenishL3HotPoolAsync(signedDcId, relay.port);
+                }
+                return sess;
+            }
         }
         String fallbackIp = firstIpv4EdgeForDc(signedDcId);
         long elapsedMs = safeElapsedRealtime() - startMs;
@@ -5537,7 +5734,12 @@ public class ColgramDpiBypass {
             if (ipSock != null) {
                 ColgramTelegramWsBridge.WsSession sess =
                         ColgramTelegramWsBridge.dialViaRelaySocket(ipSock, signedDcId, wssHost, label);
-                if (sess != null) return sess;
+                if (sess != null) {
+                    if (isActiveMasqueLoopback) {
+                        ColgramTelegramWsBridge.replenishL3HotPoolAsync(signedDcId, relay.port);
+                    }
+                    return sess;
+                }
             }
         }
         return null;
@@ -5724,9 +5926,35 @@ public class ColgramDpiBypass {
      * forwarded verbatim.
      */
     static void writeFirstPayloadForL3Relay(OutputStream out, byte[] buf, int len) throws java.io.IOException {
+        writeFirstPayloadForL3Relay(out, buf, len, false, false);
+    }
+
+    /**
+     * Writes the very first client-&gt;target payload over an L3 relay.
+     *
+     * <p>CG39 RC1: NEVER splits TLS records when routing over an encrypted loopback relay
+     * ({@code 127.0.0.1} / {@code LocalMasqueH2Bridge}) OR when {@link #isTelegramFakeTlsHandshake}
+     * is true (which verifies an HMAC over exact ClientHello bytes!). Plaintext external L3 relays
+     * keep the 2-record SNI split to evade carrier TSPU DPI.
+     */
+    static void writeFirstPayloadForL3Relay(OutputStream out, byte[] buf, int len,
+                                            boolean encryptedLoopbackRelay,
+                                            boolean telegramTarget) throws java.io.IOException {
         if (buf == null || len <= 0) return;
         byte[] slice = (len == buf.length) ? buf : java.util.Arrays.copyOf(buf, len);
-        if (ColgramTlsMimic.looksLikeClientHello(slice)) {
+        boolean looksTls = ColgramTlsMimic.looksLikeClientHello(slice);
+        if (encryptedLoopbackRelay) {
+            out.write(slice, 0, slice.length);
+            out.flush();
+            return;
+        }
+        if (looksTls) {
+            String sniHost = ColgramTlsMimic.extractSniHostname(slice, slice.length);
+            if (isTelegramFakeTlsHandshake(telegramTarget, true, sniHost)) {
+                out.write(slice, 0, slice.length);
+                out.flush();
+                return;
+            }
             byte[][] recs = ColgramTlsMimic.splitTlsRecordAtSni(slice, 2);
             if (recs != null && recs.length >= 2) {
                 byte[] r0 = recs[0];
@@ -6027,13 +6255,21 @@ public class ColgramDpiBypass {
                                        final CallListener call, final long generation,
                                        final byte[] initialPayload, final int initialLen,
                                        final boolean telegramTarget) {
-        pipeViaL3Relay(client, relayDest, call, generation, initialPayload, initialLen, telegramTarget, false);
+        pipeViaL3Relay(client, relayDest, call, generation, initialPayload, initialLen, telegramTarget, false, null, 0);
     }
 
     private static void pipeViaL3Relay(final Socket client, final Socket relayDest,
                                        final CallListener call, final long generation,
                                        final byte[] initialPayload, final int initialLen,
                                        final boolean telegramTarget, final boolean mainDc) {
+        pipeViaL3Relay(client, relayDest, call, generation, initialPayload, initialLen, telegramTarget, mainDc, null, 0);
+    }
+
+    private static void pipeViaL3Relay(final Socket client, final Socket relayDest,
+                                       final CallListener call, final long generation,
+                                       final byte[] initialPayload, final int initialLen,
+                                       final boolean telegramTarget, final boolean mainDc,
+                                       final String targetHost, final int targetPort) {
         final long startEpoch = currentNetworkEpoch();
         final boolean isSysWide = (call != null && call.systemWide);
         tuneSocketBuffers(client);
@@ -6041,6 +6277,7 @@ public class ColgramDpiBypass {
         try { client.setSoTimeout(0); } catch (Throwable ignored) {}
         try { relayDest.setSoTimeout(0); } catch (Throwable ignored) {}
         final String relayLabel = l3RelayLabelsBySocket.remove(relayDest);
+        final ColgramProxyChain.Relay deferredSuccessRelay = l3DeferredSuccessRelayBySocket.remove(relayDest);
         final String relayHost;
         final int relayPort;
         if (relayLabel != null && !relayLabel.isEmpty()) {
@@ -6058,6 +6295,8 @@ public class ColgramDpiBypass {
             relayHost = null;
             relayPort = 0;
         }
+        final boolean encryptedLoopbackRelay = (relayHost != null && isLoopbackHost(relayHost));
+        final boolean nonWssTarget = (targetHost != null && targetPort > 0 && isNonWssEndpoint(targetHost, targetPort));
         final java.util.concurrent.atomic.AtomicBoolean firstReplySeen =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean clientClosedFirst =
@@ -6082,7 +6321,7 @@ public class ColgramDpiBypass {
                         tracked.updateMainDcFromObfuscated2RawDc(rawDc);
                         inspectedObf2Header = true;
                     }
-                    writeFirstPayloadForL3Relay(dout, initialPayload, initialLen);
+                    writeFirstPayloadForL3Relay(dout, initialPayload, initialLen, encryptedLoopbackRelay, telegramTarget);
                     tracked.onClientTx(safeElapsedRealtime(), initialLen);
                     clientSentPayload.set(true);
                     clientPayloadLatch.countDown();
@@ -6090,7 +6329,23 @@ public class ColgramDpiBypass {
                 } else if (!telegramTarget) {
                     byte[] first = ColgramInitialPacketReader.readInitialPacket(client, 2048, 8192, 60, 180);
                     if (first.length > 0) {
-                        writeFirstPayloadForL3Relay(dout, first, first.length);
+                        writeFirstPayloadForL3Relay(dout, first, first.length, encryptedLoopbackRelay, false);
+                        tracked.onClientTx(safeElapsedRealtime(), first.length);
+                        clientSentPayload.set(true);
+                        clientPayloadLatch.countDown();
+                        if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(first.length);
+                    }
+                } else {
+                    // For Telegram non-WSS targets (e.g. FakeTLS temp DC), inspect the initial chunk
+                    // so FakeTLS / encrypted loopback streams are always forwarded byte-verbatim.
+                    byte[] first = ColgramInitialPacketReader.readInitialPacket(client, 64, 4096, 60, 180);
+                    if (first.length > 0) {
+                        if (first.length >= 64) {
+                            int rawDc = ColgramTelegramWsBridge.extractRawDcFromObfuscated2(first, first.length);
+                            tracked.updateMainDcFromObfuscated2RawDc(rawDc);
+                            inspectedObf2Header = true;
+                        }
+                        writeFirstPayloadForL3Relay(dout, first, first.length, encryptedLoopbackRelay, true);
                         tracked.onClientTx(safeElapsedRealtime(), first.length);
                         clientSentPayload.set(true);
                         clientPayloadLatch.countDown();
@@ -6168,6 +6423,15 @@ public class ColgramDpiBypass {
                 }
                 if (n > 0) {
                     firstReplySeen.set(true);
+                    if (targetHost != null && targetPort > 0) {
+                        clearSilentNonWssEndpoint(targetHost, targetPort);
+                    }
+                    if (encryptedLoopbackRelay) {
+                        resetLoopbackBridgeFailStreak();
+                    }
+                    if (deferredSuccessRelay != null && targetHost != null && targetPort > 0) {
+                        recordL3RelaySuccess(deferredSuccessRelay, targetHost, targetPort);
+                    }
                     if (telegramTarget) l3RawMtprotoSilentStreak.set(0);
                     if (relayHost != null && relayPort > 0) {
                         ColgramProxyChain.recordRelaySuccess(relayHost, relayPort);
@@ -6202,10 +6466,14 @@ public class ColgramDpiBypass {
                     ColgramProxyChain.recordRelayStreamDelta(relayHost, relayPort, -1);
                 }
                 unregisterActiveSession(tracked);
-                if (telegramTarget && !firstReplySeen.get() && !clientClosedFirst.get()
+                if (!firstReplySeen.get() && !clientClosedFirst.get()
                         && startEpoch == currentNetworkEpoch()) {
-                    l3RawMtprotoSilentStreak.incrementAndGet();
-                    penalizeL3Relay(relayLabel);
+                    if (nonWssTarget) {
+                        recordSilentNonWssEndpointFailure(targetHost, targetPort);
+                    } else if (telegramTarget) {
+                        l3RawMtprotoSilentStreak.incrementAndGet();
+                        penalizeL3Relay(relayLabel);
+                    }
                 }
                 closeQuietly(relayDest);
                 closeQuietly(client);
@@ -7789,6 +8057,14 @@ public class ColgramDpiBypass {
                                                    final ColgramTelegramWsBridge.WsSession session,
                                                    final ColgramTelegramWsBridge.Obfuscated2FrameSplitter splitter,
                                                    final CallListener call, final long generation) {
+        pipeOverWebSocketAfterInit(client, session, splitter, call, generation, false);
+    }
+
+    private static void pipeOverWebSocketAfterInit(final Socket client,
+                                                   final ColgramTelegramWsBridge.WsSession session,
+                                                   final ColgramTelegramWsBridge.Obfuscated2FrameSplitter splitter,
+                                                   final CallListener call, final long generation,
+                                                   final boolean viaL3Relay) {
         tuneSocketBuffers(client);
         final java.util.concurrent.atomic.AtomicLong fromTarget =
                 new java.util.concurrent.atomic.AtomicLong(0);
@@ -7798,6 +8074,7 @@ public class ColgramDpiBypass {
                         session.rawDcId != 0 ? session.rawDcId : session.dcId));
         final boolean isSysWide = (call != null && call.systemWide);
         final ActiveSession tracked = registerActiveSession(client, session, true, mainDc, isSysWide);
+        tracked.viaL3Relay = viaL3Relay;
         tracked.onClientTx(safeElapsedRealtime(), 0);
         if (!executeWorker(() -> {
             byte[] buffer = null;
@@ -7842,13 +8119,21 @@ public class ColgramDpiBypass {
                     }
                     boolean first = fromTarget.getAndAdd(count) == 0L;
                     if (first) {
-                        onDirectLayer1Success();
-                        int bucket = dcBucketForSignedDc(session.rawDcId != 0 ? session.rawDcId : session.dcId);
-                        dcWsPreferred.set(bucket, 1);
-                        dcBackoffUntil.set(bucket, 0L);
-                        Log.i(TAG, "WS_REPLY_OK dc=" + session.dcId + " rawDc=" + session.rawDcId
-                                + " edge=" + session.edgeIp
-                                + " sni=" + session.sniHost + " bytes=" + count + " (sysdpi-peek)");
+                        if (viaL3Relay) {
+                            lastL3RelaySuccessAt = rxNow;
+                            if (call == null) publishUpstream(generation, UPSTREAM_REPLY);
+                            safeLogI("L3_WSS_REPLY_OK dc=" + session.dcId + " rawDc=" + session.rawDcId
+                                    + " relay=" + session.edgeIp
+                                    + " host=" + session.sniHost + " bytes=" + count + " (peek)");
+                        } else {
+                            onDirectLayer1Success();
+                            int bucket = dcBucketForSignedDc(session.rawDcId != 0 ? session.rawDcId : session.dcId);
+                            dcWsPreferred.set(bucket, 1);
+                            dcBackoffUntil.set(bucket, 0L);
+                            Log.i(TAG, "WS_REPLY_OK dc=" + session.dcId + " rawDc=" + session.rawDcId
+                                    + " edge=" + session.edgeIp
+                                    + " sni=" + session.sniHost + " bytes=" + count + " (sysdpi-peek)");
+                        }
                     }
                 });
             } catch (Throwable ignored) {
@@ -8080,14 +8365,22 @@ public class ColgramDpiBypass {
                 tracked.updateMainDcFromObfuscated2RawDc(splitter.rawDcId());
                 int actualRawDc = splitter.rawDcId();
                 int dialedSessionDc = session.rawDcId != 0 ? session.rawDcId : session.dcId;
-                if (!viaL3Relay
-                        && session.requestedDestHost != null
+                // CG38 RC6 + CG39 RC3: Honor WS_EDGE_SIGN_REROUTE on BOTH direct Layer-1 AND viaL3Relay
+                // so ambiguous media-candidate IPs (e.g. 149.154.167.92) carrying Main-DC +4 always
+                // route to kws4.web.telegram.org (and -4 to kws4-1.web.telegram.org)!
+                if (session.requestedDestHost != null
                         && ColgramTelegramDcAddresses.isAmbiguousMediaCandidateHost(session.requestedDestHost)
                         && ColgramTelegramWsBridge.Obfuscated2FrameSplitter.normalizeDcId(actualRawDc) > 0
                         && ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(actualRawDc)
                                 != ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(dialedSessionDc)) {
-                    ColgramTelegramWsBridge.WsSession rerouted =
-                            ColgramTelegramWsBridge.dialSignedDc(
+                    boolean actualIsMedia = ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(actualRawDc);
+                    ColgramTelegramWsBridge.WsSession rerouted = viaL3Relay
+                            ? dialWssViaL3RelayCascade(
+                                    session.requestedDestHost,
+                                    session.requestedDestPort > 0 ? session.requestedDestPort : 443,
+                                    actualIsMedia,
+                                    retryProt)
+                            : ColgramTelegramWsBridge.dialSignedDc(
                                     actualRawDc, retryProt, retryFdProt, shouldUseSoftProtectFallback(call));
                     if (rerouted != null) {
                         rerouted.forcePatchDc = session.forcePatchDc;
@@ -8103,7 +8396,7 @@ public class ColgramDpiBypass {
                         closeQuietly(session);
                         safeLogI("WS_EDGE_SIGN_REROUTE dest=" + session.requestedDestHost
                                 + " dialed=" + dialedSessionDc + " actual=" + actualRawDc
-                                + " sni=" + rerouted.sniHost);
+                                + " sni=" + rerouted.sniHost + (viaL3Relay ? " via=l3" : ""));
                     }
                 }
                 safeLogD("WS_C2S_INIT dc=" + session.dcId + " actualRawDc=" + actualRawDc
@@ -8238,9 +8531,14 @@ public class ColgramDpiBypass {
                     clientClosedFirst.set(true);
                 }
                 ColgramTelegramWsBridge.WsSession cur = activeSessionRef.get();
-                if (!viaL3Relay && !clientClosedFirst.get() && !clientSentInit.get()
+                if (!clientClosedFirst.get() && !clientSentInit.get()
                         && cur != null && cur.fromPrewarm) {
-                    ColgramTelegramWsBridge.evictPrewarmedBucket(cur.rawDcId != 0 ? cur.rawDcId : cur.dcId);
+                    int evictDc = cur.rawDcId != 0 ? cur.rawDcId : cur.dcId;
+                    if (viaL3Relay) {
+                        ColgramTelegramWsBridge.evictL3HotBucket(evictDc);
+                    } else {
+                        ColgramTelegramWsBridge.evictPrewarmedBucket(evictDc);
+                    }
                 }
                 safeLogD("WS_C2S_END dc=" + session.dcId + " clientClosed=" + clientClosedFirst.get()
                         + " err=" + err.getClass().getSimpleName() + ": " + err.getMessage());
@@ -8512,6 +8810,12 @@ public class ColgramDpiBypass {
             if (call != null) call.done(client, null);
             return;
         }
+        if (isSilentNonWssEndpointTripped(destHost, destPort)) {
+            sleep(SILENT_NON_WSS_REJECT_PACE_MS);
+            closeQuietly(client);
+            if (call != null) call.done(client, null);
+            return;
+        }
         final boolean overlayActive = (call == null) && isOverlayVpnActive();
         final int signedDc = ColgramTelegramDcAddresses.signedDcIdFor(destHost);
         final boolean isMedia = signedDc < 0;
@@ -8555,7 +8859,8 @@ public class ColgramDpiBypass {
                     boolean tgRelayTarget = unifiedTelegram && isTelegramDcIp(destHost);
                     pipeViaL3Relay(client, l3Sock, call, generation,
                             firstPayload, firstPayload.length,
-                            tgRelayTarget, tgRelayTarget && !isMedia);
+                            tgRelayTarget, tgRelayTarget && !isMedia,
+                            destHost, destPort);
                     return;
                 }
                 closeQuietly(l3Sock);
@@ -10345,9 +10650,14 @@ public class ColgramDpiBypass {
                         l3RelaySock = connectViaL3RelayCascade(destHost, destPort, l3RelayTimeoutMs(), l3Prot, proxyHop);
                         if (l3RelaySock != null && (call == null || call.track(l3RelaySock)) && !clientSideClosed.get()) {
                             String l3Label = l3RelayLabelsBySocket.remove(l3RelaySock);
+                            l3DeferredSuccessRelayBySocket.remove(l3RelaySock);
+                            boolean l3IsLoopback = l3Label != null
+                                    && (l3Label.startsWith("127.0.0.1:")
+                                            || l3Label.startsWith("[::1]:")
+                                            || l3Label.startsWith("localhost:"));
                             tuneSocketBuffers(l3RelaySock);
                             OutputStream l3Out = l3RelaySock.getOutputStream();
-                            writeFirstPayloadForL3Relay(l3Out, replayBytes, replayBytes.length);
+                            writeFirstPayloadForL3Relay(l3Out, replayBytes, replayBytes.length, l3IsLoopback, telegram);
                             if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(replayBytes.length);
                             boolean l3Published;
                             synchronized (handoffLock) {

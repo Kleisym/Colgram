@@ -453,9 +453,46 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
     )
 
     # 2. Prevent 9s firstLoadMessages timeout from latching «Здесь ничего нет» while connecting/loading
+    #    CG39 RC5: Raise bounded auto-retry budget to 5 (9s..45s), reap wedged updating Main-DC
+    #    sessions + checkConnection() on Utilities.globalQueue BEFORE firstLoadMessages(), and NEVER
+    #    latch «Здесь ничего нет» on client timeout when dialog has top_message > 0 or is a channel!
     changed |= _patch_eol_variants(
         path,
         [
+            "        AndroidUtilities.runOnUIThread(() -> {\n"
+            "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
+            "                // colgram-cg36-no-premature-empty-9s\n"
+            "                // colgram-cg36-no-premature-empty-9s-v2\n"
+            "                resumeDelayedFragmentAnimation();\n"
+            "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+            "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+            "                int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
+            "                boolean colgramCanRetry = !forceHistoryEmpty && !colgramBotLocal\n"
+            "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED);\n"
+            "                boolean colgramWaitingConnect = colgramConnState != ConnectionsManager.ConnectionStateConnected;\n"
+            "                boolean colgramCanKickRetry = colgramConnState == ConnectionsManager.ConnectionStateConnected\n"
+            "                        && !waitingForLoad.isEmpty() && colgramEmptyLoadRetryCount < 2;\n"
+            "                if (colgramCanRetry && (colgramWaitingConnect || colgramCanKickRetry)) {\n"
+            "                    colgramRetryHistoryOnConnect = true;\n"
+            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+            "                    if (colgramCanKickRetry) {\n"
+            "                        colgramEmptyLoadRetryCount++;\n"
+            "                        colgramScheduleEmptyChatHistoryReload(true);\n"
+            "                    }\n"
+            "                    return;\n"
+            "                }\n"
+            "                firstLoading = false;\n"
+            "                showProgressView(false);\n"
+            "                checkDispatchHideSkeletons(true);\n"
+            "                if (chatListView != null) {\n"
+            "                    createEmptyView(false);\n"
+            "                    chatListView.setEmptyView(emptyViewContainer);\n"
+            "                }\n"
+            "                if (chatAdapter != null) {\n"
+            "                    chatAdapter.notifyDataSetChanged(true);\n"
+            "                }\n"
+            "            }\n"
+            "        }, 9000);",
             "        AndroidUtilities.runOnUIThread(() -> {\n"
             "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
             "                // colgram-cg36-no-premature-empty-9s\n"
@@ -527,21 +564,42 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
             "                // colgram-cg36-no-premature-empty-9s\n"
             "                // colgram-cg36-no-premature-empty-9s-v2\n"
+            "                // colgram-cg39-no-premature-empty-9s-v3\n"
             "                resumeDelayedFragmentAnimation();\n"
             "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
             "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
             "                int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
             "                boolean colgramCanRetry = !forceHistoryEmpty && !colgramBotLocal\n"
             "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED);\n"
+            "                TLRPC.Dialog colgramDialog = getMessagesController().dialogs_dict.get(dialog_id);\n"
+            "                boolean colgramKnownNonEmpty = (colgramDialog != null && colgramDialog.top_message > 0)\n"
+            "                        || (currentChat != null && ChatObject.isChannel(currentChat));\n"
             "                boolean colgramWaitingConnect = colgramConnState != ConnectionsManager.ConnectionStateConnected;\n"
-            "                boolean colgramCanKickRetry = colgramConnState == ConnectionsManager.ConnectionStateConnected\n"
-            "                        && !waitingForLoad.isEmpty() && colgramEmptyLoadRetryCount < 2;\n"
-            "                if (colgramCanRetry && (colgramWaitingConnect || colgramCanKickRetry)) {\n"
+            "                boolean colgramCanKickRetry = colgramCanRetry\n"
+            "                        && colgramConnState == ConnectionsManager.ConnectionStateConnected\n"
+            "                        && (!waitingForLoad.isEmpty() || colgramKnownNonEmpty)\n"
+            "                        && colgramEmptyLoadRetryCount < 5;\n"
+            "                if (colgramCanRetry && (colgramWaitingConnect || colgramCanKickRetry || colgramKnownNonEmpty)) {\n"
             "                    colgramRetryHistoryOnConnect = true;\n"
             "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
             "                    if (colgramCanKickRetry) {\n"
             "                        colgramEmptyLoadRetryCount++;\n"
-            "                        colgramScheduleEmptyChatHistoryReload(true);\n"
+            "                        final long colgramRetryDialogId = dialog_id;\n"
+            "                        Utilities.globalQueue.postRunnable(() -> {\n"
+            "                            try {\n"
+            "                                org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(6_000L);\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                            try {\n"
+            "                                getConnectionsManager().checkConnection();\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                if (!finishing && !forceHistoryEmpty && messages.isEmpty()\n"
+            "                                        && dialog_id == colgramRetryDialogId\n"
+            "                                        && getParentActivity() != null && fragmentView != null) {\n"
+            "                                    colgramScheduleEmptyChatHistoryReload(true);\n"
+            "                                }\n"
+            "                            });\n"
+            "                        });\n"
             "                    }\n"
             "                    return;\n"
             "                }\n"
@@ -558,9 +616,9 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "            }\n"
             "        }, 9000);"
         ),
-        "ChatActivity prevent 9s timeout from showing empty view while connecting/loading (CG36)",
+        "ChatActivity prevent 9s timeout from showing empty view while connecting/loading (CG36+CG39)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-no-premature-empty-9s-v2",
+        marker="// colgram-cg39-no-premature-empty-9s-v3",
     )
 
     # 3. Clean up retry runnable in onFragmentDestroy
@@ -587,106 +645,149 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
     # 4. In didReceivedNotification_messagesDidLoad:
     #    a) If LOAD_AROUND_MESSAGE (!isCache) returned 0 messages (e.g. deleted News post),
     #       automatically fall back to loading latest channel posts (load_type = 2) instead of «Здесь ничего нет».
-    #    b) Do NOT show «Здесь ничего нет» on an empty cache miss while offline; keep progress & arm reconnect retry.
+    #    b) CG39 RC5: Defer emptyViewContainer on ANY empty cache delivery
+    #       (first && messages.isEmpty() && isCache && !isEnd && !forceHistoryEmpty) REGARDLESS of
+    #       colgramConnState — NEVER flash «Здесь ничего нет» on a cache miss before server RPC returns!
     #    c) Clear retry flags once real messages arrive.
-    changed |= _patch_eol_variants(
-        path,
-        [
-            "                if (first && !colgramDeferEmptyView) {\n"
-            "                    if (chatListView != null) {\n"
-            "                        AndroidUtilities.runOnUIThread(() -> {\n"
-            "                            if (finishing || colgramRetryHistoryOnConnect || !messages.isEmpty()) {\n"
-            "                                return;\n"
-            "                            }",
-        ],
-        (
-            "                if (first && !colgramDeferEmptyView) {\n"
-            "                    if (chatListView != null) {\n"
-            "                        AndroidUtilities.runOnUIThread(() -> {\n"
-            "                            // colgram-cg36-messagesdidload-empty-guard-v2\n"
-            "                            if (finishing || chatListView == null || getParentActivity() == null || colgramRetryHistoryOnConnect || !messages.isEmpty()) {\n"
-            "                                return;\n"
-            "                            }"
-        ),
-        "ChatActivity guard messagesDidLoad delayed empty view against null chatListView/parent (CG36 v2 upgrade)",
-        eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-messagesdidload-empty-guard-v2",
-    ) if "// colgram-cg36-messagesdidload-empty-guard" in _read_norm(path)[0] else _patch_eol_variants(
-        path,
-        [
-            "                if (first) {\n"
-            "                    if (chatListView != null) {\n"
-            "                        AndroidUtilities.runOnUIThread(() -> {\n"
-            "                            createEmptyView(false);\n"
-            "                            if (!fragmentBeginToShow) {\n"
-            "                                chatListView.setAnimateEmptyView(false, 0);\n"
-            "                                chatListView.setEmptyView(emptyViewContainer);\n"
-            "                                chatListView.setAnimateEmptyView(true, RecyclerListView.EMPTY_VIEW_ANIMATION_TYPE_ALPHA_SCALE);\n"
-            "                            } else {\n"
-            "                                chatListView.setEmptyView(emptyViewContainer);\n"
-            "                            }\n"
-            "                        });\n"
-            "                    }\n"
-            "                }",
-        ],
-        (
-            "                // colgram-cg36-messagesdidload-empty-guard\n"
-            "                if (!messages.isEmpty()) {\n"
-            "                    colgramRetryHistoryOnConnect = false;\n"
-            "                    colgramEmptyLoadRetryCount = 0;\n"
-            "                    colgramCancelEmptyRetry();\n"
-            "                } else if (!isCache && load_type == MessagesController.LOAD_AROUND_MESSAGE\n"
-            "                        && startLoadFromMessageId != 0 && !colgramAroundFallbackTried\n"
-            "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
-            "                    colgramAroundFallbackTried = true;\n"
-            "                    startLoadFromMessageId = 0;\n"
-            "                    showScrollToMessageError = false;\n"
-            "                    endReached[0] = endReached[1] = false;\n"
-            "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
-            "                    loading = true;\n"
-            "                    firstLoading = true;\n"
-            "                    waitingForLoad.add(lastLoadIndex);\n"
-            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
-            "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, 0, 0, false, 0, classGuid, 2, 0, chatMode, threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
-            "                    return;\n"
-            "                }\n"
-            "                boolean colgramDeferEmptyView = false;\n"
-            "                if (first && messages.isEmpty() && isCache && !isEnd && !forceHistoryEmpty\n"
-            "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
-            "                    TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
-            "                    boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
-            "                    int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
-            "                    if (!colgramBotLocal && colgramConnState != ConnectionsManager.ConnectionStateConnected) {\n"
-            "                        colgramDeferEmptyView = true;\n"
-            "                        colgramRetryHistoryOnConnect = true;\n"
-            "                        endReached[0] = endReached[1] = false;\n"
-            "                        loading = true;\n"
-            "                        showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
-            "                    }\n"
-            "                }\n"
-            "                if (first && !colgramDeferEmptyView) {\n"
-            "                    if (chatListView != null) {\n"
-            "                        AndroidUtilities.runOnUIThread(() -> {\n"
-            "                            // colgram-cg36-messagesdidload-empty-guard-v2\n"
-            "                            if (finishing || chatListView == null || getParentActivity() == null || colgramRetryHistoryOnConnect || !messages.isEmpty()) {\n"
-            "                                return;\n"
-            "                            }\n"
-            "                            createEmptyView(false);\n"
-            "                            if (!fragmentBeginToShow) {\n"
-            "                                chatListView.setAnimateEmptyView(false, 0);\n"
-            "                                chatListView.setEmptyView(emptyViewContainer);\n"
-            "                                chatListView.setAnimateEmptyView(true, RecyclerListView.EMPTY_VIEW_ANIMATION_TYPE_ALPHA_SCALE);\n"
-            "                            } else {\n"
-            "                                chatListView.setEmptyView(emptyViewContainer);\n"
-            "                            }\n"
-            "                        });\n"
-            "                    }\n"
-            "                }"
-        ),
-        "ChatActivity guard messagesDidLoad empty view while offline and add LOAD_AROUND_MESSAGE fallback (CG36)",
-        eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-messagesdidload-empty-guard-v2",
-    )
+    if "// colgram-cg36-messagesdidload-empty-guard" in _read_norm(path)[0]:
+        changed |= _patch_eol_variants(
+            path,
+            [
+                "                if (first && !colgramDeferEmptyView) {\n"
+                "                    if (chatListView != null) {\n"
+                "                        AndroidUtilities.runOnUIThread(() -> {\n"
+                "                            if (finishing || colgramRetryHistoryOnConnect || !messages.isEmpty()) {\n"
+                "                                return;\n"
+                "                            }",
+            ],
+            (
+                "                if (first && !colgramDeferEmptyView) {\n"
+                "                    if (chatListView != null) {\n"
+                "                        AndroidUtilities.runOnUIThread(() -> {\n"
+                "                            // colgram-cg36-messagesdidload-empty-guard-v2\n"
+                "                            if (finishing || chatListView == null || getParentActivity() == null || colgramRetryHistoryOnConnect || !messages.isEmpty()) {\n"
+                "                                return;\n"
+                "                            }"
+            ),
+            "ChatActivity guard messagesDidLoad delayed empty view against null chatListView/parent (CG36 v2 upgrade)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg36-messagesdidload-empty-guard-v2",
+        )
+        changed |= _patch_eol_variants(
+            path,
+            [
+                "                boolean colgramDeferEmptyView = false;\n"
+                "                if (first && messages.isEmpty() && isCache && !isEnd && !forceHistoryEmpty\n"
+                "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
+                "                    TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+                "                    boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+                "                    int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
+                "                    if (!colgramBotLocal && colgramConnState != ConnectionsManager.ConnectionStateConnected) {\n"
+                "                        colgramDeferEmptyView = true;\n"
+                "                        colgramRetryHistoryOnConnect = true;\n"
+                "                        endReached[0] = endReached[1] = false;\n"
+                "                        loading = true;\n"
+                "                        showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    }\n"
+                "                }",
+            ],
+            (
+                "                boolean colgramDeferEmptyView = false;\n"
+                "                if (first && messages.isEmpty() && isCache && !isEnd && !forceHistoryEmpty\n"
+                "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
+                "                    // colgram-cg39-defer-empty-cache-any-state\n"
+                "                    TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+                "                    boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+                "                    if (!colgramBotLocal) {\n"
+                "                        colgramDeferEmptyView = true;\n"
+                "                        colgramRetryHistoryOnConnect = true;\n"
+                "                        endReached[0] = endReached[1] = false;\n"
+                "                        loading = true;\n"
+                "                        showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    }\n"
+                "                }"
+            ),
+            "ChatActivity defer emptyViewContainer on any empty cache miss regardless of connection state (CG39)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg39-defer-empty-cache-any-state",
+        )
+    else:
+        changed |= _patch_eol_variants(
+            path,
+            [
+                "                if (first) {\n"
+                "                    if (chatListView != null) {\n"
+                "                        AndroidUtilities.runOnUIThread(() -> {\n"
+                "                            createEmptyView(false);\n"
+                "                            if (!fragmentBeginToShow) {\n"
+                "                                chatListView.setAnimateEmptyView(false, 0);\n"
+                "                                chatListView.setEmptyView(emptyViewContainer);\n"
+                "                                chatListView.setAnimateEmptyView(true, RecyclerListView.EMPTY_VIEW_ANIMATION_TYPE_ALPHA_SCALE);\n"
+                "                            } else {\n"
+                "                                chatListView.setEmptyView(emptyViewContainer);\n"
+                "                            }\n"
+                "                        });\n"
+                "                    }\n"
+                "                }",
+            ],
+            (
+                "                // colgram-cg36-messagesdidload-empty-guard\n"
+                "                if (!messages.isEmpty()) {\n"
+                "                    colgramRetryHistoryOnConnect = false;\n"
+                "                    colgramEmptyLoadRetryCount = 0;\n"
+                "                    colgramCancelEmptyRetry();\n"
+                "                } else if (!isCache && load_type == MessagesController.LOAD_AROUND_MESSAGE\n"
+                "                        && startLoadFromMessageId != 0 && !colgramAroundFallbackTried\n"
+                "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
+                "                    colgramAroundFallbackTried = true;\n"
+                "                    startLoadFromMessageId = 0;\n"
+                "                    showScrollToMessageError = false;\n"
+                "                    endReached[0] = endReached[1] = false;\n"
+                "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
+                "                    loading = true;\n"
+                "                    firstLoading = true;\n"
+                "                    waitingForLoad.add(lastLoadIndex);\n"
+                "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, 0, 0, false, 0, classGuid, 2, 0, chatMode, threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
+                "                    return;\n"
+                "                }\n"
+                "                boolean colgramDeferEmptyView = false;\n"
+                "                if (first && messages.isEmpty() && isCache && !isEnd && !forceHistoryEmpty\n"
+                "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
+                "                    // colgram-cg39-defer-empty-cache-any-state\n"
+                "                    TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+                "                    boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+                "                    if (!colgramBotLocal) {\n"
+                "                        colgramDeferEmptyView = true;\n"
+                "                        colgramRetryHistoryOnConnect = true;\n"
+                "                        endReached[0] = endReached[1] = false;\n"
+                "                        loading = true;\n"
+                "                        showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    }\n"
+                "                }\n"
+                "                if (first && !colgramDeferEmptyView) {\n"
+                "                    if (chatListView != null) {\n"
+                "                        AndroidUtilities.runOnUIThread(() -> {\n"
+                "                            // colgram-cg36-messagesdidload-empty-guard-v2\n"
+                "                            if (finishing || chatListView == null || getParentActivity() == null || colgramRetryHistoryOnConnect || !messages.isEmpty()) {\n"
+                "                                return;\n"
+                "                            }\n"
+                "                            createEmptyView(false);\n"
+                "                            if (!fragmentBeginToShow) {\n"
+                "                                chatListView.setAnimateEmptyView(false, 0);\n"
+                "                                chatListView.setEmptyView(emptyViewContainer);\n"
+                "                                chatListView.setAnimateEmptyView(true, RecyclerListView.EMPTY_VIEW_ANIMATION_TYPE_ALPHA_SCALE);\n"
+                "                            } else {\n"
+                "                                chatListView.setEmptyView(emptyViewContainer);\n"
+                "                            }\n"
+                "                        });\n"
+                "                    }\n"
+                "                }"
+            ),
+            "ChatActivity guard messagesDidLoad empty view on any empty cache miss and add LOAD_AROUND_MESSAGE fallback (CG36+CG39)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg39-defer-empty-cache-any-state",
+        )
 
     # 5. In NotificationCenter.loadingMessagesFailed: never latch endReached=true / «Здесь ничего нет» on transient errors
     changed |= _patch_eol_variants(
@@ -807,9 +908,107 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
     return changed
 
 
+def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj",
+        "src",
+        "main",
+        "java",
+        "org",
+        "telegram",
+        "tgnet",
+        "ConnectionsManager.java",
+    )
+    if not os.path.isfile(path):
+        return False
+
+    # CG39 RC5: Instant-dispatch chat/channel history RPCs (TL_messages_getHistory,
+    # TL_messages_getPeerDialogs, TL_messages_getReplies, TL_messages_getSavedHistory) without
+    # queuing behind Utilities.stageQueue, while keeping TL_messages_sendMedia / sendMultiMedia /
+    # uploadMedia / TL_updates_getDifference / TL_messages_getDialogs strictly EXCLUDED, and
+    # preserving the trailing TL_messages_readEncryptedHistory marker expected by cg24_sync_auth_patches.
+    return _patch_eol_variants(
+        path,
+        [
+            (
+                "    private static boolean colgramIsInstantSendRequest(TLObject object) {\n"
+                "        return object instanceof TLRPC.TL_messages_sendMessage\n"
+                "                || object instanceof TLRPC.TL_messages_forwardMessages\n"
+                "                || object instanceof TLRPC.TL_messages_editMessage\n"
+                "                || object instanceof TLRPC.TL_messages_sendReaction\n"
+                "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+                "                || object instanceof TLRPC.TL_messages_sendVote\n"
+                "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_toggleTodoCompleted\n"
+                "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_readHistory\n"
+                "                || object instanceof TLRPC.TL_channels_readHistory\n"
+                "                || object instanceof TLRPC.TL_messages_readDiscussion\n"
+                "                || object instanceof TLRPC.TL_messages_readSavedHistory\n"
+                "                || object instanceof TLRPC.TL_messages_readMessageContents\n"
+                "                || object instanceof TLRPC.TL_channels_readMessageContents\n"
+                "                || object instanceof TLRPC.TL_messages_readMentions\n"
+                "                || object instanceof TLRPC.TL_messages_readReactions\n"
+                "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
+                "                || object instanceof TLRPC.TL_messages_readEncryptedHistory;\n"
+                "    }"
+            ),
+            (
+                "    private static boolean colgramIsInstantSendRequest(TLObject object) {\n"
+                "        return object instanceof TLRPC.TL_messages_sendMessage\n"
+                "                || object instanceof TLRPC.TL_messages_forwardMessages\n"
+                "                || object instanceof TLRPC.TL_messages_editMessage\n"
+                "                || object instanceof TLRPC.TL_messages_sendReaction\n"
+                "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+                "                || object instanceof TLRPC.TL_messages_sendVote\n"
+                "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_toggleTodoCompleted\n"
+                "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer;\n"
+                "    }"
+            ),
+        ],
+        (
+            "    private static boolean colgramIsInstantSendRequest(TLObject object) {\n"
+            "        // colgram-cg39-instant-history-rpcs\n"
+            "        return object instanceof TLRPC.TL_messages_sendMessage\n"
+            "                || object instanceof TLRPC.TL_messages_forwardMessages\n"
+            "                || object instanceof TLRPC.TL_messages_editMessage\n"
+            "                || object instanceof TLRPC.TL_messages_sendReaction\n"
+            "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+            "                || object instanceof TLRPC.TL_messages_sendVote\n"
+            "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
+            "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
+            "                || object instanceof TLRPC.TL_messages_toggleTodoCompleted\n"
+            "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer\n"
+            "                || object instanceof TLRPC.TL_messages_getHistory\n"
+            "                || object instanceof TLRPC.TL_messages_getPeerDialogs\n"
+            "                || object instanceof TLRPC.TL_messages_getReplies\n"
+            "                || object instanceof TLRPC.TL_messages_getSavedHistory\n"
+            "                || object instanceof TLRPC.TL_messages_readHistory\n"
+            "                || object instanceof TLRPC.TL_channels_readHistory\n"
+            "                || object instanceof TLRPC.TL_messages_readDiscussion\n"
+            "                || object instanceof TLRPC.TL_messages_readSavedHistory\n"
+            "                || object instanceof TLRPC.TL_messages_readMessageContents\n"
+            "                || object instanceof TLRPC.TL_channels_readMessageContents\n"
+            "                || object instanceof TLRPC.TL_messages_readMentions\n"
+            "                || object instanceof TLRPC.TL_messages_readReactions\n"
+            "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
+            "                || object instanceof TLRPC.TL_messages_readEncryptedHistory;\n"
+            "    }"
+        ),
+        "ConnectionsManager instant-dispatch chat/channel history RPCs (CG39 RC5)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg39-instant-history-rpcs",
+    )
+
+
 def apply(repo_path: str, eol_patch_fn=None) -> bool:
-    """Apply CG36 Track 4 chat history load / zero-false-empty patches idempotently."""
+    """Apply CG36+CG39 chat history load / zero-false-empty patches idempotently."""
     changed = False
     changed |= _patch_messages_controller(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_chat_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_connections_manager(repo_path, eol_patch_fn=eol_patch_fn)
     return changed

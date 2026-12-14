@@ -1,5 +1,6 @@
 package org.telegram.ui;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
@@ -30,6 +31,7 @@ import android.view.Menu;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.LinearInterpolator;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -118,6 +120,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private static final int ROW_INFO = 6;
     private static final int ROW_SHADOW = 7;
     private static final int ROW_SAVED_CAMPAIGN = 8;
+    private static final int ROW_KOLITI_TIP = 9;
 
     private static final int ACT_NONE = 0;
     private static final int ACT_TOGGLE_ENABLED = 1;
@@ -931,6 +934,11 @@ public class ColgramBroadcastActivity extends BaseFragment {
 
         listAdapter = new ListAdapter(context);
         listView.setAdapter(listAdapter);
+        listView.post(() -> {
+            if (listView != null && listView.isAttachedToWindow()) {
+                ColgramMenuChrome.Motion.playSectionIconPop(listView);
+            }
+        });
 
         listView.setOnItemClickListener((view, position) -> {
             if (position < 0 || position >= rows.size()) return;
@@ -2856,6 +2864,10 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     anyRunning, ACT_NONE, 0, activeSavedCount));
         }
 
+        rows.add(new Row(ROW_KOLITI_TIP, "Подсказка Колити по рассылкам",
+                "Переключатель справа ставит рассылку на паузу без удаления. Тап по строке — изменить, запустить или удалить в 1 клик.",
+                false, ACT_NONE, 0, 0));
+
         if (!savedCampaigns.isEmpty()) {
             List<ColgramColemailerEngine.BroadcastCampaign> ordered = new ArrayList<>(savedCampaigns);
             int inFocusChatCount = 0;
@@ -3190,8 +3202,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
             titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
             detailView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
             int pillBg = ColgramUiKit.withAlpha(lastAccent, pal.dark ? 0x2A : 0x16);
-            int pillText = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                    lastAccent, cardBg, 0xFF93C5FD, 0xFF1D4ED8, 4.5);
+            int pillText = ColgramMenuChrome.resolveReadableAccent(lastAccent, cardBg, 4.5);
             statusPill.setBackground(ColgramUiKit.makeRoundedBg(pillBg, 999f, 0, 0f));
             statusPill.setTextColor(pillText);
             progressBar.setAccentColor(lastAccent, ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x1A : 0x12));
@@ -3209,10 +3220,118 @@ public class ColgramBroadcastActivity extends BaseFragment {
         void onToggle(boolean nextEnabled);
     }
 
+    /** Compact zero-alloc breathing emerald status pulse indicator for active saved broadcasts. */
+    private static final class CampaignPulseDotView extends View {
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int dotColor = ColgramMenuChrome.COLOR_EMERALD;
+        private boolean pulseEnabled = false;
+        private float pulsePhase = 0f;
+        private ValueAnimator pulseAnim;
+
+        CampaignPulseDotView(Context ctx) {
+            super(ctx);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(AndroidUtilities.dp(1.2f));
+            dotPaint.setStyle(Paint.Style.FILL);
+        }
+
+        void setPulseActive(boolean active, int color) {
+            dotColor = color;
+            pulseEnabled = active;
+            setVisibility(active ? VISIBLE : GONE);
+            syncAnim();
+            invalidate();
+        }
+
+        private void syncAnim() {
+            boolean run = pulseEnabled
+                    && isAttachedToWindow()
+                    && getVisibility() == VISIBLE
+                    && getWindowVisibility() == VISIBLE
+                    && ColgramMenuChrome.Motion.isMotionAllowed(getContext());
+            if (run) {
+                if (pulseAnim == null) {
+                    pulseAnim = ValueAnimator.ofFloat(0f, 1f);
+                    pulseAnim.setDuration(1800L);
+                    pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
+                    pulseAnim.setInterpolator(new LinearInterpolator());
+                    pulseAnim.addUpdateListener(a -> {
+                        pulsePhase = (float) a.getAnimatedValue();
+                        invalidate();
+                    });
+                    pulseAnim.start();
+                }
+            } else {
+                stopAnim();
+            }
+        }
+
+        private void stopAnim() {
+            if (pulseAnim != null) {
+                pulseAnim.cancel();
+                pulseAnim.removeAllUpdateListeners();
+                pulseAnim = null;
+            }
+            pulsePhase = 0f;
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            syncAnim();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopAnim();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            if (visibility == VISIBLE) {
+                syncAnim();
+            } else {
+                stopAnim();
+            }
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (visibility == VISIBLE) {
+                syncAnim();
+            } else {
+                stopAnim();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float cx = getWidth() * 0.5f;
+            float cy = getHeight() * 0.5f;
+            float baseR = AndroidUtilities.dp(2.8f);
+            float maxR = Math.min(cx, cy) - AndroidUtilities.dp(0.8f);
+            if (pulseAnim != null && maxR > baseR) {
+                float r = baseR + (maxR - baseR) * pulsePhase;
+                int a = Math.round((1f - pulsePhase) * 165f);
+                if (a > 2) {
+                    ringPaint.setColor(ColgramUiKit.withAlpha(dotColor, a));
+                    canvas.drawCircle(cx, cy, r, ringPaint);
+                }
+            }
+            dotPaint.setColor(dotColor);
+            canvas.drawCircle(cx, cy, baseR, dotPaint);
+        }
+    }
+
     private static final class SavedCampaignRowCell extends FrameLayout {
         private final Theme.ResourcesProvider rp;
         private final FrameLayout iconBadge;
         private final TextView titleView;
+        private final CampaignPulseDotView statusPulseDot;
         private final TextView statusBadge;
         private final TextView subtitleView;
         private final FrameLayout switchHitBox;
@@ -3248,6 +3367,9 @@ public class ColgramBroadcastActivity extends BaseFragment {
             titleView.setEllipsize(TextUtils.TruncateAt.END);
             topLine.addView(titleView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
 
+            statusPulseDot = new CampaignPulseDotView(ctx);
+            topLine.addView(statusPulseDot, LayoutHelper.createLinear(12, 12, Gravity.CENTER_VERTICAL, 0, 0, 4, 0));
+
             statusBadge = new TextView(ctx);
             statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f);
             statusBadge.setTypeface(AndroidUtilities.bold());
@@ -3269,6 +3391,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
             switchHitBox.setOnClickListener(v -> {
                 boolean next = !checkBox.isChecked();
                 checkBox.setChecked(next, true);
+                ColgramMenuChrome.Motion.animatePillStateChange(statusBadge, next);
                 if (toggleListener != null) {
                     toggleListener.onToggle(next);
                 }
@@ -3284,6 +3407,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
             this.toggleListener = onToggle;
             titleView.setText(title);
             statusBadge.setText(active ? "Активна" : "На паузе (сохранена)");
+            statusPulseDot.setPulseActive(active, ColgramMenuChrome.COLOR_EMERALD);
             subtitleView.setText(subtitle == null ? "" : subtitle);
             checkBox.setChecked(active, false);
             setWillNotDraw(!divider);
@@ -3365,6 +3489,10 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 case ROW_SAVED_CAMPAIGN:
                     view = new SavedCampaignRowCell(context, resourceProvider);
                     break;
+                case ROW_KOLITI_TIP:
+                    view = new ColgramUiKit.KolitiTipBannerCell(context, resourceProvider);
+                    view.setTag(RecyclerListView.TAG_NOT_SECTION);
+                    break;
                 case ROW_HEADER:
                     view = new HeaderCell(context, resourceProvider);
                     break;
@@ -3420,6 +3548,8 @@ public class ColgramBroadcastActivity extends BaseFragment {
                             "Папок: " + camp.folderNames.size(),
                             "Чатов: " + cachedResolvedCount,
                             "Отправлено: " + camp.sentCount);
+                    hero.setLivePulse((snap.running && !snap.paused) || anyActive, accent);
+                    ColgramMenuChrome.Motion.playHeroEntrance(hero);
                     break;
                 }
                 case ROW_PROGRESS:
@@ -3427,6 +3557,14 @@ public class ColgramBroadcastActivity extends BaseFragment {
                             ColgramNativeColemailerBridge.getRunSnapshot(),
                             row.checked,
                             row.iconColor);
+                    break;
+                case ROW_KOLITI_TIP:
+                    ((ColgramUiKit.KolitiTipBannerCell) holder.itemView).bind(
+                            row.title,
+                            row.value,
+                            "Показать",
+                            ColgramMenuChrome.COLOR_CYAN,
+                            () -> ColgramGuideSheet.showGuide(ColgramBroadcastActivity.this, ColgramGuideSheet.GUIDE_COLEMAILER));
                     break;
                 case ROW_SAVED_CAMPAIGN: {
                     SavedCampaignRowCell sc = (SavedCampaignRowCell) holder.itemView;
@@ -3531,7 +3669,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
         list.add(new ThemeDescription(listView, ThemeDescription.FLAG_TEXTCOLOR,
                 new Class[]{View.class}, Theme.dividerPaint, null, null, Theme.key_divider));
         list.add(new ThemeDescription(listView, 0,
-                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ProgressCardCell.class, SavedCampaignRowCell.class}, null, null, () -> {
+                new Class[]{ColgramMenuChrome.HeroBannerCell.class, ProgressCardCell.class, SavedCampaignRowCell.class, ColgramUiKit.KolitiTipBannerCell.class}, null, null, () -> {
             if (listView != null) {
                 for (int i = 0; i < listView.getChildCount(); i++) {
                     View ch = listView.getChildAt(i);
@@ -3541,6 +3679,8 @@ public class ColgramBroadcastActivity extends BaseFragment {
                         ((ProgressCardCell) ch).updateTheme();
                     } else if (ch instanceof SavedCampaignRowCell) {
                         ((SavedCampaignRowCell) ch).updateTheme();
+                    } else if (ch instanceof ColgramUiKit.KolitiTipBannerCell) {
+                        ((ColgramUiKit.KolitiTipBannerCell) ch).updateTheme();
                     }
                 }
             }

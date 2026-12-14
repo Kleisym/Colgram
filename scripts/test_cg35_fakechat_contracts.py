@@ -174,10 +174,15 @@ class TestCg35FakeChatContracts(unittest.TestCase):
             "SUB_EXPORT_JSON",
             "SUB_GUIDE",
             "new WallpapersListActivity(WallpapersListActivity.TYPE_ALL)",
-            "ColgramGuideSheet.showGuide(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT)",
+            "ColgramGuideSheet.GUIDE_FAKECHAT",
             "exportCurrentThreadJsonAsync()",
         ):
             self.assertIn(sym, act_txt, f"missing visual parity symbol: {sym}")
+        self.assertTrue(
+            "ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT)" in act_txt
+            or "ColgramGuideSheet.showGuide(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT)" in act_txt,
+            "missing FakeChat contextual ColgramGuideSheet launcher",
+        )
 
         # Alien input-bar switch button MUST NOT exist in FakeChat composer
         self.assertNotIn("senderQuickSwitchBtn", act_txt)
