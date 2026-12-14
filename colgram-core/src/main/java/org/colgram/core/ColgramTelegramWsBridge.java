@@ -1375,7 +1375,9 @@ public final class ColgramTelegramWsBridge {
         HOT_MAIN_POOL.clearAll();
         HOT_MEDIA_POOL.clearAll();
         L3_HOT_POOL.clearAll();
+        drainMasqueDirectPool();
         l3HotDialerForTest = null;
+        masqueDirectDialerForTest = null;
         lastCellularPrewarmRefreshAtMs = 0L;
         for (int i = 0; i < lastWorkingByDc.length(); i++) {
             lastWorkingByDc.set(i, null);
@@ -1451,6 +1453,7 @@ public final class ColgramTelegramWsBridge {
         HOT_MAIN_POOL.clearAll();
         HOT_MEDIA_POOL.clearAll();
         L3_HOT_POOL.clearAll();
+        drainMasqueDirectPool();
     }
 
     /** Restores foreground prewarm pool & DoH cache on resume for zero-RTT first chat/avatar loads. */
@@ -1581,7 +1584,8 @@ public final class ColgramTelegramWsBridge {
 
     public static int drainPrewarmedPool() {
         return HOT_MAIN_POOL.clearAll() + HOT_MEDIA_POOL.clearAll()
-                + PREWARMED_POOL.clearAll() + L3_HOT_POOL.clearAll();
+                + PREWARMED_POOL.clearAll() + L3_HOT_POOL.clearAll()
+                + drainMasqueDirectPool();
     }
 
     public static void evictPrewarmedBucket(int dcId) {
@@ -1614,7 +1618,12 @@ public final class ColgramTelegramWsBridge {
         return hit;
     }
 
-    /** Asynchronously dials &amp; caches 1 hot WSS socket over {@code LocalMasqueH2Bridge} ({@code 127.0.0.1:<masquePort>}). */
+    static boolean shouldPrewarmL3WssOverRelay(int relayPort, boolean isLocalMasqueBridge) {
+        if (relayPort <= 0) return false;
+        return !isLocalMasqueBridge;
+    }
+
+    /** Asynchronously dials &amp; caches 1 hot WSS socket over an L3 relay (skipped for LocalMasqueH2Bridge direct MTProto). */
     public static void replenishL3HotPoolAsync(int signedDcId, int masquePort) {
         int norm = Obfuscated2FrameSplitter.normalizeDcId(signedDcId);
         if (norm < 1 || norm > 5 || masquePort <= 0) return;
@@ -1623,6 +1632,12 @@ public final class ColgramTelegramWsBridge {
         if (!prewarmEnabled || ColgramProxyManager.isNetworkOffline()) return;
         if (ColgramDpiBypass.wasExplicitlyStopped() || ColgramDpiBypass.isOverlayVpnActive()) return;
         if (l3HotDialerForTest == null) {
+            boolean isActiveMasque = ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
+                    && ColgramWarpMasqueTunnel.activeLocalSocksPort() == masquePort;
+            if (isActiveMasque && !shouldPrewarmL3WssOverRelay(masquePort,
+                    !ColgramDpiBypass.shouldPreferWssOverL3Relay(true, null))) {
+                return;
+            }
             if (!ColgramDpiBypass.isStrictL3WhitelistDetected()
                     || !ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
                     || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
@@ -1679,16 +1694,21 @@ public final class ColgramTelegramWsBridge {
         }
     }
 
-    /** Proactively prewarms kws2, kws4, and the active media edge (kws2-1/kws4-1) over LocalMasqueH2Bridge. */
+    /** Proactively prewarms L3 WSS buckets ONLY for non-MASQUE relays; redirects LocalMasqueH2Bridge to direct MTProto pre-connect. */
     public static void prewarmL3HotBucketsAsync(int masquePort) {
         if (masquePort <= 0) return;
+        if (l3HotDialerForTest == null
+                && !ColgramDpiBypass.shouldPreferWssOverL3Relay(true, null)) {
+            prewarmMasqueDirectMtprotoAsync(masquePort);
+            return;
+        }
         replenishL3HotPoolAsync(2, masquePort);
         replenishL3HotPoolAsync(4, masquePort);
         int mediaTarget = (lastActiveL3MediaSignedDc == -4) ? -4 : -2;
         replenishL3HotPoolAsync(mediaTarget, masquePort);
     }
 
-    /** Foreground watchdog maintenance for L3/MASQUE hot WSS pool (refreshes at 24s, evicts at 35s). */
+    /** Foreground watchdog maintenance for L3 relay pools: direct-MTProto pre-connect over MASQUE, WSS L3_HOT_POOL only when needed. */
     public static void maintainL3HotPrewarmIfNeeded(android.content.Context ctx) {
         if (!prewarmEnabled || !ColgramUiBridge.isForegroundOrLaunching()) return;
         if (ColgramProxyManager.isNetworkOffline()) return;
@@ -1696,17 +1716,254 @@ public final class ColgramTelegramWsBridge {
                 || ColgramDpiBypass.isOverlayVpnActive()
                 || !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
             L3_HOT_POOL.clearAll();
+            drainMasqueDirectPool();
             return;
         }
         int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
         long now = System.currentTimeMillis();
         L3_HOT_POOL.evictExpired(masquePort, now);
+        evictExpiredMasqueDirect(masquePort, now);
         if (masquePort <= 0 || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) return;
         if (ctx != null && (!ColgramPowerGuard.isScreenInteractive(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
             return;
         }
         if (ColgramShieldConfig.isDataSaverModeEnabled()) return;
+        if (l3HotDialerForTest == null && !ColgramDpiBypass.shouldPreferWssOverL3Relay(true, null)) {
+            L3_HOT_POOL.clearAll();
+            prewarmMasqueDirectMtprotoAsync(masquePort);
+            return;
+        }
         prewarmL3HotBucketsAsync(masquePort);
+    }
+
+    // ----------------------------------------------------------------------------------
+    // CG40: Fast Direct-MTProto over LocalMasqueH2Bridge Pre-Connect & Health Pool
+    // ----------------------------------------------------------------------------------
+    static final long MASQUE_DIRECT_PRECONNECT_TTL_MS = 30_000L;
+    static final long MASQUE_DIRECT_PRECONNECT_REFRESH_MS = 20_000L;
+    static final int MASQUE_DIRECT_POOL_MAX_ENTRIES = 3;
+    static final String[] MASQUE_DIRECT_PRECONNECT_TARGETS = {
+            "149.154.167.51", "149.154.167.91"
+    };
+
+    private static final class MasqueDirectEntry {
+        final Socket socket;
+        final long createdAtMs;
+        final long generation;
+        final int masquePort;
+        final String key;
+
+        MasqueDirectEntry(Socket socket, long createdAtMs, long generation, int masquePort, String key) {
+            this.socket = socket;
+            this.createdAtMs = createdAtMs;
+            this.generation = generation;
+            this.masquePort = masquePort;
+            this.key = key;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, MasqueDirectEntry> MASQUE_DIRECT_POOL =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Boolean> MASQUE_DIRECT_IN_FLIGHT =
+            new ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong masqueDirectGeneration =
+            new java.util.concurrent.atomic.AtomicLong(1L);
+    private static volatile java.util.function.BiFunction<String, Integer, Socket> masqueDirectDialerForTest = null;
+
+    static boolean isMasqueDirectSocketHealthy(Socket sock) {
+        if (sock == null || sock.isClosed() || !sock.isConnected()
+                || sock.isInputShutdown() || sock.isOutputShutdown()) {
+            return false;
+        }
+        try {
+            return sock.getInputStream().available() == 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String masqueDirectKey(String host, int port) {
+        return host + ":" + port;
+    }
+
+    private static void closeSocketQuietly(Socket sock) {
+        if (sock != null) {
+            try { sock.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public static int drainMasqueDirectPool() {
+        masqueDirectGeneration.incrementAndGet();
+        int closed = 0;
+        for (String key : MASQUE_DIRECT_POOL.keySet()) {
+            MasqueDirectEntry e = MASQUE_DIRECT_POOL.remove(key);
+            if (e != null) {
+                closeSocketQuietly(e.socket);
+                closed++;
+            }
+        }
+        MASQUE_DIRECT_IN_FLIGHT.clear();
+        return closed;
+    }
+
+    private static void evictExpiredMasqueDirect(int activeMasquePort, long nowMs) {
+        for (Map.Entry<String, MasqueDirectEntry> it : MASQUE_DIRECT_POOL.entrySet()) {
+            MasqueDirectEntry e = it.getValue();
+            if (e == null || e.masquePort != activeMasquePort
+                    || nowMs < e.createdAtMs
+                    || (nowMs - e.createdAtMs) > MASQUE_DIRECT_PRECONNECT_TTL_MS
+                    || !isMasqueDirectSocketHealthy(e.socket)) {
+                if (MASQUE_DIRECT_POOL.remove(it.getKey(), e) && e != null) {
+                    closeSocketQuietly(e.socket);
+                }
+            }
+        }
+    }
+
+    /** Pops a live pre-connected direct-MTProto TCP socket through LocalMasqueH2Bridge in 0ms. */
+    public static Socket takeMasqueDirectMtprotoPrewarmed(String targetHost, int targetPort, int masquePort) {
+        return takeMasqueDirectMtprotoPrewarmedAt(
+                targetHost, targetPort, masquePort, System.currentTimeMillis(), true);
+    }
+
+    static Socket takeMasqueDirectMtprotoPrewarmedAt(String targetHost, int targetPort, int masquePort,
+                                                     long nowMs, boolean triggerReplenish) {
+        if (targetHost == null || targetHost.isEmpty() || targetPort <= 0 || masquePort <= 0) return null;
+        String key = masqueDirectKey(targetHost, targetPort);
+        MasqueDirectEntry entry = MASQUE_DIRECT_POOL.remove(key);
+        if (entry == null) return null;
+        boolean valid = entry.masquePort == masquePort
+                && entry.generation == masqueDirectGeneration.get()
+                && nowMs >= entry.createdAtMs
+                && (nowMs - entry.createdAtMs) <= MASQUE_DIRECT_PRECONNECT_TTL_MS
+                && isMasqueDirectSocketHealthy(entry.socket);
+        if (!valid) {
+            closeSocketQuietly(entry.socket);
+            return null;
+        }
+        if (triggerReplenish) {
+            replenishMasqueDirectMtprotoAsync(targetHost, targetPort, masquePort);
+        }
+        return entry.socket;
+    }
+
+    public static void prewarmMasqueDirectMtprotoAsync(int masquePort) {
+        if (masquePort <= 0) return;
+        for (String ip : MASQUE_DIRECT_PRECONNECT_TARGETS) {
+            replenishMasqueDirectMtprotoAsync(ip, 443, masquePort);
+        }
+    }
+
+    public static void replenishMasqueDirectMtprotoAsync(String targetHost, int targetPort, int masquePort) {
+        if (targetHost == null || targetHost.isEmpty() || targetPort <= 0 || masquePort <= 0) return;
+        if (!prewarmEnabled || ColgramProxyManager.isNetworkOffline()) return;
+        if (ColgramDpiBypass.wasExplicitlyStopped() || ColgramDpiBypass.isOverlayVpnActive()) return;
+        if (masqueDirectDialerForTest == null) {
+            if (!ColgramDpiBypass.isStrictL3WhitelistDetected()
+                    || !ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
+                    || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                    || ColgramWarpMasqueTunnel.activeLocalSocksPort() != masquePort) {
+                return;
+            }
+            if (ColgramShieldConfig.isDataSaverModeEnabled() || !isForegroundActiveForPrewarm()) {
+                return;
+            }
+        }
+        final String key = masqueDirectKey(targetHost, targetPort);
+        final long now = System.currentTimeMillis();
+        MasqueDirectEntry existing = MASQUE_DIRECT_POOL.get(key);
+        if (existing != null && existing.masquePort == masquePort
+                && now >= existing.createdAtMs
+                && (now - existing.createdAtMs) < MASQUE_DIRECT_PRECONNECT_REFRESH_MS
+                && isMasqueDirectSocketHealthy(existing.socket)) {
+            return;
+        }
+        if (MASQUE_DIRECT_POOL.size() >= MASQUE_DIRECT_POOL_MAX_ENTRIES && existing == null) {
+            return;
+        }
+        if (MASQUE_DIRECT_IN_FLIGHT.putIfAbsent(key, Boolean.TRUE) != null) return;
+        final long gen = masqueDirectGeneration.get();
+        try {
+            L3_PREWARM_POOL.execute(() -> {
+                Socket sock = null;
+                try {
+                    if (gen != masqueDirectGeneration.get()
+                            || ColgramDpiBypass.wasExplicitlyStopped()
+                            || ColgramProxyManager.isNetworkOffline()) {
+                        return;
+                    }
+                    java.util.function.BiFunction<String, Integer, Socket> testDialer = masqueDirectDialerForTest;
+                    if (testDialer != null) {
+                        sock = testDialer.apply(key, masquePort);
+                    } else {
+                        if (!ColgramDpiBypass.isStrictL3WhitelistDetected()
+                                || ColgramWarpMasqueTunnel.activeLocalSocksPort() != masquePort
+                                || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
+                            return;
+                        }
+                        sock = dialSingleDirectMtprotoOverMasque(targetHost, targetPort, masquePort);
+                    }
+                    if (sock != null && isMasqueDirectSocketHealthy(sock)
+                            && gen == masqueDirectGeneration.get()
+                            && !ColgramDpiBypass.wasExplicitlyStopped()) {
+                        MasqueDirectEntry prev = MASQUE_DIRECT_POOL.put(
+                                key, new MasqueDirectEntry(sock, System.currentTimeMillis(), gen, masquePort, key));
+                        if (prev != null) closeSocketQuietly(prev.socket);
+                        sock = null;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    closeSocketQuietly(sock);
+                    MASQUE_DIRECT_IN_FLIGHT.remove(key);
+                }
+            });
+        } catch (Throwable rejected) {
+            MASQUE_DIRECT_IN_FLIGHT.remove(key);
+        }
+    }
+
+    private static Socket dialSingleDirectMtprotoOverMasque(String targetHost, int targetPort, int masquePort) {
+        Socket sock = null;
+        try {
+            sock = new Socket(java.net.Proxy.NO_PROXY);
+            sock.setTcpNoDelay(true);
+            sock.connect(new InetSocketAddress("127.0.0.1", masquePort), 1_500);
+            sock.setSoTimeout(3_000);
+            if (!ColgramSocks5Codec.requestConnectHost(
+                    sock.getOutputStream(), sock.getInputStream(), targetHost, targetPort, null, null)) {
+                closeSocketQuietly(sock);
+                return null;
+            }
+            sock.setSoTimeout(0);
+            Socket ready = sock;
+            sock = null;
+            return ready;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            closeSocketQuietly(sock);
+        }
+    }
+
+    static boolean offerMasqueDirectForTest(String targetHost, int targetPort, int masquePort,
+                                            Socket sock, long createdAtMs) {
+        if (targetHost == null || targetHost.isEmpty() || targetPort <= 0 || masquePort <= 0 || sock == null) {
+            return false;
+        }
+        String key = masqueDirectKey(targetHost, targetPort);
+        long gen = masqueDirectGeneration.get();
+        MasqueDirectEntry prev = MASQUE_DIRECT_POOL.put(
+                key, new MasqueDirectEntry(sock, createdAtMs, gen, masquePort, key));
+        if (prev != null) closeSocketQuietly(prev.socket);
+        return true;
+    }
+
+    static void setMasqueDirectDialerForTest(java.util.function.BiFunction<String, Integer, Socket> dialer) {
+        masqueDirectDialerForTest = dialer;
+    }
+
+    static int masqueDirectPoolSizeForTest() {
+        return MASQUE_DIRECT_POOL.size();
     }
 
     public static int drainL3HotPool() {

@@ -90,6 +90,11 @@ public final class ColgramWarp {
             "188.114.97.1", "188.114.97.2", "188.114.97.3", "188.114.97.7"
     };
 
+    /** Live-verified Cloudflare enrolment API anycast IPv4 fallbacks (8.47.69.0 / 8.6.112.0 first). */
+    private static final String[] FALLBACK_CLOUDFLARE_API_IPS = {
+            "8.47.69.0", "8.6.112.0", "104.16.192.82", "104.16.24.84"
+    };
+
     private static volatile int[] portCache = null;
 
     /** Returns a copy of the curated Cloudflare WARP alternate UDP port list. */
@@ -105,6 +110,11 @@ public final class ColgramWarp {
     /** Returns a copy of the curated multi-subnet Cloudflare WARP/MASQUE fallback IPv4 pool. */
     public static String[] fallbackWarpIps() {
         return FALLBACK_WARP_IPS.clone();
+    }
+
+    /** Returns a copy of the curated Cloudflare enrolment API fallback IPv4 pool. */
+    public static String[] fallbackCloudflareApiIps() {
+        return FALLBACK_CLOUDFLARE_API_IPS.clone();
     }
 
     /**
@@ -133,12 +143,15 @@ public final class ColgramWarp {
         if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return false;
         if (o[0] == 100 && o[1] >= 64 && o[1] <= 127) return false;
         // Cloudflare WARP & Anycast edge public ranges:
-        // 162.159.0.0/16, 188.114.96.0/20, 104.16.0.0/12, 172.64.0.0/13, 198.41.128.0/17
+        // 162.159.0.0/16, 188.114.96.0/20, 104.16.0.0/12, 172.64.0.0/13, 198.41.128.0/17,
+        // plus live api.cloudflareclient.com anycast ranges 8.6.112.0/24 and 8.47.69.0/24.
         if (o[0] == 162 && o[1] == 159) return true;
         if (o[0] == 188 && o[1] == 114 && o[2] >= 96 && o[2] <= 111) return true;
         if (o[0] == 104 && o[1] >= 16 && o[1] <= 31) return true;
         if (o[0] == 172 && o[1] >= 64 && o[1] <= 71) return true;
         if (o[0] == 198 && o[1] == 41 && o[2] >= 128) return true;
+        if (o[0] == 8 && o[1] == 6 && o[2] == 112) return true;
+        if (o[0] == 8 && o[1] == 47 && o[2] == 69) return true;
         return false;
     }
 

@@ -584,8 +584,9 @@ public final class ColgramCg33SysVpnDnsTest {
         String masqueSrc = Files.readString(
                 Paths.get("colgram-core/src/main/java/org/colgram/core/ColgramMasqueVpnService.java"),
                 StandardCharsets.UTF_8);
-        check(masqueSrc.contains("builder.addDisallowedApplication(getPackageName())"),
-                "ColgramMasqueVpnService must exclude getPackageName()");
+        check(!masqueSrc.contains("builder.addDisallowedApplication(getPackageName())")
+                        && !ColgramMasqueVpnService.shouldDisallowPackage("org.colgram.messenger", "org.colgram.messenger"),
+                "CG40: ColgramMasqueVpnService must NOT self-exclude getPackageName() (native sockets use VpnService.protect)");
         check(masqueSrc.contains("setUnderlyingNetworks(") && masqueSrc.contains("setMetered("),
                 "ColgramMasqueVpnService must set underlying networks and metered flag from active physical network");
         check(masqueSrc.contains("registerPhysicalNetworkMonitor()") && masqueSrc.contains("scheduleReconnect("),

@@ -2,6 +2,8 @@ package org.telegram.ui;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -20,6 +22,7 @@ import androidx.annotation.NonNull;
 import org.colgram.core.ColgramPowerGuard;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.R;
 import org.telegram.ui.ActionBar.Theme;
 
 /**
@@ -43,7 +46,7 @@ public final class ColgramGuideStageView extends View {
     public static final int SCENE_VPN_SUBS = 203;
     public static final int SCENE_VPN_ROUTING = 204;
 
-    // Guide 3: FakeChat (Песочница)
+    // Guide 3: FakeChat (1:1 Telegram Stealth)
     public static final int SCENE_FAKECHAT_CREATE = 301;
     public static final int SCENE_FAKECHAT_SWIPE = 302;
     public static final int SCENE_FAKECHAT_HOLD_SEND = 303;
@@ -97,22 +100,55 @@ public final class ColgramGuideStageView extends View {
     public static final int SCENE_UPDATES_PARALLEL = 1103;
     public static final int SCENE_UPDATES_AUTO = 1104;
 
+    // Guide 12: Design Studio, Selection Color, Bottom Bar & Clean Mode (Дизайн и панели)
+    public static final int SCENE_DESIGN_STUDIO = 1201;
+    public static final int SCENE_DESIGN_SELECTION = 1202;
+    public static final int SCENE_DESIGN_BOTTOMBAR = 1203;
+    public static final int SCENE_DESIGN_CLEAN_MODE = 1204;
+
     private static final float STAGE_W = 320f;
-    private static final float STAGE_H = 204f;
-    private static final float PHONE_SCALE = 0.845f;
-    private static final float PHONE_TX = 42f;
-    private static final float PHONE_TY = 2f;
+    private static final float STAGE_H = 220f;
+    private static final float PHONE_FRAME_H = 184f;
+    private static final float PHONE_SCALE = 0.78f;
+    private static final float PHONE_TX = 56f;
+    private static final float PHONE_TY = 4f;
     private static final long CYCLE_DURATION_MS = 3800L;
     private static final float STATIC_KEYFRAME_PHASE = 0.68f;
 
+    /** Shared process-wide cache of the REAL Professor Koliti drawable (always R.drawable.koliti_avatar). */
+    private static volatile Bitmap cachedRealKolitiBitmap;
+
+    static void ensureRealKolitiBitmap(Context ctx) {
+        if (ctx == null) return;
+        Bitmap cur = cachedRealKolitiBitmap;
+        if (cur != null && !cur.isRecycled()) return;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            Bitmap decoded = BitmapFactory.decodeResource(appCtx.getResources(), R.drawable.koliti_avatar, opts);
+            if (decoded != null && !decoded.isRecycled()) {
+                cachedRealKolitiBitmap = decoded;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static Bitmap getCachedRealKolitiBitmap() {
+        Bitmap cur = cachedRealKolitiBitmap;
+        return (cur != null && !cur.isRecycled()) ? cur : null;
+    }
+
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint boldPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint monoPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stageBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
     private final RectF rect2 = new RectF();
+    private final RectF kolitiTmpRect = new RectF();
     private final RectF bubbleRect = new RectF();
     private final Path path = new Path();
     private final Path kolitiPath = new Path();
@@ -143,6 +179,7 @@ public final class ColgramGuideStageView extends View {
         super(context);
         this.resourcesProvider = rp;
         this.palette = ColgramAeroStyler.Palette.resolve(rp);
+        ensureRealKolitiBitmap(context);
         fillPaint.setStyle(Paint.Style.FILL);
         strokePaint.setStyle(Paint.Style.STROKE);
         strokePaint.setStrokeCap(Paint.Cap.ROUND);
@@ -279,6 +316,7 @@ public final class ColgramGuideStageView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        ensureRealKolitiBitmap(getContext());
         palette = ColgramAeroStyler.Palette.resolve(resourcesProvider);
         cachedStageGradient = null;
         syncAnimator();
@@ -312,7 +350,7 @@ public final class ColgramGuideStageView extends View {
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        int desiredH = AndroidUtilities.dp(208);
+        int desiredH = AndroidUtilities.dp(224);
         int w = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
                 ? AndroidUtilities.dp(320)
                 : MeasureSpec.getSize(widthMeasureSpec);
@@ -511,8 +549,21 @@ public final class ColgramGuideStageView extends View {
                 drawUpdatesParallel(canvas, pal, accent, t);
                 break;
             case SCENE_UPDATES_AUTO:
-            default:
                 drawUpdatesAuto(canvas, pal, accent, t);
+                break;
+
+            case SCENE_DESIGN_STUDIO:
+                drawDesignStudio(canvas, pal, accent, t);
+                break;
+            case SCENE_DESIGN_SELECTION:
+                drawDesignSelection(canvas, pal, accent, t);
+                break;
+            case SCENE_DESIGN_BOTTOMBAR:
+                drawDesignBottomBar(canvas, pal, accent, t);
+                break;
+            case SCENE_DESIGN_CLEAN_MODE:
+            default:
+                drawDesignCleanMode(canvas, pal, accent, t);
                 break;
         }
         canvas.restoreToCount(phoneSave);
@@ -561,6 +612,7 @@ public final class ColgramGuideStageView extends View {
         if (id >= 900 && id < 1000) return pal.semanticEmerald;
         if (id >= 1000 && id < 1100) return pal.accentPrimary;
         if (id >= 1100 && id < 1200) return pal.semanticEmerald;
+        if (id >= 1200 && id < 1300) return pal.accentPrimary;
         return pal.semanticEmerald;
     }
 
@@ -573,7 +625,7 @@ public final class ColgramGuideStageView extends View {
         float px = 28f;
         float py = 10f;
         float pw = STAGE_W - 56f;
-        float ph = STAGE_H - 20f;
+        float ph = PHONE_FRAME_H;
 
         fillPaint.setColor(pal.sheetBgBottom);
         rect.set(px, py, px + pw, py + ph);
@@ -1081,11 +1133,11 @@ public final class ColgramGuideStageView extends View {
     }
 
     // -------------------------------------------------------------------------
-    // Guide 3: FakeChat (Песочница)
+    // Guide 3: FakeChat (1:1 Telegram Stealth)
     // -------------------------------------------------------------------------
 
     private void drawFakeChatCreate(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
-        drawPhoneFrame(c, pal, "Фейк-чат (Песочница)", accent, "ОФЛАЙН");
+        drawPhoneFrame(c, pal, "Локальные чаты", accent, "ОФЛАЙН");
 
         drawBadgePill(c, 42f, 52f, 114f, 24f, withAlpha(accent, 0x26), withAlpha(accent, 0x66),
                 "+ Создать чат", accent, 8.2f);
@@ -1096,7 +1148,7 @@ public final class ColgramGuideStageView extends View {
         if (appear > 0.02f) {
             c.save();
             c.scale(0.94f + 0.06f * appear, 0.94f + 0.06f * appear, 160f, 110f);
-            drawToggleRow(c, pal, 86f, "Алексей (Локальный)", "Только на устройстве · 0 байт в сеть", 1f, accent);
+            drawToggleRow(c, pal, 86f, "Алексей", "Хранится на телефоне · 0 байт в сеть", 1f, accent);
             c.restore();
         }
         drawBadgePill(c, 58f, 134f, 204f, 22f, withAlpha(pal.semanticEmerald, 0x22),
@@ -1223,17 +1275,38 @@ public final class ColgramGuideStageView extends View {
     }
 
     private void drawFakeChatStealth(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
-        float stealthOn = smoothstep(0.26f, 0.48f, t);
-        drawPhoneFrame(c, pal, stealthOn > 0.5f ? "Алексей" : "Песочница · Алексей",
-                accent, stealthOn > 0.5f ? "был(а) недавно" : "SANDBOX");
+        drawPhoneFrame(c, pal, "Алексей", accent, "был(а) недавно");
 
-        drawToggleRow(c, pal, 52f, "Режим без палева", "Скрывает плашку песочницы", stealthOn, pal.semanticEmerald);
+        drawBubble(c, pal, 42f, 54f, 158f, 28f, false, accent, "Выглядит 1:1 как Telegram", null, "18:25");
+        drawBubble(c, pal, 122f, 90f, 156f, 28f, true, accent, "Чистый экран без плашек", null, "18:26");
 
-        drawBubble(c, pal, 42f, 94f, 152f, 28f, false, accent, "Выглядит как реальный чат", null, "18:25");
-        drawBubble(c, pal, 128f, 128f, 150f, 28f, true, accent, "1:1 шрифты и статусы", null, "18:26");
+        // Discreet ⋮ dropdown menu opening from top-right corner
+        float menuT = smoothstep(0.26f, 0.50f, t);
+        if (menuT > 0.02f) {
+            float my = lerp(42f, 48f, menuT);
+            fillPaint.setColor(pal.cardElevated);
+            rect.set(148f, my, STAGE_W - 36f, my + 60f);
+            c.drawRoundRect(rect, 10f, 10f, fillPaint);
+            strokePaint.setColor(withAlpha(accent, 0x66));
+            strokePaint.setStrokeWidth(1.1f);
+            c.drawRoundRect(rect, 10f, 10f, strokePaint);
 
-        drawFingerTap(c, 260f, 67f, (t > 0.22f && t < 0.36f) ? 1f : 0f,
-                clamp01((t - 0.26f) / 0.26f), pal.semanticEmerald);
+            boldPaint.setColor(pal.textPrimary);
+            boldPaint.setTextSize(7.6f);
+            boldPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText("⋮ Доп. инструменты", 158f, my + 16f, boldPaint);
+            textPaint.setColor(pal.textSecondary);
+            textPaint.setTextSize(7.1f);
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText("• Сменить дату / статус", 158f, my + 32f, textPaint);
+            c.drawText("• Форматирование (Aa)", 158f, my + 47f, textPaint);
+        }
+
+        drawBadgePill(c, 50f, 134f, 220f, 22f, withAlpha(pal.semanticEmerald, 0x22),
+                withAlpha(pal.semanticEmerald, 0x55), "Все настройки спрятаны в меню ⋮ и скрепке", pal.semanticEmerald, 7.2f);
+
+        drawFingerTap(c, 268f, 28f, (t > 0.16f && t < 0.32f) ? 1f : 0f,
+                clamp01((t - 0.22f) / 0.26f), accent);
     }
 
     // -------------------------------------------------------------------------
@@ -2108,7 +2181,118 @@ public final class ColgramGuideStageView extends View {
     }
 
     // -------------------------------------------------------------------------
-    // Animated Professor Koliti Mascot (Mortarboard Cap + Pointer Stick + Speech)
+    // Guide 12: Design Studio, Selection Circle, Bottom Bar & Clean Mode
+    // -------------------------------------------------------------------------
+
+    private void drawDesignStudio(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        selectionAccentSwatches[0] = 0xFFE53935;
+        selectionAccentSwatches[1] = 0xFF8B5CF6;
+        selectionAccentSwatches[2] = 0xFF10B981;
+        selectionAccentSwatches[3] = 0xFFF59E0B;
+        int idx = Math.min(3, (int) (t * 4f));
+        int curAccent = selectionAccentSwatches[idx];
+
+        drawPhoneFrame(c, pal, "Студия дизайна", curAccent, "LIVE");
+        drawBubble(c, pal, 42f, 52f, 148f, 26f, false, curAccent, "Пример входящего текста", null, "12:01");
+        drawBubble(c, pal, 128f, 84f, 150f, 26f, true, curAccent, "Ваш акцент и скругление", null, "12:02");
+
+        // Swatch strip
+        for (int i = 0; i < 4; i++) {
+            float sx = 76f + i * 56f;
+            float sy = 132f;
+            fillPaint.setColor(selectionAccentSwatches[i]);
+            c.drawCircle(sx, sy, i == idx ? 11.5f : 8.5f, fillPaint);
+            if (i == idx) {
+                strokePaint.setColor(0xFFFFFFFF);
+                strokePaint.setStrokeWidth(1.8f);
+                c.drawCircle(sx, sy, 14f, strokePaint);
+            }
+        }
+        drawBadgePill(c, 64f, 154f, 192f, 20f, withAlpha(curAccent, pal.dark ? 0x28 : 0x16),
+                withAlpha(curAccent, 0x55), "Мгновенный предпросмотр без перезапуска", curAccent, 7.1f);
+    }
+
+    private void drawDesignSelection(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        selectionAccentSwatches[0] = 0xFFE53935;
+        selectionAccentSwatches[1] = 0xFF8B5CF6;
+        selectionAccentSwatches[2] = 0xFF0EA5E9;
+        selectionAccentSwatches[3] = 0xFF10B981;
+        int idx = Math.min(3, (int) (t * 4f));
+        int circleCol = selectionAccentSwatches[idx];
+
+        drawPhoneFrame(c, pal, "Кружок выделения", circleCol, "АКЦЕНТ");
+        // Highlighted message row with themed selection circle
+        fillPaint.setColor(withAlpha(circleCol, pal.dark ? 0x24 : 0x14));
+        rect.set(38f, 52f, STAGE_W - 38f, 94f);
+        c.drawRoundRect(rect, 10f, 10f, fillPaint);
+
+        fillPaint.setColor(circleCol);
+        c.drawCircle(56f, 73f, 9.5f, fillPaint);
+        strokePaint.setColor(0xFFFFFFFF);
+        strokePaint.setStrokeWidth(1.8f);
+        c.drawLine(52.5f, 73f, 55.2f, 76f, strokePaint);
+        c.drawLine(55.2f, 76f, 60.2f, 70f, strokePaint);
+
+        boldPaint.setColor(pal.textPrimary);
+        boldPaint.setTextSize(8.2f);
+        boldPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText("Выбрано 1 сообщение", 74f, 69f, boldPaint);
+        textPaint.setColor(pal.textSecondary);
+        textPaint.setTextSize(7.2f);
+        c.drawText("Кружок повторяет цвет вашей темы", 74f, 83f, textPaint);
+
+        for (int i = 0; i < 4; i++) {
+            float sx = 82f + i * 52f;
+            fillPaint.setColor(selectionAccentSwatches[i]);
+            c.drawCircle(sx, 124f, i == idx ? 10.5f : 8f, fillPaint);
+        }
+        drawBadgePill(c, 58f, 148f, 204f, 22f, pal.cardSurface, pal.borderSubtle,
+                "Режим: Акцент темы или свой HEX-цвет", pal.textPrimary, 7.3f);
+    }
+
+    private void drawDesignBottomBar(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        drawPhoneFrame(c, pal, "Нижняя панель", accent, "ВКЛАДКИ");
+        drawToggleRow(c, pal, 50f, "Вкладка «Новости»", "Быстрый переход к ленте каналов", 1f, accent);
+        drawToggleRow(c, pal, 86f, "Компактная капсула", "Плавное переключение разделов", smoothstep(0.24f, 0.48f, t), pal.semanticCyan);
+
+        // Animated floating glass bottom bar mockup
+        fillPaint.setColor(pal.cardElevated);
+        rect.set(44f, 132f, STAGE_W - 44f, 166f);
+        c.drawRoundRect(rect, 17f, 17f, fillPaint);
+        strokePaint.setColor(withAlpha(accent, 0x55));
+        strokePaint.setStrokeWidth(1.1f);
+        c.drawRoundRect(rect, 17f, 17f, strokePaint);
+
+        int activeTab = (int) (t * 4f) % 4;
+        String[] tabs = {"Чаты", "Новости", "Контакты", "Меню"};
+        float slotW = (STAGE_W - 96f) / 4f;
+        float pillX = 48f + activeTab * slotW;
+        fillPaint.setColor(withAlpha(accent, pal.dark ? 0x34 : 0x1E));
+        rect2.set(pillX + 2f, 136f, pillX + slotW - 2f, 162f);
+        c.drawRoundRect(rect2, 13f, 13f, fillPaint);
+
+        boldPaint.setTextSize(7.2f);
+        boldPaint.setTextAlign(Paint.Align.CENTER);
+        for (int i = 0; i < 4; i++) {
+            boldPaint.setColor(i == activeTab ? accent : pal.textSecondary);
+            c.drawText(tabs[i], 48f + (i + 0.5f) * slotW, 152f, boldPaint);
+        }
+    }
+
+    private void drawDesignCleanMode(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
+        float cleanOn = smoothstep(0.22f, 0.46f, t);
+        drawPhoneFrame(c, pal, "Эффекты меню", accent, cleanOn > 0.5f ? "ЧИСТЫЙ" : "ПОЛНЫЙ");
+        drawToggleRow(c, pal, 50f, "Чистый режим Telegram", "Минимум блюра · 120 FPS · холоднее батарея", cleanOn, pal.semanticEmerald);
+        drawBadgePill(c, 42f, 94f, 114f, 26f, pal.cardSurface, pal.borderSubtle,
+                "Плавные списки", pal.textPrimary, 7.6f);
+        drawBadgePill(c, 164f, 94f, 114f, 26f, withAlpha(pal.semanticEmerald, pal.dark ? 0x28 : 0x16),
+                withAlpha(pal.semanticEmerald, 0x55), "Экономия заряда", pal.semanticEmerald, 7.6f);
+        drawBadgePill(c, 52f, 136f, 216f, 22f, pal.cardSurface, pal.borderSubtle,
+                "Сбалансированные переходы без лишнего нагрева", pal.textSecondary, 7.2f);
+    }
+
+    // -------------------------------------------------------------------------
+    // Animated REAL Professor Koliti Mascot (koliti_avatar + Cap + Pointer Stick)
     // -------------------------------------------------------------------------
 
     private void resolvePointerTarget(int id, float t, float[] outXY) {
@@ -2200,6 +2384,14 @@ public final class ColgramGuideStageView extends View {
             case SCENE_UPDATES_PARALLEL:
                 outXY[0] = 165f; outXY[1] = 100f; break;
             case SCENE_UPDATES_AUTO:
+                outXY[0] = 248f; outXY[1] = 64f; break;
+            case SCENE_DESIGN_STUDIO:
+                outXY[0] = 76f + Math.min(3, (int) (t * 4f)) * 56f; outXY[1] = 132f; break;
+            case SCENE_DESIGN_SELECTION:
+                outXY[0] = 56f; outXY[1] = 73f; break;
+            case SCENE_DESIGN_BOTTOMBAR:
+                outXY[0] = 76f + ((int) (t * 4f) % 4) * 56f; outXY[1] = 148f; break;
+            case SCENE_DESIGN_CLEAN_MODE:
             default:
                 outXY[0] = 248f; outXY[1] = 64f; break;
         }
@@ -2215,7 +2407,7 @@ public final class ColgramGuideStageView extends View {
     private static String defaultSpeechForScene(int id) {
         if (id >= 100 && id < 200) return "Колити: настройте папки, шаблон и ставьте паузу в 1 тап!";
         if (id >= 200 && id < 300) return "Колити: обход DPI работает сразу, а VPN — для всех приложений.";
-        if (id >= 300 && id < 400) return "Колити: тестируйте диалоги и эмоции локально в песочнице.";
+        if (id >= 300 && id < 400) return "Колити: локальный чат выглядит 1:1 как настоящий Telegram.";
         if (id >= 400 && id < 500) return "Колити: включайте невидимку и сохраняйте удалённые посты.";
         if (id >= 500 && id < 600) return "Колити: соберите локальный профиль с подарками и значками.";
         if (id >= 600 && id < 700) return "Колити: подключайте встроенные модули или свой .py плагин.";
@@ -2223,225 +2415,284 @@ public final class ColgramGuideStageView extends View {
         if (id >= 800 && id < 900) return "Колити: уберите спам-пинги, рекламу и лишние реакции.";
         if (id >= 900 && id < 1000) return "Колити: берегите батарею, трафик и делайте бэкап в 1 клик.";
         if (id >= 1000 && id < 1100) return "Колити: локальный Telegram Premium уже открыт для вас!";
-        return "Колити: качайте свежие релизы в 4 потока с проверкой SHA-256.";
+        if (id >= 1100 && id < 1200) return "Колити: качайте свежие релизы в 4 потока с проверкой SHA-256.";
+        return "Колити: настройте цвета, нижнюю панель и плавные эффекты под себя!";
+    }
+
+    /**
+     * Shared REAL Professor Koliti renderer used by BOTH ColgramGuideStageView AND ColgramSpotlightOverlay.
+     * Draws the authentic R.drawable.koliti_avatar bitmap (circular clipped, warm golden-cola halo,
+     * cherry/gold rim) with an animated mortarboard graduation cap, swinging golden tassel, and
+     * wooden-gold teacher pointer stick pointing right at (targetX, targetY).
+     *
+     * Strictly zero allocations per frame (all Paint/RectF/Path arguments are pre-allocated by caller).
+     */
+    static void drawRealProfessorKoliti(
+            Canvas c,
+            Context ctx,
+            ColgramAeroStyler.Palette pal,
+            int accent,
+            float cx,
+            float cy,
+            float radius,
+            float phase,
+            float targetX,
+            float targetY,
+            boolean hasTarget,
+            boolean talking,
+            Paint fillPaint,
+            Paint strokePaint,
+            Paint bitmapPaint,
+            RectF tmpRect,
+            Path capPath,
+            Path tasselPath
+    ) {
+        if (c == null || radius <= 1f) return;
+        float r = radius;
+        float bob = (float) Math.sin(phase * Math.PI * 4.0) * (r * 0.085f);
+        float drawCy = cy + bob;
+        float talkPulse = talking ? (1f + 0.03f * Math.abs((float) Math.sin(phase * Math.PI * 10.0))) : 1f;
+        float headR = r * talkPulse;
+        float rockDeg = (float) Math.sin(phase * Math.PI * 2.0) * 3.0f;
+        boolean dark = pal == null || pal.dark;
+
+        // 1. Warm golden-cola + accent breathing halo behind REAL Koliti
+        float breath = 0.5f + 0.5f * (float) Math.sin(phase * Math.PI * 4.0);
+        fillPaint.setStyle(Paint.Style.FILL);
+        fillPaint.setColor(withAlpha(0xFFFFA000, dark ? 0x36 : 0x24));
+        c.drawCircle(cx, drawCy, headR * (1.22f + 0.06f * breath), fillPaint);
+
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        strokePaint.setColor(withAlpha(accent, dark ? 0xAA : 0x82));
+        strokePaint.setStrokeWidth(Math.max(1.2f, r * 0.075f));
+        c.drawCircle(cx, drawCy, headR * (1.13f + 0.04f * breath), strokePaint);
+
+        // 2. Circular clipped REAL R.drawable.koliti_avatar + mortarboard cap (gentle head rock)
+        int headSave = c.save();
+        c.rotate(rockDeg, cx, drawCy);
+
+        // Deep dark-cherry backing disc so transparent PNG edges stay crisp on any surface
+        fillPaint.setColor(0xFF4A0000);
+        c.drawCircle(cx, drawCy, headR, fillPaint);
+
+        int clipSave = c.save();
+        capPath.reset();
+        capPath.addCircle(cx, drawCy, headR, Path.Direction.CW);
+        c.clipPath(capPath);
+
+        Bitmap realBmp = getCachedRealKolitiBitmap();
+        if (realBmp != null && !realBmp.isRecycled()) {
+            bitmapPaint.setAlpha(255);
+            bitmapPaint.setColorFilter(null);
+            tmpRect.set(cx - headR, drawCy - headR, cx + headR, drawCy + headR);
+            c.drawBitmap(realBmp, null, tmpRect, bitmapPaint);
+        } else {
+            // Headless fallback only if bitmap unavailable: authentic golden-amber smiley + toothy grin
+            fillPaint.setColor(0xFFFFB800);
+            c.drawCircle(cx, drawCy, headR * 0.92f, fillPaint);
+            fillPaint.setColor(0xFFFF8C00);
+            tmpRect.set(cx - headR * 0.88f, drawCy + headR * 0.08f, cx + headR * 0.88f, drawCy + headR * 0.92f);
+            c.drawArc(tmpRect, 0f, 180f, false, fillPaint);
+            // Glossy top-left highlight
+            fillPaint.setColor(0x66FFF4CC);
+            tmpRect.set(cx - headR * 0.64f, drawCy - headR * 0.68f, cx - headR * 0.08f, drawCy - headR * 0.24f);
+            c.drawOval(tmpRect, fillPaint);
+            // Tilted black vertical oval eyes
+            fillPaint.setColor(0xFF141010);
+            tmpRect.set(cx - headR * 0.36f, drawCy - headR * 0.42f, cx - headR * 0.14f, drawCy - headR * 0.04f);
+            c.drawOval(tmpRect, fillPaint);
+            tmpRect.set(cx + headR * 0.14f, drawCy - headR * 0.42f, cx + headR * 0.36f, drawCy - headR * 0.04f);
+            c.drawOval(tmpRect, fillPaint);
+            // Wide gleaming ivory toothy grin
+            fillPaint.setColor(0xFF4A0000);
+            tmpRect.set(cx - headR * 0.60f, drawCy + headR * 0.02f, cx + headR * 0.60f, drawCy + headR * 0.64f);
+            c.drawArc(tmpRect, 0f, 180f, true, fillPaint);
+            fillPaint.setColor(0xFFFFF8E8);
+            tmpRect.set(cx - headR * 0.54f, drawCy + headR * 0.06f, cx + headR * 0.54f, drawCy + headR * 0.56f);
+            c.drawArc(tmpRect, 0f, 180f, true, fillPaint);
+            strokePaint.setColor(0xFF8C5200);
+            strokePaint.setStrokeWidth(Math.max(0.8f, r * 0.035f));
+            c.drawLine(cx - headR * 0.48f, drawCy + headR * 0.30f, cx + headR * 0.48f, drawCy + headR * 0.30f, strokePaint);
+        }
+        c.restoreToCount(clipSave);
+
+        // Crisp dark-cherry outer rim + gleaming gold inner ring
+        strokePaint.setColor(0xFF4A0000);
+        strokePaint.setStrokeWidth(Math.max(1.4f, r * 0.085f));
+        c.drawCircle(cx, drawCy, headR, strokePaint);
+        strokePaint.setColor(0xFFF5B72F);
+        strokePaint.setStrokeWidth(Math.max(1.0f, r * 0.055f));
+        c.drawCircle(cx, drawCy, headR * 0.96f, strokePaint);
+
+        // 3. Academic Mortarboard Graduation Cap (шапка-конфедератка) + swinging golden tassel
+        float capBaseY = drawCy - headR * 0.76f;
+        fillPaint.setColor(0xFF232834);
+        tmpRect.set(cx - headR * 0.64f, capBaseY - headR * 0.16f, cx + headR * 0.64f, capBaseY + headR * 0.16f);
+        c.drawRoundRect(tmpRect, headR * 0.14f, headR * 0.14f, fillPaint);
+
+        strokePaint.setColor(0xFFF5B72F);
+        strokePaint.setStrokeWidth(Math.max(0.9f, r * 0.045f));
+        c.drawLine(cx - headR * 0.58f, capBaseY + headR * 0.12f, cx + headR * 0.58f, capBaseY + headR * 0.12f, strokePaint);
+
+        float tilt = (float) Math.sin(phase * Math.PI * 4.0) * (headR * 0.055f);
+        capPath.reset();
+        capPath.moveTo(cx, capBaseY - headR * 0.64f + tilt);
+        capPath.lineTo(cx + headR * 1.12f, capBaseY - headR * 0.28f - tilt);
+        capPath.lineTo(cx, capBaseY + headR * 0.05f - tilt);
+        capPath.lineTo(cx - headR * 1.12f, capBaseY - headR * 0.28f + tilt);
+        capPath.close();
+        fillPaint.setColor(0xFF262D3B);
+        c.drawPath(capPath, fillPaint);
+        strokePaint.setColor(withAlpha(0xFFFFFFFF, 0x48));
+        strokePaint.setStrokeWidth(Math.max(0.8f, r * 0.045f));
+        c.drawPath(capPath, strokePaint);
+
+        // Golden center stud + animated swinging golden tassel
+        float studY = capBaseY - headR * 0.30f;
+        fillPaint.setColor(0xFFF5B72F);
+        c.drawCircle(cx, studY, Math.max(1.5f, headR * 0.095f), fillPaint);
+
+        float tasselSwing = (float) Math.sin(phase * Math.PI * 4.0 - 0.65f) * (headR * 0.18f);
+        float tAnchorX = cx - headR * 0.96f;
+        float tAnchorY = capBaseY - headR * 0.26f + tilt;
+        float tEndX = tAnchorX - headR * 0.08f + tasselSwing;
+        float tEndY = tAnchorY + headR * 0.72f;
+        tasselPath.reset();
+        tasselPath.moveTo(cx, studY);
+        tasselPath.lineTo(tAnchorX, tAnchorY);
+        tasselPath.quadTo(tAnchorX - headR * 0.12f + tasselSwing * 0.45f, tAnchorY + headR * 0.38f, tEndX, tEndY);
+        strokePaint.setColor(0xFFF5B72F);
+        strokePaint.setStrokeWidth(Math.max(1.2f, r * 0.07f));
+        c.drawPath(tasselPath, strokePaint);
+        fillPaint.setColor(0xFFF5B72F);
+        c.drawCircle(tEndX, tEndY + headR * 0.08f, Math.max(1.8f, headR * 0.12f), fillPaint);
+
+        c.restoreToCount(headSave);
+
+        // 4. Dynamic Wooden-Gold Teacher Pointer Stick (указка) + Target Beacon & Tap-Ripple
+        if (hasTarget) {
+            float dx = targetX - cx;
+            float dy = targetY - drawCy;
+            float dist = (float) Math.hypot(dx, dy);
+            if (dist > headR * 0.75f) {
+                float ux = dx / dist;
+                float uy = dy / dist;
+                float handX = cx + ux * (headR * 0.95f);
+                float handY = drawCy + uy * (headR * 0.95f) + (float) Math.sin(phase * Math.PI * 4.0 + 0.4f) * (r * 0.07f);
+                float reach = 0.90f + 0.10f * (0.5f + 0.5f * (float) Math.sin(phase * Math.PI * 4.0));
+                float tipX = lerp(handX, targetX, reach);
+                float tipY = lerp(handY, targetY, reach);
+
+                // Pointer stick soft drop shadow
+                float shaftW = Math.max(2.0f, r * 0.115f);
+                strokePaint.setColor(0x48000000);
+                strokePaint.setStrokeWidth(shaftW + Math.max(1.0f, r * 0.045f));
+                c.drawLine(handX, handY + Math.max(1.2f, r * 0.06f), tipX, tipY + Math.max(1.2f, r * 0.06f), strokePaint);
+
+                // Wooden-gold shaft
+                strokePaint.setColor(0xFFE8B968);
+                strokePaint.setStrokeWidth(shaftW);
+                c.drawLine(handX, handY, tipX, tipY, strokePaint);
+
+                // Crisp top highlight along pointer stick
+                strokePaint.setColor(0x99FFF3C4);
+                strokePaint.setStrokeWidth(Math.max(0.8f, shaftW * 0.36f));
+                c.drawLine(handX, handY - Math.max(0.4f, r * 0.02f), tipX, tipY - Math.max(0.4f, r * 0.02f), strokePaint);
+
+                // Koliti's warm golden-amber paw gripping the pointer on the target-facing rim
+                float pawR = Math.max(3.6f, r * 0.21f);
+                fillPaint.setColor(0xFFFFB800);
+                c.drawCircle(handX, handY, pawR, fillPaint);
+                strokePaint.setColor(0xFF8A3A00);
+                strokePaint.setStrokeWidth(Math.max(1.0f, r * 0.05f));
+                c.drawCircle(handX, handY, pawR, strokePaint);
+                fillPaint.setColor(0x88FFF6D6);
+                c.drawCircle(handX - pawR * 0.28f, handY - pawR * 0.28f, pawR * 0.32f, fillPaint);
+
+                // Glowing golden/accent target beacon dot + expanding tap-ripple ring
+                float ringPhase = (phase * 2f) % 1f;
+                float beaconBase = Math.max(3.0f, r * 0.15f);
+                float haloR = beaconBase * 1.4f + ringPhase * Math.max(9.5f, r * 0.44f);
+                strokePaint.setColor(withAlpha(accent, Math.round((1f - ringPhase) * 200f)));
+                strokePaint.setStrokeWidth(Math.max(1.4f, r * 0.07f));
+                c.drawCircle(tipX, tipY, haloR, strokePaint);
+
+                fillPaint.setColor(0xFFF5B72F);
+                c.drawCircle(tipX, tipY, beaconBase * 1.25f, fillPaint);
+                fillPaint.setColor(accent);
+                c.drawCircle(tipX, tipY, beaconBase * 0.92f, fillPaint);
+                fillPaint.setColor(0xFFFFFFFF);
+                c.drawCircle(tipX, tipY, beaconBase * 0.42f, fillPaint);
+            }
+        }
     }
 
     private void drawProfessorKoliti(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t, float targetX, float targetY) {
-        float bob = (float) Math.sin(t * Math.PI * 4.0) * 2.2f;
-        float cx = 34f;
-        float cy = 104f + bob;
-
-        // Soft ambient academic halo behind Professor Koliti
-        fillPaint.setColor(withAlpha(accent, pal.dark ? 0x26 : 0x16));
-        c.drawCircle(cx, cy + 4f, 25f, fillPaint);
-
-        // Scholar robe / torso
-        fillPaint.setColor(pal.dark ? 0xFF282E3A : 0xFF2F3847);
-        rect.set(cx - 15f, cy + 16f, cx + 15f, cy + 44f);
-        c.drawRoundRect(rect, 10f, 10f, fillPaint);
-
-        // Glowing accent academic scarf / collar V-trim
-        kolitiPath.reset();
-        kolitiPath.moveTo(cx - 8f, cy + 16f);
-        kolitiPath.lineTo(cx, cy + 28f);
-        kolitiPath.lineTo(cx + 8f, cy + 16f);
-        kolitiPath.close();
-        fillPaint.setColor(accent);
-        c.drawPath(kolitiPath, fillPaint);
-
-        // Mascot head + cute stylized ears
-        int bodyColor = pal.dark ? 0xFFF2F5FA : 0xFFFFFFFF;
-        fillPaint.setColor(bodyColor);
-        kolitiPath.reset();
-        kolitiPath.moveTo(cx - 14f, cy - 6f);
-        kolitiPath.lineTo(cx - 18f, cy - 17f);
-        kolitiPath.lineTo(cx - 6f, cy - 13f);
-        kolitiPath.close();
-        c.drawPath(kolitiPath, fillPaint);
-
-        kolitiPath.reset();
-        kolitiPath.moveTo(cx + 14f, cy - 6f);
-        kolitiPath.lineTo(cx + 18f, cy - 17f);
-        kolitiPath.lineTo(cx + 6f, cy - 13f);
-        kolitiPath.close();
-        c.drawPath(kolitiPath, fillPaint);
-
-        c.drawCircle(cx, cy, 17f, fillPaint);
-        strokePaint.setColor(withAlpha(accent, pal.dark ? 0x88 : 0x66));
-        strokePaint.setStrokeWidth(1.3f);
-        c.drawCircle(cx, cy, 17f, strokePaint);
-
-        // Face visor plate
-        fillPaint.setColor(pal.dark ? 0xFF232834 : 0xFF2B3240);
-        rect.set(cx - 12.5f, cy - 6.5f, cx + 12.5f, cy + 9.5f);
-        c.drawRoundRect(rect, 7.5f, 7.5f, fillPaint);
-
-        // Eye tracking vector toward active highlight on phone stage
-        float dx = targetX - cx;
-        float dy = targetY - cy;
-        float dist = (float) Math.hypot(dx, dy);
-        float lookX = dist > 1f ? (dx / dist) * 2.0f : 1.2f;
-        float lookY = dist > 1f ? (dy / dist) * 1.4f : 0f;
-
-        // Periodic natural eye blink
-        float blink = 1f;
-        if (t > 0.34f && t < 0.40f) {
-            blink = Math.max(0.14f, Math.abs((t - 0.37f) / 0.03f));
-        } else if (t > 0.78f && t < 0.84f) {
-            blink = Math.max(0.14f, Math.abs((t - 0.81f) / 0.03f));
-        }
-        float eyeY = cy - 1.2f;
-        float eyeRy = 2.9f * blink;
-        fillPaint.setColor(0xFFFFFFFF);
-        rect.set(cx - 7.8f, eyeY - eyeRy, cx - 2.4f, eyeY + eyeRy);
-        c.drawOval(rect, fillPaint);
-        rect.set(cx + 2.4f, eyeY - eyeRy, cx + 7.8f, eyeY + eyeRy);
-        c.drawOval(rect, fillPaint);
-
-        if (blink > 0.35f) {
-            fillPaint.setColor(accent);
-            c.drawCircle(cx - 5.1f + lookX * 0.55f, eyeY + lookY * 0.45f, 1.35f, fillPaint);
-            c.drawCircle(cx + 5.1f + lookX * 0.55f, eyeY + lookY * 0.45f, 1.35f, fillPaint);
-        }
-
-        // Round professor spectacles rim
-        strokePaint.setColor(0xFFF5B72F);
-        strokePaint.setStrokeWidth(0.95f);
-        c.drawCircle(cx - 5.1f, eyeY, 4.1f, strokePaint);
-        c.drawCircle(cx + 5.1f, eyeY, 4.1f, strokePaint);
-        c.drawLine(cx - 1.0f, eyeY, cx + 1.0f, eyeY, strokePaint);
-
-        // Animated talking mouth synchronized to speechProgress
         boolean talking = !paused && cycleAnimator != null && speechProgress > 0.02f && speechProgress < 0.98f;
-        float mouthY = cy + 5.4f;
-        if (talking) {
-            float open = 0.7f + 1.85f * Math.abs((float) Math.sin(t * Math.PI * 18.0));
-            fillPaint.setColor(0xFFFF9EB0);
-            rect.set(cx - 3.3f, mouthY - open * 0.55f, cx + 3.3f, mouthY + open);
-            c.drawOval(rect, fillPaint);
-        } else {
-            strokePaint.setColor(0xFFFFFFFF);
-            strokePaint.setStrokeWidth(1.25f);
-            kolitiPath.reset();
-            kolitiPath.moveTo(cx - 3.4f, mouthY - 0.2f);
-            kolitiPath.quadTo(cx, mouthY + 2.6f, cx + 3.4f, mouthY - 0.2f);
-            c.drawPath(kolitiPath, strokePaint);
-        }
-
-        // Academic square mortarboard professor cap (шапка-конфедератка) with swinging golden tassel
-        float capBaseY = cy - 14.5f;
-        fillPaint.setColor(0xFF232834);
-        rect.set(cx - 11.5f, capBaseY - 3.5f, cx + 11.5f, capBaseY + 2.5f);
-        c.drawRoundRect(rect, 3f, 3f, fillPaint);
-
-        // Flat diamond mortarboard board with gentle tilt
-        float tilt = (float) Math.sin(t * Math.PI * 4.0) * 1.1f;
-        kolitiPath.reset();
-        kolitiPath.moveTo(cx, capBaseY - 12.5f + tilt);
-        kolitiPath.lineTo(cx + 21f, capBaseY - 5.5f - tilt);
-        kolitiPath.lineTo(cx, capBaseY + 0.5f - tilt);
-        kolitiPath.lineTo(cx - 21f, capBaseY - 5.5f + tilt);
-        kolitiPath.close();
-        fillPaint.setColor(0xFF262D3B);
-        c.drawPath(kolitiPath, fillPaint);
-        strokePaint.setColor(withAlpha(0xFFFFFFFF, 0x44));
-        strokePaint.setStrokeWidth(0.9f);
-        c.drawPath(kolitiPath, strokePaint);
-
-        // Golden cap center stud + swinging tassel cord & fringe
-        fillPaint.setColor(0xFFF5B72F);
-        c.drawCircle(cx, capBaseY - 6.0f, 1.8f, fillPaint);
-        float tasselSwing = (float) Math.sin(t * Math.PI * 4.0 - 0.65f) * 3.6f;
-        float tAnchorX = cx - 18.5f;
-        float tAnchorY = capBaseY - 5.2f + tilt;
-        float tEndX = tAnchorX - 1.5f + tasselSwing;
-        float tEndY = tAnchorY + 13.5f;
-        tasselPath.reset();
-        tasselPath.moveTo(cx, capBaseY - 6.0f);
-        tasselPath.lineTo(tAnchorX, tAnchorY);
-        tasselPath.quadTo(tAnchorX - 2.2f + tasselSwing * 0.45f, tAnchorY + 7f, tEndX, tEndY);
-        strokePaint.setColor(0xFFF5B72F);
-        strokePaint.setStrokeWidth(1.35f);
-        c.drawPath(tasselPath, strokePaint);
-        fillPaint.setColor(0xFFF5B72F);
-        c.drawCircle(tEndX, tEndY + 1.6f, 2.3f, fillPaint);
-
-        // Animated teacher pointer stick (указка) dynamically pointing & tapping toward (targetX, targetY)
-        float handX = cx + 13.5f;
-        float handY = cy + 16.5f + (float) Math.sin(t * Math.PI * 4.0 + 0.4f) * 1.8f;
-        float reach = 0.88f + 0.12f * (0.5f + 0.5f * (float) Math.sin(t * Math.PI * 4.0));
-        float tipX = lerp(handX, targetX, reach);
-        float tipY = lerp(handY, targetY, reach);
-
-        // Pointer stick shadow & golden wood shaft
-        strokePaint.setColor(0x38000000);
-        strokePaint.setStrokeWidth(3.0f);
-        c.drawLine(handX, handY + 1.4f, tipX, tipY + 1.4f, strokePaint);
-
-        strokePaint.setColor(0xFFE8B968);
-        strokePaint.setStrokeWidth(2.2f);
-        c.drawLine(handX, handY, tipX, tipY, strokePaint);
-
-        // Small Koliti paw holding the pointer
-        fillPaint.setColor(bodyColor);
-        c.drawCircle(handX, handY, 4.0f, fillPaint);
-        strokePaint.setColor(withAlpha(accent, 0x88));
-        strokePaint.setStrokeWidth(1.0f);
-        c.drawCircle(handX, handY, 4.0f, strokePaint);
-
-        // Glowing pointer tip beacon + live highlight pulse ring on target control
-        float ringPhase = (t * 2f) % 1f;
-        float haloR = 4.5f + ringPhase * 9.5f;
-        strokePaint.setColor(withAlpha(accent, Math.round((1f - ringPhase) * 180f)));
-        strokePaint.setStrokeWidth(1.5f);
-        c.drawCircle(tipX, tipY, haloR, strokePaint);
-
-        fillPaint.setColor(accent);
-        c.drawCircle(tipX, tipY, 3.0f, fillPaint);
-        fillPaint.setColor(0xFFFFFFFF);
-        c.drawCircle(tipX, tipY, 1.3f, fillPaint);
+        drawRealProfessorKoliti(
+                c,
+                getContext(),
+                pal,
+                accent,
+                36f,
+                92f,
+                22f,
+                t,
+                targetX,
+                targetY,
+                true,
+                talking,
+                fillPaint,
+                strokePaint,
+                bitmapPaint,
+                kolitiTmpRect,
+                kolitiPath,
+                tasselPath
+        );
     }
 
     private void drawKolitiSpeechBubble(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
         float bx = 10f;
-        float by = 165f;
+        float by = 166f;
         float bw = STAGE_W - 20f;
-        float bh = 32f;
+        float bh = 46f;
 
         bubbleRect.set(bx, by, bx + bw, by + bh);
         fillPaint.setColor(pal.cardSurface);
-        c.drawRoundRect(bubbleRect, 11f, 11f, fillPaint);
+        c.drawRoundRect(bubbleRect, 12f, 12f, fillPaint);
         strokePaint.setColor(withAlpha(accent, pal.dark ? 0x72 : 0x52));
         strokePaint.setStrokeWidth(1.1f);
-        c.drawRoundRect(bubbleRect, 11f, 11f, strokePaint);
+        c.drawRoundRect(bubbleRect, 12f, 12f, strokePaint);
 
-        // Speech tail pointing up to Professor Koliti
+        // Speech tail pointing cleanly up to REAL Professor Koliti (cx = 36f)
         kolitiPath.reset();
-        kolitiPath.moveTo(28f, by + 1f);
-        kolitiPath.lineTo(35f, by - 6.5f);
-        kolitiPath.lineTo(42f, by + 1f);
+        kolitiPath.moveTo(29f, by + 1f);
+        kolitiPath.lineTo(36f, by - 7.5f);
+        kolitiPath.lineTo(43f, by + 1f);
         kolitiPath.close();
         fillPaint.setColor(pal.cardSurface);
         c.drawPath(kolitiPath, fillPaint);
 
         // Compact "Колити" speaker pill on left side of speech bubble
-        drawBadgePill(c, bx + 6f, by + 8f, 44f, 16f,
+        drawBadgePill(c, bx + 7f, by + 14f, 44f, 18f,
                 withAlpha(accent, pal.dark ? 0x30 : 0x1A), withAlpha(accent, 0x60),
-                "Колити", accent, 7.0f);
+                "Колити", accent, 7.2f);
 
         String full = resolveActiveSpeechText();
         int visibleLen = Math.max(1, Math.min(full.length(), Math.round(full.length() * speechProgress)));
         String shown = full.substring(0, visibleLen);
 
-        // Clean 2-line wrap inside the speech bubble (no clipping, zero StringBuilder churn)
+        // Clean 2-line wrap inside the speech bubble (8.4sp crisp text, zero collision with phone)
         textPaint.setColor(pal.textPrimary);
-        textPaint.setTextSize(7.6f);
+        textPaint.setTextSize(8.4f);
         textPaint.setTextAlign(Paint.Align.LEFT);
-        float textX = bx + 56f;
-        float maxW = bw - 64f;
+        float textX = bx + 58f;
+        float maxW = bw - 66f;
         int split = textPaint.breakText(shown, true, maxW, null);
         if (split >= shown.length()) {
-            c.drawText(shown, textX, by + 18.8f, textPaint);
+            c.drawText(shown, textX, by + 25.5f, textPaint);
         } else {
             int spaceIdx = shown.lastIndexOf(' ', split);
             int cut = (spaceIdx > 6) ? spaceIdx : split;
@@ -2451,8 +2702,8 @@ public final class ColgramGuideStageView extends View {
             String line2 = split2 < rest.length()
                     ? (rest.substring(0, Math.max(1, split2 - 1)).trim() + "…")
                     : rest;
-            c.drawText(line1, textX, by + 13.8f, textPaint);
-            c.drawText(line2, textX, by + 24.4f, textPaint);
+            c.drawText(line1, textX, by + 19.2f, textPaint);
+            c.drawText(line2, textX, by + 32.8f, textPaint);
         }
     }
 

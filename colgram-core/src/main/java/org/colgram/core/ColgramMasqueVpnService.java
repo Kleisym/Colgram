@@ -471,13 +471,10 @@ public final class ColgramMasqueVpnService extends VpnService {
             }
             Builder builder = new Builder().setSession("Colgram WARP").setMtu(1280)
                     .addAddress(ip, 32).addRoute("0.0.0.0", 0).addDnsServer("1.1.1.1").setBlocking(true);
-            // Keep stock Telegram (org.telegram.messenger*, third-party TG clients) INCLUDED in WARP TUN;
-            // ONLY disallow Colgram's own package so the encrypted MASQUE carrier never loops into TUN.
-            try {
-                if (shouldDisallowPackage(getPackageName(), getPackageName())) {
-                    builder.addDisallowedApplication(getPackageName());
-                }
-            } catch (Throwable ignored) {}
+            // CG40: Keep BOTH Colgram's own package AND stock Telegram INCLUDED in WARP TUN so tgnet
+            // routes DIRECTLY through WARP with zero loopback proxy hop and zero "Подключение прокси"
+            // deadlock! libcolgrammasque.so protects every native carrier/enrolment/UDP socket via
+            // VpnService.protect(fd) (registered above via ColgramMasqueNative.setVpnService(this)).
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 try {
                     builder.setMetered(isPhysicalNetworkMetered(cm, physical));
@@ -581,9 +578,13 @@ public final class ColgramMasqueVpnService extends VpnService {
         return stage + " — " + reason;
     }
 
-    /** Only Colgram's own package is disallowed from WARP TUN; stock Telegram stays routed through WARP. */
+    /**
+     * CG40: Neither Colgram's own package nor stock Telegram is disallowed from WARP TUN.
+     * Native libcolgrammasque.so protects every carrier/enrolment/UDP fd via VpnService.protect(fd),
+     * so Colgram's tgnet routes directly through the WARP TUN without routing loops.
+     */
     static boolean shouldDisallowPackage(String ownPackage, String candidatePackage) {
-        return ownPackage != null && !ownPackage.isEmpty() && ownPackage.equals(candidatePackage);
+        return false;
     }
 
     static byte[] copyPacketToPooledBuffer(byte[] src, int read, byte[][] exactPool,

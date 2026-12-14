@@ -2774,7 +2774,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             case CATEGORY_PRIVACY: return ColgramGuideSheet.GUIDE_PRIVACY;
             case CATEGORY_CHATS: return ColgramGuideSheet.GUIDE_CHATS_FILTERS;
             case CATEGORY_NEWS: return ColgramGuideSheet.GUIDE_NEWS;
-            case CATEGORY_APPEARANCE: return ColgramGuideSheet.GUIDE_CHATS_FILTERS;
+            case CATEGORY_APPEARANCE: return ColgramGuideSheet.GUIDE_DESIGN_BARS;
             case CATEGORY_TOOLS: return ColgramGuideSheet.GUIDE_FAKECHAT;
             case CATEGORY_BROADCAST: return ColgramGuideSheet.GUIDE_COLEMAILER;
             case CATEGORY_ABOUT: return ColgramGuideSheet.GUIDE_BATTERY_BACKUP;
@@ -3240,26 +3240,40 @@ public class ColgramSettingsActivity extends BaseFragment {
             holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, null);
             if (position == guidesHubRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_settings_hub");
+            } else if (position == maxAnonymityRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_privacy_maxanon");
             } else if (position == ghostReadRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_privacy_ghost");
             } else if (position == antiDeleteRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_privacy_antidelete");
             } else if (position == editHistoryRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_privacy_history");
+            } else if (position == cloakEnabledRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_privacy_cloak");
             } else if (position == antiReactionsRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_privacy_reactions");
             } else if (position == antiPingBigGroupsRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_chats_antiping");
             } else if (position == adBlockRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_chats_adblock");
+            } else if (position == quickBarRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_chats_quickbar");
+            } else if (position == designStudioRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_design_studio");
             } else if (position == selectionCircleModeRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_chats_selection_circle");
+            } else if (position == bottomBarRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_design_bottombar");
             } else if (position == menuEffectsRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_battery_mode");
             } else if (position == dataSaverModeRow || position == trafficSaverModeRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_traffic_saver");
             } else if (position == infiniteStorageRow || position == storageCapRow || position == cloudVaultRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_infinite_storage");
+            } else if (position == alwaysBackgroundRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_battery_bg");
+            } else if (position == filesHubRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_files_hub");
             } else if (position == settingsBackupRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_settings_backup");
             }

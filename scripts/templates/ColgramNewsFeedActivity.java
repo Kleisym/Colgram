@@ -1161,6 +1161,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
 
         slidersGlassBtn = new FrameLayout(context);
+        slidersGlassBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_filter");
         slidersGlassBg = new GradientDrawable();
         slidersGlassBg.setShape(GradientDrawable.OVAL);
         slidersGlassBtn.setBackground(slidersGlassBg);
@@ -1176,6 +1177,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         /* Center rounded glass capsule segmented switcher: "Для Вас" | "Добавлены" with sliding indicator */
         segmentedCapsule = new FrameLayout(context);
+        segmentedCapsule.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_tabs");
         segmentedCapsule.setPadding(dp(3), dp(3), dp(3), dp(3));
         segmentedCapsuleBg = new GradientDrawable();
         segmentedCapsuleBg.setCornerRadius(dp(999));
@@ -1249,6 +1251,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         /* Right circular glass Expand/Collapse mode toggle button */
         expandGlassBtn = new FrameLayout(context);
+        expandGlassBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_compact");
         expandGlassBg = new GradientDrawable();
         expandGlassBg.setShape(GradientDrawable.OVAL);
         expandGlassBtn.setBackground(expandGlassBg);
@@ -1263,6 +1266,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         /* Full-width Rounded Search Pill directly below top bar */
         searchBarContainer = new LinearLayout(context);
+        searchBarContainer.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_search");
         searchBarContainer.setOrientation(LinearLayout.HORIZONTAL);
         searchBarContainer.setGravity(Gravity.CENTER_VERTICAL);
         searchBarContainer.setPadding(dp(12), 0, dp(6), 0);
@@ -1337,6 +1341,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         searchBarContainer.addView(searchClearBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL));
 
         searchGuideBtn = new ImageView(context);
+        searchGuideBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_translate");
         searchGuideBtn.setImageResource(R.drawable.msg_info);
         searchGuideBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         searchGuideBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
@@ -5559,6 +5564,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         TranslatePromptBannerRow(Context context) {
             super(context);
+            setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_translate");
             container = new LinearLayout(context);
             container.setOrientation(LinearLayout.VERTICAL);
             container.setGravity(Gravity.CENTER_HORIZONTAL);

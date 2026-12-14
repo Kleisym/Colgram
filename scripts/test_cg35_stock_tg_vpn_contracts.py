@@ -104,7 +104,7 @@ class Cg35StockTgVpnContractsTest(unittest.TestCase):
 
         masque = _read(CORE / "ColgramMasqueVpnService.java")
         self.assertIn("static boolean shouldDisallowPackage(", masque)
-        self.assertIn("builder.addDisallowedApplication(getPackageName());", masque)
+        self.assertNotIn("builder.addDisallowedApplication(getPackageName());", masque)
 
     def test_dpi_bypass_and_ws_bridge_handle_stock_tg_soft_protect_faketls_and_keepalive(self) -> None:
         dpi = _read(CORE / "ColgramDpiBypass.java")

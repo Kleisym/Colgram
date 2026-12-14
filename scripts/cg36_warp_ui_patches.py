@@ -499,12 +499,16 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         "                org.colgram.core.ColgramConfig.setDcRemapEnabled(false);\n"
         "                org.colgram.core.ColgramConfig.setIpv6BypassEnabled(false);\n"
         "                org.colgram.core.ColgramProxyManager.applyDcRemap(false);\n"
+        "                // COLGRAM_CG40_WARP_DIRECT_TUN = 1\n"
         "                org.colgram.core.ColgramProxyManager.disableProxy(context);\n"
         "                if (!warpRequested(token)) {\n"
         "                    warpOperationsGate.finish(token);\n"
         "                    return;\n"
         "                }\n"
         "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
+        "                if (org.colgram.core.ColgramWarpTunnel.isUp() && warpRequested(token)) {\n"
+        "                    org.colgram.core.ColgramProxyManager.onOverlayTransportChanged(context, routeEpoch);\n"
+        "                }\n"
         "            } catch (Throwable failure) {\n"
         "                error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();\n"
         "            }\n"
@@ -752,6 +756,36 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             marker="// COLGRAM_CG36_WARP_ATTACH = 1",
             eol_patch_fn=eol_patch_fn,
         )
+
+    # 10. CG40 WARP direct-TUN detach verification on already-CG36-patched ProxyListActivity
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "                org.colgram.core.ColgramProxyManager.disableProxy(context);\n"
+                "                if (!warpRequested(token)) {\n"
+                "                    warpOperationsGate.finish(token);\n"
+                "                    return;\n"
+                "                }\n"
+                "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);"
+            ),
+        ],
+        (
+            "                // COLGRAM_CG40_WARP_DIRECT_TUN = 1\n"
+            "                org.colgram.core.ColgramProxyManager.disableProxy(context);\n"
+            "                if (!warpRequested(token)) {\n"
+            "                    warpOperationsGate.finish(token);\n"
+            "                    return;\n"
+            "                }\n"
+            "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
+            "                if (org.colgram.core.ColgramWarpTunnel.isUp() && warpRequested(token)) {\n"
+            "                    org.colgram.core.ColgramProxyManager.onOverlayTransportChanged(context, routeEpoch);\n"
+            "                }"
+        ),
+        "ProxyListActivity WARP direct-TUN detach after bringUp (CG40)",
+        marker="// COLGRAM_CG40_WARP_DIRECT_TUN = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
 
     return changed
 

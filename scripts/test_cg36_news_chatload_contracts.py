@@ -109,8 +109,11 @@ class TestCg36NewsAndChatLoadContracts(unittest.TestCase):
             already_applied = (
                 "// colgram-cg36-clear-query-cooldown" in mc_dst.read_text(encoding="utf-8")
                 and "// colgram-cg36-chatload-recovery-fields-v2" in ca_before
-                and "// colgram-cg36-no-premature-empty-9s-v2" in ca_before
+                and "// colgram-cg40-safe-empty-reload" in ca_before
+                and "// colgram-cg40-no-premature-empty-9s-v4" in ca_before
                 and "// colgram-cg36-messagesdidload-empty-guard-v2" in ca_before
+                and "// colgram-cg40-guard-show-progress-false" in ca_before
+                and "// colgram-cg40-transient-load-retry-v2" in ca_before
             )
             pass1 = cg36_chatload_patches.apply(str(tmp_root))
             pass2 = cg36_chatload_patches.apply(str(tmp_root))

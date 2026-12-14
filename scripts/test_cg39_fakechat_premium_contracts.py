@@ -94,10 +94,34 @@ class Cg39FakeChatPremiumContractsTest(unittest.TestCase):
             "class FakeReactionBurstView extends View",
             "clearActiveReactionBursts();",
             "SpringForce.DAMPING_RATIO_LOW_BOUNCY",
-            "dirKolitiTipPill",
+            "directorBarVisible = false;",
+            "final boolean[] hideDirectorIcon = new boolean[]{true};",
+            "callOptionsBtn.setVisibility(View.GONE);",
+            "mdc.checkStickers(MediaDataController.TYPE_EMOJIPACKS);",
             "ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT)",
         ):
             self.assertIn(required, fake_src, f"ColgramFakeChatActivity missing: {required}")
+
+        # CG40 100% Pure Telegram Stealth: ZERO on-canvas director/sandbox/Koliti chrome EVER
+        fake_src_lower = fake_src.lower()
+        for forbidden in (
+            "dirKolitiTipPill",
+            "directorBarScroll",
+            "Подсказка Колити",
+            "Песочница",
+            "песочниц",
+            "панель режиссёра",
+            "Режим режиссёра",
+        ):
+            self.assertNotIn(forbidden, fake_src, f"ColgramFakeChatActivity must NOT contain: {forbidden}")
+            self.assertNotIn(forbidden.lower(), fake_src_lower, f"ColgramFakeChatActivity must NOT contain (ci): {forbidden}")
+
+        fake_list_src = (SCRIPTS / "templates" / "ColgramFakeChatListActivity.java").read_text(encoding="utf-8")
+        self.assertIn("mdc.checkFeaturedEmoji();", fake_list_src, "ColgramFakeChatListActivity missing checkFeaturedEmoji()")
+        self.assertIn("mdc.checkStickers(MediaDataController.TYPE_EMOJIPACKS);", fake_list_src)
+        fake_list_lower = fake_list_src.lower()
+        for forbidden in ("песочниц", "панель режиссёра", "режим режиссёра"):
+            self.assertNotIn(forbidden, fake_list_lower, f"ColgramFakeChatListActivity must NOT contain: {forbidden}")
 
         prem_src = PREMIUM_ACTIVITY_TEMPLATE.read_text(encoding="utf-8")
         for required in (

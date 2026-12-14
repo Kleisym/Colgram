@@ -770,8 +770,12 @@ public class ColgramProxyManager {
         try { ColgramDpiBypass.startImmediately(); } catch (Throwable t) { Log.e(TAG, "Sync DPI startImmediately failed", t); }
         ProxyItem savedAtBoot = loadStartupSavedProxy(appContext);
         startupSavedProxy = savedAtBoot;
-        if (!hasExternalSavedStartupProxy(savedAtBoot) && !ColgramConfig.isWarpEnabled() && ColgramDpiBypass.isBound()) {
-            try { ensureLocalBaseRoute(appContext); } catch (Throwable t) { Log.e(TAG, "Sync ensureLocalBaseRoute failed", t); }
+        if (!hasExternalSavedStartupProxy(savedAtBoot) && ColgramDpiBypass.isBound()) {
+            if (shouldDetachLocalBaseForOverlay(appContext)) {
+                try { detachLocalBaseRouteForOverlay(appContext, "cold-start-overlay"); } catch (Throwable t) { Log.e(TAG, "Sync detachLocalBaseRouteForOverlay failed", t); }
+            } else if (!ColgramConfig.isWarpEnabled()) {
+                try { ensureLocalBaseRoute(appContext); } catch (Throwable t) { Log.e(TAG, "Sync ensureLocalBaseRoute failed", t); }
+            }
         }
         scheduleBackgroundProxyCheck(PROXY_START_DELAY_MS);
         startupBootstrapExecutor.execute(() -> {
@@ -1015,8 +1019,18 @@ public class ColgramProxyManager {
             ColgramDpiBypass.resetL3WhitelistCache();
             ColgramSessionHygiene.resetEgressForNetworkChange();
             ColgramDpiBypass.closeAllActiveSessions();
+            if (thirdPartyVpnNow && appContext != null && shouldDetachLocalBaseForOverlay(appContext)) {
+                detachLocalBaseRouteForOverlay(appContext, "third-party-vpn-on:" + trigger);
+            }
             updateTransportCapabilities(manager, null);
             invalidateNetworkProbeState("overlay transport changed:" + trigger);
+            if (!thirdPartyVpnNow && appContext != null && !shouldDetachLocalBaseForOverlay(appContext)) {
+                if (mainHandler != null) {
+                    mainHandler.post(() -> ensureLocalBaseRoute(appContext));
+                } else {
+                    ensureLocalBaseRoute(appContext);
+                }
+            }
         }
 
         static Object register(final ConnectivityManager manager) {
@@ -1572,7 +1586,9 @@ public class ColgramProxyManager {
         if (fullReset) {
             forceReconnectFailureStreak = 0;
             localBaseSoftResumed = false;
-            boolean keepStableLocalLoopback = (active != null && active.isLocalDpi()
+            boolean detachOverlayNow = appContext != null && shouldDetachLocalBaseForOverlay(appContext);
+            boolean keepStableLocalLoopback = !detachOverlayNow
+                    && (active != null && active.isLocalDpi()
                     && ColgramDpiBypass.isBound() && !isTgnetProxyDetached());
             if (manual) {
                 ColgramDpiBypass.clearConnectionFailureBackoff();
@@ -1640,12 +1656,14 @@ public class ColgramProxyManager {
                     if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                         ColgramDpiBypass.restartIfDead();
                     }
-                    if (active != null && active.autoSelected && !active.isLocalDpi()
+                    if (appContext != null && shouldDetachLocalBaseForOverlay(appContext)) {
+                        detachLocalBaseRouteForOverlay(appContext, "network-switched-overlay");
+                    } else if (active != null && active.autoSelected && !active.isLocalDpi()
                             && !ColgramConfig.isAutoProxyEnabled() && !isWarpActivelyOwningRoute()
                             && !isUserProxyDisabled() && currentActiveProxy == active) {
                         currentActiveProxy = null;
                         ensureLocalBaseRoute(appContext);
-                    } else if (currentActiveProxy == null && !isWarpActivelyOwningRoute() && !isUserProxyDisabled()) {
+                    } else if (currentActiveProxy == null && !isWarpActivelyOwningRoute()) {
                         ensureLocalBaseRoute(appContext);
                     }
                 }
@@ -1895,7 +1913,7 @@ public class ColgramProxyManager {
                 }
                 if (!ColgramDpiBypass.wasExplicitlyStopped()
                         && (!ColgramDpiBypass.isBound()
-                            || (inFg && currentActiveProxy == null))) {
+                            || (inFg && currentActiveProxy == null && !shouldDetachLocalBaseForOverlay(appContext)))) {
                     ColgramDpiBypass.restartIfDead();
                     mainHandler.post(() -> ensureLocalBaseRoute(appContext));
                 }
@@ -2224,14 +2242,251 @@ public class ColgramProxyManager {
                 && (ColgramWarpTunnel.isUp() || ColgramRouteControl.WARP_GATE.isPending());
     }
 
+    static final long OVERLAY_STALL_THRESHOLD_MS = 15_000L;
+    static final long OVERLAY_WARP_FAILOVER_MS = 30_000L;
+    static final int OVERLAY_WATCHDOG_NONE = 0;
+    static final int OVERLAY_WATCHDOG_NUDGE_EXTERNAL_VPN = 1;
+    static final int OVERLAY_WATCHDOG_WARP_VERIFY = 2;
+    static final int OVERLAY_WATCHDOG_WARP_FAILOVER = 3;
+    private static volatile boolean localBaseDetachedForOverlay = false;
+    static volatile Boolean testExternalVpnOverride = null;
+    static volatile Boolean testWarpActiveOverride = null;
+    static volatile Runnable testOverlayDetachHook = null;
+    private static final java.util.concurrent.atomic.AtomicInteger testOverlayDetachCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static volatile long overlayStallSinceMs = 0L;
+    private static volatile int overlayWarpHealthChecks = 0;
+    private static volatile long lastOverlayExternalNudgeAtMs = 0L;
+
+    /**
+     * CG40: Pure policy predicate deciding whether {@code tgnet} must detach from the local
+     * {@code 127.0.0.1:9876} loopback bypass so MTProto flows natively through an active
+     * external third-party VPN or Colgram's own WARP TUN (zero "Подключение прокси").
+     */
+    static boolean shouldDetachLocalBaseForOverlay(
+            boolean warpConnectedOrEnabled,
+            boolean externalThirdPartyVpnActive,
+            boolean ownSystemDpiActive,
+            boolean hasExplicitRemoteProxy) {
+        if (hasExplicitRemoteProxy) return false;
+        if (ownSystemDpiActive && !warpConnectedOrEnabled) return false;
+        return warpConnectedOrEnabled || externalThirdPartyVpnActive;
+    }
+
+    private static boolean isWarpActiveOrEnabledForOverlay() {
+        Boolean testOvr = testWarpActiveOverride;
+        if (testOvr != null) return testOvr;
+        return ColgramWarpTunnel.isConnected()
+                || ColgramWarpTunnel.isUp()
+                || ColgramConfig.isWarpEnabled();
+    }
+
+    private static boolean hasThirdPartyVpn(Context ctx) {
+        Boolean testOvr = testExternalVpnOverride;
+        if (testOvr != null) return testOvr;
+        if (ctx == null) return false;
+        if (ColgramDpiBypass.activeSystemDpiVpn() != null
+                || ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx)
+                || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(ctx))) {
+            return false;
+        }
+        return NetworkCallbackBridge.lastThirdPartyVpnActive || hasSystemVpn(ctx);
+    }
+
+    static boolean shouldDetachLocalBaseForOverlay(Context ctx) {
+        ProxyItem active = currentActiveProxy;
+        boolean hasExplicitRemoteProxy = active != null && !active.isLocalDpi() && active != dcRemapItem;
+        boolean ownSystemDpi = ColgramDpiBypass.activeSystemDpiVpn() != null
+                || (ctx != null && (ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx)
+                        || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(ctx))));
+        boolean warpActiveOrEnabled = isWarpActiveOrEnabledForOverlay();
+        boolean externalVpn = !ownSystemDpi && hasThirdPartyVpn(ctx);
+        return shouldDetachLocalBaseForOverlay(
+                warpActiveOrEnabled, externalVpn, ownSystemDpi, hasExplicitRemoteProxy);
+    }
+
+    static boolean isLocalBaseDetachedForOverlay() {
+        return localBaseDetachedForOverlay;
+    }
+
+    static int getTestOverlayDetachCount() {
+        return testOverlayDetachCount.get();
+    }
+
+    static void resetOverlayDetachStateForTest() {
+        localBaseDetachedForOverlay = false;
+        testExternalVpnOverride = null;
+        testWarpActiveOverride = null;
+        testOverlayDetachHook = null;
+        testOverlayDetachCount.set(0);
+        overlayStallSinceMs = 0L;
+        overlayWarpHealthChecks = 0;
+        lastOverlayExternalNudgeAtMs = 0L;
+        NetworkCallbackBridge.lastThirdPartyVpnActive = false;
+    }
+
+    /**
+     * Detaches native {@code tgnet} from {@code 127.0.0.1:9876} via
+     * {@code ConnectionsManager.setProxySettings(false, null)} ({@code "", 1080}) while an
+     * external third-party VPN or Colgram WARP TUN is active, keeping the local bypass listener
+     * bound in standby for instant re-attach the moment the VPN disconnects.
+     */
+    static boolean detachLocalBaseRouteForOverlay(Context context, String reason) {
+        ProxyItem active = currentActiveProxy;
+        if (active != null && !active.isLocalDpi() && active != dcRemapItem) {
+            return false;
+        }
+        boolean wasAttached = (active != null && (active.isLocalDpi() || active == dcRemapItem))
+                || !localBaseDetachedForOverlay
+                || !isTgnetProxyDetached();
+        if (active != null && (active.isLocalDpi() || active == dcRemapItem)) {
+            currentActiveProxy = null;
+            lastApplyAt = 0L;
+        }
+        localBaseDetachedForOverlay = true;
+        if (!wasAttached) {
+            return false;
+        }
+        boolean detached = false;
+        try {
+            ensureTgReflection();
+            colgramResetProxySignatureCached();
+            if (tgCmSetProxySettings != null) {
+                tgCmSetProxySettings.invoke(null, false, null);
+                detached = true;
+            } else if (tgCmNativeSetProxySettings != null) {
+                for (int i = 0; i < colgramAccountSlots; i++) {
+                    tgCmNativeSetProxySettings.invoke(null, i, "", 1080, "", "", "");
+                }
+                detached = true;
+            }
+        } catch (Throwable t) {
+            try {
+                if (tgCmNativeSetProxySettings != null) {
+                    colgramResetProxySignatureCached();
+                    for (int i = 0; i < colgramAccountSlots; i++) {
+                        tgCmNativeSetProxySettings.invoke(null, i, "", 1080, "", "", "");
+                    }
+                    detached = true;
+                }
+            } catch (Throwable ignored) {}
+            try { Log.w(TAG, "detachLocalBaseRouteForOverlay fallback (" + reason + "): " + t); } catch (Throwable ignored) {}
+        }
+        testOverlayDetachCount.incrementAndGet();
+        Runnable hook = testOverlayDetachHook;
+        if (hook != null) {
+            try { hook.run(); } catch (Throwable ignored) {}
+        }
+        try {
+            ColgramDpiBypass.closeAllActiveSessions();
+        } catch (Throwable ignored) {}
+        try {
+            Log.i(TAG, "LOCAL_BASE detached for overlay VPN passthrough (reason=" + reason
+                    + ", nativeCleared=" + detached + ")");
+        } catch (Throwable ignored) {}
+        if (mainHandler != null) {
+            mainHandler.post(ColgramProxyManager::notifyProxySettingsChanged);
+        }
+        return true;
+    }
+
+    /**
+     * CG40 overlay/WARP health watchdog policy:
+     * - Under WARP: if tgnet stays disconnected/connecting >= 15s, trigger WARP live-state verify + nudge;
+     *   if still stuck >= 30s after verify, trigger clean WARP bypass failover (never infinite spinner!).
+     * - Under external third-party VPN: NEVER kill user's VPN; ensure loopback is detached and nudge
+     *   tgnet via checkConnection()/soft-resume when stuck >= 15s.
+     */
+    static int evaluateOverlayWatchdogAction(boolean warpActive, int tgState,
+                                             long stallMs, int healthCheckAttempts) {
+        if (tgState < 0 || tgState == TG_STATE_CONNECTED || tgState == TG_STATE_WAITING_FOR_NETWORK) {
+            return OVERLAY_WATCHDOG_NONE;
+        }
+        if (stallMs < OVERLAY_STALL_THRESHOLD_MS) {
+            return OVERLAY_WATCHDOG_NONE;
+        }
+        if (warpActive) {
+            if (healthCheckAttempts <= 0) {
+                return OVERLAY_WATCHDOG_WARP_VERIFY;
+            }
+            if (stallMs >= OVERLAY_WARP_FAILOVER_MS) {
+                return OVERLAY_WATCHDOG_WARP_FAILOVER;
+            }
+            return OVERLAY_WATCHDOG_NONE;
+        }
+        return OVERLAY_WATCHDOG_NUDGE_EXTERNAL_VPN;
+    }
+
+    private static void runOverlayHealthWatchdogTick(Context ctx, boolean warpActive,
+                                                     int state, long nowElapsed) {
+        if (shouldDetachLocalBaseForOverlay(ctx)) {
+            ProxyItem cur = currentActiveProxy;
+            if ((cur != null && cur.isLocalDpi()) || !localBaseDetachedForOverlay || !isTgnetProxyDetached()) {
+                detachLocalBaseRouteForOverlay(ctx, warpActive ? "warp-watchdog-detach" : "ext-vpn-watchdog-detach");
+            }
+        }
+        if (state < 0 || state == TG_STATE_CONNECTED || state == TG_STATE_WAITING_FOR_NETWORK) {
+            overlayStallSinceMs = 0L;
+            overlayWarpHealthChecks = 0;
+            return;
+        }
+        if (overlayStallSinceMs == 0L || nowElapsed < overlayStallSinceMs) {
+            overlayStallSinceMs = nowElapsed;
+            return;
+        }
+        long stallMs = nowElapsed - overlayStallSinceMs;
+        int action = evaluateOverlayWatchdogAction(warpActive, state, stallMs, overlayWarpHealthChecks);
+        if (action == OVERLAY_WATCHDOG_WARP_VERIFY) {
+            overlayWarpHealthChecks++;
+            Log.w(TAG, "CG40 overlay watchdog: tgnet stuck state=" + state + " for " + stallMs
+                    + "ms under WARP; verifying WARP live state + nudging tgnet");
+            executor.execute(() -> {
+                try { ColgramWarpTunnel.verifyLiveState(ctx); } catch (Throwable ignored) {}
+                if (!ColgramWarpTunnel.isUp() && !shouldDetachLocalBaseForOverlay(ctx)) {
+                    if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(ctx));
+                }
+                tgnetSoftResume("warp-overlay-watchdog-verify");
+                tgnetCheckConnection();
+            });
+        } else if (action == OVERLAY_WATCHDOG_WARP_FAILOVER) {
+            overlayStallSinceMs = nowElapsed;
+            overlayWarpHealthChecks = 0;
+            Log.w(TAG, "CG40 overlay watchdog: WARP TUN stalled >=30s with disconnected tgnet; triggering failover");
+            executor.execute(() -> {
+                try {
+                    ColgramWarpTunnel.verifyLiveState(ctx);
+                    if (ColgramWarpTunnel.isUp()) {
+                        ColgramWarpTunnel.engageBypassFailover(
+                                ctx, "Telegram не отвечает через WARP (>30с)", true);
+                    } else if (!shouldDetachLocalBaseForOverlay(ctx)) {
+                        if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(ctx));
+                    }
+                    tgnetSoftResume("warp-overlay-watchdog-failover");
+                } catch (Throwable ignored) {}
+            });
+        } else if (action == OVERLAY_WATCHDOG_NUDGE_EXTERNAL_VPN) {
+            if (lastOverlayExternalNudgeAtMs == 0L
+                    || nowElapsed < lastOverlayExternalNudgeAtMs
+                    || (nowElapsed - lastOverlayExternalNudgeAtMs) >= OVERLAY_STALL_THRESHOLD_MS) {
+                lastOverlayExternalNudgeAtMs = nowElapsed;
+                Log.i(TAG, "CG40 overlay watchdog: external VPN active & tgnet state=" + state
+                        + " for " + stallMs + "ms; ensuring direct passthrough + checkConnection()");
+                executor.execute(() -> {
+                    tgnetSoftResume("ext-vpn-overlay-watchdog-nudge");
+                    tgnetCheckConnection();
+                });
+            }
+        }
+    }
+
     private static void connectionWatchdogTick() {
         Context ctx = appContext;
         if (ctx == null) return;
-        if (shouldSkipWatchdogTick(
-                ColgramConfig.isWarpEnabled() && ColgramWarpTunnel.isUp(),
-                ColgramUiBridge.isForegroundOrLaunching(),
-                defaultNetworkLost,
-                ColgramPowerGuard.isScreenInteractive(ctx))) {
+        boolean inForeground = ColgramUiBridge.isForegroundOrLaunching();
+        boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(ctx);
+        boolean warpUp = ColgramConfig.isWarpEnabled() && ColgramWarpTunnel.isUp();
+        if (shouldSkipWatchdogTick(false, inForeground, defaultNetworkLost, screenInteractive)) {
+            overlayStallSinceMs = 0L;
             return;
         }
         int state = tgnetConnectionState();
@@ -2241,12 +2496,30 @@ public class ColgramProxyManager {
         } else {
             tgConnectedSinceElapsedMs = 0L;
         }
+        boolean extVpnNow = hasThirdPartyVpn(ctx);
+        if (warpUp || extVpnNow) {
+            runOverlayHealthWatchdogTick(ctx, warpUp, state, nowElapsed);
+            if (shouldSkipWatchdogTick(warpUp, inForeground, defaultNetworkLost, screenInteractive)) {
+                return;
+            }
+        } else {
+            overlayStallSinceMs = 0L;
+            overlayWarpHealthChecks = 0;
+            if (localBaseDetachedForOverlay && currentActiveProxy == null
+                    && !shouldDetachLocalBaseForOverlay(ctx)) {
+                if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(ctx));
+            }
+        }
         // Track continuous TG_STATE_UPDATING monotonically so ConnectionTypePush pings never mask
         // a permanently wedged Updating... state forever.
         final int updatingAction = evaluateUpdatingWatchdog(state, nowElapsed);
         updateReconnectCircuitBreaker(state, nowElapsed);
         ProxyItem applied = currentActiveProxy;
         if (applied != null && applied.isLocalDpi()) {
+            if (shouldDetachLocalBaseForOverlay(ctx)) {
+                detachLocalBaseRouteForOverlay(ctx, "watchdog-local-under-overlay");
+                return;
+            }
             long curTrafficBytes = ColgramDpiBypass.bytesFromTarget();
             boolean activeTrafficFlowing = curTrafficBytes > lastWatchdogTrafficBytes;
             lastWatchdogTrafficBytes = curTrafficBytes;
@@ -3077,12 +3350,26 @@ public class ColgramProxyManager {
     public static void onOverlayTransportChanged(Context context, long routeEpoch) {
         mainHandler.post(() -> {
             if (!ColgramRouteEpoch.isCurrent(routeEpoch)) return;
+            lastSystemVpnCheckedAtMs = 0L;
+            ColgramDpiBypass.invalidateOverlayVpnCache();
+            boolean warpActive = isWarpActiveOrEnabledForOverlay();
+            if (!warpActive) {
+                NetworkCallbackBridge.lastThirdPartyVpnActive = false;
+                ColgramDpiBypass.primeOverlayVpnHint(false);
+            } else {
+                ColgramDpiBypass.primeOverlayVpnHint(true);
+            }
             invalidateNetworkProbeState("overlay transport changed");
             ColgramDpiBypass.resetRawFailureState();
             if (!ColgramConfig.isWarpEnabled() && "выключен · активен WARP".equals(proxySelectionStatus)) {
                 proxySelectionStatus = "";
             }
-            ensureLocalBaseRoute(context);
+            final boolean detachedForOverlay = shouldDetachLocalBaseForOverlay(context);
+            if (detachedForOverlay) {
+                detachLocalBaseRouteForOverlay(context, "overlay-transport-changed");
+            } else {
+                ensureLocalBaseRoute(context);
+            }
             final int account = selectedAccountSlot();
             executor.execute(() -> {
                 if (!ColgramRouteEpoch.isCurrent(routeEpoch)) return;
@@ -3093,7 +3380,11 @@ public class ColgramProxyManager {
                 boolean toggleOffline = shouldToggleNetworkUnavailableOnReconnect(defaultNetworkLost, online);
                 if (!toggleOffline) {
                     tgnetSoftResume("overlay transport changed");
-                    Log.i(TAG, "OVERLAY_RECONNECT account=" + account + " local_base=true online_rst_redial=true");
+                    if (detachedForOverlay) {
+                        tgnetCheckConnection();
+                    }
+                    Log.i(TAG, "OVERLAY_RECONNECT account=" + account
+                            + " local_base=" + (!detachedForOverlay) + " online_rst_redial=true");
                     return;
                 }
                 testSetNetworkUnavailableCount.incrementAndGet();
@@ -9185,11 +9476,22 @@ public static void reportProxyFailure() {
         if (ctx == null) return;
         ColgramDpiBypass.setAppContext(ctx);
         if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (shouldDetachLocalBaseForOverlay(ctx)) {
+                if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(ctx));
+                else detachLocalBaseRouteForOverlay(ctx, "ensure-local-base-overlay");
+                return;
+            }
             if (!ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
                 ColgramDpiBypass.awaitReady(2500L);
             }
             if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(ctx));
+            return;
+        }
+        ProxyItem active = currentActiveProxy;
+        if (active != null && !active.isLocalDpi()) return; // Never replace the selected overlay.
+        if (shouldDetachLocalBaseForOverlay(ctx)) {
+            detachLocalBaseRouteForOverlay(ctx, "ensure-local-base-overlay");
             return;
         }
         if (!ColgramDpiBypass.isBound()) {
@@ -9201,8 +9503,7 @@ public static void reportProxyFailure() {
             });
             return;
         }
-        ProxyItem active = currentActiveProxy;
-        if (active != null && !active.isLocalDpi()) return; // Never replace the selected overlay.
+        localBaseDetachedForOverlay = false;
         localRouteUnavailableUntil = 0L;
         if (active != null && active.port == ColgramDpiBypass.activePort() && !isTgnetProxyDetached()) return;
         ProxyItem local = new ProxyItem("127.0.0.1", ColgramDpiBypass.activePort(), "", 0);
@@ -9299,7 +9600,11 @@ public static void reportProxyFailure() {
         if (proxySelectionStatus.startsWith("Прокси включён") || "выключен · активен WARP".equals(proxySelectionStatus)) {
             proxySelectionStatus = ColgramConfig.isWarpEnabled() ? "выключен · активен WARP" : "";
         }
-        ensureLocalBaseRoute(ctx);
+        if (shouldDetachLocalBaseForOverlay(ctx)) {
+            detachLocalBaseRouteForOverlay(ctx, "disable-proxy-overlay");
+        } else {
+            ensureLocalBaseRoute(ctx);
+        }
         notifyProxySettingsChanged();
     }
 
@@ -10025,9 +10330,9 @@ public static void reportProxyFailure() {
         l3ZeroRelayStreak = 0;
         ColgramDpiBypass.notifyL3RelayReady();
         ColgramDpiBypass.clearTransientCooldowns();
-        ColgramTelegramWsBridge.prewarmL3HotBucketsAsync(port);
+        ColgramTelegramWsBridge.prewarmMasqueDirectMtprotoAsync(port);
         try {
-            Log.i(TAG, "CG38 auto WARP MASQUE H2 local relay ready at 127.0.0.1:" + port);
+            Log.i(TAG, "CG40 auto WARP MASQUE H2 local relay ready at 127.0.0.1:" + port + " (direct MTProto)");
         } catch (Throwable ignored) {}
         if (appContext != null && ColgramDpiBypass.isStrictL3WhitelistDetected() && !isTelegramConnected()) {
             executor.execute(() -> tgnetSoftResume("warp-masque-h2-ready"));

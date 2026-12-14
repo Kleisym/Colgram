@@ -173,6 +173,7 @@ public class ColgramVersionsActivity extends BaseFragment {
         ColgramMenuChrome.styleActionBar(actionBar);
         org.telegram.ui.ActionBar.ActionBarMenu actionMenu = actionBar.createMenu();
         refreshMenuItem = actionMenu.addItem(MENU_REFRESH, R.drawable.msg_retry);
+        refreshMenuItem.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_refresh");
         refreshMenuItem.setContentDescription("Проверить обновления");
         refreshMenuItem.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override
@@ -1239,6 +1240,18 @@ public class ColgramVersionsActivity extends BaseFragment {
         public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
             if (position < 0 || position >= rows.size()) return;
             Row row = rows.get(position);
+            holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, null);
+            if (row.title != null && row.title.startsWith("Colgram Client")) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_flavor");
+            } else if (row.type == 2 && (position == 0 || rows.get(position - 1).type != 2)) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_list");
+            } else if (row.type == 0 && row.title != null && row.title.startsWith("Сборки Colgram") && releases.isEmpty()) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_list");
+            } else if (row.actionId == ACTION_CHECK_NOW || row.actionId == ACTION_OPEN_ACTIVE_DOWNLOAD) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_download");
+            } else if (row.actionId == ACTION_TOGGLE_AUTO) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_auto");
+            }
             boolean divider = position + 1 < rows.size()
                     && rows.get(position + 1).type != 0 && rows.get(position + 1).type != 5;
             int vt = holder.getItemViewType();

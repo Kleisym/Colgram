@@ -1265,7 +1265,7 @@ private static volatile String udpRelay;
                 + "}";
         String patchResp = callCloudflareApi("PATCH", "/v0a4471/reg/" + id, token, patchBody,
                 (int) Math.min(timeoutMs, 5_000L));
-        String v4 = extractJsonString(patchResp, "v4");
+        String v4 = extractInterfaceIpv4(patchResp);
         if (v4 == null || v4.isEmpty()) v4 = "172.16.0.2";
         byte[] tunnelIp = parseIpv4Bytes(v4);
         if (tunnelIp == null) tunnelIp = new byte[]{(byte) 172, 16, 0, 2};
@@ -1288,90 +1288,136 @@ private static volatile String udpRelay;
     }
 
     private static volatile String lastWorkingCfApiIp;
+    private static volatile boolean lastWorkingCfApiNeedsSplit;
+
+    static List<String> buildCloudflareApiIpCandidates(String cachedIp, String[] resolvedIps) {
+        List<String> ips = new ArrayList<>();
+        if (cachedIp != null && ColgramWarp.isPlausibleCloudflareWarpIp(cachedIp)) {
+            ips.add(cachedIp.trim());
+        }
+        if (resolvedIps != null) {
+            for (String raw : resolvedIps) {
+                if (raw != null && ColgramWarp.isPlausibleCloudflareWarpIp(raw)) {
+                    String s = raw.trim();
+                    if (!ips.contains(s)) ips.add(s);
+                }
+            }
+        }
+        for (String fallback : ColgramWarp.fallbackCloudflareApiIps()) {
+            if (!ips.contains(fallback)) ips.add(fallback);
+        }
+        return ips;
+    }
 
     private static String callCloudflareApi(String method, String path, String bearerToken,
                                             String jsonBody, int timeoutMs) throws IOException {
         final String host = "api.cloudflareclient.com";
-        List<String> ips = new ArrayList<>();
-        String cachedIp = lastWorkingCfApiIp;
-        if (cachedIp != null && ColgramWarp.isPlausibleCloudflareWarpIp(cachedIp)) {
-            ips.add(cachedIp);
-        }
+        List<String> resolvedList = new ArrayList<>();
         try {
             for (InetAddress a : InetAddress.getAllByName(host)) {
                 if (a instanceof Inet4Address) {
                     String s = a.getHostAddress();
-                    if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !ips.contains(s)) ips.add(s);
+                    if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !resolvedList.contains(s)) {
+                        resolvedList.add(s);
+                    }
                 }
             }
         } catch (Throwable ignored) {}
-        if (ips.isEmpty()) {
+        if (resolvedList.isEmpty()) {
             try {
                 InetAddress[] resolved = ColgramDohResolver.resolve(host);
                 if (resolved != null) {
                     for (InetAddress a : resolved) {
                         if (a instanceof Inet4Address) {
                             String s = a.getHostAddress();
-                            if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !ips.contains(s)) ips.add(s);
+                            if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !resolvedList.contains(s)) {
+                                resolvedList.add(s);
+                            }
                         }
                     }
                 }
             } catch (Throwable ignored) {}
         }
-        for (String fallback : new String[]{"104.16.192.82", "104.16.24.84"}) {
-            if (!ips.contains(fallback)) ips.add(fallback);
-        }
+        List<String> ips = buildCloudflareApiIpCandidates(
+                lastWorkingCfApiIp, resolvedList.toArray(new String[0]));
         IOException lastErr = null;
-        int perTry = Math.max(1_800, Math.min(timeoutMs, 3_500));
+        int perTry = Math.max(1_500, Math.min(timeoutMs, 3_000));
         byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
-        for (int i = 0; i < Math.min(ips.size(), 3); i++) {
+        for (int i = 0; i < Math.min(ips.size(), 4); i++) {
             String ip = ips.get(i);
-            Socket raw = null;
-            SSLSocket ssl = null;
-            try {
-                raw = new Socket(java.net.Proxy.NO_PROXY);
-                raw.setTcpNoDelay(true);
-                protectIfSystemDpi(raw);
-                raw.connect(new InetSocketAddress(ip, 443), perTry);
-                raw.setSoTimeout(perTry);
-                Socket split = new HelloRecordSplitSocket(raw, host);
-                SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
-                ssl = (SSLSocket) sf.createSocket(split, host, 443, true);
-                applySniAndAlpn(ssl, host, null);
+            // CG40: Try plain TLS 1.3 first (live-verified 133-356ms on 8.47.69.0/8.6.112.0),
+            // falling back to HelloRecordSplitSocket only if plain TLS fails after TCP connect
+            // (or reuse split immediately if this exact IP needed split on the prior call).
+            boolean preferSplit = lastWorkingCfApiNeedsSplit && ip.equals(lastWorkingCfApiIp);
+            boolean[] modes = preferSplit ? new boolean[]{true, false} : new boolean[]{false, true};
+            for (int m = 0; m < modes.length; m++) {
+                boolean splitHello = modes[m];
+                boolean[] tcpConnected = new boolean[]{false};
                 try {
-                    SSLParameters ep = ssl.getSSLParameters();
-                    ep.setEndpointIdentificationAlgorithm("HTTPS");
-                    ssl.setSSLParameters(ep);
-                } catch (Throwable ignored) {}
-                ssl.setSoTimeout(perTry);
-                ssl.startHandshake();
-                verifyTlsPeerHost(host, ssl.getSession());
-                StringBuilder req = new StringBuilder(256);
-                req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n");
-                req.append("Host: ").append(host).append("\r\n");
-                req.append("User-Agent: WARP for Android\r\n");
-                req.append("CF-Client-Version: a-6.35-4471\r\n");
-                req.append("Content-Type: application/json; charset=UTF-8\r\n");
-                if (bearerToken != null && !bearerToken.isEmpty()) {
-                    req.append("Authorization: Bearer ").append(bearerToken).append("\r\n");
+                    String resp = callCloudflareApiSingleAttempt(
+                            ip, host, method, path, bearerToken, bodyBytes, perTry, splitHello, tcpConnected);
+                    lastWorkingCfApiIp = ip;
+                    lastWorkingCfApiNeedsSplit = splitHello;
+                    return resp;
+                } catch (IOException io) {
+                    lastErr = io;
+                    // If TCP itself never connected to this IP, skip retrying the second TLS mode on it.
+                    if (!tcpConnected[0]) {
+                        break;
+                    }
                 }
-                req.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
-                req.append("Connection: close\r\n\r\n");
-                OutputStream out = ssl.getOutputStream();
-                out.write(req.toString().getBytes(StandardCharsets.US_ASCII));
-                out.write(bodyBytes);
-                out.flush();
-                String resp = readHttp1ResponseBody(ssl.getInputStream());
-                lastWorkingCfApiIp = ip;
-                return resp;
-            } catch (IOException io) {
-                lastErr = io;
-            } finally {
-                if (ssl != null) try { ssl.close(); } catch (Throwable ignored) {}
-                if (raw != null) try { raw.close(); } catch (Throwable ignored) {}
             }
         }
         throw lastErr != null ? lastErr : new IOException("Cloudflare API unreachable");
+    }
+
+    private static String callCloudflareApiSingleAttempt(String ip, String host, String method, String path,
+                                                         String bearerToken, byte[] bodyBytes,
+                                                         int timeoutMs, boolean splitHello,
+                                                         boolean[] tcpConnectedOut) throws IOException {
+        Socket raw = null;
+        SSLSocket ssl = null;
+        try {
+            raw = new Socket(java.net.Proxy.NO_PROXY);
+            raw.setTcpNoDelay(true);
+            protectIfSystemDpi(raw);
+            raw.connect(new InetSocketAddress(ip, 443), timeoutMs);
+            if (tcpConnectedOut != null && tcpConnectedOut.length > 0) {
+                tcpConnectedOut[0] = true;
+            }
+            raw.setSoTimeout(timeoutMs);
+            Socket transport = splitHello ? new HelloRecordSplitSocket(raw, host) : raw;
+            SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            ssl = (SSLSocket) sf.createSocket(transport, host, 443, true);
+            applySniAndAlpn(ssl, host, null);
+            try {
+                SSLParameters ep = ssl.getSSLParameters();
+                ep.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(ep);
+            } catch (Throwable ignored) {}
+            ssl.setSoTimeout(timeoutMs);
+            ssl.startHandshake();
+            verifyTlsPeerHost(host, ssl.getSession());
+            StringBuilder req = new StringBuilder(256);
+            req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n");
+            req.append("Host: ").append(host).append("\r\n");
+            req.append("User-Agent: WARP for Android\r\n");
+            req.append("CF-Client-Version: a-6.35-4471\r\n");
+            req.append("Content-Type: application/json; charset=UTF-8\r\n");
+            if (bearerToken != null && !bearerToken.isEmpty()) {
+                req.append("Authorization: Bearer ").append(bearerToken).append("\r\n");
+            }
+            req.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
+            req.append("Connection: close\r\n\r\n");
+            OutputStream out = ssl.getOutputStream();
+            out.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+            out.write(bodyBytes);
+            out.flush();
+            return readHttp1ResponseBody(ssl.getInputStream());
+        } finally {
+            if (ssl != null) try { ssl.close(); } catch (Throwable ignored) {}
+            if (raw != null) try { raw.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private static void verifyTlsPeerHost(String host, javax.net.ssl.SSLSession session) throws IOException {
@@ -1676,10 +1722,19 @@ private static volatile String udpRelay;
         };
         private static final byte[] H2_PREFACE =
                 "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
-        private static final int MAX_TCP_SEG_PAYLOAD = 1100;
-        static final int RX_BUF_CAPACITY = 262_144;
+        static final int MAX_TCP_SEG_PAYLOAD = 1200;
+        static final long MAX_TX_WINDOW_BYTES = 262_144L;
+        static final int RX_BUF_CAPACITY = 524_288;
         static final int MAX_BRIDGE_WORKERS = 64;
+        static final int MAX_BRIDGE_TX_WORKERS = 128;
+        static final int MAX_BRIDGE_RX_WORKERS = 128;
         static final int SERVER_SOCKET_BACKLOG = 128;
+        static final long BRIDGE_TIMER_TICK_MS = 25L;
+        static final int DELAYED_ACK_SEG_THRESHOLD = 4;
+        static final long DELAYED_ACK_TIMEOUT_MS = 25L;
+        static final long INITIAL_RTO_MS = 450L;
+        static final long MIN_RTO_MS = 200L;
+        static final long MAX_RTO_MS = 3_500L;
         static final int H2_INITIAL_WINDOW_BYTES = 4_194_304;
         static final int H2_DEFAULT_WINDOW_BYTES = 65_535;
         static final int H2_INITIAL_CONN_WINDOW_INCREMENT = H2_INITIAL_WINDOW_BYTES - H2_DEFAULT_WINDOW_BYTES;
@@ -1690,16 +1745,20 @@ private static volatile String udpRelay;
         static final long H2_CARRIER_WEDGED_HEALTH_MS = 8_000L;
         static final int H2_MAX_HEALTHY_FAIL_STREAK = 4;
         static final int H2_TX_QUEUE_CAPACITY = 512;
+        static final int H2_CTRL_QUEUE_CAPACITY = 4_096;
         private static final long PROCESS_ORIGIN_MS = System.nanoTime() / 1_000_000L;
 
         private final MasqueIdentity identity;
-        private final Object carrierLock = new Object();
-        private volatile H2Carrier carrier;
+        private final Object interactiveCarrierLock = new Object();
+        private final Object bulkCarrierLock = new Object();
+        private volatile H2Carrier interactiveCarrier;
+        private volatile H2Carrier bulkCarrier;
         private volatile ServerSocket server;
         private volatile int boundPort;
         private volatile boolean closed;
         private final AtomicInteger consecutiveCarrierFailStreak = new AtomicInteger(0);
-        private final AtomicBoolean proactiveReconnectInFlight = new AtomicBoolean(false);
+        private final AtomicBoolean proactiveInteractiveReconnectInFlight = new AtomicBoolean(false);
+        private final AtomicBoolean proactiveBulkReconnectInFlight = new AtomicBoolean(false);
         private final AtomicInteger nextEphemeralPort =
                 new AtomicInteger(49152 + (new SecureRandom().nextInt(16000)));
         private final ConcurrentHashMap<Long, MasqueTcpFlow> tcpFlows = new ConcurrentHashMap<>();
@@ -1716,22 +1775,27 @@ private static volatile String udpRelay;
                 this.expiresAtMs = expiresAtMs;
             }
         }
-        private final ThreadPoolExecutor workers = createBoundedWorkers();
+        // CG40: Dedicated TX and RX worker pools (128+128, core threads time out to 0 when idle)
+        // permanently eliminate the 32-flow single-pool starvation deadlock!
+        private final ThreadPoolExecutor txWorkers =
+                createBoundedWorkers("colgram-masque-h2-sock-tx", MAX_BRIDGE_TX_WORKERS);
+        private final ThreadPoolExecutor rxWorkers =
+                createBoundedWorkers("colgram-masque-h2-sock-rx", MAX_BRIDGE_RX_WORKERS);
         private final ScheduledExecutorService rtoTimer = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "colgram-masque-h2-rto");
             t.setDaemon(true);
             return t;
         });
 
-        private static ThreadPoolExecutor createBoundedWorkers() {
+        private static ThreadPoolExecutor createBoundedWorkers(String threadName, int maxWorkers) {
             ThreadPoolExecutor exec = new ThreadPoolExecutor(
-                    MAX_BRIDGE_WORKERS,
-                    MAX_BRIDGE_WORKERS,
+                    maxWorkers,
+                    maxWorkers,
                     30L,
                     TimeUnit.SECONDS,
-                    new ArrayBlockingQueue<>(MAX_BRIDGE_WORKERS),
+                    new ArrayBlockingQueue<>(maxWorkers),
                     r -> {
-                        Thread t = new Thread(r, "colgram-masque-h2-sock");
+                        Thread t = new Thread(r, threadName);
                         t.setDaemon(true);
                         return t;
                     });
@@ -1745,7 +1809,11 @@ private static volatile String udpRelay;
 
         int localPort() { return boundPort; }
 
-        int maxWorkerThreadsForTest() { return workers.getMaximumPoolSize(); }
+        int maxWorkerThreadsForTest() { return txWorkers.getMaximumPoolSize(); }
+
+        int maxTxWorkerThreadsForTest() { return txWorkers.getMaximumPoolSize(); }
+
+        int maxRxWorkerThreadsForTest() { return rxWorkers.getMaximumPoolSize(); }
 
         boolean isAlive() {
             ServerSocket ss = server;
@@ -1759,14 +1827,23 @@ private static volatile String udpRelay;
         boolean isHealthyAt(long now) {
             if (!isAlive()) return false;
             if (consecutiveCarrierFailStreak.get() >= H2_MAX_HEALTHY_FAIL_STREAK) return false;
-            H2Carrier c = carrier;
+            H2Carrier c = interactiveCarrier;
             if (c != null && c.isWedgedAt(now)) return false;
             return true;
         }
 
         void setCarrierForTest(H2Carrier c) {
-            this.carrier = c;
+            this.interactiveCarrier = c;
         }
+
+        void setCarriersForTest(H2Carrier interactive, H2Carrier bulk) {
+            this.interactiveCarrier = interactive;
+            this.bulkCarrier = bulk;
+        }
+
+        H2Carrier interactiveCarrierForTest() { return interactiveCarrier; }
+
+        H2Carrier bulkCarrierForTest() { return bulkCarrier; }
 
         void setConsecutiveCarrierFailStreakForTest(int streak) {
             this.consecutiveCarrierFailStreak.set(Math.max(0, streak));
@@ -1777,37 +1854,96 @@ private static volatile String udpRelay;
             this.boundPort = (ss != null && !ss.isClosed()) ? ss.getLocalPort() : 0;
         }
 
-        void recycleCarrier(String reason) {
-            if (closed) return;
-            safeLogW("LocalMasqueH2Bridge recycleCarrier reason=" + reason);
-            H2Carrier dead;
-            synchronized (carrierLock) {
-                dead = carrier;
-                carrier = null;
-            }
-            if (dead != null) {
-                dead.forceCloseOnStall("recycle:" + reason);
-                for (MasqueTcpFlow flow : tcpFlows.values()) {
-                    if (flow.carrier == dead) {
-                        flow.forceClose();
-                    }
-                }
-            }
-            consecutiveCarrierFailStreak.set(0);
-            scheduleProactiveCarrierReconnect("recycle:" + reason);
-        }
-
-        void start(long timeoutMs) throws Exception {
-            ensureCarrier(timeoutMs);
+        void startAcceptAndTimersForTest() throws IOException {
             ServerSocket ss = new ServerSocket();
             ss.setReuseAddress(true);
             ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), SERVER_SOCKET_BACKLOG);
             server = ss;
             boundPort = ss.getLocalPort();
-            rtoTimer.scheduleWithFixedDelay(this::tickTimers, 250L, 250L, TimeUnit.MILLISECONDS);
+            rtoTimer.scheduleWithFixedDelay(this::tickTimers, BRIDGE_TIMER_TICK_MS, BRIDGE_TIMER_TICK_MS, TimeUnit.MILLISECONDS);
             Thread acceptThread = new Thread(this::acceptLoop, "colgram-masque-h2-accept");
             acceptThread.setDaemon(true);
             acceptThread.start();
+        }
+
+        /**
+         * CG40 dual-carrier classifier:
+         * - Carrier #0 (Interactive): Telegram Main-DC IPs (+1..+5: .50/.51/.53/.91/.130 etc.),
+         *   ambiguous DC4 .92, and DNS (port 53) -> ZERO HOL blocking from media downloads!
+         * - Carrier #1 (Bulk): Telegram Media-DCs (-1..-5), Telegram web frontend (.99), CDNs,
+         *   and non-Main HTTP/download traffic.
+         */
+        static boolean isInteractiveDestination(byte[] dstIpv4, int dstPort) {
+            if (dstPort == 53) return true;
+            if (dstIpv4 == null || dstIpv4.length != 4) return true;
+            int a = dstIpv4[0] & 0xff;
+            int b = dstIpv4[1] & 0xff;
+            int c = dstIpv4[2] & 0xff;
+            int d = dstIpv4[3] & 0xff;
+            // Ambiguous DC4 .92 carries Main +4 control traffic as well as -4 -> route Interactive!
+            if (a == 149 && b == 154 && c == 167 && d == 92) return true;
+            // Telegram web frontend .99 -> Bulk
+            if (a == 149 && b == 154 && c == 167 && d == 99) return false;
+            String ipStr = a + "." + b + "." + c + "." + d;
+            if (ColgramTelegramDcAddresses.isCdnHost(ipStr)) return false;
+            return ColgramTelegramDcAddresses.signedDcIdFor(ipStr) > 0;
+        }
+
+        static boolean isInteractiveHostOrDest(String reqHost, byte[] dstIpv4, int dstPort) {
+            if (reqHost != null && !reqHost.isEmpty()) {
+                String lower = reqHost.trim().toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".web.telegram.org")) {
+                    return !lower.contains("-1.");
+                }
+            }
+            return isInteractiveDestination(dstIpv4, dstPort);
+        }
+
+        void recycleCarrier(String reason) {
+            if (closed) return;
+            safeLogW("LocalMasqueH2Bridge recycleCarrier reason=" + reason);
+            H2Carrier deadInteractive;
+            H2Carrier deadBulk;
+            synchronized (interactiveCarrierLock) {
+                deadInteractive = interactiveCarrier;
+                interactiveCarrier = null;
+            }
+            synchronized (bulkCarrierLock) {
+                deadBulk = bulkCarrier;
+                bulkCarrier = null;
+            }
+            if (deadInteractive != null) {
+                deadInteractive.forceCloseOnStall("recycle:" + reason);
+                for (MasqueTcpFlow flow : tcpFlows.values()) {
+                    if (flow.carrier == deadInteractive) {
+                        flow.forceClose();
+                    }
+                }
+            }
+            if (deadBulk != null) {
+                deadBulk.forceCloseOnStall("recycle-bulk:" + reason);
+                for (MasqueTcpFlow flow : tcpFlows.values()) {
+                    if (flow.carrier == deadBulk) {
+                        flow.forceClose();
+                    }
+                }
+            }
+            consecutiveCarrierFailStreak.set(0);
+            scheduleProactiveInteractiveReconnect("recycle:" + reason);
+        }
+
+        void start(long timeoutMs) throws Exception {
+            ensureInteractiveCarrier(timeoutMs);
+            ServerSocket ss = new ServerSocket();
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), SERVER_SOCKET_BACKLOG);
+            server = ss;
+            boundPort = ss.getLocalPort();
+            rtoTimer.scheduleWithFixedDelay(this::tickTimers, BRIDGE_TIMER_TICK_MS, BRIDGE_TIMER_TICK_MS, TimeUnit.MILLISECONDS);
+            Thread acceptThread = new Thread(this::acceptLoop, "colgram-masque-h2-accept");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+            scheduleBulkCarrierWarmup("startup");
         }
 
         void close() {
@@ -1816,12 +1952,18 @@ private static volatile String udpRelay;
             ServerSocket ss = server;
             server = null;
             if (ss != null) try { ss.close(); } catch (Throwable ignored) {}
-            H2Carrier c;
-            synchronized (carrierLock) {
-                c = carrier;
-                carrier = null;
+            H2Carrier c0;
+            H2Carrier c1;
+            synchronized (interactiveCarrierLock) {
+                c0 = interactiveCarrier;
+                interactiveCarrier = null;
             }
-            if (c != null) c.close();
+            synchronized (bulkCarrierLock) {
+                c1 = bulkCarrier;
+                bulkCarrier = null;
+            }
+            if (c0 != null) c0.close();
+            if (c1 != null) c1.close();
             for (MasqueTcpFlow flow : tcpFlows.values()) {
                 flow.forceClose();
             }
@@ -1831,24 +1973,27 @@ private static volatile String udpRelay;
             }
             udpWaiters.clear();
             try { rtoTimer.shutdownNow(); } catch (Throwable ignored) {}
-            try { workers.shutdownNow(); } catch (Throwable ignored) {}
+            try { txWorkers.shutdownNow(); } catch (Throwable ignored) {}
+            try { rxWorkers.shutdownNow(); } catch (Throwable ignored) {}
         }
 
-        private H2Carrier ensureCarrier(long timeoutMs) throws Exception {
-            H2Carrier cur = carrier;
+        private H2Carrier ensureInteractiveCarrier(long timeoutMs) throws Exception {
+            H2Carrier cur = interactiveCarrier;
             if (cur != null && cur.isOpen()) return cur;
-            synchronized (carrierLock) {
+            synchronized (interactiveCarrierLock) {
                 if (closed) throw new IOException("bridge closed");
-                cur = carrier;
+                cur = interactiveCarrier;
                 if (cur != null && cur.isOpen()) return cur;
+                if (identity == null) throw new IOException("no MASQUE identity");
                 Exception lastErr = null;
                 int perEdge = (int) Math.max(2_000L, Math.min(timeoutMs, 4_000L));
                 for (String ip : H2_EDGE_IPS) {
                     if (closed) throw new IOException("bridge closed");
                     try {
                         H2Carrier next = H2Carrier.open(this, identity, ip, 443, perEdge);
-                        carrier = next;
+                        interactiveCarrier = next;
                         consecutiveCarrierFailStreak.set(0);
+                        scheduleBulkCarrierWarmup("interactive-up");
                         return next;
                     } catch (Exception e) {
                         lastErr = e;
@@ -1859,9 +2004,44 @@ private static volatile String udpRelay;
             }
         }
 
-        private void scheduleProactiveCarrierReconnect(final String reason) {
+        private H2Carrier ensureBulkCarrier(long timeoutMs) {
+            H2Carrier cur = bulkCarrier;
+            if (cur != null && cur.isOpen()) return cur;
+            synchronized (bulkCarrierLock) {
+                if (closed || identity == null) return null;
+                cur = bulkCarrier;
+                if (cur != null && cur.isOpen()) return cur;
+                int perEdge = (int) Math.max(2_000L, Math.min(timeoutMs, 4_000L));
+                for (int i = 0; i < H2_EDGE_IPS.length; i++) {
+                    if (closed) return null;
+                    String ip = H2_EDGE_IPS[(i + 1) % H2_EDGE_IPS.length];
+                    try {
+                        H2Carrier next = H2Carrier.open(this, identity, ip, 443, perEdge);
+                        bulkCarrier = next;
+                        return next;
+                    } catch (Throwable ignored) {}
+                }
+                return null;
+            }
+        }
+
+        H2Carrier selectCarrierForDestination(boolean interactive, long timeoutMs) throws Exception {
+            if (interactive) {
+                return ensureInteractiveCarrier(timeoutMs);
+            }
+            H2Carrier bulk = bulkCarrier;
+            if (bulk != null && bulk.isOpen()) {
+                return bulk;
+            }
+            // Bulk carrier not yet open or reconnecting: warm it asynchronously and transparently
+            // fall back to Interactive carrier so bulk flows never stall on cold start!
+            scheduleBulkCarrierWarmup("bulk-fallback");
+            return ensureInteractiveCarrier(timeoutMs);
+        }
+
+        private void scheduleProactiveInteractiveReconnect(final String reason) {
             if (closed || identity == null) return;
-            if (!proactiveReconnectInFlight.compareAndSet(false, true)) return;
+            if (!proactiveInteractiveReconnectInFlight.compareAndSet(false, true)) return;
             Thread t = new Thread(() -> {
                 try {
                     if (closed) return;
@@ -1874,25 +2054,55 @@ private static volatile String udpRelay;
                         }
                     }
                     if (closed) return;
-                    ensureCarrier(5_000L);
-                    safeLogI("LocalMasqueH2Bridge carrier reconnected proactively (" + reason + ")");
+                    ensureInteractiveCarrier(5_000L);
+                    safeLogI("LocalMasqueH2Bridge interactive carrier reconnected proactively (" + reason + ")");
                 } catch (Throwable err) {
-                    safeLogW("LocalMasqueH2Bridge proactive carrier reconnect failed (" + reason + "): "
+                    safeLogW("LocalMasqueH2Bridge proactive interactive reconnect failed (" + reason + "): "
                             + err.getMessage());
                 } finally {
-                    proactiveReconnectInFlight.set(false);
+                    proactiveInteractiveReconnectInFlight.set(false);
                 }
             }, "colgram-masque-h2-reconn");
             t.setDaemon(true);
             t.start();
         }
 
+        private void scheduleBulkCarrierWarmup(final String reason) {
+            if (closed || identity == null) return;
+            H2Carrier cur = bulkCarrier;
+            if (cur != null && cur.isOpen()) return;
+            if (!proactiveBulkReconnectInFlight.compareAndSet(false, true)) return;
+            Thread t = new Thread(() -> {
+                try {
+                    if (closed) return;
+                    H2Carrier opened = ensureBulkCarrier(5_000L);
+                    if (opened != null) {
+                        safeLogI("LocalMasqueH2Bridge bulk carrier ready (" + reason + ")");
+                    }
+                } catch (Throwable err) {
+                    safeLogW("LocalMasqueH2Bridge bulk carrier warmup failed (" + reason + "): "
+                            + err.getMessage());
+                } finally {
+                    proactiveBulkReconnectInFlight.set(false);
+                }
+            }, "colgram-masque-h2-bulk-reconn");
+            t.setDaemon(true);
+            t.start();
+        }
+
         private void onCarrierClosed(H2Carrier dead) {
-            boolean detached = false;
-            synchronized (carrierLock) {
-                if (carrier == dead) {
-                    carrier = null;
-                    detached = true;
+            boolean detachedInteractive = false;
+            boolean detachedBulk = false;
+            synchronized (interactiveCarrierLock) {
+                if (interactiveCarrier == dead) {
+                    interactiveCarrier = null;
+                    detachedInteractive = true;
+                }
+            }
+            synchronized (bulkCarrierLock) {
+                if (bulkCarrier == dead) {
+                    bulkCarrier = null;
+                    detachedBulk = true;
                 }
             }
             for (MasqueTcpFlow flow : tcpFlows.values()) {
@@ -1900,8 +2110,11 @@ private static volatile String udpRelay;
                     flow.forceClose();
                 }
             }
-            if (detached && !closed) {
-                scheduleProactiveCarrierReconnect("carrier-closed");
+            if (detachedInteractive && !closed) {
+                scheduleProactiveInteractiveReconnect("carrier-closed");
+            }
+            if (detachedBulk && !closed) {
+                scheduleBulkCarrierWarmup("bulk-carrier-closed");
             }
         }
 
@@ -1917,7 +2130,7 @@ private static volatile String udpRelay;
                     return;
                 }
                 try {
-                    workers.execute(() -> handleSocksClient(client));
+                    txWorkers.execute(() -> handleSocksClient(client));
                 } catch (Throwable rejected) {
                     try { client.close(); } catch (Throwable ignored) {}
                 }
@@ -1984,7 +2197,7 @@ private static volatile String udpRelay;
                 if (dstCandidates != null) {
                     flow = openTcpFlowCandidates(reqHost, dstCandidates, dstPort);
                 } else {
-                    flow = openTcpFlowWithRetry(dstIpv4, dstPort, 2_200L);
+                    flow = openTcpFlowWithRetry(dstIpv4, dstPort, 2_200L, isInteractiveDestination(dstIpv4, dstPort));
                 }
                 if (flow == null) {
                     out.write(new byte[]{5, 4, 0, 1, 0, 0, 0, 0, 0, 0});
@@ -1997,7 +2210,7 @@ private static volatile String udpRelay;
 
                 final MasqueTcpFlow f = flow;
                 final CountDownLatch done = new CountDownLatch(1);
-                workers.execute(() -> {
+                rxWorkers.execute(() -> {
                     try {
                         byte[] rxBuf = new byte[32_768];
                         while (true) {
@@ -2036,13 +2249,16 @@ private static volatile String udpRelay;
             }
         }
 
-        private MasqueTcpFlow openTcpFlowWithRetry(byte[] dstIpv4, int dstPort, long timeoutMs) {
+        private MasqueTcpFlow openTcpFlowWithRetry(byte[] dstIpv4, int dstPort, long timeoutMs, boolean interactive) {
+            byte[] srcIp = (identity != null && identity.tunnelIpv4 != null)
+                    ? identity.tunnelIpv4
+                    : new byte[]{(byte) 172, 16, 0, 2};
             for (int attempt = 0; attempt < 2; attempt++) {
                 if (closed) return null;
                 try {
-                    H2Carrier c = ensureCarrier(timeoutMs);
+                    H2Carrier c = selectCarrierForDestination(interactive, timeoutMs);
                     int srcPort = allocEphemeralPort();
-                    MasqueTcpFlow f = new MasqueTcpFlow(this, c, identity.tunnelIpv4, dstIpv4, srcPort, dstPort);
+                    MasqueTcpFlow f = new MasqueTcpFlow(this, c, srcIp, dstIpv4, srcPort, dstPort);
                     tcpFlows.put(f.key, f);
                     if (f.handshake(timeoutMs)) {
                         return f;
@@ -2064,7 +2280,8 @@ private static volatile String udpRelay;
             long perIpTimeout = limit > 1 ? 1_200L : 2_200L;
             for (int i = 0; i < limit; i++) {
                 byte[] ip = candidates.get(i);
-                MasqueTcpFlow f = openTcpFlowWithRetry(ip, dstPort, perIpTimeout);
+                boolean interactive = isInteractiveHostOrDest(host, ip, dstPort);
+                MasqueTcpFlow f = openTcpFlowWithRetry(ip, dstPort, perIpTimeout, interactive);
                 if (f != null) {
                     if (!key.isEmpty()) {
                         dnsCache.put(key, new CachedDnsIpv4(ip, nowMs() + 300_000L));
@@ -2155,16 +2372,19 @@ private static volatile String udpRelay;
         }
 
         private byte[] resolveIpv4InTunnelDns(String host, long timeoutMs) {
-            H2Carrier c = carrier;
+            H2Carrier c = interactiveCarrier;
             if (c == null || !c.isOpen()) return null;
+            byte[] srcIp = (identity != null && identity.tunnelIpv4 != null)
+                    ? identity.tunnelIpv4
+                    : new byte[]{(byte) 172, 16, 0, 2};
             int srcPort = allocEphemeralPort();
             int txId = (srcPort ^ (int) System.nanoTime()) & 0xffff;
             byte[] query = buildDnsAQuery(host, txId);
-            byte[] pkt = buildIpv4UdpPacket(identity.tunnelIpv4, new byte[]{1, 1, 1, 1}, srcPort, 53, query);
+            byte[] pkt = buildIpv4UdpPacket(srcIp, new byte[]{1, 1, 1, 1}, srcPort, 53, query);
             MasqueUdpWaiter waiter = new MasqueUdpWaiter();
             udpWaiters.put(srcPort, waiter);
             try {
-                c.sendIpPacket(pkt);
+                c.sendIpPacket(pkt, true);
                 byte[] resp = waiter.await(timeoutMs);
                 if (resp == null) return null;
                 return parseFirstDnsARecord(resp, txId);
@@ -2210,9 +2430,13 @@ private static volatile String udpRelay;
         private void tickTimers() {
             if (closed) return;
             long now = nowMs();
-            H2Carrier c = carrier;
-            if (c != null) {
-                c.checkWatchdogAt(now);
+            H2Carrier c0 = interactiveCarrier;
+            if (c0 != null) {
+                c0.checkWatchdogAt(now);
+            }
+            H2Carrier c1 = bulkCarrier;
+            if (c1 != null) {
+                c1.checkWatchdogAt(now);
             }
             if (!tcpFlows.isEmpty()) {
                 for (MasqueTcpFlow f : tcpFlows.values()) {
@@ -2295,7 +2519,11 @@ private static volatile String udpRelay;
             private final DataInputStream in;
             private final OutputStream out;
             private final ArrayBlockingQueue<TxItem> txQueue = new ArrayBlockingQueue<>(H2_TX_QUEUE_CAPACITY);
+            // CG40: Dedicated H2 control queue (SETTINGS/PING/WINDOW_UPDATE, 0 window) and high-priority
+            // TCP control IP queue (SYN/ACK/FIN/RST/DNS, drained strictly BEFORE bulk txQueue!).
+            private final ConcurrentLinkedQueue<TxItem> h2CtrlQueue = new ConcurrentLinkedQueue<>();
             private final ConcurrentLinkedQueue<TxItem> ctrlQueue = new ConcurrentLinkedQueue<>();
+            private final AtomicInteger ctrlQueueSize = new AtomicInteger(0);
             private final Object txWakeLock = new Object();
             private volatile boolean open = true;
             private volatile boolean asyncTxActive = false;
@@ -2308,7 +2536,11 @@ private static volatile String udpRelay;
             private volatile int peerMaxFrameSize = 16_384;
             private int pendingRxWindowCredit = 0;
             private boolean seenFramedCapsule = false;
-            private byte[] capsuleBuf = new byte[0];
+            // CG40: Zero-copy cursor ring for capsule parsing (eliminates O(N^2) Arrays.copyOfRange per capsule)
+            private byte[] capsuleBuf = new byte[32_768];
+            private int capsuleReadOff = 0;
+            private int capsuleWriteOff = 0;
+            private int capsuleCompactions = 0;
             private Thread txThread;
             private java.util.function.Consumer<byte[]> testPacketSink;
 
@@ -2356,7 +2588,22 @@ private static volatile String udpRelay;
 
             int pendingRxWindowCredit() { return pendingRxWindowCredit; }
 
-            int queuedTxCount() { return txQueue.size() + ctrlQueue.size(); }
+            int queuedTxCount() { return h2CtrlQueue.size() + ctrlQueueSize.get() + txQueue.size(); }
+
+            int ctrlQueueSizeForTest() { return ctrlQueueSize.get(); }
+
+            int txQueueSizeForTest() { return txQueue.size(); }
+
+            int capsuleCompactionsForTest() { return capsuleCompactions; }
+
+            int capsuleReadOffForTest() { return capsuleReadOff; }
+
+            int capsuleWriteOffForTest() { return capsuleWriteOff; }
+
+            byte[] pollNextWritableFrameForTest() {
+                TxItem item = pollNextWritableItemLocked();
+                return item != null ? item.wireFrame : null;
+            }
 
             boolean isWedgedAt(long now) {
                 if (!open) return true;
@@ -2563,6 +2810,10 @@ private static volatile String udpRelay;
             }
 
             void sendIpPacket(byte[] ipv4) throws IOException {
+                sendIpPacket(ipv4, false);
+            }
+
+            void sendIpPacket(byte[] ipv4, boolean highPriority) throws IOException {
                 if (!open) throw new IOException("carrier closed");
                 ByteArrayOutputStream cap = new ByteArrayOutputStream(ipv4.length + 6);
                 appendQuicVarint(cap, 0L);
@@ -2574,9 +2825,17 @@ private static volatile String udpRelay;
                     writeRawSync(wire);
                     return;
                 }
-                TxItem item = new TxItem(wire, capBytes.length, false);
-                if (!txQueue.offer(item)) {
-                    // Never block RX thread (readLoop -> onInboundSegment -> ACK); TCP retransmits cleanly.
+                TxItem item = new TxItem(wire, capBytes.length, highPriority);
+                if (highPriority) {
+                    // CG40: SYN/ACK/FIN/RST/DNS enter priority ctrlQueue and are NEVER dropped
+                    // by bulk txQueue backpressure, and drain strictly ahead of txQueue!
+                    if (ctrlQueueSize.get() >= H2_CTRL_QUEUE_CAPACITY) {
+                        return;
+                    }
+                    ctrlQueue.offer(item);
+                    ctrlQueueSize.incrementAndGet();
+                } else if (!txQueue.offer(item)) {
+                    // Never block RX thread; TCP retransmits dropped bulk data cleanly.
                     return;
                 }
                 synchronized (txWakeLock) {
@@ -2587,7 +2846,7 @@ private static volatile String udpRelay;
             private void enqueueControlFrame(int type, int flags, int streamId, byte[] payload) {
                 if (!open) return;
                 byte[] wire = encodeSingleH2Frame(type, flags, streamId, payload);
-                ctrlQueue.offer(new TxItem(wire, 0, true));
+                h2CtrlQueue.offer(new TxItem(wire, 0, true));
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
@@ -2599,7 +2858,7 @@ private static volatile String udpRelay;
                 ByteArrayOutputStream both = new ByteArrayOutputStream(26);
                 writeH2FrameTo(both, 0x8, 0, 0, inc);
                 writeH2FrameTo(both, 0x8, 0, 1, inc);
-                ctrlQueue.offer(new TxItem(both.toByteArray(), 0, true));
+                h2CtrlQueue.offer(new TxItem(both.toByteArray(), 0, true));
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
@@ -2630,7 +2889,7 @@ private static volatile String udpRelay;
                         if (next == null) {
                             synchronized (txWakeLock) {
                                 if (!open) break;
-                                if (ctrlQueue.isEmpty() && (!hasWritableDataLocked())) {
+                                if (h2CtrlQueue.isEmpty() && (!hasWritableDataLocked())) {
                                     try {
                                         txWakeLock.wait(250L);
                                     } catch (InterruptedException ie) {
@@ -2667,6 +2926,12 @@ private static volatile String udpRelay;
             }
 
             private boolean hasWritableDataLocked() {
+                TxItem ctrlPeek = ctrlQueue.peek();
+                if (ctrlPeek != null
+                        && peerConnSendWindow >= ctrlPeek.dataPayloadLen
+                        && peerStreamSendWindow >= ctrlPeek.dataPayloadLen) {
+                    return true;
+                }
                 TxItem peek = txQueue.peek();
                 if (peek == null) return false;
                 return peerConnSendWindow >= peek.dataPayloadLen
@@ -2674,9 +2939,27 @@ private static volatile String udpRelay;
             }
 
             private TxItem pollNextWritableItemLocked() {
-                TxItem ctrl = ctrlQueue.poll();
-                if (ctrl != null) return ctrl;
+                TxItem h2Ctrl = h2CtrlQueue.poll();
+                if (h2Ctrl != null) return h2Ctrl;
                 synchronized (txWakeLock) {
+                    TxItem ctrlPeek = ctrlQueue.peek();
+                    if (ctrlPeek != null) {
+                        if (peerConnSendWindow >= ctrlPeek.dataPayloadLen
+                                && peerStreamSendWindow >= ctrlPeek.dataPayloadLen) {
+                            TxItem takenCtrl = ctrlQueue.poll();
+                            if (takenCtrl != null) {
+                                ctrlQueueSize.decrementAndGet();
+                                if (takenCtrl.dataPayloadLen > 0) {
+                                    peerConnSendWindow -= takenCtrl.dataPayloadLen;
+                                    peerStreamSendWindow -= takenCtrl.dataPayloadLen;
+                                }
+                                return takenCtrl;
+                            }
+                        } else {
+                            // Wait for H2 window rather than starving high-priority SYN/ACK behind bulk data.
+                            return null;
+                        }
+                    }
                     TxItem peek = txQueue.peek();
                     if (peek == null) return null;
                     if (peerConnSendWindow < peek.dataPayloadLen
@@ -2797,14 +3080,35 @@ private static volatile String udpRelay;
             }
 
             private void appendCapsuleBytes(byte[] chunk) {
-                if (capsuleBuf.length == 0) {
-                    capsuleBuf = chunk;
-                } else {
-                    byte[] merged = new byte[capsuleBuf.length + chunk.length];
-                    System.arraycopy(capsuleBuf, 0, merged, 0, capsuleBuf.length);
-                    System.arraycopy(chunk, 0, merged, capsuleBuf.length, chunk.length);
-                    capsuleBuf = merged;
+                if (chunk == null || chunk.length == 0) return;
+                int len = chunk.length;
+                int unread = capsuleWriteOff - capsuleReadOff;
+                if (unread == 0) {
+                    capsuleReadOff = 0;
+                    capsuleWriteOff = 0;
                 }
+                if (capsuleBuf.length - capsuleWriteOff < len) {
+                    if (unread + len <= capsuleBuf.length) {
+                        if (unread > 0 && capsuleReadOff > 0) {
+                            System.arraycopy(capsuleBuf, capsuleReadOff, capsuleBuf, 0, unread);
+                            capsuleCompactions++;
+                        }
+                        capsuleReadOff = 0;
+                        capsuleWriteOff = unread;
+                    } else {
+                        int newCap = Math.max(capsuleBuf.length * 2, unread + len);
+                        byte[] grown = new byte[newCap];
+                        if (unread > 0) {
+                            System.arraycopy(capsuleBuf, capsuleReadOff, grown, 0, unread);
+                        }
+                        capsuleBuf = grown;
+                        capsuleReadOff = 0;
+                        capsuleWriteOff = unread;
+                        capsuleCompactions++;
+                    }
+                }
+                System.arraycopy(chunk, 0, capsuleBuf, capsuleWriteOff, len);
+                capsuleWriteOff += len;
             }
 
             private void dispatchPacket(byte[] pkt) {
@@ -2817,76 +3121,106 @@ private static volatile String udpRelay;
             }
 
             private void drainCapsules() {
-                while (capsuleBuf.length >= 2) {
+                while ((capsuleWriteOff - capsuleReadOff) >= 2) {
                     byte[] buf = capsuleBuf;
+                    int r = capsuleReadOff;
+                    int w = capsuleWriteOff;
+                    int avail = w - r;
                     // CG39 RC2: ALWAYS parse RFC 9297/9484 capsule type 0x00 (DATAGRAM) FIRST,
                     // BEFORE any bare-IPv4 heuristic, so 2-byte QUIC varints (0x40..0x7f) are
                     // NEVER misparsed as bare IPv4 headers!
-                    if (buf[0] == 0x00) {
-                        long[] typeV = readQuicVarint(buf, 0);
-                        if (typeV == null || typeV[0] != 0L) return;
+                    if (buf[r] == 0x00) {
+                        long[] typeV = readQuicVarint(buf, r, w);
+                        if (typeV == null || typeV[0] != 0L) break;
                         int typeLen = (int) typeV[1];
-                        long[] lenV = readQuicVarint(buf, typeLen);
-                        if (lenV == null) return;
+                        long[] lenV = readQuicVarint(buf, r + typeLen, w);
+                        if (lenV == null) break;
                         int lenLen = (int) lenV[1];
                         int hdrLen = typeLen + lenLen;
                         long capLenL = lenV[0];
                         if (capLenL < 0 || capLenL > 65_535L) {
-                            capsuleBuf = new byte[0];
+                            capsuleReadOff = 0;
+                            capsuleWriteOff = 0;
                             return;
                         }
                         int total = hdrLen + (int) capLenL;
-                        if (buf.length < total) return;
+                        if (avail < total) break;
                         seenFramedCapsule = true;
-                        byte[] pkt = Arrays.copyOfRange(buf, hdrLen, total);
-                        capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
+                        byte[] pkt = Arrays.copyOfRange(buf, r + hdrLen, r + total);
+                        capsuleReadOff = r + total;
+                        if (capsuleReadOff == capsuleWriteOff) {
+                            capsuleReadOff = 0;
+                            capsuleWriteOff = 0;
+                        }
                         dispatchPacket(pkt);
                         continue;
                     }
                     // Parse non-zero QUIC varint capsules (including 2-byte 0x40..0x7f types) cleanly,
                     // only treating input as bare IPv4 if no framed capsule was ever seen AND the header
                     // passes strict IPv4 IHL + protocol + header-checksum validation.
-                    if (!seenFramedCapsule && looksLikeBareIpv4Packet(buf)) {
-                        int total = ((buf[2] & 0xff) << 8) | (buf[3] & 0xff);
-                        if (buf.length < total) return;
-                        byte[] pkt = Arrays.copyOf(buf, total);
-                        capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
+                    if (!seenFramedCapsule && looksLikeBareIpv4Packet(buf, r, avail)) {
+                        int total = ((buf[r + 2] & 0xff) << 8) | (buf[r + 3] & 0xff);
+                        if (avail < total) break;
+                        byte[] pkt = Arrays.copyOfRange(buf, r, r + total);
+                        capsuleReadOff = r + total;
+                        if (capsuleReadOff == capsuleWriteOff) {
+                            capsuleReadOff = 0;
+                            capsuleWriteOff = 0;
+                        }
                         dispatchPacket(pkt);
                         continue;
                     }
-                    long[] typeV = readQuicVarint(buf, 0);
-                    if (typeV == null) return;
+                    long[] typeV = readQuicVarint(buf, r, w);
+                    if (typeV == null) break;
                     int typeLen = (int) typeV[1];
-                    long[] lenV = readQuicVarint(buf, typeLen);
-                    if (lenV == null) return;
+                    long[] lenV = readQuicVarint(buf, r + typeLen, w);
+                    if (lenV == null) break;
                     int lenLen = (int) lenV[1];
                     int hdrLen = typeLen + lenLen;
                     long capLenL = lenV[0];
                     if (capLenL < 0 || capLenL > 65_535L) {
-                        capsuleBuf = new byte[0];
+                        capsuleReadOff = 0;
+                        capsuleWriteOff = 0;
                         return;
                     }
                     int total = hdrLen + (int) capLenL;
-                    if (buf.length < total) return;
+                    if (avail < total) break;
                     seenFramedCapsule = true;
-                    byte[] pkt = (typeV[0] == 0L) ? Arrays.copyOfRange(buf, hdrLen, total) : null;
-                    capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
+                    byte[] pkt = (typeV[0] == 0L) ? Arrays.copyOfRange(buf, r + hdrLen, r + total) : null;
+                    capsuleReadOff = r + total;
+                    if (capsuleReadOff == capsuleWriteOff) {
+                        capsuleReadOff = 0;
+                        capsuleWriteOff = 0;
+                    }
                     if (pkt != null) {
                         dispatchPacket(pkt);
                     }
                 }
+                if (capsuleReadOff == capsuleWriteOff) {
+                    capsuleReadOff = 0;
+                    capsuleWriteOff = 0;
+                    if (capsuleBuf.length > 131_072) {
+                        capsuleBuf = new byte[32_768];
+                    }
+                } else if (capsuleReadOff > 0 && capsuleReadOff >= (capsuleBuf.length >>> 1)) {
+                    int rem = capsuleWriteOff - capsuleReadOff;
+                    System.arraycopy(capsuleBuf, capsuleReadOff, capsuleBuf, 0, rem);
+                    capsuleReadOff = 0;
+                    capsuleWriteOff = rem;
+                    capsuleCompactions++;
+                }
             }
 
-            private static boolean looksLikeBareIpv4Packet(byte[] buf) {
-                if (buf == null || buf.length < 20) return false;
-                if (((buf[0] >>> 4) & 0xf) != 4) return false;
-                int ihl = (buf[0] & 0x0f) * 4;
-                if (ihl < 20 || ihl > 60 || buf.length < ihl) return false;
-                int total = ((buf[2] & 0xff) << 8) | (buf[3] & 0xff);
+            private static boolean looksLikeBareIpv4Packet(byte[] buf, int off, int len) {
+                if (buf == null || len < 20) return false;
+                if (((buf[off] >>> 4) & 0xf) != 4) return false;
+                int ihl = (buf[off] & 0x0f) * 4;
+                if (ihl < 20 || ihl > 60 || len < ihl) return false;
+                int total = ((buf[off + 2] & 0xff) << 8) | (buf[off + 3] & 0xff);
                 if (total < ihl) return false;
-                int proto = buf[9] & 0xff;
+                int proto = buf[off + 9] & 0xff;
                 if (proto != 6 && proto != 17 && proto != 1) return false;
-                return ipChecksum(buf, 0, ihl) == 0;
+                return ipChecksum(buf, off, ihl) == 0;
             }
 
             void close() {
@@ -2923,6 +3257,7 @@ private static volatile String udpRelay;
             final long seq;
             final byte[] payload;
             final int flags;
+            final long firstSentMs;
             long lastSentMs;
             int retries;
 
@@ -2930,6 +3265,7 @@ private static volatile String udpRelay;
                 this.seq = seq;
                 this.payload = payload;
                 this.flags = flags;
+                this.firstSentMs = sentMs;
                 this.lastSentMs = sentMs;
             }
 
@@ -2952,7 +3288,9 @@ private static volatile String udpRelay;
         }
 
         static final class MasqueTcpFlow {
-            private static final int RX_WINDOW_LOW_WATER_FREE = RX_BUF_CAPACITY / 4;
+            // CG40: Trigger prompt window-update ACKs whenever rxRing accumulated >=192KB backlog
+            // and consumer drains >=64KB (works cleanly with 512KB RX ring and zero spurious ACKs when empty).
+            private static final int RX_WINDOW_LOW_WATER_FREE = RX_BUF_CAPACITY - 196_608;
             private static final int RX_WINDOW_UPDATE_DELTA = 65_536;
 
             final LocalMasqueH2Bridge owner;
@@ -2965,6 +3303,8 @@ private static volatile String udpRelay;
 
             private final Object lock = new Object();
             private long synSeq;
+            private long synSentAtMs;
+            private int synRetries;
             private long sndNxt;
             private long sndUna;
             private long rcvNxt;
@@ -2974,13 +3314,22 @@ private static volatile String udpRelay;
             private int peerWndScale = 1;
             private long peerAdvWnd = 65535;
             private int dupAckCount;
+            private boolean inFastRecovery;
+            private long recoverSeq;
+            // CG40: RFC 6298 Jacobson/Karels adaptive RTO state
+            private double srttMs = -1.0;
+            private double rttvarMs = 0.0;
+            private long rtoMs = INITIAL_RTO_MS;
+            // CG40: Delayed/coalesced ACK state (1 ACK per 4 in-order segments or <=25ms flush)
+            private int pendingAckSegs;
+            private long pendingAckSinceMs;
             private boolean synAcked;
             private boolean rxEof;
             private boolean closed;
             private boolean finSent;
             private boolean hasFinSeq;
             private long finSeq;
-            // CG39 RC2: Zero-churn fixed ring buffer (replaces O(N^2) ByteArrayOutputStream.toByteArray())
+            // CG39/CG40: Zero-churn 512KB fixed ring buffer
             private final byte[] rxRing = new byte[RX_BUF_CAPACITY];
             private int rxHead = 0;
             private int rxTail = 0;
@@ -3026,8 +3375,44 @@ private static volatile String udpRelay;
                 synchronized (lock) { return synSeq; }
             }
 
+            long rtoMsForTest() {
+                synchronized (lock) { return rtoMs; }
+            }
+
+            double srttMsForTest() {
+                synchronized (lock) { return srttMs; }
+            }
+
+            int pendingAckSegsForTest() {
+                synchronized (lock) { return pendingAckSegs; }
+            }
+
+            boolean inFastRecoveryForTest() {
+                synchronized (lock) { return inFastRecovery; }
+            }
+
+            void recordRttSampleForTest(long sampleMs) {
+                synchronized (lock) { updateRttSampleLocked(sampleMs); }
+            }
+
+            private void updateRttSampleLocked(long sampleMs) {
+                long clamped = Math.max(1L, Math.min(10_000L, sampleMs));
+                if (srttMs < 0.0) {
+                    srttMs = clamped;
+                    rttvarMs = clamped / 2.0;
+                } else {
+                    double err = Math.abs(srttMs - clamped);
+                    rttvarMs = 0.75 * rttvarMs + 0.25 * err;
+                    srttMs = 0.875 * srttMs + 0.125 * clamped;
+                }
+                long computed = Math.round(srttMs + Math.max(25.0, 4.0 * rttvarMs));
+                rtoMs = Math.max(MIN_RTO_MS, Math.min(MAX_RTO_MS, computed));
+            }
+
             void emitSynForTest() throws IOException {
                 synchronized (lock) {
+                    synRetries = 0;
+                    synSentAtMs = nowMs();
                     emitSegmentLocked(synSeq, null, 0x02, true);
                     sndNxt = (synSeq + 1L) & 0xffffffffL;
                 }
@@ -3068,11 +3453,12 @@ private static volatile String udpRelay;
 
             boolean handshake(long timeoutMs) throws IOException {
                 synchronized (lock) {
+                    synRetries = 0;
+                    synSentAtMs = nowMs();
                     emitSegmentLocked(synSeq, null, 0x02, true);
                     sndNxt = (synSeq + 1L) & 0xffffffffL;
                 }
                 long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-                int synRetries = 0;
                 synchronized (lock) {
                     while (!synAcked && !rxEof && !closed) {
                         long remMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
@@ -3126,7 +3512,7 @@ private static volatile String udpRelay;
                     synchronized (lock) {
                         while (!closed && !rxEof) {
                             long inFlight = (sndNxt - sndUna) & 0xffffffffL;
-                            long limit = Math.max(MAX_TCP_SEG_PAYLOAD * 4L, Math.min(peerAdvWnd, 131_072L));
+                            long limit = Math.max(MAX_TCP_SEG_PAYLOAD * 4L, Math.min(peerAdvWnd, MAX_TX_WINDOW_BYTES));
                             if (inFlight < limit) break;
                             try {
                                 lock.wait(100L);
@@ -3185,11 +3571,22 @@ private static volatile String udpRelay;
 
             void checkRetransmit(long now) {
                 synchronized (lock) {
-                    if (closed || !synAcked || txUnacked.isEmpty()) return;
+                    if (closed || !synAcked) return;
+                    // CG40: Flush coalesced delayed ACK within <= 25ms when inbound stream pauses.
+                    if (pendingAckSegs > 0 && pendingAckSinceMs > 0L
+                            && now >= pendingAckSinceMs
+                            && (now - pendingAckSinceMs) >= DELAYED_ACK_TIMEOUT_MS) {
+                        pendingAckSegs = 0;
+                        pendingAckSinceMs = 0L;
+                        try {
+                            emitSegmentLocked(sndNxt, null, 0x10, false);
+                        } catch (Throwable ignored) {}
+                    }
+                    if (txUnacked.isEmpty()) return;
                     TxSeg head = txUnacked.peekFirst();
                     if (head == null) return;
-                    long rto = Math.min(4_000L, 600L << Math.min(3, head.retries));
-                    if (now - head.lastSentMs < rto) return;
+                    long segRto = Math.min(MAX_RTO_MS, rtoMs << Math.min(3, head.retries));
+                    if (now - head.lastSentMs < segRto) return;
                     if (head.retries >= 5) {
                         closed = true;
                         rxEof = true;
@@ -3199,6 +3596,7 @@ private static volatile String udpRelay;
                     }
                     head.retries++;
                     head.lastSentMs = now;
+                    inFastRecovery = false;
                     try {
                         emitSegmentLocked(head.seq, head.payload, head.flags, false);
                     } catch (Throwable ignored) {
@@ -3237,6 +3635,10 @@ private static volatile String udpRelay;
 
                     if ((flags & 0x02) != 0 && (flags & 0x10) != 0) { // SYN+ACK
                         if (!synAcked) {
+                            long now = nowMs();
+                            if (synRetries == 0 && synSentAtMs > 0L && now >= synSentAtMs) {
+                                updateRttSampleLocked(now - synSentAtMs);
+                            }
                             rcvNxt = (seq + 1L) & 0xffffffffL;
                             sndUna = ack;
                             synAcked = true;
@@ -3256,21 +3658,44 @@ private static volatile String udpRelay;
                         peerAdvWnd = (long) rawWnd * peerWndScale;
                         int adv = (int) (ack - sndUna);
                         if (adv > 0) {
+                            long now = nowMs();
                             sndUna = ack;
-                            dupAckCount = 0;
                             while (!txUnacked.isEmpty()) {
                                 TxSeg s = txUnacked.peekFirst();
                                 if ((int) (ack - s.endSeq()) >= 0) {
                                     txUnacked.removeFirst();
+                                    if (s.retries == 0 && now >= s.firstSentMs) {
+                                        updateRttSampleLocked(now - s.firstSentMs);
+                                    }
                                 } else {
                                     break;
                                 }
+                            }
+                            if (inFastRecovery) {
+                                if ((int) (ack - recoverSeq) >= 0 || txUnacked.isEmpty()) {
+                                    inFastRecovery = false;
+                                    dupAckCount = 0;
+                                } else {
+                                    // CG40: NewReno partial-ACK recovery -> immediately retransmit next lost segment
+                                    dupAckCount = 0;
+                                    TxSeg nextLost = txUnacked.peekFirst();
+                                    if (nextLost != null) {
+                                        nextLost.retries++;
+                                        nextLost.lastSentMs = now;
+                                        try { emitSegmentLocked(nextLost.seq, nextLost.payload, nextLost.flags, false); } catch (Throwable ignored) {}
+                                    }
+                                }
+                            } else {
+                                dupAckCount = 0;
                             }
                             lock.notifyAll();
                         } else if (adv == 0 && payloadLen == 0 && !txUnacked.isEmpty()) {
                             if (++dupAckCount == 3) {
                                 TxSeg head = txUnacked.peekFirst();
                                 if (head != null) {
+                                    inFastRecovery = true;
+                                    recoverSeq = sndNxt;
+                                    head.retries++;
                                     head.lastSentMs = nowMs();
                                     try { emitSegmentLocked(head.seq, head.payload, head.flags, false); } catch (Throwable ignored) {}
                                 }
@@ -3280,11 +3705,30 @@ private static volatile String udpRelay;
 
                     boolean fin = (flags & 0x01) != 0;
                     if (payloadLen > 0 || fin) {
+                        long prevRcvNxt = rcvNxt;
                         byte[] data = payloadLen > 0
                                 ? Arrays.copyOfRange(ip, tcpOff + doff, tcpOff + doff + payloadLen)
                                 : new byte[0];
                         boolean delivered = pushRxDataLocked(seq, data, fin);
-                        try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
+                        boolean immediateAck = fin
+                                || (seq != prevRcvNxt)
+                                || !rxPending.isEmpty()
+                                || (payloadLen > 0 && rcvNxt == prevRcvNxt);
+                        if (immediateAck) {
+                            pendingAckSegs = 0;
+                            pendingAckSinceMs = 0L;
+                            try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
+                        } else {
+                            if (pendingAckSegs == 0) {
+                                pendingAckSinceMs = nowMs();
+                            }
+                            pendingAckSegs++;
+                            if (pendingAckSegs >= DELAYED_ACK_SEG_THRESHOLD) {
+                                pendingAckSegs = 0;
+                                pendingAckSinceMs = 0L;
+                                try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
+                            }
+                        }
                         if (delivered || rxEof) {
                             lock.notifyAll();
                         }
@@ -3323,7 +3767,7 @@ private static volatile String udpRelay;
                         for (RxPart p : rxPending) {
                             if (p.seq == seq && p.data.length >= data.length) { dup = true; break; }
                         }
-                        if (!dup && rxPending.size() < 128 && rxPendingBytes + data.length <= 524_288) {
+                        if (!dup && rxPending.size() < 256 && rxPendingBytes + data.length <= RX_BUF_CAPACITY) {
                             rxPending.add(new RxPart(seq, data));
                             rxPendingBytes += data.length;
                         }
@@ -3461,11 +3905,17 @@ private static volatile String udpRelay;
                 pkt[t + 16] = (byte) (tcpSum >>> 8);
                 pkt[t + 17] = (byte) tcpSum;
 
+                if (!synPkt) {
+                    // Piggybacking latest rcvNxt ACK number satisfies any pending delayed ACK.
+                    pendingAckSegs = 0;
+                    pendingAckSinceMs = 0L;
+                }
                 java.util.function.Consumer<byte[]> sink = testTxSink;
                 if (sink != null) {
                     sink.accept(pkt);
                 } else if (carrier != null) {
-                    carrier.sendIpPacket(pkt);
+                    boolean highPriority = synPkt || payLen == 0 || ((flags & (0x02 | 0x01 | 0x04)) != 0);
+                    carrier.sendIpPacket(pkt, highPriority);
                 }
             }
         }
@@ -3591,11 +4041,11 @@ private static volatile String udpRelay;
             }
         }
 
-        private static long[] readQuicVarint(byte[] b, int off) {
-            if (off >= b.length) return null;
+        private static long[] readQuicVarint(byte[] b, int off, int end) {
+            if (off >= end) return null;
             int prefix = (b[off] & 0xff) >>> 6;
             int size = 1 << prefix;
-            if (off + size > b.length) return null;
+            if (off + size > end) return null;
             long v = b[off] & 0x3f;
             for (int i = 1; i < size; i++) {
                 v = (v << 8) | (b[off + i] & 0xffL);
@@ -3776,6 +4226,83 @@ private static volatile String udpRelay;
 
     private static String formatIpv4(byte[] ip) {
         return (ip[0] & 0xff) + "." + (ip[1] & 0xff) + "." + (ip[2] & 0xff) + "." + (ip[3] & 0xff);
+    }
+
+    /**
+     * CG40: Extracts the assigned TUN IPv4 strictly from {@code "interface" -> "addresses" -> "v4"}
+     * so {@code endpoint.v4} (e.g. {@code "162.159.198.2:0"}) is NEVER mistaken for the client TUN IP.
+     */
+    static String extractInterfaceIpv4(String json) {
+        if (json == null || json.isEmpty()) return null;
+        String ifaceObj = extractJsonObject(json, "interface");
+        if (ifaceObj != null) {
+            String addrsObj = extractJsonObject(ifaceObj, "addresses");
+            if (addrsObj != null) {
+                String v4 = extractJsonString(addrsObj, "v4");
+                if (v4 != null && parseIpv4Bytes(v4) != null) {
+                    return v4.trim();
+                }
+            }
+            String directV4 = extractJsonString(ifaceObj, "v4");
+            if (directV4 != null && parseIpv4Bytes(directV4) != null) {
+                return directV4.trim();
+            }
+        }
+        String addrsTop = extractJsonObject(json, "addresses");
+        if (addrsTop != null) {
+            String v4 = extractJsonString(addrsTop, "v4");
+            if (v4 != null && parseIpv4Bytes(v4) != null) {
+                return v4.trim();
+            }
+        }
+        return null;
+    }
+
+    static String extractJsonObject(String json, String key) {
+        if (json == null || key == null) return null;
+        String needle = "\"" + key + "\"";
+        int from = 0;
+        while (true) {
+            int idx = json.indexOf(needle, from);
+            if (idx < 0) return null;
+            int p = idx + needle.length();
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+            if (p < json.length() && json.charAt(p) == ':') {
+                p++;
+                while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+                if (p < json.length() && json.charAt(p) == '{') {
+                    int start = p;
+                    int depth = 0;
+                    boolean inStr = false;
+                    boolean esc = false;
+                    while (p < json.length()) {
+                        char ch = json.charAt(p++);
+                        if (inStr) {
+                            if (esc) {
+                                esc = false;
+                            } else if (ch == '\\') {
+                                esc = true;
+                            } else if (ch == '"') {
+                                inStr = false;
+                            }
+                        } else {
+                            if (ch == '"') {
+                                inStr = true;
+                            } else if (ch == '{') {
+                                depth++;
+                            } else if (ch == '}') {
+                                depth--;
+                                if (depth == 0) {
+                                    return json.substring(start, p);
+                                }
+                            }
+                        }
+                    }
+                    return null;
+                }
+            }
+            from = idx + needle.length();
+        }
     }
 
     static String extractJsonString(String json, String key) {

@@ -487,6 +487,16 @@ public class ColgramDpiBypass {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     static final long L3_AWAIT_REARM_COOLDOWN_MS = 4_000L;
     static final long L3_ZERO_RELAY_AWAIT_MS = 2_500L;
+    static final long L3_MASQUE_FAST_AWAIT_MS = 800L;
+
+    /**
+     * CG40: Caps strict-L3 zero-relay wait budget to crisp fast failover (&lt;= 800ms) instead of
+     * stalling 2.5s per dial, while keeping {@link #notifyL3RelayReady()} wakeup instant (&lt;5ms).
+     */
+    static long effectiveL3RelayAwaitBudgetMs(long requestedMaxMs, boolean masqueBridgeActive) {
+        if (requestedMaxMs <= 0L) return 0L;
+        return Math.min(requestedMaxMs, L3_MASQUE_FAST_AWAIT_MS);
+    }
     static final long L3_ZERO_RELAY_DIRECT_PROBE_INTERVAL_MS = 15_000L;
     static final int L3_ZERO_RELAY_DIRECT_PROBE_TIMEOUT_MS = 900;
     static final long L3_ZERO_RELAY_PACE_FG_MS = 1_500L;
@@ -532,7 +542,9 @@ public class ColgramDpiBypass {
         }
         boolean found = false;
         try {
-            long deadline = safeElapsedRealtime() + maxWaitMs;
+            long effectiveWaitMs = effectiveL3RelayAwaitBudgetMs(
+                    maxWaitMs, ColgramWarpMasqueTunnel.isLocalSocksBridgeActive());
+            long deadline = safeElapsedRealtime() + effectiveWaitMs;
             synchronized (L3_RELAY_READY_LOCK) {
                 long startSeq = lastL3RelayReadySeq;
                 while (lastL3RelayReadySeq == startSeq && !stoppedExplicitly) {
@@ -1160,6 +1172,7 @@ public class ColgramDpiBypass {
     }
 
     static int reapWedgedUpdatingMainDcSessionsAt(long nowMs, long maxSilentRxMs) {
+        if (isOverlayVpnActive()) return 0;
         long thresholdMs = Math.max(4_000L, maxSilentRxMs);
         int reaped = 0;
         for (ActiveSession s : ACTIVE_SESSIONS) {
@@ -1404,6 +1417,15 @@ public class ColgramDpiBypass {
     private static final java.util.concurrent.atomic.AtomicBoolean l3PinDiscoveryInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final Object L3_PIN_MONITOR = new Object();
+    private static final java.util.concurrent.atomic.AtomicBoolean l3MediaPinDiscoveryInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final Object L3_MEDIA_PIN_MONITOR = new Object();
+    static final long L3_PIN_WAIT_CAP_MS = 600L;
+
+    static long l3PinWaitCapMs(boolean isMainDc, boolean hasLocalMasqueRelay) {
+        if (hasLocalMasqueRelay) return 0L;
+        return L3_PIN_WAIT_CAP_MS;
+    }
     private static final long IP_SNI_HINT_TTL_MS = 10 * 60_000L;
     private static final class SniHintEntry {
         final String sni;
@@ -3289,7 +3311,8 @@ public class ColgramDpiBypass {
                             || wsPreferredTransport
                             || isWsPreferredAnyBucket());
             boolean wsEdgeHost = "149.154.167.220".equals(destHost) || isTelegramWebFrontendIp(destHost);
-            boolean wsCapableDest = !proxyHop && isWsCapableForSession(call != null, call != null && call.systemWide, wsEdgeHost)
+            boolean wsCapableDest = !proxyHop && !overlayActive
+                    && isWsCapableForSession(call != null, call != null && call.systemWide, wsEdgeHost)
                     && ColgramTelegramWsBridge.supports(destHost, destPort)
                     && !isNonWssEndpoint(destHost, destPort);
             boolean wsWorked = ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork();
@@ -3334,19 +3357,19 @@ public class ColgramDpiBypass {
                 closeQuietly(client);
                 return;
             }
-            // CG36: Main-DC & Media-DC instant hot-pool fast-path!
-            // Hot Media-DC prewarmed sockets check out in 0ms WITHOUT contending for BULK_MEDIA_DIAL_SLOTS
-            // so opening chats with 20+ photos/videos never triggers 0x04 starvation or infinite spinners.
+            // CG36 + CG40: On non-L3 / open networks (rawFailed == 0 && !wsPreferred && !wsWorked),
+            // race fast Raw MTProto TCP (~128ms) alongside WSS instead of blindly forcing 507-1274ms WSS;
+            // once TSPU drops raw or WSS is preferred/proven, keep 0ms hot-pool WSS primary fast-path!
             boolean preferWssPrimary = !proxyHop && shouldPreferWssPrimaryFastPath(
                     call != null, sysWideCall, wsCapableDest, overlayActive,
-                    strictL3WhitelistDetected, rawReplied);
+                    strictL3WhitelistDetected, rawReplied, rawFailed,
+                    wsPreferredTransport || dcWsPreferred.get(dcBucket) != 0 || wsWorked);
             if (preferWssPrimary) {
                 skipRawForWs = true;
             }
-            // CG38 RC6 + CG39 RC3: On ambiguous media-candidate IPs (e.g. 149.154.167.92) where
-            // tgnet may actually send a Main-DC (+4) Obfuscated2 header, peek the client's 64-byte
-            // header BEFORE dialing kws4 vs kws4-1 — on BOTH direct Layer-1 AND strict-L3 / L3 relay
-            // (so Main-DC +4 never misroutes to media-only kws4-1 under strict-L3!).
+            // CG38 RC6 + CG39 RC3 + CG40: On ambiguous media-candidate IPs (e.g. 149.154.167.92)
+            // peek 64B Obfuscated2 ONLY when WSS is actually selected (never when LocalMasqueH2Bridge
+            // tunnels direct raw MTProto straight to 149.154.167.92:443!).
             boolean strictL3AmbiguousEligible = false;
             if (unifiedTelegram && wsCapableDest && !overlayActive && strictL3WhitelistDetected
                     && ColgramTelegramDcAddresses.isAmbiguousMediaCandidateHost(destHost)) {
@@ -3358,7 +3381,9 @@ public class ColgramDpiBypass {
                         ColgramSessionHygiene.getActiveEgressMode());
                 if (allowL3Peek) {
                     try {
-                        strictL3AmbiguousEligible = ColgramProxyManager.hasReachableRelays();
+                        java.util.List<ColgramProxyChain.Relay> peekRelays = ColgramProxyManager.getReachableRelays();
+                        strictL3AmbiguousEligible = peekRelays != null && !peekRelays.isEmpty()
+                                && shouldPreferWssOverL3Relay(wsCapableDest, peekRelays);
                     } catch (Throwable ignored) {}
                 }
             }
@@ -3720,6 +3745,7 @@ public class ColgramDpiBypass {
                 }
             }
             if ((call == null || unifiedTelegram) && !proxyHop && !coldWsAlreadyTried && !strictL3ShortCircuited
+                    && !overlayActive
                     && targetSocket == null && wsSession == null && wsCapableDest
                     && !(triedL3Race && strictL3ActiveWithRelays && !activeL3RelayLabel.isEmpty())) {
                 android.net.VpnService dialVpn = (call != null) ? call.vpn : null;
@@ -4043,8 +4069,9 @@ public class ColgramDpiBypass {
                 }
                 candidate = connectWithBackoff(destHost, destPort, generation, true, call);
                 if (candidate != null && !rawPreviouslyReplied) {
+                    long graceMs = dcRawFailed.get(dcBucket) == 0 ? 60L : 150L;
                     long wsGraceDeadline = System.nanoTime()
-                            + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(150L);
+                            + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(graceMs);
                     synchronized (gate) {
                         while (!decided[0] && !wsFinished.get() && isSessionListenerAlive(call, generation)) {
                             long waitMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
@@ -4815,11 +4842,12 @@ public class ColgramDpiBypass {
                                       boolean wsPreferred, boolean inheritedGenericWs,
                                       boolean overlayActive, boolean wsWorked,
                                       int rawFailed, int rawReplied, boolean cellularNetwork) {
+        if (overlayActive) return false;
         int minRawFailures = cellularNetwork ? 3 : 1;
         return !isCallTunnel && wsCapableDest && (
                 wsPreferred
                         || inheritedGenericWs
-                        || (!isDc135 && !overlayActive && wsWorked && rawReplied == 0)
+                        || (!isDc135 && wsWorked && rawReplied == 0)
                         || (rawReplied == 0 && rawFailed >= minRawFailures && (wsWorked || cellularNetwork)));
     }
 
@@ -4827,17 +4855,16 @@ public class ColgramDpiBypass {
                                           boolean wsPreferred, boolean wsPreferredOnTransport,
                                           boolean inheritedGenericWs, boolean overlayActive, boolean wsWorked,
                                           int rawFailed, int rawReplied, boolean cellularNetwork) {
+        if (overlayActive) return false;
         return !isCallTunnel && wsCapableDest && (
                 wsPreferred
                         || inheritedGenericWs
-                        || (!overlayActive && (wsPreferredOnTransport || wsWorked) && rawReplied == 0)
-                        || (rawReplied == 0 && rawFailed >= 1 && (!overlayActive || wsWorked || cellularNetwork)));
+                        || ((wsPreferredOnTransport || wsWorked) && rawReplied == 0)
+                        || (rawReplied == 0 && rawFailed >= 1));
     }
 
     /**
-     * CG36: Instant 0-wait spoofed-SNI TLS 1.3 WSS primary fast-path for BOTH Main-DC and Media-DC
-     * whenever raw MTProto TCP has never produced a reply on the current network (eliminates 1.5s+
-     * Russian TSPU SYN-blackhole stalls on .50/.51/.91/.92:443 for messages, photos, and videos).
+     * CG36: Instant 0-wait spoofed-SNI TLS 1.3 WSS primary fast-path predicate (6-arg legacy form).
      */
     static boolean shouldPreferWssPrimaryFastPath(boolean isCallTunnel, boolean systemWide,
                                                   boolean wsCapableDest, boolean overlayActive,
@@ -4847,6 +4874,22 @@ public class ColgramDpiBypass {
                 && !overlayActive
                 && !strictL3WithRelays
                 && rawReplied == 0;
+    }
+
+    /**
+     * CG40: On non-L3 / open networks ({@code rawFailed == 0 && !wsPreferredOrWorked}), return
+     * {@code false} so {@code handleClient} races fast Raw MTProto TCP (~128ms) alongside WSS
+     * instead of blindly forcing 507-1274ms WSS whenever {@code rawReplied == 0}.
+     */
+    static boolean shouldPreferWssPrimaryFastPath(boolean isCallTunnel, boolean systemWide,
+                                                  boolean wsCapableDest, boolean overlayActive,
+                                                  boolean strictL3WithRelays, int rawReplied,
+                                                  int rawFailed, boolean wsPreferredOrWorked) {
+        if (!shouldPreferWssPrimaryFastPath(
+                isCallTunnel, systemWide, wsCapableDest, overlayActive, strictL3WithRelays, rawReplied)) {
+            return false;
+        }
+        return rawFailed > 0 || wsPreferredOrWorked;
     }
 
     public static boolean isOverlayVpnActive() {
@@ -5300,8 +5343,17 @@ public class ColgramDpiBypass {
     }
 
     private static ColgramProxyChain.Relay findPinnedRelayIn(java.util.List<ColgramProxyChain.Relay> relays) {
+        if (relays == null || relays.isEmpty()) return null;
+        // CG40: Lock-free instant winner lookup for our active local MASQUE H2 bridge so Main-DC
+        // and Media-DC dials NEVER wait on L3_PIN_MONITOR!
+        for (ColgramProxyChain.Relay r : relays) {
+            if (isLocalMasqueBridgeRelay(r) && !isL3RelayPenalized(r.host, r.port)) {
+                pinnedTelegramL3Relay = r;
+                return r;
+            }
+        }
         ColgramProxyChain.Relay pinned = pinnedTelegramL3Relay;
-        if (pinned == null || relays == null || relays.isEmpty()) return null;
+        if (pinned == null) return null;
         if (pinned.dead || isL3RelayPenalized(pinned.host, pinned.port)) {
             pinnedTelegramL3Relay = null;
             return null;
@@ -5333,24 +5385,31 @@ public class ColgramDpiBypass {
         final int perRelayTimeout = Math.max(800,
                 Math.min(timeoutMs > 0 ? timeoutMs : maxPerRelay, maxPerRelay));
 
-        // Pin all concurrent Telegram MTProto sockets to ONE sticky L3 relay exit IP via single-flight
-        // discovery so concurrent dials never scatter one auth_key across multiple public exit IPs.
+        // CG40: Separate Main-DC vs Media-DC pin discovery monitors + 600ms cap + lock-free MASQUE
+        // lookup so Main-DC (+2/+4) NEVER waits 2.8s behind Media-DC (-2/-4)!
+        final boolean mediaDcTarget = telegramTarget
+                && ColgramTelegramDcAddresses.signedDcIdFor(targetHost) < 0
+                && !ColgramTelegramDcAddresses.isAmbiguousMediaCandidateHost(targetHost);
+        final java.util.concurrent.atomic.AtomicBoolean pinInFlight =
+                mediaDcTarget ? l3MediaPinDiscoveryInFlight : l3PinDiscoveryInFlight;
+        final Object pinMonitor = mediaDcTarget ? L3_MEDIA_PIN_MONITOR : L3_PIN_MONITOR;
         boolean claimedPinDiscovery = false;
         String failedPinnedKey = null;
         try {
             if (telegramTarget) {
                 ColgramProxyChain.Relay pinned = findPinnedRelayIn(relays);
-                if (pinned == null && relays != null && relays.size() > 1) {
-                    if (l3PinDiscoveryInFlight.compareAndSet(false, true)) {
+                long pinWaitCapMs = l3PinWaitCapMs(!mediaDcTarget, hasActiveLocalMasqueBridgeRelay(relays));
+                if (pinned == null && pinWaitCapMs > 0L && relays != null && relays.size() > 1) {
+                    if (pinInFlight.compareAndSet(false, true)) {
                         claimedPinDiscovery = true;
                     } else {
-                        long waitDeadline = safeElapsedRealtime() + Math.min(2_800L, perRelayTimeout);
-                        synchronized (L3_PIN_MONITOR) {
-                            while (l3PinDiscoveryInFlight.get() && findPinnedRelayIn(relays) == null) {
+                        long waitDeadline = safeElapsedRealtime() + Math.min(pinWaitCapMs, perRelayTimeout);
+                        synchronized (pinMonitor) {
+                            while (pinInFlight.get() && findPinnedRelayIn(relays) == null) {
                                 long rem = waitDeadline - safeElapsedRealtime();
                                 if (rem <= 0L) break;
                                 try {
-                                    L3_PIN_MONITOR.wait(Math.min(rem, 150L));
+                                    pinMonitor.wait(Math.min(rem, 100L));
                                 } catch (InterruptedException ie) {
                                     Thread.currentThread().interrupt();
                                     break;
@@ -5358,7 +5417,7 @@ public class ColgramDpiBypass {
                             }
                         }
                         pinned = findPinnedRelayIn(relays);
-                        if (pinned == null && l3PinDiscoveryInFlight.compareAndSet(false, true)) {
+                        if (pinned == null && pinInFlight.compareAndSet(false, true)) {
                             claimedPinDiscovery = true;
                         }
                     }
@@ -5489,9 +5548,9 @@ public class ColgramDpiBypass {
             return result;
         } finally {
             if (claimedPinDiscovery) {
-                l3PinDiscoveryInFlight.set(false);
-                synchronized (L3_PIN_MONITOR) {
-                    L3_PIN_MONITOR.notifyAll();
+                pinInFlight.set(false);
+                synchronized (pinMonitor) {
+                    pinMonitor.notifyAll();
                 }
             }
         }
@@ -5547,6 +5606,14 @@ public class ColgramDpiBypass {
     private static Socket dialThroughSingleRelay(ColgramProxyChain.Relay relay, String targetHost,
                                                  int targetPort, int perRelayTimeoutMs,
                                                  ColgramDohResolver.SocketProtector protector) {
+        if (relay != null && relay.socks && isLocalMasqueBridgeRelay(relay)) {
+            Socket preconnected = ColgramTelegramWsBridge.takeMasqueDirectMtprotoPrewarmed(
+                    targetHost, targetPort, relay.port);
+            if (preconnected != null) {
+                tuneSocketBuffers(preconnected);
+                return preconnected;
+            }
+        }
         Socket sock = null;
         try {
             android.net.VpnService sysVpn = activeSystemDpiVpn;
@@ -5681,6 +5748,34 @@ public class ColgramDpiBypass {
         return null;
     }
 
+    static boolean isLocalMasqueBridgeRelay(ColgramProxyChain.Relay relay) {
+        if (relay == null || relay.dead || !isLoopbackHost(relay.host) || relay.port <= 0) {
+            return false;
+        }
+        int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
+        if (masquePort > 0) {
+            return relay.port == masquePort;
+        }
+        return ColgramWarpMasqueTunnel.isLocalSocksBridgeActive();
+    }
+
+    static boolean hasActiveLocalMasqueBridgeRelay(java.util.List<ColgramProxyChain.Relay> relays) {
+        int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
+        boolean bridgeActive = masquePort > 0 || ColgramWarpMasqueTunnel.isLocalSocksBridgeActive();
+        if (relays != null && !relays.isEmpty()) {
+            boolean sawAnyLive = false;
+            for (ColgramProxyChain.Relay r : relays) {
+                if (r == null || r.dead || r.host == null || r.port <= 0) continue;
+                sawAnyLive = true;
+                if (isLocalMasqueBridgeRelay(r)) {
+                    return true;
+                }
+            }
+            if (sawAnyLive) return false;
+        }
+        return bridgeActive;
+    }
+
     static boolean hasLocalLoopbackRelay(java.util.List<ColgramProxyChain.Relay> relays) {
         if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) return true;
         if (relays != null) {
@@ -5694,7 +5789,13 @@ public class ColgramDpiBypass {
     static boolean shouldPreferWssOverL3Relay(boolean wsCapableDest,
                                               java.util.List<ColgramProxyChain.Relay> relays) {
         if (!wsCapableDest) return false;
-        return l3RawMtprotoSilentStreak.get() > 0 || hasLocalLoopbackRelay(relays);
+        // CG40: LocalMasqueH2Bridge (127.0.0.1:<masquePort>) is ALREADY TLS 1.3 encrypted end-to-end
+        // to Cloudflare. Tunnel raw MTProto TCP (149.154.167.51/.91/.92:443) directly through MASQUE
+        // instead of double-wrapping TLS 1.3 + HTTP 101 WS + Obfuscated2 via 149.154.167.220!
+        if (hasActiveLocalMasqueBridgeRelay(relays)) {
+            return false;
+        }
+        return l3RawMtprotoSilentStreak.get() > 0;
     }
 
     private static ColgramTelegramWsBridge.WsSession dialSingleWssOverRelay(
@@ -5786,21 +5887,25 @@ public class ColgramDpiBypass {
         final ColgramDohResolver.SocketProtector finalProtector = resolveRelayProtector(protector);
         final int perRelayTimeout = l3RelayTimeoutMs();
 
+        final java.util.concurrent.atomic.AtomicBoolean pinInFlight =
+                media ? l3MediaPinDiscoveryInFlight : l3PinDiscoveryInFlight;
+        final Object pinMonitor = media ? L3_MEDIA_PIN_MONITOR : L3_PIN_MONITOR;
         boolean claimedPinDiscovery = false;
         String failedPinnedKey = null;
         try {
             ColgramProxyChain.Relay pinned = findPinnedRelayIn(relays);
-            if (pinned == null && relays != null && relays.size() > 1) {
-                if (l3PinDiscoveryInFlight.compareAndSet(false, true)) {
+            long pinWaitCapMs = l3PinWaitCapMs(!media, hasActiveLocalMasqueBridgeRelay(relays));
+            if (pinned == null && pinWaitCapMs > 0L && relays != null && relays.size() > 1) {
+                if (pinInFlight.compareAndSet(false, true)) {
                     claimedPinDiscovery = true;
                 } else {
-                    long waitDeadline = safeElapsedRealtime() + Math.min(2_800L, perRelayTimeout);
-                    synchronized (L3_PIN_MONITOR) {
-                        while (l3PinDiscoveryInFlight.get() && findPinnedRelayIn(relays) == null) {
+                    long waitDeadline = safeElapsedRealtime() + Math.min(pinWaitCapMs, perRelayTimeout);
+                    synchronized (pinMonitor) {
+                        while (pinInFlight.get() && findPinnedRelayIn(relays) == null) {
                             long rem = waitDeadline - safeElapsedRealtime();
                             if (rem <= 0L) break;
                             try {
-                                L3_PIN_MONITOR.wait(Math.min(rem, 150L));
+                                pinMonitor.wait(Math.min(rem, 100L));
                             } catch (InterruptedException ie) {
                                 Thread.currentThread().interrupt();
                                 break;
@@ -5808,7 +5913,7 @@ public class ColgramDpiBypass {
                         }
                     }
                     pinned = findPinnedRelayIn(relays);
-                    if (pinned == null && l3PinDiscoveryInFlight.compareAndSet(false, true)) {
+                    if (pinned == null && pinInFlight.compareAndSet(false, true)) {
                         claimedPinDiscovery = true;
                     }
                 }
@@ -5910,9 +6015,9 @@ public class ColgramDpiBypass {
             return chosenSess;
         } finally {
             if (claimedPinDiscovery) {
-                l3PinDiscoveryInFlight.set(false);
-                synchronized (L3_PIN_MONITOR) {
-                    L3_PIN_MONITOR.notifyAll();
+                pinInFlight.set(false);
+                synchronized (pinMonitor) {
+                    pinMonitor.notifyAll();
                 }
             }
         }
@@ -9365,6 +9470,11 @@ public class ColgramDpiBypass {
 
         Runnable task = () -> {
             try {
+                if (overlayActive) {
+                    pipeStandardOrWsSession(client, dest, call, generation, telegram, destHost, destPort,
+                            true, new byte[0], false, baseDomainKey(destHost), isMedia, startEpoch, proxyHop);
+                    return;
+                }
                 byte[] firstPayload;
                 try {
                     // Read full TLS ClientHello (including ~1800-2100B Chrome/YouTube/Discord Post-Quantum X25519MLKEM768!)
@@ -9919,7 +10029,7 @@ public class ColgramDpiBypass {
                                                 final boolean proxyHop) {
         tuneSocketBuffers(client);
         tuneSocketBuffers(dest);
-        final boolean wsCapable = !proxyHop
+        final boolean wsCapable = !proxyHop && !overlayActive
                 && isWsCapableForSession(call != null, call != null && call.systemWide, "149.154.167.220".equals(destHost))
                 && telegram && ColgramTelegramWsBridge.supports(destHost, destPort)
                 && !isNonWssEndpoint(destHost, destPort);

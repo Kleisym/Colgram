@@ -228,9 +228,9 @@ public final class ColgramCg35StockTgVpnTest {
         check(!ColgramDpiBypass.shouldUseSoftProtectFallback(voipCall),
                 "App-scoped VoIP call tunnel MUST remain fail-closed when protect() returns false");
 
-        // Masque/WARP package scope: disallow ONLY own package, keep stock TG included
-        check(ColgramMasqueVpnService.shouldDisallowPackage("org.colgram.messenger", "org.colgram.messenger"),
-                "WARP VPN must disallow Colgram own package to avoid routing loop");
+        // CG40 Masque/WARP package scope: do NOT disallow own package (native fds use VpnService.protect) or stock TG
+        check(!ColgramMasqueVpnService.shouldDisallowPackage("org.colgram.messenger", "org.colgram.messenger"),
+                "CG40: WARP VPN must NOT disallow Colgram own package because native fds are protected");
         for (String stockTg : new String[]{
                 "org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.messenger.beta",
                 "org.telegram.plus", "tw.nekomimi.nekogram", "com.radolyn.ayugram"

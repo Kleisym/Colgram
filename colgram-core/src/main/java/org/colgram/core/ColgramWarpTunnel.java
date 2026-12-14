@@ -198,6 +198,7 @@ public final class ColgramWarpTunnel {
         if (ctx != null) {
             final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
             try {
+                ColgramProxyManager.onOverlayTransportChanged(app, ColgramRouteEpoch.snapshot());
                 ColgramProxyManager.ensureLocalBaseRoute(app);
                 ColgramProxyManager.notifyProxySettingsChanged();
             } catch (Throwable ignored) {}
@@ -681,6 +682,7 @@ public final class ColgramWarpTunnel {
         activeProfile = profile;
         up = true;
         connected = false;
+        ColgramProxyManager.onOverlayTransportChanged(ctx, ColgramRouteEpoch.snapshot());
         startEndpointWatchdog(ctx);
         // The address the profile actually carries, not the name it resolved from: a log that says
         // "engage.cloudflareclient.com" while the profile holds 162.159.192.1 is a log that cannot
@@ -695,7 +697,8 @@ public final class ColgramWarpTunnel {
     }
 
     public static void bringDown(Context ctx) {
-        final boolean hadOverlay = up || connected || masqueSession || activeProfile != null;
+        final boolean hadOverlay = up || connected || masqueSession || activeProfile != null
+                || ColgramWarpMasqueTunnel.isUp() || ColgramWarpMasqueTunnel.isStartingOrReconnecting();
         final long bringDownEpoch = ColgramRouteEpoch.snapshot();
         cancelPendingStart();
         up = false;
@@ -742,7 +745,7 @@ public final class ColgramWarpTunnel {
             Log.i(TAG, "WARP tunnel down, and the VPN slot is free again");
         } catch (Throwable ignored) {}
         activeProfile = null;
-        if (hadOverlay && !ColgramConfig.isWarpEnabled() && !ColgramProxyManager.isProxySelectionPending()) {
+        if ((hadOverlay || !ColgramConfig.isWarpEnabled()) && !ColgramProxyManager.isProxySelectionPending()) {
             try {
                 ColgramProxyManager.onOverlayTransportChanged(ctx, bringDownEpoch);
             } catch (Throwable ignored) {}
@@ -981,6 +984,7 @@ public final class ColgramWarpTunnel {
                     if (sessionCarryingTraffic()) {
                         connected = true;
                         Log.i(TAG, "the WARP session is carrying traffic; keeping it");
+                        ColgramProxyManager.onOverlayTransportChanged(ctx, ColgramRouteEpoch.snapshot());
                         ColgramProxyManager.notifyProxySettingsChanged();
                         // Continue monitoring live WireGuard health so a post-connect blackout or
                         // VPN revocation never leaves a zombie "connected" status.

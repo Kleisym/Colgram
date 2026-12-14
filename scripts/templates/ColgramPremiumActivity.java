@@ -535,6 +535,18 @@ public class ColgramPremiumActivity extends BaseFragment {
 
         @Override
         public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
+            holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, null);
+            if (position == heroRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_premium_hub");
+            } else if (position == freePremiumStickersRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_premium_stickers");
+            } else if (position == localTranslatorRow || position == localSttRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_premium_translate");
+            } else if (position == savedTagsToggleRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_premium_tags");
+            } else if (position == downloadSpeedBoostRow) {
+                holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_premium_speed");
+            }
             int type = holder.getItemViewType();
             boolean divider = position + 1 < rowCount
                     && getItemViewType(position + 1) != 2

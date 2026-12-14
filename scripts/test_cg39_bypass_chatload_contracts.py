@@ -116,49 +116,49 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
                 bare = raw.count(b"\n") - crlf
                 self.assertTrue(crlf == 0 or bare == 0, f"Mixed EOL in patched {rel.name}")
 
-            # Verify ChatActivity CG39 RC5 invariants
+            # Verify ChatActivity CG39+CG40 chatload invariants
             ca_text = (tmp_root / rel_ca).read_text(encoding="utf-8").replace("\r\n", "\n")
             self.assertIn("// colgram-cg39-defer-empty-cache-any-state", ca_text)
-            self.assertIn("// colgram-cg39-no-premature-empty-9s-v3", ca_text)
+            self.assertIn("// colgram-cg40-no-premature-empty-9s-v4", ca_text)
             # Empty cache defer block MUST NOT gate on colgramConnState != ConnectionStateConnected
             defer_idx = ca_text.index("// colgram-cg39-defer-empty-cache-any-state")
             defer_window = ca_text[defer_idx : defer_idx + 500]
             self.assertNotIn("colgramConnState", defer_window)
             self.assertIn("colgramDeferEmptyView = true;", defer_window)
 
-            # 9s timer block invariants: budget < 5, reapWedgedUpdatingMainDcSessions(6_000L) +
-            # checkConnection() on Utilities.globalQueue BEFORE colgramScheduleEmptyChatHistoryReload,
-            # and top_message > 0 / ChatObject.isChannel(currentChat) guard!
-            t9_idx = ca_text.index("// colgram-cg39-no-premature-empty-9s-v3")
-            t9_window = ca_text[t9_idx : t9_idx + 3200]
-            self.assertIn("colgramEmptyLoadRetryCount < 5", t9_window)
+            # 9s timer block invariants (CG40): max 2 retries / 25s shimmer cap, overlay & recent-RX
+            # guarded reapWedgedUpdatingMainDcSessions(6_000L) + checkConnection() on Utilities.globalQueue
+            # BEFORE colgramScheduleEmptyChatHistoryReload(true, true).
+            t9_idx = ca_text.index("// colgram-cg40-no-premature-empty-9s-v4")
+            t9_window = ca_text[t9_idx : t9_idx + 3600]
+            self.assertIn("colgramEmptyLoadRetryCount < 2", t9_window)
+            self.assertIn("25_000L", t9_window)
             self.assertIn("dialogs_dict.get(dialog_id)", t9_window)
             self.assertIn("top_message > 0", t9_window)
             self.assertIn("ChatObject.isChannel(currentChat)", t9_window)
             self.assertIn("Utilities.globalQueue.postRunnable(", t9_window)
+            self.assertIn("ColgramDpiBypass.isOverlayVpnActive()", t9_window)
+            self.assertIn("ColgramDpiBypass.hasRecentMainDcRxWithin(6_000L)", t9_window)
             self.assertIn("ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(6_000L)", t9_window)
             self.assertIn("getConnectionsManager().checkConnection()", t9_window)
             self.assertLess(
                 t9_window.index("reapWedgedUpdatingMainDcSessions(6_000L)"),
-                t9_window.index("colgramScheduleEmptyChatHistoryReload(true)"),
+                t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)"),
             )
             self.assertLess(
                 t9_window.index("getConnectionsManager().checkConnection()"),
-                t9_window.index("colgramScheduleEmptyChatHistoryReload(true)"),
+                t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)"),
             )
 
-            # Verify ConnectionsManager.colgramIsInstantSendRequest CG39 RC5 invariants
+            # Verify ConnectionsManager.colgramIsInstantSendRequest CG40 FIFO invariants
             cm_text = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
             inst_fn = _extract_method(cm_text, "private static boolean colgramIsInstantSendRequest(")
-            for req in (
+            self.assertIn("TL_messages_readEncryptedHistory", inst_fn)
+            for forbidden in (
                 "TL_messages_getHistory",
                 "TL_messages_getPeerDialogs",
                 "TL_messages_getReplies",
                 "TL_messages_getSavedHistory",
-                "TL_messages_readEncryptedHistory",
-            ):
-                self.assertIn(req, inst_fn, f"Missing instant history/read RPC in colgramIsInstantSendRequest: {req}")
-            for forbidden in (
                 "TL_messages_sendMedia",
                 "TL_messages_sendMultiMedia",
                 "TL_messages_uploadMedia",
@@ -168,7 +168,7 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
                 self.assertNotIn(
                     forbidden,
                     inst_fn,
-                    f"Forbidden RPC leaked into colgramIsInstantSendRequest: {forbidden}",
+                    f"Forbidden/non-FIFO RPC leaked into colgramIsInstantSendRequest: {forbidden}",
                 )
 
             # Also verify fresh pre-CG24 anchor (after bypass_bg_patches, before cg24_sync_auth_patches)
@@ -193,7 +193,8 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             self.assertTrue(cg36_chatload_patches._patch_connections_manager(str(tmp_root)))
             self.assertFalse(cg36_chatload_patches._patch_connections_manager(str(tmp_root)))
             cm_repatched = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
-            self.assertIn("TL_messages_getHistory", cm_repatched)
+            repatched_fn = _extract_method(cm_repatched, "private static boolean colgramIsInstantSendRequest(")
+            self.assertNotIn("TL_messages_getHistory", repatched_fn)
             self.assertIn("|| object instanceof TLRPC.TL_messages_readEncryptedHistory;\n    }", cm_repatched)
 
             # Syntax check on all 3 patched temp copies

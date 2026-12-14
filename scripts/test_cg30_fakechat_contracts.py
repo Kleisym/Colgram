@@ -220,7 +220,7 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             "\"Доп. инструменты\"",
             "toggleActiveSenderStealthily()",
             "showStatusAndProfileChooserSheet()",
-            "directorBarVisible = !ColgramFakeChatStore.isStealthModeEnabled(context);",
+            "directorBarVisible = false;",
             "editText.setHint(LocaleController.getString(R.string.Message));",
             "mo.viewsReloaded = true",
             "protected Drawable getNewDrawable()",
@@ -246,6 +246,9 @@ class TestCg30FakeChatContracts(unittest.TestCase):
         )
         # AndroidX ItemTouchHelper must NOT be used (replaced with bounded FakeChatListView swipe-to-reply)
         self.assertNotIn("ItemTouchHelper", chat_txt, "ItemTouchHelper must be replaced by FakeChatListView swipe-to-reply")
+        # Permanent zero-canvas-bar stealth: directorBarScroll & dirKolitiTipPill must never exist on chat canvas
+        self.assertNotIn("directorBarScroll", chat_txt, "directorBarScroll must NOT exist on FakeChat canvas")
+        self.assertNotIn("dirKolitiTipPill", chat_txt, "dirKolitiTipPill must NOT exist on FakeChat canvas")
 
     def test_02_patch_script_2pass_idempotency_and_syntax(self):
         chat_src = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java"

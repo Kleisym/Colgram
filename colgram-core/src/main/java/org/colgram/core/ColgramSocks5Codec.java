@@ -1,13 +1,105 @@
 package org.colgram.core;
 
 import java.io.EOFException;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.Socket;
 
 /** Exact byte reads for SOCKS5 fields carried over a TCP stream. */
 final class ColgramSocks5Codec {
     private ColgramSocks5Codec() {
+    }
+
+    /** True when {@code host} names loopback ({@code 127.0.0.1}, {@code ::1}, {@code localhost}). */
+    static boolean isLoopbackHost(String host) {
+        if (host == null) return false;
+        String h = host.trim();
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+            h = h.substring(1, h.length() - 1).trim();
+        }
+        return "127.0.0.1".equals(h)
+                || "::1".equals(h)
+                || "0:0:0:0:0:0:0:1".equals(h)
+                || "localhost".equalsIgnoreCase(h)
+                || h.startsWith("127.");
+    }
+
+    static boolean isLoopbackAddress(InetAddress addr) {
+        return addr != null && addr.isLoopbackAddress();
+    }
+
+    static boolean isLoopbackSocket(Socket socket) {
+        if (socket == null) return false;
+        try {
+            return isLoopbackAddress(socket.getInetAddress());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isLoopbackTargetBytes(byte[] target) {
+        if (target == null) return false;
+        if (target.length == 4) {
+            return (target[0] & 0xFF) == 127;
+        }
+        if (target.length == 16) {
+            for (int i = 0; i < 15; i++) {
+                if (target[i] != 0) return false;
+            }
+            return target[15] == 1;
+        }
+        return false;
+    }
+
+    /** Marker wrapper so callers can tag a loopback {@link OutputStream} with zero reflection overhead. */
+    static final class LoopbackFastOutputStream extends FilterOutputStream {
+        LoopbackFastOutputStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            out.write(b, off, len);
+        }
+    }
+
+    static OutputStream wrapLoopback(OutputStream out) {
+        if (out == null || out instanceof LoopbackFastOutputStream) return out;
+        return new LoopbackFastOutputStream(out);
+    }
+
+    /**
+     * Best-effort detection of a loopback-backed {@link OutputStream} ({@code 127.0.0.1} / {@code ::1}).
+     * Succeeds directly on {@link LoopbackFastOutputStream} and Android ART {@code SocketOutputStream},
+     * and fails safely to {@code false} on strictly encapsulated JVMs.
+     */
+    static boolean isLoopbackOutputStream(OutputStream output) {
+        if (output == null) return false;
+        if (output instanceof LoopbackFastOutputStream) return true;
+        if (output instanceof java.io.ByteArrayOutputStream) return false;
+        try {
+            Class<?> cls = output.getClass();
+            while (cls != null && cls != Object.class) {
+                for (String fieldName : new String[]{"socket", "parent", "this$0"}) {
+                    try {
+                        Field f = cls.getDeclaredField(fieldName);
+                        f.setAccessible(true);
+                        Object owner = f.get(output);
+                        if (owner instanceof Socket) {
+                            return isLoopbackSocket((Socket) owner);
+                        }
+                    } catch (NoSuchFieldException ignored) {
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     static int readByte(InputStream input) throws IOException {
@@ -44,10 +136,22 @@ final class ColgramSocks5Codec {
      * Writes a SOCKS5/HTTP CONNECT control payload in small TCP segments (with {@code TCP_NODELAY}
      * enabled on the socket) so carrier TSPU DPI (e.g. MegaFon/Yota LTE) cannot match
      * {@code 05 01 00 01 <149.154.*|91.108.*>} or plaintext hostnames inside a single TCP segment.
+     * On loopback ({@code 127.0.0.1} / {@code ::1}), skips 2-byte chunking and inter-chunk pacing,
+     * emitting the entire buffer in a single clean {@code write()}.
      */
     static void writeSegmented(OutputStream output, byte[] data, int headChunkBytes, long gapMs)
             throws IOException {
+        writeSegmented(output, data, headChunkBytes, gapMs, isLoopbackOutputStream(output));
+    }
+
+    static void writeSegmented(OutputStream output, byte[] data, int headChunkBytes, long gapMs,
+                               boolean loopback) throws IOException {
         if (data == null || data.length == 0) return;
+        if (loopback || isLoopbackOutputStream(output)) {
+            output.write(data);
+            output.flush();
+            return;
+        }
         boolean realStream = !(output instanceof java.io.ByteArrayOutputStream);
         int chunk = Math.max(1, headChunkBytes);
         for (int off = 0; off < data.length; ) {
@@ -56,7 +160,7 @@ final class ColgramSocks5Codec {
             output.write(data, off, step);
             output.flush();
             off += step;
-            // Yield ~2ms only on the leading SOCKS5 header bytes for real sockets so the OS kernel
+            // Yield ~2ms only on the leading SOCKS5 header bytes for real external sockets so the OS kernel
             // never coalesces 05 01 00 01 <IP> into a single TSPU-matchable TCP segment.
             if (realStream && gapMs > 0L && off < data.length && off <= 4) {
                 java.util.concurrent.locks.LockSupport.parkNanos(gapMs * 1_000_000L);
@@ -67,10 +171,17 @@ final class ColgramSocks5Codec {
     /**
      * Writes an HTTP/1.1 {@code CONNECT} request segmented right across the target host/IP in both
      * the request line and the {@code Host:} header so TSPU DPI cannot match the target address in
-     * one TCP segment.
+     * one TCP segment (or as a single write on loopback).
      */
     static void writeHttpConnectSegmented(OutputStream output, String targetHost, int targetPort,
                                           String username, String password) throws IOException {
+        writeHttpConnectSegmented(output, targetHost, targetPort, username, password,
+                isLoopbackOutputStream(output));
+    }
+
+    static void writeHttpConnectSegmented(OutputStream output, String targetHost, int targetPort,
+                                          String username, String password, boolean loopback)
+            throws IOException {
         String cleanHost = targetHost.trim();
         String authority = (cleanHost.indexOf(':') >= 0 && !cleanHost.startsWith("["))
                 ? "[" + cleanHost + "]:" + targetPort
@@ -88,6 +199,11 @@ final class ColgramSocks5Codec {
         }
         req.append("\r\n");
         byte[] bytes = req.toString().getBytes("ISO-8859-1");
+        if (loopback || isLoopbackOutputStream(output)) {
+            output.write(bytes);
+            output.flush();
+            return;
+        }
         int hostMid = Math.max(1, cleanHost.length() / 2);
         String prefix = cleanHost.substring(0, hostMid);
         String full = req.toString();
@@ -124,8 +240,21 @@ final class ColgramSocks5Codec {
         return out.toString();
     }
 
-    /** SOCKS5 CONNECT only (segmented to evade carrier TSPU IP matching). */
+    /** SOCKS5 CONNECT only (single clean write on loopback; segmented on external relays). */
     static boolean requestConnect(OutputStream output, ByteReader input, byte[] target, int port) throws IOException {
+        boolean loopback = isLoopbackOutputStream(output) || isLoopbackTargetBytes(target);
+        return requestConnect(output, input, target, port, loopback);
+    }
+
+    static boolean requestConnect(Socket socket, byte[] target, int port) throws IOException {
+        if (socket == null) return false;
+        boolean loopback = isLoopbackSocket(socket) || isLoopbackTargetBytes(target);
+        InputStream in = socket.getInputStream();
+        return requestConnect(socket.getOutputStream(), in::read, target, port, loopback);
+    }
+
+    static boolean requestConnect(OutputStream output, ByteReader input, byte[] target, int port,
+                                  boolean loopback) throws IOException {
         if ((target.length != 4 && target.length != 16) || port < 1 || port > 65535) return false;
         byte[] req = new byte[4 + target.length + 2];
         req[0] = 5;
@@ -135,7 +264,12 @@ final class ColgramSocks5Codec {
         System.arraycopy(target, 0, req, 4, target.length);
         req[4 + target.length] = (byte) (port >>> 8);
         req[5 + target.length] = (byte) port;
-        writeSegmented(output, req, 2, 2L);
+        if (loopback || isLoopbackOutputStream(output)) {
+            output.write(req);
+            output.flush();
+        } else {
+            writeSegmented(output, req, 2, 2L, false);
+        }
         if (input.next() != 5 || input.next() != 0 || input.next() != 0) return false;
         int type = input.next();
         int addressLength = type == 1 ? 4 : type == 4 ? 16 : type == 3 ? input.next() : -1;
@@ -146,11 +280,25 @@ final class ColgramSocks5Codec {
 
     /**
      * Full RFC 1928 SOCKS5 CONNECT handshake (IPv4 ATYP=1, IPv6 ATYP=4, domain ATYP=3) with
-     * optional RFC 1929 auth and 2-byte TCP segmentation across the CONNECT target bytes.
+     * optional RFC 1929 auth. Skips segmented chunking/delay on loopback sockets.
      */
+    static boolean requestConnectHost(Socket socket, String host, int port,
+                                      String username, String password) throws IOException {
+        if (socket == null) return false;
+        return requestConnectHost(socket.getOutputStream(), socket.getInputStream(),
+                host, port, username, password, isLoopbackSocket(socket));
+    }
+
     static boolean requestConnectHost(OutputStream output, InputStream input, String host, int port,
                                       String username, String password) throws IOException {
+        return requestConnectHost(output, input, host, port, username, password,
+                isLoopbackOutputStream(output));
+    }
+
+    static boolean requestConnectHost(OutputStream output, InputStream input, String host, int port,
+                                      String username, String password, boolean loopback) throws IOException {
         if (host == null || host.isEmpty() || port < 1 || port > 65535) return false;
+        boolean fastLoopback = loopback || isLoopbackOutputStream(output);
         boolean hasUser = username != null && !username.isEmpty();
         if (hasUser) {
             output.write(new byte[]{5, 2, 0, 2});
@@ -184,18 +332,27 @@ final class ColgramSocks5Codec {
         }
         byte[] ipv4 = parseIpv4(cleanHost);
         if (ipv4 != null) {
-            return requestConnect(output, input::read, ipv4, port);
+            return requestConnect(output, input::read, ipv4, port,
+                    fastLoopback || isLoopbackTargetBytes(ipv4));
         }
         byte[] ipv6 = parseIpv6(cleanHost);
         if (ipv6 != null) {
-            return requestConnect(output, input::read, ipv6, port);
+            return requestConnect(output, input::read, ipv6, port,
+                    fastLoopback || isLoopbackTargetBytes(ipv6));
         }
-        return requestDomainConnectAfterAuth(output, input, cleanHost, port);
+        return requestDomainConnectAfterAuth(output, input, cleanHost, port,
+                fastLoopback || isLoopbackHost(cleanHost));
     }
 
-    /** Sends segmented SOCKS5 CONNECT (ATYP=0x03 domain) after method greeting/auth has succeeded. */
+    /** Sends SOCKS5 CONNECT (ATYP=0x03 domain) after method greeting/auth has succeeded. */
     static boolean requestDomainConnectAfterAuth(OutputStream output, InputStream input,
                                                  String cleanHost, int port) throws IOException {
+        return requestDomainConnectAfterAuth(output, input, cleanHost, port,
+                isLoopbackOutputStream(output) || isLoopbackHost(cleanHost));
+    }
+
+    static boolean requestDomainConnectAfterAuth(OutputStream output, InputStream input,
+                                                 String cleanHost, int port, boolean loopback) throws IOException {
         if (cleanHost == null || cleanHost.isEmpty() || port < 1 || port > 65535) return false;
         byte[] hostBytes = cleanHost.getBytes("UTF-8");
         if (hostBytes.length == 0 || hostBytes.length > 255) return false;
@@ -208,7 +365,12 @@ final class ColgramSocks5Codec {
         System.arraycopy(hostBytes, 0, req, 5, hostBytes.length);
         req[5 + hostBytes.length] = (byte) (port >>> 8);
         req[6 + hostBytes.length] = (byte) port;
-        writeSegmented(output, req, 2, 0L);
+        if (loopback || isLoopbackOutputStream(output)) {
+            output.write(req);
+            output.flush();
+        } else {
+            writeSegmented(output, req, 2, 0L, false);
+        }
         if (readByte(input) != 5 || readByte(input) != 0 || readByte(input) != 0) return false;
         int type = readByte(input);
         int addressLength = type == 1 ? 4 : type == 4 ? 16 : type == 3 ? readByte(input) : -1;

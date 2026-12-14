@@ -309,7 +309,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             rebuildRows();
             ColgramUiKit.showNotice(this, R.drawable.msg_secret,
                     next ? "Режим без палева включён — чат 1:1 как настоящий Telegram"
-                            : "Панель режиссёра будет показана сразу в чате",
+                            : "Инструменты чата доступны в меню ⋮ и по удержанию скрепки или отправки",
                     false);
         } else if (checkId == CHK_PLAY_SOUNDS) {
             boolean next = !ColgramFakeChatStore.isSoundsEnabled(ctx);
@@ -371,7 +371,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             boolean dirMenu = ColgramFakeChatStore.isDirectorMenuItemEnabled(ctx);
             rows.add(new RowItem(TYPE_CHECK, CHK_STEALTH_MODE,
                     "Режим без палева",
-                    "Скрывать панель управления на экране чата; смена отправителя — в меню ⋮ и по удержанию отправки",
+                    "Максимальная маскировка 1:1 под Telegram; управление скрыто в меню ⋮ и по удержанию скрепки или отправки",
                     0, 0, stealth, null));
             rows.add(new RowItem(TYPE_CHECK, CHK_PLAY_SOUNDS,
                     "Звуки сообщений",
@@ -424,9 +424,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
         if (!searching) {
             rows.add(new RowItem(TYPE_INFO, 0,
-                    "Внутри чата в режиме без палева нет лишних кнопок — удерживайте кнопку отправки (или микрофон) для меню режиссёра "
-                            + "(отправка от себя / собеседника, авто-ответ с «печатает…», смена статуса, системные события), "
-                            + "или удерживайте скрепку для быстрого показа/скрытия панели режиссёра. Нажатие на шапку открывает профиль 1:1.",
+                    "Внутри чата нет лишних кнопок и панелей — он выглядит 1:1 как настоящий Telegram. "
+                            + "Удерживайте кнопку отправки для быстрой смены отправителя, удерживайте скрепку для меню инструментов "
+                            + "(авто-ответ с «печатает…», статус, системные события, форматирование) или откройте меню ⋮ в шапке. "
+                            + "Нажатие на шапку открывает профиль 1:1.",
                     null, 0, 0, false, null));
         }
 
@@ -779,7 +780,9 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         pickerEmoji.setAllow(true, false, false, false);
         pickerEmoji.emojiCacheType = AnimatedEmojiDrawable.getCacheTypeForEnterView();
         try {
-            MediaDataController.getInstance(account).checkStickers(MediaDataController.TYPE_EMOJIPACKS);
+            MediaDataController mdc = MediaDataController.getInstance(account);
+            mdc.checkStickers(MediaDataController.TYPE_EMOJIPACKS);
+            mdc.checkFeaturedEmoji();
         } catch (Throwable ignored) {}
 
         final AtomicBoolean cleaned = new AtomicBoolean(false);

@@ -3055,9 +3055,28 @@ public final class ColgramUiKit {
         int subtleRim = withAlpha(effAccent, pal.dark ? 0x3A : 0x24);
         card.setBackground(makeRoundedBg(surface, CARD_RADIUS_DP, subtleRim, 0.85f));
 
-        FrameLayout badge = makeIconBadge(ctx, R.drawable.msg_info, effAccent,
-                withAlpha(effAccent, pal.dark ? 0x28 : 0x16), 0);
-        card.addView(badge, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
+        FrameLayout avatarRing = new FrameLayout(ctx);
+        avatarRing.setPadding(dp(1.5f), dp(1.5f), dp(1.5f), dp(1.5f));
+        avatarRing.setBackground(makeRoundedBg(
+                0xFF4A0000,
+                PILL_RADIUS_DP,
+                withAlpha(effAccent, pal.dark ? 0xB8 : 0x92),
+                1.2f));
+        ImageView avatarIv = new ImageView(ctx);
+        avatarIv.setImageResource(R.drawable.koliti_avatar);
+        avatarIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        avatarIv.setColorFilter(null);
+        if (Build.VERSION.SDK_INT >= 21) {
+            avatarIv.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, android.graphics.Outline outline) {
+                    outline.setOval(0, 0, view.getWidth(), view.getHeight());
+                }
+            });
+            avatarIv.setClipToOutline(true);
+        }
+        avatarRing.addView(avatarIv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        card.addView(avatarRing, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
         LinearLayout textCol = new LinearLayout(ctx);
         textCol.setOrientation(LinearLayout.VERTICAL);

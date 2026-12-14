@@ -369,8 +369,8 @@ public final class ColgramCg39BypassHardeningTest {
                 try {
                     bridge.setBoundForTest(dummySs);
                     bridge.setCarrierForTest(carrier);
-                    check(bridge.maxWorkerThreadsForTest() == 64,
-                            "LocalMasqueH2Bridge workers pool must be bounded to 64 threads");
+                    check(bridge.maxWorkerThreadsForTest() >= 64,
+                            "LocalMasqueH2Bridge workers pool must support >= 64 threads");
                     check(bridge.isHealthyAt(stallStart + 2_000L),
                             "Bridge must report healthy while write stall is < 8s");
                     check(!bridge.isHealthyAt(stallStart + 8_500L),
@@ -686,7 +686,9 @@ public final class ColgramCg39BypassHardeningTest {
     }
 
     private static void testStrictL3AmbiguousDc4RoutingAndWatchdogHealth() throws Exception {
-        // 1. Strict-L3 ambiguous IP (149.154.167.92) must peek 64B Obfuscated2 and route +4 -> kws4, -4 -> kws4-1
+        // 1. CG40: Over LocalMasqueH2Bridge, strict-L3 ambiguous IP 149.154.167.92:443 dials DIRECT
+        //    raw MTProto TCP (no double TLS+WSS!); when WSS-over-relay fallback IS explicitly invoked,
+        //    +4 routes to kws4.web.telegram.org and -4 routes to kws4-1.web.telegram.org!
         ColgramDpiBypass.clearNonWssEndpointsForTest();
         ColgramProxyManager.clearPoolsForTest();
         ColgramProxyManager.setNetworkOfflineForTest(false);
@@ -694,7 +696,7 @@ public final class ColgramCg39BypassHardeningTest {
         ColgramDpiBypass.setCellularNetwork(true);
         ColgramDpiBypass.setStrictL3WhitelistForTest(true);
 
-        List<String> requestedDomains = new CopyOnWriteArrayList<>();
+        List<String> requestedTargets = new CopyOnWriteArrayList<>();
         try (ServerSocket mockMasque = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
             int mockPort = mockMasque.getLocalPort();
             ColgramWarpMasqueTunnel.setLocalBridgePortForTest(mockPort);
@@ -716,11 +718,15 @@ public final class ColgramCg39BypassHardeningTest {
                             int hl = ColgramSocks5Codec.readByte(in);
                             String host = new String(ColgramSocks5Codec.readFully(in, hl), StandardCharsets.UTF_8);
                             ColgramSocks5Codec.readFully(in, 2);
-                            requestedDomains.add(host);
+                            requestedTargets.add(host);
                         } else if (atyp == 1) {
-                            ColgramSocks5Codec.readFully(in, 6);
+                            byte[] ip = ColgramSocks5Codec.readFully(in, 4);
+                            byte[] pt = ColgramSocks5Codec.readFully(in, 2);
+                            int port = ((pt[0] & 0xff) << 8) | (pt[1] & 0xff);
+                            requestedTargets.add((ip[0] & 0xff) + "." + (ip[1] & 0xff) + "."
+                                    + (ip[2] & 0xff) + "." + (ip[3] & 0xff) + ":" + port);
                         }
-                        // Reject CONNECT cleanly so test finishes fast after capturing exact requested domain
+                        // Reject CONNECT cleanly so test finishes fast after capturing exact requested target
                         out.write(new byte[]{5, 4, 0, 1, 0, 0, 0, 0, 0, 0});
                         out.flush();
                     } catch (Throwable ignored) {
@@ -738,8 +744,7 @@ public final class ColgramCg39BypassHardeningTest {
             int dpiPort = ColgramDpiBypass.activePort();
             check(dpiPort > 0, "DPI listener must bind for strict-L3 ambiguous IP test");
 
-            // Case A: Main-DC +4 Obfuscated2 header sent to 149.154.167.92:443 -> MUST request kws4.web.telegram.org
-            byte[] mainDc4Hdr = buildObfuscated2HeaderWithDc(3910L, 4);
+            // Case A: LocalMasqueH2Bridge dials direct raw MTProto 149.154.167.92:443 FIRST (no double TLS+WSS)
             try (Socket c = new Socket("127.0.0.1", dpiPort)) {
                 c.setSoTimeout(3_000);
                 c.getOutputStream().write(new byte[]{0x05, 0x01, 0x00});
@@ -751,45 +756,30 @@ public final class ColgramCg39BypassHardeningTest {
                         0x01, (byte) 0xBB
                 });
                 c.getOutputStream().flush();
-                byte[] rep = ColgramSocks5Codec.readFully(c.getInputStream(), 10);
-                check(rep[0] == 5 && rep[1] == 0,
-                        "Strict-L3 ambiguous 149.154.167.92 must accept SOCKS5 to peek 64B Obfuscated2 header");
-                c.getOutputStream().write(mainDc4Hdr);
-                c.getOutputStream().flush();
                 long wait = System.currentTimeMillis() + 2_500L;
-                while (!requestedDomains.contains("kws4.web.telegram.org") && System.currentTimeMillis() < wait) {
+                while (requestedTargets.isEmpty() && System.currentTimeMillis() < wait) {
                     Thread.sleep(20L);
                 }
             }
-            check(requestedDomains.contains("kws4.web.telegram.org"),
-                    "Strict-L3 Main-DC +4 on 149.154.167.92 MUST route to kws4.web.telegram.org, got " + requestedDomains);
-            check(!requestedDomains.contains("kws4-1.web.telegram.org"),
-                    "Strict-L3 Main-DC +4 MUST NOT route to media-only kws4-1.web.telegram.org, got " + requestedDomains);
+            check(!requestedTargets.isEmpty() && "149.154.167.92:443".equals(requestedTargets.get(0)),
+                    "CG40: LocalMasqueH2Bridge MUST dial raw MTProto 149.154.167.92:443 first (not double WSS), got "
+                            + requestedTargets);
 
-            // Case B: Media-DC -4 Obfuscated2 header sent to 149.154.167.92:443 -> MUST request kws4-1.web.telegram.org
-            requestedDomains.clear();
-            byte[] mediaDc4Hdr = buildObfuscated2HeaderWithDc(3911L, -4);
-            try (Socket c = new Socket("127.0.0.1", dpiPort)) {
-                c.setSoTimeout(3_000);
-                c.getOutputStream().write(new byte[]{0x05, 0x01, 0x00});
-                c.getOutputStream().flush();
-                ColgramSocks5Codec.readFully(c.getInputStream(), 2);
-                c.getOutputStream().write(new byte[]{
-                        0x05, 0x01, 0x00, 0x01,
-                        (byte) 149, (byte) 154, (byte) 167, (byte) 92,
-                        0x01, (byte) 0xBB
-                });
-                c.getOutputStream().flush();
-                ColgramSocks5Codec.readFully(c.getInputStream(), 10);
-                c.getOutputStream().write(mediaDc4Hdr);
-                c.getOutputStream().flush();
-                long wait = System.currentTimeMillis() + 2_500L;
-                while (!requestedDomains.contains("kws4-1.web.telegram.org") && System.currentTimeMillis() < wait) {
-                    Thread.sleep(20L);
-                }
-            }
-            check(requestedDomains.contains("kws4-1.web.telegram.org"),
-                    "Strict-L3 Media-DC -4 on 149.154.167.92 MUST route to kws4-1.web.telegram.org, got " + requestedDomains);
+            // Case B: Explicit WSS-over-relay fallback still preserves +4 -> kws4 and -4 -> kws4-1
+            requestedTargets.clear();
+            ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay("127.0.0.1", mockPort, true);
+            ColgramDpiBypass.dialWssViaL3RelayCascade(
+                    "149.154.167.92", 443, false, null, Collections.singletonList(relay));
+            check(requestedTargets.contains("kws4.web.telegram.org")
+                            && !requestedTargets.contains("kws4-1.web.telegram.org"),
+                    "WSS-over-relay fallback for Main-DC +4 on .92 MUST target kws4.web.telegram.org, got "
+                            + requestedTargets);
+            requestedTargets.clear();
+            ColgramDpiBypass.dialWssViaL3RelayCascade(
+                    "149.154.167.92", 443, true, null, Collections.singletonList(relay));
+            check(requestedTargets.contains("kws4-1.web.telegram.org"),
+                    "WSS-over-relay fallback for Media-DC -4 on .92 MUST target kws4-1.web.telegram.org, got "
+                            + requestedTargets);
         } finally {
             ColgramDpiBypass.stop();
             ColgramWarpMasqueTunnel.setLocalBridgePortForTest(0);

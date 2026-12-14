@@ -512,7 +512,9 @@ public final class ColgramCg30FakeChatTest {
         check(storeSrc.contains("public void onOpen(SQLiteDatabase db)"), "DbHelper overrides onOpen for self-healing");
 
         // Stealth UI + Native Call + Native Pinned Banner + Unread Divider + Swipe-to-Reply + Auto-Reply + FakeProfileFragment
-        check(chatSrc.contains("directorBarVisible = !ColgramFakeChatStore.isStealthModeEnabled(context)"), "Chat honors Stealth default");
+        check(chatSrc.contains("directorBarVisible = false;"), "Chat permanently locks zero-canvas-bar stealth");
+        check(!chatSrc.contains("directorBarScroll"), "Chat has zero on-canvas directorBarScroll");
+        check(!chatSrc.contains("dirKolitiTipPill"), "Chat has zero on-canvas dirKolitiTipPill");
         check(chatSrc.contains("R.drawable.msg_calls"), "Chat has native Call button in ActionBar");
         check(chatSrc.contains("R.drawable.input_mic"), "Chat composer switches to native Mic icon when empty");
         check(chatSrc.contains("R.drawable.send_plane_24"), "Chat composer uses native Send icon");

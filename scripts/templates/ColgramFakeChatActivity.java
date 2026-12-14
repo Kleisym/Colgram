@@ -601,15 +601,6 @@ public class ColgramFakeChatActivity extends BaseFragment
     private View recordingDotView;
     private TextView recordingTimerView;
     private TextView recordingCancelBtn;
-    private HorizontalScrollView directorBarScroll;
-    private TextView senderSwitchPill;
-    private TextView dirAutoReplyPill;
-    private TextView dirStatusPill;
-    private TextView dirEventPill;
-    private TextView formatToggleBtn;
-    private TextView dirProfilePill;
-    private TextView dirKolitiTipPill;
-    private TextView dirHidePill;
     private ImageView emojiToggleBtn;
     private EditTextCaption editText;
     private ImageView attachBtn;
@@ -899,6 +890,15 @@ public class ColgramFakeChatActivity extends BaseFragment
     public void didReceivedNotification(int id, int account, Object... args) {
         if (destroyed) return;
         if (id == NotificationCenter.didSetNewWallpapper || id == NotificationCenter.didSetNewTheme) {
+            if (id == NotificationCenter.didSetNewTheme && chatAttachAlert != null) {
+                try {
+                    if (chatAttachAlert.isShowing()) {
+                        chatAttachAlert.dismiss();
+                    }
+                } catch (Throwable ignored) {}
+                try { chatAttachAlert.onDestroy(); } catch (Throwable ignored) {}
+                chatAttachAlert = null;
+            }
             applyFakeChatWallpaper(getParentActivity());
             applyChatThemeColors();
             if (headerContainer != null) headerContainer.bind();
@@ -936,7 +936,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             if (thread != null) {
                 threadId = thread.id;
             } else {
-                ColgramUiKit.showNotice(this, R.drawable.msg_info, "Не удалось создать фейк-чат", true);
+                ColgramUiKit.showNotice(this, R.drawable.msg_info, "Не удалось создать чат", true);
             }
         }
 
@@ -944,8 +944,8 @@ public class ColgramFakeChatActivity extends BaseFragment
         Theme.createChatResources(context, false);
         hasOwnBackground = true;
 
-        // Stealth Mode ON by default -> zero director/giveaway chrome on screen!
-        directorBarVisible = !ColgramFakeChatStore.isStealthModeEnabled(context);
+        // Permanently locked false: zero on-canvas director/sandbox/Koliti chrome EVER (1:1 native Telegram)
+        directorBarVisible = false;
 
         sharedResources = new ChatMessageSharedResources(context);
         initSounds(context);
@@ -1042,7 +1042,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         importRealChatSubItem = moreMenuItem.addSubItem(SUB_IMPORT_REAL_CHAT, R.drawable.msg_download, "Импорт из обычного чата");
         exportJsonSubItem = moreMenuItem.addSubItem(SUB_EXPORT_JSON, R.drawable.msg_share, "Экспорт чата (JSON)");
         directorSubItem = moreMenuItem.addSubItem(SUB_DIRECTOR_TOGGLE, R.drawable.msg_edit, "Доп. инструменты");
-        guideSubItem = moreMenuItem.addSubItem(SUB_GUIDE, R.drawable.msg_help, "Подсказка Колити · Гайд по фейк-чату");
+        guideSubItem = moreMenuItem.addSubItem(SUB_GUIDE, R.drawable.msg_help, "Справка");
         updateOverflowMenuItems();
 
         actionBar.setupGlass(
@@ -1120,7 +1120,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                 } else if (id == SUB_EXPORT_JSON) {
                     exportCurrentThreadJsonAsync();
                 } else if (id == SUB_DIRECTOR_TOGGLE) {
-                    setDirectorBarVisible(!directorBarVisible, true);
+                    showStealthDirectorPopup(moreMenuItem != null ? moreMenuItem : (attachBtn != null ? attachBtn : sendBtn));
                 } else if (id == SUB_GUIDE) {
                     ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT);
                 }
@@ -2547,8 +2547,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                     thread.muted ? R.drawable.msg_unmute : R.drawable.msg_mute);
         }
         Context ctx = getParentActivity();
-        boolean showStealthOverflow = directorBarVisible
-                || !ColgramFakeChatStore.isStealthModeEnabled(ctx)
+        boolean showStealthOverflow = !ColgramFakeChatStore.isStealthModeEnabled(ctx)
                 || ColgramFakeChatStore.isDirectorMenuItemEnabled(ctx);
         int stealthVis = showStealthOverflow ? View.VISIBLE : View.GONE;
         if (stealthOverflowGap != null) {
@@ -2588,7 +2587,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
         if (directorSubItem != null) {
             directorSubItem.setVisibility(stealthVis);
-            directorSubItem.setText(directorBarVisible ? "Скрыть доп. инструменты" : "Доп. инструменты");
+            directorSubItem.setText("Доп. инструменты");
         }
         if (guideSubItem != null) {
             guideSubItem.setVisibility(stealthVis);
@@ -2882,7 +2881,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                 act, resourceProvider, R.drawable.msg_delete,
                 count == 1 ? "Удалить сообщение?" : ("Удалить сообщения (" + count + ")?"),
                 count == 1
-                        ? "Выбранное сообщение будет удалено из этого фейк-чата."
+                        ? "Выбранное сообщение будет удалено из этого чата."
                         : ("Будет удалено выбранных сообщений: " + count + "."),
                 LocaleController.getString(R.string.Delete), true,
                 () -> {
@@ -2929,18 +2928,18 @@ public class ColgramFakeChatActivity extends BaseFragment
                     targets.add(t);
                     items.add(ColgramUiKit.ChoiceItem.of(
                             t.displayName(),
-                            t.isChannel() ? "Фейк-канал" : (t.isGroup() ? "Фейк-группа" : "Фейк-чат"),
+                            t.isChannel() ? "Канал" : (t.isGroup() ? "Группа" : "Чат"),
                             R.drawable.msg_forward));
                 }
                 final int createNewIdx = items.size();
                 items.add(ColgramUiKit.ChoiceItem.of(
-                        "Создать новый фейк-чат…",
+                        "Создать новый чат…",
                         "Переслать выбранные сообщения в новый диалог",
                         R.drawable.msg_contact_add));
 
                 ColgramUiKit.showChoiceSheet(act, resourceProvider, R.drawable.msg_forward,
-                        "Переслать в фейк-чат (" + snap.size() + ")",
-                        "Выберите целевой фейк-чат (копирование или перенос)",
+                        "Переслать в чат (" + snap.size() + ")",
+                        "Выберите целевой диалог (копирование или перенос)",
                         items, chosenIdx -> {
                             if (chosenIdx == createNewIdx) {
                                 ColgramFakeChatStore.FakeThread created = ColgramFakeChatStore.createCustomThread(
@@ -2964,7 +2963,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         if (act == null || targetThread == null || messages == null || messages.isEmpty()) return;
         List<ColgramUiKit.ChoiceItem> modes = new ArrayList<>();
         modes.add(ColgramUiKit.ChoiceItem.of("Скопировать с «Переслано от»", "Оставит оригиналы в текущем чате", R.drawable.msg_forward));
-        modes.add(ColgramUiKit.ChoiceItem.of("Скопировать без подписи автора", "Чистая копия в целевой фейк-чат", R.drawable.msg_copy));
+        modes.add(ColgramUiKit.ChoiceItem.of("Скопировать без подписи автора", "Чистая копия в целевой чат", R.drawable.msg_copy));
         modes.add(ColgramUiKit.ChoiceItem.of("Переместить в «" + targetThread.displayName() + "»", "Скопирует туда и удалит отсюда", R.drawable.msg_replace));
 
         ColgramUiKit.showChoiceSheet(act, resourceProvider, R.drawable.msg_forward,
@@ -3015,7 +3014,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                 if (destroyed) return;
                 if (!TextUtils.isEmpty(json)) {
                     AndroidUtilities.addToClipboard(json);
-                    ColgramUiKit.showNotice(this, R.drawable.msg_copy, "JSON фейк-чата скопирован в буфер", false);
+                    ColgramUiKit.showNotice(this, R.drawable.msg_copy, "JSON чата скопирован в буфер", false);
                 } else {
                     ColgramUiKit.showNotice(this, R.drawable.msg_info, "Не удалось экспортировать чат", true);
                 }
@@ -3050,7 +3049,6 @@ public class ColgramFakeChatActivity extends BaseFragment
                         HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
             } catch (Throwable ignored) {}
         }
-        updateSenderPillStyle();
         updateOverflowMenuItems();
         Activity act = getParentActivity();
         if (act != null && !act.isFinishing() && !act.isDestroyed() && !destroyed) {
@@ -3143,26 +3141,6 @@ public class ColgramFakeChatActivity extends BaseFragment
                 LocaleController.getString(R.string.Cancel), null);
     }
 
-    private void setDirectorBarVisible(boolean visible, boolean haptic) {
-        directorBarVisible = visible;
-        if (directorBarScroll != null) {
-            directorBarScroll.setVisibility(visible ? View.VISIBLE : View.GONE);
-        }
-        if (!visible && formatScroll != null) {
-            formatScroll.setVisibility(View.GONE);
-        }
-        if (haptic && composerRoot != null) {
-            try {
-                composerRoot.performHapticFeedback(
-                        HapticFeedbackConstants.KEYBOARD_TAP,
-                        HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
-            } catch (Throwable ignored) {}
-        }
-        updateOverflowMenuItems();
-        updateSenderPillStyle();
-        updateFormatToolbar();
-    }
-
     private void openRealUserProfile() {
         if (thread == null) return;
         if (!thread.shouldUseSyntheticProfile()) {
@@ -3212,7 +3190,6 @@ public class ColgramFakeChatActivity extends BaseFragment
                             thread = updated;
                             updateOverflowMenuItems();
                             if (headerContainer != null) headerContainer.bind();
-                            updateSenderPillStyle();
                             rebuildDisplayRowsAndRefresh(false);
                         }
                     }
@@ -3241,7 +3218,6 @@ public class ColgramFakeChatActivity extends BaseFragment
                         thread = saved;
                         updateOverflowMenuItems();
                         if (headerContainer != null) headerContainer.bind();
-                        updateSenderPillStyle();
                         rebuildDisplayRowsAndRefresh(false);
                     }
                 });
@@ -3285,7 +3261,7 @@ public class ColgramFakeChatActivity extends BaseFragment
     }
 
     // -------------------------------------------------------------------------
-    // Telegram 12.10.6 Floating Liquid Glass Composer + Stealth Director Bar + EmojiView
+    // Telegram 12.10.6 Floating Liquid Glass Composer + EmojiView
     // -------------------------------------------------------------------------
 
     private void buildComposer(Context context, FrameLayout parent) {
@@ -3328,61 +3304,6 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
         formatScroll.addView(fmtBar, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
         composerRoot.addView(formatScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-
-        // Collapsible Director Bar — GONE by default in Stealth Mode so chat is 100% indistinguishable from native TG!
-        directorBarScroll = new HorizontalScrollView(context);
-        directorBarScroll.setHorizontalScrollBarEnabled(false);
-        directorBarScroll.setPadding(AndroidUtilities.dp(10), AndroidUtilities.dp(4), AndroidUtilities.dp(10), AndroidUtilities.dp(3));
-        directorBarScroll.setVisibility(directorBarVisible ? View.VISIBLE : View.GONE);
-
-        LinearLayout pillStrip = new LinearLayout(context);
-        pillStrip.setOrientation(LinearLayout.HORIZONTAL);
-        pillStrip.setGravity(Gravity.CENTER_VERTICAL);
-
-        senderSwitchPill = new TextView(context);
-        senderSwitchPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
-        senderSwitchPill.setTypeface(AndroidUtilities.bold());
-        senderSwitchPill.setSingleLine(true);
-        senderSwitchPill.setEllipsize(TextUtils.TruncateAt.END);
-        senderSwitchPill.setPadding(AndroidUtilities.dp(10), AndroidUtilities.dp(4), AndroidUtilities.dp(10), AndroidUtilities.dp(4));
-        senderSwitchPill.setOnClickListener(v -> toggleActiveSenderStealthily());
-        pillStrip.addView(senderSwitchPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-
-        dirAutoReplyPill = makeFormatPill(context, pal, "Авто-ответ", AndroidUtilities.bold(), 0);
-        dirAutoReplyPill.setOnClickListener(v -> showAutoReplySchedulerSheet());
-        pillStrip.addView(dirAutoReplyPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-
-        dirStatusPill = makeFormatPill(context, pal, "Статус", AndroidUtilities.bold(), 0);
-        dirStatusPill.setOnClickListener(v -> showStatusPickerSheet());
-        pillStrip.addView(dirStatusPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-
-        dirEventPill = makeFormatPill(context, pal, "Событие", AndroidUtilities.bold(), 0);
-        dirEventPill.setOnClickListener(v -> showAddServiceEventSheet());
-        pillStrip.addView(dirEventPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-
-        formatToggleBtn = makeFormatPill(context, pal, "Aa", AndroidUtilities.bold(), 0);
-        formatToggleBtn.setOnClickListener(v -> {
-            boolean show = formatScroll.getVisibility() != View.VISIBLE;
-            formatScroll.setVisibility(show ? View.VISIBLE : View.GONE);
-            updateFormatToolbar();
-        });
-        pillStrip.addView(formatToggleBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-
-        dirProfilePill = makeFormatPill(context, pal, "Профиль", AndroidUtilities.bold(), 0);
-        dirProfilePill.setOnClickListener(v -> openContactEditor());
-        pillStrip.addView(dirProfilePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-
-        dirKolitiTipPill = makeFormatPill(context, pal, "Подсказка Колити", AndroidUtilities.bold(), 0);
-        dirKolitiTipPill.setOnClickListener(v ->
-                ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT));
-        pillStrip.addView(dirKolitiTipPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
-
-        dirHidePill = makeFormatPill(context, pal, "Скрыть", AndroidUtilities.bold(), 0);
-        dirHidePill.setOnClickListener(v -> setDirectorBarVisible(false, true));
-        pillStrip.addView(dirHidePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
-
-        directorBarScroll.addView(pillStrip, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
-        composerRoot.addView(directorBarScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         // Telegram 12.10.6 Floating Liquid Glass Composer Row:
         // [ Floating 23dp Glass Pill (Reply/Edit + Emoji + EditText + Attach) ]  [ 46dp Floating Glass Mic / Blue Send Circle ]
@@ -3603,8 +3524,8 @@ public class ColgramFakeChatActivity extends BaseFragment
         attachBtn.setBackground(Theme.createSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourceProvider), 1));
         attachBtn.setOnClickListener(v -> openNativeChatAttachAlert());
         attachBtn.setOnLongClickListener(v -> {
-            // Stealth gesture #2: long-press Attach toggles the compact Director Bar in 1 tap!
-            setDirectorBarVisible(!directorBarVisible, true);
+            // Stealth gesture #2: long-press Attach opens discreet tools popup (zero on-canvas bar)
+            showStealthDirectorPopup(v);
             return true;
         });
         inputRow.addView(attachBtn, LayoutHelper.createLinear(44, 46, Gravity.BOTTOM));
@@ -3690,8 +3611,6 @@ public class ColgramFakeChatActivity extends BaseFragment
                 stopAndSendVoiceRecording();
             } else if (hasComposerText() || editingMessage != null) {
                 handleSendButtonClick();
-            } else {
-                showStealthDirectorPopup(v);
             }
         });
         sendBtn.setOnLongClickListener(v -> {
@@ -3707,7 +3626,6 @@ public class ColgramFakeChatActivity extends BaseFragment
 
         composerRoot.addView(composerBarRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         wireFormatButtons();
-        updateSenderPillStyle();
         updateSendOrMicButtonIcon();
 
         // Embedded native EmojiView container below composer
@@ -3879,10 +3797,6 @@ public class ColgramFakeChatActivity extends BaseFragment
     private void updateFormatToolbar() {
         if (editText == null) return;
         ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
-        boolean fmtOpen = formatScroll != null && formatScroll.getVisibility() == View.VISIBLE;
-        if (formatToggleBtn != null) {
-            styleFormatPill(formatToggleBtn, pal, fmtOpen);
-        }
         Editable ed = editText.getText();
         int[] sel = resolveSelection(editText, ed, lastSel);
         int activeFlags = (sel[0] < sel[1]) ? editText.getCurrentStyle(sel[0], sel[1]) : pendingStyleFlags[0];
@@ -3895,22 +3809,6 @@ public class ColgramFakeChatActivity extends BaseFragment
         styleFormatPill(fmtQuoteBtn, pal, findIntersectingQuotes(ed, sel[0], sel[1]).length > 0);
         styleFormatPill(fmtLinkBtn, pal, false);
         styleFormatPill(fmtClearBtn, pal, false);
-    }
-
-    private void updateSenderPillStyle() {
-        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
-        if (senderSwitchPill == null) return;
-        String activeShort = resolveActiveSenderLabel();
-        if (activeShort.length() > 16) {
-            activeShort = activeShort.substring(0, 15) + "\u2026";
-        }
-        int accent = sendAsOut ? pal.accentPrimary : Theme.getColor(Theme.key_chat_replyPanelName, resourceProvider);
-        senderSwitchPill.setText(sendAsOut ? "Я (Исх.) \u21C4" : (activeShort + " (Вх.) \u21C4"));
-        senderSwitchPill.setTextColor(accent);
-        senderSwitchPill.setBackground(ColgramUiKit.makeRoundedBg(
-                ColgramUiKit.withAlpha(accent, pal.dark ? 0x2E : 0x1A),
-                ColgramUiKit.PILL_RADIUS_DP,
-                ColgramUiKit.withAlpha(accent, 0x55), 1f));
     }
 
     private void toggleEmojiDrawer() {
@@ -4180,7 +4078,6 @@ public class ColgramFakeChatActivity extends BaseFragment
         ItemOptions opts = ItemOptions.makeOptions(this, anchorView);
         opts.add(R.drawable.msg_send, sendAsOut ? "Отправить от себя ✓" : "Отправить от себя", () -> {
             sendAsOut = true;
-            updateSenderPillStyle();
             updateOverflowMenuItems();
             if (hasComposerText()) {
                 handleSendButtonClick();
@@ -4188,7 +4085,6 @@ public class ColgramFakeChatActivity extends BaseFragment
         });
         opts.add(R.drawable.menu_reply, !sendAsOut ? "Отправить от собеседника ✓" : "Отправить от собеседника", () -> {
             sendAsOut = false;
-            updateSenderPillStyle();
             updateOverflowMenuItems();
             if (hasComposerText()) {
                 handleSendButtonClick();
@@ -4206,12 +4102,15 @@ public class ColgramFakeChatActivity extends BaseFragment
             opts.add(R.drawable.msg_contacts, "Выбрать участника группы (от кого писать)", this::showGroupSenderPickerSheet);
         }
         opts.add(R.drawable.msg_download, "Импорт из обычного чата / группы", this::openRealChatImportFlow);
-        opts.add(R.drawable.msg_help, "Подсказка Колити (эмодзи, реакции, импорт)", () ->
+        boolean fmtVisible = formatScroll != null && formatScroll.getVisibility() == View.VISIBLE;
+        opts.add(R.drawable.msg_edit, fmtVisible ? "Скрыть форматирование (Aa)" : "Форматирование текста (Aa)", () -> {
+            if (formatScroll != null) {
+                formatScroll.setVisibility(fmtVisible ? View.GONE : View.VISIBLE);
+                updateFormatToolbar();
+            }
+        });
+        opts.add(R.drawable.msg_help, "Справка", () ->
                 ColgramGuideSheet.show(ColgramFakeChatActivity.this, ColgramGuideSheet.GUIDE_FAKECHAT));
-        opts.addGap();
-        opts.add(R.drawable.msg_secret,
-                directorBarVisible ? "Скрыть панель режиссёра" : "Показать панель режиссёра",
-                () -> setDirectorBarVisible(!directorBarVisible, true));
         opts.setGravity(Gravity.END);
         opts.show();
     }
@@ -4570,7 +4469,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         final int[] startOffsetSec = new int[]{0};
         final int[] signalBars = new int[]{4};
         final boolean[] emojiExpanded = new boolean[]{false};
-        final boolean[] hideDirectorIcon = new boolean[]{false};
+        final boolean[] hideDirectorIcon = new boolean[]{true};
         final boolean[] callClosed = new boolean[]{false};
         final String[] keyEmojis = ColgramFakeChatStore.defaultVoipKeyEmojis();
         final int[] insetsBox = new int[]{Math.max(AndroidUtilities.statusBarHeight, 0), Math.max(AndroidUtilities.navigationBarHeight, 0)};
@@ -4757,6 +4656,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         callOptionsBtn.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(16), AndroidUtilities.dp(16), AndroidUtilities.dp(16));
         callOptionsBtn.setContentDescription("Параметры звонка");
         ScaleStateListAnimator.apply(callOptionsBtn);
+        callOptionsBtn.setVisibility(View.GONE);
         root.addView(callOptionsBtn, LayoutHelper.createFrame(56, 56, Gravity.TOP | Gravity.RIGHT));
 
         // Translucent status notification pill above bottom buttons (e.g. "Микрофон выключен")
@@ -5868,11 +5768,12 @@ public class ColgramFakeChatActivity extends BaseFragment
         chatAttachAlert.setMaxSelectedPhotos(-1, true);
         chatAttachAlert.enableDefaultMode();
         chatAttachAlert.init();
-        if (editText != null && editText.getText() != null && editText.getText().length() > 0) {
-            try {
-                chatAttachAlert.getCommentView().setText(editText.getText());
-            } catch (Throwable ignored) {}
-        }
+        try {
+            if (chatAttachAlert.getCommentView() != null) {
+                CharSequence draft = (editText != null && editText.getText() != null) ? editText.getText() : "";
+                chatAttachAlert.getCommentView().setText(draft);
+            }
+        } catch (Throwable ignored) {}
         try {
             showDialog(chatAttachAlert);
         } catch (Throwable err) {
@@ -8012,7 +7913,9 @@ public class ColgramFakeChatActivity extends BaseFragment
         pickerEmoji.setAllow(true, false, false, false);
         pickerEmoji.emojiCacheType = AnimatedEmojiDrawable.getCacheTypeForEnterView();
         try {
-            MediaDataController.getInstance(currentAccount).checkFeaturedEmoji();
+            MediaDataController mdc = MediaDataController.getInstance(currentAccount);
+            mdc.checkFeaturedEmoji();
+            mdc.checkStickers(MediaDataController.TYPE_EMOJIPACKS);
         } catch (Throwable ignored) {}
 
         final AtomicBoolean cleaned = new AtomicBoolean(false);
@@ -10262,7 +10165,6 @@ public class ColgramFakeChatActivity extends BaseFragment
             attachBtn.setColorFilter(glassIcon, PorterDuff.Mode.SRC_IN);
         }
         updateSendOrMicButtonIcon();
-        updateSenderPillStyle();
         updateFormatToolbar();
     }
 
@@ -10651,20 +10553,17 @@ public class ColgramFakeChatActivity extends BaseFragment
                 items, idx -> {
                     if (idx == 0) {
                         sendAsOut = true;
-                        updateSenderPillStyle();
                         updateOverflowMenuItems();
                     } else if (idx > 0 && idx < idxPickTg) {
                         sendAsOut = false;
                         activeGroupSenderUserId = ids.get(idx);
                         activeGroupSenderName = names.get(idx);
-                        updateSenderPillStyle();
                         updateOverflowMenuItems();
                     } else if (idx == idxPickTg) {
                         pickTelegramUserForSender((uid, uname) -> {
                             sendAsOut = false;
                             activeGroupSenderUserId = uid;
                             activeGroupSenderName = uname;
-                            updateSenderPillStyle();
                             updateOverflowMenuItems();
                         });
                     } else if (idx == idxCustom) {
@@ -10678,7 +10577,6 @@ public class ColgramFakeChatActivity extends BaseFragment
                                         sendAsOut = false;
                                         activeGroupSenderUserId = 0L;
                                         activeGroupSenderName = clean;
-                                        updateSenderPillStyle();
                                         updateOverflowMenuItems();
                                     }
                                 }, null, null);
@@ -10821,12 +10719,12 @@ public class ColgramFakeChatActivity extends BaseFragment
         if (hasPreselected) {
             items.add(ColgramUiKit.ChoiceItem.of(
                     "Перенести выделенные (" + preselected.size() + ")",
-                    "Скопирует отмеченные сообщения в фейк-чат для редактирования",
+                    "Скопирует отмеченные сообщения в диалог для редактирования",
                     R.drawable.msg_select));
         }
         items.add(ColgramUiKit.ChoiceItem.of(
                 "Перенести весь чат (до 200 соо)",
-                "Полная локальная копия с ответами, реакциями и кэш-медиа",
+                "Полная копия с ответами, реакциями и медиа",
                 R.drawable.msg_download));
         items.add(ColgramUiKit.ChoiceItem.of(
                 "Перенести последние 40 сообщений",
@@ -10837,12 +10735,12 @@ public class ColgramFakeChatActivity extends BaseFragment
                 "Отметить галочками нужные сообщения из истории",
                 R.drawable.msg_list));
         items.add(ColgramUiKit.ChoiceItem.of(
-                "Открыть пустой фейк-чат",
+                "Открыть пустой чат",
                 "Только шапка и профиль без переноса сообщений",
                 R.drawable.msg_secret));
 
         ColgramUiKit.showChoiceSheet(act, rp, R.drawable.msg_secret,
-                "Открыть в фейк-чате", peerLabel, items, idx -> {
+                "Открыть диалог", peerLabel, items, idx -> {
                     int shift = hasPreselected ? 1 : 0;
                     if (hasPreselected && idx == 0) {
                         List<TLRPC.Message> raw = new ArrayList<>(preselected.size());
@@ -10858,7 +10756,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                     } else if (idx == shift) {
                         loadRealMessagesAsync(account, dialogId, 200, loaded -> {
                             if (loaded.isEmpty()) {
-                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В локальном кэше нет сообщений этого чата", true);
+                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В кэше нет сообщений этого чата", true);
                                 if (host.getParentLayout() != null && !host.isFinishing() && host.getParentActivity() != null) {
                                     host.presentFragment(openForDialog(dialogId));
                                 }
@@ -10869,7 +10767,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                     } else if (idx == shift + 1) {
                         loadRealMessagesAsync(account, dialogId, 40, loaded -> {
                             if (loaded.isEmpty()) {
-                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В локальном кэше нет сообщений этого чата", true);
+                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В кэше нет сообщений этого чата", true);
                                 if (host.getParentLayout() != null && !host.isFinishing() && host.getParentActivity() != null) {
                                     host.presentFragment(openForDialog(dialogId));
                                 }
@@ -10880,7 +10778,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                     } else if (idx == shift + 2) {
                         loadRealMessagesAsync(account, dialogId, 160, loaded -> {
                             if (loaded.isEmpty()) {
-                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В локальном кэше нет сообщений этого чата", true);
+                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В кэше нет сообщений этого чата", true);
                                 return;
                             }
                             showPartialMessagePickerSheet(host, account, dialogId, loaded, chosen -> {
@@ -10908,7 +10806,7 @@ public class ColgramFakeChatActivity extends BaseFragment
         Theme.ResourcesProvider rp = host.getResourceProvider();
 
         List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
-        items.add(ColgramUiKit.ChoiceItem.of("Добавить весь чат (до 200 соо)", "Скопирует историю в конец этого фейк-чата", R.drawable.msg_download));
+        items.add(ColgramUiKit.ChoiceItem.of("Добавить весь чат (до 200 соо)", "Скопирует историю в конец этого чата", R.drawable.msg_download));
         items.add(ColgramUiKit.ChoiceItem.of("Добавить последние 40 сообщений", "Быстрый перенос свежей части диалога", R.drawable.msg_forward));
         items.add(ColgramUiKit.ChoiceItem.of("Выбрать часть сообщений вручную", "Отметить галочками нужные сообщения", R.drawable.msg_list));
 
@@ -10923,7 +10821,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                     } else if (idx == 2) {
                         loadRealMessagesAsync(account, sourceDialogId, 160, loaded -> {
                             if (loaded.isEmpty()) {
-                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В локальном кэше нет сообщений", true);
+                                ColgramUiKit.showNotice(host, R.drawable.msg_info, "В кэше нет сообщений", true);
                                 return;
                             }
                             showPartialMessagePickerSheet(host, account, sourceDialogId, loaded, chosen -> {
@@ -11252,7 +11150,7 @@ public class ColgramFakeChatActivity extends BaseFragment
                 }
                 if (target == null) {
                     AndroidUtilities.runOnUIThread(() -> ColgramUiKit.showNotice(
-                            host, R.drawable.msg_info, "Не удалось создать фейк-чат", true));
+                            host, R.drawable.msg_info, "Не удалось создать чат", true));
                     return;
                 }
                 int imported = convertAndInsertRealMessages(appCtx, account, target.id, rawMessages);
