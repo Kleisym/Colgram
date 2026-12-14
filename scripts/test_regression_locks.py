@@ -817,7 +817,7 @@ class Cg16FixLocksTest(unittest.TestCase):
         for sym in (
             "L3_CELLULAR_SYN_PROBE_TIMEOUT_MS = 1800",
             "notifyL3RelayReady()",
-            "awaitL3RelayReady(1_800L)",
+            "awaitL3RelayReady(L3_ZERO_RELAY_AWAIT_MS)",
             "strictL3ShortCircuited",
             "rememberProvenL3Relay(relay);",
             "else if (!telegramTarget)",
@@ -1524,7 +1524,8 @@ class Cg22FixLocksTest(unittest.TestCase):
             "int minRawFailures = cellularNetwork ? 3 : 1;",
             "public static String unifiedUserStatus(",
             "private static final java.util.concurrent.atomic.AtomicBoolean l3AwaitInFlight",
-            "private static volatile long l3AwaitTimedOutEpoch = -1L;",
+            "static final long L3_AWAIT_REARM_COOLDOWN_MS = 4_000L;",
+            "private static volatile long l3AwaitCooldownUntilMs = 0L;",
             "replayRawMtprotoMultiLane(",
             "winningRawStrategy = rawOutcome.winningStrategy;",
             "return systemWide && dualStack;",

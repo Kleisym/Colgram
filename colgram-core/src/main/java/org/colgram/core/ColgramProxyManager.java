@@ -276,7 +276,7 @@ public class ColgramProxyManager {
     private static volatile long tgConnectedSinceElapsedMs = 0L;
     /** Dedicated strict-L3 cold-start pools so harvest/probe NEVER queue behind catalog sweeps. */
     private static final ExecutorService l3FeedFetchers = newBgPool(6, "colgram-l3-feed");
-    private static final ExecutorService l3RelayProbers = newBgPool(20, "colgram-l3-probe");
+    private static final ExecutorService l3RelayProbers = newBgPool(28, "colgram-l3-probe");
     // Separate from the background pool: allows up to 10 concurrent TCP slots for fast 4G/LTE discovery.
     private static final int SELECTION_TCP_PARALLEL = 10;
     private static final int CELLULAR_TCP_PARALLEL = 10;
@@ -595,38 +595,30 @@ public class ColgramProxyManager {
         "https://zakky8.github.io/mtproto-proxy-pro/proxies.json",
     };
     private static final String[] PROXY_SOURCES_SOCKS = {
-        "https://fastly.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-        "https://gcore.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-        "https://fastly.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/socks5.txt",
-        "https://gcore.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
         "https://fastly.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
-        "https://fastly.jsdelivr.net/gh/ErcinDedeoglu/proxies@main/proxies/socks5.txt",
-        "https://gcore.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/socks5.txt",
-        "https://gcore.jsdelivr.net/gh/Zaeem20/FREE_PROXIES_LIST@master/socks5.txt",
-        "https://cdn.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/socks5.txt",
-        "https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
-        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-        "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-        "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text&timeout=5000",
-        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all",
-        "https://proxylist.geonode.com/api/proxy-list?protocols=socks5&limit=80&page=1&sort_by=lastChecked&sort_type=desc",
         "https://api.openproxylist.xyz/socks5.txt",
+        "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text&timeout=5000",
+        "https://proxylist.geonode.com/api/proxy-list?protocols=socks5&limit=80&page=1&sort_by=lastChecked&sort_type=desc",
+        "https://fastly.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/socks5.txt",
+        "https://fastly.jsdelivr.net/gh/ErcinDedeoglu/proxies@main/proxies/socks5.txt",
+        "https://gcore.jsdelivr.net/gh/Zaeem20/FREE_PROXIES_LIST@master/socks5.txt",
         "https://proxyspace.pro/socks5.txt",
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
+        "https://gcore.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/socks5.txt",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all",
+        "https://gcore.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
+        "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/socks5/data.txt",
         "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
     };
 
     /** Reachable public tunnels let us test and, if needed, chain a Telegram proxy. */
     private static final String[] RELAY_SOURCES_HTTP = {
-        "https://fastly.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
         "https://gcore.jsdelivr.net/gh/monosans/proxy-list@main/proxies/http.txt",
         "https://fastly.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/http.txt",
         "https://gcore.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/http.txt",
-        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
-        "https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies/http.txt",
-        "https://cdn.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/http.txt",
         "https://cdn.jsdelivr.net/gh/Zaeem20/FREE_PROXIES_LIST@master/http.txt",
         "https://cdn.jsdelivr.net/gh/iplocate/free-proxy-list@main/protocols/http.txt",
-        "https://cdn.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/http.txt",
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
         "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt",
         "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
         "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
@@ -640,7 +632,19 @@ public class ColgramProxyManager {
         "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/HEAD/http.txt",
         "https://raw.githubusercontent.com/monosans/proxy-list/HEAD/proxies/http.txt"
     };
-    private static final String[] RELAY_SOURCES_SOCKS = PROXY_SOURCES_SOCKS;
+    /** CG38 RC3: Deduplicated fast curated SOCKS5 relay feeds (zero mirror duplication in wave 0). */
+    static final String[] RELAY_SOURCES_SOCKS = {
+        "https://fastly.jsdelivr.net/gh/monosans/proxy-list@main/proxies/socks5.txt",
+        "https://api.openproxylist.xyz/socks5.txt",
+        "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text&timeout=5000",
+        "https://proxylist.geonode.com/api/proxy-list?protocols=socks5&limit=80&page=1&sort_by=lastChecked&sort_type=desc",
+        "https://fastly.jsdelivr.net/gh/vakhov/fresh-proxy-list@master/socks5.txt",
+        "https://fastly.jsdelivr.net/gh/ErcinDedeoglu/proxies@main/proxies/socks5.txt",
+        "https://gcore.jsdelivr.net/gh/Zaeem20/FREE_PROXIES_LIST@master/socks5.txt",
+        "https://proxyspace.pro/socks5.txt",
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
+        "https://gcore.jsdelivr.net/gh/TheSpeedX/PROXY-List@master/socks5.txt",
+    };
     private static final int MAX_RELAYS = 16;
     private static final int MAX_STARTUP_MTPROTO_FEEDS = 3;
     private static final int MAX_STARTUP_JSON_FEEDS = 2;
@@ -1599,6 +1603,15 @@ public class ColgramProxyManager {
             l3ZeroRelayStreak = 0;
             lastL3RelayRefreshAt = 0L;
             l3FirstWinnerSignaled.set(false);
+            // Tear down any strict-L3 local WARP MASQUE H2 bridge on transport/network switch so
+            // returning to Wi-Fi cleanly uses direct WSS without staying stuck on WARP.
+            ColgramWarpMasqueTunnel.stopLocalSocksBridge();
+            if (autoWarpL3FallbackActive && !ColgramDpiBypass.isCellularNetwork()) {
+                autoWarpL3FallbackActive = false;
+                if (appContext != null && !ColgramConfig.isWarpEnabled()) {
+                    try { ColgramWarpTunnel.bringDown(appContext); } catch (Throwable ignored) {}
+                }
+            }
             if (appContext != null) {
                 ColgramDohResolver.prefetchCriticalHosts();
                 if (ColgramDpiBypass.isCellularNetwork() && !ColgramConfig.isWarpEnabled()
@@ -2081,10 +2094,14 @@ public class ColgramProxyManager {
                 if (!ColgramDpiBypass.probeDirectWssEdgeSync()
                         && ColgramDpiBypass.isStrictL3WhitelistDetected()
                         && ColgramDpiBypass.isInternalL3RelayRescueAllowed()) {
+                    maybeStartAutoWarpMasqueH2LocalBridge(appContext);
                     triggerImmediateL3RelayRefresh();
+                } else if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                    ColgramWarpMasqueTunnel.stopLocalSocksBridge();
                 }
             });
         } else {
+            ColgramWarpMasqueTunnel.stopLocalSocksBridge();
             ColgramDpiBypass.resetL3WhitelistCache();
             ColgramDpiBypass.clearTransientCooldowns();
             executor.execute(ColgramDpiBypass::probeStrictL3WhitelistStatus);
@@ -2759,6 +2776,7 @@ public class ColgramProxyManager {
 
     /** Gently nudges tgnet with native_resumeNetwork(a, false) + checkConnection() without dropping sockets. */
     static void tgnetSoftResume(String reason) {
+        testSoftResumeCount.incrementAndGet();
         try {
             ensureTgReflection();
             if (tgCmGetInstance == null || tgCmCheckConnection == null) return;
@@ -2787,9 +2805,9 @@ public class ColgramProxyManager {
                 }
                 checkConn.invoke(inst);
             }
-            Log.i(TAG, "TGNET_SOFT_RESUME reason=" + reason);
+            try { Log.i(TAG, "TGNET_SOFT_RESUME reason=" + reason); } catch (Throwable ignored) {}
         } catch (Throwable t) {
-            Log.d(TAG, "tgnetSoftResume fallback (" + reason + "): " + t);
+            try { Log.d(TAG, "tgnetSoftResume fallback (" + reason + "): " + t); } catch (Throwable ignored) {}
             tgnetCheckConnection();
         }
     }
@@ -2863,6 +2881,63 @@ public class ColgramProxyManager {
                 || (reason != null && reason.startsWith("overlay transport changed"));
     }
 
+    /**
+     * CG38 RC1: Only toggle {@code native_setNetworkAvailable(..., false, ...)} when the OS is truly
+     * offline ({@code defaultNetworkLost == true} or ConnectivityManager reports no online network).
+     * Toggling it while online pins native {@code tgnet} in {@code ConnectionStateWaitingForNetwork}
+     * ("Ожидание сети") for the entire duration of the next dial attempt (~5s loop).
+     */
+    static boolean shouldToggleNetworkUnavailableOnReconnect(boolean osNetworkOffline, boolean connectivityOnline) {
+        return osNetworkOffline || !connectivityOnline;
+    }
+
+    private static volatile Boolean testOnlineOverride = null;
+    private static final java.util.concurrent.atomic.AtomicInteger testSetNetworkUnavailableCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicInteger testResetLocalSessionsCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicInteger testSoftResumeCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    static void resetReconnectCountersForTest(Boolean onlineOverride) {
+        testOnlineOverride = onlineOverride;
+        testSetNetworkUnavailableCount.set(0);
+        testResetLocalSessionsCount.set(0);
+        testSoftResumeCount.set(0);
+        lastForceReconnectAtMs = 0L;
+        forceReconnectFailureStreak = 0;
+    }
+
+    static int getTestSetNetworkUnavailableCount() {
+        return testSetNetworkUnavailableCount.get();
+    }
+
+    static int getTestResetLocalSessionsCount() {
+        return testResetLocalSessionsCount.get();
+    }
+
+    static int getTestSoftResumeCount() {
+        return testSoftResumeCount.get();
+    }
+
+    static void invokeForceReconnectForTest(String reason) {
+        tgnetForceReconnect(reason);
+    }
+
+    private static void resetWedgedLocalSessionsForReconnect(String reason) {
+        testResetLocalSessionsCount.incrementAndGet();
+        try {
+            if (reason != null && reason.contains("updating")) {
+                int reaped = ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(WEDGED_UPDATING_MAIN_DC_SILENT_MS);
+                if (reaped <= 0) {
+                    ColgramDpiBypass.reapStaleSessions(WEDGED_UPDATING_MAIN_DC_SILENT_MS, 0L);
+                }
+            } else {
+                ColgramDpiBypass.closeAllActiveSessions();
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void tgnetForceReconnect(String reason) {
         long now = safeClockMs();
         boolean hardNetworkChange = isHardNetworkChangeReason(reason);
@@ -2897,8 +2972,10 @@ public class ColgramProxyManager {
                         }, delayMs, TimeUnit.MILLISECONDS);
                     }
                 } else {
-                    Log.i(TAG, "TGNET_FORCE_RECONNECT suppressed by circuit breaker backoffMs="
-                            + requiredCooldownMs + " elapsedMs=" + elapsed + " reason=" + reason);
+                    try {
+                        Log.i(TAG, "TGNET_FORCE_RECONNECT suppressed by circuit breaker backoffMs="
+                                + requiredCooldownMs + " elapsedMs=" + elapsed + " reason=" + reason);
+                    } catch (Throwable ignored) {}
                     tgnetSoftResume(reason + " (backoff)");
                 }
                 return;
@@ -2909,7 +2986,23 @@ public class ColgramProxyManager {
                 forceReconnectFailureStreak = Math.min(3, forceReconnectFailureStreak + 1);
             }
         }
-        tgnetSoftResume(reason + " (pre-toggle)");
+        int[] netState = queryOnlineNetworkState(appContext);
+        boolean online = testOnlineOverride != null ? testOnlineOverride : (netState[0] != 0);
+        boolean toggleOffline = shouldToggleNetworkUnavailableOnReconnect(defaultNetworkLost, online);
+        // CG38 RC1: While OS connectivity is online, NEVER toggle native_setNetworkAvailable(false)
+        // (which flashes "Ожидание сети" for ~5s on every retry). Instead RST wedged local sessions
+        // via SO_LINGER=0 so tgnet redials cleanly in ConnectionStateConnectingViaProxy + soft-resume.
+        if (!toggleOffline) {
+            resetWedgedLocalSessionsForReconnect(reason);
+            tgnetSoftResume(reason + " (rst-redial)");
+            try {
+                Log.i(TAG, "TGNET_FORCE_RECONNECT online_rst_redial=true streak="
+                        + forceReconnectFailureStreak + " reason=" + reason);
+            } catch (Throwable ignored) {}
+            return;
+        }
+        testSetNetworkUnavailableCount.incrementAndGet();
+        tgnetSoftResume(reason + " (offline-toggle)");
         try {
             ensureTgReflection();
             if (tgCmGetInstance == null || tgCmSetNetAvail == null || tgCmCheckConnection == null) {
@@ -2922,8 +3015,6 @@ public class ColgramProxyManager {
             java.lang.reflect.Method ucGet = tgUcGetInstance;
             java.lang.reflect.Method isAct = tgUcIsActivated;
             int selected = selectedAccountSlot();
-            int[] netState = queryOnlineNetworkState(appContext);
-            boolean online = netState[0] != 0;
             int netType = netState[1];
             boolean isSlow = netState[2] != 0;
             int nudged = 0;
@@ -2954,10 +3045,12 @@ public class ColgramProxyManager {
                 }
                 nudged++;
             }
-            Log.i(TAG, "TGNET_FORCE_RECONNECT accounts=" + nudged + " online=" + online
-                    + " streak=" + forceReconnectFailureStreak + " reason=" + reason);
+            try {
+                Log.i(TAG, "TGNET_FORCE_RECONNECT accounts=" + nudged + " online=" + online
+                        + " streak=" + forceReconnectFailureStreak + " reason=" + reason);
+            } catch (Throwable ignored) {}
         } catch (Throwable t) {
-            Log.w(TAG, "tgnetForceReconnect fallback (" + reason + "): " + t);
+            try { Log.w(TAG, "tgnetForceReconnect fallback (" + reason + "): " + t); } catch (Throwable ignored) {}
             tgnetCheckConnection();
         }
     }
@@ -2977,17 +3070,24 @@ public class ColgramProxyManager {
             final int account = selectedAccountSlot();
             executor.execute(() -> {
                 if (!ColgramRouteEpoch.isCurrent(routeEpoch)) return;
+                ColgramDpiBypass.closeAllActiveSessions();
+                testResetLocalSessionsCount.incrementAndGet();
+                int[] netState = queryOnlineNetworkState(context);
+                boolean online = testOnlineOverride != null ? testOnlineOverride : (netState[0] != 0);
+                boolean toggleOffline = shouldToggleNetworkUnavailableOnReconnect(defaultNetworkLost, online);
+                if (!toggleOffline) {
+                    tgnetSoftResume("overlay transport changed");
+                    Log.i(TAG, "OVERLAY_RECONNECT account=" + account + " local_base=true online_rst_redial=true");
+                    return;
+                }
+                testSetNetworkUnavailableCount.incrementAndGet();
                 try {
                     Class<?> cm = Class.forName("org.telegram.tgnet.ConnectionsManager");
                     Object instance = cm.getMethod("getInstance", int.class).invoke(null, account);
-                    int[] netState = queryOnlineNetworkState(context);
                     java.lang.reflect.Method setNetAvail = cm.getMethod(
                             "native_setNetworkAvailable", int.class, boolean.class, int.class, boolean.class);
                     try {
                         setNetAvail.invoke(null, account, false, 1, false);
-                        if (netState[0] != 0) {
-                            setNetAvail.invoke(null, account, true, netState[1], netState[2] != 0);
-                        }
                     } finally {
                         // Always restore the captured account, even if the user changed routes meanwhile.
                         cm.getMethod("checkConnection").invoke(instance);
@@ -4263,6 +4363,7 @@ public class ColgramProxyManager {
     /** Immediately persists a relay that has actually carried live Telegram traffic. */
     public static void rememberProvenL3Relay(ColgramProxyChain.Relay relay) {
         if (relay == null || relay.host == null || relay.host.isEmpty() || relay.port <= 0) return;
+        if (isLoopbackHost(relay.host)) return;
         String k = (relay.socks ? "S|" : "H|") + relay.host + "|" + relay.port;
         provenRelayKeys.add(k);
         deadRelayUntil.remove(relay.host + ":" + relay.port);
@@ -4327,7 +4428,7 @@ public class ColgramProxyManager {
                     if (r == null || r.dead || r.rttMs < 0 || r.host == null || r.host.isEmpty() || r.port <= 0) {
                         continue;
                     }
-                    if (isRelayDead(r.host, r.port)) continue;
+                    if (isLoopbackHost(r.host) || isRelayDead(r.host, r.port)) continue;
                     String k = (r.socks ? "S|" : "H|") + r.host + "|" + r.port;
                     lines.putIfAbsent(k, k + "|" + r.rttMs + "|1|1");
                     if (lines.size() >= MAX_REMEMBERED_RELAYS) break;
@@ -5525,7 +5626,7 @@ public static void reportProxyFailure() {
             l3RelayProbers.execute(() -> {
                 try {
                     if (liveFound.get() >= 4) return;
-                    int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                    int rtt = probeRelayProtocol(relay, relayProbeTimeoutMs(relay.socks));
                     recordL3HarvestProbeOutcome(relay, rtt, liveFound, waveGate);
                 } finally {
                     finishL3HarvestTask(activeTasks, waveGate, discoveryFinishedFired);
@@ -5541,6 +5642,9 @@ public static void reportProxyFailure() {
                     if (liveFound.get() >= 4) return;
                     List<ColgramProxyChain.Relay> source = new ArrayList<>();
                     collectRelayFeed(feedUrl, isSocks, source);
+                    if (source.size() > 1) {
+                        Collections.shuffle(source);
+                    }
                     for (final ColgramProxyChain.Relay relay : source) {
                         if (liveFound.get() >= 4) break;
                         if (relay == null || isRelayDead(relay.host, relay.port)) continue;
@@ -5550,7 +5654,7 @@ public static void reportProxyFailure() {
                         l3RelayProbers.execute(() -> {
                             try {
                                 if (liveFound.get() >= 4) return;
-                                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                                int rtt = probeRelayProtocol(relay, relayProbeTimeoutMs(relay.socks));
                                 recordL3HarvestProbeOutcome(relay, rtt, liveFound, waveGate);
                             } finally {
                                 finishL3HarvestTask(activeTasks, waveGate, discoveryFinishedFired);
@@ -5564,7 +5668,7 @@ public static void reportProxyFailure() {
         }
 
         try {
-            waveGate.await(3_500L, TimeUnit.MILLISECONDS);
+            waveGate.await(L3_HARVEST_WAVE_AWAIT_MS, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
@@ -5627,7 +5731,7 @@ public static void reportProxyFailure() {
         try {
             String body;
             try {
-                body = httpGetL3Fast(url, 2_200);
+                body = httpGetL3Fast(url, 4_500);
             } catch (IOException fastErr) {
                 if (ColgramDpiBypass.isStrictL3WhitelistDetected()) throw fastErr;
                 body = httpGet(url);
@@ -5804,9 +5908,40 @@ public static void reportProxyFailure() {
         }), 5, TimeUnit.SECONDS);
     }
 
-    /** Parses host:port lines out of a relay list. */
+    /** Parses host:port lines or Geonode JSON lists out of a relay feed. */
     private static void collectRelays(String body, boolean socks, List<ColgramProxyChain.Relay> out, boolean countryColumn) {
         if (body == null) return;
+        int cap = Math.max(MAX_RELAYS * 3, MAX_L3_HARVEST_RELAYS_PER_PASS * 2);
+        String trimmed = body.trim();
+        if (trimmed.startsWith("{")) {
+            try {
+                JSONObject root = new JSONObject(trimmed);
+                JSONArray data = root.optJSONArray("data");
+                if (data != null) {
+                    for (int i = 0; i < data.length(); i++) {
+                        JSONObject row = data.optJSONObject(i);
+                        if (row == null) continue;
+                        String ip = row.optString("ip", "").trim();
+                        int port = row.optInt("port", 0);
+                        if (port <= 0) {
+                            try { port = Integer.parseInt(row.optString("port", "0").trim()); }
+                            catch (NumberFormatException ignored) {}
+                        }
+                        if (port < 1 || port > 65535 || !ColgramProxyPolicy.isPublicHost(ip)) continue;
+                        boolean duplicate = false;
+                        for (ColgramProxyChain.Relay existing : out) {
+                            if (existing.host.equals(ip) && existing.port == port && existing.socks == socks) {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                        if (!duplicate) out.add(new ColgramProxyChain.Relay(ip, port, socks));
+                        if (out.size() >= cap) return;
+                    }
+                    if (!out.isEmpty()) return;
+                }
+            } catch (Throwable ignored) {}
+        }
         for (String line : body.split("\\r?\\n")) {
             ColgramProxyPolicy.Endpoint endpoint = ColgramProxyPolicy.parseEndpoint(line, socks ? "socks5" : "http", countryColumn);
             if (endpoint == null) continue;
@@ -5818,7 +5953,7 @@ public static void reportProxyFailure() {
                 }
             }
             if (!duplicate) out.add(new ColgramProxyChain.Relay(endpoint.host, endpoint.port, socks));
-            if (out.size() >= MAX_RELAYS * 3) return;
+            if (out.size() >= cap) return;
         }
     }
 
@@ -6001,6 +6136,11 @@ public static void reportProxyFailure() {
         throw firstFailure != null ? firstFailure : new IOException("feed deadline exceeded");
     }
 
+    static boolean shouldUseLoopbackBridgeInL3FastFetch(boolean strictL3, boolean localBound,
+                                                        boolean systemVpn, boolean overlayVpn) {
+        return !strictL3 && localBound && !systemVpn && !overlayVpn;
+    }
+
     /** Fast cold-start L3 feed fetcher with bounded per-feed connect/read budget (never stalls 6-8s). */
     private static String httpGetL3Fast(String sourceUrl, int budgetMs) throws IOException {
         java.net.URL url = new java.net.URL(sourceUrl);
@@ -6008,10 +6148,18 @@ public static void reportProxyFailure() {
             throw new IOException("expected an HTTPS source");
         }
         int bounded = Math.max(1_200, budgetMs);
-        if (ColgramDpiBypass.isBound() && !hasSystemVpn(appContext) && !ColgramDpiBypass.isOverlayVpnActive()) {
+        final boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected();
+        // CG38 RC3: Never route L3 feed fetches through 127.0.0.1:9876 when strictL3WhitelistDetected
+        // is active; dial public relay feeds DIRECTLY (NO_PROXY / native multi-split) first!
+        if (!strictL3 && ColgramDpiBypass.isBound() && !hasSystemVpn(appContext) && !ColgramDpiBypass.isOverlayVpnActive()) {
             try {
                 return httpGetViaDpiBypassBridge(url, Math.min(bounded, dpiBypassFeedBudgetMs()));
             } catch (IOException ignoredLocal) {}
+        }
+        if (strictL3) {
+            try {
+                return httpGetOnce(url, java.net.Proxy.NO_PROXY, false, Math.min(bounded, 3_000));
+            } catch (IOException ignoredDirect) {}
         }
         try {
             String desyncBody = httpGetViaNativeMultiSplit(url, bounded);
@@ -6262,7 +6410,12 @@ public static void reportProxyFailure() {
                 if (file == null || file.isEmpty()) file = "/";
                 targetUrl = new java.net.URL("https", pinnedIp, url.getPort() > 0 ? url.getPort() : 443, file);
             } else if (proxy == java.net.Proxy.NO_PROXY && ColgramDpiBypass.isStrictL3WhitelistDetected()) {
-                throw new IOException("DoH unresolved on strict-L3 network for " + host);
+                // Allow system DNS fallback for non-Telegram public relay feeds on strict-L3 carriers
+                // (e.g. jsdelivr/openproxylist/proxyscrape) while never trusting carrier DNS for Telegram.
+                String lowerHost = host.toLowerCase(java.util.Locale.ROOT);
+                if (lowerHost.contains("telegram") || lowerHost.endsWith(".t.me")) {
+                    throw new IOException("DoH unresolved on strict-L3 network for " + host);
+                }
             }
         }
         try {
@@ -9790,13 +9943,17 @@ public static void reportProxyFailure() {
     }
 
     static final int MAX_L3_HARVEST_FEEDS_PER_PASS = 3;
-    static final int MAX_L3_HARVEST_RELAYS_PER_PASS = 20;
-    private static final long L3_RELAY_REFRESH_COOLDOWN_MS = 10L * 60_000L;
+    static final int MAX_L3_HARVEST_RELAYS_PER_PASS = 96;
+    static final int L3_RELAY_PROBE_SOCKS_TIMEOUT_MS = 2_500;
+    static final int L3_RELAY_PROBE_HTTP_TIMEOUT_MS = 2_800;
+    static final long L3_HARVEST_WAVE_AWAIT_MS = 6_500L;
+    private static final long L3_RELAY_REFRESH_COOLDOWN_MS = 60_000L;
     private static final long DEAD_RELAY_TTL_MS = 180_000L;
-    private static final long L3_EMERGENCY_WARP_COOLDOWN_MS = 120_000L;
+    private static final long L3_EMERGENCY_WARP_COOLDOWN_MS = 30_000L;
     private static final int TIER2_RELAY_RTT_OFFSET_MS = 600;
     private static volatile long lastL3RelayRefreshAt = 0L;
     private static volatile long lastEmergencyWarpProbeAt = 0L;
+    private static volatile boolean autoWarpL3FallbackActive = false;
     private static volatile int l3RelayRound = 0;
     private static volatile int l3ZeroRelayStreak = 0;
     private static final java.util.concurrent.atomic.AtomicBoolean l3FirstWinnerSignaled =
@@ -9804,15 +9961,84 @@ public static void reportProxyFailure() {
     private static final java.util.Map<String, Long> deadRelayUntil =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    static int relayProbeTimeoutMs(boolean socks) {
+        return socks ? L3_RELAY_PROBE_SOCKS_TIMEOUT_MS : L3_RELAY_PROBE_HTTP_TIMEOUT_MS;
+    }
+
     /**
-     * When strict-L3 LTE has zero live relays for >= 8s, checks whether built-in WARP/MASQUE is
-     * already VPN-consented and available as an emergency Layer-3 fallback (never interrupts UI or
-     * steals focus if VPN consent hasn't been granted).
+     * CG38 Universal Auto WARP MASQUE H2 Rescue predicate: spins up the zero-VPN-permission local
+     * SOCKS5 WARP MASQUE H2 bridge ({@code 127.0.0.1:<port>}) whenever strict-L3 carrier blocking is
+     * confirmed with zero direct Layer-1 success and no user VPN/WARP already active.
+     */
+    static boolean shouldAutoStartWarpMasqueLocalBridge(
+            boolean strictL3Detected,
+            boolean directWorkedOnEpoch,
+            boolean userWarpEnabled,
+            boolean externalSystemVpn,
+            boolean overlayVpnActive,
+            boolean networkOffline,
+            boolean rescueAllowed) {
+        return strictL3Detected && !directWorkedOnEpoch && !userWarpEnabled
+                && !externalSystemVpn && !overlayVpnActive && !networkOffline && rescueAllowed;
+    }
+
+    static boolean maybeStartAutoWarpMasqueH2LocalBridge(Context ctx) {
+        boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected();
+        boolean directWorked = ColgramDpiBypass.isDirectAlreadyWorkingOnEpoch(ColgramDpiBypass.currentNetworkEpoch());
+        boolean userWarp = ColgramConfig.isWarpEnabled() || ColgramWarpTunnel.isUp();
+        boolean extVpn = hasSystemVpn(ctx);
+        boolean overlay = ColgramDpiBypass.isOverlayVpnActive();
+        boolean rescueAllowed = ColgramConfig.isAutoProxyEnabled() || ColgramDpiBypass.isInternalL3RelayRescueAllowed();
+        if (!shouldAutoStartWarpMasqueLocalBridge(
+                strictL3, directWorked, userWarp, extVpn, overlay, defaultNetworkLost, rescueAllowed)) {
+            return false;
+        }
+        if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+            return true;
+        }
+        ColgramWarpMasqueTunnel.startLocalSocksBridgeAsync(ctx, ColgramProxyManager::onWarpMasqueLocalBridgeReady);
+        return true;
+    }
+
+    static void onWarpMasqueLocalBridgeReady() {
+        int port = ColgramWarpMasqueTunnel.activeLocalSocksPort();
+        if (port <= 0) return;
+        l3ZeroRelayStreak = 0;
+        ColgramDpiBypass.notifyL3RelayReady();
+        ColgramDpiBypass.clearTransientCooldowns();
+        try {
+            Log.i(TAG, "CG38 auto WARP MASQUE H2 local relay ready at 127.0.0.1:" + port);
+        } catch (Throwable ignored) {}
+        if (appContext != null && ColgramDpiBypass.isStrictL3WhitelistDetected() && !isTelegramConnected()) {
+            executor.execute(() -> tgnetSoftResume("warp-masque-h2-ready"));
+        }
+    }
+
+    private static ColgramProxyChain.Relay activeWarpMasqueLocalRelay() {
+        if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) return null;
+        if (ColgramConfig.isWarpEnabled() || hasSystemVpn(appContext) || ColgramDpiBypass.isOverlayVpnActive()) {
+            return null;
+        }
+        int port = ColgramWarpMasqueTunnel.activeLocalSocksPort();
+        if (port <= 0) return null;
+        ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay("127.0.0.1", port, true);
+        relay.rttMs = 1;
+        relay.dead = false;
+        return relay;
+    }
+
+    /**
+     * When strict-L3 LTE has zero live relays for >= 8s, immediately starts the zero-VPN-permission
+     * local WARP MASQUE H2 SOCKS5 bridge (and, if VPN consent is already granted, also considers
+     * full-tunnel WARP/MASQUE as emergency fallback without ever popping a VPN consent dialog).
      */
     public static void triggerEmergencyWarpProbeIfAvailable() {
         final Context ctx = appContext;
-        if (ctx == null || ColgramConfig.isWarpEnabled() || ColgramWarpTunnel.isUp()
-                || !ColgramWarpTunnel.isBackendAvailable()) {
+        if (ctx == null || ColgramConfig.isWarpEnabled() || ColgramWarpTunnel.isUp()) {
+            return;
+        }
+        maybeStartAutoWarpMasqueH2LocalBridge(ctx);
+        if (!ColgramWarpTunnel.isBackendAvailable()) {
             return;
         }
         String sysSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
@@ -9827,11 +10053,15 @@ public static void reportProxyFailure() {
         lastEmergencyWarpProbeAt = now;
         try {
             if (android.net.VpnService.prepare(ctx) != null) {
-                // User has not granted Android VPN consent yet; stay on Layer-2 relay discovery without prompting.
-                Log.i(TAG, "strict-L3 0-relay 8s: WARP/MASQUE available (awaiting VPN consent)");
+                // User has not granted Android VPN consent yet; local MASQUE H2 SOCKS5 bridge + Layer-2
+                // relay discovery keep Telegram connected without prompting for VPN permission.
+                Log.i(TAG, "strict-L3 0-relay: local WARP MASQUE H2 bridge active/starting (no VPN consent needed)");
                 return;
             }
-            Log.w(TAG, "strict-L3 0-relay 8s: triggering emergency WARP/MASQUE L3 fallback");
+            if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+                return;
+            }
+            Log.w(TAG, "strict-L3 0-relay: triggering emergency WARP/MASQUE L3 fallback");
             final long epoch = ColgramRouteEpoch.snapshot();
             executor.execute(() -> {
                 try {
@@ -9839,10 +10069,14 @@ public static void reportProxyFailure() {
                     if (ColgramDpiBypass.activeSystemDpiVpn() == null
                             && !"starting".equals(st) && !"running".equals(st)
                             && ColgramDpiBypass.isStrictL3WhitelistDetected()
+                            && !ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
                             && getReachableRelays().isEmpty()
                             && !isTelegramConnected()
                             && !ColgramWarpTunnel.isUp()) {
                         ColgramWarpTunnel.bringUp(ctx, epoch);
+                        if (ColgramWarpTunnel.isUp()) {
+                            autoWarpL3FallbackActive = true;
+                        }
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "emergency WARP/MASQUE L3 fallback unavailable: " + t.getMessage());
@@ -9973,6 +10207,12 @@ public static void reportProxyFailure() {
             ColgramProxyChain.applyStabilityStats(r);
         }
         out.sort(ColgramProxyChain::compareRelaysByStability);
+        // CG38: Always prioritize the zero-churn local WARP MASQUE H2 SOCKS5 bridge at slot 0
+        // under strict-L3 carriers so Telegram never churns on volatile free public SOCKS5 lists.
+        ColgramProxyChain.Relay warpLocal = activeWarpMasqueLocalRelay();
+        if (warpLocal != null) {
+            out.add(0, warpLocal);
+        }
         return out;
     }
 
@@ -10031,21 +10271,36 @@ public static void reportProxyFailure() {
 
     static long l3RelayRefreshCooldownMs() {
         int streak = l3ZeroRelayStreak;
-        if (streak <= 0) return 15_000L;
-        if (streak == 1) return 60_000L;
-        if (streak == 2) return 3L * 60_000L;
+        if (streak <= 0) return 10_000L;
+        if (streak == 1) return 20_000L;
+        if (streak == 2) return 45_000L;
         return L3_RELAY_REFRESH_COOLDOWN_MS;
     }
 
+    static boolean shouldAllowL3RelayRefresh(boolean foregroundOrLaunching,
+                                             boolean hasSystemDpiVpn,
+                                             boolean foregroundServiceRunning,
+                                             boolean telegramConnected) {
+        return foregroundOrLaunching || hasSystemDpiVpn || (foregroundServiceRunning && !telegramConnected);
+    }
+
     /**
-     * Immediately warms the SOCKS5/relay pool (non-overlapping, rate-limited) when a mobile
-     * tower is confirmed to L3-drop Telegram SYNs and no reachable Layer-2 relays exist yet.
+     * Immediately warms the SOCKS5/relay pool AND local WARP MASQUE H2 bridge (non-overlapping,
+     * rate-limited) when a mobile tower is confirmed to L3-drop Telegram SYNs.
      */
     public static void triggerImmediateL3RelayRefresh() {
         Context ctx = appContext;
         if (ctx == null || mainHandler == null || isProxySelectionPending()) return;
-        if (!ColgramUiBridge.isForegroundOrLaunching() && ColgramDpiBypass.activeSystemDpiVpn() == null) return;
+        if (!shouldAllowL3RelayRefresh(
+                ColgramUiBridge.isForegroundOrLaunching(),
+                ColgramDpiBypass.activeSystemDpiVpn() != null,
+                ColgramForegroundService.isServiceRunning(),
+                isTelegramConnected())) {
+            return;
+        }
         if (!ColgramConfig.isAutoProxyEnabled() && !ColgramDpiBypass.isInternalL3RelayRescueAllowed()) return;
+        // Spin up built-in zero-churn local WARP MASQUE H2 SOCKS5 bridge in parallel with L3 relay harvest.
+        maybeStartAutoWarpMasqueH2LocalBridge(ctx);
         int reachableCount = getReachableRelays().size();
         if (reachableCount >= 4) return;
         long now;
@@ -10093,7 +10348,7 @@ public static void reportProxyFailure() {
             if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
             if (++probedRelays > maxRemembered) break;
             l3RelayProbers.execute(() -> {
-                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                int rtt = probeRelayProtocol(relay, relayProbeTimeoutMs(relay.socks));
                 relay.rttMs = rtt;
                 relay.dead = rtt < 0;
                 if (rtt >= 0) {
@@ -10119,7 +10374,7 @@ public static void reportProxyFailure() {
             if (relay == null || relay.rttMs >= 0 || isRelayDead(relay.host, relay.port)) continue;
             if (++probedRelays > maxTargets) break;
             l3RelayProbers.execute(() -> {
-                int rtt = probeRelayProtocol(relay, relay.socks ? 1_200 : 1_600);
+                int rtt = probeRelayProtocol(relay, relayProbeTimeoutMs(relay.socks));
                 relay.rttMs = rtt;
                 relay.dead = rtt < 0;
                 if (rtt >= 0) {
@@ -10174,6 +10429,8 @@ public static void reportProxyFailure() {
         l3ZeroRelayStreak = 0;
         lastL3RelayRefreshAt = 0L;
         l3FirstWinnerSignaled.set(false);
+        autoWarpL3FallbackActive = false;
+        testOnlineOverride = null;
         synchronized (relayPool) {
             relayPool.clear();
         }
@@ -10244,6 +10501,7 @@ public static void reportProxyFailure() {
 
     /** Cheap gate for the listener's gateway fallback: is there anything to hand off to. */
     public static boolean hasReachableRelays() {
+        if (activeWarpMasqueLocalRelay() != null) return true;
         synchronized (relayPool) {
             for (ColgramProxyChain.Relay r : relayPool) {
                 if (r != null && !r.dead && r.rttMs >= 0 && !isRelayDead(r.host, r.port)) return true;

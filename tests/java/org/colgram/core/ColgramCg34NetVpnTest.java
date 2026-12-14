@@ -141,12 +141,13 @@ public final class ColgramCg34NetVpnTest {
         check(s1 != null && s1.rawDcId() == -4 && s1.isMediaSession(),
                 "forcePatchDc=true with +4 must preserve valid existing media DC -4");
 
-        // 2. Positive existing +4 with explicit target media DC -4 MUST still patch to -4
+        // 2. Valid positive Main-DC +4 MUST ALSO be preserved when ambiguous media-candidate IP
+        //    heuristic passes -4 with forcePatchDc=true (CG38 RC6: prevents infinite "Обновление...")
         byte[] genericDc4 = buildObfuscated2Header(4);
         ColgramTelegramWsBridge.Obfuscated2FrameSplitter s2 =
                 ColgramTelegramWsBridge.Obfuscated2FrameSplitter.create(genericDc4, 64, -4, true);
-        check(s2 != null && s2.rawDcId() == -4 && s2.isMediaSession(),
-                "forcePatchDc=true with -4 must upgrade +4 to media DC -4");
+        check(s2 != null && s2.rawDcId() == 4 && !s2.isMediaSession(),
+                "forcePatchDc=true with -4 must preserve valid existing Main-DC +4");
 
         // 3. Different DC (-2 vs +4) MUST still overwrite to target +4
         byte[] mediaDc2 = buildObfuscated2Header(-2);

@@ -135,7 +135,7 @@ class Cg34NetVpnContractsTest(unittest.TestCase):
         self.assertIn("final android.net.VpnService retryVpn = (call != null) ? call.vpn : null;", dpi)
 
         ws = _read(CORE / "ColgramTelegramWsBridge.java")
-        self.assertIn("preserveValidMediaSign", ws)
+        self.assertIn("preserveValidSameDcSign", ws)
         self.assertIn("final boolean wantProtected = false;", ws)
 
         dc = _read(CORE / "ColgramTelegramDcAddresses.java")

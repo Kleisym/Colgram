@@ -1726,6 +1726,16 @@ public final class ColgramTelegramWsBridge {
         return dialDcInternal(normDc, media, protector, fdProtector, true, selfExcludedSoftFallback);
     }
 
+    public static WsSession dialSignedDc(int signedDc,
+                                         ColgramDohResolver.SocketProtector protector,
+                                         ColgramNativeDesync.FdProtector fdProtector,
+                                         boolean selfExcludedSoftFallback) {
+        int normDc = Obfuscated2FrameSplitter.normalizeDcId(signedDc);
+        if (normDc < 1 || normDc > 5) return null;
+        boolean media = Obfuscated2FrameSplitter.isMediaDcId(signedDc);
+        return dialDcInternal(normDc, media, protector, fdProtector, true, selfExcludedSoftFallback);
+    }
+
     @FunctionalInterface
     interface FreshDcDialer {
         WsSession dial(int signedDc,
@@ -1861,8 +1871,12 @@ public final class ColgramTelegramWsBridge {
         int effPref = (!canNative && isNativeFragMode(currentPreferred))
                 ? FRAG_TLS_RECORD_SNI : currentPreferred;
         int secondRealMode = canNative ? FRAG_NATIVE_MULTI_SPLIT_TLSREC : FRAG_TCP_SNI;
+        // CG38 NetPulse wire parity: include FRAG_SPOOF_SNI_PLAIN (mode=11, single TLS 1.3 record
+        // + spoofed RU-whitelist SNI, 320ms live win vs 1720ms split timeout) in slot 0/1 alongside
+        // FRAG_TLS_RECORD_SNI and FRAG_SPOOF_SNI_TLSREC.
         int[] pool = new int[]{
                 effPref,
+                FRAG_SPOOF_SNI_PLAIN,
                 FRAG_TLS_RECORD_SNI,
                 FRAG_SPOOF_SNI_TLSREC,
                 secondRealMode,
@@ -2130,7 +2144,7 @@ public final class ColgramTelegramWsBridge {
                     coldModes = buildColdRaceModes(
                             preferredFragMode, canNative, cellularNetwork, hasPersistedCellHint);
                     if (coldModes.length == 0) {
-                        coldModes = new int[]{FRAG_TLS_RECORD_SNI, FRAG_SPOOF_SNI_TLSREC, FRAG_NO_SNI_TLSREC};
+                        coldModes = new int[]{FRAG_SPOOF_SNI_PLAIN, FRAG_TLS_RECORD_SNI, FRAG_SPOOF_SNI_TLSREC, FRAG_NO_SNI_TLSREC};
                     }
                     coldDelaysMs = buildColdRaceDelaysMs(cellularNetwork, hasPersistedCellHint);
                 }
@@ -2355,8 +2369,8 @@ public final class ColgramTelegramWsBridge {
                         FRAG_TLS_RECORD_SNI,
                         FRAG_SPOOF_SNI_TLSREC,
                         FRAG_NO_SNI_TLSREC,
-                        FRAG_NATIVE_MULTI_SPLIT_TLSREC,
                         FRAG_SPOOF_SNI_PLAIN,
+                        FRAG_NATIVE_MULTI_SPLIT_TLSREC,
                         FRAG_SPOOF_SNI_ALT,
                         FRAG_TCP_SNI,
                         FRAG_NATIVE_COMPACT_4_RECORD,
@@ -2743,12 +2757,17 @@ public final class ColgramTelegramWsBridge {
         int wireDcId = media ? -normDc : normDc;
         String host = (realHost != null && !realHost.isEmpty()) ? realHost : primaryWssHostForSignedDc(wireDcId);
         String label = (relayLabel != null && !relayLabel.isEmpty()) ? relayLabel : host;
-        String tlsSni = pickSpoofSni(FRAG_SPOOF_SNI_TLSREC);
+        boolean localMasqueRelay = label.startsWith("127.0.0.1:") || label.startsWith("[::1]:") || label.startsWith("localhost:");
+        String tlsSni = localMasqueRelay ? host : pickSpoofSni(FRAG_SPOOF_SNI_TLSREC);
         SSLSocket ssl = null;
         try {
             relayTcpSocket.setTcpNoDelay(true);
-            SSLSocketFactory sf = ColgramNativeDesync.createEngineSslSocketFactory();
-            Socket underlying = new FragmentedHelloSocket(relayTcpSocket, tlsSni, FRAG_TCP_2BYTE_SNI);
+            SSLSocketFactory sf = localMasqueRelay
+                    ? (SSLSocketFactory) SSLSocketFactory.getDefault()
+                    : ColgramNativeDesync.createEngineSslSocketFactory();
+            Socket underlying = localMasqueRelay
+                    ? relayTcpSocket
+                    : new FragmentedHelloSocket(relayTcpSocket, tlsSni, FRAG_TCP_2BYTE_SNI);
             ssl = (SSLSocket) sf.createSocket(underlying, host, 443, true);
             try {
                 SSLParameters params = ssl.getSSLParameters();
@@ -2758,7 +2777,7 @@ public final class ColgramTelegramWsBridge {
                 ssl.setSSLParameters(params);
             } catch (Throwable ignored) {}
             ssl.setTcpNoDelay(true);
-            ssl.setSoTimeout(Math.max(3000, handshakeReadTimeoutMs()));
+            ssl.setSoTimeout(Math.max(localMasqueRelay ? 4500 : 3000, handshakeReadTimeoutMs()));
             ssl.startHandshake();
             if (!verifyOfficialTelegramSession(ssl.getSession(), host)) {
                 throw new IOException("TLS cert not official Telegram edge over relay for " + host);
@@ -2877,12 +2896,14 @@ public final class ColgramTelegramWsBridge {
                 int existingRawDc = (short) (((data[60] ^ ks[60]) & 0xff)
                         | (((data[61] ^ ks[61]) & 0xff) << 8));
                 int effectiveRawDc = existingRawDc;
-                // Preserve an already-valid negative media DC id on the same DC when a prefix heuristic
-                // only inferred a positive generic DC id (prevents breaking media_only channel audio).
-                boolean preserveValidMediaSign = existingRawDc < 0 && dcId > 0
-                        && normalizeDcId(existingRawDc) == normalizeDcId(dcId);
-                if (!preserveValidMediaSign
-                        && ((forcePatchDc && normalizeDcId(dcId) > 0) || normalizeDcId(existingRawDc) <= 0)) {
+                int existingNormDc = normalizeDcId(existingRawDc);
+                int targetNormDc = normalizeDcId(dcId);
+                // Preserve any already-valid signed DC id (+dc Main OR -dc Media) from tgnet
+                // whenever it targets the same normalized DC (1..5): never corrupt Main-DC +4 into
+                // Media-DC -4 on ambiguous IPs (e.g. 149.154.167.92) or Media-DC -4 into +4.
+                boolean preserveValidSameDcSign = existingNormDc > 0 && existingNormDc == targetNormDc;
+                if (!preserveValidSameDcSign
+                        && ((forcePatchDc && targetNormDc > 0) || existingNormDc <= 0)) {
                     data[60] = (byte) ((dcId & 0xff) ^ (ks[60] & 0xff));
                     data[61] = (byte) (((dcId >> 8) & 0xff) ^ (ks[61] & 0xff));
                     effectiveRawDc = (short) dcId;

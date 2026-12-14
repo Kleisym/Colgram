@@ -4782,12 +4782,12 @@ func dialLongCarrier(ctx, carrierCtx context.Context, srcIP net.IP, cert tls.Cer
 	if bind != "" {
 		local.IP = net.ParseIP(bind).To4()
 	}
-	tryQuic := func(targetAddr string, timeout time.Duration) (*quic.Conn, *net.UDPConn, error) {
+	tryQuic := func(parent context.Context, targetAddr string, timeout time.Duration) (*quic.Conn, *net.UDPConn, error) {
 		uc, uerr := listenProtectedUDP("udp4", local)
 		if uerr != nil {
 			return nil, nil, uerr
 		}
-		qCtx, cancelQ := context.WithTimeout(carrierCtx, timeout)
+		qCtx, cancelQ := context.WithTimeout(parent, timeout)
 		qc, err := dialQuic(qCtx, uc, targetAddr, cert)
 		cancelQ()
 		if err != nil {
@@ -4799,17 +4799,17 @@ func dialLongCarrier(ctx, carrierCtx context.Context, srcIP net.IP, cert tls.Cer
 	if stage != nil {
 		stage("dialing", "to "+addr)
 	}
-	tryH2 := func(cause string) (*tunnel, error) {
+	tryH2 := func(parent context.Context, cause string) (*tunnel, error) {
 		if stage != nil {
 			stage("dialing-h2", "trying TCP+TLS+H2")
 		}
 		var h2err error
 		for _, h2Addr := range h2FallbackAddrs(addr) {
-			if carrierCtx.Err() != nil {
-				h2err = carrierCtx.Err()
+			if parent.Err() != nil {
+				h2err = parent.Err()
 				break
 			}
-			cs, err := openH2Session(carrierCtx, cert, h2Addr)
+			cs, err := openH2Session(parent, cert, h2Addr)
 			if err == nil {
 				androidLog(fmt.Sprintf("colgram_masque: %s -> connected over H2 via %s", cause, h2Addr))
 				return &tunnel{srcIP: srcIP, stream: cs}, nil
@@ -4817,51 +4817,113 @@ func dialLongCarrier(ctx, carrierCtx context.Context, srcIP net.IP, cert tls.Cer
 			androidLog(fmt.Sprintf("colgram_masque: H2 dial %s failed (%s): %v", h2Addr, cause, err))
 			h2err = err
 		}
-		if carrierCtx.Err() != nil {
-			h2err = carrierCtx.Err()
+		if parent.Err() != nil {
+			h2err = parent.Err()
 		}
 		return nil, h2err
 	}
 
-	qconn, udpConn, qerr := tryQuic(addr, 4*time.Second)
-	if qerr != nil && ctx.Err() == nil && carrierCtx.Err() == nil {
-		if host, port, err := net.SplitHostPort(addr); err == nil && host == edgeIP && port == "443" {
-			qconn, udpConn, qerr = tryQuic(net.JoinHostPort(host, "4500"), 2500*time.Millisecond)
-		}
+	// CG38 RC5: Race H2 TCP/443 after a 1.2s QUIC/H3 head-start instead of waiting
+	// 6.5s sequentially for two dead UDP timeouts on UDP-filtered mobile carriers.
+	type carrierResult struct {
+		tun     *tunnel
+		udpConn *net.UDPConn
+		where   string
+		err     error
 	}
-	if qerr != nil {
-		if ctx.Err() != nil {
-			return nil, nil, "edge", ctx.Err()
+	raceCtx, cancelRace := context.WithCancel(carrierCtx)
+	results := make(chan carrierResult, 2)
+	quicFailed := make(chan struct{})
+
+	go func() {
+		qconn, udpConn, qerr := tryQuic(raceCtx, addr, 3500*time.Millisecond)
+		if qerr != nil && ctx.Err() == nil && raceCtx.Err() == nil {
+			if host, port, err := net.SplitHostPort(addr); err == nil && host == edgeIP && port == "443" {
+				qconn, udpConn, qerr = tryQuic(raceCtx, net.JoinHostPort(host, "4500"), 2000*time.Millisecond)
+			}
 		}
-		h2Tun, h2err := tryH2("quic failed")
+		if qerr != nil {
+			close(quicFailed)
+			results <- carrierResult{where: "edge", err: qerr}
+			return
+		}
+		tun := &tunnel{conn: qconn, srcIP: srcIP}
+		h3c := (&http3.Transport{EnableDatagrams: true, AdditionalSettings: map[uint64]uint64{0x8: 1}}).NewClientConn(qconn)
+		tun.h3 = h3c
+		stream, err := openConnect(raceCtx, h3c)
+		if err != nil {
+			tun.close()
+			udpConn.Close()
+			androidLog(fmt.Sprintf("colgram_masque: h3 connect failed (%v); deferring to H2 race", err))
+			close(quicFailed)
+			results <- carrierResult{where: "connect", err: err}
+			return
+		}
+		tun.stream = &h3Stream{s: stream}
+		results <- carrierResult{tun: tun, udpConn: udpConn}
+	}()
+
+	go func() {
+		const h2HeadStart = 1200 * time.Millisecond
+		timer := time.NewTimer(h2HeadStart)
+		defer timer.Stop()
+		select {
+		case <-raceCtx.Done():
+			results <- carrierResult{where: "edge", err: raceCtx.Err()}
+			return
+		case <-quicFailed:
+		case <-timer.C:
+		}
+		if raceCtx.Err() != nil {
+			results <- carrierResult{where: "edge", err: raceCtx.Err()}
+			return
+		}
+		h2Tun, h2err := tryH2(raceCtx, "h2 race after 1.2s quic head-start")
 		if h2Tun != nil {
-			return h2Tun, nil, "", nil
+			results <- carrierResult{tun: h2Tun}
+			return
 		}
-		return nil, nil, "edge", h2err
+		results <- carrierResult{where: "edge", err: h2err}
+	}()
+
+	var firstErr error
+	var failWhere = "edge"
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.tun != nil {
+			cancelRace()
+			if i == 0 {
+				go func() {
+					other := <-results
+					if other.tun != nil {
+						other.tun.close()
+					}
+					if other.udpConn != nil {
+						other.udpConn.Close()
+					}
+				}()
+			}
+			return res.tun, res.udpConn, "", nil
+		}
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+				if res.where != "" {
+					failWhere = res.where
+				}
+			} else {
+				firstErr = fmt.Errorf("%v; %w", firstErr, res.err)
+			}
+		}
 	}
-	tun := &tunnel{conn: qconn, srcIP: srcIP}
-	h3c := (&http3.Transport{EnableDatagrams: true, AdditionalSettings: map[uint64]uint64{0x8: 1}}).NewClientConn(qconn)
-	tun.h3 = h3c
-	stream, err := openConnect(carrierCtx, h3c)
-	if err != nil {
-		tun.close()
-		udpConn.Close()
-		androidLog(fmt.Sprintf("colgram_masque: h3 connect failed (%v); trying H2", err))
-		if ctx.Err() != nil {
-			return nil, nil, "connect", ctx.Err()
-		}
-		if h2Tun, h2err := tryH2("h3 connect failed"); h2Tun != nil {
-			return h2Tun, nil, "", nil
-		} else if h2err != nil {
-			return nil, nil, "connect", fmt.Errorf("h3: %v; h2: %w", err, h2err)
-		}
-		if carrierCtx.Err() != nil {
-			err = carrierCtx.Err()
-		}
-		return nil, nil, "connect", err
+	cancelRace()
+	if ctx.Err() != nil {
+		return nil, nil, failWhere, ctx.Err()
 	}
-	tun.stream = &h3Stream{s: stream}
-	return tun, udpConn, "", nil
+	if carrierCtx.Err() != nil {
+		return nil, nil, failWhere, carrierCtx.Err()
+	}
+	return nil, nil, failWhere, firstErr
 }
 
 func openSessionForOwner(bind, edge *C.char, owner int64) {

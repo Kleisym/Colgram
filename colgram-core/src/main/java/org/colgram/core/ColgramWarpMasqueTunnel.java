@@ -4,15 +4,72 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.Principal;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.Enumeration;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SNIServerName;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedKeyManager;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * ColgramWarpMasqueTunnel — the WARP transport that works on this network.
@@ -113,6 +170,9 @@ private static volatile String udpRelay;
         lastFailure = null;
         serviceContext = null;
         lastTrace = Collections.emptyMap();
+        localBridgeTestStarter = null;
+        localBridgeLastFailAtMs = 0L;
+        stopLocalSocksBridge();
     }
 
     static void setTestClockAndLiveness(long nowMs, boolean processAlive, boolean vpnActive) {
@@ -532,7 +592,8 @@ private static volatile String udpRelay;
         try {
             AtomicReference<android.content.Intent> consent = new AtomicReference<>();
             boolean requested = ColgramRouteEpoch.runIfCurrent(routeEpoch, () -> consent.set(
-                    ColgramMasqueVpnService.start(serviceContext, localAddress(), edgeOverride(serviceContext), socksFront, callback)));
+                    ColgramMasqueVpnService.start(serviceContext, localAddress(serviceContext),
+                            effectiveEdgeForDial(serviceContext), socksFront, callback)));
             if (!requested) throw new InterruptedException("Запуск WARP отменён");
             if (consent.get() != null) throw new IllegalStateException("Нужно разрешение Android на VPN");
             long deadline = android.os.SystemClock.elapsedRealtime() + ATTEMPT_TIMEOUT_MS;
@@ -612,36 +673,2580 @@ private static volatile String udpRelay;
                 .apply();
     }
 
+    static final class InterfaceCandidate {
+        final String name;
+        final String ipv4;
+
+        InterfaceCandidate(String name, String ipv4) {
+            this.name = name;
+            this.ipv4 = ipv4;
+        }
+    }
+
+    /** True for interfaces that must NEVER be bound for MASQUE egress (loopback, VPN TUN, VoLTE/IMS/ePDG). */
+    static boolean isDisallowedBindInterfaceName(String ifaceName) {
+        if (ifaceName == null || ifaceName.isEmpty()) return true;
+        String lower = ifaceName.trim().toLowerCase(Locale.ROOT);
+        if (lower.isEmpty() || "lo".equals(lower)) return true;
+        return lower.startsWith("tun")
+                || lower.startsWith("wg")
+                || lower.startsWith("ppp")
+                || lower.startsWith("dummy")
+                || lower.startsWith("sit")
+                || lower.startsWith("ip6tnl")
+                || lower.startsWith("p2p")
+                || lower.startsWith("rmnet_ims")
+                || lower.startsWith("ims")
+                || lower.startsWith("epdg")
+                || lower.startsWith("v4-")
+                || lower.startsWith("r_rmnet_data")
+                || lower.contains("ims");
+    }
+
     /**
-     * The address to leave from.
-     *
-     * Not cosmetic. This edge answers QUIC from some egress addresses and silently drops the same
-     handshake from others, and which one a device uses is decided by which local address the socket
-     binds to. Measured on the same machine: bound to the LAN address the tunnel reports warp=on,
-     bound to the wildcard the same code times out. So the bind is explicit rather than left to the
-     kernel, and the first non-loopback IPv4 is the one that is not the emulator's NAT gateway.
+     * MediaTek devices (e.g. TECNO/Infinix/Xiaomi Helio/Dimensity) assign {@code ccmni0} to VoLTE IMS
+     * (zero internet, restricted fwmark table) while LTE Internet lives on {@code ccmni2}/{@code ccmni1}.
+     * Never pick {@code ccmni0} from blind interface enumeration when ConnectivityManager didn't name it active.
      */
+    static boolean isFallbackSuspectImsInterface(String ifaceName) {
+        if (ifaceName == null) return false;
+        String lower = ifaceName.trim().toLowerCase(Locale.ROOT);
+        return "ccmni0".equals(lower) || lower.startsWith("ccmni_ims");
+    }
+
+    static boolean isUsableBindIpv4(String ip) {
+        if (ip == null || ip.isEmpty() || ip.indexOf(':') >= 0) return false;
+        if (ip.startsWith("127.") || ip.startsWith("0.") || ip.startsWith("169.254.")) return false;
+        // The emulator's NAT gateway cannot be used as a local bind address.
+        if (ip.startsWith("10.0.2.") && ip.endsWith(".2")) return false;
+        return true;
+    }
+
+    /**
+     * Pure deterministic active-Internet IPv4 resolver used by {@link #localAddress(Context)} and tests.
+     * Prefers ConnectivityManager's active {@code NET_CAPABILITY_INTERNET && !TRANSPORT_VPN} LinkProperties
+     * IPv4 address and strictly skips IMS/VoLTE interfaces ({@code ccmni0} when non-active, {@code rmnet_ims*},
+     * {@code ims*}, {@code epdg*}, {@code v4-*}).
+     */
+    static String resolveActiveInternetIpv4(String activeInternetIface,
+                                            List<String> activeInternetIpv4s,
+                                            List<InterfaceCandidate> enumerated) {
+        boolean activeAllowed = activeInternetIface == null || activeInternetIface.isEmpty()
+                || !isDisallowedBindInterfaceName(activeInternetIface);
+        if (activeAllowed && activeInternetIpv4s != null) {
+            for (String ip : activeInternetIpv4s) {
+                if (isUsableBindIpv4(ip)) return ip;
+            }
+        }
+        if (enumerated == null || enumerated.isEmpty()) return "";
+        if (activeAllowed && activeInternetIface != null && !activeInternetIface.isEmpty()) {
+            for (InterfaceCandidate c : enumerated) {
+                if (c != null && activeInternetIface.equalsIgnoreCase(c.name) && isUsableBindIpv4(c.ipv4)) {
+                    return c.ipv4;
+                }
+            }
+        }
+        String wifiOrEth = null;
+        String otherNonIms = null;
+        for (InterfaceCandidate c : enumerated) {
+            if (c == null || isDisallowedBindInterfaceName(c.name) || isFallbackSuspectImsInterface(c.name)) {
+                continue;
+            }
+            if (!isUsableBindIpv4(c.ipv4)) continue;
+            String lower = c.name.toLowerCase(Locale.ROOT);
+            if (wifiOrEth == null && (lower.startsWith("wlan") || lower.startsWith("eth"))) {
+                wifiOrEth = c.ipv4;
+            } else if (otherNonIms == null) {
+                otherNonIms = c.ipv4;
+            }
+        }
+        if (wifiOrEth != null) return wifiOrEth;
+        if (otherNonIms != null) return otherNonIms;
+        return "";
+    }
+
+    /**
+     * Selects the bind IPv4 string passed to {@code libcolgrammasque.so}.
+     * On real non-emulator cellular devices without a conflicting local VPN, returns {@code ""} (wildcard)
+     * so Android {@code netd} fwmark routing (e.g. {@code table 1016 -> ccmni2}) always chooses the real
+     * active Internet PDN and survives carrier IP/interface transitions without ever binding IMS {@code ccmni0}.
+     */
+    static String selectBindAddressForDial(String activeInternetIface,
+                                           List<String> activeInternetIpv4s,
+                                           boolean activeIsCellular,
+                                           boolean activeIsVpn,
+                                           boolean isEmulator,
+                                           List<InterfaceCandidate> enumerated) {
+        if (activeIsCellular && !isEmulator && !activeIsVpn) {
+            return "";
+        }
+        return resolveActiveInternetIpv4(activeInternetIface, activeInternetIpv4s, enumerated);
+    }
+
+    static boolean isEmulatorBuild() {
+        try {
+            String fp = android.os.Build.FINGERPRINT;
+            String model = android.os.Build.MODEL;
+            String product = android.os.Build.PRODUCT;
+            String hw = android.os.Build.HARDWARE;
+            if (fp != null && (fp.startsWith("generic") || fp.startsWith("unknown")
+                    || fp.contains("emulator") || fp.contains("sdk_gphone"))) {
+                return true;
+            }
+            if (model != null && (model.contains("Emulator") || model.contains("Android SDK built for"))) {
+                return true;
+            }
+            if (product != null && (product.contains("sdk_gphone") || product.contains("emulator")
+                    || product.contains("vbox86p"))) {
+                return true;
+            }
+            return hw != null && (hw.contains("goldfish") || hw.contains("ranchu"));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Picks the MASQUE edge passed to {@code ColgramMasqueVpnService}: preserves explicit user override
+     * verbatim; on confirmed strict-L3 cellular carriers passes {@code 162.159.198.1:443} so the
+     * prebuilt {@code libcolgrammasque.so} skips the redundant 2.5s UDP/:4500 retry before H2 TCP/443
+     * (while still trying {@code .1}, {@code .2}, {@code 193.10}, {@code 197.4} over H2).
+     */
+    static String effectiveEdgeForDial(Context ctx) {
+        String override = ctx != null ? edgeOverride(ctx) : null;
+        if (override != null && !override.trim().isEmpty()) {
+            return override.trim();
+        }
+        try {
+            if (ColgramDpiBypass.isStrictL3WhitelistDetected() && ColgramDpiBypass.isCellularNetwork()) {
+                return "162.159.198.1:443";
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     static String localAddress() {
-        String fallback = null;
+        return localAddress(resolveAppContext(null));
+    }
+
+    /**
+     * Resolves the local bind IPv4 for MASQUE without ever binding MediaTek/Qualcomm VoLTE IMS
+     * interfaces ({@code ccmni0}, {@code rmnet_ims*}, {@code ims*}, {@code epdg*}, {@code v4-*}).
+     */
+    static String localAddress(Context ctx) {
+        String activeIface = null;
+        List<String> activeIpv4s = new ArrayList<>();
+        boolean activeIsCellular = false;
+        boolean activeIsVpn = false;
+        boolean cmQueried = false;
+        if (ctx != null) {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 23) {
+                    android.net.ConnectivityManager cm =
+                            (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (cm != null) {
+                        cmQueried = true;
+                        android.net.Network active = cm.getActiveNetwork();
+                        android.net.NetworkCapabilities activeCaps =
+                                active != null ? cm.getNetworkCapabilities(active) : null;
+                        if (activeCaps != null
+                                && activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            activeIsVpn = true;
+                        }
+                        android.net.Network phys = null;
+                        android.net.NetworkCapabilities physCaps = null;
+                        if (active != null && activeCaps != null
+                                && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                                && !activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            phys = active;
+                            physCaps = activeCaps;
+                        } else {
+                            android.net.Network[] all = cm.getAllNetworks();
+                            int bestScore = Integer.MIN_VALUE;
+                            if (all != null) {
+                                for (android.net.Network net : all) {
+                                    if (net == null) continue;
+                                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                                    if (caps == null
+                                            || !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                                            || caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                                        continue;
+                                    }
+                                    android.net.LinkProperties lp = cm.getLinkProperties(net);
+                                    String ifName = lp != null ? lp.getInterfaceName() : null;
+                                    if (isDisallowedBindInterfaceName(ifName)) continue;
+                                    int score = 0;
+                                    if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) score += 1000;
+                                    else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) score += 900;
+                                    else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) score += 200;
+                                    if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 400;
+                                    if (score > bestScore) {
+                                        bestScore = score;
+                                        phys = net;
+                                        physCaps = caps;
+                                    }
+                                }
+                            }
+                        }
+                        if (phys != null && physCaps != null) {
+                            activeIsCellular = physCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                                    && !physCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                            android.net.LinkProperties lp = cm.getLinkProperties(phys);
+                            if (lp != null) {
+                                activeIface = lp.getInterfaceName();
+                                List<android.net.LinkAddress> addrs = lp.getLinkAddresses();
+                                if (addrs != null) {
+                                    for (android.net.LinkAddress la : addrs) {
+                                        if (la == null || !(la.getAddress() instanceof Inet4Address)) continue;
+                                        String ip = la.getAddress().getHostAddress();
+                                        if (isUsableBindIpv4(ip)) activeIpv4s.add(ip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                safeLogW("ConnectivityManager active network lookup failed: " + t);
+            }
+        }
+        boolean emulator = isEmulatorBuild();
+        if (activeIsCellular && !emulator && !activeIsVpn) {
+            return "";
+        }
+        if (!activeIpv4s.isEmpty() && (activeIface == null || !isDisallowedBindInterfaceName(activeIface))) {
+            return selectBindAddressForDial(activeIface, activeIpv4s, activeIsCellular, activeIsVpn, emulator,
+                    Collections.<InterfaceCandidate>emptyList());
+        }
+        if (!cmQueried && !emulator) {
+            try {
+                if (ColgramDpiBypass.isCellularNetwork()) return "";
+            } catch (Throwable ignored) {}
+        }
+        List<InterfaceCandidate> enumerated = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
             while (nics != null && nics.hasMoreElements()) {
                 NetworkInterface nic = nics.nextElement();
-                if (!nic.isUp() || nic.isLoopback() || nic.getName().startsWith("tun") || nic.getName().startsWith("wg")) continue;
+                if (nic == null || !nic.isUp() || nic.isLoopback()) continue;
+                String name = nic.getName();
+                if (isDisallowedBindInterfaceName(name)) continue;
                 for (Enumeration<InetAddress> addrs = nic.getInetAddresses(); addrs.hasMoreElements(); ) {
                     InetAddress addr = addrs.nextElement();
                     if (!(addr instanceof Inet4Address)) continue;
                     String ip = addr.getHostAddress();
-                    if (ip == null || ip.startsWith("127.")) continue;
-                    // The emulator's gateway is where a relayed edge lives, so it is not a bind
-                    // candidate - a socket bound there cannot reach it as a peer.
-                    if (ip.endsWith(".2") && ip.startsWith("10.0.2.")) continue;
-                    if (fallback == null) fallback = ip;
+                    if (isUsableBindIpv4(ip)) {
+                        enumerated.add(new InterfaceCandidate(name, ip));
+                    }
                 }
             }
         } catch (Throwable t) {
-            Log.w(TAG, "cannot enumerate interfaces: " + t);
+            safeLogW("cannot enumerate interfaces: " + t);
         }
-        return fallback;
+        return selectBindAddressForDial(activeIface, activeIpv4s, activeIsCellular, activeIsVpn, emulator, enumerated);
+    }
+
+    private static void safeLogI(String msg) {
+        try {
+            Log.i(TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void safeLogW(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    // =========================================================================
+    // CG38: Zero-VPN-Permission Local SOCKS5 WARP MASQUE H2 Bridge (127.0.0.1)
+    // =========================================================================
+    // Pure-Java Cloudflare WARP MASQUE over HTTP/2 TCP/443 (162.159.198.2/.1/193.10)
+    // using real Cloudflare /v0a4471/reg enrolment + secp256r1 client cert + peer SPKI pin
+    // + HTTP/2 CONNECT cf-connect-ip + RFC 9000 varint IPv4 capsules + userspace TCP.
+    // Exists because:
+    //   1. Strict-L3 Russian mobile carriers (e.g. YOTA/MegaFon LTE) blackhole 100% of
+    //      Telegram CIDRs while leaving Cloudflare MASQUE H2 TCP/443 100% open.
+    //   2. Free public SOCKS5 proxies churn within minutes, whereas Cloudflare MASQUE H2
+    //      is zero-churn and requires NO Android VPN permission popup (and bypasses
+    //      ColgramMasqueVpnService's addDisallowedApplication(ownPackage) exclusion!).
+
+    interface LocalBridgeStarter {
+        int start(Context ctx, long timeoutMs);
+    }
+
+    private static final String KEY_H2_PRIV_B64 = "h2_bridge_priv_pkcs8_b64";
+    private static final String KEY_H2_PUB_B64 = "h2_bridge_pub_spki_b64";
+    private static final String KEY_H2_PEER_SPKI_B64 = "h2_bridge_peer_spki_b64";
+    private static final String KEY_H2_TUNNEL_V4 = "h2_bridge_tunnel_v4";
+    private static final long LOCAL_BRIDGE_FAIL_COOLDOWN_MS = 15_000L;
+
+    private static final Object LOCAL_BRIDGE_LOCK = new Object();
+    private static final AtomicBoolean localBridgeStarting = new AtomicBoolean(false);
+    private static volatile LocalMasqueH2Bridge activeLocalBridge;
+    private static volatile int testLocalBridgePortOverride = 0;
+    private static volatile long localBridgeLastFailAtMs = 0L;
+    private static volatile LocalBridgeStarter localBridgeTestStarter;
+    private static volatile MasqueIdentity cachedLocalIdentity;
+    private static volatile String lastLocalBridgeError;
+
+    static String lastLocalBridgeError() {
+        return lastLocalBridgeError;
+    }
+
+    static void setLocalBridgeStarterForTest(LocalBridgeStarter starter) {
+        localBridgeTestStarter = starter;
+    }
+
+    static void setLocalBridgePortForTest(int port) {
+        testLocalBridgePortOverride = Math.max(0, port);
+    }
+
+    public static int activeLocalSocksPort() {
+        int override = testLocalBridgePortOverride;
+        if (override > 0) return override;
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        return (bridge != null && bridge.isAlive()) ? bridge.localPort() : 0;
+    }
+
+    public static boolean isLocalSocksBridgeActive() {
+        return activeLocalSocksPort() > 0;
+    }
+
+    public static boolean isLocalSocksBridgeStarting() {
+        return localBridgeStarting.get();
+    }
+
+    public static void stopLocalSocksBridge() {
+        testLocalBridgePortOverride = 0;
+        LocalMasqueH2Bridge old;
+        synchronized (LOCAL_BRIDGE_LOCK) {
+            old = activeLocalBridge;
+            activeLocalBridge = null;
+        }
+        if (old != null) {
+            old.close();
+        }
+    }
+
+    public static void startLocalSocksBridgeAsync(final Context ctx, final Runnable onReady) {
+        if (isLocalSocksBridgeActive()) {
+            if (onReady != null) {
+                try { onReady.run(); } catch (Throwable ignored) {}
+            }
+            return;
+        }
+        long now = safeElapsedMs();
+        long lastFail = localBridgeLastFailAtMs;
+        if (lastFail > 0L && now >= lastFail && (now - lastFail) < LOCAL_BRIDGE_FAIL_COOLDOWN_MS) {
+            return;
+        }
+        if (!localBridgeStarting.compareAndSet(false, true)) return;
+        final Context app = resolveAppContext(ctx);
+        Thread t = new Thread(() -> {
+            try {
+                int port = startLocalSocksBridgeInternal(app, 12_000L);
+                if (port > 0) {
+                    localBridgeLastFailAtMs = 0L;
+                    safeLogI("WARP_MASQUE_H2_LOCAL_BRIDGE_UP 127.0.0.1:" + port);
+                    if (onReady != null) {
+                        try { onReady.run(); } catch (Throwable ignored) {}
+                    }
+                } else {
+                    localBridgeLastFailAtMs = safeElapsedMs();
+                }
+            } catch (Throwable err) {
+                localBridgeLastFailAtMs = safeElapsedMs();
+                safeLogW("WARP_MASQUE_H2_LOCAL_BRIDGE failed: " + err.getMessage());
+            } finally {
+                localBridgeStarting.set(false);
+            }
+        }, "colgram-warp-h2-boot");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public static int startLocalSocksBridgeBlocking(Context ctx, long timeoutMs) {
+        if (isLocalSocksBridgeActive()) return activeLocalSocksPort();
+        return startLocalSocksBridgeInternal(resolveAppContext(ctx), Math.max(3_000L, timeoutMs));
+    }
+
+    private static int startLocalSocksBridgeInternal(Context ctx, long timeoutMs) {
+        LocalBridgeStarter testStarter = localBridgeTestStarter;
+        if (testStarter != null) {
+            int p = testStarter.start(ctx, timeoutMs);
+            if (p > 0) {
+                testLocalBridgePortOverride = p;
+            }
+            return p;
+        }
+        synchronized (LOCAL_BRIDGE_LOCK) {
+            if (activeLocalBridge != null && activeLocalBridge.isAlive()) {
+                return activeLocalBridge.localPort();
+            }
+            if (activeLocalBridge != null) {
+                activeLocalBridge.close();
+                activeLocalBridge = null;
+            }
+            try {
+                MasqueIdentity id = loadOrEnrolLocalIdentity(ctx, Math.min(timeoutMs, 8_000L));
+                LocalMasqueH2Bridge bridge = new LocalMasqueH2Bridge(id);
+                bridge.start(Math.min(timeoutMs, 8_000L));
+                activeLocalBridge = bridge;
+                lastLocalBridgeError = null;
+                return bridge.localPort();
+            } catch (Throwable err) {
+                String msg = err.getClass().getSimpleName() + ": " + err.getMessage();
+                if (err.getCause() != null) {
+                    msg += " [cause=" + err.getCause().getClass().getSimpleName() + ": " + err.getCause().getMessage() + "]";
+                }
+                lastLocalBridgeError = msg;
+                safeLogW("LocalMasqueH2Bridge start failed: " + msg);
+                return 0;
+            }
+        }
+    }
+
+    static final class MasqueIdentity {
+        final PrivateKey privateKey;
+        final byte[] publicSpki;
+        final byte[] peerSpki;
+        final byte[] tunnelIpv4;
+        volatile X509Certificate cert;
+        volatile long certExpiresAtMs;
+
+        MasqueIdentity(PrivateKey privateKey, byte[] publicSpki, byte[] peerSpki, byte[] tunnelIpv4) {
+            this.privateKey = privateKey;
+            this.publicSpki = publicSpki;
+            this.peerSpki = peerSpki;
+            this.tunnelIpv4 = tunnelIpv4;
+        }
+
+        synchronized X509Certificate ensureCert() throws Exception {
+            long now = System.currentTimeMillis();
+            if (cert != null && now < certExpiresAtMs - 60_000L) {
+                return cert;
+            }
+            byte[] der = mintBareSelfSignedCertDer(privateKey, publicSpki);
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            cert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(der));
+            certExpiresAtMs = now + 23L * 3600L * 1000L;
+            return cert;
+        }
+    }
+
+    private static MasqueIdentity loadOrEnrolLocalIdentity(Context ctx, long timeoutMs) throws Exception {
+        MasqueIdentity cached = cachedLocalIdentity;
+        if (cached != null) return cached;
+        if (ctx != null) {
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                String privB64 = prefs.getString(KEY_H2_PRIV_B64, null);
+                String pubB64 = prefs.getString(KEY_H2_PUB_B64, null);
+                String peerB64 = prefs.getString(KEY_H2_PEER_SPKI_B64, null);
+                String v4 = prefs.getString(KEY_H2_TUNNEL_V4, null);
+                if (privB64 != null && pubB64 != null && peerB64 != null && v4 != null) {
+                    byte[] privDer = b64Decode(privB64);
+                    byte[] pubDer = b64Decode(pubB64);
+                    byte[] peerDer = b64Decode(peerB64);
+                    byte[] ipBytes = parseIpv4Bytes(v4);
+                    if (privDer.length > 0 && pubDer.length > 0 && peerDer.length > 0 && ipBytes != null) {
+                        KeyFactory kf = KeyFactory.getInstance("EC");
+                        PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(privDer));
+                        MasqueIdentity loaded = new MasqueIdentity(priv, pubDer, peerDer, ipBytes);
+                        loaded.ensureCert();
+                        cachedLocalIdentity = loaded;
+                        return loaded;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        MasqueIdentity fresh = enrolMasqueIdentity(timeoutMs);
+        fresh.ensureCert();
+        cachedLocalIdentity = fresh;
+        if (ctx != null) {
+            try {
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                prefs.edit()
+                        .putString(KEY_H2_PRIV_B64, b64Encode(fresh.privateKey.getEncoded()))
+                        .putString(KEY_H2_PUB_B64, b64Encode(fresh.publicSpki))
+                        .putString(KEY_H2_PEER_SPKI_B64, b64Encode(fresh.peerSpki))
+                        .putString(KEY_H2_TUNNEL_V4, formatIpv4(fresh.tunnelIpv4))
+                        .apply();
+            } catch (Throwable ignored) {}
+        }
+        return fresh;
+    }
+
+    private static MasqueIdentity enrolMasqueIdentity(long timeoutMs) throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+        kpg.initialize(new ECGenParameterSpec("secp256r1"), new SecureRandom());
+        KeyPair kp = kpg.generateKeyPair();
+        byte[] pubSpki = kp.getPublic().getEncoded();
+        byte[] wgDummy = new byte[32];
+        new SecureRandom().nextBytes(wgDummy);
+
+        String regBody = "{"
+                + "\"fcm_token\":\"\","
+                + "\"install_id\":\"\","
+                + "\"tos\":\"2024-06-01T00:00:00.000Z\","
+                + "\"model\":\"PC\","
+                + "\"serial_number\":\"" + UUID.randomUUID().toString() + "\","
+                + "\"locale\":\"en_US\","
+                + "\"os_version\":\"\","
+                + "\"key\":\"" + b64Encode(wgDummy) + "\","
+                + "\"key_type\":\"curve25519\","
+                + "\"tunnel_type\":\"wireguard\""
+                + "}";
+        String regResp = callCloudflareApi("POST", "/v0a4471/reg", null, regBody, (int) Math.min(timeoutMs, 5_000L));
+        String id = extractJsonString(regResp, "id");
+        String token = extractJsonString(regResp, "token");
+        if (id == null || id.isEmpty() || token == null || token.isEmpty()) {
+            throw new IOException("Cloudflare WARP reg missing id/token");
+        }
+
+        String patchBody = "{"
+                + "\"key\":\"" + b64Encode(pubSpki) + "\","
+                + "\"key_type\":\"secp256r1\","
+                + "\"tunnel_type\":\"masque\""
+                + "}";
+        String patchResp = callCloudflareApi("PATCH", "/v0a4471/reg/" + id, token, patchBody,
+                (int) Math.min(timeoutMs, 5_000L));
+        String v4 = extractJsonString(patchResp, "v4");
+        if (v4 == null || v4.isEmpty()) v4 = "172.16.0.2";
+        byte[] tunnelIp = parseIpv4Bytes(v4);
+        if (tunnelIp == null) tunnelIp = new byte[]{(byte) 172, 16, 0, 2};
+        String peerPub = extractJsonString(patchResp, "public_key");
+        if (peerPub == null || peerPub.isEmpty()) {
+            throw new IOException("Cloudflare WARP masque patch missing peer public_key");
+        }
+        String cleanPeer = peerPub
+                .replace("\\n", "\n")
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s+", "");
+        byte[] peerSpki = b64Decode(cleanPeer);
+        if (peerSpki.length < 32) {
+            throw new IOException("Cloudflare WARP masque peer SPKI invalid");
+        }
+        // Validate SPKI parses cleanly
+        KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(peerSpki));
+        return new MasqueIdentity(kp.getPrivate(), pubSpki, peerSpki, tunnelIp);
+    }
+
+    private static volatile String lastWorkingCfApiIp;
+
+    private static String callCloudflareApi(String method, String path, String bearerToken,
+                                            String jsonBody, int timeoutMs) throws IOException {
+        final String host = "api.cloudflareclient.com";
+        List<String> ips = new ArrayList<>();
+        String cachedIp = lastWorkingCfApiIp;
+        if (cachedIp != null && ColgramWarp.isPlausibleCloudflareWarpIp(cachedIp)) {
+            ips.add(cachedIp);
+        }
+        try {
+            for (InetAddress a : InetAddress.getAllByName(host)) {
+                if (a instanceof Inet4Address) {
+                    String s = a.getHostAddress();
+                    if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !ips.contains(s)) ips.add(s);
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (ips.isEmpty()) {
+            try {
+                InetAddress[] resolved = ColgramDohResolver.resolve(host);
+                if (resolved != null) {
+                    for (InetAddress a : resolved) {
+                        if (a instanceof Inet4Address) {
+                            String s = a.getHostAddress();
+                            if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !ips.contains(s)) ips.add(s);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        for (String fallback : new String[]{"104.16.192.82", "104.16.24.84"}) {
+            if (!ips.contains(fallback)) ips.add(fallback);
+        }
+        IOException lastErr = null;
+        int perTry = Math.max(1_800, Math.min(timeoutMs, 3_500));
+        byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < Math.min(ips.size(), 3); i++) {
+            String ip = ips.get(i);
+            Socket raw = null;
+            SSLSocket ssl = null;
+            try {
+                raw = new Socket(java.net.Proxy.NO_PROXY);
+                raw.setTcpNoDelay(true);
+                protectIfSystemDpi(raw);
+                raw.connect(new InetSocketAddress(ip, 443), perTry);
+                raw.setSoTimeout(perTry);
+                Socket split = new HelloRecordSplitSocket(raw, host);
+                SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                ssl = (SSLSocket) sf.createSocket(split, host, 443, true);
+                applySniAndAlpn(ssl, host, null);
+                try {
+                    SSLParameters ep = ssl.getSSLParameters();
+                    ep.setEndpointIdentificationAlgorithm("HTTPS");
+                    ssl.setSSLParameters(ep);
+                } catch (Throwable ignored) {}
+                ssl.setSoTimeout(perTry);
+                ssl.startHandshake();
+                verifyTlsPeerHost(host, ssl.getSession());
+                StringBuilder req = new StringBuilder(256);
+                req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n");
+                req.append("Host: ").append(host).append("\r\n");
+                req.append("User-Agent: WARP for Android\r\n");
+                req.append("CF-Client-Version: a-6.35-4471\r\n");
+                req.append("Content-Type: application/json; charset=UTF-8\r\n");
+                if (bearerToken != null && !bearerToken.isEmpty()) {
+                    req.append("Authorization: Bearer ").append(bearerToken).append("\r\n");
+                }
+                req.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
+                req.append("Connection: close\r\n\r\n");
+                OutputStream out = ssl.getOutputStream();
+                out.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+                out.write(bodyBytes);
+                out.flush();
+                String resp = readHttp1ResponseBody(ssl.getInputStream());
+                lastWorkingCfApiIp = ip;
+                return resp;
+            } catch (IOException io) {
+                lastErr = io;
+            } finally {
+                if (ssl != null) try { ssl.close(); } catch (Throwable ignored) {}
+                if (raw != null) try { raw.close(); } catch (Throwable ignored) {}
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("Cloudflare API unreachable");
+    }
+
+    private static void verifyTlsPeerHost(String host, javax.net.ssl.SSLSession session) throws IOException {
+        try {
+            java.security.cert.Certificate[] certs = session.getPeerCertificates();
+            if (certs != null && certs.length > 0 && certs[0] instanceof X509Certificate) {
+                X509Certificate x509 = (X509Certificate) certs[0];
+                java.util.Collection<List<?>> sans = x509.getSubjectAlternativeNames();
+                if (sans != null) {
+                    String lowerHost = host.toLowerCase(Locale.ROOT);
+                    for (List<?> entry : sans) {
+                        if (entry != null && entry.size() >= 2 && Integer.valueOf(2).equals(entry.get(0))) {
+                            String dns = String.valueOf(entry.get(1)).toLowerCase(Locale.ROOT);
+                            if (dns.equals(lowerHost)) return;
+                            if (dns.startsWith("*.") && lowerHost.endsWith(dns.substring(1))
+                                    && lowerHost.indexOf('.') == lowerHost.length() - dns.length() + 1) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session)) {
+            throw new IOException("TLS hostname mismatch for " + host);
+        }
+    }
+
+    private static String readHttp1ResponseBody(InputStream in) throws IOException {
+        BufferedInputStream bis = new BufferedInputStream(in, 4096);
+        String statusLine = readAsciiLine(bis);
+        if (statusLine == null) throw new EOFException("empty HTTP response");
+        String[] parts = statusLine.split(" ");
+        int status = parts.length >= 2 ? parseIntOr(parts[1], -1) : -1;
+        boolean chunked = false;
+        int contentLength = -1;
+        String line;
+        while ((line = readAsciiLine(bis)) != null && !line.isEmpty()) {
+            int c = line.indexOf(':');
+            if (c <= 0) continue;
+            String k = line.substring(0, c).trim().toLowerCase(Locale.ROOT);
+            String v = line.substring(c + 1).trim();
+            if ("transfer-encoding".equals(k) && v.toLowerCase(Locale.ROOT).contains("chunked")) {
+                chunked = true;
+            } else if ("content-length".equals(k)) {
+                contentLength = parseIntOr(v, -1);
+            }
+        }
+        if (status < 200 || status >= 300) {
+            throw new IOException("Cloudflare API HTTP " + status);
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(1024);
+        byte[] buf = new byte[4096];
+        if (chunked) {
+            while (true) {
+                String lenLine = readAsciiLine(bis);
+                if (lenLine == null) break;
+                int semi = lenLine.indexOf(';');
+                if (semi >= 0) lenLine = lenLine.substring(0, semi);
+                int chunkLen = Integer.parseInt(lenLine.trim(), 16);
+                if (chunkLen == 0) break;
+                int rem = chunkLen;
+                while (rem > 0) {
+                    int n = bis.read(buf, 0, Math.min(buf.length, rem));
+                    if (n < 0) throw new EOFException("truncated chunk");
+                    out.write(buf, 0, n);
+                    rem -= n;
+                }
+                readAsciiLine(bis); // trailing CRLF
+                if (out.size() > 262_144) throw new IOException("API response too large");
+            }
+        } else if (contentLength >= 0) {
+            int rem = Math.min(contentLength, 262_144);
+            while (rem > 0) {
+                int n = bis.read(buf, 0, Math.min(buf.length, rem));
+                if (n < 0) break;
+                out.write(buf, 0, n);
+                rem -= n;
+            }
+        } else {
+            int n;
+            while ((n = bis.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+                if (out.size() > 262_144) break;
+            }
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static String readAsciiLine(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') {
+                byte[] arr = baos.toByteArray();
+                int len = (arr.length > 0 && arr[arr.length - 1] == '\r') ? arr.length - 1 : arr.length;
+                return new String(arr, 0, len, StandardCharsets.US_ASCII);
+            }
+            if (baos.size() < 8192) baos.write(b);
+        }
+        return baos.size() == 0 ? null : new String(baos.toByteArray(), StandardCharsets.US_ASCII);
+    }
+
+    private static void protectIfSystemDpi(Socket sock) {
+        try {
+            android.net.VpnService sysVpn = ColgramDpiBypass.activeSystemDpiVpn();
+            if (sysVpn != null) sysVpn.protect(sock);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void applySniAndAlpn(SSLSocket ssl, String sniHost, String[] alpn) {
+        try {
+            SSLParameters params = ssl.getSSLParameters();
+            if (sniHost != null && !sniHost.isEmpty()) {
+                params.setServerNames(Collections.<SNIServerName>singletonList(new SNIHostName(sniHost)));
+            }
+            if (alpn != null && alpn.length > 0) {
+                try {
+                    SSLParameters.class.getMethod("setApplicationProtocols", String[].class)
+                            .invoke(params, (Object) alpn);
+                } catch (Throwable ignored) {}
+            }
+            ssl.setSSLParameters(params);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Mints a minimal self-signed X.509v3 DER certificate ({@code CN=warp}, positive serial 1, no extensions)
+     * accepted by both SunJCE/Conscrypt {@code CertificateFactory} and Cloudflare's MASQUE mTLS edge.
+     */
+    static byte[] mintBareSelfSignedCertDer(PrivateKey privKey, byte[] subjectPublicKeyInfoDer) throws Exception {
+        byte[] sigAlg = new byte[]{
+                0x30, 0x0a,
+                0x06, 0x08, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x04, 0x03, 0x02
+        }; // SEQUENCE { OID 1.2.840.10045.4.3.2 ecdsa-with-SHA256 }
+        byte[] version = new byte[]{(byte) 0xa0, 0x03, 0x02, 0x01, 0x02}; // [0] EXPLICIT INTEGER 2 (v3)
+        byte[] serial = new byte[]{0x02, 0x01, 0x01}; // INTEGER 1
+        // SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String "warp" } } }
+        byte[] minimalDn = new byte[]{
+                0x30, 0x0f,
+                0x31, 0x0d,
+                0x30, 0x0b,
+                0x06, 0x03, 0x55, 0x04, 0x03,
+                0x0c, 0x04, 'w', 'a', 'r', 'p'
+        };
+
+        long nowMs = System.currentTimeMillis();
+        SimpleDateFormat fmt = new SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        byte[] notBefore = derWrap(0x17, fmt.format(new Date(nowMs - 5L * 60_000L)).getBytes(StandardCharsets.US_ASCII));
+        byte[] notAfter = derWrap(0x17, fmt.format(new Date(nowMs + 24L * 3600_000L)).getBytes(StandardCharsets.US_ASCII));
+        ByteArrayOutputStream valBuf = new ByteArrayOutputStream(32);
+        valBuf.write(notBefore);
+        valBuf.write(notAfter);
+        byte[] validity = derWrap(0x30, valBuf.toByteArray());
+
+        ByteArrayOutputStream tbsInner = new ByteArrayOutputStream(256);
+        tbsInner.write(version);
+        tbsInner.write(serial);
+        tbsInner.write(sigAlg);
+        tbsInner.write(minimalDn); // issuer
+        tbsInner.write(validity);
+        tbsInner.write(minimalDn); // subject
+        tbsInner.write(subjectPublicKeyInfoDer);
+        byte[] tbsCert = derWrap(0x30, tbsInner.toByteArray());
+
+        Signature signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(privKey);
+        signer.update(tbsCert);
+        byte[] sigBytes = signer.sign();
+
+        byte[] bitStringPayload = new byte[1 + sigBytes.length];
+        bitStringPayload[0] = 0x00;
+        System.arraycopy(sigBytes, 0, bitStringPayload, 1, sigBytes.length);
+        byte[] sigBitString = derWrap(0x03, bitStringPayload);
+
+        ByteArrayOutputStream certInner = new ByteArrayOutputStream(tbsCert.length + sigAlg.length + sigBitString.length);
+        certInner.write(tbsCert);
+        certInner.write(sigAlg);
+        certInner.write(sigBitString);
+        return derWrap(0x30, certInner.toByteArray());
+    }
+
+    private static byte[] derWrap(int tag, byte[] content) {
+        int len = content.length;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(len + 6);
+        out.write(tag);
+        if (len < 128) {
+            out.write(len);
+        } else if (len < 256) {
+            out.write(0x81);
+            out.write(len);
+        } else if (len < 65536) {
+            out.write(0x82);
+            out.write((len >>> 8) & 0xff);
+            out.write(len & 0xff);
+        } else {
+            out.write(0x83);
+            out.write((len >>> 16) & 0xff);
+            out.write((len >>> 8) & 0xff);
+            out.write(len & 0xff);
+        }
+        out.write(content, 0, len);
+        return out.toByteArray();
+    }
+
+    /**
+     * Splits the first TLS ClientHello record into <=128-byte TLS handshake records with an extra split
+     * across the SNI midpoint (exact Java port of {@code tools/warpgo/native/record_shape.go}).
+     */
+    private static final class HelloRecordSplitSocket extends Socket {
+        private final Socket delegate;
+        private final String sniHost;
+        private final OutputStream splitOut;
+
+        HelloRecordSplitSocket(Socket delegate, String sniHost) throws IOException {
+            this.delegate = delegate;
+            this.sniHost = sniHost;
+            this.splitOut = new SplitOutputStream(delegate.getOutputStream(), sniHost);
+        }
+
+        @Override public InputStream getInputStream() throws IOException { return delegate.getInputStream(); }
+        @Override public OutputStream getOutputStream() { return splitOut; }
+        @Override public void setSoTimeout(int timeout) throws java.net.SocketException { delegate.setSoTimeout(timeout); }
+        @Override public int getSoTimeout() throws java.net.SocketException { return delegate.getSoTimeout(); }
+        @Override public void setTcpNoDelay(boolean on) throws java.net.SocketException { delegate.setTcpNoDelay(on); }
+        @Override public boolean isConnected() { return delegate.isConnected(); }
+        @Override public boolean isClosed() { return delegate.isClosed(); }
+        @Override public InetAddress getInetAddress() { return delegate.getInetAddress(); }
+        @Override public int getPort() { return delegate.getPort(); }
+        @Override public InetAddress getLocalAddress() { return delegate.getLocalAddress(); }
+        @Override public int getLocalPort() { return delegate.getLocalPort(); }
+        @Override public void close() throws IOException { delegate.close(); }
+
+        private static final class SplitOutputStream extends FilterOutputStream {
+            private final byte[] hostBytes;
+            private boolean done = false;
+
+            SplitOutputStream(OutputStream out, String host) {
+                super(out);
+                this.hostBytes = (host != null && !host.isEmpty())
+                        ? host.getBytes(StandardCharsets.US_ASCII) : null;
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                if (done) {
+                    out.write(b, off, len);
+                    return;
+                }
+                done = true;
+                if (len < 9 || (b[off] & 0xff) != 22 || (b[off + 1] & 0xff) != 3 || (b[off + 5] & 0xff) != 1) {
+                    out.write(b, off, len);
+                    return;
+                }
+                int recLen = ((b[off + 3] & 0xff) << 8) | (b[off + 4] & 0xff);
+                int endRecord = 5 + recLen;
+                if (endRecord > len || endRecord <= 9) {
+                    out.write(b, off, len);
+                    return;
+                }
+                int cut = -1;
+                if (hostBytes != null) {
+                    int idx = indexOfBytes(b, off + 5, off + endRecord, hostBytes);
+                    if (idx >= off + 5) {
+                        cut = (idx - off) + hostBytes.length / 2;
+                    }
+                }
+                byte vMaj = b[off + 1];
+                byte vMin = b[off + 2];
+                for (int start = 5; start < endRecord; ) {
+                    int end = Math.min(start + 128, endRecord);
+                    if (start < cut && cut < end) {
+                        end = cut;
+                    }
+                    int chunk = end - start;
+                    byte[] hdr = new byte[]{22, vMaj, vMin, (byte) (chunk >>> 8), (byte) chunk};
+                    out.write(hdr);
+                    out.write(b, off + start, chunk);
+                    out.flush();
+                    start = end;
+                    if (start < endRecord) {
+                        try { Thread.sleep(1L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    }
+                }
+                if (endRecord < len) {
+                    out.write(b, off + endRecord, len - endRecord);
+                    out.flush();
+                }
+            }
+        }
+    }
+
+    /**
+     * Local loopback SOCKS5 server backed by a real Cloudflare WARP MASQUE HTTP/2 TCP/443 carrier
+     * and minimal RFC-compliant userspace TCP-over-IPv4 engine.
+     */
+    static final class LocalMasqueH2Bridge {
+        private static final String EDGE_SNI = "consumer-masque.cloudflareclient.com";
+        private static final String[] H2_EDGE_IPS = {
+                "162.159.198.2", "162.159.198.1", "162.159.193.10", "162.159.197.4"
+        };
+        private static final byte[] H2_PREFACE =
+                "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+        private static final int MAX_TCP_SEG_PAYLOAD = 1100;
+        private static final int RX_BUF_CAPACITY = 262_144;
+        private static final long PROCESS_ORIGIN_MS = System.nanoTime() / 1_000_000L;
+
+        private final MasqueIdentity identity;
+        private final Object carrierLock = new Object();
+        private volatile H2Carrier carrier;
+        private volatile ServerSocket server;
+        private volatile int boundPort;
+        private volatile boolean closed;
+        private final AtomicInteger nextEphemeralPort =
+                new AtomicInteger(49152 + (new SecureRandom().nextInt(16000)));
+        private final ConcurrentHashMap<Long, MasqueTcpFlow> tcpFlows = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Integer, MasqueUdpWaiter> udpWaiters = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, CachedDnsIpv4> dnsCache = new ConcurrentHashMap<>();
+        private final AtomicInteger nextIpId = new AtomicInteger(1 + (new SecureRandom().nextInt(30_000)));
+
+        private static final class CachedDnsIpv4 {
+            final byte[] ip;
+            final long expiresAtMs;
+
+            CachedDnsIpv4(byte[] ip, long expiresAtMs) {
+                this.ip = ip;
+                this.expiresAtMs = expiresAtMs;
+            }
+        }
+        private final ExecutorService workers = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "colgram-masque-h2-sock");
+            t.setDaemon(true);
+            return t;
+        });
+        private final ScheduledExecutorService rtoTimer = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "colgram-masque-h2-rto");
+            t.setDaemon(true);
+            return t;
+        });
+
+        LocalMasqueH2Bridge(MasqueIdentity identity) {
+            this.identity = identity;
+        }
+
+        int localPort() { return boundPort; }
+
+        boolean isAlive() {
+            ServerSocket ss = server;
+            return !closed && ss != null && !ss.isClosed() && boundPort > 0;
+        }
+
+        void start(long timeoutMs) throws Exception {
+            ensureCarrier(timeoutMs);
+            ServerSocket ss = new ServerSocket();
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32);
+            server = ss;
+            boundPort = ss.getLocalPort();
+            rtoTimer.scheduleWithFixedDelay(this::tickRetransmissions, 250L, 250L, TimeUnit.MILLISECONDS);
+            Thread acceptThread = new Thread(this::acceptLoop, "colgram-masque-h2-accept");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+        }
+
+        void close() {
+            closed = true;
+            boundPort = 0;
+            ServerSocket ss = server;
+            server = null;
+            if (ss != null) try { ss.close(); } catch (Throwable ignored) {}
+            H2Carrier c;
+            synchronized (carrierLock) {
+                c = carrier;
+                carrier = null;
+            }
+            if (c != null) c.close();
+            for (MasqueTcpFlow flow : tcpFlows.values()) {
+                flow.forceClose();
+            }
+            tcpFlows.clear();
+            for (MasqueUdpWaiter w : udpWaiters.values()) {
+                w.fail();
+            }
+            udpWaiters.clear();
+            try { rtoTimer.shutdownNow(); } catch (Throwable ignored) {}
+            try { workers.shutdownNow(); } catch (Throwable ignored) {}
+        }
+
+        private H2Carrier ensureCarrier(long timeoutMs) throws Exception {
+            H2Carrier cur = carrier;
+            if (cur != null && cur.isOpen()) return cur;
+            synchronized (carrierLock) {
+                if (closed) throw new IOException("bridge closed");
+                cur = carrier;
+                if (cur != null && cur.isOpen()) return cur;
+                Exception lastErr = null;
+                int perEdge = (int) Math.max(2_000L, Math.min(timeoutMs, 4_000L));
+                for (String ip : H2_EDGE_IPS) {
+                    if (closed) throw new IOException("bridge closed");
+                    try {
+                        H2Carrier next = H2Carrier.open(this, identity, ip, 443, perEdge);
+                        carrier = next;
+                        return next;
+                    } catch (Exception e) {
+                        lastErr = e;
+                    }
+                }
+                throw lastErr != null ? lastErr : new IOException("all MASQUE H2 edges failed");
+            }
+        }
+
+        private void onCarrierClosed(H2Carrier dead) {
+            synchronized (carrierLock) {
+                if (carrier == dead) {
+                    carrier = null;
+                }
+            }
+            for (MasqueTcpFlow flow : tcpFlows.values()) {
+                if (flow.carrier == dead) {
+                    flow.forceClose();
+                }
+            }
+        }
+
+        private void acceptLoop() {
+            while (!closed) {
+                ServerSocket ss = server;
+                if (ss == null || ss.isClosed()) return;
+                Socket client;
+                try {
+                    client = ss.accept();
+                } catch (Throwable t) {
+                    if (!closed) safeLogW("LocalMasqueH2Bridge accept ended: " + t.getMessage());
+                    return;
+                }
+                try {
+                    workers.execute(() -> handleSocksClient(client));
+                } catch (Throwable rejected) {
+                    try { client.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+
+        private void handleSocksClient(Socket client) {
+            MasqueTcpFlow flow = null;
+            try {
+                client.setTcpNoDelay(true);
+                client.setSoTimeout(5_000);
+                InputStream in = client.getInputStream();
+                OutputStream out = client.getOutputStream();
+                int ver = ColgramSocks5Codec.readByte(in);
+                int nMethods = ColgramSocks5Codec.readByte(in);
+                byte[] methods = ColgramSocks5Codec.readFully(in, nMethods);
+                boolean noAuth = false;
+                for (byte m : methods) {
+                    if ((m & 0xff) == 0) { noAuth = true; break; }
+                }
+                out.write(new byte[]{5, (byte) (ver == 5 && noAuth ? 0 : 0xff)});
+                out.flush();
+                if (ver != 5 || !noAuth) return;
+
+                byte[] req = ColgramSocks5Codec.readFully(in, 4);
+                if ((req[0] & 0xff) != 5 || (req[1] & 0xff) != 1) {
+                    out.write(new byte[]{5, 7, 0, 1, 0, 0, 0, 0, 0, 0});
+                    out.flush();
+                    return;
+                }
+                int atyp = req[3] & 0xff;
+                byte[] dstIpv4 = null;
+                List<byte[]> dstCandidates = null;
+                String reqHost = null;
+                if (atyp == 1) {
+                    dstIpv4 = ColgramSocks5Codec.readFully(in, 4);
+                } else if (atyp == 3) {
+                    int hLen = ColgramSocks5Codec.readByte(in);
+                    if (hLen <= 0) {
+                        out.write(new byte[]{5, 8, 0, 1, 0, 0, 0, 0, 0, 0});
+                        out.flush();
+                        return;
+                    }
+                    reqHost = new String(ColgramSocks5Codec.readFully(in, hLen), StandardCharsets.US_ASCII);
+                    dstCandidates = resolveIpv4Candidates(reqHost);
+                    if (dstCandidates.isEmpty()) {
+                        out.write(new byte[]{5, 4, 0, 1, 0, 0, 0, 0, 0, 0});
+                        out.flush();
+                        return;
+                    }
+                } else {
+                    out.write(new byte[]{5, 8, 0, 1, 0, 0, 0, 0, 0, 0});
+                    out.flush();
+                    return;
+                }
+                byte[] portBuf = ColgramSocks5Codec.readFully(in, 2);
+                int dstPort = ((portBuf[0] & 0xff) << 8) | (portBuf[1] & 0xff);
+                if (dstPort <= 0) {
+                    out.write(new byte[]{5, 1, 0, 1, 0, 0, 0, 0, 0, 0});
+                    out.flush();
+                    return;
+                }
+
+                if (dstCandidates != null) {
+                    flow = openTcpFlowCandidates(reqHost, dstCandidates, dstPort);
+                } else {
+                    flow = openTcpFlowWithRetry(dstIpv4, dstPort, 2_200L);
+                }
+                if (flow == null) {
+                    out.write(new byte[]{5, 4, 0, 1, 0, 0, 0, 0, 0, 0});
+                    out.flush();
+                    return;
+                }
+                out.write(new byte[]{5, 0, 0, 1, 0, 0, 0, 0, 0, 0});
+                out.flush();
+                client.setSoTimeout(0);
+
+                final MasqueTcpFlow f = flow;
+                final CountDownLatch done = new CountDownLatch(1);
+                workers.execute(() -> {
+                    try {
+                        byte[] rxBuf = new byte[32_768];
+                        while (true) {
+                            int n = f.read(rxBuf, 0, rxBuf.length);
+                            if (n < 0) break;
+                            if (n > 0) {
+                                out.write(rxBuf, 0, n);
+                                out.flush();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { client.shutdownOutput(); } catch (Throwable ignored) {}
+                        done.countDown();
+                    }
+                });
+                byte[] txBuf = new byte[32_768];
+                try {
+                    while (true) {
+                        int n = in.read(txBuf);
+                        if (n < 0) break;
+                        if (n > 0) {
+                            f.write(txBuf, 0, n);
+                        }
+                    }
+                    f.sendFin();
+                } catch (Throwable ignored) {}
+                done.await(3_000L, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+            } finally {
+                if (flow != null) {
+                    flow.close();
+                    tcpFlows.remove(flow.key, flow);
+                }
+                try { client.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        private MasqueTcpFlow openTcpFlowWithRetry(byte[] dstIpv4, int dstPort, long timeoutMs) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (closed) return null;
+                try {
+                    H2Carrier c = ensureCarrier(timeoutMs);
+                    int srcPort = allocEphemeralPort();
+                    MasqueTcpFlow f = new MasqueTcpFlow(this, c, identity.tunnelIpv4, dstIpv4, srcPort, dstPort);
+                    tcpFlows.put(f.key, f);
+                    if (f.handshake(timeoutMs)) {
+                        return f;
+                    }
+                    tcpFlows.remove(f.key, f);
+                    f.forceClose();
+                    if (!c.isOpen()) continue;
+                    return null;
+                } catch (Throwable t) {
+                    if (attempt == 1) return null;
+                }
+            }
+            return null;
+        }
+
+        private MasqueTcpFlow openTcpFlowCandidates(String host, List<byte[]> candidates, int dstPort) {
+            String key = host != null ? host.trim().toLowerCase(Locale.ROOT) : "";
+            int limit = Math.min(candidates.size(), 4);
+            long perIpTimeout = limit > 1 ? 1_200L : 2_200L;
+            for (int i = 0; i < limit; i++) {
+                byte[] ip = candidates.get(i);
+                MasqueTcpFlow f = openTcpFlowWithRetry(ip, dstPort, perIpTimeout);
+                if (f != null) {
+                    if (!key.isEmpty()) {
+                        dnsCache.put(key, new CachedDnsIpv4(ip, nowMs() + 300_000L));
+                    }
+                    return f;
+                }
+            }
+            return null;
+        }
+
+        private List<byte[]> resolveIpv4Candidates(String host) {
+            List<byte[]> out = new ArrayList<>();
+            byte[] lit = parseIpv4Bytes(host);
+            if (lit != null) {
+                out.add(lit);
+                return out;
+            }
+            String key = host.trim().toLowerCase(Locale.ROOT);
+            long now = nowMs();
+            CachedDnsIpv4 cached = dnsCache.get(key);
+            if (cached != null && now < cached.expiresAtMs) {
+                addUniqueIpv4(out, cached.ip);
+            }
+            // Known Telegram WSS edges (e.g. kws2/kws4/zws2/zws4 -> 149.154.167.220):
+            // 1.1.1.1 frequently returns 149.154.167.99 which drops SYNs from some WARP PoPs (e.g. HEL),
+            // whereas the verified WSS edge 149.154.167.220 responds in ~120ms.
+            appendTelegramWssEdgeCandidates(key, out);
+            if (out.isEmpty()) {
+                byte[] tunnelAns = resolveIpv4InTunnelDns(host, 2_200L);
+                if (tunnelAns != null) {
+                    dnsCache.put(key, new CachedDnsIpv4(tunnelAns, now + 300_000L));
+                    addUniqueIpv4(out, tunnelAns);
+                }
+            }
+            if (out.isEmpty()) {
+                try {
+                    InetAddress[] doh = ColgramDohResolver.resolve(host);
+                    if (doh != null) {
+                        for (InetAddress a : doh) {
+                            if (a instanceof Inet4Address) addUniqueIpv4(out, a.getAddress());
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (out.isEmpty()) {
+                try {
+                    for (InetAddress a : InetAddress.getAllByName(host)) {
+                        if (a instanceof Inet4Address) addUniqueIpv4(out, a.getAddress());
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return out;
+        }
+
+        private static void appendTelegramWssEdgeCandidates(String lowerHost, List<byte[]> out) {
+            if (!lowerHost.endsWith(".web.telegram.org")) return;
+            int dc = 0;
+            if (lowerHost.startsWith("kws") || lowerHost.startsWith("zws")) {
+                if (lowerHost.length() >= 4 && lowerHost.charAt(3) >= '1' && lowerHost.charAt(3) <= '5') {
+                    dc = lowerHost.charAt(3) - '0';
+                }
+            } else if (lowerHost.startsWith("pluto")) dc = 1;
+            else if (lowerHost.startsWith("venus")) dc = 2;
+            else if (lowerHost.startsWith("aurora")) dc = 3;
+            else if (lowerHost.startsWith("vesta")) dc = 4;
+            else if (lowerHost.startsWith("flora")) dc = 5;
+            if (dc <= 0) return;
+            if (dc == 2 || dc == 4) {
+                addUniqueIpv4(out, new byte[]{(byte) 149, (byte) 154, (byte) 167, (byte) 220});
+            }
+            try {
+                String[] edges = ColgramTelegramWsBridge.getVerifiedWssEdgeIpsForDc(dc);
+                if (edges != null) {
+                    for (String e : edges) {
+                        byte[] b = parseIpv4Bytes(e);
+                        if (b != null) addUniqueIpv4(out, b);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        private static void addUniqueIpv4(List<byte[]> list, byte[] ip) {
+            if (ip == null || ip.length != 4) return;
+            for (byte[] existing : list) {
+                if (Arrays.equals(existing, ip)) return;
+            }
+            list.add(ip);
+        }
+
+        private byte[] resolveIpv4InTunnelDns(String host, long timeoutMs) {
+            H2Carrier c = carrier;
+            if (c == null || !c.isOpen()) return null;
+            int srcPort = allocEphemeralPort();
+            int txId = (srcPort ^ (int) System.nanoTime()) & 0xffff;
+            byte[] query = buildDnsAQuery(host, txId);
+            byte[] pkt = buildIpv4UdpPacket(identity.tunnelIpv4, new byte[]{1, 1, 1, 1}, srcPort, 53, query);
+            MasqueUdpWaiter waiter = new MasqueUdpWaiter();
+            udpWaiters.put(srcPort, waiter);
+            try {
+                c.sendIpPacket(pkt);
+                byte[] resp = waiter.await(timeoutMs);
+                if (resp == null) return null;
+                return parseFirstDnsARecord(resp, txId);
+            } catch (Throwable ignored) {
+                return null;
+            } finally {
+                udpWaiters.remove(srcPort, waiter);
+            }
+        }
+
+        private int allocEphemeralPort() {
+            int p = nextEphemeralPort.getAndIncrement();
+            if (p > 64500) {
+                nextEphemeralPort.compareAndSet(p + 1, 49152);
+                p = 49152 + Math.floorMod(p, 15000);
+            }
+            return p;
+        }
+
+        private void dispatchInboundIp(byte[] ip) {
+            if (ip == null || ip.length < 20 || ((ip[0] >>> 4) & 0xf) != 4) return;
+            int ihl = (ip[0] & 0x0f) * 4;
+            if (ihl < 20 || ip.length < ihl) return;
+            int proto = ip[9] & 0xff;
+            if (proto == 6 && ip.length >= ihl + 20) {
+                int sport = ((ip[ihl] & 0xff) << 8) | (ip[ihl + 1] & 0xff);
+                int dport = ((ip[ihl + 2] & 0xff) << 8) | (ip[ihl + 3] & 0xff);
+                long k = flowKey(ip, 12, sport, dport);
+                MasqueTcpFlow f = tcpFlows.get(k);
+                if (f != null) {
+                    f.onInboundSegment(ip, ihl);
+                }
+            } else if (proto == 17 && ip.length >= ihl + 8) {
+                int dport = ((ip[ihl + 2] & 0xff) << 8) | (ip[ihl + 3] & 0xff);
+                MasqueUdpWaiter w = udpWaiters.get(dport);
+                if (w != null) {
+                    byte[] payload = Arrays.copyOfRange(ip, ihl + 8, ip.length);
+                    w.complete(payload);
+                }
+            }
+        }
+
+        private void tickRetransmissions() {
+            if (closed || tcpFlows.isEmpty()) return;
+            long now = System.nanoTime() / 1_000_000L;
+            for (MasqueTcpFlow f : tcpFlows.values()) {
+                f.checkRetransmit(now);
+            }
+        }
+
+        private static long flowKey(byte[] ip, int ipOff, int remotePort, int localPort) {
+            long ipBits = ((long) (ip[ipOff] & 0xff) << 24)
+                    | ((long) (ip[ipOff + 1] & 0xff) << 16)
+                    | ((long) (ip[ipOff + 2] & 0xff) << 8)
+                    | ((long) (ip[ipOff + 3] & 0xff));
+            return (ipBits << 32) | ((long) (remotePort & 0xffff) << 16) | (localPort & 0xffffL);
+        }
+
+        private static final class MasqueUdpWaiter {
+            private final CountDownLatch latch = new CountDownLatch(1);
+            private volatile byte[] reply;
+
+            void complete(byte[] data) {
+                reply = data;
+                latch.countDown();
+            }
+
+            void fail() {
+                latch.countDown();
+            }
+
+            byte[] await(long timeoutMs) throws InterruptedException {
+                latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+                return reply;
+            }
+        }
+
+        static final class H2Carrier {
+            private final LocalMasqueH2Bridge owner;
+            private final Socket rawSock;
+            private final SSLSocket sslSock;
+            private final DataInputStream in;
+            private final OutputStream out;
+            private final Object writeLock = new Object();
+            private volatile boolean open = true;
+            private byte[] capsuleBuf = new byte[0];
+
+            private H2Carrier(LocalMasqueH2Bridge owner, Socket rawSock, SSLSocket sslSock,
+                              DataInputStream in, OutputStream out) {
+                this.owner = owner;
+                this.rawSock = rawSock;
+                this.sslSock = sslSock;
+                this.in = in;
+                this.out = out;
+            }
+
+            boolean isOpen() { return open && !sslSock.isClosed(); }
+
+            static H2Carrier open(LocalMasqueH2Bridge owner, MasqueIdentity id,
+                                  String edgeIp, int port, int timeoutMs) throws Exception {
+                final X509Certificate clientCert = id.ensureCert();
+                final PrivateKey privKey = id.privateKey;
+                final byte[] expectedPeerSpki = id.peerSpki;
+
+                SSLContext sslCtx = SSLContext.getInstance("TLS");
+                KeyManager km = new X509ExtendedKeyManager() {
+                    @Override public String[] getClientAliases(String keyType, Principal[] issuers) { return new String[]{"masque"}; }
+                    @Override public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket) { return "masque"; }
+                    @Override public String chooseEngineClientAlias(String[] keyType, Principal[] issuers, SSLEngine engine) { return "masque"; }
+                    @Override public String[] getServerAliases(String keyType, Principal[] issuers) { return null; }
+                    @Override public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) { return null; }
+                    @Override public X509Certificate[] getCertificateChain(String alias) { return new X509Certificate[]{clientCert}; }
+                    @Override public PrivateKey getPrivateKey(String alias) { return privKey; }
+                };
+                TrustManager tm = new X509TrustManager() {
+                    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+                    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        if (chain == null || chain.length == 0 || chain[0] == null) {
+                            throw new CertificateException("empty MASQUE server certificate chain");
+                        }
+                        byte[] got = chain[0].getPublicKey().getEncoded();
+                        if (!MessageDigest.isEqual(got, expectedPeerSpki)) {
+                            throw new CertificateException("MASQUE edge SPKI pin mismatch");
+                        }
+                    }
+                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                };
+                sslCtx.init(new KeyManager[]{km}, new TrustManager[]{tm}, new SecureRandom());
+
+                Socket raw = new Socket(java.net.Proxy.NO_PROXY);
+                SSLSocket ssl = null;
+                boolean ok = false;
+                try {
+                    raw.setTcpNoDelay(true);
+                    raw.setKeepAlive(true);
+                    try {
+                        raw.setReceiveBufferSize(262_144);
+                        raw.setSendBufferSize(262_144);
+                    } catch (Throwable ignored) {}
+                    protectIfSystemDpi(raw);
+                    raw.connect(new InetSocketAddress(edgeIp, port), timeoutMs);
+                    raw.setSoTimeout(timeoutMs);
+                    Socket split = new HelloRecordSplitSocket(raw, EDGE_SNI);
+                    ssl = (SSLSocket) sslCtx.getSocketFactory().createSocket(split, EDGE_SNI, port, true);
+                    applySniAndAlpn(ssl, EDGE_SNI, new String[]{"h2"});
+                    ssl.setTcpNoDelay(true);
+                    ssl.setSoTimeout(timeoutMs);
+                    ssl.startHandshake();
+
+                    DataInputStream dis = new DataInputStream(new BufferedInputStream(ssl.getInputStream(), 65_536));
+                    OutputStream os = ssl.getOutputStream();
+
+                    // Send HTTP/2 preface + client SETTINGS
+                    ByteArrayOutputStream settings = new ByteArrayOutputStream(30);
+                    putH2Setting(settings, 0x2, 0);          // ENABLE_PUSH=0
+                    putH2Setting(settings, 0x4, 4_194_304);  // INITIAL_WINDOW_SIZE=4MB
+                    putH2Setting(settings, 0x5, 16_384);     // MAX_FRAME_SIZE=16KB
+                    putH2Setting(settings, 0x6, 10_485_760); // MAX_HEADER_LIST_SIZE
+                    putH2Setting(settings, 0x8, 1);          // ENABLE_CONNECT_PROTOCOL=1
+                    ByteArrayOutputStream prefaceAndSettings = new ByteArrayOutputStream(64);
+                    prefaceAndSettings.write(H2_PREFACE);
+                    writeH2FrameTo(prefaceAndSettings, 0x4, 0, 0, settings.toByteArray());
+                    os.write(prefaceAndSettings.toByteArray());
+                    os.flush();
+
+                    H2Carrier carrier = new H2Carrier(owner, raw, ssl, dis, os);
+                    carrier.awaitSettingsAndConnect(timeoutMs);
+                    ssl.setSoTimeout(18_000);
+                    Thread reader = new Thread(carrier::readLoop, "colgram-masque-h2-rx");
+                    reader.setDaemon(true);
+                    reader.start();
+                    ok = true;
+                    return carrier;
+                } finally {
+                    if (!ok) {
+                        if (ssl != null) try { ssl.close(); } catch (Throwable ignored) {}
+                        try { raw.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+
+            private void awaitSettingsAndConnect(int timeoutMs) throws IOException {
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+                boolean gotSettings = false;
+                while (!gotSettings) {
+                    if (System.nanoTime() > deadline) throw new IOException("H2 SETTINGS timeout");
+                    H2Frame f = readFrame();
+                    if (f.type == 0x4) { // SETTINGS
+                        if ((f.flags & 0x1) == 0) {
+                            sendFrame(0x4, 0x1, 0, new byte[0]);
+                        }
+                        gotSettings = true;
+                    } else if (f.type == 0x7) {
+                        throw new IOException("H2 GOAWAY before SETTINGS");
+                    } else if (f.type == 0x6 && (f.flags & 0x1) == 0) {
+                        sendFrame(0x6, 0x1, 0, f.payload);
+                    }
+                }
+                // Send extended CONNECT on stream 1 (END_HEADERS=0x4, NO END_STREAM)
+                ByteArrayOutputStream hdrs = new ByteArrayOutputStream(160);
+                writeHpackLiteral(hdrs, ":authority", "cloudflareaccess.com:443");
+                writeHpackLiteral(hdrs, ":method", "CONNECT");
+                writeHpackLiteral(hdrs, "cf-connect-proto", "cf-connect-ip");
+                writeHpackLiteral(hdrs, "pq-enabled", "false");
+                writeHpackLiteral(hdrs, "accept-encoding", "gzip");
+                sendFrame(0x1, 0x4, 1, hdrs.toByteArray());
+
+                while (true) {
+                    if (System.nanoTime() > deadline) throw new IOException("H2 CONNECT response timeout");
+                    H2Frame f = readFrame();
+                    if (f.type == 0x1 && f.streamId == 1) {
+                        int status = parseHpackStatusCode(f.payload);
+                        if (status != 200) {
+                            throw new IOException("MASQUE H2 CONNECT status=" + status);
+                        }
+                        return;
+                    } else if (f.type == 0x3 && f.streamId == 1) {
+                        throw new IOException("MASQUE H2 RST_STREAM on CONNECT");
+                    } else if (f.type == 0x7) {
+                        throw new IOException("MASQUE H2 GOAWAY on CONNECT");
+                    } else if (f.type == 0x4 && (f.flags & 0x1) == 0) {
+                        sendFrame(0x4, 0x1, 0, new byte[0]);
+                    } else if (f.type == 0x6 && (f.flags & 0x1) == 0) {
+                        sendFrame(0x6, 0x1, 0, f.payload);
+                    }
+                }
+            }
+
+            void sendIpPacket(byte[] ipv4) throws IOException {
+                if (!open) throw new IOException("carrier closed");
+                ByteArrayOutputStream cap = new ByteArrayOutputStream(ipv4.length + 6);
+                appendQuicVarint(cap, 0L);
+                appendQuicVarint(cap, ipv4.length);
+                cap.write(ipv4);
+                sendFrame(0x0, 0x0, 1, cap.toByteArray());
+            }
+
+            private void sendFrame(int type, int flags, int streamId, byte[] payload) throws IOException {
+                synchronized (writeLock) {
+                    if (!open) throw new IOException("carrier closed");
+                    ByteArrayOutputStream frame = new ByteArrayOutputStream(9 + payload.length);
+                    writeH2FrameTo(frame, type, flags, streamId, payload);
+                    out.write(frame.toByteArray());
+                    out.flush();
+                }
+            }
+
+            private void sendWindowCredit(int delta) throws IOException {
+                if (delta <= 0) return;
+                byte[] inc = new byte[]{
+                        (byte) (delta >>> 24), (byte) (delta >>> 16), (byte) (delta >>> 8), (byte) delta
+                };
+                synchronized (writeLock) {
+                    if (!open) return;
+                    ByteArrayOutputStream both = new ByteArrayOutputStream(26);
+                    writeH2FrameTo(both, 0x8, 0, 0, inc);
+                    writeH2FrameTo(both, 0x8, 0, 1, inc);
+                    out.write(both.toByteArray());
+                    out.flush();
+                }
+            }
+
+            private H2Frame readFrame() throws IOException {
+                byte[] hdr = new byte[9];
+                in.readFully(hdr);
+                int len = ((hdr[0] & 0xff) << 16) | ((hdr[1] & 0xff) << 8) | (hdr[2] & 0xff);
+                int type = hdr[3] & 0xff;
+                int flags = hdr[4] & 0xff;
+                int sid = ((hdr[5] & 0x7f) << 24) | ((hdr[6] & 0xff) << 16)
+                        | ((hdr[7] & 0xff) << 8) | (hdr[8] & 0xff);
+                byte[] payload = len > 0 ? new byte[len] : new byte[0];
+                if (len > 0) in.readFully(payload);
+                return new H2Frame(type, flags, sid, payload);
+            }
+
+            private void readLoop() {
+                boolean awaitingPing = false;
+                try {
+                    while (open) {
+                        H2Frame f;
+                        try {
+                            f = readFrame();
+                        } catch (SocketTimeoutException timeout) {
+                            if (!awaitingPing) {
+                                awaitingPing = true;
+                                sslSock.setSoTimeout(10_000);
+                                sendFrame(0x6, 0x0, 0, "cgmping!".getBytes(StandardCharsets.US_ASCII));
+                                continue;
+                            }
+                            throw timeout;
+                        }
+                        if (awaitingPing) {
+                            awaitingPing = false;
+                            sslSock.setSoTimeout(18_000);
+                        }
+                        switch (f.type) {
+                            case 0x0: // DATA
+                                if (f.streamId != 1) break;
+                                if (f.payload.length > 0) {
+                                    sendWindowCredit(f.payload.length);
+                                    appendCapsuleBytes(f.payload);
+                                    drainCapsules();
+                                }
+                                if ((f.flags & 0x1) != 0) {
+                                    return; // END_STREAM
+                                }
+                                break;
+                            case 0x4: // SETTINGS
+                                if ((f.flags & 0x1) == 0) {
+                                    sendFrame(0x4, 0x1, 0, new byte[0]);
+                                }
+                                break;
+                            case 0x6: // PING
+                                if ((f.flags & 0x1) == 0 && f.payload.length == 8) {
+                                    sendFrame(0x6, 0x1, 0, f.payload);
+                                }
+                                break;
+                            case 0x3: // RST_STREAM
+                                if (f.streamId == 1) return;
+                                break;
+                            case 0x7: // GOAWAY
+                                return;
+                            default:
+                                break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    close();
+                    owner.onCarrierClosed(this);
+                }
+            }
+
+            private void appendCapsuleBytes(byte[] chunk) {
+                if (capsuleBuf.length == 0) {
+                    capsuleBuf = chunk;
+                } else {
+                    byte[] merged = new byte[capsuleBuf.length + chunk.length];
+                    System.arraycopy(capsuleBuf, 0, merged, 0, capsuleBuf.length);
+                    System.arraycopy(chunk, 0, merged, capsuleBuf.length, chunk.length);
+                    capsuleBuf = merged;
+                }
+            }
+
+            private void drainCapsules() {
+                while (capsuleBuf.length >= 2) {
+                    byte[] buf = capsuleBuf;
+                    if (((buf[0] >>> 4) & 0xf) == 4) {
+                        // Bare IPv4 packet
+                        if (buf.length < 20) return;
+                        int ihl = (buf[0] & 0x0f) * 4;
+                        if (ihl < 20 || ihl > 60 || buf.length < ihl) return;
+                        int total = ((buf[2] & 0xff) << 8) | (buf[3] & 0xff);
+                        if (total < ihl || buf.length < total) return;
+                        byte[] pkt = Arrays.copyOf(buf, total);
+                        capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
+                        owner.dispatchInboundIp(pkt);
+                        continue;
+                    }
+                    long[] typeV = readQuicVarint(buf, 0);
+                    if (typeV == null) return;
+                    int typeLen = (int) typeV[1];
+                    long[] lenV = readQuicVarint(buf, typeLen);
+                    if (lenV == null) return;
+                    int lenLen = (int) lenV[1];
+                    int hdrLen = typeLen + lenLen;
+                    long capLenL = lenV[0];
+                    if (capLenL < 0 || capLenL > 65_535L) {
+                        capsuleBuf = new byte[0];
+                        return;
+                    }
+                    int total = hdrLen + (int) capLenL;
+                    if (buf.length < total) return;
+                    byte[] pkt = (typeV[0] == 0L) ? Arrays.copyOfRange(buf, hdrLen, total) : null;
+                    capsuleBuf = (total == buf.length) ? new byte[0] : Arrays.copyOfRange(buf, total, buf.length);
+                    if (pkt != null) {
+                        owner.dispatchInboundIp(pkt);
+                    }
+                }
+            }
+
+            void close() {
+                open = false;
+                try { sslSock.close(); } catch (Throwable ignored) {}
+                try { rawSock.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        private static final class H2Frame {
+            final int type, flags, streamId;
+            final byte[] payload;
+
+            H2Frame(int type, int flags, int streamId, byte[] payload) {
+                this.type = type;
+                this.flags = flags;
+                this.streamId = streamId;
+                this.payload = payload;
+            }
+        }
+
+        private static final class TxSeg {
+            final long seq;
+            final byte[] payload;
+            final int flags;
+            long lastSentMs;
+            int retries;
+
+            TxSeg(long seq, byte[] payload, int flags, long sentMs) {
+                this.seq = seq;
+                this.payload = payload;
+                this.flags = flags;
+                this.lastSentMs = sentMs;
+            }
+
+            long endSeq() {
+                int len = payload != null ? payload.length : 0;
+                if ((flags & 0x02) != 0) len++;
+                if ((flags & 0x01) != 0) len++;
+                return (seq + len) & 0xffffffffL;
+            }
+        }
+
+        private static final class RxPart {
+            final long seq;
+            final byte[] data;
+
+            RxPart(long seq, byte[] data) {
+                this.seq = seq;
+                this.data = data;
+            }
+        }
+
+        private static final class MasqueTcpFlow {
+            final LocalMasqueH2Bridge owner;
+            final H2Carrier carrier;
+            final byte[] srcIp;
+            final byte[] dstIp;
+            final int srcPort;
+            final int dstPort;
+            final long key;
+
+            private final Object lock = new Object();
+            private long synSeq;
+            private long sndNxt;
+            private long sndUna;
+            private long rcvNxt;
+            private int peerTsVal;
+            private boolean hasPeerTs;
+            private boolean peerHasWndScale;
+            private int peerWndScale = 1;
+            private long peerAdvWnd = 65535;
+            private int dupAckCount;
+            private boolean synAcked;
+            private boolean rxEof;
+            private boolean closed;
+            private boolean finSent;
+            private boolean hasFinSeq;
+            private long finSeq;
+            private final ByteArrayOutputStream rxReady = new ByteArrayOutputStream(8192);
+            private final List<RxPart> rxPending = new ArrayList<>();
+            private int rxPendingBytes;
+            private final ArrayDeque<TxSeg> txUnacked = new ArrayDeque<>();
+
+            MasqueTcpFlow(LocalMasqueH2Bridge owner, H2Carrier carrier,
+                          byte[] srcIp, byte[] dstIp, int srcPort, int dstPort) {
+                this.owner = owner;
+                this.carrier = carrier;
+                this.srcIp = srcIp;
+                this.dstIp = dstIp;
+                this.srcPort = srcPort;
+                this.dstPort = dstPort;
+                this.key = flowKey(dstIp, 0, dstPort, srcPort);
+                long isn = new SecureRandom().nextInt() & 0x7fffffffL;
+                this.synSeq = isn;
+                this.sndUna = isn;
+                this.sndNxt = isn;
+            }
+
+            boolean handshake(long timeoutMs) throws IOException {
+                synchronized (lock) {
+                    emitSegmentLocked(synSeq, null, 0x02, true);
+                    sndNxt = (synSeq + 1L) & 0xffffffffL;
+                }
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+                int synRetries = 0;
+                synchronized (lock) {
+                    while (!synAcked && !rxEof && !closed) {
+                        long remMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                        if (remMs <= 0L) return false;
+                        try {
+                            lock.wait(Math.min(remMs, 350L));
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                        if (!synAcked && !rxEof && !closed && synRetries < 3) {
+                            synRetries++;
+                            emitSegmentLocked(synSeq, null, 0x02, true);
+                        }
+                    }
+                    return synAcked && !closed;
+                }
+            }
+
+            int read(byte[] dst, int off, int len) throws IOException {
+                synchronized (lock) {
+                    while (rxReady.size() == 0 && !rxEof && !closed) {
+                        try {
+                            lock.wait(250L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return -1;
+                        }
+                    }
+                    if (rxReady.size() == 0) return -1;
+                    byte[] all = rxReady.toByteArray();
+                    int n = Math.min(len, all.length);
+                    System.arraycopy(all, 0, dst, off, n);
+                    rxReady.reset();
+                    if (n < all.length) {
+                        rxReady.write(all, n, all.length - n);
+                    }
+                    return n;
+                }
+            }
+
+            void write(byte[] src, int off, int len) throws IOException {
+                int pos = off;
+                int end = off + len;
+                while (pos < end) {
+                    byte[] segData;
+                    long segSeq;
+                    synchronized (lock) {
+                        while (!closed && !rxEof) {
+                            long inFlight = (sndNxt - sndUna) & 0xffffffffL;
+                            long limit = Math.max(MAX_TCP_SEG_PAYLOAD * 4L, Math.min(peerAdvWnd, 131_072L));
+                            if (inFlight < limit) break;
+                            try {
+                                lock.wait(100L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("interrupted");
+                            }
+                        }
+                        if (closed) throw new IOException("flow closed");
+                        int chunk = Math.min(MAX_TCP_SEG_PAYLOAD, end - pos);
+                        segData = Arrays.copyOfRange(src, pos, pos + chunk);
+                        segSeq = sndNxt;
+                        sndNxt = (sndNxt + chunk) & 0xffffffffL;
+                        txUnacked.addLast(new TxSeg(segSeq, segData, 0x18, nowMs()));
+                        emitSegmentLocked(segSeq, segData, 0x18, false);
+                    }
+                    pos += segData.length;
+                }
+            }
+
+            void sendFin() {
+                synchronized (lock) {
+                    if (closed || finSent || !synAcked) return;
+                    finSent = true;
+                    long seq = sndNxt;
+                    sndNxt = (sndNxt + 1L) & 0xffffffffL;
+                    try {
+                        emitSegmentLocked(seq, null, 0x11, false);
+                    } catch (Throwable ignored) {}
+                }
+            }
+
+            void close() {
+                synchronized (lock) {
+                    if (closed) return;
+                    if (!finSent && synAcked) {
+                        finSent = true;
+                        try { emitSegmentLocked(sndNxt, null, 0x11, false); } catch (Throwable ignored) {}
+                        sndNxt = (sndNxt + 1L) & 0xffffffffL;
+                    }
+                    closed = true;
+                    rxEof = true;
+                    txUnacked.clear();
+                    lock.notifyAll();
+                }
+            }
+
+            void forceClose() {
+                synchronized (lock) {
+                    closed = true;
+                    rxEof = true;
+                    txUnacked.clear();
+                    lock.notifyAll();
+                }
+            }
+
+            void checkRetransmit(long now) {
+                synchronized (lock) {
+                    if (closed || !synAcked || txUnacked.isEmpty()) return;
+                    TxSeg head = txUnacked.peekFirst();
+                    if (head == null) return;
+                    long rto = Math.min(4_000L, 600L << Math.min(3, head.retries));
+                    if (now - head.lastSentMs < rto) return;
+                    if (head.retries >= 5) {
+                        closed = true;
+                        rxEof = true;
+                        txUnacked.clear();
+                        lock.notifyAll();
+                        return;
+                    }
+                    head.retries++;
+                    head.lastSentMs = now;
+                    try {
+                        emitSegmentLocked(head.seq, head.payload, head.flags, false);
+                    } catch (Throwable ignored) {
+                        closed = true;
+                        rxEof = true;
+                        lock.notifyAll();
+                    }
+                }
+            }
+
+            void onInboundSegment(byte[] ip, int ihl) {
+                int tcpOff = ihl;
+                if (ip.length < tcpOff + 20) return;
+                long seq = readUint32(ip, tcpOff + 4);
+                long ack = readUint32(ip, tcpOff + 8);
+                int offFlags = ((ip[tcpOff + 12] & 0xff) << 8) | (ip[tcpOff + 13] & 0xff);
+                int flags = offFlags & 0x1ff;
+                int doff = ((offFlags >>> 12) & 0xf) * 4;
+                if (doff < 20 || tcpOff + doff > ip.length) return;
+                int rawWnd = ((ip[tcpOff + 14] & 0xff) << 8) | (ip[tcpOff + 15] & 0xff);
+                int totalIpLen = ((ip[2] & 0xff) << 8) | (ip[3] & 0xff);
+                int ipEnd = Math.min(ip.length, Math.max(tcpOff + doff, totalIpLen));
+                int payloadLen = Math.max(0, ipEnd - (tcpOff + doff));
+
+                synchronized (lock) {
+                    if (closed) return;
+                    parseInboundTcpOptionsLocked(ip, tcpOff + 20, tcpOff + doff, (flags & 0x02) != 0);
+
+                    if ((flags & 0x04) != 0) { // RST
+                        rxEof = true;
+                        closed = true;
+                        txUnacked.clear();
+                        lock.notifyAll();
+                        return;
+                    }
+
+                    if ((flags & 0x02) != 0 && (flags & 0x10) != 0) { // SYN+ACK
+                        if (!synAcked) {
+                            rcvNxt = (seq + 1L) & 0xffffffffL;
+                            sndUna = ack;
+                            synAcked = true;
+                            peerAdvWnd = (long) rawWnd * peerWndScale;
+                            try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
+                            lock.notifyAll();
+                        } else {
+                            try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
+                        }
+                        return;
+                    }
+
+                    if (!synAcked) return;
+
+                    if ((flags & 0x10) != 0) { // ACK
+                        peerAdvWnd = (long) rawWnd * peerWndScale;
+                        int adv = (int) (ack - sndUna);
+                        if (adv > 0) {
+                            sndUna = ack;
+                            dupAckCount = 0;
+                            while (!txUnacked.isEmpty()) {
+                                TxSeg s = txUnacked.peekFirst();
+                                if ((int) (ack - s.endSeq()) >= 0) {
+                                    txUnacked.removeFirst();
+                                } else {
+                                    break;
+                                }
+                            }
+                            lock.notifyAll();
+                        } else if (adv == 0 && payloadLen == 0 && !txUnacked.isEmpty()) {
+                            if (++dupAckCount == 3) {
+                                TxSeg head = txUnacked.peekFirst();
+                                if (head != null) {
+                                    head.lastSentMs = nowMs();
+                                    try { emitSegmentLocked(head.seq, head.payload, head.flags, false); } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+                    }
+
+                    boolean fin = (flags & 0x01) != 0;
+                    if (payloadLen > 0 || fin) {
+                        byte[] data = payloadLen > 0
+                                ? Arrays.copyOfRange(ip, tcpOff + doff, tcpOff + doff + payloadLen)
+                                : new byte[0];
+                        boolean delivered = pushRxDataLocked(seq, data, fin);
+                        try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
+                        if (delivered || rxEof) {
+                            lock.notifyAll();
+                        }
+                    }
+                }
+            }
+
+            private boolean pushRxDataLocked(long seq, byte[] data, boolean fin) {
+                if (rxEof) return false;
+                if (fin) {
+                    long at = (seq + data.length) & 0xffffffffL;
+                    int dist = (int) (at - rcvNxt);
+                    if (dist >= 0 && dist <= 524_288 && !hasFinSeq) {
+                        finSeq = at;
+                        hasFinSeq = true;
+                    }
+                }
+                int before = rxReady.size();
+                if (data.length > 0) {
+                    int dist = (int) (seq - rcvNxt);
+                    if (dist < 0) {
+                        long trim = -((long) dist);
+                        if (trim >= data.length) {
+                            data = new byte[0];
+                        } else {
+                            data = Arrays.copyOfRange(data, (int) trim, data.length);
+                            seq = rcvNxt;
+                        }
+                    }
+                    if (data.length > 0 && seq == rcvNxt) {
+                        rxReady.write(data, 0, data.length);
+                        rcvNxt = (rcvNxt + data.length) & 0xffffffffL;
+                    } else if (data.length > 0 && (int) (seq - rcvNxt) > 0
+                            && ((seq - rcvNxt) & 0xffffffffL) <= 524_288L) {
+                        boolean dup = false;
+                        for (RxPart p : rxPending) {
+                            if (p.seq == seq && p.data.length >= data.length) { dup = true; break; }
+                        }
+                        if (!dup && rxPending.size() < 128 && rxPendingBytes + data.length <= 524_288) {
+                            rxPending.add(new RxPart(seq, data));
+                            rxPendingBytes += data.length;
+                        }
+                    }
+                }
+                boolean progressed = true;
+                while (progressed) {
+                    progressed = false;
+                    Iterator<RxPart> it = rxPending.iterator();
+                    while (it.hasNext()) {
+                        RxPart p = it.next();
+                        int dist = (int) (p.seq - rcvNxt);
+                        if (dist > 0) continue;
+                        it.remove();
+                        rxPendingBytes -= p.data.length;
+                        int trim = -dist;
+                        if (trim < p.data.length) {
+                            rxReady.write(p.data, trim, p.data.length - trim);
+                            rcvNxt = (rcvNxt + (p.data.length - trim)) & 0xffffffffL;
+                        }
+                        progressed = true;
+                        break;
+                    }
+                }
+                if (hasFinSeq && finSeq == rcvNxt) {
+                    rcvNxt = (rcvNxt + 1L) & 0xffffffffL;
+                    rxEof = true;
+                }
+                return rxReady.size() > before;
+            }
+
+            private void parseInboundTcpOptionsLocked(byte[] buf, int start, int end, boolean isSyn) {
+                for (int i = start; i < end; ) {
+                    int kind = buf[i] & 0xff;
+                    if (kind == 0) break;
+                    if (kind == 1) { i++; continue; }
+                    if (i + 1 >= end) break;
+                    int optLen = buf[i + 1] & 0xff;
+                    if (optLen < 2 || i + optLen > end) break;
+                    if (kind == 8 && optLen >= 10) {
+                        peerTsVal = (int) readUint32(buf, i + 2);
+                        hasPeerTs = true;
+                    } else if (isSyn && kind == 3 && optLen >= 3) {
+                        int shift = Math.min(14, buf[i + 2] & 0xff);
+                        peerHasWndScale = true;
+                        peerWndScale = 1 << shift;
+                    }
+                    i += optLen;
+                }
+            }
+
+            private void emitSegmentLocked(long seq, byte[] payload, int flags, boolean synPkt) throws IOException {
+                int tsNow = (int) Math.max(1L, (System.nanoTime() / 1_000_000L) - PROCESS_ORIGIN_MS);
+                byte[] opts;
+                if (synPkt) {
+                    opts = new byte[]{
+                            0x02, 0x04, 0x04, (byte) 0xd8, // MSS 1240
+                            0x04, 0x02,                     // SACK permitted
+                            0x08, 0x0a,                     // Timestamps
+                            (byte) (tsNow >>> 24), (byte) (tsNow >>> 16), (byte) (tsNow >>> 8), (byte) tsNow,
+                            0, 0, 0, 0,
+                            0x01,                           // NOP
+                            0x03, 0x03, 0x07                // Window scale 7 (128x)
+                    };
+                } else if (hasPeerTs) {
+                    int echo = peerTsVal;
+                    opts = new byte[]{
+                            0x01, 0x01,                     // NOP NOP
+                            0x08, 0x0a,                     // Timestamps
+                            (byte) (tsNow >>> 24), (byte) (tsNow >>> 16), (byte) (tsNow >>> 8), (byte) tsNow,
+                            (byte) (echo >>> 24), (byte) (echo >>> 16), (byte) (echo >>> 8), (byte) echo
+                    };
+                } else {
+                    opts = new byte[0];
+                }
+                int payLen = payload != null ? payload.length : 0;
+                int tcpLen = 20 + opts.length + payLen;
+                int ipTotal = 20 + tcpLen;
+                byte[] pkt = new byte[ipTotal];
+
+                // IPv4 header
+                int ipId = owner.nextIpId.getAndIncrement() & 0xffff;
+                pkt[0] = 0x45;
+                pkt[2] = (byte) (ipTotal >>> 8);
+                pkt[3] = (byte) ipTotal;
+                pkt[4] = (byte) (ipId >>> 8);
+                pkt[5] = (byte) ipId;
+                pkt[6] = 0x40; // Don't Fragment
+                pkt[8] = 63;   // TTL 63
+                pkt[9] = 6;    // TCP
+                System.arraycopy(srcIp, 0, pkt, 12, 4);
+                System.arraycopy(dstIp, 0, pkt, 16, 4);
+                int ipSum = ipChecksum(pkt, 0, 20);
+                pkt[10] = (byte) (ipSum >>> 8);
+                pkt[11] = (byte) ipSum;
+
+                // TCP header
+                int t = 20;
+                pkt[t] = (byte) (srcPort >>> 8);
+                pkt[t + 1] = (byte) srcPort;
+                pkt[t + 2] = (byte) (dstPort >>> 8);
+                pkt[t + 3] = (byte) dstPort;
+                putUint32(pkt, t + 4, seq);
+                putUint32(pkt, t + 8, synPkt ? 0L : rcvNxt);
+                pkt[t + 12] = (byte) (((20 + opts.length) / 4) << 4);
+                pkt[t + 13] = (byte) (flags & 0xff);
+                int wnd;
+                if (synPkt) {
+                    wnd = 24704;
+                } else {
+                    int free = Math.max(4096, RX_BUF_CAPACITY - rxReady.size());
+                    wnd = peerHasWndScale
+                            ? Math.max(32, Math.min(65535, free / 128))
+                            : Math.min(65535, free);
+                }
+                pkt[t + 14] = (byte) (wnd >>> 8);
+                pkt[t + 15] = (byte) wnd;
+                System.arraycopy(opts, 0, pkt, t + 20, opts.length);
+                if (payLen > 0) {
+                    System.arraycopy(payload, 0, pkt, t + 20 + opts.length, payLen);
+                }
+                int tcpSum = transportChecksum(srcIp, dstIp, 6, pkt, t, tcpLen);
+                pkt[t + 16] = (byte) (tcpSum >>> 8);
+                pkt[t + 17] = (byte) tcpSum;
+
+                carrier.sendIpPacket(pkt);
+            }
+        }
+
+        private static long nowMs() {
+            return System.nanoTime() / 1_000_000L;
+        }
+
+        private static void putH2Setting(ByteArrayOutputStream out, int id, int val) {
+            out.write((id >>> 8) & 0xff);
+            out.write(id & 0xff);
+            out.write((val >>> 24) & 0xff);
+            out.write((val >>> 16) & 0xff);
+            out.write((val >>> 8) & 0xff);
+            out.write(val & 0xff);
+        }
+
+        private static void writeH2FrameTo(ByteArrayOutputStream out, int type, int flags, int sid, byte[] payload) {
+            int ln = payload.length;
+            out.write((ln >>> 16) & 0xff);
+            out.write((ln >>> 8) & 0xff);
+            out.write(ln & 0xff);
+            out.write(type & 0xff);
+            out.write(flags & 0xff);
+            out.write((sid >>> 24) & 0x7f);
+            out.write((sid >>> 16) & 0xff);
+            out.write((sid >>> 8) & 0xff);
+            out.write(sid & 0xff);
+            if (ln > 0) out.write(payload, 0, ln);
+        }
+
+        private static void writeHpackLiteral(ByteArrayOutputStream out, String name, String value) {
+            byte[] nb = name.getBytes(StandardCharsets.US_ASCII);
+            byte[] vb = value.getBytes(StandardCharsets.US_ASCII);
+            out.write(0x00); // Literal Header Field without Indexing - New Name
+            writeHpackInt(out, nb.length, 7, 0);
+            out.write(nb, 0, nb.length);
+            writeHpackInt(out, vb.length, 7, 0);
+            out.write(vb, 0, vb.length);
+        }
+
+        private static void writeHpackInt(ByteArrayOutputStream out, int val, int prefixBits, int prefixFlags) {
+            int max = (1 << prefixBits) - 1;
+            if (val < max) {
+                out.write(prefixFlags | val);
+                return;
+            }
+            out.write(prefixFlags | max);
+            val -= max;
+            while (val >= 128) {
+                out.write((val & 0x7f) | 0x80);
+                val >>>= 7;
+            }
+            out.write(val);
+        }
+
+        static int parseHpackStatusCode(byte[] block) {
+            int i = 0;
+            while (i < block.length) {
+                int b = block[i] & 0xff;
+                if ((b & 0x80) != 0) { // Indexed Header Field
+                    int idx = b & 0x7f;
+                    i++;
+                    if (idx == 8) return 200;
+                    if (idx == 9) return 204;
+                    if (idx == 10) return 206;
+                    if (idx == 11) return 304;
+                    if (idx == 12) return 400;
+                    if (idx == 13) return 404;
+                    if (idx == 14) return 500;
+                } else if ((b & 0xe0) == 0x20) { // Dynamic table size update
+                    i++;
+                } else {
+                    int namePrefix = (b & 0x40) != 0 ? 6 : 4;
+                    int maxN = (1 << namePrefix) - 1;
+                    int nameIdx = b & maxN;
+                    i++;
+                    if (nameIdx == maxN) {
+                        int shift = 0;
+                        while (i < block.length) {
+                            int nb = block[i++] & 0xff;
+                            nameIdx += (nb & 0x7f) << shift;
+                            if ((nb & 0x80) == 0) break;
+                            shift += 7;
+                        }
+                    }
+                    String name = null;
+                    if (nameIdx == 0) {
+                        if (i >= block.length) break;
+                        boolean huff = (block[i] & 0x80) != 0;
+                        int nLen = block[i++] & 0x7f;
+                        if (i + nLen > block.length) break;
+                        if (!huff) name = new String(block, i, nLen, StandardCharsets.US_ASCII);
+                        i += nLen;
+                    }
+                    if (i >= block.length) break;
+                    boolean vHuff = (block[i] & 0x80) != 0;
+                    int vLen = block[i++] & 0x7f;
+                    if (i + vLen > block.length) break;
+                    if (!vHuff && (nameIdx == 8 || ":status".equals(name))) {
+                        return parseIntOr(new String(block, i, vLen, StandardCharsets.US_ASCII), 0);
+                    }
+                    i += vLen;
+                }
+            }
+            return 0;
+        }
+
+        private static void appendQuicVarint(ByteArrayOutputStream out, long v) {
+            if (v < 64L) {
+                out.write((int) v);
+            } else if (v < 16384L) {
+                out.write((int) ((v >>> 8) | 0x40L));
+                out.write((int) (v & 0xffL));
+            } else if (v < (1L << 30)) {
+                out.write((int) ((v >>> 24) | 0x80L));
+                out.write((int) ((v >>> 16) & 0xffL));
+                out.write((int) ((v >>> 8) & 0xffL));
+                out.write((int) (v & 0xffL));
+            } else {
+                out.write((int) ((v >>> 56) | 0xc0L));
+                for (int s = 48; s >= 0; s -= 8) out.write((int) ((v >>> s) & 0xffL));
+            }
+        }
+
+        private static long[] readQuicVarint(byte[] b, int off) {
+            if (off >= b.length) return null;
+            int prefix = (b[off] & 0xff) >>> 6;
+            int size = 1 << prefix;
+            if (off + size > b.length) return null;
+            long v = b[off] & 0x3f;
+            for (int i = 1; i < size; i++) {
+                v = (v << 8) | (b[off + i] & 0xffL);
+            }
+            return new long[]{v, size};
+        }
+
+        private static byte[] buildDnsAQuery(String host, int txId) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+            out.write((txId >>> 8) & 0xff);
+            out.write(txId & 0xff);
+            out.write(0x01); out.write(0x00); // RD=1
+            out.write(0x00); out.write(0x01); // QDCOUNT=1
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x00);
+            for (String label : host.split("\\.")) {
+                if (label.isEmpty()) continue;
+                byte[] lb = label.getBytes(StandardCharsets.US_ASCII);
+                out.write(lb.length & 0x3f);
+                out.write(lb, 0, Math.min(63, lb.length));
+            }
+            out.write(0x00);
+            out.write(0x00); out.write(0x01); // QTYPE=A
+            out.write(0x00); out.write(0x01); // QCLASS=IN
+            return out.toByteArray();
+        }
+
+        private static byte[] parseFirstDnsARecord(byte[] msg, int expectedTxId) {
+            if (msg.length < 12) return null;
+            int txId = ((msg[0] & 0xff) << 8) | (msg[1] & 0xff);
+            if (txId != expectedTxId) return null;
+            int qd = ((msg[4] & 0xff) << 8) | (msg[5] & 0xff);
+            int an = ((msg[6] & 0xff) << 8) | (msg[7] & 0xff);
+            int p = 12;
+            for (int q = 0; q < qd; q++) {
+                p = skipDnsName(msg, p);
+                if (p < 0 || p + 4 > msg.length) return null;
+                p += 4;
+            }
+            for (int a = 0; a < an; a++) {
+                p = skipDnsName(msg, p);
+                if (p < 0 || p + 10 > msg.length) return null;
+                int type = ((msg[p] & 0xff) << 8) | (msg[p + 1] & 0xff);
+                int rdLen = ((msg[p + 8] & 0xff) << 8) | (msg[p + 9] & 0xff);
+                p += 10;
+                if (p + rdLen > msg.length) return null;
+                if (type == 1 && rdLen == 4) {
+                    return Arrays.copyOfRange(msg, p, p + 4);
+                }
+                p += rdLen;
+            }
+            return null;
+        }
+
+        private static int skipDnsName(byte[] msg, int p) {
+            int jumps = 0;
+            while (p < msg.length && jumps < 64) {
+                int len = msg[p] & 0xff;
+                if (len == 0) return p + 1;
+                if ((len & 0xc0) == 0xc0) return p + 2;
+                p += 1 + len;
+                jumps++;
+            }
+            return -1;
+        }
+
+        private static byte[] buildIpv4UdpPacket(byte[] srcIp, byte[] dstIp, int srcPort, int dstPort, byte[] payload) {
+            int udpLen = 8 + payload.length;
+            int total = 20 + udpLen;
+            byte[] pkt = new byte[total];
+            pkt[0] = 0x45;
+            pkt[2] = (byte) (total >>> 8);
+            pkt[3] = (byte) total;
+            pkt[6] = 0x40;
+            pkt[8] = 63;
+            pkt[9] = 17;
+            System.arraycopy(srcIp, 0, pkt, 12, 4);
+            System.arraycopy(dstIp, 0, pkt, 16, 4);
+            int ipSum = ipChecksum(pkt, 0, 20);
+            pkt[10] = (byte) (ipSum >>> 8);
+            pkt[11] = (byte) ipSum;
+            pkt[20] = (byte) (srcPort >>> 8);
+            pkt[21] = (byte) srcPort;
+            pkt[22] = (byte) (dstPort >>> 8);
+            pkt[23] = (byte) dstPort;
+            pkt[24] = (byte) (udpLen >>> 8);
+            pkt[25] = (byte) udpLen;
+            System.arraycopy(payload, 0, pkt, 28, payload.length);
+            int udpSum = transportChecksum(srcIp, dstIp, 17, pkt, 20, udpLen);
+            pkt[26] = (byte) (udpSum >>> 8);
+            pkt[27] = (byte) udpSum;
+            return pkt;
+        }
+
+        private static int ipChecksum(byte[] buf, int off, int len) {
+            long sum = 0;
+            for (int i = 0; i + 1 < len; i += 2) {
+                sum += ((buf[off + i] & 0xff) << 8) | (buf[off + i + 1] & 0xff);
+            }
+            if ((len & 1) != 0) {
+                sum += (buf[off + len - 1] & 0xff) << 8;
+            }
+            while ((sum >>> 16) != 0) {
+                sum = (sum & 0xffffL) + (sum >>> 16);
+            }
+            return (int) (~sum & 0xffffL);
+        }
+
+        private static int transportChecksum(byte[] srcIp, byte[] dstIp, int proto,
+                                             byte[] buf, int off, int len) {
+            long sum = 0;
+            sum += ((srcIp[0] & 0xff) << 8) | (srcIp[1] & 0xff);
+            sum += ((srcIp[2] & 0xff) << 8) | (srcIp[3] & 0xff);
+            sum += ((dstIp[0] & 0xff) << 8) | (dstIp[1] & 0xff);
+            sum += ((dstIp[2] & 0xff) << 8) | (dstIp[3] & 0xff);
+            sum += proto & 0xff;
+            sum += len & 0xffff;
+            for (int i = 0; i + 1 < len; i += 2) {
+                sum += ((buf[off + i] & 0xff) << 8) | (buf[off + i + 1] & 0xff);
+            }
+            if ((len & 1) != 0) {
+                sum += (buf[off + len - 1] & 0xff) << 8;
+            }
+            while ((sum >>> 16) != 0) {
+                sum = (sum & 0xffffL) + (sum >>> 16);
+            }
+            return (int) (~sum & 0xffffL);
+        }
+
+        private static long readUint32(byte[] b, int off) {
+            return ((long) (b[off] & 0xff) << 24)
+                    | ((long) (b[off + 1] & 0xff) << 16)
+                    | ((long) (b[off + 2] & 0xff) << 8)
+                    | ((long) (b[off + 3] & 0xff));
+        }
+
+        private static void putUint32(byte[] b, int off, long v) {
+            b[off] = (byte) ((v >>> 24) & 0xffL);
+            b[off + 1] = (byte) ((v >>> 16) & 0xffL);
+            b[off + 2] = (byte) ((v >>> 8) & 0xffL);
+            b[off + 3] = (byte) (v & 0xffL);
+        }
+    }
+
+    private static int indexOfBytes(byte[] hay, int start, int end, byte[] needle) {
+        int limit = end - needle.length;
+        outer:
+        for (int i = start; i <= limit; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (hay[i + j] != needle[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    private static int parseIntOr(String s, int fallback) {
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static byte[] parseIpv4Bytes(String s) {
+        if (s == null) return null;
+        String[] p = s.trim().split("\\.");
+        if (p.length != 4) return null;
+        byte[] out = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            int v = parseIntOr(p[i], -1);
+            if (v < 0 || v > 255) return null;
+            out[i] = (byte) v;
+        }
+        return out;
+    }
+
+    private static String formatIpv4(byte[] ip) {
+        return (ip[0] & 0xff) + "." + (ip[1] & 0xff) + "." + (ip[2] & 0xff) + "." + (ip[3] & 0xff);
+    }
+
+    static String extractJsonString(String json, String key) {
+        if (json == null || key == null) return null;
+        String needle = "\"" + key + "\"";
+        int from = 0;
+        while (true) {
+            int idx = json.indexOf(needle, from);
+            if (idx < 0) return null;
+            int p = idx + needle.length();
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+            if (p < json.length() && json.charAt(p) == ':') {
+                p++;
+                while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+                if (p < json.length() && json.charAt(p) == '"') {
+                    p++;
+                    StringBuilder sb = new StringBuilder();
+                    while (p < json.length()) {
+                        char ch = json.charAt(p++);
+                        if (ch == '\\' && p < json.length()) {
+                            char esc = json.charAt(p++);
+                            if (esc == 'n') sb.append('\n');
+                            else if (esc == 'r') sb.append('\r');
+                            else if (esc == 't') sb.append('\t');
+                            else sb.append(esc);
+                        } else if (ch == '"') {
+                            return sb.toString();
+                        } else {
+                            sb.append(ch);
+                        }
+                    }
+                }
+            }
+            from = idx + needle.length();
+        }
+    }
+
+    private static final char[] B64_ENC =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+
+    private static String b64Encode(byte[] data) {
+        StringBuilder sb = new StringBuilder(((data.length + 2) / 3) * 4);
+        int i = 0;
+        while (i < data.length) {
+            int b0 = data[i++] & 0xff;
+            int b1 = i < data.length ? (data[i++] & 0xff) : -1;
+            int b2 = i < data.length ? (data[i++] & 0xff) : -1;
+            sb.append(B64_ENC[b0 >>> 2]);
+            sb.append(B64_ENC[((b0 & 0x03) << 4) | (b1 >= 0 ? (b1 >>> 4) : 0)]);
+            sb.append(b1 >= 0 ? B64_ENC[((b1 & 0x0f) << 2) | (b2 >= 0 ? (b2 >>> 6) : 0)] : '=');
+            sb.append(b2 >= 0 ? B64_ENC[b2 & 0x3f] : '=');
+        }
+        return sb.toString();
+    }
+
+    private static byte[] b64Decode(String s) {
+        if (s == null || s.isEmpty()) return new byte[0];
+        ByteArrayOutputStream out = new ByteArrayOutputStream((s.length() * 3) / 4);
+        int acc = 0, bits = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            int v;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '+') v = 62;
+            else if (c == '/') v = 63;
+            else if (c == '=') break;
+            else continue;
+            acc = (acc << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.write((acc >>> bits) & 0xff);
+            }
+        }
+        return out.toByteArray();
     }
 }

@@ -256,6 +256,39 @@ public final class ColgramTelegramDcAddresses {
         return signedDcIdFor(host) < 0;
     }
 
+    /**
+     * True when {@code host} is a media-candidate DC IP (such as {@code 149.154.167.92}) that
+     * {@code tgnet} may also dial for Main-DC ({@code +dc}) traffic, so the gateway should inspect
+     * the client's 64-byte Obfuscated2 header before locking {@code kws{dc}} vs {@code kws{dc}-1}
+     * and {@code ActiveSession.mainDc}.
+     */
+    public static boolean isAmbiguousMediaCandidateHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String norm = normalizeAddress(host);
+        if (norm.isEmpty()) return false;
+        if ("149.154.167.92".equals(norm)) return true;
+        return signedDcIdFor(norm) < 0;
+    }
+
+    /**
+     * Resolves the authoritative signed Telegram DC id ({@code +1..+5} Main DC vs {@code -1..-5}
+     * Media DC) by honoring the client's 64-byte Obfuscated2 header {@code clientObfuscated2RawDc}
+     * whenever it carries a valid signed DC for the same normalized DC, falling back to
+     * {@link #signedDcIdFor(String)}.
+     */
+    public static int resolveEffectiveSignedDc(String destHost, int clientObfuscated2RawDc) {
+        int staticSigned = signedDcIdFor(destHost);
+        int clientNorm = ColgramTelegramWsBridge.Obfuscated2FrameSplitter.normalizeDcId(clientObfuscated2RawDc);
+        if (clientNorm > 0) {
+            int staticNorm = Math.abs(staticSigned);
+            if (staticNorm == 0 || clientNorm == staticNorm) {
+                return ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(clientObfuscated2RawDc)
+                        ? -clientNorm : clientNorm;
+            }
+        }
+        return staticSigned;
+    }
+
     /** True when {@code host} was explicitly reported as a Telegram CDN endpoint in {@code TL_config}. */
     public static boolean isCdnHost(String host) {
         if (host == null || host.isEmpty()) return false;
