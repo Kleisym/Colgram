@@ -11,6 +11,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -100,6 +103,13 @@ public final class ColgramColemailerEngine {
             "(?:FLOOD_WAIT_|SLOWMODE_WAIT_|retry_after[\"']?\\s*[:=]\\s*)(\\d+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern TEMPLATE_PLACEHOLDER_RE = Pattern.compile(
             "\\{(name|first_name|username|time)\\}");
+    private static final Pattern NON_DIGITS_RE = Pattern.compile("[^0-9]");
+    private static final Pattern INTERVAL_BAD_UNIT_RE = Pattern.compile(
+            ".*\\d+\\s*(м|мин|m|min|ч|час|h|hr|hour).*");
+    private static final Pattern INTERVAL_SPLIT_RE = Pattern.compile("[-\\s,]+");
+    private static final Pattern INTERVAL_SEC_SUFFIX_RE = Pattern.compile("(сек|sec|с|s)$");
+    private static final Pattern DIGITS_ONLY_RE = Pattern.compile("\\d+");
+    private static final Pattern BATCH_SPLIT_RE = Pattern.compile("[\\s,/-]+");
 
     public static final class TextEntity {
         public final String type;
@@ -450,6 +460,17 @@ public final class ColgramColemailerEngine {
     private final List<PingRpcRecord> rpcHistory = new ArrayList<>();
     private final List<DeliveryEntry> deliveryLog = new ArrayList<>();
     private static final int MAX_DELIVERY_LOG = 128;
+    public static final int MAX_FLOOD_BACKOFF_ENTRIES = 512;
+    public static final int MAX_INFLIGHT_LEASE_ENTRIES = 512;
+    public static final int MAX_FOLDER_TARGETS_CACHE = 128;
+    public static final int MAX_QUIET_SNAPSHOTS = 512;
+    public static final int MAX_ROTATION_CURSORS = 2048;
+    public static final int MAX_CAMPAIGN_CHAT_TRACKING = 4096;
+    private static final long PERSIST_DEBOUNCE_MS = 250L;
+
+    // Lazy idle-expiring single background thread for debounced state serialization (0 threads when idle).
+    private static volatile ScheduledThreadPoolExecutor persistExecutor;
+    private final AtomicBoolean persistPending = new AtomicBoolean(false);
 
     // Lock-free hot-path caches (zero SharedPreferences I/O or lock contention per incoming message)
     private final Set<Long> whitelistFast = ConcurrentHashMap.newKeySet();
@@ -968,9 +989,68 @@ public final class ColgramColemailerEngine {
         if (!c.targetChats.equals(merged)) {
             c.targetChats.clear();
             c.targetChats.addAll(merged);
+            pruneCampaignChatTracking(c);
             c.refreshTargetSnapshot();
             persistIfBound();
         }
+    }
+
+    private static void pruneCampaignChatTracking(BroadcastCampaign c) {
+        if (c == null) return;
+        synchronized (c.counterLock) {
+            if (!c.targetChats.isEmpty()) {
+                c.chatCounters.keySet().retainAll(c.targetChats);
+                c.chatCounterUpdatedAt.keySet().retainAll(c.targetChats);
+                c.chatLastSentAt.keySet().retainAll(c.targetChats);
+            }
+            enforceCampaignTrackingCapLocked(c);
+        }
+    }
+
+    private static void enforceCampaignTrackingCapLocked(BroadcastCampaign c) {
+        trimTrackingMap(c.chatCounters, MAX_CAMPAIGN_CHAT_TRACKING);
+        trimTrackingMap(c.chatCounterUpdatedAt, MAX_CAMPAIGN_CHAT_TRACKING);
+        trimTrackingMap(c.chatLastSentAt, MAX_CAMPAIGN_CHAT_TRACKING);
+    }
+
+    private static <V> void trimTrackingMap(Map<Long, V> map, int maxEntries) {
+        if (map.size() <= maxEntries) return;
+        int excess = map.size() - maxEntries;
+        java.util.Iterator<Long> it = map.keySet().iterator();
+        while (excess > 0 && it.hasNext()) {
+            it.next();
+            it.remove();
+            excess--;
+        }
+    }
+
+    private static void enforceTimedMapCap(ConcurrentHashMap<String, Long> map, int maxEntries, long nowMs) {
+        if (map.size() <= maxEntries) return;
+        map.entrySet().removeIf(e -> e.getValue() == null || e.getValue() <= nowMs);
+        while (map.size() > maxEntries) {
+            String oldestKey = null;
+            long oldestUntil = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> e : map.entrySet()) {
+                long v = e.getValue() == null ? 0L : e.getValue();
+                if (v < oldestUntil) {
+                    oldestUntil = v;
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey == null) break;
+            map.remove(oldestKey);
+        }
+    }
+
+    private void putFolderTargetsCached(String cacheKey, Set<Long> value) {
+        if (folderTargetsCache.size() >= MAX_FOLDER_TARGETS_CACHE && !folderTargetsCache.containsKey(cacheKey)) {
+            java.util.Iterator<String> it = folderTargetsCache.keySet().iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        folderTargetsCache.put(cacheKey, value);
     }
 
     private static String folderCacheKey(int account, String folderName) {
@@ -998,7 +1078,7 @@ public final class ColgramColemailerEngine {
         String cacheKey = folderCacheKey(account, folderName);
         Set<Long> prevCached = folderTargetsCache.get(cacheKey);
         if (prevCached == null || !prevCached.equals(safeIds)) {
-            folderTargetsCache.put(cacheKey, Collections.unmodifiableSet(new LinkedHashSet<>(safeIds)));
+            putFolderTargetsCached(cacheKey, Collections.unmodifiableSet(new LinkedHashSet<>(safeIds)));
         }
         boolean changed = false;
         String normFolder = normalizeFolderQuery(folderName);
@@ -1053,6 +1133,7 @@ public final class ColgramColemailerEngine {
                 if (!c.targetChats.equals(merged)) {
                     c.targetChats.clear();
                     c.targetChats.addAll(merged);
+                    pruneCampaignChatTracking(c);
                     c.refreshTargetSnapshot();
                     changed = true;
                 }
@@ -1093,9 +1174,7 @@ public final class ColgramColemailerEngine {
     public void reserveBroadcastInFlight(BroadcastCampaign c, long chatId, long nowMs, long leaseMs) {
         if (c == null || chatId == 0L || leaseMs <= 0L) return;
         inFlightLeaseUntilMs.put(inFlightKey(c.name, chatId), nowMs + Math.max(1000L, leaseMs));
-        if (inFlightLeaseUntilMs.size() > 512) {
-            inFlightLeaseUntilMs.entrySet().removeIf(e -> e.getValue() <= nowMs);
-        }
+        enforceTimedMapCap(inFlightLeaseUntilMs, MAX_INFLIGHT_LEASE_ENTRIES, nowMs);
     }
 
     public void releaseBroadcastInFlight(String campaignName, long chatId) {
@@ -1126,12 +1205,31 @@ public final class ColgramColemailerEngine {
         long until = nowMs + clampedSec * 1000L;
         String key = floodKey(account, dialogId);
         floodWaitUntilMs.merge(key, until, Math::max);
-        if (floodWaitUntilMs.size() > 256) {
-            floodWaitUntilMs.entrySet().removeIf(e -> e.getValue() <= nowMs);
-        }
+        enforceTimedMapCap(floodWaitUntilMs, MAX_FLOOD_BACKOFF_ENTRIES, nowMs);
         if (clampedSec >= 10L) {
             notifyBroadcastEvent("Пауза FloodWait: ожидание " + clampedSec + "с для чата " + dialogId, true);
         }
+    }
+
+    /** Silent per-(account, dialog) failure backoff to prevent 0ms spin-retries on dead/blocked/unauthorized targets. */
+    public void recordDeliveryFailureBackoff(int account, long dialogId, long backoffSeconds, long nowMs) {
+        if (dialogId == 0L || backoffSeconds <= 0L) return;
+        long clampedSec = Math.max(5L, Math.min(3600L, backoffSeconds));
+        long until = nowMs + clampedSec * 1000L;
+        String key = floodKey(account, dialogId);
+        floodWaitUntilMs.merge(key, until, Math::max);
+        enforceTimedMapCap(floodWaitUntilMs, MAX_FLOOD_BACKOFF_ENTRIES, nowMs);
+    }
+
+    private boolean isBlockedTargetForAccount(int account, long chatId) {
+        if (chatId == 0L) return true;
+        if (ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(chatId)) return true;
+        if (ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(chatId)) return true;
+        if (account >= 0 && account < 5) {
+            Long selfId = selfUserIds.get(account);
+            if (selfId != null && selfId > 0L && chatId == selfId) return true;
+        }
+        return false;
     }
 
     public long getFloodBackoffRemainingMs(int account, long dialogId, long nowMs) {
@@ -1191,6 +1289,7 @@ public final class ColgramColemailerEngine {
                 nextCount = c.chatCounters.getOrDefault(chatId, 0) + 1;
                 c.chatCounters.put(chatId, nextCount);
                 c.chatCounterUpdatedAt.put(chatId, nowSec);
+                enforceCampaignTrackingCapLocked(c);
             }
             if (c.counterThreshold > 0 && nextCount >= c.counterThreshold) {
                 thresholdReached = true;
@@ -1221,11 +1320,21 @@ public final class ColgramColemailerEngine {
      * guaranteeing 0.0% idle CPU and zero periodic polling wakeups.
      */
     public long getNextDueCampaignDelayMs(long nowMs) {
-        return getNextDueCampaignDelayMs(-1, nowMs);
+        return getNextDueCampaignDelayMs(-1, nowMs, -1);
     }
 
     public long getNextDueCampaignDelayMs(int account, long nowMs) {
+        return getNextDueCampaignDelayMs(account, nowMs, -1);
+    }
+
+    /**
+     * Computes exact delay (in ms) until the earliest enabled campaign target becomes due,
+     * optionally restricted by {@code activeAccountMask} (bitmask of activated accounts 0..4; -1 = all).
+     * Skipping unactivated accounts and self/blocked targets eliminates 0ms UI-thread spin-loops.
+     */
+    public long getNextDueCampaignDelayMs(int account, long nowMs, int activeAccountMask) {
         if (activeCampaignCount.get() == 0) return -1L;
+        if (activeAccountMask == 0) return -1L;
         List<BroadcastCampaign> snapshot = campaignsSnapshot;
         if (snapshot.isEmpty()) return -1L;
         long minDelay = Long.MAX_VALUE;
@@ -1234,12 +1343,16 @@ public final class ColgramColemailerEngine {
             BroadcastCampaign c = snapshot.get(i);
             if (c == null || !c.enabled || !hasCampaignPayload(c)) continue;
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
+            if (account < 0 && activeAccountMask > 0 && c.ownerAccount >= 0
+                    && (c.ownerAccount >= 5 || ((activeAccountMask & (1 << c.ownerAccount)) == 0))) {
+                continue;
+            }
             Set<Long> targets = c.fastTargets();
             if (targets.isEmpty()) continue;
             long intervalMs = Math.max(MIN_INTERVAL_SEC, c.intervalSec) * 1000L;
-            int effAccount = account >= 0 ? account : (c.ownerAccount >= 0 ? c.ownerAccount : 0);
+            int effAccount = account >= 0 ? account : (c.ownerAccount >= 0 ? c.ownerAccount : firstActiveAccount(activeAccountMask));
             for (Long chatId : targets) {
-                if (chatId == null || ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(chatId)) continue;
+                if (chatId == null || isBlockedTargetForAccount(effAccount, chatId)) continue;
                 long floodRemMs = getFloodBackoffRemainingMs(effAccount, chatId, nowMs);
                 long leaseRemMs = getInFlightRemainingMs(c.name, chatId, nowMs);
                 long floorRemMs = Math.max(floodRemMs, leaseRemMs);
@@ -1270,6 +1383,14 @@ public final class ColgramColemailerEngine {
         return minDelay == Long.MAX_VALUE ? -1L : minDelay;
     }
 
+    private static int firstActiveAccount(int activeAccountMask) {
+        if (activeAccountMask <= 0) return 0;
+        for (int a = 0; a < 5; a++) {
+            if ((activeAccountMask & (1 << a)) != 0) return a;
+        }
+        return 0;
+    }
+
     public synchronized List<BroadcastDueEvent> collectDueBroadcasts(long nowSec) {
         return collectDueBroadcasts(-1, nowSec);
     }
@@ -1283,7 +1404,7 @@ public final class ColgramColemailerEngine {
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
             int effAccount = account >= 0 ? account : (c.ownerAccount >= 0 ? c.ownerAccount : 0);
             for (Long chatId : c.targetChats) {
-                if (chatId == null || ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(chatId)) continue;
+                if (chatId == null || isBlockedTargetForAccount(effAccount, chatId)) continue;
                 if (isFloodBackedOff(effAccount, chatId, nowMs)) continue;
                 if (getInFlightRemainingMs(c.name, chatId, nowMs) > 0L) continue;
                 Long lastSentObj = c.chatLastSentAt.get(chatId);
@@ -1323,7 +1444,23 @@ public final class ColgramColemailerEngine {
             c.chatLastSentAt.put(chatId, nowSec);
             c.chatCounters.put(chatId, 0);
             c.chatCounterUpdatedAt.put(chatId, nowSec);
+            enforceCampaignTrackingCapLocked(c);
         }
+        releaseBroadcastInFlight(c.name, chatId);
+        persistIfBound();
+    }
+
+    /** Combines markBroadcastSent + recordCampaignDispatchOutcome(success) in a single persist cycle. */
+    public synchronized void markBroadcastSentAndRecordSuccess(BroadcastCampaign c, long chatId, long nowSec) {
+        if (c == null) return;
+        synchronized (c.counterLock) {
+            c.chatLastSentAt.put(chatId, nowSec);
+            c.chatCounters.put(chatId, 0);
+            c.chatCounterUpdatedAt.put(chatId, nowSec);
+            enforceCampaignTrackingCapLocked(c);
+        }
+        c.sentCount++;
+        c.lastError = "";
         releaseBroadcastInFlight(c.name, chatId);
         persistIfBound();
     }
@@ -1440,9 +1577,13 @@ public final class ColgramColemailerEngine {
             int sp = cleanName.indexOf(' ');
             resolvedFirst = sp > 0 ? cleanName.substring(0, sp) : cleanName;
         }
-        String cleanUser = (username != null && !username.trim().isEmpty())
-                ? ("@" + username.trim().replaceFirst("^@", ""))
-                : cleanName;
+        String cleanUser;
+        if (username != null && !username.trim().isEmpty()) {
+            String trimmedUser = username.trim();
+            cleanUser = trimmedUser.startsWith("@") ? trimmedUser : ("@" + trimmedUser);
+        } else {
+            cleanUser = cleanName;
+        }
         String timeStr = String.format(Locale.US, "%02d:%02d",
                 Math.floorMod(hour, 24), Math.floorMod(minute, 60));
 
@@ -1936,7 +2077,7 @@ public final class ColgramColemailerEngine {
         if (t.equals("0") || t.equals("выкл") || t.equals("off") || t.equals("нет") || t.equals("убрать")) {
             return 0;
         }
-        String digits = t.replaceAll("[^0-9]", "");
+        String digits = NON_DIGITS_RE.matcher(t).replaceAll("");
         if (digits.isEmpty()) return -1;
         int val;
         try {
@@ -1961,7 +2102,7 @@ public final class ColgramColemailerEngine {
         if (t.equals("0") || t.equals("выкл") || t.equals("off") || t.equals("нет") || t.equals("убрать")) {
             return 0;
         }
-        String digits = t.replaceAll("[^0-9]", "");
+        String digits = NON_DIGITS_RE.matcher(t).replaceAll("");
         if (digits.isEmpty()) return -1;
         int val;
         try {
@@ -2067,17 +2208,17 @@ public final class ColgramColemailerEngine {
                 }
                 String lowArg = lineArg.toLowerCase(Locale.ROOT);
                 // Reject minute/hour units explicitly instead of silently stripping them to seconds
-                if (lowArg.matches(".*\\d+\\s*(м|мин|m|min|ч|час|h|hr|hour).*")) {
+                if (INTERVAL_BAD_UNIT_RE.matcher(lowArg).matches()) {
                     return new BangCommand("interval", lineArg, 0, 0, false,
                             "Интервал между чатами задаётся в секундах (напр. !интервал 3-7). Для повтора рассылки используйте !автоповтор " + lineArg);
                 }
-                String[] nums = lineArg.replace("–", "-").replace("—", "-").split("[-\\s,]+");
+                String[] nums = INTERVAL_SPLIT_RE.split(lineArg.replace("–", "-").replace("—", "-"));
                 List<Integer> vals = new ArrayList<>(2);
                 for (String tok : nums) {
                     if (tok.isEmpty()) continue;
                     String lowTok = tok.toLowerCase(Locale.ROOT);
-                    String stripped = lowTok.replaceAll("(сек|sec|с|s)$", "");
-                    if (!stripped.matches("\\d+")) {
+                    String stripped = INTERVAL_SEC_SUFFIX_RE.matcher(lowTok).replaceAll("");
+                    if (!DIGITS_ONLY_RE.matcher(stripped).matches()) {
                         return new BangCommand("interval", lineArg, 0, 0, false,
                                 "Неверная единица «" + tok + "». Укажите секунды, напр. !интервал 2-6");
                     }
@@ -2100,10 +2241,10 @@ public final class ColgramColemailerEngine {
                 if (lineArg.isEmpty()) {
                     return new BangCommand("batch", "", 0, 0, false, "Формат: !пачка 10 30 (10 чатов, пауза 30 сек)");
                 }
-                String[] toks = lineArg.split("[\\s,/-]+");
+                String[] toks = BATCH_SPLIT_RE.split(lineArg);
                 List<Integer> vals = new ArrayList<>(2);
                 for (String tok : toks) {
-                    String digits = tok.replaceAll("[^0-9]", "");
+                    String digits = NON_DIGITS_RE.matcher(tok).replaceAll("");
                     if (!digits.isEmpty()) vals.add(parseClampedInt(digits, 10, 0, 3600));
                 }
                 if (vals.isEmpty()) {
@@ -2235,6 +2376,7 @@ public final class ColgramColemailerEngine {
         int idx = r.chatCursor.getOrDefault(chatId, 0) % r.campaignNames.size();
         String chosen = r.campaignNames.get(idx);
         r.chatCursor.put(chatId, (idx + 1) % r.campaignNames.size());
+        trimTrackingMap(r.chatCursor, MAX_ROTATION_CURSORS);
         persistIfBound();
         return campaigns.get(chosen);
     }
@@ -2454,6 +2596,12 @@ public final class ColgramColemailerEngine {
     public synchronized void saveQuietSnapshot(QuietSnapshot snap) {
         if (snap == null || snap.dialogId == 0) return;
         quietSnapshots.put(snap.dialogId, snap);
+        while (quietSnapshots.size() > MAX_QUIET_SNAPSHOTS) {
+            java.util.Iterator<Long> it = quietSnapshots.keySet().iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
         persistIfBound();
     }
 
@@ -2775,9 +2923,69 @@ public final class ColgramColemailerEngine {
         recomputeActiveCampaignCountLocked();
     }
 
+    private static ScheduledThreadPoolExecutor getPersistExecutor() {
+        ScheduledThreadPoolExecutor exec = persistExecutor;
+        if (exec != null) return exec;
+        synchronized (ColgramColemailerEngine.class) {
+            exec = persistExecutor;
+            if (exec == null) {
+                ScheduledThreadPoolExecutor created = new ScheduledThreadPoolExecutor(1, r -> {
+                    Thread t = new Thread(r, "colgram-colemailer-persist");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.NORM_PRIORITY - 2);
+                    return t;
+                });
+                created.setKeepAliveTime(15, TimeUnit.SECONDS);
+                created.allowCoreThreadTimeOut(true);
+                created.setRemoveOnCancelPolicy(true);
+                persistExecutor = created;
+                exec = created;
+            }
+            return exec;
+        }
+    }
+
     private void persistIfBound() {
         if (!persistent) return;
-        ColgramConfig.setColemailerState(serializeState());
+        if (!persistPending.compareAndSet(false, true)) return;
+        try {
+            getPersistExecutor().schedule(() -> {
+                persistPending.set(false);
+                try {
+                    ColgramConfig.setColemailerState(serializeState());
+                } catch (Throwable ignored) {}
+            }, PERSIST_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            persistPending.set(false);
+            try {
+                ColgramConfig.setColemailerState(serializeState());
+            } catch (Throwable ignored2) {}
+        }
+    }
+
+    /** Diagnostics for bounded-cache stability tests. */
+    public int getFloodBackoffCacheSize() {
+        return floodWaitUntilMs.size();
+    }
+
+    public int getInFlightLeaseCacheSize() {
+        return inFlightLeaseUntilMs.size();
+    }
+
+    public int getFolderTargetsCacheSize() {
+        return folderTargetsCache.size();
+    }
+
+    public synchronized int getQuietSnapshotsCount() {
+        return quietSnapshots.size();
+    }
+
+    public synchronized int getDeliveryLogSize() {
+        return deliveryLog.size();
+    }
+
+    public synchronized int getRpcHistorySize() {
+        return rpcHistory.size();
     }
 
     private static String joinLongs(Set<Long> ids) {

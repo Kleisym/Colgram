@@ -8,9 +8,9 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -36,12 +36,24 @@ public final class ColgramObservedPresenceStore {
     private static final ConcurrentHashMap<Long, Integer> FAST_CACHE = new ConcurrentHashMap<>();
     private static final LinkedHashMap<Long, Integer> LRU_ORDER =
             new LinkedHashMap<>(256, 0.75f, true);
-    private static final ScheduledExecutorService PERSIST_EXECUTOR =
-            Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "colgram-presence-persist");
-                t.setDaemon(true);
-                return t;
-            });
+    private static final ScheduledExecutorService PERSIST_EXECUTOR = createIdleExpiringPersistExecutor();
+
+    private static ScheduledExecutorService createIdleExpiringPersistExecutor() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(() -> {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
+                r.run();
+            }, "colgram-presence-persist");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.setKeepAliveTime(30, TimeUnit.SECONDS);
+        exec.allowCoreThreadTimeOut(true);
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
 
     private static volatile boolean loadedFromPrefs = false;
     private static volatile SharedPreferences testPrefsOverride = null;

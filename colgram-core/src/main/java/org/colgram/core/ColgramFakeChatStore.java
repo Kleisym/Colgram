@@ -420,6 +420,12 @@ public final class ColgramFakeChatStore {
         public int mediaSize;
         public String waveformB64 = "";
         public byte[] tlDocBlob;
+        public long documentId;
+        public long accessHash;
+        public String fileReferenceB64 = "";
+        public int dcId;
+        public String mimeType = "";
+        public String stickerAlt = "";
         public String reactionsJson = "[]";
         public String serviceType = "";
         public String serviceMetaJson = "{}";
@@ -469,6 +475,12 @@ public final class ColgramFakeChatStore {
 
         public static final String META_REPLY_QUOTE = "reply_quote";
         public static final String META_REPLY_DELETED_NAME = "reply_deleted_name";
+        public static final String META_DOC_ID = "doc_id";
+        public static final String META_DOC_ACCESS_HASH = "doc_access_hash";
+        public static final String META_DOC_FILE_REF_B64 = "doc_file_ref_b64";
+        public static final String META_DOC_DC_ID = "doc_dc_id";
+        public static final String META_DOC_MIME_TYPE = "doc_mime_type";
+        public static final String META_STICKER_ALT = "sticker_alt";
 
         public Map<String, String> getServiceMeta() {
             return deserializeServiceMeta(serviceMetaJson);
@@ -520,6 +532,147 @@ public final class ColgramFakeChatStore {
             this.waveformB64 = encodeWaveform(waveform);
         }
 
+        public byte[] getFileReferenceBytes() {
+            if (fileReferenceB64 == null || fileReferenceB64.isEmpty()) {
+                return new byte[0];
+            }
+            try {
+                byte[] decoded = ColgramBase64.decode(fileReferenceB64);
+                return decoded != null ? decoded : new byte[0];
+            } catch (Throwable ignored) {
+                return new byte[0];
+            }
+        }
+
+        public void setFileReferenceBytes(byte[] ref) {
+            if (ref == null || ref.length == 0) {
+                this.fileReferenceB64 = "";
+            } else {
+                this.fileReferenceB64 = ColgramBase64.encodeToString(ref);
+            }
+        }
+
+        public String getLocalMediaPath() {
+            return mediaPath == null ? "" : mediaPath;
+        }
+
+        public void setLocalMediaPath(String path) {
+            this.mediaPath = path == null ? "" : path;
+        }
+
+        public int getMediaWidth() {
+            return mediaW;
+        }
+
+        public int getMediaHeight() {
+            return mediaH;
+        }
+
+        public boolean isStickerOrGif() {
+            return MEDIA_STICKER.equals(mediaType) || MEDIA_GIF.equals(mediaType);
+        }
+
+        public boolean hasDocumentMetadata() {
+            return documentId != 0L
+                    || (tlDocBlob != null && tlDocBlob.length > 0)
+                    || (mimeType != null && !mimeType.isEmpty())
+                    || (mediaPath != null && !mediaPath.isEmpty());
+        }
+
+        public void applyDocumentMetadata(
+                String type,
+                long docId,
+                long docAccessHash,
+                byte[] fileRef,
+                int docDcId,
+                String docMimeType,
+                int width,
+                int height,
+                int durationSec,
+                int sizeBytes,
+                String alt,
+                String localMediaPath) {
+            this.mediaType = MEDIA_GIF.equals(type) ? MEDIA_GIF : MEDIA_STICKER;
+            this.documentId = docId;
+            this.accessHash = docAccessHash;
+            setFileReferenceBytes(fileRef);
+            this.dcId = docDcId;
+            this.mimeType = normalizeStickerOrGifMime(this.mediaType, docMimeType, localMediaPath);
+            if (MEDIA_GIF.equals(this.mediaType)) {
+                int[] dims = clampGifDimensions(width, height, 1280);
+                this.mediaW = dims[0];
+                this.mediaH = dims[1];
+            } else {
+                this.mediaW = width > 0 ? width : 512;
+                this.mediaH = height > 0 ? height : 512;
+            }
+            this.mediaDuration = Math.max(0, durationSec);
+            this.mediaSize = Math.max(0, sizeBytes);
+            this.stickerAlt = alt == null ? "" : alt.trim();
+            if (localMediaPath != null && !localMediaPath.isEmpty()) {
+                this.mediaPath = localMediaPath;
+            }
+            syncDocumentMetaToServiceMeta();
+        }
+
+        public void syncDocumentMetaToServiceMeta() {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            if (documentId != 0L) meta.put(META_DOC_ID, String.valueOf(documentId));
+            else meta.remove(META_DOC_ID);
+            if (accessHash != 0L) meta.put(META_DOC_ACCESS_HASH, String.valueOf(accessHash));
+            else meta.remove(META_DOC_ACCESS_HASH);
+            if (fileReferenceB64 != null && !fileReferenceB64.isEmpty()) meta.put(META_DOC_FILE_REF_B64, fileReferenceB64);
+            else meta.remove(META_DOC_FILE_REF_B64);
+            if (dcId != 0) meta.put(META_DOC_DC_ID, String.valueOf(dcId));
+            else meta.remove(META_DOC_DC_ID);
+            if (mimeType != null && !mimeType.isEmpty()) meta.put(META_DOC_MIME_TYPE, mimeType);
+            else meta.remove(META_DOC_MIME_TYPE);
+            if (stickerAlt != null && !stickerAlt.isEmpty()) meta.put(META_STICKER_ALT, stickerAlt);
+            else meta.remove(META_STICKER_ALT);
+            setServiceMeta(meta);
+        }
+
+        public void hydrateDocumentMetaFromServiceMeta() {
+            Map<String, String> meta = getServiceMeta();
+            if (meta.isEmpty()) return;
+            if (documentId == 0L) {
+                String raw = meta.get(META_DOC_ID);
+                if (raw != null && !raw.isEmpty()) {
+                    try { documentId = Long.parseLong(raw.trim()); } catch (NumberFormatException ignored) {}
+                }
+            }
+            if (accessHash == 0L) {
+                String raw = meta.get(META_DOC_ACCESS_HASH);
+                if (raw != null && !raw.isEmpty()) {
+                    try { accessHash = Long.parseLong(raw.trim()); } catch (NumberFormatException ignored) {}
+                }
+            }
+            if (fileReferenceB64 == null || fileReferenceB64.isEmpty()) {
+                String raw = meta.get(META_DOC_FILE_REF_B64);
+                if (raw != null && !raw.isEmpty()) {
+                    fileReferenceB64 = raw;
+                }
+            }
+            if (dcId == 0) {
+                String raw = meta.get(META_DOC_DC_ID);
+                if (raw != null && !raw.isEmpty()) {
+                    try { dcId = Integer.parseInt(raw.trim()); } catch (NumberFormatException ignored) {}
+                }
+            }
+            if (mimeType == null || mimeType.isEmpty()) {
+                String raw = meta.get(META_DOC_MIME_TYPE);
+                if (raw != null && !raw.isEmpty()) {
+                    mimeType = raw;
+                }
+            }
+            if (stickerAlt == null || stickerAlt.isEmpty()) {
+                String raw = meta.get(META_STICKER_ALT);
+                if (raw != null && !raw.isEmpty()) {
+                    stickerAlt = raw;
+                }
+            }
+        }
+
         public FakeMessage copy() {
             FakeMessage c = new FakeMessage();
             c.id = id;
@@ -543,6 +696,12 @@ public final class ColgramFakeChatStore {
             c.mediaSize = mediaSize;
             c.waveformB64 = waveformB64;
             c.tlDocBlob = tlDocBlob == null ? null : Arrays.copyOf(tlDocBlob, tlDocBlob.length);
+            c.documentId = documentId;
+            c.accessHash = accessHash;
+            c.fileReferenceB64 = fileReferenceB64;
+            c.dcId = dcId;
+            c.mimeType = mimeType;
+            c.stickerAlt = stickerAlt;
             c.reactionsJson = reactionsJson;
             c.serviceType = serviceType;
             c.serviceMetaJson = serviceMetaJson;
@@ -1245,12 +1404,60 @@ public final class ColgramFakeChatStore {
             return "Голосовое (" + formatDurationMmSs(m.mediaDuration) + ")";
         }
         if (MEDIA_STICKER.equals(m.mediaType)) {
+            String alt = m.stickerAlt == null ? "" : m.stickerAlt.trim();
+            if (!alt.isEmpty()) {
+                return alt + " Стикер";
+            }
             return body.isEmpty() ? "Стикер" : (body + " Стикер");
         }
         if (MEDIA_GIF.equals(m.mediaType)) {
             return body.isEmpty() ? "GIF" : ("GIF: " + body);
         }
         return body.isEmpty() ? "Пустое сообщение" : body;
+    }
+
+    /**
+     * Clamps GIF dimensions so width and height are always in `[1 .. maxSide]` while preserving aspect ratio
+     * (matches Telegram `MessageObject.isNewGifDocument` `w <= 1280 && h <= 1280` requirement).
+     */
+    public static int[] clampGifDimensions(int width, int height, int maxSide) {
+        int limit = Math.max(64, maxSide);
+        int w = width > 0 ? width : 320;
+        int h = height > 0 ? height : 320;
+        if (w > limit || h > limit) {
+            double scale = Math.min((double) limit / (double) w, (double) limit / (double) h);
+            w = Math.max(1, (int) Math.round(w * scale));
+            h = Math.max(1, (int) Math.round(h * scale));
+        }
+        return new int[]{w, h};
+    }
+
+    /**
+     * Resolves a canonical Telegram MIME type for Sticker (`image/webp`, `application/x-tgsticker`, `video/webm`)
+     * or GIF (`video/mp4`, `image/gif`) messages from explicit MIME or local file path extension.
+     */
+    public static String normalizeStickerOrGifMime(String mediaType, String rawMime, String localPath) {
+        String cleanMime = rawMime == null ? "" : rawMime.trim().toLowerCase(Locale.US);
+        if (!cleanMime.isEmpty()) {
+            if ("image/webp".equals(cleanMime)
+                    || "application/x-tgsticker".equals(cleanMime)
+                    || "video/webm".equals(cleanMime)
+                    || "video/mp4".equals(cleanMime)
+                    || "image/gif".equals(cleanMime)) {
+                return cleanMime;
+            }
+        }
+        String lp = localPath == null ? "" : localPath.trim().toLowerCase(Locale.US);
+        if (MEDIA_STICKER.equals(mediaType)) {
+            if (lp.endsWith(".tgs")) return "application/x-tgsticker";
+            if (lp.endsWith(".webm")) return "video/webm";
+            return "image/webp";
+        }
+        if (MEDIA_GIF.equals(mediaType)) {
+            if (lp.endsWith(".gif")) return "image/gif";
+            return "video/mp4";
+        }
+        return cleanMime;
     }
 
     // -------------------------------------------------------------------------
@@ -2824,12 +3031,35 @@ public final class ColgramFakeChatStore {
         }
         cv.put("reactions_json", (msg.reactionsJson == null || msg.reactionsJson.isEmpty()) ? "[]" : msg.reactionsJson);
         cv.put("service_type", nonNull(msg.serviceType));
-        cv.put("service_meta_json", (msg.serviceMetaJson == null || msg.serviceMetaJson.isEmpty()) ? "{}" : msg.serviceMetaJson);
+        String persistedMeta = buildPersistedServiceMetaJson(msg);
+        cv.put("service_meta_json", persistedMeta);
         cv.put("sort_order", sortOrder);
         cv.put("sender_user_id", Math.max(0L, msg.senderUserId));
         cv.put("sender_name", nonNull(msg.senderName));
         cv.put("views_count", Math.max(0, msg.viewsCount));
         return cv;
+    }
+
+    private static String buildPersistedServiceMetaJson(FakeMessage msg) {
+        if (msg == null) return "{}";
+        if (msg.documentId == 0L
+                && msg.accessHash == 0L
+                && (msg.fileReferenceB64 == null || msg.fileReferenceB64.isEmpty())
+                && msg.dcId == 0
+                && (msg.mimeType == null || msg.mimeType.isEmpty())
+                && (msg.stickerAlt == null || msg.stickerAlt.isEmpty())) {
+            return (msg.serviceMetaJson == null || msg.serviceMetaJson.isEmpty()) ? "{}" : msg.serviceMetaJson;
+        }
+        Map<String, String> meta = new LinkedHashMap<>(msg.getServiceMeta());
+        if (msg.documentId != 0L) meta.put(FakeMessage.META_DOC_ID, String.valueOf(msg.documentId));
+        if (msg.accessHash != 0L) meta.put(FakeMessage.META_DOC_ACCESS_HASH, String.valueOf(msg.accessHash));
+        if (msg.fileReferenceB64 != null && !msg.fileReferenceB64.isEmpty()) {
+            meta.put(FakeMessage.META_DOC_FILE_REF_B64, msg.fileReferenceB64);
+        }
+        if (msg.dcId != 0) meta.put(FakeMessage.META_DOC_DC_ID, String.valueOf(msg.dcId));
+        if (msg.mimeType != null && !msg.mimeType.isEmpty()) meta.put(FakeMessage.META_DOC_MIME_TYPE, msg.mimeType);
+        if (msg.stickerAlt != null && !msg.stickerAlt.isEmpty()) meta.put(FakeMessage.META_STICKER_ALT, msg.stickerAlt);
+        return serializeServiceMeta(meta);
     }
 
     private static FakeThread readThreadRow(Cursor c) {
@@ -2896,6 +3126,7 @@ public final class ColgramFakeChatStore {
         if (mCount > 25) m.senderUserId = c.getLong(25);
         if (mCount > 26) m.senderName = nonNull(c.getString(26));
         if (mCount > 27) m.viewsCount = Math.max(0, c.getInt(27));
+        m.hydrateDocumentMetaFromServiceMeta();
         return m;
     }
 
@@ -3156,12 +3387,37 @@ public final class ColgramFakeChatStore {
                 sb.append(",\"tlDocB64\":");
                 appendJsonString(sb, ColgramBase64.encodeToString(m.tlDocBlob));
             }
+            if (m.documentId != 0L) {
+                sb.append(",\"documentId\":").append(m.documentId);
+            }
+            if (m.accessHash != 0L) {
+                sb.append(",\"accessHash\":").append(m.accessHash);
+            }
+            if (m.fileReferenceB64 != null && !m.fileReferenceB64.isEmpty()) {
+                sb.append(",\"fileReferenceB64\":");
+                appendJsonString(sb, m.fileReferenceB64);
+            }
+            if (m.dcId != 0) {
+                sb.append(",\"dcId\":").append(m.dcId);
+            }
+            if (m.mimeType != null && !m.mimeType.isEmpty()) {
+                sb.append(",\"mimeType\":");
+                appendJsonString(sb, m.mimeType);
+            }
+            if (m.stickerAlt != null && !m.stickerAlt.isEmpty()) {
+                sb.append(",\"stickerAlt\":");
+                appendJsonString(sb, m.stickerAlt);
+            }
+            if (m.mediaPath != null && !m.mediaPath.isEmpty()) {
+                sb.append(",\"localMediaPath\":");
+                appendJsonString(sb, m.mediaPath);
+            }
             sb.append(",\"reactions\":");
             String rj = (m.reactionsJson == null || m.reactionsJson.trim().isEmpty()) ? "[]" : m.reactionsJson.trim();
             sb.append(rj.startsWith("[") ? rj : "[]");
             sb.append(",\"serviceType\":"); appendJsonString(sb, nonNull(m.serviceType));
             sb.append(",\"serviceMeta\":");
-            String smj = (m.serviceMetaJson == null || m.serviceMetaJson.trim().isEmpty()) ? "{}" : m.serviceMetaJson.trim();
+            String smj = buildPersistedServiceMetaJson(m).trim();
             sb.append(smj.startsWith("{") ? smj : "{}");
             sb.append(",\"senderUserId\":").append(Math.max(0L, m.senderUserId));
             sb.append(",\"senderName\":"); appendJsonString(sb, nonNull(m.senderName));
@@ -3240,6 +3496,16 @@ public final class ColgramFakeChatStore {
                             m.tlDocBlob = ColgramBase64.decode(docB64);
                         } catch (Throwable ignored) {}
                     }
+                    m.documentId = asLong(mm.get("documentId"), 0L);
+                    m.accessHash = asLong(mm.get("accessHash"), 0L);
+                    m.fileReferenceB64 = asString(mm.get("fileReferenceB64"));
+                    m.dcId = asInt(mm.get("dcId"), 0);
+                    m.mimeType = asString(mm.get("mimeType"));
+                    m.stickerAlt = asString(mm.get("stickerAlt"));
+                    String localMedia = asString(mm.get("localMediaPath"));
+                    if (!localMedia.isEmpty()) {
+                        m.mediaPath = localMedia;
+                    }
                     Object entObj = mm.get("entities");
                     if (entObj instanceof List<?>) {
                         List<FakeEntity> parsedEnts = new ArrayList<>();
@@ -3292,6 +3558,10 @@ public final class ColgramFakeChatStore {
                     m.senderUserId = Math.max(0L, asLong(mm.get("senderUserId"), 0L));
                     m.senderName = asString(mm.get("senderName"));
                     m.viewsCount = Math.max(0, asInt(mm.get("viewsCount"), 0));
+                    m.hydrateDocumentMetaFromServiceMeta();
+                    if (m.isStickerOrGif() && m.hasDocumentMetadata()) {
+                        m.syncDocumentMetaToServiceMeta();
+                    }
                     bundle.messages.add(m);
                 }
             }

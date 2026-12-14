@@ -158,8 +158,9 @@ class TestCg35NewsPremiumContracts(unittest.TestCase):
             "hideChannelFromFeed(",
             "copyPostText(",
             "shareOrCopyPostLink(",
-            'args.putLong("chat_id", post.chatId);',
-            'args.putInt("message_id", post.msgId);',
+            'args.putLong("chat_id", chatId);',
+            'args.putInt("message_id", msgId);',
+            "ensureChatPersistedForOpen(",
             "presentFragment(new ChatActivity(args));",
         ):
             self.assertIn(sym, src, f"missing translation/action symbol: {sym}")

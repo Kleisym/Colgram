@@ -701,11 +701,12 @@ public final class ColgramGuideSheet {
         android.widget.ImageView closeBtn = ColgramMenuChrome.makeSheetCloseButton(act, pal, sheet::dismiss);
         headerRow.addView(closeBtn, LayoutHelper.createLinear(32, 32));
 
-        // Animated 60fps Canvas Stage container
+        // Animated 60fps Canvas Stage container (Telegram Premium feature-preview card)
         FrameLayout stageWrap = new FrameLayout(act);
         stageWrap.setPadding(dp(2), dp(2), dp(2), dp(2));
         stageWrap.setBackground(ColgramUiKit.makeRoundedBg(
-                pal.chipSurface, 16f, pal.borderSubtle, 0.5f));
+                pal.chipSurface, 18f,
+                ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x14 : 0x0C), 0.75f));
         final ColgramGuideStageView stageView = new ColgramGuideStageView(act, rp);
         stageWrap.addView(stageView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 192));
         root.addView(stageWrap, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
@@ -971,10 +972,11 @@ public final class ColgramGuideSheet {
                 ? (seenTotal + "/" + ALL_GUIDES.size() + " пройдено")
                 : (ALL_GUIDES.size() + " гайдов");
         root.addView(ColgramUiKit.makeSheetHeader(
-                act, pal, R.drawable.msg_info, pal.accentPrimary,
+                act, pal, R.drawable.msg_info, ColgramMenuChrome.COLOR_BLUE,
                 "Интерактивные гайды Colgram",
                 "Анимированный показ и пошаговые подсказки прямо на экране",
-                hubBadge
+                hubBadge,
+                sheet::dismiss
         ), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         int screenH = AndroidUtilities.displaySize != null && AndroidUtilities.displaySize.y > 0
@@ -993,7 +995,9 @@ public final class ColgramGuideSheet {
 
         LinearLayout listCol = new LinearLayout(act);
         listCol.setOrientation(LinearLayout.VERTICAL);
-        listCol.setBackground(ColgramUiKit.makeRoundedBg(pal.chipSurface, ColgramUiKit.CARD_RADIUS_DP, 0, 0f));
+        listCol.setBackground(ColgramUiKit.makeRoundedBg(
+                pal.cardSurface, ColgramUiKit.CARD_RADIUS_DP,
+                ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x14 : 0x0C), 0.75f));
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             listCol.setOutlineProvider(new android.view.ViewOutlineProvider() {
                 @Override
@@ -1008,6 +1012,8 @@ public final class ColgramGuideSheet {
         int hubSelector = Theme.getColor(Theme.key_listSelector, rp);
         int hubDivider = Theme.getColor(Theme.key_divider, rp);
         if (hubDivider == 0) hubDivider = pal.borderSubtle;
+        int hubChevronColor = Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon, rp);
+        if (hubChevronColor == 0) hubChevronColor = pal.textSecondary;
 
         for (int i = 0; i < ALL_GUIDES.size(); i++) {
             final GuideSpec g = ALL_GUIDES.get(i);
@@ -1048,7 +1054,7 @@ public final class ColgramGuideSheet {
 
             int pillColor = seen ? pal.semanticEmerald : g.accentColor;
             int pillTextColor = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                    pillColor, pal.chipSurface, 0xFF93C5FD, 0xFF1D4ED8, 4.5);
+                    pillColor, pal.cardSurface, 0xFF93C5FD, 0xFF1D4ED8, 4.5);
             TextView pill = ColgramUiKit.makePillChip(
                     act,
                     seen ? "Пройден" : formatStepCountRu(g.steps.size()),
@@ -1057,7 +1063,14 @@ public final class ColgramGuideSheet {
                     0
             );
             card.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
-                    Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
+                    Gravity.CENTER_VERTICAL, 8, 0, 6, 0));
+
+            android.widget.ImageView chevronIv = new android.widget.ImageView(act);
+            chevronIv.setImageResource(R.drawable.msg_arrowright);
+            chevronIv.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+            chevronIv.setColorFilter(hubChevronColor, android.graphics.PorterDuff.Mode.SRC_IN);
+            chevronIv.setAlpha(0.55f);
+            card.addView(chevronIv, LayoutHelper.createLinear(18, 18, Gravity.CENTER_VERTICAL));
 
             card.setOnClickListener(v -> {
                 sheet.dismiss();

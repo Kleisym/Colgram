@@ -9,9 +9,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.Process;
 import android.util.Log;
 
 /**
@@ -68,7 +70,9 @@ public class ColgramForegroundService extends Service {
     /** Lightweight passive 30-second bypass/poller check interval. */
     private static final long HEARTBEAT_MS = 30_000L;
 
-    private Handler handler;
+    private final Object heartbeatLock = new Object();
+    private HandlerThread workerThread;
+    private volatile Handler handler;
     private Runnable heartbeat;
     private boolean foregroundStarted = false;
     private static volatile boolean serviceRunning = false;
@@ -126,7 +130,17 @@ public class ColgramForegroundService extends Service {
             ColgramNotificationPrefs.init(cachedAppContext);
         } catch (Throwable ignored) {}
         startInFlightUntilMs = 0L;
-        handler = new Handler(Looper.getMainLooper());
+        // Run periodic heartbeat & background maintenance on a low-priority HandlerThread so
+        // SharedPreferences, Keystore, PowerManager IPC, and memory trims NEVER stall the UI thread.
+        try {
+            workerThread = new HandlerThread("colgram-fg-worker", Process.THREAD_PRIORITY_BACKGROUND);
+            workerThread.start();
+            Looper workerLooper = workerThread.getLooper();
+            handler = workerLooper != null ? new Handler(workerLooper) : new Handler(Looper.getMainLooper());
+        } catch (Throwable ignored) {
+            workerThread = null;
+            handler = new Handler(Looper.getMainLooper());
+        }
         activeInstance = this;
         ensureForeground();
         if (!foregroundStarted) {
@@ -164,9 +178,18 @@ public class ColgramForegroundService extends Service {
             } catch (Throwable ignored) {}
         }
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
-            try {
-                ColgramUnlimitedMemory.trimTransientMemoryIfNeeded(this);
-            } catch (Throwable ignored) {}
+            Handler h = handler;
+            if (h != null) {
+                h.post(() -> {
+                    try {
+                        ColgramUnlimitedMemory.trimTransientMemoryIfNeeded(ColgramForegroundService.this);
+                    } catch (Throwable ignored) {}
+                });
+            } else {
+                try {
+                    ColgramUnlimitedMemory.trimTransientMemoryIfNeeded(this);
+                } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -183,7 +206,11 @@ public class ColgramForegroundService extends Service {
             return START_NOT_STICKY;
         }
         serviceRunning = true;
-        ensurePollers();
+        if (handler != null) {
+            handler.post(this::ensurePollers);
+        } else {
+            ensurePollers();
+        }
         if (ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive()) {
             startHeartbeat();
         } else {
@@ -225,7 +252,22 @@ public class ColgramForegroundService extends Service {
 
     @Override
     public void onDestroy() {
-        stopHeartbeat();
+        HandlerThread wt;
+        synchronized (heartbeatLock) {
+            stopHeartbeatLocked();
+            wt = workerThread;
+            workerThread = null;
+            handler = null;
+        }
+        if (wt != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 18) {
+                    wt.quitSafely();
+                } else {
+                    wt.quit();
+                }
+            } catch (Throwable ignored) {}
+        }
         foregroundStarted = false;
         serviceRunning = false;
         if (activeInstance == this) activeInstance = null;
@@ -672,38 +714,52 @@ public class ColgramForegroundService extends Service {
     }
 
     private void startHeartbeat() {
-        if (heartbeat != null || handler == null) {
-            return;
-        }
-        heartbeat = new Runnable() {
-            @Override
-            public void run() {
-                final boolean fg = ColgramUiBridge.isAppInForeground();
-                if (!fg && !shouldKeepBackgroundAlive()) {
-                    // Stop periodic wake timer only when backgrounded with always-background OFF and no bots.
-                    stopHeartbeat();
-                    return;
-                }
-                if (!shouldSkipIdleBackgroundHeartbeatWork(
-                        fg, hasAnyBotTokens(),
-                        ColgramProxyManager.isTelegramConnected(),
-                        ColgramDpiBypass.isBound())) {
-                    ensurePollers();
-                }
-                if (handler != null && heartbeat == this) {
-                    long baseMs = computeBackgroundHeartbeatMs(
-                            fg, ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this));
-                    long delay = baseMs * Math.max(1, ColgramPowerGuard.intervalFactor(ColgramForegroundService.this));
-                    handler.postDelayed(this, delay);
-                }
+        synchronized (heartbeatLock) {
+            Handler h = handler;
+            if (heartbeat != null || h == null) {
+                return;
             }
-        };
-        handler.postDelayed(heartbeat, HEARTBEAT_MS);
+            final Runnable task = new Runnable() {
+                @Override
+                public void run() {
+                    final boolean fg = ColgramUiBridge.isAppInForeground();
+                    if (!fg && !shouldKeepBackgroundAlive()) {
+                        // Stop periodic wake timer only when backgrounded with always-background OFF and no bots.
+                        stopHeartbeat();
+                        return;
+                    }
+                    if (!shouldSkipIdleBackgroundHeartbeatWork(
+                            fg, hasAnyBotTokens(),
+                            ColgramProxyManager.isTelegramConnected(),
+                            ColgramDpiBypass.isBound())) {
+                        ensurePollers();
+                    }
+                    synchronized (heartbeatLock) {
+                        Handler curHandler = handler;
+                        if (curHandler != null && heartbeat == this) {
+                            long baseMs = computeBackgroundHeartbeatMs(
+                                    fg, ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this));
+                            long delay = baseMs * Math.max(1, ColgramPowerGuard.intervalFactor(ColgramForegroundService.this));
+                            curHandler.postDelayed(this, delay);
+                        }
+                    }
+                }
+            };
+            heartbeat = task;
+            h.postDelayed(task, HEARTBEAT_MS);
+        }
     }
 
     private void stopHeartbeat() {
-        if (heartbeat != null && handler != null) {
-            handler.removeCallbacks(heartbeat);
+        synchronized (heartbeatLock) {
+            stopHeartbeatLocked();
+        }
+    }
+
+    private void stopHeartbeatLocked() {
+        Handler h = handler;
+        if (heartbeat != null && h != null) {
+            h.removeCallbacks(heartbeat);
         }
         heartbeat = null;
     }
@@ -747,8 +803,10 @@ public class ColgramForegroundService extends Service {
 
     public static void onAppBackgrounded() {
         ColgramForegroundService inst = activeInstance;
-        if (inst == null || inst.handler == null) return;
-        inst.handler.post(() -> {
+        if (inst == null) return;
+        Handler h = inst.handler;
+        if (h == null) return;
+        h.post(() -> {
             if (ColgramUiBridge.isAppInForeground()) return;
             ColgramTelegramWsBridge.onBackgroundPause();
             if (inst.shouldKeepBackgroundAlive()) {
@@ -1012,8 +1070,10 @@ public class ColgramForegroundService extends Service {
     /** Resumes lightweight foreground heartbeat and triggers instant <1s reconnect on UI return. */
     public static void onAppForegrounded() {
         ColgramForegroundService inst = activeInstance;
-        if (inst == null || inst.handler == null) return;
-        inst.handler.post(() -> {
+        if (inst == null) return;
+        Handler h = inst.handler;
+        if (h == null) return;
+        h.post(() -> {
             if (ColgramUiBridge.isAppInForeground()) {
                 inst.screenOffSinceMs = 0L;
                 ColgramTelegramWsBridge.onForegroundResume();

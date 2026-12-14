@@ -65,11 +65,25 @@ public final class ColgramPersistentBackup {
     private static final long AUTO_BACKUP_MIN_INTERVAL_MS = 15L * 60L * 1000L;
 
     private static final Object BACKUP_LOCK = new Object();
-    private static final ScheduledExecutorService EXECUTOR = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "colgram-persistent-backup");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ScheduledExecutorService EXECUTOR = createIdleExpiringBackupExecutor();
+
+    private static ScheduledExecutorService createIdleExpiringBackupExecutor() {
+        java.util.concurrent.ScheduledThreadPoolExecutor exec =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-persistent-backup");
+                    t.setDaemon(true);
+                    return t;
+                });
+        exec.setKeepAliveTime(30, TimeUnit.SECONDS);
+        exec.allowCoreThreadTimeOut(true);
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
     private static ScheduledFuture<?> pendingAutoBackup = null;
     private static volatile long lastAutoBackupAtMs = 0L;
     private static volatile String lastAutoBackupFingerprint = "";

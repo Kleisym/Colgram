@@ -2468,17 +2468,22 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "                if (editingMessageObject == null && chatMode == MODE_SCHEDULED) {",
         "ChatActivity.java route requestCode 21 through ColgramFileImport into DocumentLayout composer",
     )
-    eol_patch_fn(
-        chat_act,
-        "                waitingForLoad.clear();\n"
-        "                loading = false;\n"
-        "                firstLoading = false;\n"
-        "                endReached[0] = endReached[1] = true;\n"
-        "                forwardEndReached[0] = forwardEndReached[1] = true;",
-        "                // Colgram: keep waitingForLoad/endReached intact so delayed Saved Messages responses still render.\n"
-        "                firstLoading = false;",
-        "ChatActivity.java keep waitingForLoad/endReached intact on 9s firstLoad timer",
-    )
+    _chat_act_src = ""
+    if os.path.exists(chat_act):
+        with open(chat_act, "r", encoding="utf-8", errors="ignore") as _ca_f:
+            _chat_act_src = _ca_f.read()
+    if "// colgram-cg36-no-premature-empty-9s" not in _chat_act_src:
+        eol_patch_fn(
+            chat_act,
+            "                waitingForLoad.clear();\n"
+            "                loading = false;\n"
+            "                firstLoading = false;\n"
+            "                endReached[0] = endReached[1] = true;\n"
+            "                forwardEndReached[0] = forwardEndReached[1] = true;",
+            "                // Colgram: keep waitingForLoad/endReached intact so delayed Saved Messages responses still render.\n"
+            "                firstLoading = false;",
+            "ChatActivity.java keep waitingForLoad/endReached intact on 9s firstLoad timer",
+        )
 
     def patch_chat_process_deleted(content: str) -> str:
         norm = content.replace("\r\n", "\n")

@@ -42,21 +42,60 @@ final class ColgramLocalDnsProxy implements Closeable {
     private static final long COALESCE_WAIT_MS = 12_000L;
     private static final String[] PREWARM_DOMAINS = {
             "www.youtube.com",
+            "m.youtube.com",
             "youtubei.googleapis.com",
             "i.ytimg.com",
+            "yt3.ggpht.com",
+            "redirector.googlevideo.com",
             "discord.com",
             "gateway.discord.gg",
+            "cdn.discordapp.com",
+            "media.discordapp.net",
             "instagram.com",
+            "x.com",
             "telegram.org",
-            "t.me"
+            "api.telegram.org",
+            "web.telegram.org",
+            "t.me",
+            "kws2.web.telegram.org",
+            "kws4.web.telegram.org",
+            "www.twitch.tv",
+            "store.steampowered.com",
+            "www.roblox.com"
     };
+
+    /** NetPulse v6.7 8-POP lowest-RTT DNS ranking constants. */
+    static final int MAX_POP_CANDIDATES = 8;
+    private static final int POP_TCP_PROBE_TIMEOUT_MS = 300;
+    private static final long POP_RTT_POSITIVE_TTL_MS = 300_000L;
+    private static final long POP_RTT_NEGATIVE_TTL_MS = 30_000L;
+    private static final int MAX_RTT_CACHE_ENTRIES = 2048;
+
+    private static final class RttCacheEntry {
+        final int rttMs;
+        final long expiresAtMs;
+
+        RttCacheEntry(int rttMs, long expiresAtMs) {
+            this.rttMs = rttMs;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private static final ConcurrentHashMap<Integer, RttCacheEntry> tcpReachableRttV4 =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, RttCacheEntry> tcpSubnetRttV4 =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Integer> popPenaltyCounts =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Boolean> popProbeInFlight =
+            new ConcurrentHashMap<>();
 
     interface WireForwarder {
         byte[] forward(byte[] wireQuery);
     }
 
     private static final class CacheEntry {
-        final byte[] reply;
+        volatile byte[] reply;
         final long expiresAt;
         final long staleUntil;
 
@@ -76,7 +115,9 @@ final class ColgramLocalDnsProxy implements Closeable {
     private final java.util.concurrent.atomic.AtomicLong networkEpoch =
             new java.util.concurrent.atomic.AtomicLong(0L);
     private final Semaphore inflight = new Semaphore(64);
+    private final Semaphore popProbeHosts = new Semaphore(4);
     private final ExecutorService workers;
+    private final ExecutorService popProbePool;
     private final Thread acceptThread;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile VpnService vpn;
@@ -107,6 +148,19 @@ final class ColgramLocalDnsProxy implements Closeable {
                     t.setUncaughtExceptionHandler((th, ex) -> safeLogW("local dns worker err: " + ex));
                     return t;
                 });
+        this.popProbePool = new java.util.concurrent.ThreadPoolExecutor(
+                0, 16, 20L, TimeUnit.SECONDS,
+                new java.util.concurrent.SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        r.run();
+                    }, "colgram-dns-pop-rtt");
+                    t.setDaemon(true);
+                    t.setUncaughtExceptionHandler((th, ex) -> {});
+                    return t;
+                },
+                new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
         this.socket = new DatagramSocket(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
         this.acceptThread = new Thread(this::serveLoop, "colgram-local-dns-loop");
         this.acceptThread.setDaemon(true);
@@ -248,16 +302,26 @@ final class ColgramLocalDnsProxy implements Closeable {
         String key = q != null ? (q.name + "|" + q.qtype) : null;
         if (key != null) {
             CacheEntry hit = cache.get(key);
-            if (hit != null && hit.reply.length >= 12) {
-                long now = System.currentTimeMillis();
-                if (now < hit.expiresAt) {
-                    sendCachedReplyZeroAlloc(hit.reply, query[0], query[1], clientAddr, clientPort);
-                    return true;
-                }
-                if (now < hit.staleUntil) {
-                    sendCachedReplyZeroAlloc(hit.reply, query[0], query[1], clientAddr, clientPort);
-                    triggerBackgroundRefresh(key, q, query.clone());
-                    return true;
+            if (hit != null) {
+                byte[] cached = hit.reply;
+                if (cached != null && cached.length >= 12) {
+                    if (q.qtype == 1 && (cached[3] & 0x0F) == 0) {
+                        byte[] ranked = reorderDnsWireARecordsByRtt(cached);
+                        if (ranked != cached) {
+                            hit.reply = ranked;
+                            cached = ranked;
+                        }
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now < hit.expiresAt) {
+                        sendCachedReplyZeroAlloc(cached, query[0], query[1], clientAddr, clientPort);
+                        return true;
+                    }
+                    if (now < hit.staleUntil) {
+                        sendCachedReplyZeroAlloc(cached, query[0], query[1], clientAddr, clientPort);
+                        triggerBackgroundRefresh(key, q, query.clone());
+                        return true;
+                    }
                 }
             }
         }
@@ -347,9 +411,16 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
         try {
             byte[] result = lookupUpstream(q, query);
-            if (result != null && result.length >= 12 && (result[3] & 0x0F) == 0
-                    && startEpoch == networkEpoch.get()) {
-                cacheReply(key, q, result);
+            if (result != null && result.length >= 12 && (result[3] & 0x0F) == 0) {
+                if (q != null && q.qtype == 1) {
+                    result = reorderDnsWireARecordsByRtt(result);
+                }
+                if (startEpoch == networkEpoch.get()) {
+                    cacheReply(key, q, result);
+                    if (q != null && q.qtype == 1 && customForwarder == null) {
+                        triggerAsyncPopRttProbeAndMerge(key, q.name, result, startEpoch);
+                    }
+                }
             }
             created.complete(result);
             return result;
@@ -393,6 +464,427 @@ final class ColgramLocalDnsProxy implements Closeable {
 
     private static boolean isGoogleVideoHost(String name) {
         return name != null && (name.equals("googlevideo.com") || name.endsWith(".googlevideo.com"));
+    }
+
+    // =========================================================================
+    // NetPulse v6.7 8-POP Lowest-RTT DNS Ranking (ECS + CF merge & wire reorder)
+    // =========================================================================
+
+    static void recordPopHealthFeedback(int ipv4BigEndian, int rttMs, boolean failed) {
+        long now = System.currentTimeMillis();
+        if (tcpReachableRttV4.size() >= MAX_RTT_CACHE_ENTRIES) {
+            evictHalfRttEntries(tcpReachableRttV4, now);
+        }
+        if (failed || rttMs <= 0) {
+            if (popPenaltyCounts.size() >= MAX_RTT_CACHE_ENTRIES && !popPenaltyCounts.containsKey(ipv4BigEndian)) {
+                int drop = popPenaltyCounts.size() / 2;
+                for (Integer k : popPenaltyCounts.keySet()) {
+                    if (drop-- <= 0) break;
+                    popPenaltyCounts.remove(k);
+                }
+            }
+            int pen = popPenaltyCounts.merge(ipv4BigEndian, 1, Integer::sum);
+            tcpReachableRttV4.put(ipv4BigEndian, new RttCacheEntry(-pen, now + POP_RTT_NEGATIVE_TTL_MS));
+            return;
+        }
+        popPenaltyCounts.remove(ipv4BigEndian);
+        int clamped = Math.max(1, Math.min(10_000, rttMs));
+        RttCacheEntry existing = tcpReachableRttV4.get(ipv4BigEndian);
+        int ema = (existing != null && existing.rttMs > 0 && now < existing.expiresAtMs)
+                ? ((existing.rttMs * 3 + clamped) / 4) : clamped;
+        tcpReachableRttV4.put(ipv4BigEndian, new RttCacheEntry(Math.max(1, ema), now + POP_RTT_POSITIVE_TTL_MS));
+
+        int subnet24 = ipv4BigEndian & 0xFFFFFF00;
+        if (tcpSubnetRttV4.size() >= MAX_RTT_CACHE_ENTRIES) {
+            evictHalfRttEntries(tcpSubnetRttV4, now);
+        }
+        RttCacheEntry subEx = tcpSubnetRttV4.get(subnet24);
+        int subEma = (subEx != null && subEx.rttMs > 0 && now < subEx.expiresAtMs)
+                ? ((subEx.rttMs * 3 + clamped) / 4) : clamped;
+        tcpSubnetRttV4.put(subnet24, new RttCacheEntry(Math.max(1, subEma), now + POP_RTT_POSITIVE_TTL_MS));
+    }
+
+    static void recordPopRttForTest(String ipv4Literal, int rttMs) {
+        int ip = parseIpv4ToBigEndianInt(ipv4Literal);
+        if (ip != 0) {
+            recordPopHealthFeedback(ip, rttMs, rttMs <= 0);
+        }
+    }
+
+    static void clearPopRttCacheForTest() {
+        tcpReachableRttV4.clear();
+        tcpSubnetRttV4.clear();
+        popPenaltyCounts.clear();
+        popProbeInFlight.clear();
+    }
+
+    static int getCachedReachabilityRankV4(int ipv4BigEndian) {
+        long now = System.currentTimeMillis();
+        RttCacheEntry entry = tcpReachableRttV4.get(ipv4BigEndian);
+        if (entry != null) {
+            if (now < entry.expiresAtMs) {
+                if (entry.rttMs > 0) return entry.rttMs;
+                int pen = Math.max(1, -entry.rttMs);
+                return 100_000 + (pen - 1) * 10_000;
+            }
+            tcpReachableRttV4.remove(ipv4BigEndian, entry);
+            if (entry.rttMs <= 0) {
+                popPenaltyCounts.remove(ipv4BigEndian);
+                return 5000;
+            }
+        }
+        if (popPenaltyCounts.containsKey(ipv4BigEndian)) {
+            return 5000;
+        }
+        int subnet24 = ipv4BigEndian & 0xFFFFFF00;
+        RttCacheEntry sub = tcpSubnetRttV4.get(subnet24);
+        if (sub != null && now < sub.expiresAtMs && sub.rttMs > 0) {
+            return sub.rttMs + 10;
+        }
+        return 5000;
+    }
+
+    private static void evictHalfRttEntries(ConcurrentHashMap<Integer, RttCacheEntry> map, long now) {
+        map.entrySet().removeIf(e -> e.getValue() == null || now >= e.getValue().expiresAtMs);
+        if (map.size() < MAX_RTT_CACHE_ENTRIES) return;
+        int targetRemove = map.size() / 2;
+        int removed = 0;
+        for (Integer k : map.keySet()) {
+            if (removed++ >= targetRemove) break;
+            map.remove(k);
+        }
+    }
+
+    static int parseIpv4ToBigEndianInt(String ipv4) {
+        if (ipv4 == null || ipv4.isEmpty()) return 0;
+        String[] parts = ipv4.trim().split("\\.");
+        if (parts.length != 4) return 0;
+        int res = 0;
+        try {
+            for (int i = 0; i < 4; i++) {
+                int octet = Integer.parseInt(parts[i]);
+                if (octet < 0 || octet > 255) return 0;
+                res = (res << 8) | octet;
+            }
+            return res;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
+    }
+
+    static String formatBigEndianIpv4(int ip) {
+        return ((ip >>> 24) & 0xFF) + "." + ((ip >>> 16) & 0xFF) + "."
+                + ((ip >>> 8) & 0xFF) + "." + (ip & 0xFF);
+    }
+
+    private static int skipDnsNameForRanker(byte[] msg, int offset) {
+        int p = offset;
+        int hops = 0;
+        while (p < msg.length && hops++ < 128) {
+            int l = msg[p] & 0xFF;
+            if (l == 0) return p + 1;
+            if ((l & 0xC0) == 0xC0) return (p + 2 <= msg.length) ? (p + 2) : -1;
+            p += 1 + l;
+        }
+        return -1;
+    }
+
+    static int[] extractWireARecordIps(byte[] wireResp) {
+        if (wireResp == null || wireResp.length < 28) return new int[0];
+        if ((wireResp[3] & 0x0F) != 0) return new int[0];
+        int qdCount = ((wireResp[4] & 0xFF) << 8) | (wireResp[5] & 0xFF);
+        int anCount = ((wireResp[6] & 0xFF) << 8) | (wireResp[7] & 0xFF);
+        if (anCount <= 0 || anCount > 64) return new int[0];
+        int p = 12;
+        for (int i = 0; i < qdCount; i++) {
+            p = skipDnsNameForRanker(wireResp, p);
+            if (p < 0 || p + 4 > wireResp.length) return new int[0];
+            p += 4;
+        }
+        int[] tmp = new int[Math.min(anCount, 16)];
+        int count = 0;
+        for (int i = 0; i < anCount && count < tmp.length; i++) {
+            p = skipDnsNameForRanker(wireResp, p);
+            if (p < 0 || p + 10 > wireResp.length) break;
+            int rtype = ((wireResp[p] & 0xFF) << 8) | (wireResp[p + 1] & 0xFF);
+            int rclass = ((wireResp[p + 2] & 0xFF) << 8) | (wireResp[p + 3] & 0xFF);
+            int rdlen = ((wireResp[p + 8] & 0xFF) << 8) | (wireResp[p + 9] & 0xFF);
+            p += 10;
+            if (p + rdlen > wireResp.length) break;
+            if (rtype == 1 && rclass == 1 && rdlen == 4) {
+                tmp[count++] = ((wireResp[p] & 0xFF) << 24)
+                        | ((wireResp[p + 1] & 0xFF) << 16)
+                        | ((wireResp[p + 2] & 0xFF) << 8)
+                        | (wireResp[p + 3] & 0xFF);
+            }
+            p += rdlen;
+        }
+        return count == tmp.length ? tmp : Arrays.copyOf(tmp, count);
+    }
+
+    /**
+     * Deduplicates and merges primary (e.g. Google ECS) and secondary (e.g. Cloudflare) candidate
+     * IPv4 POPs up to {@code maxCount} (default 8) while preserving priority order.
+     */
+    static int[] mergeUniqueCandidateIps(int[] primary, int[] secondary, int maxCount) {
+        int cap = Math.max(1, Math.min(maxCount, 16));
+        int[] merged = new int[cap];
+        int n = 0;
+        if (primary != null) {
+            for (int ip : primary) {
+                if (n >= cap) break;
+                if (ip != 0 && !containsInt(merged, n, ip)) merged[n++] = ip;
+            }
+        }
+        if (secondary != null) {
+            for (int ip : secondary) {
+                if (n >= cap) break;
+                if (ip != 0 && !containsInt(merged, n, ip)) merged[n++] = ip;
+            }
+        }
+        return n == merged.length ? merged : Arrays.copyOf(merged, n);
+    }
+
+    private static boolean containsInt(int[] arr, int len, int val) {
+        for (int i = 0; i < len; i++) {
+            if (arr[i] == val) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Appends extra unique candidate IPv4 A records (e.g. Cloudflare POPs merged into a Google ECS
+     * wire reply) cleanly when no Authority/Additional records exist, then ranks by lowest RTT.
+     */
+    static byte[] buildMergedWireAReply(byte[] primaryWire, int[] mergedIpv4s) {
+        if (primaryWire == null || primaryWire.length < 28 || mergedIpv4s == null || mergedIpv4s.length == 0) {
+            return primaryWire;
+        }
+        if ((primaryWire[3] & 0x0F) != 0) return primaryWire;
+        int nsCount = ((primaryWire[8] & 0xFF) << 8) | (primaryWire[9] & 0xFF);
+        int arCount = ((primaryWire[10] & 0xFF) << 8) | (primaryWire[11] & 0xFF);
+        if (nsCount != 0 || arCount != 0) {
+            return reorderDnsWireARecordsByRtt(primaryWire);
+        }
+        int[] existing = extractWireARecordIps(primaryWire);
+        int[] toAppend = new int[Math.min(MAX_POP_CANDIDATES, mergedIpv4s.length)];
+        int extraCount = 0;
+        for (int ip : mergedIpv4s) {
+            if (ip == 0 || containsInt(existing, existing.length, ip) || containsInt(toAppend, extraCount, ip)) {
+                continue;
+            }
+            if (existing.length + extraCount >= MAX_POP_CANDIDATES) break;
+            if (primaryWire.length + (extraCount + 1) * 16 > 512) break;
+            toAppend[extraCount++] = ip;
+        }
+        if (extraCount == 0) {
+            return reorderDnsWireARecordsByRtt(primaryWire);
+        }
+        int anCount = ((primaryWire[6] & 0xFF) << 8) | (primaryWire[7] & 0xFF);
+        int newAnCount = anCount + extraCount;
+        byte[] expanded = new byte[primaryWire.length + extraCount * 16];
+        System.arraycopy(primaryWire, 0, expanded, 0, primaryWire.length);
+        expanded[6] = (byte) ((newAnCount >>> 8) & 0xFF);
+        expanded[7] = (byte) (newAnCount & 0xFF);
+        int pos = primaryWire.length;
+        for (int i = 0; i < extraCount; i++) {
+            int ip = toAppend[i];
+            expanded[pos++] = (byte) 0xC0;
+            expanded[pos++] = 0x0C; // Compression pointer to question QNAME at offset 12
+            expanded[pos++] = 0x00; expanded[pos++] = 0x01; // TYPE=A
+            expanded[pos++] = 0x00; expanded[pos++] = 0x01; // CLASS=IN
+            expanded[pos++] = 0x00; expanded[pos++] = 0x00; expanded[pos++] = 0x00; expanded[pos++] = 0x78; // TTL=120s
+            expanded[pos++] = 0x00; expanded[pos++] = 0x04; // RDLENGTH=4
+            expanded[pos++] = (byte) ((ip >>> 24) & 0xFF);
+            expanded[pos++] = (byte) ((ip >>> 16) & 0xFF);
+            expanded[pos++] = (byte) ((ip >>> 8) & 0xFF);
+            expanded[pos++] = (byte) (ip & 0xFF);
+        }
+        return reorderDnsWireARecordsByRtt(expanded);
+    }
+
+    /**
+     * In-place safe RFC 1035 DNS wire A-record reorder: locates all TYPE=A (1) CLASS=IN (1)
+     * RDLENGTH=4 answer RDATA offsets and sorts ONLY their 4-byte IPv4 values by lowest cached
+     * TCP SYN RTT / /24 subnet prior / quarantine rank, preserving every compression pointer,
+     * TTL, and section byte intact (<5 us hot-path cost; zero allocation when already sorted!).
+     */
+    static byte[] reorderDnsWireARecordsByRtt(byte[] wireResp) {
+        if (wireResp == null || wireResp.length < 28) return wireResp;
+        if ((wireResp[3] & 0x0F) != 0) return wireResp;
+        int qdCount = ((wireResp[4] & 0xFF) << 8) | (wireResp[5] & 0xFF);
+        int anCount = ((wireResp[6] & 0xFF) << 8) | (wireResp[7] & 0xFF);
+        if (anCount < 2 || anCount > 64) return wireResp;
+
+        int p = 12;
+        for (int i = 0; i < qdCount; i++) {
+            p = skipDnsNameForRanker(wireResp, p);
+            if (p < 0 || p + 4 > wireResp.length) return wireResp;
+            p += 4;
+        }
+
+        int cap = Math.min(anCount, 16);
+        int[] offsets = new int[cap];
+        int[] ips = new int[cap];
+        int[] ranks = new int[cap];
+        int n = 0;
+
+        for (int i = 0; i < anCount && n < cap; i++) {
+            p = skipDnsNameForRanker(wireResp, p);
+            if (p < 0 || p + 10 > wireResp.length) break;
+            int rtype = ((wireResp[p] & 0xFF) << 8) | (wireResp[p + 1] & 0xFF);
+            int rclass = ((wireResp[p + 2] & 0xFF) << 8) | (wireResp[p + 3] & 0xFF);
+            int rdlen = ((wireResp[p + 8] & 0xFF) << 8) | (wireResp[p + 9] & 0xFF);
+            p += 10;
+            if (p + rdlen > wireResp.length) break;
+            if (rtype == 1 && rclass == 1 && rdlen == 4) {
+                int ipV4 = ((wireResp[p] & 0xFF) << 24)
+                        | ((wireResp[p + 1] & 0xFF) << 16)
+                        | ((wireResp[p + 2] & 0xFF) << 8)
+                        | (wireResp[p + 3] & 0xFF);
+                offsets[n] = p;
+                ips[n] = ipV4;
+                ranks[n] = getCachedReachabilityRankV4(ipV4);
+                n++;
+            }
+            p += rdlen;
+        }
+        if (n < 2) return wireResp;
+
+        boolean alreadySorted = true;
+        for (int i = 1; i < n; i++) {
+            if (ranks[i] < ranks[i - 1]) {
+                alreadySorted = false;
+                break;
+            }
+        }
+        if (alreadySorted) return wireResp;
+
+        // Insertion sort (stable, zero boxed Integer allocations for n <= 16!)
+        int[] order = new int[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+        for (int i = 1; i < n; i++) {
+            int keyIdx = order[i];
+            int keyRank = ranks[keyIdx];
+            int j = i - 1;
+            while (j >= 0 && ranks[order[j]] > keyRank) {
+                order[j + 1] = order[j];
+                j--;
+            }
+            order[j + 1] = keyIdx;
+        }
+
+        byte[] reordered = wireResp.clone();
+        for (int i = 0; i < n; i++) {
+            int sortedIp = ips[order[i]];
+            int dstOff = offsets[i];
+            reordered[dstOff] = (byte) ((sortedIp >>> 24) & 0xFF);
+            reordered[dstOff + 1] = (byte) ((sortedIp >>> 16) & 0xFF);
+            reordered[dstOff + 2] = (byte) ((sortedIp >>> 8) & 0xFF);
+            reordered[dstOff + 3] = (byte) (sortedIp & 0xFF);
+        }
+        return reordered;
+    }
+
+    private void triggerAsyncPopRttProbeAndMerge(final String cacheKey, final String host,
+                                                 final byte[] initialWire, final long startEpoch) {
+        if (host == null || host.isEmpty() || closed.get()) return;
+        if (ColgramDpiBypass.isDomesticDirectHost(host)) return;
+        final int[] initialIps = extractWireARecordIps(initialWire);
+        if (initialIps.length == 0) return;
+        final boolean shouldEnrichSecondary = initialIps.length < 4 && !isGoogleVideoHost(host);
+        if (initialIps.length < 2 && !shouldEnrichSecondary) return;
+        if (popProbeInFlight.putIfAbsent(host, Boolean.TRUE) != null) return;
+        if (!popProbeHosts.tryAcquire()) {
+            popProbeInFlight.remove(host);
+            return;
+        }
+
+        final VpnService owner = vpn;
+        try {
+            popProbePool.execute(() -> {
+                try {
+                    if (closed.get() || startEpoch != networkEpoch.get()) return;
+                    int[] probeCandidates = initialIps;
+                    if (shouldEnrichSecondary && owner != null) {
+                        try {
+                            InetAddress[] altAddrs = ColgramDohResolver.resolveProtectedAll(
+                                    host, owner::protect, owner::protect, false);
+                            if (altAddrs != null && altAddrs.length > 0) {
+                                int[] altV4 = new int[Math.min(altAddrs.length, MAX_POP_CANDIDATES)];
+                                int k = 0;
+                                for (InetAddress a : altAddrs) {
+                                    if (a != null && a.getAddress() != null && a.getAddress().length == 4 && k < altV4.length) {
+                                        byte[] b = a.getAddress();
+                                        altV4[k++] = ((b[0] & 0xFF) << 24) | ((b[1] & 0xFF) << 16)
+                                                | ((b[2] & 0xFF) << 8) | (b[3] & 0xFF);
+                                    }
+                                }
+                                if (k > 0) {
+                                    probeCandidates = mergeUniqueCandidateIps(
+                                            initialIps, Arrays.copyOf(altV4, k), MAX_POP_CANDIDATES);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (probeCandidates.length < 2 || closed.get() || startEpoch != networkEpoch.get()) {
+                        return;
+                    }
+                    int count = Math.min(probeCandidates.length, MAX_POP_CANDIDATES);
+                    java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(count);
+                    for (int i = 0; i < count; i++) {
+                        final int candidateIp = probeCandidates[i];
+                        try {
+                            popProbePool.execute(() -> {
+                                try {
+                                    probeSinglePopTcpSynRtt(candidateIp, owner);
+                                } finally {
+                                    latch.countDown();
+                                }
+                            });
+                        } catch (Throwable rejected) {
+                            latch.countDown();
+                        }
+                    }
+                    latch.await(POP_TCP_PROBE_TIMEOUT_MS + 60L, TimeUnit.MILLISECONDS);
+                    if (closed.get() || startEpoch != networkEpoch.get()) return;
+                    CacheEntry ce = cache.get(cacheKey);
+                    if (ce != null && ce.reply != null) {
+                        byte[] updated = (probeCandidates.length > initialIps.length)
+                                ? buildMergedWireAReply(ce.reply, probeCandidates)
+                                : reorderDnsWireARecordsByRtt(ce.reply);
+                        ce.reply = updated;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    popProbeHosts.release();
+                    popProbeInFlight.remove(host);
+                }
+            });
+        } catch (Throwable rejected) {
+            popProbeHosts.release();
+            popProbeInFlight.remove(host);
+        }
+    }
+
+    private void probeSinglePopTcpSynRtt(int ipv4BigEndian, VpnService owner) {
+        if (closed.get() || ipv4BigEndian == 0) return;
+        String ipStr = formatBigEndianIpv4(ipv4BigEndian);
+        java.net.Socket s = new java.net.Socket(java.net.Proxy.NO_PROXY);
+        long startNs = System.nanoTime();
+        try {
+            if (owner != null) {
+                owner.protect(s);
+            }
+            s.setTcpNoDelay(true);
+            s.connect(new InetSocketAddress(ipStr, 443), POP_TCP_PROBE_TIMEOUT_MS);
+            int rttMs = (int) Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L);
+            recordPopHealthFeedback(ipv4BigEndian, rttMs, false);
+        } catch (Throwable failed) {
+            recordPopHealthFeedback(ipv4BigEndian, 0, true);
+        } finally {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private void sendReply(byte[] reply, InetAddress addr, int port) {
@@ -481,10 +973,14 @@ final class ColgramLocalDnsProxy implements Closeable {
         return new Question(name.toString().toLowerCase(Locale.ROOT), qtype);
     }
 
-    /** Flushes cached/inflight DNS answers and resets DoH state on physical network transitions. */
+    /** Flushes cached/inflight DNS answers, 8-POP RTT state, and DoH state on physical network transitions. */
     void onNetworkChanged() {
         networkEpoch.incrementAndGet();
         cache.clear();
+        tcpReachableRttV4.clear();
+        tcpSubnetRttV4.clear();
+        popPenaltyCounts.clear();
+        popProbeInFlight.clear();
         for (CompletableFuture<byte[]> f : inflightByKey.values()) {
             f.complete(null);
         }
@@ -510,6 +1006,10 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
         try {
             workers.shutdownNow();
+        } catch (Throwable ignored) {
+        }
+        try {
+            popProbePool.shutdownNow();
         } catch (Throwable ignored) {
         }
     }

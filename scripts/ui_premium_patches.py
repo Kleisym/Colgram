@@ -461,6 +461,7 @@ def _patch_ui_cells_and_hud(repo_path: str, patch_file_fn, eol_patch_fn) -> None
         ),
         "TextSettingsCell.java setColorfulIcon requestLayout",
         eol_patch_fn,
+        marker="COLGRAM_CG36_COLORFUL_MARGIN = 1",
     )
 
     # 3. AnimatedTextView.java — clamp AT_MOST width against maxWidth & re-elide only when inner bounds change
@@ -862,6 +863,7 @@ def _patch_ui_cells_and_hud(repo_path: str, patch_file_fn, eol_patch_fn) -> None
         _new_tcc_divider,
         "TextCheckCell.java onDraw dp(padding) divider",
         eol_patch_fn,
+        marker="COLGRAM_CG36_CHECK_DIVIDER = 1",
     )
 
     # 5. TextDetailSettingsCell.java — 2-line titles, dynamic height, ellipsize & icon/padding reset

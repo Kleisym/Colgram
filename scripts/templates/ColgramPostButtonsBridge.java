@@ -66,8 +66,10 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Bridge between ColgramPostButtonsModel/Store/BotApiClient and Telegram's native
@@ -81,16 +83,30 @@ public final class ColgramPostButtonsBridge {
 
     private static final String TAG = "ColgramPostButtonsBridge";
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
-    private static final ExecutorService NET_EXEC = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(() -> {
-            try {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-            } catch (Throwable ignored) {}
-            r.run();
-        }, "colgram-post-buttons-net");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ExecutorService NET_EXEC = createBoundedNetExecutor();
+
+    private static ExecutorService createBoundedNetExecutor() {
+        AtomicInteger seq = new AtomicInteger(1);
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                4,
+                4,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(64),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-post-buttons-net-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private static final ConcurrentHashMap<String, ColgramPostButtonsModel.DraftState> DRAFTS =
             new ConcurrentHashMap<>();

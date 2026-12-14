@@ -44,8 +44,11 @@ public final class ColgramTrafficSaver {
     public static final int MEDIA_PROFILE_VIDEO = 8;
     public static final int MEDIA_NEWS_THUMB = 9;
     public static final int MEDIA_ROUND_VIDEO = 10;
+    public static final int MEDIA_STICKER = 11;
 
     public static final long SMART_MAX_GIF_BYTES = 512L * 1024L;
+    public static final long SMART_MAX_CHANNEL_VIDEO_WIFI_BYTES = 12L * 1024L * 1024L;
+    public static final long SMART_MAX_CHANNEL_VIDEO_MOBILE_BYTES = 10L * 1024L * 1024L;
     public static final long ULTRA_MAX_PHOTO_MOBILE_BYTES = 512L * 1024L;
     public static final long SMART_MAX_DOC_MOBILE_BYTES = 2L * 1024L * 1024L;
     public static final long ULTRA_MAX_DOC_MOBILE_BYTES = 256L * 1024L;
@@ -308,6 +311,14 @@ public final class ColgramTrafficSaver {
                 false, false, ColgramConfig.isAntiDeleteEnabled());
     }
 
+    /**
+     * CG36 contract: visible / user-requested chat photos, videos, round video notes, voice notes,
+     * stickers, GIFs, avatars, and News thumbnails MUST NEVER be blocked or stalled by Traffic Saver.
+     */
+    public static boolean shouldBlockVisibleUserMedia(int mediaType, long sizeBytes, boolean isWifi) {
+        return false;
+    }
+
     public static boolean shouldBlockAutoDownload(int mediaType, long sizeBytes,
                                                   boolean isWifi, boolean isForeground,
                                                   boolean isPmOrSmallChat,
@@ -315,10 +326,20 @@ public final class ColgramTrafficSaver {
                                                   boolean antiDeleteEnabled) {
         int m = getMode();
         if (m == MODE_OFF) return false;
-        if (mediaType == MEDIA_AVATAR || mediaType == MEDIA_NEWS_THUMB) {
+        if (mediaType == MEDIA_AVATAR
+                || mediaType == MEDIA_NEWS_THUMB
+                || mediaType == MEDIA_STICKER) {
             return false;
         }
         if (isExemptForAntiDelete(mediaType, sizeBytes, isPmOrSmallChat, isTtlOrViewOnce, antiDeleteEnabled)) {
+            return false;
+        }
+        // Visible foreground chat photos, voice notes, and round video notes (кружки) MUST ALWAYS
+        // load immediately in MODE_SMART on both Wi-Fi and cellular (never freeze chat media!).
+        if (isForeground && m == MODE_SMART
+                && (mediaType == MEDIA_PHOTO
+                        || mediaType == MEDIA_VOICE_AUDIO
+                        || mediaType == MEDIA_ROUND_VIDEO)) {
             return false;
         }
         // Background downloads on non-WiFi or in ULTRA mode: block heavy non-critical background pulls
@@ -339,14 +360,25 @@ public final class ColgramTrafficSaver {
             return true;
         }
         if (mediaType == MEDIA_VIDEO && (m == MODE_ULTRA || blockAutoVideo)) {
-            if (m == MODE_ULTRA || !isWifi || sizeBytes <= 0L || sizeBytes > 512L * 1024L) {
+            if (m == MODE_ULTRA) {
+                recordBlockedBytes(CAT_VIDEO, estimateBytes(MEDIA_VIDEO, sizeBytes));
+                return true;
+            }
+            // CG36: In MODE_SMART foreground, allow normal chat & channel videos immediately
+            // (<= 10 MB mobile / <= 12 MB Wi-Fi; <= 20 MB PM/small chat) and ONLY defer giant
+            // unviewed channel video auto-preloads (> threshold) or unknown-size background pulls.
+            long smartVideoCap = isPmOrSmallChat
+                    ? ANTI_DELETE_MAX_VIDEO_BYTES
+                    : (isWifi ? SMART_MAX_CHANNEL_VIDEO_WIFI_BYTES : SMART_MAX_CHANNEL_VIDEO_MOBILE_BYTES);
+            if ((!isForeground && (sizeBytes <= 0L || sizeBytes > 2L * 1024L * 1024L))
+                    || (sizeBytes > smartVideoCap)) {
                 recordBlockedBytes(CAT_VIDEO, estimateBytes(MEDIA_VIDEO, sizeBytes));
                 return true;
             }
         }
         if (mediaType == MEDIA_GIF && (m == MODE_ULTRA || blockLargeGifs)) {
-            long gifCap = (m == MODE_ULTRA) ? (128L * 1024L) : SMART_MAX_GIF_BYTES;
-            if (sizeBytes <= 0L || sizeBytes > gifCap) {
+            long gifCap = (m == MODE_ULTRA) ? (128L * 1024L) : (1024L * 1024L);
+            if (sizeBytes > gifCap || (!isForeground && sizeBytes <= 0L)) {
                 recordBlockedBytes(CAT_GIF, estimateBytes(MEDIA_GIF, sizeBytes));
                 return true;
             }
@@ -427,8 +459,10 @@ public final class ColgramTrafficSaver {
         int m = getMode();
         if (m == MODE_OFF) return false;
         if (isPreloadVideo) return true;
-        if (m == MODE_ULTRA) return !isWifi || isLowPriority;
-        return !isWifi && isLowPriority;
+        // CG36: NEVER throttle visible/user-requested chat photos & videos in MODE_SMART!
+        // Only suppress multi-stream boost on cellular low-priority background pulls in MODE_ULTRA.
+        if (m == MODE_ULTRA) return !isWifi && isLowPriority;
+        return false;
     }
 
     public static void markTransferCompleted(String fileKey, long nowMs) {
@@ -453,6 +487,21 @@ public final class ColgramTrafficSaver {
         }
         recentCompletedTransfers.remove(fileKey, ts);
         return false;
+    }
+
+    /**
+     * CG36 infinite-spinner guard: NEVER skip a download if the target file does not actually
+     * exist non-empty on disk (a partial/evicted/preloaded file must always be downloadable!).
+     */
+    public static boolean isDuplicateRecentTransferIfOnDisk(String fileKey, long sizeBytes,
+                                                            long nowMs, boolean existsNonEmptyOnDisk) {
+        if (!existsNonEmptyOnDisk) {
+            if (fileKey != null && !fileKey.isEmpty()) {
+                recentCompletedTransfers.remove(fileKey);
+            }
+            return false;
+        }
+        return isDuplicateRecentTransfer(fileKey, sizeBytes, nowMs);
     }
 
     public static void recordBlockedBytes(int category, long bytes) {

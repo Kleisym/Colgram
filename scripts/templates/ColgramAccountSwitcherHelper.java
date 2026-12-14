@@ -321,13 +321,14 @@ public final class ColgramAccountSwitcherHelper {
                 LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
                         Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
 
-        TextView sheetTitle = new TextView(activity);
-        sheetTitle.setText("Сейф аккаунтов · без лимита");
-        sheetTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19);
-        sheetTitle.setTypeface(AndroidUtilities.bold());
-        sheetTitle.setTextColor(pal.textPrimary);
-        sheetTitle.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.addView(sheetTitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
+        root.addView(ColgramUiKit.makeSheetHeader(
+                activity, pal, R.drawable.msg_secret, ColgramMenuChrome.COLOR_BLUE,
+                "Сейф аккаунтов · без лимита",
+                "Быстрое переключение и зашифрованный сейф AES-256",
+                (activeSlots.size() + archivedOnly.size()) + " акк.",
+                () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                }), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         final int bgSurface = pal.cardSurface;
         final int titleColor = pal.textPrimary;
@@ -767,13 +768,14 @@ public final class ColgramAccountSwitcherHelper {
                 LayoutHelper.createLinear(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP,
                         Gravity.CENTER_HORIZONTAL, 0, 0, 0, 14));
 
-        TextView sheetTitle = new TextView(activity);
-        sheetTitle.setText("Экспорт и импорт аккаунтов");
-        sheetTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18.5f);
-        sheetTitle.setTypeface(AndroidUtilities.bold());
-        sheetTitle.setTextColor(pal.textPrimary);
-        sheetTitle.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.addView(sheetTitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        root.addView(ColgramUiKit.makeSheetHeader(
+                activity, pal, R.drawable.msg_share, ColgramMenuChrome.COLOR_INDIGO,
+                "Экспорт и импорт аккаунтов",
+                "Зашифрованный архив .colgram-acc и tgnet.dat",
+                null,
+                () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                }), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         LinearLayout infoCard = new LinearLayout(activity);
         infoCard.setOrientation(LinearLayout.VERTICAL);
@@ -827,10 +829,10 @@ public final class ColgramAccountSwitcherHelper {
             card.setOrientation(LinearLayout.VERTICAL);
             GradientDrawable cardBg = new GradientDrawable();
             cardBg.setColor(pal.cardSurface);
-            cardBg.setCornerRadius(dp(12));
-            cardBg.setStroke(dp(1), pal.borderSubtle);
+            cardBg.setCornerRadius(dp(14));
+            cardBg.setStroke(1, ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x14 : 0x0C));
             card.setBackground(cardBg);
-            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            card.setPadding(dp(14), dp(12), dp(14), dp(12));
 
             TextView rowTitle = new TextView(activity);
             rowTitle.setText(uName + (uNick.isEmpty() ? "" : " (@" + uNick + ")"));
@@ -896,10 +898,10 @@ public final class ColgramAccountSwitcherHelper {
             vRow.setGravity(Gravity.CENTER_VERTICAL);
             GradientDrawable vBg = new GradientDrawable();
             vBg.setColor(pal.cardSurface);
-            vBg.setCornerRadius(dp(10));
-            vBg.setStroke(dp(1), pal.borderSubtle);
+            vBg.setCornerRadius(dp(14));
+            vBg.setStroke(1, ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x14 : 0x0C));
             vRow.setBackground(vBg);
-            vRow.setPadding(dp(12), dp(8), dp(10), dp(8));
+            vRow.setPadding(dp(14), dp(10), dp(12), dp(10));
 
             TextView vName = new TextView(activity);
             vName.setText("Сейф: " + (TextUtils.isEmpty(entry.name) ? ("ID " + entry.userId) : entry.name));

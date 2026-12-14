@@ -63,10 +63,42 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ColgramBotSync {
 
     private static final String TAG = "ColgramBotSync";
+    private static final int MAX_DISPATCHED_LIVE_MSG_KEYS = 2048;
+    private static final int MAX_BOT_AVATAR_CACHE_ENTRIES = 512;
+    private static final int MAX_BOT_PEER_META_SYNCED = 1024;
+    private static final long BOT_AVATAR_INFLIGHT_TTL_MS = 60_000L;
     private static final ExecutorService executor = createBoundedExecutor("colgram-bot-sync-", 6, 256,
             new ThreadPoolExecutor.DiscardOldestPolicy());
     private static final ExecutorService avatarExecutor = createBoundedExecutor("colgram-bot-avatar-", 4, 64,
             new ThreadPoolExecutor.DiscardOldestPolicy());
+    private static volatile java.util.concurrent.ScheduledThreadPoolExecutor mtprotoBotScheduler;
+
+    private static java.util.concurrent.ScheduledThreadPoolExecutor getMtprotoBotScheduler() {
+        java.util.concurrent.ScheduledThreadPoolExecutor exec = mtprotoBotScheduler;
+        if (exec != null) return exec;
+        synchronized (ColgramBotSync.class) {
+            exec = mtprotoBotScheduler;
+            if (exec == null) {
+                java.util.concurrent.ScheduledThreadPoolExecutor created =
+                        new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                            Thread t = new Thread(() -> {
+                                try {
+                                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                                } catch (Throwable ignored) {}
+                                r.run();
+                            }, "colgram-bot-mtproto-loop");
+                            t.setDaemon(true);
+                            return t;
+                        });
+                created.setKeepAliveTime(30, TimeUnit.SECONDS);
+                created.allowCoreThreadTimeOut(true);
+                created.setRemoveOnCancelPolicy(true);
+                mtprotoBotScheduler = created;
+                exec = created;
+            }
+            return exec;
+        }
+    }
 
     private static ExecutorService createBoundedExecutor(String threadPrefix, int maxThreads, int queueCapacity,
                                                          java.util.concurrent.RejectedExecutionHandler rejectedHandler) {
@@ -133,17 +165,37 @@ public class ColgramBotSync {
     private static final ConcurrentHashMap<Integer, Long> botPollerLastSpawnAt = new ConcurrentHashMap<>();
     private static final long POLLER_REARM_MS = 60_000L;
     private static final ConcurrentHashMap<Integer, Integer> lastUpdateIds = new ConcurrentHashMap<>();
-    private static final java.util.Set<String> dispatchedLiveMsgKeys =
-            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final java.util.Map<String, Boolean> dispatchedLiveMsgKeys =
+            new java.util.LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_DISPATCHED_LIVE_MSG_KEYS;
+                }
+            };
+
+    private static boolean recordDispatchedLiveMsgKey(String key) {
+        if (key == null || key.isEmpty()) return false;
+        synchronized (dispatchedLiveMsgKeys) {
+            if (dispatchedLiveMsgKeys.containsKey(key)) return false;
+            dispatchedLiveMsgKeys.put(key, Boolean.TRUE);
+            return true;
+        }
+    }
+
     private static final java.util.Set<Integer> mtprotoBotLoops =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private static final java.util.Set<Integer> mtprotoDialogRefreshPending =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
 
+    private static final String[] cachedBotTokens = new String[5];
+    private static volatile Context cachedBotTokenContext;
+
     private static volatile Class<?> cachedUserConfigClass;
     private static volatile Method cachedUcGetInstance;
     private static volatile Method cachedUcGetCurrentUser;
     private static volatile Field cachedUserBotField;
+    private static volatile Method cachedCmGetInstance;
+    private static volatile Method cachedCmGetConnectionState;
 
     private static boolean ensureUserConfigHandles() {
         if (cachedUcGetInstance != null && cachedUcGetCurrentUser != null) {
@@ -185,9 +237,17 @@ public class ColgramBotSync {
 
     private static boolean isMtprotoConnected(int account) {
         try {
-            Class<?> connections = Class.forName("org.telegram.tgnet.ConnectionsManager");
-            Object manager = connections.getMethod("getInstance", int.class).invoke(null, account);
-            return ((Integer) connections.getMethod("getConnectionState").invoke(manager)) == 3;
+            Method getInst = cachedCmGetInstance;
+            Method getState = cachedCmGetConnectionState;
+            if (getInst == null || getState == null) {
+                Class<?> connections = Class.forName("org.telegram.tgnet.ConnectionsManager");
+                getInst = connections.getMethod("getInstance", int.class);
+                getState = connections.getMethod("getConnectionState");
+                cachedCmGetInstance = getInst;
+                cachedCmGetConnectionState = getState;
+            }
+            Object manager = getInst.invoke(null, account);
+            return manager != null && ((Integer) getState.invoke(manager)) == 3;
         } catch (Throwable t) {
             return false;
         }
@@ -242,16 +302,17 @@ public class ColgramBotSync {
 
     private static void ensureMtprotoBotLoop(final Context context, final int account) {
         if (!mtprotoBotLoops.add(account)) return;
-        mainHandler.post(new Runnable() {
+        final Context appCtx = resolveAppContext(context);
+        final Runnable tick = new Runnable() {
             @Override
             public void run() {
                 if (!mtprotoBotLoops.contains(account)) return;
-                if (!isMtprotoBotAccount(account) || isPassiveBotMode(context, account)) {
+                if (!isMtprotoBotAccount(account) || isPassiveBotMode(appCtx, account)) {
                     mtprotoBotLoops.remove(account);
                     return;
                 }
                 final boolean fg = ColgramUiBridge.isAppInForeground();
-                if ((fg || !ColgramPowerGuard.shouldThrottle(context)) && isMtprotoConnected(account)) {
+                if ((fg || !ColgramPowerGuard.shouldThrottle(appCtx)) && isMtprotoConnected(account)) {
                     try {
                         postGetDifferenceOnStageQueue(account);
                         Log.i(TAG, "MTProto bot update recovery requested for account " + account);
@@ -263,12 +324,23 @@ public class ColgramBotSync {
                 if (fg) {
                     delayMs = 30_000L;
                 } else {
-                    long baseBg = ColgramPowerGuard.isScreenInteractive(context) ? 90_000L : 180_000L;
-                    delayMs = baseBg * Math.max(1, ColgramPowerGuard.intervalFactor(context));
+                    long baseBg = ColgramPowerGuard.isScreenInteractive(appCtx) ? 90_000L : 180_000L;
+                    delayMs = baseBg * Math.max(1, ColgramPowerGuard.intervalFactor(appCtx));
                 }
-                mainHandler.postDelayed(this, delayMs);
+                try {
+                    if (mtprotoBotLoops.contains(account)) {
+                        getMtprotoBotScheduler().schedule(this, delayMs, TimeUnit.MILLISECONDS);
+                    }
+                } catch (Throwable ignored) {
+                    mtprotoBotLoops.remove(account);
+                }
             }
-        });
+        };
+        try {
+            getMtprotoBotScheduler().execute(tick);
+        } catch (Throwable ignored) {
+            mtprotoBotLoops.remove(account);
+        }
         refreshMtprotoBotDialogs(context, account);
     }
 
@@ -332,6 +404,14 @@ public class ColgramBotSync {
         // explicitly re-arm rather than relying on the rate-limited timer. Without this the
         // fresh token would not take effect for up to POLLER_REARM_MS.
         synchronized (ColgramBotSync.class) {
+            Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            if (cachedBotTokenContext != appCtx) {
+                java.util.Arrays.fill(cachedBotTokens, null);
+                cachedBotTokenContext = appCtx;
+            }
+            if (account >= 0 && account < cachedBotTokens.length) {
+                cachedBotTokens[account] = token;
+            }
             botPollerSpawned.remove(account);
             botPollerLastSpawnAt.remove(account);
         }
@@ -345,15 +425,24 @@ public class ColgramBotSync {
             } catch (Throwable ignored) {}
         }
         if (context == null) return "";
+        Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        synchronized (ColgramBotSync.class) {
+            if (account >= 0 && account < cachedBotTokens.length && cachedBotTokenContext == appCtx) {
+                String cached = cachedBotTokens[account];
+                if (cached != null) {
+                    return cached;
+                }
+            }
+        }
 
-        SharedPreferences prefs = context.getSharedPreferences("colgram_bot_account_" + account, Context.MODE_PRIVATE);
+        SharedPreferences prefs = appCtx.getSharedPreferences("colgram_bot_account_" + account, Context.MODE_PRIVATE);
         String stored = prefs.getString("bot_token", "");
         String token = ColgramConfig.unsealBotSecret(stored);
         if (!stored.isEmpty() && !stored.startsWith("enc_v1:") && !token.isEmpty()) {
             prefs.edit().putString("bot_token", ColgramConfig.sealBotSecret(token)).apply();
         }
         if (token.isEmpty()) {
-            SharedPreferences globalPrefs = context.getSharedPreferences("colgram_bot_tokens_global", Context.MODE_PRIVATE);
+            SharedPreferences globalPrefs = appCtx.getSharedPreferences("colgram_bot_tokens_global", Context.MODE_PRIVATE);
             String legacyGlobal = globalPrefs.getString("token_account_" + account, "");
             token = ColgramConfig.unsealBotSecret(legacyGlobal);
             if (!token.isEmpty()) {
@@ -367,6 +456,15 @@ public class ColgramBotSync {
         // everyone but the first) and injected that bot's dialogs into ordinary accounts.
         // A token is per-account or it does not exist; guessing across accounts is not a
         // fallback, it is a leak.
+        synchronized (ColgramBotSync.class) {
+            if (cachedBotTokenContext != appCtx) {
+                java.util.Arrays.fill(cachedBotTokens, null);
+                cachedBotTokenContext = appCtx;
+            }
+            if (account >= 0 && account < cachedBotTokens.length) {
+                cachedBotTokens[account] = token;
+            }
+        }
         return token;
     }
 
@@ -1947,6 +2045,9 @@ public class ColgramBotSync {
         botPollerSpawned.remove(account);
         botPollerLastSpawnAt.remove(account);
         botPollerStarting.remove(account);
+        if (account >= 0 && account < cachedBotTokens.length) {
+            cachedBotTokens[account] = null;
+        }
         Log.i(TAG, "bot updates poller torn down for account " + account
                 + " (respawn guard cleared)");
     }
@@ -2911,16 +3012,13 @@ public class ColgramBotSync {
                             int replaceMessagesObjects = ncClass.getField("replaceMessagesObjects").getInt(null);
                             java.util.LinkedHashMap<Long, java.util.ArrayList<Object>> perDialogLive = new java.util.LinkedHashMap<>();
                             java.util.LinkedHashMap<Long, java.util.ArrayList<Object>> perDialogEdited = new java.util.LinkedHashMap<>();
-                            if (dispatchedLiveMsgKeys.size() > 4000) {
-                                dispatchedLiveMsgKeys.clear();
-                            }
                             for (Object msgItem : finalMessagesList) {
                                 long did = peerIdOf(messageClass, peerChannelClass, peerChatClass, peerUserClass, msgItem);
                                 int mid = messageClass.getField("id").getInt(msgItem);
                                 if (did == 0 || mid == 0) continue;
                                 boolean isEditedItem = editedBatchKeys.contains(did + ":" + mid);
                                 String liveKey = account + ":" + did + ":" + mid;
-                                if (!isEditedItem && !dispatchedLiveMsgKeys.add(liveKey)) continue;
+                                if (!isEditedItem && !recordDispatchedLiveMsgKey(liveKey)) continue;
                                 Object liveMo = null;
                                 try {
                                     liveMo = liveMsgObjCls.getConstructor(int.class, messageClass, boolean.class, boolean.class)
@@ -3113,19 +3211,19 @@ public class ColgramBotSync {
                 conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                 byte[] body = payload.toString().getBytes("UTF-8");
                 conn.setFixedLengthStreamingMode(body.length);
-                OutputStream os = conn.getOutputStream();
-                os.write(body);
-                os.close();
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body);
+                }
 
                 int code = conn.getResponseCode();
                 java.io.InputStream stream = (code >= 200 && code < 300)
                         ? conn.getInputStream() : conn.getErrorStream();
                 StringBuilder sb = new StringBuilder();
                 if (stream != null) {
-                    BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"));
-                    String line;
-                    while ((line = reader.readLine()) != null) sb.append(line);
-                    reader.close();
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, "UTF-8"))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) sb.append(line);
+                    }
                 }
                 if (sb.length() == 0) {
                     // Reached the server, but it said nothing. Worth distinguishing from an
@@ -3860,10 +3958,35 @@ public class ColgramBotSync {
     private static final ConcurrentHashMap<String, Long> botAvatarMissingAt = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Long> botAvatarUiPostedAt = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Boolean> botAvatarUiPending = new ConcurrentHashMap<>();
-    private static final java.util.Set<String> botAvatarInFlight =
-            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final ConcurrentHashMap<String, Long> botAvatarInFlightAt = new ConcurrentHashMap<>();
     private static final long BOT_AVATAR_NEGATIVE_TTL_MS = 120_000L;
     private static final long BOT_AVATAR_FILE_MISS_TTL_MS = 10_000L;
+
+    private static <V> void putBoundedBotMap(ConcurrentHashMap<String, V> map, String key, V value, int maxEntries) {
+        if (map.size() >= maxEntries && !map.containsKey(key)) {
+            int toDrop = Math.max(1, map.size() - maxEntries + 16);
+            java.util.Iterator<String> it = map.keySet().iterator();
+            while (toDrop > 0 && it.hasNext()) {
+                it.next();
+                it.remove();
+                toDrop--;
+            }
+        }
+        map.put(key, value);
+    }
+
+    private static boolean claimBotAvatarInFlight(String key, long nowMs) {
+        if (botAvatarInFlightAt.size() >= 256) {
+            botAvatarInFlightAt.entrySet().removeIf(
+                    e -> e.getValue() == null || (nowMs - e.getValue()) > BOT_AVATAR_INFLIGHT_TTL_MS);
+        }
+        Long prev = botAvatarInFlightAt.putIfAbsent(key, nowMs);
+        if (prev == null) return true;
+        if ((nowMs - prev) > BOT_AVATAR_INFLIGHT_TTL_MS) {
+            return botAvatarInFlightAt.replace(key, prev, nowMs);
+        }
+        return false;
+    }
 
     public interface BotEmojiCallback {
         void onDocumentsLoaded(ArrayList<Object> documents);
@@ -3916,16 +4039,16 @@ public class ColgramBotSync {
         File scoped = new File(dir, "acc_" + account + "_peer_" + peerId + ".jpg");
         if (scoped.exists() && scoped.length() > 64) {
             botAvatarMissingAt.remove(key);
-            botAvatarFileCache.put(key, scoped);
+            putBoundedBotMap(botAvatarFileCache, key, scoped, MAX_BOT_AVATAR_CACHE_ENTRIES);
             return scoped;
         }
         File legacy = new File(dir, "peer_" + peerId + ".jpg");
         if (legacy.exists() && legacy.length() > 64) {
             botAvatarMissingAt.remove(key);
-            botAvatarFileCache.put(key, legacy);
+            putBoundedBotMap(botAvatarFileCache, key, legacy, MAX_BOT_AVATAR_CACHE_ENTRIES);
             return legacy;
         }
-        botAvatarMissingAt.put(key, System.currentTimeMillis());
+        putBoundedBotMap(botAvatarMissingAt, key, System.currentTimeMillis(), MAX_BOT_AVATAR_CACHE_ENTRIES);
         return null;
     }
 
@@ -3933,8 +4056,25 @@ public class ColgramBotSync {
         requestBotAvatarWithChatId(context, account, peerId, 0L, isChat);
     }
 
-    private static final java.util.Set<String> botPeerMetaSynced =
-            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+    private static final java.util.Map<String, Boolean> botPeerMetaSynced =
+            new java.util.LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_BOT_PEER_META_SYNCED;
+                }
+            };
+
+    private static boolean isBotPeerMetaSynced(String key) {
+        synchronized (botPeerMetaSynced) {
+            return botPeerMetaSynced.containsKey(key);
+        }
+    }
+
+    private static void markBotPeerMetaSynced(String key) {
+        synchronized (botPeerMetaSynced) {
+            botPeerMetaSynced.put(key, Boolean.TRUE);
+        }
+    }
 
     private static void requestBotAvatarWithChatId(Context context, int account, long peerId,
                                                    long explicitBotApiChatId, boolean isChat) {
@@ -3942,7 +4082,7 @@ public class ColgramBotSync {
         File existing = getCachedBotAvatarFile(account, peerId);
         final String key = account + ":" + peerId;
         final boolean needAvatar = (existing == null);
-        final boolean needMeta = !botPeerMetaSynced.contains(key);
+        final boolean needMeta = !isBotPeerMetaSynced(key);
         if (!needAvatar && !needMeta) return;
 
         long now = System.currentTimeMillis();
@@ -3950,23 +4090,23 @@ public class ColgramBotSync {
         if (attempted != null && now - attempted < BOT_AVATAR_NEGATIVE_TTL_MS) {
             return;
         }
-        if (!botAvatarInFlight.add(key)) {
+        if (!claimBotAvatarInFlight(key, now)) {
             return;
         }
         final Context app = resolveAppContext(context);
         if (app == null) {
-            botAvatarInFlight.remove(key);
+            botAvatarInFlightAt.remove(key);
             return;
         }
         final String token = getBotToken(app, account);
         if (token.isEmpty()) {
-            botAvatarAttemptedAt.put(key, now);
-            botAvatarInFlight.remove(key);
+            putBoundedBotMap(botAvatarAttemptedAt, key, now, MAX_BOT_AVATAR_CACHE_ENTRIES);
+            botAvatarInFlightAt.remove(key);
             return;
         }
         avatarExecutor.execute(() -> {
             try {
-                botAvatarAttemptedAt.put(key, System.currentTimeMillis());
+                putBoundedBotMap(botAvatarAttemptedAt, key, System.currentTimeMillis(), MAX_BOT_AVATAR_CACHE_ENTRIES);
                 String fileId = null;
                 boolean chatAnswered = false;
                 if (needMeta || needAvatar) {
@@ -3987,7 +4127,7 @@ public class ColgramBotSync {
                             JSONObject res = chatResp.optJSONObject("result");
                             if (res != null) {
                                 chatAnswered = true;
-                                botPeerMetaSynced.add(key);
+                                markBotPeerMetaSynced(key);
                                 applyBotChatProfileMetadata(app, account, peerId, isChat, res);
                                 if (needAvatar) {
                                     JSONObject photo = res.optJSONObject("photo");
@@ -4026,7 +4166,7 @@ public class ColgramBotSync {
                         File dest = new File(dir, "acc_" + account + "_peer_" + peerId + ".jpg");
                         if (downloadBotFileById(token, fileId, dest, 8000)) {
                             botAvatarMissingAt.remove(key);
-                            botAvatarFileCache.put(key, dest);
+                            putBoundedBotMap(botAvatarFileCache, key, dest, MAX_BOT_AVATAR_CACHE_ENTRIES);
                             postDebouncedAvatarRefresh(account);
                         }
                     }
@@ -4034,7 +4174,7 @@ public class ColgramBotSync {
             } catch (Throwable t) {
                 Log.w(TAG, "requestBotAvatarWithChatId failed for " + peerId + ": " + t.getMessage());
             } finally {
-                botAvatarInFlight.remove(key);
+                botAvatarInFlightAt.remove(key);
             }
         });
     }
@@ -5963,7 +6103,7 @@ public class ColgramBotSync {
                                     if (res != null && res.has("date")) sentDate = res.optInt("date", sentDate);
                                     sent[idx] = newMid;
                                     if (newMid > 0) {
-                                        dispatchedLiveMsgKeys.add(account + ":" + toDialogId + ":" + newMid);
+                                        recordDispatchedLiveMsgKey(account + ":" + toDialogId + ":" + newMid);
                                     }
                                     itemOk = true;
                                     anyOk = true;
@@ -6052,7 +6192,7 @@ public class ColgramBotSync {
                         int date = res != null ? res.optInt("date", (int) (System.currentTimeMillis() / 1000L))
                                 : (int) (System.currentTimeMillis() / 1000L);
                         if (msgId > 0) {
-                            dispatchedLiveMsgKeys.add(account + ":" + dialogId + ":" + msgId);
+                            recordDispatchedLiveMsgKey(account + ":" + dialogId + ":" + msgId);
                             final int fId = msgId;
                             final int fDate = date;
                             if (callback != null) {
@@ -6228,7 +6368,7 @@ public class ColgramBotSync {
                         int date = res != null ? res.optInt("date", (int) (System.currentTimeMillis() / 1000L))
                                 : (int) (System.currentTimeMillis() / 1000L);
                         if (msgId > 0) {
-                            dispatchedLiveMsgKeys.add(account + ":" + dialogId + ":" + msgId);
+                            recordDispatchedLiveMsgKey(account + ":" + dialogId + ":" + msgId);
                             final int fId = msgId;
                             final int fDate = date;
                             if (callback != null) {

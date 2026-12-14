@@ -419,10 +419,14 @@ public final class ColgramInfiniteStorage {
                 if (p.length < 4) continue;
                 String path = ColgramStorageIndex.normalizePath(p[0]);
                 if (path.isEmpty()) continue;
-                long did = Long.parseLong(p[1].trim());
-                int mid = Integer.parseInt(p[2].trim());
-                long ts = Long.parseLong(p[3].trim());
-                pinnedByPath.put(path, new AntiDeletePin(path, did, mid, ts));
+                try {
+                    long did = Long.parseLong(p[1].trim());
+                    int mid = Integer.parseInt(p[2].trim());
+                    long ts = Long.parseLong(p[3].trim());
+                    pinnedByPath.put(path, new AntiDeletePin(path, did, mid, ts));
+                } catch (NumberFormatException ignored) {
+                    // Skip malformed pin line without discarding remaining valid pins.
+                }
             }
         } catch (Throwable ignored) {}
     }

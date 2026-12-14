@@ -1685,9 +1685,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             getNotificationCenter().addObserver(messagesController, NotificationCenter.didUpdateConnectionState);""",
         "MessagesController.java observe didUpdateConnectionState",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         msgs_ctrl,
-        "        } else if (id == NotificationCenter.currentUserPremiumStatusChanged) {",
+        ["        } else if (id == NotificationCenter.currentUserPremiumStatusChanged) {"],
         """        } else if (id == NotificationCenter.didUpdateConnectionState) {
             if (getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateConnected
                     && colgramDialogsRetryPending.size() > 0) {
@@ -1701,6 +1702,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         } else if (id == NotificationCenter.currentUserPremiumStatusChanged) {""",
         "MessagesController.java retry pending dialogs on connection restore",
+        superseded_marker="// colgram-cg36-clear-cooldown-on-connect",
     )
     if os.path.exists(msgs_ctrl):
         with open(msgs_ctrl, "r", encoding="utf-8", errors="ignore") as _mc_f:
@@ -4062,6 +4064,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 resumeDelayedFragmentAnimation();
             }""",
         "ChatActivity.java guard loadingMessagesFailed against secondary mode probes and non-empty chats",
+        superseded_marker="// colgram-cg36-transient-load-retry",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -5335,6 +5338,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     heroChanged = true;
                 }""",
         "ProxyListActivity.java stabilize colgramRouteRefresh proxyPending and subtitle",
+        superseded_marker="// COLGRAM_CG36_WARP_POLL_SYNC = 1",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -5722,6 +5726,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, "WARP: " + warpUiFailure, true);
                 }""",
         "ProxyListActivity.java migrate WARP error toast to ColgramUiKit.showNotice",
+        superseded_marker="// COLGRAM_CG36_WARP_CONTROLS = 1",
     )
     _patch_eol_variants(
         eol_patch_fn,

@@ -108,7 +108,8 @@ class Cg16ColgramContractsTest(unittest.TestCase):
         edge_fn = _extract_method(wss, "private static DialedTcp connectEdgeRace(")
         self.assertNotIn("setReceiveBufferSize(262144)", edge_fn)
         self.assertNotIn("setSendBufferSize(262144)", edge_fn)
-        self.assertIn("new BufferedOutputStream(rawOut, 32768)", wss)
+        self.assertIn("WS_STREAM_BUFFER_BYTES = 65_536", wss)
+        self.assertIn("new BufferedOutputStream(rawOut, WS_STREAM_BUFFER_BYTES)", wss)
 
         pm = (CORE / "ColgramProxyManager.java").read_text(encoding="utf-8")
         socks_top = pm.split("private static final String[] PROXY_SOURCES_SOCKS = {", 1)[1].split("};", 1)[0]
@@ -133,7 +134,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
         tcc = (TG_UI / "Cells" / "TextCheckCell.java").read_text(encoding="utf-8")
         self.assertIn("// colgram-textcheck-dynamic-layout-v2", tcc)
         self.assertIn("boolean colgramHasValue = !TextUtils.isEmpty(valueTextView.getText());", tcc)
-        self.assertIn("AndroidUtilities.dp(62)", tcc)
+        self.assertIn("AndroidUtilities.dp(64)", tcc)
         self.assertIn("AndroidUtilities.dp(padding)", tcc)
 
         rp = (SCRIPTS / "release_publish.py").read_text(encoding="utf-8")
@@ -202,12 +203,14 @@ class Cg16ColgramContractsTest(unittest.TestCase):
             import cg29_fixes_patches
             import cg34_guides_patches
             import cg34_net_theme_patches
+            import cg36_warp_ui_patches
             with contextlib.redirect_stdout(io.StringIO()):
                 bypass_bg_patches.apply(str(t010), ap.patch_file, ap._patch_file_eol)
                 koliti_split_patches._configure_proxy_list_telemetry(str(t010), ap._patch_file_eol)
                 cg29_fixes_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
                 cg34_net_theme_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
                 cg34_guides_patches.patch_proxy_list_activity(str(t010), ap._patch_file_eol)
+                cg36_warp_ui_patches.apply(str(t010), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010 pass 1 misses: {ap.PATCH_MISSES}")
             pass1_010 = p010.read_text(encoding="utf-8")
             ap.PATCH_MISSES.clear()
@@ -217,6 +220,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 cg29_fixes_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
                 cg34_net_theme_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
                 cg34_guides_patches.patch_proxy_list_activity(str(t010), ap._patch_file_eol)
+                cg36_warp_ui_patches.apply(str(t010), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010 pass 2 misses: {ap.PATCH_MISSES}")
             pass2_010 = p010.read_text(encoding="utf-8")
             self.assertEqual(pass1_010, pass2_010)
@@ -236,6 +240,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 cg29_fixes_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
                 cg34_net_theme_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
                 cg34_guides_patches.patch_proxy_list_activity(str(t206), ap._patch_file_eol)
+                cg36_warp_ui_patches.apply(str(t206), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci206 pass 1 misses: {ap.PATCH_MISSES}")
             pass1_206 = p206.read_text(encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
@@ -244,6 +249,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 cg29_fixes_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
                 cg34_net_theme_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
                 cg34_guides_patches.patch_proxy_list_activity(str(t206), ap._patch_file_eol)
+                cg36_warp_ui_patches.apply(str(t206), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci206 pass 2 misses: {ap.PATCH_MISSES}")
             self.assertEqual(pass1_206, p206.read_text(encoding="utf-8"))
             self.assertEqual(pass1_206, live_text)

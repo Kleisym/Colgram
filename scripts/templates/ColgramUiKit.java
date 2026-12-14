@@ -195,12 +195,15 @@ public final class ColgramUiKit {
 
     public static FrameLayout makeIconBadge(Context ctx, int iconRes, int tintColor, int bgColor, int strokeColor) {
         FrameLayout badge = new FrameLayout(ctx);
-        badge.setBackground(makeRoundedBg(bgColor, ICON_BADGE_RADIUS_DP, 0, 0f));
+        int accent = tintColor != 0 ? tintColor : Theme.getColor(Theme.key_featuredStickers_addButton);
+        int[] grad = ColgramMenuChrome.resolveSquircleGradient(accent);
+        int iconInk = ColgramThemePolicy.contrastInkOn(grad[0]);
+        badge.setBackground(ColgramMenuChrome.createTelegramSquircleDrawable(accent, ICON_BADGE_RADIUS_DP));
         if (iconRes != 0) {
             ImageView iv = new ImageView(ctx);
             iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             iv.setImageResource(iconRes);
-            iv.setColorFilter(tintColor, PorterDuff.Mode.SRC_IN);
+            iv.setColorFilter(iconInk, PorterDuff.Mode.SRC_IN);
             badge.addView(iv, LayoutHelper.createFrame(18, 18, Gravity.CENTER));
         }
         return badge;
@@ -324,6 +327,13 @@ public final class ColgramUiKit {
     public static LinearLayout makeSheetHeader(Context ctx, ColgramAeroStyler.Palette pal,
                                              int iconRes, int iconTint,
                                              CharSequence title, CharSequence subtitle, CharSequence badgeText) {
+        return makeSheetHeader(ctx, pal, iconRes, iconTint, title, subtitle, badgeText, null);
+    }
+
+    public static LinearLayout makeSheetHeader(Context ctx, ColgramAeroStyler.Palette pal,
+                                             int iconRes, int iconTint,
+                                             CharSequence title, CharSequence subtitle, CharSequence badgeText,
+                                             Runnable onClose) {
         LinearLayout wrap = new LinearLayout(ctx);
         wrap.setOrientation(LinearLayout.VERTICAL);
         wrap.setPadding(0, 0, 0, dp(14));
@@ -351,7 +361,7 @@ public final class ColgramUiKit {
         TextView titleView = new TextView(ctx);
         titleView.setText(title == null ? "" : title);
         titleView.setTextColor(pal.textPrimary);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19f);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19.5f);
         titleView.setTypeface(AndroidUtilities.bold());
         titles.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
@@ -370,6 +380,11 @@ public final class ColgramUiKit {
             pill.setMaxWidth(dp(128));
             row.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                     Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
+        }
+
+        if (onClose != null) {
+            ImageView closeBtn = ColgramMenuChrome.makeSheetCloseButton(ctx, pal, onClose);
+            row.addView(closeBtn, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
         }
 
         return wrap;
@@ -532,7 +547,8 @@ public final class ColgramUiKit {
         if (!isValidActivity(act) || items == null) return null;
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
-        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null),
+        final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
+        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null, sheet::dismiss),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         LinearLayout listWrap = new LinearLayout(act);
@@ -548,7 +564,6 @@ public final class ColgramUiKit {
             listWrap.setClipToOutline(true);
         }
 
-        final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
         int selectorColor = Theme.getColor(Theme.key_listSelector, rp);
         int dividerColor = Theme.getColor(Theme.key_divider, rp);
         if (dividerColor == 0) {
@@ -661,8 +676,13 @@ public final class ColgramUiKit {
         if (!isValidActivity(act)) return null;
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
+        final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
         int headerTint = destructive ? pal.semanticCrimson : pal.accentPrimary;
-        root.addView(makeSheetHeader(act, pal, iconRes, headerTint, title, null, null),
+        root.addView(makeSheetHeader(act, pal, iconRes, headerTint, title, null, null, () -> {
+                    ColgramHudManager.getInstance().markSheetDismissing(sheet);
+                    sheet.dismiss();
+                    if (onCancel != null) onCancel.run();
+                }),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         if (!TextUtils.isEmpty(message)) {
@@ -677,7 +697,6 @@ public final class ColgramUiKit {
             root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 16));
         }
 
-        final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
         int ctaColor = destructive ? pal.semanticCrimson : pal.accentPrimary;
         String posLabel = TextUtils.isEmpty(confirmText) ? LocaleController.getString(R.string.OK) : confirmText.toString();
         String negLabel = TextUtils.isEmpty(cancelText) ? LocaleController.getString(R.string.Cancel) : cancelText.toString();
@@ -720,7 +739,8 @@ public final class ColgramUiKit {
         if (!isValidActivity(act)) return null;
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
-        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, null, null),
+        final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
+        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, null, null, sheet::dismiss),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         LinearLayout msgCard = makeCard(act, pal, false);
@@ -735,8 +755,6 @@ public final class ColgramUiKit {
         MaxHeightScrollView scroll = new MaxHeightScrollView(act);
         scroll.addView(msgCard);
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 14));
-
-        final BottomSheet sheet = createFlagshipSheet(act, rp, false, false, root);
 
         if (!TextUtils.isEmpty(primaryText) || !TextUtils.isEmpty(secondaryText)) {
             TextView btnSec = null;
@@ -780,10 +798,14 @@ public final class ColgramUiKit {
         if (!isValidActivity(act)) return null;
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
-        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null),
+        final BottomSheet sheet = createFlagshipSheet(act, rp, true, secureWindow, root);
+        final EditTextBoldCursor editText = makeStyledEditText(act, rp, pal, hint, initialText, inputType, singleLine);
+        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null, () -> {
+                    AndroidUtilities.hideKeyboard(editText);
+                    sheet.dismiss();
+                }),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-        final EditTextBoldCursor editText = makeStyledEditText(act, rp, pal, hint, initialText, inputType, singleLine);
         LinearLayout inputBox = makeInputContainer(act, pal, editText, passwordMode);
 
         LinearLayout inner = new LinearLayout(act);
@@ -793,8 +815,6 @@ public final class ColgramUiKit {
         MaxHeightScrollView scroll = new MaxHeightScrollView(act);
         scroll.addView(inner);
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-
-        final BottomSheet sheet = createFlagshipSheet(act, rp, true, secureWindow, root);
 
         Runnable submit = () -> {
             AndroidUtilities.hideKeyboard(editText);
@@ -857,7 +877,11 @@ public final class ColgramUiKit {
         if (!isValidActivity(act)) return null;
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
         LinearLayout root = makeSheetRoot(act, pal);
-        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null),
+        final BottomSheet sheet = createFlagshipSheet(act, rp, needFocus, secureWindow, root);
+        root.addView(makeSheetHeader(act, pal, iconRes, pal.accentPrimary, title, subtitle, null, () -> {
+                    AndroidUtilities.hideKeyboard(root);
+                    sheet.dismiss();
+                }),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         MaxHeightScrollView scroll = new MaxHeightScrollView(act);
@@ -868,8 +892,6 @@ public final class ColgramUiKit {
             scroll.addView(customContent);
         }
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
-
-        final BottomSheet sheet = createFlagshipSheet(act, rp, needFocus, secureWindow, root);
 
         if (!TextUtils.isEmpty(positiveText) || !TextUtils.isEmpty(negativeText)) {
             TextView btnNeg = null;
@@ -1014,11 +1036,11 @@ public final class ColgramUiKit {
             pctView.setGravity(Gravity.END);
             card.addView(pctView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         } else {
-            ProgressBar spinner = new ProgressBar(act);
-            if (spinner.getIndeterminateDrawable() != null) {
-                spinner.getIndeterminateDrawable().setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
-            }
-            card.addView(spinner, LayoutHelper.createLinear(32, 32, Gravity.CENTER_HORIZONTAL));
+            org.telegram.ui.Components.RadialProgressView spinner =
+                    new org.telegram.ui.Components.RadialProgressView(act, rp);
+            spinner.setSize(dp(28));
+            spinner.setProgressColor(pal.accentPrimary);
+            card.addView(spinner, LayoutHelper.createLinear(36, 36, Gravity.CENTER_HORIZONTAL));
         }
         root.addView(card, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
 
@@ -2387,23 +2409,24 @@ public final class ColgramUiKit {
             if ((surfaceCol >>> 24) < 0xE0) {
                 surfaceCol = pal.cardSurface;
             }
-            int dividerCol = Theme.getColor(Theme.key_divider);
-            ColgramMenuChrome.attachTactileFeedback(card, CARD_RADIUS_DP, surfaceCol, dividerCol,
+            int subtleRim = pal.dark ? 0x14FFFFFF : 0x0A000000;
+            ColgramMenuChrome.attachTactileFeedback(card, CARD_RADIUS_DP, surfaceCol, subtleRim,
                     withAlpha(pal.accentPrimary, pal.dark ? 0x20 : 0x12));
-            badge.setBackground(makeRoundedBg(withAlpha(pal.accentPrimary, pal.dark ? 0x24 : 0x16),
-                    ICON_BADGE_RADIUS_DP, 0, 0f));
+            int[] grad = ColgramMenuChrome.resolveSquircleGradient(pal.accentPrimary);
+            int iconInk = ColgramThemePolicy.contrastInkOn(grad[0]);
+            badge.setBackground(ColgramMenuChrome.createTelegramSquircleDrawable(pal.accentPrimary, ICON_BADGE_RADIUS_DP));
             if (badge.getChildCount() > 0 && badge.getChildAt(0) instanceof ImageView) {
-                ((ImageView) badge.getChildAt(0)).setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
+                ((ImageView) badge.getChildAt(0)).setColorFilter(iconInk, PorterDuff.Mode.SRC_IN);
             }
             titleView.setTextColor(pal.textPrimary);
             lineStealth.setTextColor(pal.textSecondary);
             lineBridge.setTextColor(pal.textSecondary);
-            chipRtt.setBackground(makeRoundedBg(pal.chipSurface, 8f, 0, 0f));
-            chipSni.setBackground(makeRoundedBg(pal.chipSurface, 8f, 0, 0f));
-            chipSessions.setBackground(makeRoundedBg(pal.chipSurface, 8f, 0, 0f));
-            chipRtt.setTextColor(pal.textSecondary);
-            chipSni.setTextColor(pal.textSecondary);
-            chipSessions.setTextColor(pal.textSecondary);
+            chipRtt.setBackground(makeRoundedBg(pal.chipSurface, 9.5f, 0, 0f));
+            chipSni.setBackground(makeRoundedBg(pal.chipSurface, 9.5f, 0, 0f));
+            chipSessions.setBackground(makeRoundedBg(pal.chipSurface, 9.5f, 0, 0f));
+            chipRtt.setTextColor(pal.textPrimary);
+            chipSni.setTextColor(pal.textPrimary);
+            chipSessions.setTextColor(pal.textPrimary);
         }
 
         public void refreshTelemetry() {

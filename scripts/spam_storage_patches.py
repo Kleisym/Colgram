@@ -372,6 +372,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
         final SendMessageChatArguments sendMessageChatArguments = sendMessageParams.sendMessageChatArguments != null ?""",
         "SendMessagesHelper.java record outgoing reply target into 24h anti-ping LRU",
+        superseded_marker="org.colgram.core.ColgramHookHandler.recordOutgoingUserInteraction(colgramInteractedUid);",
     )
     _patch_eol_variants(
         eol_patch_fn,

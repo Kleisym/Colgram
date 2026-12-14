@@ -69,8 +69,10 @@ public final class ColgramWarpTunnel {
     private static boolean wireguardGoReady = false;
     /** Whether a session was ever started through the WireGuard backend, so teardown need not load it. */
     private static boolean wireguardSessionStarted = false;
-    /** The session's byte total at the last watchdog look, so movement can be told from a total. */
+    /** The session's byte counters at the last watchdog look, so RX replies and TX blackouts are distinguished. */
     private static long lastSessionBytes = -1L;
+    private static long lastSessionRx = -1L;
+    private static long lastSessionTx = -1L;
     private static volatile boolean up;
     private static volatile boolean connected;
     private static volatile boolean masqueSession;
@@ -143,26 +145,49 @@ public final class ColgramWarpTunnel {
         up = false;
         connected = false;
         masqueSession = false;
+        rotating = false;
         lastFailure = null;
+        lastSessionBytes = -1L;
+        lastSessionRx = -1L;
+        lastSessionTx = -1L;
+        ColgramWarpMasqueTunnel.resetForTest();
+    }
+
+    static void setMasqueSessionForTest(boolean active) {
+        masqueSession = active;
+        if (active) {
+            up = ColgramWarpMasqueTunnel.isUp();
+            connected = up;
+        }
     }
 
     /**
      * Zero-crash automatic failover: when WARP cannot handshake or drops on a hard-blocked carrier,
-     * never crash or leave Telegram dead — immediately keep Telegram connected via Colgram's
-     * polymorphic MTProto-WSS/DPI bypass and remember to auto-recover when the network changes.
+     * never crash or leave Telegram dead — immediately clear any zombie MASQUE/WireGuard state,
+     * keep Telegram connected via Colgram's polymorphic MTProto-WSS/DPI bypass, and remember to
+     * auto-recover when the network changes.
      */
     public static void engageBypassFailover(Context ctx, String reason, boolean enableAutoRecover) {
+        boolean hadMasque = masqueSession;
         up = false;
         connected = false;
+        masqueSession = false;
+        rotating = false;
         lastFailure = reason;
         failoverBypassActive = true;
         autoRecoverWanted = enableAutoRecover;
         failoverNotice = buildFailoverStatusMessage(reason);
         try {
-            if (ctx != null) {
-                ColgramConfig.setWarpEnabled(false);
-            }
+            ColgramConfig.setWarpEnabled(false);
         } catch (Throwable ignored) {}
+        if (hadMasque || ColgramWarpMasqueTunnel.isStartingOrReconnecting() || ColgramWarpMasqueTunnel.isUp()) {
+            try {
+                ColgramWarpMasqueTunnel.cancelPendingStart();
+            } catch (Throwable ignored) {}
+        }
+        if (wireguardSessionStarted && ctx != null) {
+            stopWireguardSession(ctx);
+        }
         try {
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
@@ -180,14 +205,46 @@ public final class ColgramWarpTunnel {
     }
 
     static void onBackgroundWarpDropped(Context ctx, String reason, boolean enableAutoRecover) {
-        Log.w(TAG, "WARP dropped in background (" + reason + "); engaging zero-crash WSS/DPI bypass failover");
+        try {
+            Log.w(TAG, "WARP dropped in background (" + reason + "); engaging zero-crash WSS/DPI bypass failover");
+        } catch (Throwable ignored) {}
         engageBypassFailover(ctx, reason, enableAutoRecover);
     }
 
-    /** Refreshes MASQUE heartbeat immediately when waking from Doze / returning to foreground. */
+    /** Reconciles cached WARP tunnel state against live process, VPN permission, and interface state. */
+    public static void verifyLiveState(Context ctx) {
+        if (masqueSession) {
+            ColgramWarpMasqueTunnel.verifyLiveState(ctx, false);
+        } else if (up && ctx != null) {
+            try {
+                if (android.net.VpnService.prepare(ctx) != null) {
+                    disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (ColgramConfig.isWarpEnabled()
+                && !isUp()
+                && !isReconnecting()
+                && !ColgramRouteControl.WARP_GATE.isPending()
+                && !ColgramWarpMasqueTunnel.isStartingOrReconnecting()
+                && !autoRecoverInFlight.get()) {
+            try {
+                ColgramConfig.setWarpEnabled(false);
+                ColgramProxyManager.notifyProxySettingsChanged();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Verifies live tunnel health and refreshes MASQUE heartbeat when waking from Doze / returning to foreground. */
     public static void onForegroundOrWake(Context ctx) {
-        if (masqueSession && ColgramWarpMasqueTunnel.isUp()) {
-            ColgramWarpMasqueTunnel.refreshHeartbeatIfActive(ctx);
+        if (masqueSession) {
+            ColgramWarpMasqueTunnel.verifyLiveState(ctx, true);
+            if (masqueSession && ColgramWarpMasqueTunnel.isUp()) {
+                ColgramWarpMasqueTunnel.refreshHeartbeatIfActive(ctx);
+            }
+        } else {
+            verifyLiveState(ctx);
         }
     }
 
@@ -632,6 +689,11 @@ public final class ColgramWarpTunnel {
                 + ":" + ColgramWarp.currentEndpointPort());
     }
 
+    /** Immediate force-stop alias for UI cancellation and recovery flows. */
+    public static void stop(Context ctx) {
+        bringDown(ctx);
+    }
+
     public static void bringDown(Context ctx) {
         final boolean hadOverlay = up || connected || masqueSession || activeProfile != null;
         final long bringDownEpoch = ColgramRouteEpoch.snapshot();
@@ -673,11 +735,18 @@ public final class ColgramWarpTunnel {
         stopWireguardSession(ctx);
         // The engine profile is stopped too, because bringUp explicitly released the slot for WARP and
         // this is the other end of that same release. Harmless if it was never started.
-        ColgramWarpServiceBridge.stop(ctx);
-        Log.i(TAG, "WARP tunnel down, and the VPN slot is free again");
+        try {
+            ColgramWarpServiceBridge.stop(ctx);
+        } catch (Throwable ignored) {}
+        try {
+            Log.i(TAG, "WARP tunnel down, and the VPN slot is free again");
+        } catch (Throwable ignored) {}
         activeProfile = null;
-        if (hadOverlay && !ColgramConfig.isWarpEnabled() && !ColgramProxyManager.isProxySelectionPending())
-            ColgramProxyManager.onOverlayTransportChanged(ctx, bringDownEpoch);
+        if (hadOverlay && !ColgramConfig.isWarpEnabled() && !ColgramProxyManager.isProxySelectionPending()) {
+            try {
+                ColgramProxyManager.onOverlayTransportChanged(ctx, bringDownEpoch);
+            } catch (Throwable ignored) {}
+        }
     }
 
     /** Take the WireGuard session down, and say why if it will not. */
@@ -733,7 +802,25 @@ public final class ColgramWarpTunnel {
      * a watchdog that declared success before it had evidence would break out of its loop on the
      * first tick and never rotate at all.
      */
-    private static boolean sessionCarryingTraffic() {
+    /**
+     * Evaluates a WireGuard byte-counter sample: returns true only when inbound RX genuinely advanced.
+     */
+    static boolean hasWireguardRxMovement(long prevRx, long currentRx) {
+        return prevRx >= 0L && currentRx > prevRx;
+    }
+
+    /**
+     * Evaluates whether a connected WireGuard session has entered a TX-only blackout
+     * (outbound traffic advancing while inbound peer replies stay completely frozen).
+     */
+    static boolean isWireguardBlackoutSample(long prevRx, long prevTx, long currentRx, long currentTx) {
+        if (prevRx < 0L || prevTx < 0L) return false;
+        long rxDelta = Math.max(0L, currentRx - prevRx);
+        long txDelta = Math.max(0L, currentTx - prevTx);
+        return rxDelta == 0L && txDelta >= MIN_HANDSHAKE_TX_BYTES;
+    }
+
+    private static long[] readWireguardCounters() {
         try {
             Object goBackend = backend(ColgramPythonEngine.appContext());
             Object stats = goBackend.getClass()
@@ -745,21 +832,27 @@ public final class ColgramWarpTunnel {
             // while never having asked the session anything at all.
             long rx = ((Number) stats.getClass().getMethod("totalRx").invoke(stats)).longValue();
             long tx = ((Number) stats.getClass().getMethod("totalTx").invoke(stats)).longValue();
-            long total = rx + tx;
-            if (lastSessionBytes < 0) {
-                lastSessionBytes = total;
-                return false;
-            }
-            boolean moved = total > lastSessionBytes;
-            lastSessionBytes = total;
-            return moved;
+            return new long[]{rx, tx};
         } catch (Throwable t) {
             // No statistics means no evidence, and no evidence is not health. The rotation below is
             // the safe answer here: a session that cannot be asked is one whose liveness is unknown.
             Log.i(TAG, "the session would not report statistics: "
                     + t.getClass().getSimpleName());
-            return false;
+            return null;
         }
+    }
+
+    private static boolean sessionCarryingTraffic() {
+        long[] counters = readWireguardCounters();
+        if (counters == null) return false;
+        long rx = counters[0];
+        long tx = counters[1];
+        long total = rx + tx;
+        boolean moved = hasWireguardRxMovement(lastSessionRx, rx);
+        lastSessionRx = rx;
+        lastSessionTx = tx;
+        lastSessionBytes = total;
+        return moved;
     }
 
     /** Bring the session up again on the next address and port the rotation chose. */
@@ -783,6 +876,10 @@ public final class ColgramWarpTunnel {
 
     public static boolean isUp() {
         return masqueSession ? ColgramWarpMasqueTunnel.isUp() : up;
+    }
+
+    public static boolean isReconnecting() {
+        return masqueSession && ColgramWarpMasqueTunnel.isReconnecting();
     }
 
     /** True only after the embedded backend reports actual bytes from the WARP peer. */
@@ -885,7 +982,44 @@ public final class ColgramWarpTunnel {
                         connected = true;
                         Log.i(TAG, "the WARP session is carrying traffic; keeping it");
                         ColgramProxyManager.notifyProxySettingsChanged();
-                        break;
+                        // Continue monitoring live WireGuard health so a post-connect blackout or
+                        // VPN revocation never leaves a zombie "connected" status.
+                        int blackoutStrikes = 0;
+                        while (up && connected && !masqueSession) {
+                            Thread.sleep(15_000L);
+                            if (!up || masqueSession) break;
+                            try {
+                                if (ctx != null && android.net.VpnService.prepare(ctx) != null) {
+                                    disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
+                                    return;
+                                }
+                            } catch (Throwable ignored) {}
+                            long prevRx = lastSessionRx;
+                            long prevTx = lastSessionTx;
+                            long[] cur = readWireguardCounters();
+                            if (cur == null) {
+                                blackoutStrikes++;
+                            } else {
+                                lastSessionRx = cur[0];
+                                lastSessionTx = cur[1];
+                                lastSessionBytes = cur[0] + cur[1];
+                                if (hasWireguardRxMovement(prevRx, cur[0])) {
+                                    blackoutStrikes = 0;
+                                } else if (isWireguardBlackoutSample(prevRx, prevTx, cur[0], cur[1])) {
+                                    blackoutStrikes++;
+                                }
+                            }
+                            if (blackoutStrikes >= ColgramWarpState.BLACKOUT_STRIKE_LIMIT) {
+                                connected = false;
+                                ColgramProxyManager.notifyProxySettingsChanged();
+                                Log.w(TAG, "WireGuard WARP data-plane blackout detected; rotating endpoint");
+                                patienceUntil = System.currentTimeMillis() + WARP_PATIENCE_MS;
+                                break;
+                            }
+                        }
+                        if (!up || connected || masqueSession) {
+                            break;
+                        }
                     }
                     failedEndpoints++;
                     // A relay has one fixed endpoint, so there is nothing to rotate through: the
@@ -997,6 +1131,8 @@ public final class ColgramWarpTunnel {
         // either hide real movement or invent it. Starting from -1 makes the first watchdog look a
         // sample rather than a verdict.
         lastSessionBytes = -1L;
+        lastSessionRx = -1L;
+        lastSessionTx = -1L;
         String config = wireguardQuickConfig();
         Object goBackend = backend(ctx);
         String reserved = ColgramWarp.reservedHex();

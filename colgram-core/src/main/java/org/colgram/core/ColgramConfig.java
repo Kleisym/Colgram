@@ -177,6 +177,7 @@ public class ColgramConfig {
     private static volatile int liveWallpaperStyle = ColgramLiveWallpaper.STYLE_AURORA;
     private static volatile boolean keywordAlertsEnabled = false;
     private static volatile String keywordAlertsList = "";
+    private static volatile String[] keywordAlertsTokens = new String[0];
     private static volatile boolean messageLoggerEnabled = false;
     private static volatile boolean warpEnabled = false;
     private static volatile String botTokenPrefill = "";
@@ -561,6 +562,7 @@ public class ColgramConfig {
         liveWallpaperStyle = p.getInt(KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA);
         keywordAlertsEnabled = p.getBoolean(KEY_KEYWORD_ALERTS, false);
         keywordAlertsList = p.getString(KEY_KEYWORD_ALERTS_LIST, "");
+        keywordAlertsTokens = parseKeywordAlertTokens(keywordAlertsList);
         messageLoggerEnabled = p.getBoolean(KEY_MESSAGE_LOGGER, false);
         warpEnabled = p.getBoolean(KEY_WARP_ENABLED, false);
         botTokenPrefill = DEFAULT_BOT_TOKEN;
@@ -704,7 +706,10 @@ public class ColgramConfig {
             case KEY_AUTO_REPLY_BLACKLIST: autoReplyBlacklist = p.getString(KEY_AUTO_REPLY_BLACKLIST, ""); break;
             case KEY_LIVE_WALLPAPER_STYLE: liveWallpaperStyle = p.getInt(KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA); break;
             case KEY_KEYWORD_ALERTS: keywordAlertsEnabled = p.getBoolean(KEY_KEYWORD_ALERTS, false); break;
-            case KEY_KEYWORD_ALERTS_LIST: keywordAlertsList = p.getString(KEY_KEYWORD_ALERTS_LIST, ""); break;
+            case KEY_KEYWORD_ALERTS_LIST:
+                keywordAlertsList = p.getString(KEY_KEYWORD_ALERTS_LIST, "");
+                keywordAlertsTokens = parseKeywordAlertTokens(keywordAlertsList);
+                break;
             case KEY_MESSAGE_LOGGER: messageLoggerEnabled = p.getBoolean(KEY_MESSAGE_LOGGER, false); break;
             case KEY_WARP_ENABLED: warpEnabled = p.getBoolean(KEY_WARP_ENABLED, false); break;
             case "bot_token_prefill": break;
@@ -1599,19 +1604,57 @@ public class ColgramConfig {
     public static void setKeywordAlertsList(String keywords) {
         String clean = keywords == null ? "" : keywords;
         keywordAlertsList = clean;
+        keywordAlertsTokens = parseKeywordAlertTokens(clean);
         if (prefs != null) {
             prefs.edit().putString(KEY_KEYWORD_ALERTS_LIST, clean).apply();
         }
     }
 
-    /** True when any comma-separated keyword occurs in the text (case-insensitive). */
+    private static String[] parseKeywordAlertTokens(String raw) {
+        if (raw == null || raw.isEmpty()) return new String[0];
+        java.util.ArrayList<String> out = null;
+        int len = raw.length();
+        int start = 0;
+        while (start <= len) {
+            int comma = raw.indexOf(',', start);
+            int end = comma < 0 ? len : comma;
+            String tok = raw.substring(start, end).trim().toLowerCase(java.util.Locale.ROOT);
+            if (!tok.isEmpty()) {
+                if (out == null) out = new java.util.ArrayList<>(4);
+                out.add(tok);
+            }
+            if (comma < 0) break;
+            start = comma + 1;
+        }
+        return out == null ? new String[0] : out.toArray(new String[0]);
+    }
+
+    /** True when any comma-separated keyword occurs in the text (zero-alloc, zero-regex scan). */
     public static boolean keywordAlertMatches(String text) {
-        String list = getKeywordAlertsList();
-        if (list == null || list.trim().isEmpty() || text == null || text.isEmpty()) return false;
-        String lower = text.toLowerCase();
-        for (String kw : list.split(",")) {
-            String k = kw.trim().toLowerCase();
-            if (!k.isEmpty() && lower.contains(k)) return true;
+        String[] tokens = keywordAlertsTokens;
+        if (tokens == null || tokens.length == 0 || text == null || text.isEmpty()) return false;
+        int textLen = text.length();
+        for (int t = 0; t < tokens.length; t++) {
+            String needle = tokens[t];
+            int nLen = needle.length();
+            if (nLen == 0 || nLen > textLen) continue;
+            if (containsLowerNeedle(text, textLen, needle, nLen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsLowerNeedle(String haystack, int hLen, String lowerNeedle, int nLen) {
+        char first = lowerNeedle.charAt(0);
+        int limit = hLen - nLen;
+        for (int i = 0; i <= limit; i++) {
+            if (Character.toLowerCase(haystack.charAt(i)) != first) continue;
+            int j = 1;
+            while (j < nLen && Character.toLowerCase(haystack.charAt(i + j)) == lowerNeedle.charAt(j)) {
+                j++;
+            }
+            if (j == nLen) return true;
         }
         return false;
     }

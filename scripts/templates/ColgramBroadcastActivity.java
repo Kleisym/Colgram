@@ -2298,45 +2298,92 @@ public class ColgramBroadcastActivity extends BaseFragment {
         }
     }
 
-    private static final class ProgressCardCell extends LinearLayout {
+    private static final class ProgressCardCell extends FrameLayout {
+        private final LinearLayout card;
+        private final FrameLayout iconBadge;
         private final TextView titleView;
+        private final TextView statusPill;
         private final TextView detailView;
         private final ColgramUiKit.ColgramProgressBarView progressBar;
+        private int lastAccent = ColgramMenuChrome.COLOR_BLUE;
 
         ProgressCardCell(Context ctx) {
             super(ctx);
-            setOrientation(VERTICAL);
-            setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(12), AndroidUtilities.dp(18), AndroidUtilities.dp(12));
+            setTag(RecyclerListView.TAG_NOT_SECTION);
+            setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(6), AndroidUtilities.dp(12), AndroidUtilities.dp(6));
+
+            card = new LinearLayout(ctx);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(AndroidUtilities.dp(14), AndroidUtilities.dp(12), AndroidUtilities.dp(14), AndroidUtilities.dp(13));
+            addView(card, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            LinearLayout topRow = new LinearLayout(ctx);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
+            card.addView(topRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
+            iconBadge = ColgramMenuChrome.createIconBadge(ctx, R.drawable.msg_send, ColgramMenuChrome.COLOR_BLUE);
+            topRow.addView(iconBadge, LayoutHelper.createLinear(34, 34, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
+
+            LinearLayout textCol = new LinearLayout(ctx);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            topRow.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
 
             titleView = new TextView(ctx);
-            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
             titleView.setTypeface(AndroidUtilities.bold());
-            addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            titleView.setMaxLines(1);
+            titleView.setEllipsize(TextUtils.TruncateAt.END);
+            textCol.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
             detailView = new TextView(ctx);
-            detailView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
-            addView(detailView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 8));
+            detailView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            detailView.setMaxLines(2);
+            detailView.setEllipsize(TextUtils.TruncateAt.END);
+            textCol.addView(detailView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+
+            statusPill = new TextView(ctx);
+            statusPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
+            statusPill.setTypeface(AndroidUtilities.bold());
+            statusPill.setSingleLine(true);
+            statusPill.setPadding(AndroidUtilities.dp(9), AndroidUtilities.dp(4), AndroidUtilities.dp(9), AndroidUtilities.dp(4));
+            topRow.addView(statusPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
 
             progressBar = new ColgramUiKit.ColgramProgressBarView(ctx);
-            addView(progressBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 6));
+            card.addView(progressBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 7));
             updateTheme();
         }
 
         void bind(ColgramNativeColemailerBridge.RunSnapshot snap) {
-            String st = snap.running ? (snap.paused ? "На паузе" : "Отправка…") : "Завершено";
-            titleView.setText(st + " · " + snap.processed + " / " + snap.total);
+            String st = snap.running ? (snap.paused ? "Пауза" : "Идёт отправка") : "Завершено";
+            lastAccent = snap.running
+                    ? (snap.paused ? ColgramMenuChrome.COLOR_AMBER : ColgramMenuChrome.COLOR_EMERALD)
+                    : ColgramMenuChrome.COLOR_BLUE;
+            titleView.setText(snap.processed + " / " + snap.total + " чатов");
+            statusPill.setText(st);
             String cur = TextUtils.isEmpty(snap.currentChatTitle) ? "" : (" • " + snap.currentChatTitle);
             detailView.setText("Отправлено: " + snap.sent + " · Ошибок: " + snap.failed
                     + " · Пропущено: " + snap.skipped + cur);
             float frac = snap.total > 0 ? Math.min(1f, Math.max(0f, snap.processed / (float) snap.total)) : 0f;
             progressBar.setProgressFraction(frac, true);
+            updateTheme();
         }
 
         void updateTheme() {
             ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+            int cardBg = Theme.getColor(Theme.key_windowBackgroundWhite);
+            if (cardBg == 0) cardBg = pal.cardSurface;
+            int rim = ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x14 : 0x0C);
+            card.setBackground(ColgramUiKit.makeRoundedBg(cardBg, 16f, rim, 0.75f));
+            iconBadge.setBackground(ColgramMenuChrome.createTelegramSquircleDrawable(lastAccent, 10f));
             titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
             detailView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
-            progressBar.setAccentColor(pal.accentPrimary, ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x1A : 0x12));
+            int pillBg = ColgramUiKit.withAlpha(lastAccent, pal.dark ? 0x2A : 0x16);
+            int pillText = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
+                    lastAccent, cardBg, 0xFF93C5FD, 0xFF1D4ED8, 4.5);
+            statusPill.setBackground(ColgramUiKit.makeRoundedBg(pillBg, 999f, 0, 0f));
+            statusPill.setTextColor(pillText);
+            progressBar.setAccentColor(lastAccent, ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x1A : 0x12));
         }
     }
 
@@ -2455,7 +2502,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 case ROW_DETAIL: {
                     TextDetailSettingsCell td = (TextDetailSettingsCell) holder.itemView;
                     ColgramMenuChrome.applyDetailIcon(td, row.title, row.value == null ? "" : row.value,
-                            row.iconRes, row.iconColor, divider);
+                            row.iconRes, row.iconColor, divider, row.actionId != ACT_NONE);
                     break;
                 }
                 case ROW_INFO:

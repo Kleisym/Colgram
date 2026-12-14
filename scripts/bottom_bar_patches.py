@@ -1170,8 +1170,10 @@ def _patch_dialogs_activity(repo_path: str, eol_patch_fn=None) -> None:
 
 
 def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:
-    """Apply modular dynamic bottom-bar patches cleanly and 2-pass idempotently."""
+    """Apply modular dynamic bottom-bar & CG36 chat-load patches cleanly and 2-pass idempotently."""
     _patch_glass_tab_view(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_main_tabs_activity(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_main_tabs_layout(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_dialogs_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    from cg36_chatload_patches import apply as apply_cg36_chatload_patches
+    apply_cg36_chatload_patches(repo_path, eol_patch_fn=eol_patch_fn)

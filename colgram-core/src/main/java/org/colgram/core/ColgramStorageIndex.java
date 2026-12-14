@@ -90,11 +90,63 @@ public final class ColgramStorageIndex {
         }
     }
 
+    public static final int MAX_INDEX_ENTRIES = 20_000;
     private static final Object IO_LOCK = new Object();
     private static final ConcurrentHashMap<String, Entry> entriesByPath = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Entry> entriesByFileName = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> canonicalPathBySha256 = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Set<String>> refsBySha256 = new ConcurrentHashMap<>();
+
+    private static void enforceIndexMemoryCap() {
+        if (entriesByPath.size() <= MAX_INDEX_ENTRIES) return;
+        int excess = entriesByPath.size() - MAX_INDEX_ENTRIES;
+        int removed = 0;
+        // Evict STATE_SKIPPED_OPTIMAL entries first so compressed/dedup/dehydrated records stay intact.
+        for (java.util.Map.Entry<String, Entry> e : entriesByPath.entrySet()) {
+            if (removed >= excess) break;
+            Entry val = e.getValue();
+            if (val != null && val.state == STATE_SKIPPED_OPTIMAL) {
+                if (entriesByPath.remove(e.getKey(), val)) {
+                    cleanupSecondaryRefs(e.getKey(), val);
+                    removed++;
+                }
+            }
+        }
+        if (entriesByPath.size() > MAX_INDEX_ENTRIES) {
+            int rem = entriesByPath.size() - MAX_INDEX_ENTRIES;
+            java.util.Iterator<java.util.Map.Entry<String, Entry>> it = entriesByPath.entrySet().iterator();
+            while (rem > 0 && it.hasNext()) {
+                java.util.Map.Entry<String, Entry> e = it.next();
+                Entry val = e.getValue();
+                it.remove();
+                cleanupSecondaryRefs(e.getKey(), val);
+                rem--;
+            }
+        }
+    }
+
+    private static void cleanupSecondaryRefs(String normPath, Entry val) {
+        if (normPath != null) {
+            String name = fileNameOf(normPath);
+            if (!name.isEmpty()) {
+                entriesByFileName.remove(name, val);
+            }
+        }
+        if (val != null && val.sha256 != null && !val.sha256.isEmpty()) {
+            Set<String> refs = refsBySha256.get(val.sha256);
+            if (refs != null) {
+                refs.remove(normPath);
+                if (refs.isEmpty()) {
+                    refsBySha256.remove(val.sha256, refs);
+                    canonicalPathBySha256.remove(val.sha256);
+                }
+            }
+        }
+    }
+
+    public static int getIndexEntryCountForTest() {
+        return entriesByPath.size();
+    }
 
     private static volatile File indexFile;
     private static volatile boolean loaded = false;
@@ -242,6 +294,7 @@ public final class ColgramStorageIndex {
             refsBySha256.computeIfAbsent(sha256, k -> Collections.newSetFromMap(new ConcurrentHashMap<>()))
                     .add(norm);
         }
+        enforceIndexMemoryCap();
         dirty = true;
     }
 
@@ -266,6 +319,10 @@ public final class ColgramStorageIndex {
             Set<String> refs = refsBySha256.get(prev.sha256);
             if (refs != null) {
                 refs.remove(norm);
+                if (refs.isEmpty()) {
+                    refsBySha256.remove(prev.sha256, refs);
+                    canonicalPathBySha256.remove(prev.sha256);
+                }
             }
         }
         recordEntry(norm, resolvedOrig, 0L, 0L, resolvedSha, STATE_DEHYDRATED,

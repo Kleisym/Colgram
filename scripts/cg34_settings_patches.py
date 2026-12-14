@@ -128,7 +128,10 @@ def _patch_settings_activity(repo_path: str, eol_patch_fn=None) -> bool:
 
 
 def apply_cg34_settings_patches(repo_path: str, eol_patch_fn=None) -> bool:
-    return _patch_settings_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    changed = _patch_settings_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    from cg36_warp_ui_patches import apply as apply_cg36_warp_ui_patches
+    changed |= apply_cg36_warp_ui_patches(repo_path, eol_patch_fn=eol_patch_fn)
+    return changed
 
 
 apply = apply_cg34_settings_patches

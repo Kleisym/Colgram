@@ -555,6 +555,10 @@ def apply_cg35_ui_theme_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_theme_colors(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_theme(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_chat_activity_clear_deleted(repo_path, eol_patch_fn=eol_patch_fn)
+    from cg36_tg_menus_patches import apply as apply_cg36_tg_menus_patches
+    changed |= apply_cg36_tg_menus_patches(repo_path, eol_patch_fn=eol_patch_fn)
+    from cg36_free_premium_stickers_patches import apply as apply_cg36_free_premium_stickers_patches
+    changed |= apply_cg36_free_premium_stickers_patches(repo_path, eol_patch_fn=eol_patch_fn)
     return changed
 
 

@@ -11,11 +11,13 @@ import org.colgram.core.ColgramAutoReplyPolicy;
 import org.colgram.core.ColgramBotChatIdPolicy;
 import org.colgram.core.ColgramColemailerEngine;
 import org.colgram.core.ColgramConfig;
+import org.colgram.core.ColgramCrashGuard;
 import org.colgram.core.ColgramFileSafetyPolicy;
 import org.colgram.core.ColgramGhostMode;
 import org.colgram.core.ColgramHookHandler;
 import org.colgram.core.ColgramHttp;
 import org.colgram.core.ColgramLocalReadStore;
+import org.colgram.core.ColgramPowerGuard;
 import org.colgram.core.ColgramPremiumConfig;
 import org.colgram.core.ColgramSessionHygiene;
 import org.colgram.core.ColgramShieldConfig;
@@ -33,6 +35,7 @@ import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.LaunchActivity;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -46,9 +49,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -66,23 +69,51 @@ public final class ColgramNativeColemailerBridge {
     private static final long[] lastFolderSyncMsByAccount = new long[5];
     private static final long TOO_LONG_RECONCILE_DEBOUNCE_MS = 30_000L;
     private static final long PENDING_CLIENT_SEND_TTL_MS = 60_000L;
+    private static final long PENDING_AUTO_DELETE_TTL_MS = 10 * 60_000L;
+    private static final int MAX_BOUNDED_AUX_ENTRIES = 256;
+    private static final int MAX_PENDING_REPLY_ENTRIES = 32;
+    private static final int MAX_MENTION_BATCH_PER_DIALOG = 128;
+    private static final long ZERO_DISPATCH_SPIN_GUARD_MS = 2_000L;
+    private static final long THERMAL_TICK_FLOOR_MS = 10_000L;
 
     private static final Runnable scheduledTickRunnable = ColgramNativeColemailerBridge::runDueBroadcastsOnUi;
 
-    private static final ScheduledExecutorService broadcastExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "colgram-broadcaster");
-        t.setDaemon(true);
-        return t;
-    });
-    private static final ScheduledExecutorService mentionClearExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "colgram-mention-clear");
-        t.setDaemon(true);
-        return t;
-    });
+    private static ScheduledThreadPoolExecutor createIdleExpiringScheduler(String threadName) {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(() -> {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
+                r.run();
+            }, threadName);
+            t.setDaemon(true);
+            return t;
+        });
+        exec.setKeepAliveTime(30, TimeUnit.SECONDS);
+        exec.allowCoreThreadTimeOut(true);
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
+    private static final ScheduledExecutorService broadcastExecutor =
+            createIdleExpiringScheduler("colgram-broadcaster");
+    private static final ScheduledExecutorService mentionClearExecutor =
+            createIdleExpiringScheduler("colgram-mention-clear");
     private static final AtomicLong broadcastEpoch = new AtomicLong(1L);
     private static final AtomicInteger queuedBroadcastCount = new AtomicInteger(0);
     private static final Set<String> inFlightBroadcastKeys = ConcurrentHashMap.newKeySet();
-    private static final ConcurrentHashMap<String, Integer> pendingAutoDeleteSecByDialog = new ConcurrentHashMap<>();
+
+    private static final class PendingAutoDelete {
+        final int delaySec;
+        final long createdAtMs;
+
+        PendingAutoDelete(int delaySec, long createdAtMs) {
+            this.delaySec = delaySec;
+            this.createdAtMs = createdAtMs;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, PendingAutoDelete> pendingAutoDeleteSecByDialog = new ConcurrentHashMap<>();
     private static volatile long nextBroadcastReadyAtMs = 0L;
 
     private static final class PendingClientSend {
@@ -227,9 +258,78 @@ public final class ColgramNativeColemailerBridge {
         }
     };
 
-    private static final Map<String, MessageObject> pendingReplyByDialog = new ConcurrentHashMap<>();
-    private static final Set<String> activeGatekeeperDialogs = ConcurrentHashMap.newKeySet();
+    private static final Map<String, WeakReference<MessageObject>> pendingReplyByDialog =
+            new LinkedHashMap<String, WeakReference<MessageObject>>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, WeakReference<MessageObject>> eldest) {
+                    return size() > MAX_PENDING_REPLY_ENTRIES;
+                }
+            };
+    private static final Map<String, Boolean> activeGatekeeperDialogs =
+            new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_BOUNDED_AUX_ENTRIES;
+                }
+            };
     private static volatile List<List<ColgramColemailerEngine.ButtonSpec>> draftButtons = Collections.emptyList();
+
+    private static void putPendingClientSendBounded(String key, PendingClientSend value, long nowMs) {
+        if (lastDispatchedCampaignByDialog.size() >= MAX_BOUNDED_AUX_ENTRIES) {
+            lastDispatchedCampaignByDialog.entrySet().removeIf(
+                    e -> e.getValue() == null || (nowMs - e.getValue().dispatchedAtMs) > PENDING_CLIENT_SEND_TTL_MS);
+            if (lastDispatchedCampaignByDialog.size() >= MAX_BOUNDED_AUX_ENTRIES) {
+                java.util.Iterator<String> it = lastDispatchedCampaignByDialog.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+        }
+        lastDispatchedCampaignByDialog.put(key, value);
+    }
+
+    private static void putPendingAutoDeleteBounded(String key, int delaySec, long nowMs) {
+        if (pendingAutoDeleteSecByDialog.size() >= MAX_BOUNDED_AUX_ENTRIES) {
+            pendingAutoDeleteSecByDialog.entrySet().removeIf(
+                    e -> e.getValue() == null || (nowMs - e.getValue().createdAtMs) > PENDING_AUTO_DELETE_TTL_MS);
+            if (pendingAutoDeleteSecByDialog.size() >= MAX_BOUNDED_AUX_ENTRIES) {
+                java.util.Iterator<String> it = pendingAutoDeleteSecByDialog.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+        }
+        pendingAutoDeleteSecByDialog.put(key, new PendingAutoDelete(delaySec, nowMs));
+    }
+
+    private static void putTooLongReconcileBounded(String key, long nowMs) {
+        if (lastTooLongReconcileMs.size() >= MAX_BOUNDED_AUX_ENTRIES) {
+            lastTooLongReconcileMs.entrySet().removeIf(
+                    e -> e.getValue() == null || (nowMs - e.getValue()) > TOO_LONG_RECONCILE_DEBOUNCE_MS * 4L);
+            if (lastTooLongReconcileMs.size() >= MAX_BOUNDED_AUX_ENTRIES) {
+                java.util.Iterator<String> it = lastTooLongReconcileMs.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+        }
+        lastTooLongReconcileMs.put(key, nowMs);
+    }
+
+    private static boolean isActiveGatekeeperDialog(String key) {
+        synchronized (activeGatekeeperDialogs) {
+            return activeGatekeeperDialogs.containsKey(key);
+        }
+    }
+
+    private static void markActiveGatekeeperDialog(String key) {
+        synchronized (activeGatekeeperDialogs) {
+            activeGatekeeperDialogs.put(key, Boolean.TRUE);
+        }
+    }
 
     private ColgramNativeColemailerBridge() {}
 
@@ -339,7 +439,28 @@ public final class ColgramNativeColemailerBridge {
         });
     }
 
+    private static int buildActivatedAccountMask(ColgramColemailerEngine engine) {
+        int mask = 0;
+        for (int acc = 0; acc < UserConfig.MAX_ACCOUNT_COUNT && acc < 5; acc++) {
+            try {
+                UserConfig uc = UserConfig.getInstance(acc);
+                if (uc != null && uc.isClientActivated()) {
+                    mask |= (1 << acc);
+                    long selfId = uc.getClientUserId();
+                    if (selfId > 0L) {
+                        engine.setSelfUserId(acc, selfId);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return mask;
+    }
+
     public static void rescheduleScheduler() {
+        rescheduleScheduler(false);
+    }
+
+    private static void rescheduleScheduler(boolean zeroDispatchGuard) {
         AndroidUtilities.cancelRunOnUIThread(scheduledTickRunnable);
         if (!ColgramConfig.isBroadcasterEnabled()) {
             return;
@@ -348,12 +469,25 @@ public final class ColgramNativeColemailerBridge {
         if (!engine.hasActiveCampaigns()) {
             return;
         }
+        int activeMask = buildActivatedAccountMask(engine);
+        if (activeMask == 0) {
+            return;
+        }
         long nowMs = System.currentTimeMillis();
-        long delayMs = engine.getNextDueCampaignDelayMs(-1, nowMs);
+        long delayMs = engine.getNextDueCampaignDelayMs(-1, nowMs, activeMask);
         if (delayMs < 0L) {
             return;
         }
-        AndroidUtilities.runOnUIThread(scheduledTickRunnable, Math.max(0L, delayMs));
+        long safeDelay = Math.max(0L, delayMs);
+        if (zeroDispatchGuard && safeDelay < ZERO_DISPATCH_SPIN_GUARD_MS) {
+            safeDelay = ZERO_DISPATCH_SPIN_GUARD_MS;
+        }
+        try {
+            if (ColgramPowerGuard.isThermalThrottled(ApplicationLoader.applicationContext)) {
+                safeDelay = Math.max(safeDelay, THERMAL_TICK_FLOOR_MS);
+            }
+        } catch (Throwable ignored) {}
+        AndroidUtilities.runOnUIThread(scheduledTickRunnable, safeDelay);
     }
 
     public static void onFloodWait(int account, long dialogId, String errorText) {
@@ -372,10 +506,12 @@ public final class ColgramNativeColemailerBridge {
     public static void rememberPendingReply(int account, long dialogId, MessageObject replyToMsg) {
         if (dialogId == 0L) return;
         String key = accountKey(account, dialogId);
-        if (replyToMsg == null) {
-            pendingReplyByDialog.remove(key);
-        } else {
-            pendingReplyByDialog.put(key, replyToMsg);
+        synchronized (pendingReplyByDialog) {
+            if (replyToMsg == null) {
+                pendingReplyByDialog.remove(key);
+            } else {
+                pendingReplyByDialog.put(key, new WeakReference<>(replyToMsg));
+            }
         }
     }
 
@@ -664,6 +800,7 @@ public final class ColgramNativeColemailerBridge {
     }
 
     private static void runDueBroadcastsOnUi() {
+        boolean dispatchedAny = false;
         try {
             if (!ColgramConfig.isBroadcasterEnabled()) {
                 return;
@@ -688,21 +825,30 @@ public final class ColgramNativeColemailerBridge {
                 final int targetAccount = acc;
                 for (int i = 0; i < due.size(); i++) {
                     final ColgramColemailerEngine.BroadcastDueEvent ev = due.get(i);
-                    if (isBlockedTargetDialog(targetAccount, ev.chatId)) continue;
+                    if (isBlockedTargetDialog(targetAccount, ev.chatId)) {
+                        engine.recordDeliveryFailureBackoff(targetAccount, ev.chatId, 300L, nowMs);
+                        continue;
+                    }
                     if (engine.isFloodBackedOff(targetAccount, ev.chatId, nowMs)) continue;
                     ColgramColemailerEngine.BroadcastCampaign contentCamp =
                             engine.resolveRotatedCampaign(ev.campaign, ev.chatId);
                     if (contentCamp == null || !contentCamp.enabled
                             || (TextUtils.isEmpty(contentCamp.text) && TextUtils.isEmpty(contentCamp.mediaPath))) {
+                        engine.recordDeliveryFailureBackoff(targetAccount, ev.chatId, 60L, nowMs);
                         continue;
                     }
-                    enqueueBroadcastDispatch(targetAccount, ev.campaign, contentCamp, ev.chatId, false);
+                    if (enqueueBroadcastDispatch(targetAccount, ev.campaign, contentCamp, ev.chatId, false)) {
+                        dispatchedAny = true;
+                    } else {
+                        engine.recordDeliveryFailureBackoff(targetAccount, ev.chatId, 30L, nowMs);
+                    }
                 }
             }
         } catch (Throwable tr) {
             FileLog.e(tr);
+            ColgramCrashGuard.recordNonFatal("colemailer_tick", tr);
         } finally {
-            rescheduleScheduler();
+            rescheduleScheduler(!dispatchedAny);
         }
     }
 
@@ -1254,8 +1400,7 @@ public final class ColgramNativeColemailerBridge {
             json.append('}');
             ColgramHttp.Response resp = ColgramHttp.post(apiUrl, json.toString(), null);
             if (resp != null && resp.code >= 200 && resp.code < 300) {
-                engine.markBroadcastSent(baseCampaign, dialogId, System.currentTimeMillis() / 1000L);
-                engine.recordCampaignDispatchOutcome(baseCampaign.name, true, null);
+                engine.markBroadcastSentAndRecordSuccess(baseCampaign, dialogId, System.currentTimeMillis() / 1000L);
                 engine.recordDelivery(baseCampaign.name, dialogId, chatTitle, ColgramColemailerEngine.DELIVERY_SENT, "Bot API");
                 engine.recordPingRpc(dialogId, "broadcast_bot_api", true, baseCampaign.name);
                 return 1;
@@ -1271,6 +1416,7 @@ public final class ColgramNativeColemailerBridge {
                 return -1;
             }
             if (resp != null && (resp.code == 401 || resp.code == 404)) {
+                engine.recordDeliveryFailureBackoff(account, dialogId, 300L, System.currentTimeMillis());
                 engine.recordCampaignDispatchOutcome(baseCampaign.name, false, "BOT_TOKEN_INVALID_" + resp.code);
                 engine.recordDelivery(baseCampaign.name, dialogId, chatTitle, ColgramColemailerEngine.DELIVERY_FAILED, "HTTP " + resp.code);
                 engine.recordPingRpc(dialogId, "broadcast_bot_api_unauth", false, "HTTP " + resp.code);
@@ -1365,12 +1511,14 @@ public final class ColgramNativeColemailerBridge {
 
             Long prevTsObj = baseCampaign.chatLastSentAt.get(dialogId);
             long prevTs = prevTsObj == null ? 0L : prevTsObj;
-            lastDispatchedCampaignByDialog.put(
+            long nowMs = System.currentTimeMillis();
+            putPendingClientSendBounded(
                     accountKey(account, dialogId),
-                    new PendingClientSend(baseCampaign.name, chatTitle, prevTs, System.currentTimeMillis()));
+                    new PendingClientSend(baseCampaign.name, chatTitle, prevTs, nowMs),
+                    nowMs);
             int autoDelSec = contentCampaign.autoDeleteSec > 0 ? contentCampaign.autoDeleteSec : baseCampaign.autoDeleteSec;
             if (autoDelSec > 0) {
-                pendingAutoDeleteSecByDialog.put(accountKey(account, dialogId), autoDelSec);
+                putPendingAutoDeleteBounded(accountKey(account, dialogId), autoDelSec, nowMs);
             }
 
             String mediaPath = contentCampaign.mediaPath;
@@ -1406,14 +1554,15 @@ public final class ColgramNativeColemailerBridge {
                 );
                 SendMessagesHelper.getInstance(account).sendMessage(params);
             }
-            engine.markBroadcastSent(baseCampaign, dialogId, System.currentTimeMillis() / 1000L);
-            engine.recordCampaignDispatchOutcome(baseCampaign.name, true, null);
+            engine.markBroadcastSentAndRecordSuccess(baseCampaign, dialogId, System.currentTimeMillis() / 1000L);
             engine.recordDelivery(baseCampaign.name, dialogId, chatTitle, ColgramColemailerEngine.DELIVERY_SENT,
                     !TextUtils.isEmpty(mediaPath) ? "медиа + текст" : "MTProto");
             engine.recordPingRpc(dialogId, "broadcast_client", true, baseCampaign.name);
             return true;
         } catch (Throwable t) {
             FileLog.e(t);
+            ColgramCrashGuard.recordNonFatal("colemailer_send", t);
+            engine.recordDeliveryFailureBackoff(account, dialogId, 60L, System.currentTimeMillis());
             engine.recordCampaignDispatchOutcome(baseCampaign.name, false, t.getMessage());
             engine.recordDelivery(baseCampaign.name, dialogId, chatTitle, ColgramColemailerEngine.DELIVERY_FAILED,
                     t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
@@ -1425,31 +1574,41 @@ public final class ColgramNativeColemailerBridge {
     /** Hooked from SendMessagesHelper.performSendMessageRequest on server error (FLOOD_WAIT / SLOWMODE / FORBIDDEN). */
     public static void onSendMessageError(int account, long dialogId, String errorText) {
         if (TextUtils.isEmpty(errorText) || dialogId == 0L) return;
-        String upper = errorText.toUpperCase(Locale.ROOT);
-        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
-        String key = accountKey(account, dialogId);
-        PendingClientSend pending = lastDispatchedCampaignByDialog.remove(key);
-        long nowMs = System.currentTimeMillis();
-        boolean isFreshCampaignSend = pending != null && (nowMs - pending.dispatchedAtMs) <= PENDING_CLIENT_SEND_TTL_MS;
-        if (upper.contains("FLOOD_WAIT") || upper.contains("SLOWMODE_WAIT")) {
-            long waitSec = ColgramColemailerEngine.parseFloodWaitSeconds(errorText);
-            if (waitSec <= 0L) waitSec = 60L;
-            engine.recordFloodWait(account, dialogId, waitSec, nowMs);
-            if (isFreshCampaignSend) {
-                engine.rollbackClientSendAndRecordFailure(pending.campaignName, dialogId, pending.prevLastSentSec, errorText);
-                engine.recordDelivery(pending.campaignName, dialogId, pending.chatTitle,
-                        ColgramColemailerEngine.DELIVERY_FLOOD_WAIT, errorText + " (" + waitSec + "с)");
-            }
-            engine.recordPingRpc(dialogId, "send_wait", false, errorText);
-            AndroidUtilities.runOnUIThread(ColgramNativeColemailerBridge::rescheduleScheduler);
-        } else if (upper.contains("CHAT_WRITE_FORBIDDEN") || (upper.contains("CHAT_SEND_") && upper.contains("_FORBIDDEN"))) {
-            engine.recordFloodWait(account, dialogId, 86400L, nowMs);
-            if (isFreshCampaignSend) {
+        try {
+            String upper = errorText.toUpperCase(Locale.ROOT);
+            ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+            String key = accountKey(account, dialogId);
+            PendingClientSend pending = lastDispatchedCampaignByDialog.remove(key);
+            long nowMs = System.currentTimeMillis();
+            boolean isFreshCampaignSend = pending != null && (nowMs - pending.dispatchedAtMs) <= PENDING_CLIENT_SEND_TTL_MS;
+            if (upper.contains("FLOOD_WAIT") || upper.contains("SLOWMODE_WAIT")) {
+                long waitSec = ColgramColemailerEngine.parseFloodWaitSeconds(errorText);
+                if (waitSec <= 0L) waitSec = 60L;
+                engine.recordFloodWait(account, dialogId, waitSec, nowMs);
+                if (isFreshCampaignSend) {
+                    engine.rollbackClientSendAndRecordFailure(pending.campaignName, dialogId, pending.prevLastSentSec, errorText);
+                    engine.recordDelivery(pending.campaignName, dialogId, pending.chatTitle,
+                            ColgramColemailerEngine.DELIVERY_FLOOD_WAIT, errorText + " (" + waitSec + "с)");
+                }
+                engine.recordPingRpc(dialogId, "send_wait", false, errorText);
+                AndroidUtilities.runOnUIThread(ColgramNativeColemailerBridge::rescheduleScheduler);
+            } else if (upper.contains("CHAT_WRITE_FORBIDDEN") || (upper.contains("CHAT_SEND_") && upper.contains("_FORBIDDEN"))) {
+                engine.recordFloodWait(account, dialogId, 86400L, nowMs);
+                if (isFreshCampaignSend) {
+                    engine.rollbackClientSendAndRecordFailure(pending.campaignName, dialogId, pending.prevLastSentSec, errorText);
+                    engine.recordDelivery(pending.campaignName, dialogId, pending.chatTitle,
+                            ColgramColemailerEngine.DELIVERY_FAILED, errorText);
+                }
+                engine.recordPingRpc(dialogId, "send_forbidden", false, errorText);
+            } else if (isFreshCampaignSend) {
+                engine.recordDeliveryFailureBackoff(account, dialogId, 60L, nowMs);
                 engine.rollbackClientSendAndRecordFailure(pending.campaignName, dialogId, pending.prevLastSentSec, errorText);
                 engine.recordDelivery(pending.campaignName, dialogId, pending.chatTitle,
                         ColgramColemailerEngine.DELIVERY_FAILED, errorText);
+                engine.recordPingRpc(dialogId, "send_error", false, errorText);
             }
-            engine.recordPingRpc(dialogId, "send_forbidden", false, errorText);
+        } catch (Throwable tr) {
+            ColgramCrashGuard.recordNonFatal("colemailer_send_err", tr);
         }
     }
 
@@ -2120,8 +2279,8 @@ public final class ColgramNativeColemailerBridge {
         try {
             long dialogId = MessageObject.getDialogId(msg);
             if (dialogId != 0L && msg.id > 0) {
-                Integer autoDel = pendingAutoDeleteSecByDialog.remove(accountKey(account, dialogId));
-                if (autoDel != null && autoDel > 0) {
+                PendingAutoDelete autoDel = pendingAutoDeleteSecByDialog.remove(accountKey(account, dialogId));
+                if (autoDel != null && autoDel.delaySec > 0) {
                     final int mid = msg.id;
                     final long did = dialogId;
                     mentionClearExecutor.schedule(() -> AndroidUtilities.runOnUIThread(() -> {
@@ -2133,7 +2292,7 @@ public final class ColgramNativeColemailerBridge {
                                 mc.deleteMessages(ids, null, null, did, 0, true, 0);
                             }
                         } catch (Throwable ignored) {}
-                    }), autoDel, TimeUnit.SECONDS);
+                    }), autoDel.delaySec, TimeUnit.SECONDS);
                 }
             }
             if (dialogId > 0L) {
@@ -2171,7 +2330,11 @@ public final class ColgramNativeColemailerBridge {
         String cmd = parts[0].toLowerCase(Locale.ROOT);
         account = safeAcc;
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
-        MessageObject replyObj = pendingReplyByDialog.remove(accountKey(account, dialogId));
+        MessageObject replyObj = null;
+        synchronized (pendingReplyByDialog) {
+            WeakReference<MessageObject> ref = pendingReplyByDialog.remove(accountKey(account, dialogId));
+            if (ref != null) replyObj = ref.get();
+        }
 
         switch (cmd) {
             case ".инструкция":
@@ -2803,6 +2966,9 @@ public final class ColgramNativeColemailerBridge {
         final String key = account + ":" + dialogId;
         boolean shouldSchedule;
         synchronized (mentionBatchLock) {
+            if (pendingMentionClearIds.size() >= MAX_BOUNDED_AUX_ENTRIES && !pendingMentionClearIds.containsKey(key)) {
+                return;
+            }
             List<Integer> list = pendingMentionClearIds.get(key);
             if (list == null) {
                 list = new ArrayList<>();
@@ -2811,7 +2977,7 @@ public final class ColgramNativeColemailerBridge {
             } else {
                 shouldSchedule = list.isEmpty();
             }
-            if (!list.contains(msgId)) {
+            if (list.size() < MAX_MENTION_BATCH_PER_DIALOG && !list.contains(msgId)) {
                 list.add(msgId);
             }
         }
@@ -2840,7 +3006,7 @@ public final class ColgramNativeColemailerBridge {
         String k = account + ":" + channelId;
         Long prev = lastTooLongReconcileMs.get(k);
         if (prev != null && (now - prev) < TOO_LONG_RECONCILE_DEBOUNCE_MS) return;
-        lastTooLongReconcileMs.put(k, now);
+        putTooLongReconcileBounded(k, now);
         AndroidUtilities.runOnUIThread(() -> {
             if (ColgramHookHandler.shouldPreventReadReceipt(-channelId)) return;
             MessagesController mc = MessagesController.getInstance(account);
@@ -3109,6 +3275,14 @@ public final class ColgramNativeColemailerBridge {
     }
 
     public static void onIncomingMessage(int account, TLRPC.Message msg) {
+        try {
+            onIncomingMessageGuarded(account, msg);
+        } catch (Throwable tr) {
+            ColgramCrashGuard.recordNonFatal("colemailer_incoming", tr);
+        }
+    }
+
+    private static void onIncomingMessageGuarded(int account, TLRPC.Message msg) {
         if (msg == null || msg.id <= 0 || msg instanceof TLRPC.TL_messageEmpty || msg.action != null) return;
         TLRPC.User selfUser = UserConfig.getInstance(account).getCurrentUser();
         if (selfUser != null && selfUser.bot) return;
@@ -3155,7 +3329,7 @@ public final class ColgramNativeColemailerBridge {
         // Safe Gatekeeper Auto-Sub when active in a group/bot dialog
         if (ColgramConfig.isAutoSubEnabled() && !TextUtils.isEmpty(msg.message)
                 && msg.reply_markup instanceof TLRPC.TL_replyInlineMarkup
-                && (msg.mentioned || dialogId > 0 || activeGatekeeperDialogs.contains(accountKey(account, dialogId)))
+                && (msg.mentioned || dialogId > 0 || isActiveGatekeeperDialog(accountKey(account, dialogId)))
                 && ColgramColemailerEngine.isGatekeeperText(msg.message)) {
             handleGatekeeperMessage(account, dialogId, msg);
         }
@@ -3699,7 +3873,7 @@ public final class ColgramNativeColemailerBridge {
                     req.data = cbData;
                 }
                 ConnectionsManager.getInstance(account).sendRequest(req, null);
-                activeGatekeeperDialogs.add(accountKey(account, dialogId));
+                markActiveGatekeeperDialog(accountKey(account, dialogId));
             }, joined > 0 ? 1500L : 400L);
         }
     }

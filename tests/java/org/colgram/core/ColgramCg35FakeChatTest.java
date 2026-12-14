@@ -338,6 +338,124 @@ public final class ColgramCg35FakeChatTest {
         checkEq(4, ColgramFakeChatStore.clampVoipSignalBars(9), "signal bars max clamp 4");
     }
 
+    private static void testStickerAndGifPersistenceAndSerialization() {
+        // 1. MIME normalization for static WebP, animated TGS, video WEBM stickers & MP4/GIF animations
+        checkEq("image/webp",
+                ColgramFakeChatStore.normalizeStickerOrGifMime(ColgramFakeChatStore.MEDIA_STICKER, "", "/tmp/s1.webp"),
+                "webp sticker mime fallback");
+        checkEq("application/x-tgsticker",
+                ColgramFakeChatStore.normalizeStickerOrGifMime(ColgramFakeChatStore.MEDIA_STICKER, "", "/tmp/s2.tgs"),
+                "tgs sticker mime fallback");
+        checkEq("video/webm",
+                ColgramFakeChatStore.normalizeStickerOrGifMime(ColgramFakeChatStore.MEDIA_STICKER, "video/webm", ""),
+                "webm video sticker mime");
+        checkEq("video/mp4",
+                ColgramFakeChatStore.normalizeStickerOrGifMime(ColgramFakeChatStore.MEDIA_GIF, "", "/tmp/g1.mp4"),
+                "mp4 gif mime fallback");
+        checkEq("image/gif",
+                ColgramFakeChatStore.normalizeStickerOrGifMime(ColgramFakeChatStore.MEDIA_GIF, "", "/tmp/g2.gif"),
+                "image/gif mime fallback");
+
+        // 2. GIF dimension clamp preserves aspect ratio and respects Telegram <= 1280 contract
+        int[] clamped = ColgramFakeChatStore.clampGifDimensions(1920, 1080, 1280);
+        checkEq(1280, clamped[0], "clamped GIF width 1280");
+        checkEq(720, clamped[1], "clamped GIF height 720");
+        int[] defDims = ColgramFakeChatStore.clampGifDimensions(0, -10, 1280);
+        checkEq(320, defDims[0], "default GIF width 320");
+        checkEq(320, defDims[1], "default GIF height 320");
+
+        // 3. Sticker FakeMessage applyDocumentMetadata + copy + serviceMeta hydration + JSON round-trip
+        byte[] refBytes = new byte[]{0x01, 0x2A, (byte) 0xFF, 0x10, 0x7E};
+        ColgramFakeChatStore.FakeMessage sticker = new ColgramFakeChatStore.FakeMessage();
+        sticker.id = 101L;
+        sticker.isOut = true;
+        sticker.dateSec = 1_710_000_100;
+        sticker.tlDocBlob = new byte[]{0x11, 0x22, 0x33, 0x44};
+        sticker.applyDocumentMetadata(
+                ColgramFakeChatStore.MEDIA_STICKER,
+                543210987654321L,
+                -987654321012345L,
+                refBytes,
+                2,
+                "application/x-tgsticker",
+                512, 512, 0, 18432,
+                "\uD83D\uDD25",
+                "/data/fake/t_1/sticker_1.tgs");
+
+        check(sticker.isStickerOrGif(), "sticker isStickerOrGif");
+        check(sticker.hasDocumentMetadata(), "sticker hasDocumentMetadata");
+        checkEq("\uD83D\uDD25 Стикер", ColgramFakeChatStore.formatMessagePreview(sticker), "sticker alt preview");
+        check(Arrays.equals(refBytes, sticker.getFileReferenceBytes()), "sticker file_reference round-trip");
+
+        ColgramFakeChatStore.FakeMessage stickerCopy = sticker.copy();
+        checkEq(sticker.documentId, stickerCopy.documentId, "copy preserves documentId");
+        checkEq(sticker.accessHash, stickerCopy.accessHash, "copy preserves accessHash");
+        checkEq(sticker.fileReferenceB64, stickerCopy.fileReferenceB64, "copy preserves fileReferenceB64");
+        checkEq(sticker.dcId, stickerCopy.dcId, "copy preserves dcId");
+        checkEq(sticker.mimeType, stickerCopy.mimeType, "copy preserves mimeType");
+        checkEq(sticker.stickerAlt, stickerCopy.stickerAlt, "copy preserves stickerAlt");
+        checkEq("/data/fake/t_1/sticker_1.tgs", stickerCopy.getLocalMediaPath(), "copy preserves localMediaPath");
+
+        // Hydrate from serviceMetaJson alone (simulates SQLite readMessageRow on reopen)
+        ColgramFakeChatStore.FakeMessage reopened = new ColgramFakeChatStore.FakeMessage();
+        reopened.mediaType = ColgramFakeChatStore.MEDIA_STICKER;
+        reopened.serviceMetaJson = sticker.serviceMetaJson;
+        reopened.hydrateDocumentMetaFromServiceMeta();
+        checkEq(543210987654321L, reopened.documentId, "hydrated documentId from serviceMeta");
+        checkEq(-987654321012345L, reopened.accessHash, "hydrated accessHash from serviceMeta");
+        checkEq(2, reopened.dcId, "hydrated dcId from serviceMeta");
+        checkEq("application/x-tgsticker", reopened.mimeType, "hydrated mimeType from serviceMeta");
+        checkEq("\uD83D\uDD25", reopened.stickerAlt, "hydrated stickerAlt from serviceMeta");
+        check(Arrays.equals(refBytes, reopened.getFileReferenceBytes()), "hydrated fileReference bytes");
+
+        // 4. GIF FakeMessage + full JSON export/import round-trip (both Sticker and GIF)
+        ColgramFakeChatStore.FakeMessage gif = new ColgramFakeChatStore.FakeMessage();
+        gif.id = 102L;
+        gif.isOut = false;
+        gif.dateSec = 1_710_000_200;
+        gif.applyDocumentMetadata(
+                ColgramFakeChatStore.MEDIA_GIF,
+                777888999L,
+                111222333L,
+                new byte[]{0x05, 0x06, 0x07},
+                4,
+                "video/mp4",
+                1920, 1080, 4, 245000,
+                "",
+                "/data/fake/t_1/gif_2.mp4");
+        checkEq(1280, gif.getMediaWidth(), "GIF width clamped to 1280");
+        checkEq(720, gif.getMediaHeight(), "GIF height clamped to 720");
+        checkEq("GIF", ColgramFakeChatStore.formatMessagePreview(gif), "GIF preview label");
+
+        ColgramFakeChatStore.FakeThread thread = new ColgramFakeChatStore.FakeThread();
+        thread.id = 1L;
+        thread.customName = "StickerGifTest";
+        String exportedJson = ColgramFakeChatStore.exportThreadToJson(thread, Arrays.asList(sticker, gif));
+        ColgramFakeChatStore.ThreadBackupBundle parsed = ColgramFakeChatStore.parseThreadBackupJson(exportedJson);
+        check(parsed != null && parsed.messages.size() == 2, "JSON backup parsed both sticker and GIF");
+
+        ColgramFakeChatStore.FakeMessage parsedSticker = parsed.messages.get(0);
+        checkEq(ColgramFakeChatStore.MEDIA_STICKER, parsedSticker.mediaType, "JSON round-trip sticker mediaType");
+        checkEq(543210987654321L, parsedSticker.documentId, "JSON round-trip sticker documentId");
+        checkEq(-987654321012345L, parsedSticker.accessHash, "JSON round-trip sticker accessHash");
+        checkEq(2, parsedSticker.dcId, "JSON round-trip sticker dcId");
+        checkEq("application/x-tgsticker", parsedSticker.mimeType, "JSON round-trip sticker mimeType");
+        checkEq("\uD83D\uDD25", parsedSticker.stickerAlt, "JSON round-trip stickerAlt");
+        checkEq("/data/fake/t_1/sticker_1.tgs", parsedSticker.getLocalMediaPath(), "JSON round-trip sticker localMediaPath");
+        check(Arrays.equals(refBytes, parsedSticker.getFileReferenceBytes()), "JSON round-trip sticker fileRef");
+        check(Arrays.equals(sticker.tlDocBlob, parsedSticker.tlDocBlob), "JSON round-trip sticker tlDocBlob");
+
+        ColgramFakeChatStore.FakeMessage parsedGif = parsed.messages.get(1);
+        checkEq(ColgramFakeChatStore.MEDIA_GIF, parsedGif.mediaType, "JSON round-trip GIF mediaType");
+        checkEq(777888999L, parsedGif.documentId, "JSON round-trip GIF documentId");
+        checkEq(111222333L, parsedGif.accessHash, "JSON round-trip GIF accessHash");
+        checkEq(4, parsedGif.dcId, "JSON round-trip GIF dcId");
+        checkEq("video/mp4", parsedGif.mimeType, "JSON round-trip GIF mimeType");
+        checkEq(1280, parsedGif.mediaW, "JSON round-trip GIF mediaW");
+        checkEq(720, parsedGif.mediaH, "JSON round-trip GIF mediaH");
+        checkEq("/data/fake/t_1/gif_2.mp4", parsedGif.getLocalMediaPath(), "JSON round-trip GIF localMediaPath");
+    }
+
     public static void main(String[] args) {
         testZeroLevitationComposerOffset();
         testNonGreenSelectionAccentGuard();
@@ -345,6 +463,7 @@ public final class ColgramCg35FakeChatTest {
         testFormattedBulkCopy();
         testLeftSwipeToReplyStateMachine();
         testVoipCallHelpers();
+        testStickerAndGifPersistenceAndSerialization();
         System.out.println("ColgramCg35FakeChatTest: PASS (" + checks + " checks)");
     }
 }

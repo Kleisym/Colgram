@@ -8,6 +8,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaMetadataRetriever;
@@ -42,6 +43,7 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MediaController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLRPC;
@@ -49,6 +51,7 @@ import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.AnimatedEmojiSpan;
+import org.telegram.ui.Components.FlickerLoadingView;
 import org.telegram.ui.Components.LayoutHelper;
 
 import java.io.File;
@@ -136,8 +139,11 @@ public class ColgramEditHistorySheet {
         final boolean hasCurrentText = !TextUtils.isEmpty(currentText);
 
         final int cardBg = pal.cardSurface;
-        final int currentCardBg = dark ? pal.cardElevated : 0xFFF3F8FF;
-        final int cardStroke = pal.borderSubtle;
+        int nativeOutBubble = Theme.getColor(Theme.key_chat_outBubble);
+        final int currentCardBg = dark
+                ? pal.cardElevated
+                : (nativeOutBubble != 0 ? nativeOutBubble : 0xFFEFF8FF);
+        final int cardStroke = ColgramUiKit.withAlpha(pal.textPrimary, dark ? 0x14 : 0x0C);
         final int textPrimary = pal.textPrimary;
         final int textSecondary = pal.textSecondary;
         int accent = Theme.getColor(Theme.key_featuredStickers_addButton);
@@ -172,11 +178,14 @@ public class ColgramEditHistorySheet {
                 LayoutHelper.createFrame(ColgramUiKit.HANDLE_WIDTH_DP, ColgramUiKit.HANDLE_HEIGHT_DP, Gravity.CENTER));
         root.addView(handleZone, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-        // Header row
+        // Header row: Telegram 12.x vibrant gradient icon tile + title + close button
         LinearLayout headerRow = new LinearLayout(act);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(headerRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
+
+        FrameLayout headerIcon = ColgramMenuChrome.createIconBadge(act, R.drawable.msg_edit, ColgramMenuChrome.COLOR_BLUE);
+        headerRow.addView(headerIcon, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
 
         LinearLayout titleCol = new LinearLayout(act);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -229,9 +238,12 @@ public class ColgramEditHistorySheet {
         list.setPadding(0, dp(2), 0, dp(8));
         scroll.addView(list, LayoutHelper.createScroll(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
 
-        android.widget.ProgressBar loadingPb = new android.widget.ProgressBar(act);
-        loadingPb.setIndeterminate(true);
-        list.addView(loadingPb, LayoutHelper.createLinear(28, 28, Gravity.CENTER_HORIZONTAL, 0, 28, 0, 28));
+        FlickerLoadingView shimmer = new FlickerLoadingView(act);
+        shimmer.setViewType(FlickerLoadingView.DIALOG_CELL_TYPE);
+        shimmer.setIsSingleCell(false);
+        shimmer.setItemsCount(3);
+        shimmer.setColors(Theme.key_dialogBackground, Theme.key_listSelector, -1);
+        list.addView(shimmer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 196, 0, 6, 0, 6));
 
         root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
@@ -411,8 +423,10 @@ public class ColgramEditHistorySheet {
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
-        bg.setCornerRadius(dp(18));
-        bg.setStroke(dp(1.2f), (accentColor & 0x00FFFFFF) | 0x55000000);
+        float rBig = dp(18);
+        float rTail = dp(6);
+        bg.setCornerRadii(new float[]{rBig, rBig, rBig, rBig, rTail, rTail, rBig, rBig});
+        bg.setStroke(Math.max(1, dp(0.75f)), (accentColor & 0x00FFFFFF) | (dark ? 0x38000000 : 0x2A000000));
         card.setBackground(bg);
 
         LinearLayout topRow = new LinearLayout(context);
@@ -477,12 +491,11 @@ public class ColgramEditHistorySheet {
         box.addView(iv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         if (isVideo) {
-            TextView playBadge = new TextView(context);
-            playBadge.setText("▶");
-            playBadge.setTextColor(Color.WHITE);
-            playBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
-            playBadge.setGravity(Gravity.CENTER);
-            playBadge.setPadding(dp(2), 0, 0, 0);
+            ImageView playBadge = new ImageView(context);
+            playBadge.setImageResource(R.drawable.msg_round_play_m);
+            playBadge.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            playBadge.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            playBadge.setPadding(dp(10), dp(10), dp(10), dp(10));
             GradientDrawable pBg = new GradientDrawable();
             pBg.setShape(GradientDrawable.OVAL);
             pBg.setColor(0xA6000000);
@@ -535,8 +548,10 @@ public class ColgramEditHistorySheet {
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(cardBg);
-        bg.setCornerRadius(dp(16));
-        bg.setStroke(dp(1), cardStroke);
+        float rBig = dp(18);
+        float rTail = dp(6);
+        bg.setCornerRadii(new float[]{rBig, rBig, rBig, rBig, rBig, rBig, rTail, rTail});
+        bg.setStroke(1, cardStroke);
         card.setBackground(bg);
 
         LinearLayout topRow = new LinearLayout(context);
@@ -704,8 +719,10 @@ public class ColgramEditHistorySheet {
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(cardBg);
-        bg.setCornerRadius(dp(16));
-        bg.setStroke(dp(1), cardStroke);
+        float rBig = dp(18);
+        float rTail = dp(6);
+        bg.setCornerRadii(new float[]{rBig, rBig, rBig, rBig, rBig, rBig, rTail, rTail});
+        bg.setStroke(1, cardStroke);
         card.setBackground(bg);
 
         String kind;

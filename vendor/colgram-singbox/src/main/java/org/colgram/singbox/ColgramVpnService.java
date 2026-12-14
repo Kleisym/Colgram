@@ -64,10 +64,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private volatile long lastPhysicalNetworkHandle = -1L;
     private volatile boolean lastPhysicalCellular;
     private static final long SYSTEM_DPI_IPV6_DEBOUNCE_MS = 5_000L;
+    private static final long PHYSICAL_LOSS_DEBOUNCE_MS = 1_500L;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object resourceLock = new Object();
     private Runnable pendingIpv6SyncTask;
     private Boolean pendingIpv6Target;
+    private Runnable pendingPhysicalLossTask;
     private final java.util.concurrent.ExecutorService vpnExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private final java.util.concurrent.ExecutorService teardownExecutor =
@@ -821,6 +823,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             tunHasIpv6 = false;
             syncPhysicalIpv6ToDohResolver(null);
             cancelPendingIpv6SyncLocked();
+            cancelPendingPhysicalLossLocked();
             physicalNetworkObserved = false;
             lastPhysicalNetworkHandle = -1L;
             lastPhysicalCellular = false;
@@ -985,6 +988,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
     }
 
+    private void cancelPendingPhysicalLossLocked() {
+        if (pendingPhysicalLossTask != null) {
+            main.removeCallbacks(pendingPhysicalLossTask);
+            pendingPhysicalLossTask = null;
+        }
+    }
+
     private void handlePhysicalNetworkChanged(android.net.Network physical, boolean metered) {
         updateUnderlyingNetwork(physical);
         if (!tunEstablished || !ownsControl()) {
@@ -997,6 +1007,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
         boolean hasNetwork = physical != null;
         if (hasNetwork) {
+            synchronized (resourceLock) {
+                cancelPendingPhysicalLossLocked();
+            }
             Boolean physV6 = probePhysicalIpv6ViaActiveNetwork(null, physical);
             if (physV6 != null) {
                 syncPhysicalIpv6ToDohResolver(physV6);
@@ -1013,15 +1026,39 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         if (handle == lastPhysicalNetworkHandle && (!hasNetwork || cellular == lastPhysicalCellular)) {
             return;
         }
+        if (!hasNetwork) {
+            // CG36: Debounce brief carrier/Wi-Fi handoff null-network blips (200-800ms) so live
+            // YouTube/Discord/Telegram bypass sessions do not drop mid-handover ("отвал обходника").
+            final long scheduledGen = generation;
+            final boolean wasCell = lastPhysicalCellular;
+            synchronized (resourceLock) {
+                cancelPendingPhysicalLossLocked();
+                Runnable lossTask = () -> {
+                    synchronized (resourceLock) {
+                        pendingPhysicalLossTask = null;
+                    }
+                    if (!tunEstablished || !ownsControl() || generation != scheduledGen) return;
+                    lastPhysicalNetworkHandle = -1L;
+                    try {
+                        Class<?> pm = Class.forName("org.colgram.core.ColgramProxyManager");
+                        pm.getMethod("onVpnPhysicalNetworkChanged", boolean.class, boolean.class)
+                                .invoke(null, wasCell, false);
+                    } catch (Throwable ignored) {}
+                };
+                pendingPhysicalLossTask = lossTask;
+                main.postDelayed(lossTask, PHYSICAL_LOSS_DEBOUNCE_MS);
+            }
+            return;
+        }
         lastPhysicalNetworkHandle = handle;
         lastPhysicalCellular = cellular;
         updateNetworkWinnerFingerprintViaCore(physical, cellular);
         try {
             Class<?> pm = Class.forName("org.colgram.core.ColgramProxyManager");
             pm.getMethod("onVpnPhysicalNetworkChanged", boolean.class, boolean.class)
-                    .invoke(null, cellular, hasNetwork);
+                    .invoke(null, cellular, true);
         } catch (Throwable ignored) {}
-        if ("colgram-system-dpi".equals(profilePath) && hasNetwork) {
+        if ("colgram-system-dpi".equals(profilePath)) {
             syncSystemDpiIpv6State();
         }
     }
@@ -1186,8 +1223,36 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                         .invoke(null, stableIpv6);
             }
         } catch (Throwable t) {
-            Log.e(TAG, "system-dpi IPv6 reload failed: " + sanitizeThrowableSummary(t));
+            // CG36: Never kill a working System-Wide Bypass VPN because an optional IPv6 reload
+            // hiccuped on carrier RA churn ("отвал обходника частенько"). Keep existing live TUN
+            // or recover cleanly onto IPv4-only config before giving up!
+            Log.w(TAG, "system-dpi IPv6 reload failed (keeping/recovering IPv4 tunnel): "
+                    + sanitizeThrowableSummary(t));
             if (ownsControl() && generation == expectedGen) {
+                if (hasLiveTunInternal()) {
+                    return;
+                }
+                if (expectedIpv6 && server != null) {
+                    try {
+                        String v4Fallback = (String) Class.forName("org.colgram.core.ColgramDpiBypass")
+                                .getMethod("currentSystemDpiConfig", boolean.class)
+                                .invoke(null, false);
+                        if (v4Fallback != null && !v4Fallback.isEmpty()) {
+                            server.startOrReloadService(v4Fallback, new io.nekohasekai.libbox.OverrideOptions());
+                            if (ownsControl() && generation == expectedGen && hasLiveTunInternal()) {
+                                tunHasIpv6 = false;
+                                Class.forName("org.colgram.core.ColgramDpiBypass")
+                                        .getMethod("updateSystemDpiIpv6", boolean.class)
+                                        .invoke(null, false);
+                                Log.i(TAG, "system-dpi IPv6 reload recovered onto IPv4-only TUN");
+                                return;
+                            }
+                        }
+                    } catch (Throwable fallbackErr) {
+                        Log.e(TAG, "system-dpi IPv4 fallback reload also failed: "
+                                + sanitizeThrowableSummary(fallbackErr));
+                    }
+                }
                 synchronized (ColgramVpnService.class) {
                     lastErrorCode = "VPN_IPV6_RELOAD_FAILED";
                 }

@@ -33,6 +33,8 @@ public final class ColgramCg35WarpBgStabilityTest {
         testWarpZeroCrashBypassFailoverAndAutoRecoveryGate();
         testLoopbackReuseAddressAndDpiBypassWakeSelfHeal();
         testFastBuiltInProxyFailoverUnder300Ms();
+        testCg36ZombieConnectedClearedOnStalePidDeadHeartbeatRevokedVpnAndBlackout();
+        testCg36WarpButtonNeverLocksAndCancelDuringConnectingResetsCleanly();
         System.out.println("ColgramCg35WarpBgStabilityTest: ALL " + checks + " CHECKS PASSED");
     }
 
@@ -287,5 +289,188 @@ public final class ColgramCg35WarpBgStabilityTest {
         ColgramProxyManager.ProxyItem picked3 =
                 ColgramProxyManager.selectFastFailoverTarget(active, poolOnlyLocal, false);
         check(picked3 == null, "When local bypass is disabled and no remote is healthy, return null cleanly");
+    }
+
+    private static void testCg36ZombieConnectedClearedOnStalePidDeadHeartbeatRevokedVpnAndBlackout() {
+        ColgramWarpTunnel.resetFailoverStateForTest();
+        try {
+            // 1. Stale/dead :colgram_masque PID IMMEDIATELY clears UP/connected and engages bypass failover
+            long t = 50_000L;
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t, true, true);
+            long attempt1 = ColgramWarpMasqueTunnel.simulateStateForTest(ColgramWarpState.UP, t, 4242, null, null);
+            ColgramWarpTunnel.setMasqueSessionForTest(true);
+            ColgramConfig.setWarpEnabled(true);
+            check(ColgramWarpTunnel.isUp() && ColgramWarpTunnel.isConnected(), "Healthy WARP must report UP & connected");
+
+            // Simulate OOM-kill / process death of :colgram_masque (PID gone while heartbeat still fresh)
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t + 5_000L, false, true);
+            check(!ColgramWarpTunnel.isUp(), "Dead :colgram_masque PID must IMMEDIATELY clear isUp()");
+            check(!ColgramWarpTunnel.isConnected(), "Dead :colgram_masque PID must NEVER report fake connected");
+            check(!ColgramConfig.isWarpEnabled(), "Zombie cleanup must clear stale warpEnabled config flag");
+            check(ColgramWarpTunnel.isFailoverBypassActive(), "Dead :colgram_masque must engage bypass failover");
+            // Late stale heartbeat on the dead attempt MUST be rejected
+            check(!ColgramWarpMasqueTunnel.acceptSimulatedEventForTest(
+                    attempt1, ColgramWarpState.UP, t + 6_000L, 4242, null, null),
+                    "Late UP callback after dead PID invalidation must be rejected");
+
+            // 2. Dead heartbeat (> 65s HEARTBEAT_TTL_MS) IMMEDIATELY clears UP/connected
+            ColgramWarpTunnel.resetFailoverStateForTest();
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t, true, true);
+            ColgramWarpMasqueTunnel.simulateStateForTest(ColgramWarpState.UP, t, 5151, null, null);
+            ColgramWarpTunnel.setMasqueSessionForTest(true);
+            ColgramConfig.setWarpEnabled(true);
+            check(ColgramWarpTunnel.isConnected(), "Fresh heartbeat must report connected");
+
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t + ColgramWarpState.HEARTBEAT_TTL_MS + 1L, true, true);
+            check(!ColgramWarpTunnel.isUp() && !ColgramWarpTunnel.isConnected(),
+                    "Expired heartbeat (>65s) must IMMEDIATELY clear fake connected");
+            check(ColgramWarpTunnel.isFailoverBypassActive(), "Expired heartbeat must engage bypass failover");
+
+            // 3. Revoked VPN / vanished TRANSPORT_VPN IMMEDIATELY clears UP/connected
+            ColgramWarpTunnel.resetFailoverStateForTest();
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t, true, true);
+            ColgramWarpMasqueTunnel.simulateStateForTest(ColgramWarpState.UP, t, 6161, null, null);
+            ColgramWarpTunnel.setMasqueSessionForTest(true);
+            ColgramConfig.setWarpEnabled(true);
+            check(ColgramWarpTunnel.isConnected(), "Active VPN must report connected");
+
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t + 5_000L, true, false);
+            check(!ColgramWarpTunnel.isUp() && !ColgramWarpTunnel.isConnected(),
+                    "Revoked VPN / missing TRANSPORT_VPN must IMMEDIATELY clear fake connected");
+            check(ColgramWarpTunnel.isFailoverBypassActive(), "Revoked VPN must engage bypass failover");
+
+            // 4. RECONNECTING immediately clears fake connected while preserving recovery on same generation
+            ColgramWarpTunnel.resetFailoverStateForTest();
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t, true, true);
+            long attemptRec = ColgramWarpMasqueTunnel.simulateStateForTest(ColgramWarpState.UP, t, 7171, null, null);
+            ColgramWarpTunnel.setMasqueSessionForTest(true);
+            check(ColgramWarpTunnel.isConnected(), "Connected before blackout");
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t + 1_000L, true, true);
+            check(ColgramWarpMasqueTunnel.acceptSimulatedEventForTest(
+                    attemptRec, ColgramWarpState.RECONNECTING, t + 1_000L, 7171, "blackout", "Потерян трафик"),
+                    "RECONNECTING transition must be accepted from UP");
+            check(!ColgramWarpTunnel.isUp() && !ColgramWarpTunnel.isConnected(),
+                    "RECONNECTING must IMMEDIATELY clear fake connected");
+            check(ColgramWarpTunnel.isReconnecting(), "Tunnel must report isReconnecting() == true");
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t + 2_000L, true, true);
+            check(ColgramWarpMasqueTunnel.acceptSimulatedEventForTest(
+                    attemptRec, ColgramWarpState.UP, t + 2_000L, 7171, null, null),
+                    "Recovery back to UP from RECONNECTING must succeed on same generation");
+            check(ColgramWarpTunnel.isUp() && ColgramWarpTunnel.isConnected(),
+                    "Recovered tunnel must report connected again");
+
+            // 5. Data-plane blackout detector (MASQUE TX/RX + native capsule stats + WireGuard stats)
+            check(ColgramWarpState.evaluateDataPlaneHealth(0, 0, 0) == ColgramWarpState.DATA_PLANE_HEALTHY,
+                    "Idle tunnel (0 TX, 0 RX) must remain healthy");
+            check(ColgramWarpState.evaluateDataPlaneHealth(3, 0, 0) == ColgramWarpState.DATA_PLANE_HEALTHY,
+                    "Small background chatter (<6 TX) must not false-positive");
+            check(ColgramWarpState.evaluateDataPlaneHealth(10, 5, 1) == ColgramWarpState.DATA_PLANE_HEALTHY,
+                    "Any RX > 0 must reset blackout to healthy");
+            check(ColgramWarpState.evaluateDataPlaneHealth(8, 0, 0) == ColgramWarpState.DATA_PLANE_SUSPECT,
+                    "First blackout window (8 TX, 0 RX) must trigger fast suspect check");
+            check(ColgramWarpState.evaluateDataPlaneHealth(8, 0, 1) == ColgramWarpState.DATA_PLANE_BLACKOUT,
+                    "Second consecutive blackout window must confirm DATA_PLANE_BLACKOUT");
+            check(ColgramWarpState.evaluateDataPlaneHealth(24, 0, 0) == ColgramWarpState.DATA_PLANE_BLACKOUT,
+                    "Heavy outbound burst (>=20 TX, 0 RX) must immediately confirm DATA_PLANE_BLACKOUT");
+
+            long[] parsed = ColgramMasqueVpnService.parseNativeCapsuleCounters("sent=19 received=0 session=162.159.198.2:443");
+            check(parsed[0] == 19L && parsed[1] == 0L, "Native capsule counter parser must decode sent/received");
+            long[] bad = ColgramMasqueVpnService.parseNativeCapsuleCounters("no session");
+            check(bad[0] == -1L && bad[1] == -1L, "Missing session capsule stats must return {-1, -1}");
+
+            check(!ColgramWarpTunnel.hasWireguardRxMovement(100L, 100L),
+                    "Frozen WireGuard RX must NOT count as carrying traffic");
+            check(ColgramWarpTunnel.hasWireguardRxMovement(100L, 240L),
+                    "Advancing WireGuard RX must count as carrying traffic");
+            check(ColgramWarpTunnel.isWireguardBlackoutSample(100L, 200L, 100L, 450L),
+                    "WireGuard TX advancing with frozen RX must be flagged as blackout");
+            check(!ColgramWarpTunnel.isWireguardBlackoutSample(100L, 200L, 180L, 450L),
+                    "WireGuard TX+RX both advancing must NOT be flagged as blackout");
+        } finally {
+            ColgramWarpTunnel.resetFailoverStateForTest();
+            ColgramConfig.setWarpEnabled(false);
+        }
+    }
+
+    private static void testCg36WarpButtonNeverLocksAndCancelDuringConnectingResetsCleanly() {
+        ColgramWarpTunnel.resetFailoverStateForTest();
+        try {
+            // 1. Iron button enabled invariant holds across ALL WARP states + failover
+            int[] allStates = {
+                    ColgramWarpState.STOPPED,
+                    ColgramWarpState.STARTING,
+                    ColgramWarpState.UP,
+                    ColgramWarpState.RECONNECTING,
+                    ColgramWarpState.FAILED
+            };
+            for (int st : allStates) {
+                check(ColgramWarpState.isControlEnabledForState(st, false),
+                        "WARP button MUST stay enabled in state " + st);
+                check(ColgramWarpState.isControlEnabledForState(st, true),
+                        "WARP button MUST stay enabled during failover in state " + st);
+            }
+
+            // 2. Short 250ms tap debounce filters rapid double-taps without locking normal clicks
+            check(ColgramWarpState.UI_CLICK_DEBOUNCE_MS == 250L, "UI click debounce must be 250ms");
+            check(!ColgramWarpState.shouldIgnoreRapidTap(0L, 1000L), "First tap must never be ignored");
+            check(ColgramWarpState.shouldIgnoreRapidTap(1000L, 1100L), "Tap within 100ms must be debounced");
+            check(ColgramWarpState.shouldIgnoreRapidTap(1000L, 1249L), "Tap at 249ms must be debounced");
+            check(!ColgramWarpState.shouldIgnoreRapidTap(1000L, 1250L), "Tap at 250ms must be accepted");
+
+            // 3. Tap decision: active, connecting, reconnecting, OR zombie UP MUST trigger cancel/force-stop
+            check(!ColgramWarpState.shouldCancelOnTap(false, false, false, false),
+                    "Fully disconnected state must start WARP on tap");
+            check(ColgramWarpState.shouldCancelOnTap(true, false, false, false),
+                    "Config enabled state must cancel on tap");
+            check(ColgramWarpState.shouldCancelOnTap(false, true, false, false),
+                    "Connecting/pending state must cancel on tap");
+            check(ColgramWarpState.shouldCancelOnTap(false, false, true, false),
+                    "Zombie UP state (even if config flag is false!) must cancel on tap");
+            check(ColgramWarpState.shouldCancelOnTap(false, false, false, true),
+                    "Reconnecting state must cancel on tap");
+
+            // 4. Cancel-during-connecting cleanly resets gate, tunnel state, config, and rejects late UP
+            long t = 90_000L;
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t, true, true);
+            long attempt = ColgramWarpMasqueTunnel.simulateStateForTest(
+                    ColgramWarpState.STARTING, t, 8181, "Подключение к шлюзу Cloudflare", null);
+            ColgramWarpTunnel.setMasqueSessionForTest(true);
+            ColgramConfig.setWarpEnabled(true);
+            long gateToken = ColgramRouteControl.WARP_GATE.begin();
+            check(ColgramRouteControl.WARP_GATE.isPending(), "Gate pending during connect");
+            check(ColgramWarpMasqueTunnel.isStartingOrReconnecting(), "MASQUE starting during connect");
+
+            // User taps button during connecting -> cancel immediately!
+            ColgramRouteControl.WARP_GATE.cancel();
+            ColgramConfig.setWarpEnabled(false);
+            ColgramWarpTunnel.cancelPendingStart();
+            check(!ColgramRouteControl.WARP_GATE.isPending(), "Cancel must immediately clear WARP_GATE pending");
+            check(!ColgramRouteControl.WARP_GATE.isCurrent(gateToken), "Cancel must invalidate old gate token");
+            check(!ColgramWarpTunnel.isUp() && !ColgramWarpTunnel.isConnected(),
+                    "Cancel during connecting must leave tunnel down");
+            check(!ColgramWarpMasqueTunnel.isStartingOrReconnecting(),
+                    "Cancel during connecting must clear starting/reconnecting state");
+            check(!ColgramWarpMasqueTunnel.acceptSimulatedEventForTest(
+                    attempt, ColgramWarpState.UP, t + 500L, 8181, null, null),
+                    "Late UP callback after cancel-during-connecting must be ignored");
+            check(!ColgramWarpTunnel.isUp() && !ColgramWarpTunnel.isConnected(),
+                    "Tunnel must remain down after late UP callback");
+
+            // 5. engageBypassFailover also clears any zombie MASQUE UP state immediately
+            ColgramWarpMasqueTunnel.setTestClockAndLiveness(t + 1_000L, true, true);
+            ColgramWarpMasqueTunnel.simulateStateForTest(ColgramWarpState.UP, t + 1_000L, 9191, null, null);
+            ColgramWarpTunnel.setMasqueSessionForTest(true);
+            ColgramConfig.setWarpEnabled(true);
+            check(ColgramWarpTunnel.isConnected(), "Connected before failover");
+            ColgramWarpTunnel.engageBypassFailover(null, "network blackout", true);
+            check(!ColgramWarpTunnel.isUp() && !ColgramWarpTunnel.isConnected(),
+                    "engageBypassFailover must immediately clear MASQUE UP/connected (zero zombie)");
+            check(!ColgramConfig.isWarpEnabled(), "engageBypassFailover must clear warpEnabled flag");
+            check(ColgramWarpTunnel.isFailoverBypassActive(), "engageBypassFailover must activate bypass failover");
+        } finally {
+            ColgramRouteControl.WARP_GATE.cancel();
+            ColgramWarpTunnel.resetFailoverStateForTest();
+            ColgramConfig.setWarpEnabled(false);
+        }
     }
 }

@@ -3,9 +3,11 @@ package org.colgram.core;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -29,6 +31,7 @@ public final class ColgramNewsConfig {
     private static final String KEY_TRANSLATE_BANNER_DISMISSED = "translate_banner_dismissed";
     private static final String KEY_SHOW_CHANNEL_STRIP = "show_channel_strip";
     private static final String KEY_ADDED_CHANNELS = "added_channel_ids";
+    private static final String KEY_ADDED_FILTER_CUSTOM = "added_filter_custom";
     private static final String KEY_HIDDEN_CHANNELS = "hidden_channel_ids";
     private static final String KEY_BOOKMARKS = "bookmarked_post_keys";
 
@@ -147,6 +150,21 @@ public final class ColgramNewsConfig {
             return;
         }
         writeLongSet(sp, KEY_ADDED_CHANNELS, dialogIds != null ? dialogIds : Collections.<Long>emptySet());
+    }
+
+    public static boolean isAddedFilterCustom(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) {
+            return false;
+        }
+        return sp.getBoolean(KEY_ADDED_FILTER_CUSTOM, false) || !readLongSet(sp, KEY_ADDED_CHANNELS).isEmpty();
+    }
+
+    public static void setAddedFilterCustom(Context ctx, boolean custom) {
+        SharedPreferences sp = prefs(ctx);
+        if (sp != null) {
+            sp.edit().putBoolean(KEY_ADDED_FILTER_CUSTOM, custom).apply();
+        }
     }
 
     public static Set<Long> getHiddenChannels(Context ctx) {
@@ -484,5 +502,131 @@ public final class ColgramNewsConfig {
             outLen--;
         }
         return sb.substring(0, outLen);
+    }
+
+    /**
+     * Determines whether a post belongs in the "Добавлены" (Subscribed & Curated) tab.
+     * By default (customFilter == false and addedIds empty), ALL subscribed non-hidden
+     * channels appear chronologically so the tab works immediately out of the box.
+     */
+    public static boolean shouldIncludeInAddedTab(
+            long dialogId,
+            boolean isSubscribed,
+            boolean isHidden,
+            boolean customFilter,
+            Set<Long> addedIds) {
+        if (dialogId == 0L || isHidden) {
+            return false;
+        }
+        boolean hasCustom = customFilter || (addedIds != null && !addedIds.isEmpty());
+        if (hasCustom) {
+            return addedIds != null && addedIds.contains(dialogId);
+        }
+        return isSubscribed;
+    }
+
+    /**
+     * Interleaves subscribed posts with recommended discovery posts for the "Для Вас" tab,
+     * matching Telegram Premium News: starts with the freshest subscribed posts and weaves in
+     * one recommended discovery post every 3 subscribed posts (or shows recommended directly
+     * when the user has no subscribed posts yet).
+     */
+    public static <T> List<T> interleaveForYouFeed(List<T> subscribed, List<T> recommended, int maxTotal) {
+        int cap = Math.max(0, maxTotal);
+        if (cap == 0) {
+            return Collections.emptyList();
+        }
+        int sSize = subscribed != null ? subscribed.size() : 0;
+        int rSize = recommended != null ? recommended.size() : 0;
+        if (sSize == 0 && rSize == 0) {
+            return Collections.emptyList();
+        }
+        List<T> out = new ArrayList<>(Math.min(cap, sSize + rSize));
+        if (sSize == 0) {
+            for (int i = 0; i < rSize && out.size() < cap; i++) {
+                out.add(recommended.get(i));
+            }
+            return out;
+        }
+        if (rSize == 0) {
+            for (int i = 0; i < sSize && out.size() < cap; i++) {
+                out.add(subscribed.get(i));
+            }
+            return out;
+        }
+        int si = 0;
+        int ri = 0;
+        int subRun = 0;
+        int firstRecAfter = Math.min(2, sSize);
+        while (out.size() < cap && (si < sSize || ri < rSize)) {
+            if (si < sSize && (ri >= rSize || (ri == 0 ? subRun < firstRecAfter : subRun < 3))) {
+                out.add(subscribed.get(si++));
+                subRun++;
+            } else if (ri < rSize) {
+                out.add(recommended.get(ri++));
+                subRun = 0;
+            }
+        }
+        return out;
+    }
+
+    public static String normalizeSearchQuery(String query) {
+        if (query == null) {
+            return "";
+        }
+        String trimmed = query.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(trimmed.length());
+        boolean prevSpace = false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (Character.isWhitespace(c)) {
+                if (!prevSpace) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(c);
+                prevSpace = false;
+            }
+        }
+        return sb.toString();
+    }
+
+    public static boolean isHashtagQuery(String query) {
+        String q = normalizeSearchQuery(query);
+        return q.length() >= 2 && q.charAt(0) == '#' && !Character.isWhitespace(q.charAt(1));
+    }
+
+    public static boolean shouldTriggerRemoteSearch(String query) {
+        String q = normalizeSearchQuery(query);
+        return q.length() >= 2;
+    }
+
+    public static boolean shouldRunPublicPostSearch(String query) {
+        String q = normalizeSearchQuery(query);
+        return isHashtagQuery(q) || q.length() >= 3;
+    }
+
+    /**
+     * Selects up to batchSize eligible channel indices starting at startOffset with wrap-around,
+     * ensuring infinite pagination rotates smoothly across all subscribed channels.
+     */
+    public static List<Integer> selectPaginationBatchIndices(
+            int totalChannels, int startOffset, int batchSize, boolean[] eligibleMask) {
+        if (totalChannels <= 0 || batchSize <= 0) {
+            return Collections.emptyList();
+        }
+        int start = ((startOffset % totalChannels) + totalChannels) % totalChannels;
+        List<Integer> out = new ArrayList<>(Math.min(batchSize, totalChannels));
+        for (int step = 0; step < totalChannels && out.size() < batchSize; step++) {
+            int idx = (start + step) % totalChannels;
+            if (eligibleMask == null || (idx < eligibleMask.length && eligibleMask[idx])) {
+                out.add(idx);
+            }
+        }
+        return out;
     }
 }

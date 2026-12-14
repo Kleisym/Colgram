@@ -331,8 +331,14 @@ public class ColgramDpiBypass {
     static final int DIAL_GROUPS_TELEGRAM_RESERVED = 12;
     /** Cap concurrent bulk media/News dials so Main-DC messaging always has instant slots (<100ms). */
     static final int BULK_MEDIA_DIAL_CAP = 12;
+    /** CG36: Extended cold-dial burst pool (hot prewarmed Media-DC hits bypass this semaphore at 0ms). */
+    static final int BULK_MEDIA_DIAL_BURST_CAP = BULK_MEDIA_DIAL_CAP * 2;
     private static final java.util.concurrent.Semaphore BULK_MEDIA_DIAL_SLOTS =
-            new java.util.concurrent.Semaphore(BULK_MEDIA_DIAL_CAP, true);
+            new java.util.concurrent.Semaphore(BULK_MEDIA_DIAL_BURST_CAP, true);
+
+    static int availableBulkMediaDialSlotsForTest() {
+        return BULK_MEDIA_DIAL_SLOTS.availablePermits();
+    }
     private static final java.util.concurrent.Semaphore DIAL_GROUPS =
             new java.util.concurrent.Semaphore(28);
     private static final java.util.concurrent.Semaphore NON_TG_DIAL_GROUPS =
@@ -370,10 +376,16 @@ public class ColgramDpiBypass {
     private static final long L3_ZERO_RELAY_WARP_TRIGGER_MS = 8_000L;
     static final long L3_SEARCH_EXHAUSTED_MS = 10_000L;
     private static final int STREAM_COPY_BUFFER_BYTES = 32768;
+    static final int HIGH_SPEED_RELAY_BUFFER_BYTES = 65536;
     private static final int RELAY_BUF_POOL_MAX = 24;
+    private static final int HIGH_SPEED_RELAY_BUF_POOL_MAX = 32;
     private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> RELAY_BUF_POOL =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
     private static final java.util.concurrent.atomic.AtomicInteger RELAY_BUF_POOL_SIZE =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> HIGH_SPEED_RELAY_BUF_POOL =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger HIGH_SPEED_RELAY_BUF_POOL_SIZE =
             new java.util.concurrent.atomic.AtomicInteger(0);
     private static final int UDP_BUF_POOL_MAX = 4;
     private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> UDP_BUF_POOL =
@@ -418,6 +430,15 @@ public class ColgramDpiBypass {
 
     static void recycleRelayBuffer(byte[] buf) {
         recyclePooledBuffer(buf, RELAY_BUF_POOL, RELAY_BUF_POOL_SIZE, STREAM_COPY_BUFFER_BYTES, RELAY_BUF_POOL_MAX);
+    }
+
+    static byte[] borrowHighSpeedRelayBuffer() {
+        return borrowPooledBuffer(HIGH_SPEED_RELAY_BUF_POOL, HIGH_SPEED_RELAY_BUF_POOL_SIZE, HIGH_SPEED_RELAY_BUFFER_BYTES);
+    }
+
+    static void recycleHighSpeedRelayBuffer(byte[] buf) {
+        recyclePooledBuffer(buf, HIGH_SPEED_RELAY_BUF_POOL, HIGH_SPEED_RELAY_BUF_POOL_SIZE,
+                HIGH_SPEED_RELAY_BUFFER_BYTES, HIGH_SPEED_RELAY_BUF_POOL_MAX);
     }
 
     static byte[] borrowUdpBuffer() {
@@ -787,7 +808,7 @@ public class ColgramDpiBypass {
             if (!closed.compareAndSet(false, true)) return false;
             (systemWide ? SYSTEM_WIDE_SESSIONS : ACTIVE_SESSIONS).remove(this);
             closeQuietly(upstream);
-            closeQuietly(client);
+            abortClientSocketFast(client);
             return true;
         }
     }
@@ -2539,12 +2560,12 @@ public class ColgramDpiBypass {
                             closeQuietly(accepted);
                             clients.release();
                         }
-                    } catch (java.io.IOException ioErr) {
+                    } catch (Throwable acceptErr) {
                         closeQuietly(client);
                         if (closed || listener.isClosed()) {
                             break;
                         }
-                        safeLogW("CallListener accept transient IOException (reaping & retrying in 100ms): " + ioErr);
+                        safeLogW("CallListener accept transient error (reaping & retrying in 100ms): " + acceptErr);
                         if (systemWide) {
                             reapStaleSystemWideSessions();
                         }
@@ -2832,6 +2853,7 @@ public class ColgramDpiBypass {
 
     private static void handleClient(Socket client, CallListener call, long generation) {
         Socket targetSocket = null;
+        ColgramTelegramWsBridge.WsSession wsSession = null;
         boolean handedOff = false;
         boolean sysNonTgSlotHeld = false;
         boolean catalogSlotHeld = false;
@@ -3066,16 +3088,34 @@ public class ColgramDpiBypass {
                 closeQuietly(client);
                 return;
             }
-            // Main-DC prioritization: bound concurrent bulk media/News dials so parallel photo/video
-            // fetches never starve Main-DC (+1..+5) chat messaging handshake slots.
+            // CG36: Main-DC & Media-DC instant hot-pool fast-path!
+            // Hot Media-DC prewarmed sockets check out in 0ms WITHOUT contending for BULK_MEDIA_DIAL_SLOTS
+            // so opening chats with 20+ photos/videos never triggers 0x04 starvation or infinite spinners.
+            boolean preferWssPrimary = !proxyHop && shouldPreferWssPrimaryFastPath(
+                    call != null, sysWideCall, wsCapableDest, overlayActive,
+                    strictL3WhitelistDetected, rawReplied);
+            if (preferWssPrimary) {
+                skipRawForWs = true;
+            }
+            ColgramTelegramWsBridge.WsSession hotPrewarmMediaHit = null;
             if (unifiedTelegram && isMedia) {
-                if (!BULK_MEDIA_DIAL_SLOTS.tryAcquire(650L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
-                    out.flush();
-                    closeQuietly(client);
-                    return;
+                boolean canTakeHotMedia = wsCapableDest && !overlayActive && !strictL3WhitelistDetected
+                        && normSignedDc > 0 && (skipRawForWs || rawReplied == 0)
+                        && ColgramTelegramWsBridge.hasPrewarmed(
+                                normSignedDc, true, sysWideCall, (call == null) || sysWideCall);
+                if (canTakeHotMedia) {
+                    hotPrewarmMediaHit = ColgramTelegramWsBridge.takePrewarmed(
+                            normSignedDc, true, sysWideCall, (call == null) || sysWideCall);
                 }
-                bulkMediaSlotHeld = true;
+                if (hotPrewarmMediaHit == null) {
+                    if (!BULK_MEDIA_DIAL_SLOTS.tryAcquire(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
+                        out.flush();
+                        closeQuietly(client);
+                        return;
+                    }
+                    bulkMediaSlotHeld = true;
+                }
             }
             if (sysWideCall && !isTelegramTarget) {
                 if (!SYSTEM_WIDE_NON_TG_HANDSHAKE_SLOTS.tryAcquire(400L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
@@ -3128,15 +3168,23 @@ public class ColgramDpiBypass {
                 }
             }
             boolean strictL3ShortCircuited = hasUsableRelaysNow && false;
-            ColgramTelegramWsBridge.WsSession wsSession = null;
+            wsSession = hotPrewarmMediaHit;
 
             final long startEpoch = currentNetworkEpoch();
+            if (wsSession != null) {
+                onDirectLayer1Success();
+                int wsBucket = dcBucketForSignedDc(wsSession.rawDcId != 0 ? wsSession.rawDcId : wsSession.dcId);
+                if (wsBucket == 0) wsBucket = dcBucket;
+                dcWsPreferred.set(wsBucket, 1);
+                dcBackoffUntil.set(wsBucket, 0L);
+                if (wsBucket != dcBucket) dcBackoffUntil.set(dcBucket, 0L);
+            }
 
             // When strict L3-whitelist blocking is already detected AND reachable L3 relays exist,
             // keep all Telegram DCs on the single pinned L3 exit IP (no per-socket direct-vs-L3 race
             // inside the 60s hysteresis window or while sessions are active); otherwise race Layer 2
             // alongside the 900ms direct recovery probe.
-            if (!proxyHop && strictL3ActiveWithRelays && l3Eligible) {
+            if (wsSession == null && !proxyHop && strictL3ActiveWithRelays && l3Eligible) {
                 triedL3Race = true;
                 boolean allowRace = !isTelegramTarget || ColgramSessionHygiene.shouldRaceDirectAgainstL3Relay(
                         ColgramSessionHygiene.getActiveEgressMode(),
@@ -3238,8 +3286,7 @@ public class ColgramDpiBypass {
                             coldWsAlreadyTried = true;
                             long wsHeadStartMs = (rawFailed < 3) ? 150L : (cellularNetwork ? 0L : 25L);
                             if (rawReplied == 0) {
-                                wsHeadStartMs = (wsWorked || wsPreferredTransport || rawFailed > 0)
-                                        ? 0L : (cellularNetwork ? 25L : 35L);
+                                wsHeadStartMs = 0L;
                             }
                             ColdRaceResult raced = raceColdRawAndWs(
                                     destHost, destPort, generation, dcBucket, isMedia,
@@ -3497,6 +3544,7 @@ public class ColgramDpiBypass {
                 releaseCatalogBypassSlot();
             }
             if (!handedOff) {
+                closeQuietly(wsSession);
                 closeQuietly(client);
                 closeQuietly(targetSocket);
                 if (call != null) call.done(client, targetSocket);
@@ -4272,6 +4320,21 @@ public class ColgramDpiBypass {
                         || inheritedGenericWs
                         || (!overlayActive && (wsPreferredOnTransport || wsWorked) && rawReplied == 0)
                         || (rawReplied == 0 && rawFailed >= 1 && (!overlayActive || wsWorked || cellularNetwork)));
+    }
+
+    /**
+     * CG36: Instant 0-wait spoofed-SNI TLS 1.3 WSS primary fast-path for BOTH Main-DC and Media-DC
+     * whenever raw MTProto TCP has never produced a reply on the current network (eliminates 1.5s+
+     * Russian TSPU SYN-blackhole stalls on .50/.51/.91/.92:443 for messages, photos, and videos).
+     */
+    static boolean shouldPreferWssPrimaryFastPath(boolean isCallTunnel, boolean systemWide,
+                                                  boolean wsCapableDest, boolean overlayActive,
+                                                  boolean strictL3WithRelays, int rawReplied) {
+        return (!isCallTunnel || systemWide)
+                && wsCapableDest
+                && !overlayActive
+                && !strictL3WithRelays
+                && rawReplied == 0;
     }
 
     public static boolean isOverlayVpnActive() {
@@ -7204,7 +7267,7 @@ public class ColgramDpiBypass {
             byte[] buffer = null;
             try {
                 InputStream cin = client.getInputStream();
-                buffer = borrowRelayBuffer();
+                buffer = borrowHighSpeedRelayBuffer();
                 int len;
                 while ((len = cin.read(buffer)) != -1) {
                     tracked.onClientTx(safeElapsedRealtime(), len);
@@ -7219,7 +7282,7 @@ public class ColgramDpiBypass {
                 }
             } catch (Throwable ignored) {
             } finally {
-                recycleRelayBuffer(buffer);
+                recycleHighSpeedRelayBuffer(buffer);
                 unregisterActiveSession(tracked);
                 closeQuietly(client);
                 closeQuietly(session);
@@ -7255,7 +7318,7 @@ public class ColgramDpiBypass {
             } catch (Throwable ignored) {
             } finally {
                 unregisterActiveSession(tracked);
-                closeQuietly(client);
+                abortClientSocketFast(client);
                 closeQuietly(session);
                 if (call != null) call.done(client, null);
             }
@@ -7560,7 +7623,7 @@ public class ColgramDpiBypass {
                 }
                 if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(initLen);
 
-                byte[] buffer = borrowRelayBuffer();
+                byte[] buffer = borrowHighSpeedRelayBuffer();
                 try {
                     int len;
                     while (true) {
@@ -7597,7 +7660,7 @@ public class ColgramDpiBypass {
                         if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(len);
                     }
                 } finally {
-                    recycleRelayBuffer(buffer);
+                    recycleHighSpeedRelayBuffer(buffer);
                 }
             } catch (Throwable err) {
                 if (!clientClosedFirst.get() && client.isClosed()) {
@@ -7629,7 +7692,14 @@ public class ColgramDpiBypass {
                     shouldCloseClient = !handedOffFallback.get();
                 }
                 if (shouldCloseClient) {
-                    closeQuietly(client);
+                    if (!clientClosedFirst.get()) {
+                        // Upstream WSS died first: send instant TCP RST to tgnet (<1ms) so tgnet
+                        // immediately retries TL_messages_getHistory / media over a fresh hot WSS socket
+                        // instead of hanging on a half-closed loopback connection ("Здесь ничего нет").
+                        abortClientSocketFast(client);
+                    } else {
+                        closeQuietly(client);
+                    }
                 }
                 closeQuietly(activeSessionRef.get());
             }
@@ -7813,7 +7883,14 @@ public class ColgramDpiBypass {
                     shouldCloseClient = !handedOffFallback.get();
                 }
                 if (shouldCloseClient) {
-                    closeQuietly(client);
+                    if (!clientClosedFirst.get()) {
+                        // Upstream WSS died first: send instant TCP RST to tgnet (<1ms) so tgnet
+                        // immediately retries TL_messages_getHistory / media over a fresh hot WSS socket
+                        // instead of hanging on a half-closed loopback connection ("Здесь ничего нет").
+                        abortClientSocketFast(client);
+                    } else {
+                        closeQuietly(client);
+                    }
                 }
                 closeQuietly(activeSessionRef.get());
                 closeQuietly(curSession);
@@ -8063,8 +8140,8 @@ public class ColgramDpiBypass {
         // so normal CDN/API hosts never open 3 parallel TCP sockets unnecessarily.
         final boolean sysWideHeadStart = (call != null && call.systemWide && !hostConfirmed);
         final int waveWidth = replayWaveWidth(cellularNetwork, appContext);
-        final long[] defaultStaggerMs = {0L, 80L, 180L};
-        final long[] sysWideWave1StaggerMs = {0L, 350L, 550L};
+        final long[] defaultStaggerMs = {0L, 50L, 120L};
+        final long[] sysWideWave1StaggerMs = {0L, 120L, 240L};
         for (int waveStart = startIdx; waveStart < plan.length; waveStart += waveWidth) {
             long now = System.currentTimeMillis();
             if (now + 700L >= deadline) break;
@@ -8545,7 +8622,7 @@ public class ColgramDpiBypass {
         try {
             InputStream din = upstream.getInputStream();
             OutputStream cout = client.getOutputStream();
-            buf = borrowRelayBuffer();
+            buf = borrowHighSpeedRelayBuffer();
             int n;
             while ((n = din.read(buf)) != -1) {
                 lastRxAt.set(System.currentTimeMillis());
@@ -8560,7 +8637,7 @@ public class ColgramDpiBypass {
             }
         } catch (Throwable ignored) {
         } finally {
-            recycleRelayBuffer(buf);
+            recycleHighSpeedRelayBuffer(buf);
             unregisterActiveSession(tracked);
             t2cDone.set(true);
             t2cLatch.countDown();
@@ -10112,6 +10189,7 @@ public class ColgramDpiBypass {
     }
 
     static final int TCP_IO_BUFFER_BYTES = 262_144;
+    static final int HIGH_SPEED_TCP_IO_BUFFER_BYTES = 524_288;
 
     private static void tuneSocketBuffers(Socket s) {
         if (s == null) return;
@@ -10119,6 +10197,23 @@ public class ColgramDpiBypass {
         try { s.setKeepAlive(true); } catch (Throwable ignored) {}
         try { s.setReceiveBufferSize(TCP_IO_BUFFER_BYTES); } catch (Throwable ignored) {}
         try { s.setSendBufferSize(TCP_IO_BUFFER_BYTES); } catch (Throwable ignored) {}
+        try { s.setReceiveBufferSize(HIGH_SPEED_TCP_IO_BUFFER_BYTES); } catch (Throwable ignored) {}
+        try { s.setSendBufferSize(HIGH_SPEED_TCP_IO_BUFFER_BYTES); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Immediately sends TCP RST (SO_LINGER=0) to the local client (tgnet / app) when an upstream
+     * WSS or TCP socket dies unexpectedly so tgnet wakes up in <1ms and re-sends requests over
+     * a hot pooled WSS socket instead of silently hanging until timeout.
+     */
+    static void abortClientSocketFast(Socket client) {
+        if (client == null) return;
+        try {
+            if (!client.isClosed()) {
+                client.setSoLinger(true, 0);
+            }
+        } catch (Throwable ignored) {}
+        closeQuietly(client);
     }
 
     private static boolean isLoopbackHost(String host) {

@@ -77,16 +77,256 @@ private static volatile String udpRelay;
     private static volatile String lastFailure;
     private static volatile String startupStage;
     private static volatile Map<String, String> lastTrace = Collections.emptyMap();
+    private static final long LIVE_HEALTH_PROBE_INTERVAL_MS = 1_500L;
+    private static final long VPN_ESTABLISH_GRACE_MS = 2_500L;
+    private static volatile long lastHealthProbeAtMs;
+    private static final java.util.concurrent.atomic.AtomicBoolean zombieCleanupInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    // Package-private deterministic hooks for pure-JVM liveness/zombie unit tests.
+    private static volatile boolean probeTestOverrideActive;
+    private static volatile boolean probeTestProcessAlive = true;
+    private static volatile boolean probeTestVpnActive = true;
+    private static volatile long testNowOverrideMs = -1L;
 
     private ColgramWarpMasqueTunnel() {}
 
+    private static long safeElapsedMs() {
+        long override = testNowOverrideMs;
+        if (override >= 0L) return override;
+        try {
+            return android.os.SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {
+            return System.currentTimeMillis();
+        }
+    }
+
+    static void resetForTest() {
+        probeTestOverrideActive = false;
+        probeTestProcessAlive = true;
+        probeTestVpnActive = true;
+        testNowOverrideMs = -1L;
+        lastHealthProbeAtMs = 0L;
+        zombieCleanupInFlight.set(false);
+        serviceState.stop();
+        up = false;
+        startupStage = null;
+        lastFailure = null;
+        serviceContext = null;
+        lastTrace = Collections.emptyMap();
+    }
+
+    static void setTestClockAndLiveness(long nowMs, boolean processAlive, boolean vpnActive) {
+        testNowOverrideMs = nowMs;
+        probeTestOverrideActive = true;
+        probeTestProcessAlive = processAlive;
+        probeTestVpnActive = vpnActive;
+    }
+
+    static long simulateStateForTest(int stateCode, long nowMs, int pid, String stage, String error) {
+        long attempt = serviceState.begin();
+        if (pid > 0) serviceState.recordServicePid(attempt, pid);
+        serviceState.accept(attempt, stateCode, nowMs);
+        up = (stateCode == ColgramWarpState.UP);
+        startupStage = stage;
+        lastFailure = error;
+        lastHealthProbeAtMs = 0L;
+        return attempt;
+    }
+
+    static boolean acceptSimulatedEventForTest(long attempt, int stateCode, long nowMs, int pid,
+                                               String stage, String error) {
+        if (pid > 0) serviceState.recordServicePid(attempt, pid);
+        boolean accepted = serviceState.accept(attempt, stateCode, nowMs);
+        if (!accepted) return false;
+        up = (stateCode == ColgramWarpState.UP);
+        startupStage = (stateCode == ColgramWarpState.STARTING || stateCode == ColgramWarpState.RECONNECTING)
+                ? stage : null;
+        if (error != null && !error.isEmpty()) lastFailure = error;
+        else if (stateCode == ColgramWarpState.UP) lastFailure = null;
+        lastHealthProbeAtMs = 0L;
+        return true;
+    }
+
+    static boolean isMasqueProcessAlive(Context ctx, int expectedPid) {
+        if (probeTestOverrideActive) return probeTestProcessAlive;
+        if (ctx == null) return true;
+        try {
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                java.util.List<android.app.ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+                if (procs != null && !procs.isEmpty()) {
+                    for (android.app.ActivityManager.RunningAppProcessInfo proc : procs) {
+                        if (proc != null && proc.processName != null && proc.processName.endsWith(":colgram_masque")) {
+                            if (expectedPid <= 0 || proc.pid == expectedPid) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (expectedPid > 0) {
+            try {
+                return new java.io.File("/proc/" + expectedPid).exists();
+            } catch (Throwable ignored) {}
+        }
+        return true;
+    }
+
+    private static boolean isVpnPermissionRevoked(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return android.net.VpnService.prepare(ctx) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isAndroidVpnInterfaceLive(Context ctx, long nowMs, long firstUpAtMs) {
+        if (probeTestOverrideActive) return probeTestVpnActive;
+        if (ctx == null) return true;
+        if (isVpnPermissionRevoked(ctx)) return false;
+        if (firstUpAtMs >= 0L && nowMs >= firstUpAtMs && (nowMs - firstUpAtMs) < VPN_ESTABLISH_GRACE_MS) {
+            return true;
+        }
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            android.net.Network active = cm.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    return true;
+                }
+            }
+            android.net.Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (android.net.Network net : all) {
+                    if (net == null) continue;
+                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static Context resolveAppContext(Context ctx) {
+        if (ctx != null) {
+            try {
+                Context app = ctx.getApplicationContext();
+                return app != null ? app : ctx;
+            } catch (Throwable ignored) {
+                return ctx;
+            }
+        }
+        if (serviceContext != null) return serviceContext;
+        try {
+            return ColgramPythonEngine.appContext();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Verifies that a cached {@code UP} state still has a fresh heartbeat, a live {@code :colgram_masque}
+     * process PID, VPN permission, and an active {@code TRANSPORT_VPN} interface.
+     * Immediately clears any zombie {@code UP} state and triggers seamless bypass failover.
+     */
+    public static boolean verifyLiveState(Context ctx, boolean force) {
+        long now = safeElapsedMs();
+        if (serviceState.state() != ColgramWarpState.UP) {
+            if (up) up = false;
+            return false;
+        }
+        Context target = resolveAppContext(ctx);
+        if (!serviceState.isUp(now)) {
+            if (serviceState.invalidateIfUnhealthy(now, true, true)) {
+                handleZombieUpCleared(target, "Соединение WARP потеряно (таймаут канала)");
+            }
+            return false;
+        }
+        long lastProbe = lastHealthProbeAtMs;
+        if (!force && !probeTestOverrideActive && lastProbe > 0L
+                && now >= lastProbe && (now - lastProbe) < LIVE_HEALTH_PROBE_INTERVAL_MS) {
+            return true;
+        }
+        lastHealthProbeAtMs = now;
+        boolean processAlive = isMasqueProcessAlive(target, serviceState.servicePid());
+        boolean vpnLive = isAndroidVpnInterfaceLive(target, now, serviceState.firstUpAt());
+        if (!processAlive || !vpnLive) {
+            String reason = !processAlive
+                    ? "Сервис WARP остановлен системой"
+                    : (isVpnPermissionRevoked(target)
+                            ? "Разрешение Android VPN отозвано"
+                            : "VPN-соединение WARP прервано");
+            if (serviceState.invalidateIfUnhealthy(now, processAlive, vpnLive)) {
+                handleZombieUpCleared(target, reason);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private static void handleZombieUpCleared(Context target, String reason) {
+        up = false;
+        startupStage = null;
+        lastFailure = reason;
+        lastHealthProbeAtMs = 0L;
+        if (!zombieCleanupInFlight.compareAndSet(false, true)) return;
+        try {
+            if (target != null) {
+                try {
+                    persist(target, lastTrace, false);
+                } catch (Throwable ignored) {}
+                try {
+                    ColgramMasqueVpnService.stop(target);
+                } catch (Throwable ignored) {}
+            }
+            try {
+                ColgramDpiBypass.clearConnectionFailureBackoff();
+            } catch (Throwable ignored) {}
+            ColgramWarpTunnel.onBackgroundWarpDropped(target, reason, true);
+            if (target != null) {
+                try {
+                    ColgramProxyManager.onOverlayTransportChanged(target, ColgramRouteEpoch.snapshot());
+                } catch (Throwable ignored) {}
+            }
+            try {
+                ColgramProxyManager.notifyProxySettingsChanged();
+            } catch (Throwable ignored) {}
+        } finally {
+            zombieCleanupInFlight.set(false);
+        }
+    }
+
     public static boolean isUp() {
-        return serviceState.isUp(android.os.SystemClock.elapsedRealtime());
+        return verifyLiveState(serviceContext, false);
+    }
+
+    public static boolean isReconnecting() {
+        return serviceState.isReconnecting();
+    }
+
+    public static boolean isStartingOrReconnecting() {
+        return serviceState.isStartingOrReconnecting();
+    }
+
+    public static int currentStateCode() {
+        verifyLiveState(serviceContext, false);
+        return serviceState.state();
     }
 
     /** Sends a lightweight non-FGS wake ping so :colgram_masque immediately refreshes heartbeat after Doze. */
     public static void refreshHeartbeatIfActive(Context ctx) {
-        if (!up && !isUp()) return;
+        if (!verifyLiveState(ctx, true) && !serviceState.isReconnecting()) return;
         Context target = ctx != null ? ctx.getApplicationContext() : serviceContext;
         if (target != null) {
             ColgramMasqueVpnService.ping(target);
@@ -212,19 +452,47 @@ private static volatile String udpRelay;
         final long attempt = serviceState.begin();
         up = false;
         lastFailure = null;
+        lastHealthProbeAtMs = 0L;
         startupStage = "Запуск сервиса";
         final CountDownLatch done = new CountDownLatch(1);
         android.os.ResultReceiver callback = new android.os.ResultReceiver(null) {
             @Override protected void onReceiveResult(int code, android.os.Bundle data) {
-                if (!serviceState.accept(attempt, code, android.os.SystemClock.elapsedRealtime())) return;
+                long now = safeElapsedMs();
+                if (!serviceState.accept(attempt, code, now)) return;
+                if (data != null) {
+                    int pid = data.getInt("pid", -1);
+                    if (pid > 0) serviceState.recordServicePid(attempt, pid);
+                }
                 if (code == ColgramWarpState.STARTING) {
+                    up = false;
                     String stage = data == null ? null : data.getString("stage");
                     if ("enrolling".equals(stage)) startupStage = "Регистрация в Cloudflare";
                     else if ("dialing".equals(stage)) startupStage = "Подключение к шлюзу Cloudflare";
                     else if ("trace".equals(stage)) startupStage = "Проверка трафика WARP";
+                } else if (code == ColgramWarpState.RECONNECTING) {
+                    up = false;
+                    lastHealthProbeAtMs = 0L;
+                    String stage = data == null ? null : data.getString("stage");
+                    String err = data == null ? null : data.getString("error");
+                    if ("offline".equals(stage)) {
+                        startupStage = "Нет сети · ожидание WARP…";
+                    } else if ("blackout".equals(stage)) {
+                        startupStage = "Потерян трафик · переподключение WARP…";
+                    } else if (err != null && !err.isEmpty()) {
+                        startupStage = err;
+                    } else {
+                        startupStage = "Переподключение WARP…";
+                    }
+                    persist(serviceContext, lastTrace, false);
+                    try {
+                        ColgramDpiBypass.clearConnectionFailureBackoff();
+                        ColgramDpiBypass.clearTransientCooldowns();
+                    } catch (Throwable ignored) {}
                 } else if (code == ColgramWarpState.UP) {
                     boolean firstUp = !up;
                     startupStage = null;
+                    lastFailure = null;
+                    lastHealthProbeAtMs = 0L;
                     String text = data == null ? null : data.getString("trace");
                     lastTrace = Collections.unmodifiableMap(ColgramMasqueNative.parseTrace(text == null ? "" : text));
                     up = true;
@@ -237,10 +505,16 @@ private static volatile String udpRelay;
                     boolean wasUp = up;
                     startupStage = null;
                     up = false;
-                    if (code == ColgramWarpState.FAILED) lastFailure = data == null ? "WARP остановлен" : data.getString("error");
+                    lastHealthProbeAtMs = 0L;
+                    String errMsg = data == null ? null : data.getString("error");
+                    if (code == ColgramWarpState.FAILED) {
+                        lastFailure = (errMsg == null || errMsg.isEmpty()) ? "WARP остановлен" : errMsg;
+                    } else if (errMsg != null && !errMsg.isEmpty()) {
+                        lastFailure = errMsg;
+                    }
                     persist(serviceContext, lastTrace, false);
                     final Context ctxForNotify = serviceContext;
-                    if (wasUp || (code == ColgramWarpState.FAILED && ColgramConfig.isWarpEnabled())) {
+                    if (wasUp || ColgramConfig.isWarpEnabled()) {
                         ColgramDpiBypass.clearConnectionFailureBackoff();
                         ColgramWarpTunnel.onBackgroundWarpDropped(
                                 ctxForNotify,
@@ -284,10 +558,15 @@ private static volatile String udpRelay;
         serviceState.stop();
         startupStage = null;
         up = false;
+        lastHealthProbeAtMs = 0L;
         Context ctx = serviceContext;
         if (ctx != null) {
-            ColgramMasqueVpnService.stop(ctx);
-            persist(ctx, lastTrace, false);
+            try {
+                ColgramMasqueVpnService.stop(ctx);
+            } catch (Throwable ignored) {}
+            try {
+                persist(ctx, lastTrace, false);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -319,8 +598,7 @@ private static volatile String udpRelay;
 
     public static void bringDown() {
         cancelPendingStart();
-        Context ctx = serviceContext;
-        if (ctx == null) ctx = ColgramPythonEngine.appContext();
+        Context ctx = resolveAppContext(null);
         if (ctx != null) setDeviceWide(ctx, false);
     }
 

@@ -7,6 +7,7 @@
     private boolean warpStartPending;
     private long waitingWarpConsent = -1L;
     private long warpRouteEpoch = -1L;
+    private long colgramLastWarpTapMs;
     private String warpUiFailure;
     private int callsRow = -1;
     private int callsDetailRow = -1;
@@ -35,12 +36,16 @@
     private final Runnable colgramRouteRefresh = new Runnable() {
         @Override public void run() {
             if (getParentActivity() == null || listAdapter == null) return;
+            org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());
             warpStartPending = warpOperationsGate.isPending()
-                    && org.colgram.core.ColgramConfig.isWarpEnabled();
+                    && (org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending);
             boolean enabled = colgramRemoteProxyEnabled();
             boolean proxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
             boolean effectiveProxyOn = enabled || proxyPending;
-            boolean warpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+            boolean warpDesired = org.colgram.core.ColgramConfig.isWarpEnabled()
+                    || warpStartPending
+                    || org.colgram.core.ColgramWarpTunnel.isUp()
+                    || org.colgram.core.ColgramWarpTunnel.isReconnecting();
             String proxyStatus = colgramUseProxySubtitle();
             String warpStatus = warpStatusForProxyScreen();
             String background = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
@@ -98,8 +103,12 @@
     }
 
     private void colgramSeedLastRouteState() {
+        org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());
         colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();
-        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled();
+        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled()
+                || warpStartPending
+                || org.colgram.core.ColgramWarpTunnel.isUp()
+                || org.colgram.core.ColgramWarpTunnel.isReconnecting();
         colgramLastProxyStatus = colgramUseProxySubtitle();
         colgramLastWarpStatus = warpStatusForProxyScreen();
         colgramLastBackgroundProxyStatus = org.colgram.core.ColgramProxyManager.getBackgroundProxyStatus();
@@ -126,7 +135,12 @@
                         return;
                     }
                     if (warpRow == position) {
-                        boolean wantChecked = org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending;
+                        boolean wantChecked = org.colgram.core.ColgramConfig.isWarpEnabled()
+                                || warpStartPending
+                                || org.colgram.core.ColgramWarpTunnel.isUp()
+                                || org.colgram.core.ColgramWarpTunnel.isReconnecting();
+                        checkCell.setEnabled(true);
+                        checkCell.setAlpha(1.0f);
                         checkCell.setTextAndValueAndCheck("Использовать Cloudflare WARP",
                                 warpStatusForProxyScreen(), checkCell.isChecked(), true, false);
                         if (checkCell.isChecked() != wantChecked) {
@@ -191,6 +205,22 @@
                 && org.colgram.core.ColgramConfig.isWarpEnabled();
     }
 
+    private void toggleWarpFromProxyScreen() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (org.colgram.core.ColgramWarpState.shouldIgnoreRapidTap(colgramLastWarpTapMs, now)) return;
+        colgramLastWarpTapMs = now;
+        org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());
+        if (org.colgram.core.ColgramWarpState.shouldCancelOnTap(
+                org.colgram.core.ColgramConfig.isWarpEnabled(),
+                warpOperationsGate.isPending() || warpStartPending,
+                org.colgram.core.ColgramWarpTunnel.isUp(),
+                org.colgram.core.ColgramWarpTunnel.isReconnecting())) {
+            cancelWarpFromProxyScreen();
+        } else {
+            startWarpFromProxyScreen();
+        }
+    }
+
     private void startWarpFromProxyScreen() {
         final android.content.Context source = getContext();
         if (source == null || getParentActivity() == null) return;
@@ -201,6 +231,9 @@
         }
         colgramSubscription.stopForAlternativeRoute(context);
         org.colgram.core.ColgramProxyManager.cancelProxySelection();
+        if (org.colgram.core.ColgramWarpTunnel.isUp() || org.colgram.core.ColgramWarpTunnel.isReconnecting()) {
+            org.colgram.core.ColgramWarpTunnel.cancelPendingStart();
+        }
         final long token = warpOperationsGate.begin();
         warpRouteEpoch = org.colgram.core.ColgramRouteEpoch.next();
         waitingWarpConsent = token;
@@ -210,7 +243,10 @@
         org.colgram.core.ColgramWarpTunnel.clearFailure();
         refreshWarpState();
         warpOperations.execute(() -> {
-            if (!warpRequested(token)) return;
+            if (!warpRequested(token)) {
+                warpOperationsGate.finish(token);
+                return;
+            }
             try {
                 // MASQUE obtains its own identity in the isolated service. Only WireGuard needs this registration.
                 if (!org.colgram.core.ColgramMasqueNative.isAvailableForProbe()
@@ -219,6 +255,10 @@
                 }
                 AndroidUtilities.runOnUIThread(() -> {
                     if (warpRequested(token)) prepareAndStartWarp();
+                    else {
+                        warpOperationsGate.finish(token);
+                        warpStartPending = false;
+                    }
                 });
             } catch (Throwable failure) {
                 completeWarpAttempt(token, context, failure.getMessage());
@@ -231,23 +271,32 @@
         warpOperationsGate.cancel();
         waitingWarpConsent = -1L;
         warpStartPending = false;
+        warpUiFailure = null;
         org.colgram.core.ColgramConfig.setWarpEnabled(false);
         org.colgram.core.ColgramWarpTunnel.cancelPendingStart();
         final android.content.Context source = getContext();
         if (source != null) {
             final android.content.Context context = source.getApplicationContext();
-            warpOperations.execute(() -> {
-                if (!org.colgram.core.ColgramConfig.isWarpEnabled())
-                    org.colgram.core.ColgramWarpTunnel.bringDown(context);
+            Thread stopThread = new Thread(() -> {
+                if (!org.colgram.core.ColgramConfig.isWarpEnabled()) {
+                    org.colgram.core.ColgramWarpTunnel.stop(context);
+                    org.colgram.core.ColgramProxyManager.ensureLocalBaseRoute(context);
+                }
                 refreshWarpState();
-            });
+            }, "colgram-warp-cancel");
+            stopThread.setDaemon(true);
+            stopThread.start();
         }
         refreshWarpState();
     }
 
     private void prepareAndStartWarp() {
         final long token = waitingWarpConsent;
-        if (!warpRequested(token)) return;
+        if (!warpRequested(token)) {
+            warpOperationsGate.finish(token);
+            warpStartPending = false;
+            return;
+        }
         if (getParentActivity() == null) {
             cancelWarpFromProxyScreen();
             return;
@@ -266,10 +315,17 @@
         final long routeEpoch = warpRouteEpoch;
         waitingWarpConsent = -1L;
         final android.content.Context source = getContext();
-        if (source == null || !warpRequested(token)) return;
+        if (source == null || !warpRequested(token)) {
+            warpOperationsGate.finish(token);
+            warpStartPending = false;
+            return;
+        }
         final android.content.Context context = source.getApplicationContext();
         warpOperations.execute(() -> {
-            if (!warpRequested(token)) return;
+            if (!warpRequested(token)) {
+                warpOperationsGate.finish(token);
+                return;
+            }
             String error = null;
             try {
                 ColgramSubscriptionControls.stopStoredProfile(context);
@@ -278,7 +334,10 @@
                 org.colgram.core.ColgramConfig.setIpv6BypassEnabled(false);
                 org.colgram.core.ColgramProxyManager.applyDcRemap(false);
                 org.colgram.core.ColgramProxyManager.disableProxy(context);
-                if (!warpRequested(token)) return;
+                if (!warpRequested(token)) {
+                    warpOperationsGate.finish(token);
+                    return;
+                }
                 org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);
             } catch (Throwable failure) {
                 error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();
@@ -289,9 +348,13 @@
 
     private void completeWarpAttempt(long token, android.content.Context context, String error) {
         AndroidUtilities.runOnUIThread(() -> {
-            if (!warpOperationsGate.isCurrent(token)
-                    || !org.colgram.core.ColgramRouteEpoch.isCurrent(warpRouteEpoch)) return;
+            boolean currentToken = warpOperationsGate.isCurrent(token);
             warpOperationsGate.finish(token);
+            if (!currentToken || !org.colgram.core.ColgramRouteEpoch.isCurrent(warpRouteEpoch)) {
+                if (currentToken) warpStartPending = false;
+                refreshWarpState();
+                return;
+            }
             warpStartPending = false;
             if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {
                 org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, true);
@@ -308,14 +371,19 @@
     }
 
     private String warpStatusForProxyScreen() {
-        if (org.colgram.core.ColgramConfig.isWarpEnabled() && warpOperationsGate.isPending()) {
+        if (org.colgram.core.ColgramWarpTunnel.isReconnecting()) {
+            String stage = org.colgram.core.ColgramWarpMasqueTunnel.startupStage();
+            if (stage == null || stage.isEmpty()) stage = "Переподключение WARP…";
+            return stage + " · нажмите для отмены";
+        }
+        if ((org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending) && warpOperationsGate.isPending()) {
             String stage = org.colgram.core.ColgramWarpMasqueTunnel.startupStage();
             if (stage == null) stage = waitingWarpConsent >= 0 ? "разрешение VPN" : "запуск";
             return stage + " · нажмите для отмены";
         }
         if (org.colgram.core.ColgramWarpTunnel.isConnected()) return org.colgram.core.ColgramProxyManager.isTelegramConnected()
                 ? "WARP подключён · Telegram доступен" : "WARP подключён · ожидаем связь с Telegram";
-        if (org.colgram.core.ColgramWarpTunnel.isUp()) return "подключается";
+        if (org.colgram.core.ColgramWarpTunnel.isUp()) return "подключается · нажмите для отмены";
         if (org.colgram.core.ColgramWarpTunnel.isFailoverBypassActive()) {
             String failover = org.colgram.core.ColgramWarpTunnel.failoverStatus();
             if (failover != null && !failover.isEmpty()) return failover;

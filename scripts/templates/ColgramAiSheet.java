@@ -2911,11 +2911,9 @@ public final class ColgramAiSheet {
         bg.setStroke(dp(1), cBorder);
         box.setBackground(bg);
 
-        ProgressBar pb = new ProgressBar(ctx);
-        pb.setIndeterminate(true);
-        if (pb.getIndeterminateDrawable() != null) {
-            pb.getIndeterminateDrawable().setColorFilter(cAccent, PorterDuff.Mode.SRC_IN);
-        }
+        org.telegram.ui.Components.RadialProgressView pb = new org.telegram.ui.Components.RadialProgressView(ctx);
+        pb.setSize(dp(20));
+        pb.setProgressColor(cAccent);
         box.addView(pb, LayoutHelper.createFrame(24, 24, Gravity.CENTER));
         return box;
     }
@@ -3179,11 +3177,11 @@ public final class ColgramAiSheet {
         });
 
         if (isVideoPath(path)) {
-            TextView playBadge = new TextView(ctx);
-            playBadge.setText("▶");
-            playBadge.setTextColor(Color.WHITE);
-            playBadge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
-            playBadge.setGravity(Gravity.CENTER);
+            ImageView playBadge = new ImageView(ctx);
+            playBadge.setImageResource(R.drawable.msg_round_play_m);
+            playBadge.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            playBadge.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            playBadge.setPadding(dp(5), dp(5), dp(5), dp(5));
             GradientDrawable pBg = new GradientDrawable();
             pBg.setShape(GradientDrawable.OVAL);
             pBg.setColor(0xA6000000);

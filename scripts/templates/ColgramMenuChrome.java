@@ -49,8 +49,11 @@ import org.telegram.ui.Components.RecyclerListView;
 
 /**
  * Native Telegram 12.x visual chrome & motion foundation for Colgram screens:
- * - Authentic Telegram ActionBar, section cards (`setSections`), and subtle 12-15% accent-tinted 32dp squircle icon badges
- * - Clean Telegram-native HeroBannerCell harmonizing across Day / Night / Dark Blue / Cyber / Custom themes
+ * - Authentic Telegram ActionBar, section cards (`setSections`), and vibrant Telegram 12.x 2-stop gradient
+ *   29dp squircle icon tiles (`TelegramSquircleDrawable`, mirroring `SettingsActivity.SettingCell.Background`)
+ *   with crisp white vector glyphs and dark-mode translucent glass top rim
+ * - Unified 64dp text & hairline divider alignment across `TextSettingsCell`, `TextCheckCell`, and `TextDetailSettingsCell`
+ * - Elevated Telegram-Premium-inspired HeroBannerCell harmonizing across Day / Night / Dark Blue / Cyber / Custom themes
  * - Unified native BottomSheet factory (`createTelegramSheet`) & crisp vector close button helper
  * - Zero-overlap `setBetterLayout(true)` rows, 120Hz motion gating, and tactile spring feedback
  */
@@ -67,11 +70,117 @@ public final class ColgramMenuChrome {
     public static final int COLOR_ROSE = 0xFFE84A7F;
     public static final int COLOR_SLATE = 0xFF6B7B8C;
 
+    private static final int TAG_TRAILING_CHEVRON = 0x636f6c25;
+
     private ColgramMenuChrome() {}
 
     /**
-     * Resolves a calm Telegram-native accent tint for a 32dp squircle icon badge and applies
-     * the subtle ~12-15% translucent tinted squircle background + crisp WCAG-readable icon ink.
+     * Resolves an authentic Telegram 12.x 2-stop vertical gradient pair [topColor, bottomColor]
+     * modeled directly on `IconBackgroundColors` + `SettingsActivity.SettingCell.Background`.
+     */
+    public static int[] resolveSquircleGradient(int rawAccent) {
+        boolean dark = Theme.isCurrentThemeDark();
+        boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
+        int base = rawAccent != 0 ? rawAccent : Theme.getColor(Theme.key_featuredStickers_addButton);
+        if ((base >>> 24) < 0xE0) {
+            base = COLOR_BLUE;
+        }
+        if (cyber && (base == COLOR_BLUE || base == COLOR_CYAN)) {
+            return new int[]{0xFFFF5263, 0xFFD92638};
+        }
+        if (base == COLOR_BLUE) return new int[]{0xFF1CA5ED, 0xFF1488E1};
+        if (base == COLOR_INDIGO) return new int[]{0xFF558AF7, 0xFF3669E8};
+        if (base == COLOR_EMERALD) return new int[]{0xFF55CA47, 0xFF27B434};
+        if (base == COLOR_AMBER) return new int[]{0xFFF4A31E, 0xFFE28110};
+        if (base == COLOR_CRIMSON) return new int[]{0xFFF45255, 0xFFDF3955};
+        if (base == COLOR_CYAN) return new int[]{0xFF32C0CE, 0xFF1D9CC6};
+        if (base == COLOR_VIOLET) return new int[]{0xFFC46EF4, 0xFF964EE0};
+        if (base == COLOR_ROSE) return new int[]{0xFFF5588E, 0xFFD83670};
+        if (base == COLOR_TEAL) return new int[]{0xFF26C6B4, 0xFF0F9D8C};
+        if (base == COLOR_SLATE) return new int[]{0xFF8699AA, 0xFF6B8094};
+        return new int[]{lighten(base, 0.12f), darken(base, 0.14f)};
+    }
+
+    /**
+     * Authentic Telegram 12.x gradient squircle background with optional dark-mode translucent glass top rim
+     * (matching `SettingsActivity.SettingCell.Background`).
+     */
+    public static final class TelegramSquircleDrawable extends android.graphics.drawable.Drawable {
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF boundsF = new RectF();
+        private final float radiusPx;
+        private final int topColor;
+        private final int bottomColor;
+        private final boolean drawRim;
+        private int lastH = -1;
+
+        public TelegramSquircleDrawable(int topColor, int bottomColor, float radiusDp, boolean drawRim) {
+            this.topColor = topColor;
+            this.bottomColor = bottomColor;
+            this.radiusPx = dp(radiusDp);
+            this.drawRim = drawRim;
+            rimPaint.setStyle(Paint.Style.STROKE);
+            rimPaint.setStrokeWidth(dp(1));
+        }
+
+        @Override
+        public void draw(@NonNull Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            int h = b.height();
+            if (b.width() <= 0 || h <= 0) return;
+            if (lastH != h) {
+                lastH = h;
+                fillPaint.setShader(new LinearGradient(
+                        0, b.top, 0, b.bottom,
+                        new int[]{topColor, bottomColor},
+                        new float[]{0f, 1f},
+                        Shader.TileMode.CLAMP
+                ));
+                if (drawRim) {
+                    rimPaint.setShader(new LinearGradient(
+                            0, b.top, 0, b.bottom,
+                            new int[]{0x4DFFFFFF, 0x00FFFFFF, 0x1AFFFFFF},
+                            new float[]{0f, 0.5f, 1f},
+                            Shader.TileMode.CLAMP
+                    ));
+                }
+            }
+            boundsF.set(b);
+            canvas.drawRoundRect(boundsF, radiusPx, radiusPx, fillPaint);
+            if (drawRim) {
+                float half = rimPaint.getStrokeWidth() * 0.5f;
+                boundsF.inset(half, half);
+                canvas.drawRoundRect(boundsF, Math.max(0f, radiusPx - half), Math.max(0f, radiusPx - half), rimPaint);
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            fillPaint.setAlpha(alpha);
+            rimPaint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+            fillPaint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /** Creates an authentic Telegram 12.x 2-stop gradient squircle drawable for settings & sheet icon tiles. */
+    public static android.graphics.drawable.Drawable createTelegramSquircleDrawable(int rawAccent, float radiusDp) {
+        int[] grad = resolveSquircleGradient(rawAccent);
+        return new TelegramSquircleDrawable(grad[0], grad[1], radiusDp, Theme.isCurrentThemeDark());
+    }
+
+    /**
+     * Styles a 29dp Telegram 12.x vibrant gradient squircle icon tile with crisp white vector glyph
+     * and dark-mode glass top rim (matching `SettingsActivity.SettingCell`).
      */
     public static void styleSquircleIconBadge(ImageView icon, int iconRes, int rawAccent) {
         if (icon == null) return;
@@ -79,35 +188,21 @@ public final class ColgramMenuChrome {
             icon.setVisibility(View.GONE);
             return;
         }
-        boolean dark = Theme.isCurrentThemeDark();
-        boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
-        int surfaceBg = Theme.getColor(Theme.key_windowBackgroundWhite);
-        int baseTint = rawAccent != 0 ? rawAccent : Theme.getColor(Theme.key_featuredStickers_addButton);
-        if (cyber && (baseTint == COLOR_BLUE || baseTint == COLOR_CYAN)) {
-            baseTint = 0xFFFF4D5E;
-        }
-        int fillColor = withAlpha(baseTint, dark ? 0x26 : 0x1A);
-        int compositeBg = org.colgram.core.ColgramThemePolicy.compositeOver(fillColor, surfaceBg);
-        int iconInk = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                baseTint, compositeBg, 0xFF93C5FD, 0xFF1565C0, 3.6);
+        int[] grad = resolveSquircleGradient(rawAccent);
+        int iconInk = org.colgram.core.ColgramThemePolicy.contrastInkOn(grad[0]);
         icon.setImageResource(iconRes);
         icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         icon.setColorFilter(new android.graphics.PorterDuffColorFilter(iconInk, android.graphics.PorterDuff.Mode.SRC_IN));
-        icon.setBackground(Theme.createRoundRectDrawable(dp(9), fillColor));
+        icon.setBackground(createTelegramSquircleDrawable(rawAccent, 9.5f));
         icon.setVisibility(View.VISIBLE);
     }
 
-    /** Creates a standalone 32dp Telegram-native subtle 12-15% accent-tinted squircle icon badge. */
+    /** Creates a standalone Telegram 12.x vibrant gradient squircle icon tile with crisp white glyph. */
     public static FrameLayout createIconBadge(Context ctx, int iconRes, int accentColor) {
         FrameLayout badge = new FrameLayout(ctx);
-        boolean dark = Theme.isCurrentThemeDark();
-        int surfaceBg = Theme.getColor(Theme.key_windowBackgroundWhite);
-        int baseTint = accentColor != 0 ? accentColor : Theme.getColor(Theme.key_featuredStickers_addButton);
-        int fillColor = withAlpha(baseTint, dark ? 0x26 : 0x1A);
-        int compositeBg = org.colgram.core.ColgramThemePolicy.compositeOver(fillColor, surfaceBg);
-        int iconInk = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                baseTint, compositeBg, 0xFF93C5FD, 0xFF1565C0, 3.6);
-        badge.setBackground(Theme.createRoundRectDrawable(dp(9.5f), fillColor));
+        int[] grad = resolveSquircleGradient(accentColor);
+        int iconInk = org.colgram.core.ColgramThemePolicy.contrastInkOn(grad[0]);
+        badge.setBackground(createTelegramSquircleDrawable(accentColor, 9.5f));
         if (iconRes != 0) {
             ImageView iv = new ImageView(ctx);
             iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -116,6 +211,46 @@ public final class ColgramMenuChrome {
             badge.addView(iv, LayoutHelper.createFrame(18, 18, Gravity.CENTER));
         }
         return badge;
+    }
+
+    /**
+     * Attaches or toggles Telegram's crisp trailing navigation chevron (`R.drawable.msg_arrowright`)
+     * on drill-down settings rows (`TextDetailSettingsCell` / `TextSettingsCell`), safely reusable across recycled ViewHolders.
+     */
+    public static void attachTrailingChevron(android.view.ViewGroup cell, boolean show) {
+        if (cell == null) return;
+        ImageView arrow = null;
+        Object tagged = cell.getTag(TAG_TRAILING_CHEVRON);
+        if (tagged instanceof ImageView) {
+            arrow = (ImageView) tagged;
+        }
+        if (!show) {
+            if (arrow != null) {
+                arrow.setVisibility(View.GONE);
+            }
+            return;
+        }
+        if (arrow == null) {
+            arrow = new ImageView(cell.getContext());
+            arrow.setImageResource(org.telegram.messenger.R.drawable.msg_arrowright);
+            arrow.setScaleType(ImageView.ScaleType.CENTER);
+            if (LocaleController.isRTL) {
+                arrow.setScaleX(-1f);
+            }
+            cell.addView(arrow, LayoutHelper.createFrame(
+                    22, 22,
+                    (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL,
+                    14, 0, 14, 0
+            ));
+            cell.setTag(TAG_TRAILING_CHEVRON, arrow);
+        }
+        int iconTint = Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon);
+        arrow.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                iconTint != 0 ? iconTint : 0xFF8E9BA8,
+                android.graphics.PorterDuff.Mode.SRC_IN
+        ));
+        arrow.setAlpha(0.68f);
+        arrow.setVisibility(View.VISIBLE);
     }
 
     /** Creates a crisp native Telegram circular vector close button (R.drawable.msg_close) for sheets. */
@@ -171,7 +306,17 @@ public final class ColgramMenuChrome {
                 View ch = cell.getChildAt(i);
                 if (ch instanceof org.telegram.ui.Components.RLottieImageView) {
                     ImageView icon = (ImageView) ch;
-                    int pad = dp(5);
+                    android.view.ViewGroup.LayoutParams rawLp = icon.getLayoutParams();
+                    if (rawLp instanceof FrameLayout.LayoutParams) {
+                        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
+                        lp.width = dp(29);
+                        lp.height = dp(29);
+                        lp.leftMargin = dp(18);
+                        lp.rightMargin = dp(18);
+                        lp.gravity = (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT) | Gravity.CENTER_VERTICAL;
+                        icon.setLayoutParams(lp);
+                    }
+                    int pad = dp(5.5f);
                     icon.setPadding(pad, pad, pad, pad);
                     styleSquircleIconBadge(icon, iconRes, iconColor);
                     break;
@@ -197,8 +342,11 @@ public final class ColgramMenuChrome {
                     android.view.ViewGroup.LayoutParams rawLp = icon.getLayoutParams();
                     if (rawLp instanceof FrameLayout.LayoutParams) {
                         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
-                        lp.width = dp(30);
-                        lp.height = dp(30);
+                        lp.width = dp(29);
+                        lp.height = dp(29);
+                        lp.leftMargin = dp(18);
+                        lp.rightMargin = dp(18);
+                        lp.gravity = (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT) | Gravity.CENTER_VERTICAL;
                         icon.setLayoutParams(lp);
                     }
                     int pad = dp(5.5f);
@@ -211,10 +359,17 @@ public final class ColgramMenuChrome {
         attachSpringPress(cell);
     }
 
-    /** Styles a two-line detail row with unified 32dp subtle accent-tinted squircle icon badge. */
+    /** Styles a two-line detail row with unified 29dp Telegram 12.x gradient squircle & exact 64dp text alignment. */
     public static void applyDetailIcon(org.telegram.ui.Cells.TextDetailSettingsCell cell,
                                        CharSequence title, CharSequence value,
                                        int iconRes, int iconColor, boolean divider) {
+        applyDetailIcon(cell, title, value, iconRes, iconColor, divider, false);
+    }
+
+    /** Styles a two-line detail row with optional crisp trailing Telegram navigation chevron. */
+    public static void applyDetailIcon(org.telegram.ui.Cells.TextDetailSettingsCell cell,
+                                       CharSequence title, CharSequence value,
+                                       int iconRes, int iconColor, boolean divider, boolean showChevron) {
         if (cell == null) return;
         cell.setMultilineDetail(true);
         cell.setTextAndValueAndIcon(title == null ? "" : title.toString(), value == null ? "" : value, iconRes, divider);
@@ -223,18 +378,31 @@ public final class ColgramMenuChrome {
             android.view.ViewGroup.LayoutParams rawLp = icon.getLayoutParams();
             if (rawLp instanceof FrameLayout.LayoutParams) {
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
-                lp.width = AndroidUtilities.dp(32);
-                lp.height = AndroidUtilities.dp(32);
-                lp.gravity = (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT) | Gravity.TOP;
-                lp.leftMargin = AndroidUtilities.dp(16);
-                lp.rightMargin = AndroidUtilities.dp(16);
-                lp.topMargin = AndroidUtilities.dp(12);
+                lp.width = AndroidUtilities.dp(29);
+                lp.height = AndroidUtilities.dp(29);
+                lp.gravity = (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT) | Gravity.CENTER_VERTICAL;
+                lp.leftMargin = AndroidUtilities.dp(18);
+                lp.rightMargin = AndroidUtilities.dp(18);
+                lp.topMargin = 0;
+                lp.bottomMargin = 0;
                 icon.setLayoutParams(lp);
             }
-            int pad = AndroidUtilities.dp(6);
+            int pad = AndroidUtilities.dp(5.5f);
             icon.setPadding(pad, pad, pad, pad);
             styleSquircleIconBadge(icon, iconRes, iconColor);
         }
+        // Align text start to exact 64dp (21dp built-in margin + 43dp padding), matching TextSettingsCell & TextCheckCell
+        int startPad = AndroidUtilities.dp(iconRes != 0 ? 43 : 0);
+        int endPad = showChevron ? AndroidUtilities.dp(26) : 0;
+        TextView tv = cell.getTextView();
+        TextView vv = cell.getValueTextView();
+        if (tv != null) {
+            tv.setPadding(LocaleController.isRTL ? endPad : startPad, 0, LocaleController.isRTL ? startPad : endPad, 0);
+        }
+        if (vv != null) {
+            vv.setPadding(LocaleController.isRTL ? endPad : startPad, 0, LocaleController.isRTL ? startPad : endPad, AndroidUtilities.dp(12));
+        }
+        attachTrailingChevron(cell, showChevron);
         attachSpringPress(cell);
     }
 
@@ -720,10 +888,6 @@ public final class ColgramMenuChrome {
                     int w = getWidth();
                     int h = getHeight();
                     if (w <= 0 || h <= 0) return;
-                    if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
-                            || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) {
-                        return;
-                    }
 
                     boolean dark = Theme.isCurrentThemeDark();
                     boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
@@ -734,15 +898,15 @@ public final class ColgramMenuChrome {
                         cachedGlowH = h;
                         cachedGlowAccent = effAccent;
                         cachedGlowDark = dark;
-                        int glowCenter = withAlpha(effAccent, dark ? 0x22 : 0x12);
+                        int glowCenter = withAlpha(effAccent, dark ? 0x28 : 0x16);
                         cachedGlow = new android.graphics.RadialGradient(
-                                dp(40), dp(36), Math.max(dp(135), w * 0.46f),
+                                dp(44), dp(38), Math.max(dp(160), w * 0.56f),
                                 new int[]{glowCenter, 0x00000000},
                                 new float[]{0f, 1f},
                                 Shader.TileMode.CLAMP
                         );
                         glowPaint.setShader(cachedGlow);
-                        int sheenMid = dark ? 0x16FFFFFF : 0x24FFFFFF;
+                        int sheenMid = dark ? 0x18FFFFFF : 0x28FFFFFF;
                         cachedSheen = new LinearGradient(
                                 -w * 0.22f, 0, w * 0.22f, h * 0.6f,
                                 new int[]{0x00FFFFFF, sheenMid, 0x00FFFFFF},
@@ -750,6 +914,14 @@ public final class ColgramMenuChrome {
                                 Shader.TileMode.CLAMP
                         );
                         sheenPaint.setShader(cachedSheen);
+                    }
+
+                    // Always draw the soft Telegram-Premium-style radial aura behind the emblem (0 allocs, 0 timers)
+                    canvas.drawRect(0, 0, w, h, glowPaint);
+
+                    if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
+                            || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) {
+                        return;
                     }
 
                     // Subtle architectural bottom tint only when user explicitly enables effects + neon
@@ -792,9 +964,16 @@ public final class ColgramMenuChrome {
                     }
 
                     for (int layer = 0; layer < 2; layer++) {
-                        int wAlpha = dark ? (layer == 0 ? 0x06 : 0x08) : (layer == 0 ? 0x04 : 0x06);
+                        int wAlpha = dark ? (layer == 0 ? 0x0A : 0x0D) : (layer == 0 ? 0x06 : 0x09);
                         wavePaint.setColor(withAlpha(effAccent, wAlpha));
                         canvas.drawPath(cachedWavePaths[layer], wavePaint);
+                    }
+
+                    if (sheenProgress >= 0f && sheenProgress <= 1f && cachedSheen != null) {
+                        sheenMatrix.reset();
+                        sheenMatrix.setTranslate(-w * 0.35f + sheenProgress * w * 1.7f, 0f);
+                        cachedSheen.setLocalMatrix(sheenMatrix);
+                        canvas.drawRect(0, 0, w, h, sheenPaint);
                     }
 
                     // Interactive subtle tap ring when card is tapped and menu effects are enabled
@@ -810,13 +989,13 @@ public final class ColgramMenuChrome {
             card.setOutlineProvider(new android.view.ViewOutlineProvider() {
                 @Override
                 public void getOutline(View view, android.graphics.Outline outline) {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(16));
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(18));
                 }
             });
             card.setClipToOutline(true);
             card.setWillNotDraw(false);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(16), dp(15), dp(16), dp(14));
+            card.setPadding(dp(16), dp(16), dp(16), dp(15));
             card.setOnTouchListener((v, ev) -> {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     triggerRipple(ev.getX(), ev.getY());
@@ -832,16 +1011,16 @@ public final class ColgramMenuChrome {
 
             badgeIcon = new ImageView(context);
             badgeIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            badgeIcon.setPadding(dp(9), dp(9), dp(9), dp(9));
+            badgeIcon.setPadding(dp(10), dp(10), dp(10), dp(10));
             badgeIcon.setColorFilter(Color.WHITE);
-            topRow.addView(badgeIcon, LayoutHelper.createLinear(42, 42, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
+            topRow.addView(badgeIcon, LayoutHelper.createLinear(46, 46, Gravity.CENTER_VERTICAL, 0, 0, 14, 0));
 
             LinearLayout textCol = new LinearLayout(context);
             textCol.setOrientation(LinearLayout.VERTICAL);
             topRow.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
 
             titleView = new TextView(context);
-            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16.5f);
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f);
             titleView.setTypeface(AndroidUtilities.bold());
             titleView.setMaxLines(2);
             titleView.setEllipsize(TextUtils.TruncateAt.END);
@@ -854,11 +1033,11 @@ public final class ColgramMenuChrome {
             textCol.addView(subtitleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
             statusPill = new TextView(context);
-            statusPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f);
+            statusPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
             statusPill.setTypeface(AndroidUtilities.bold());
-            statusPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+            statusPill.setPadding(dp(10), dp(4.5f), dp(10), dp(4.5f));
             statusPill.setMaxLines(1);
-            statusPill.setMaxWidth(dp(136));
+            statusPill.setMaxWidth(dp(140));
             statusPill.setEllipsize(TextUtils.TruncateAt.END);
             topRow.addView(statusPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 8, 0, 0, 0));
 
@@ -1054,11 +1233,9 @@ public final class ColgramMenuChrome {
 
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(surfaceCol);
-            bg.setCornerRadius(dp(16));
-            int hairline = Theme.getColor(Theme.key_divider);
-            if (hairline != 0) {
-                bg.setStroke(1, hairline);
-            }
+            bg.setCornerRadius(dp(18));
+            int subtleRim = dark ? 0x14FFFFFF : 0x0C000000;
+            bg.setStroke(1, subtleRim);
             card.setBackground(bg);
 
             int effectiveIconRes = (!ColgramBuildFlags.KOLITI_ENABLED
@@ -1070,22 +1247,21 @@ public final class ColgramMenuChrome {
                     || effectiveIconRes == org.telegram.messenger.R.drawable.colgram_brand_logo;
             if (fullColorAsset) {
                 GradientDrawable badgeBg = new GradientDrawable();
-                badgeBg.setColor(withAlpha(effectiveAccent, dark ? 0x20 : 0x14));
-                badgeBg.setCornerRadius(dp(21));
+                badgeBg.setColor(withAlpha(effectiveAccent, dark ? 0x24 : 0x16));
+                badgeBg.setCornerRadius(dp(23));
+                badgeBg.setStroke(dp(1.2f), withAlpha(effectiveAccent, dark ? 0x55 : 0x35));
                 badgeIcon.setBackground(badgeBg);
                 badgeIcon.clearColorFilter();
                 badgeIcon.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                badgeIcon.setPadding(dp(1.5f), dp(1.5f), dp(1.5f), dp(1.5f));
+                badgeIcon.setPadding(dp(2f), dp(2f), dp(2f), dp(2f));
                 badgeIcon.setImageResource(effectiveIconRes);
             } else {
-                int iconBg = withAlpha(effectiveAccent, dark ? 0x26 : 0x18);
-                int iconComp = org.colgram.core.ColgramThemePolicy.compositeOver(iconBg, surfaceCol);
-                int iconInk = org.colgram.core.ColgramThemePolicy.ensureAccentReadable(
-                        effectiveAccent, iconComp, 0xFF93C5FD, 0xFF1565C0, 3.6);
-                badgeIcon.setBackground(Theme.createRoundRectDrawable(dp(12), iconBg));
+                int[] grad = resolveSquircleGradient(effectiveAccent);
+                int iconInk = org.colgram.core.ColgramThemePolicy.contrastInkOn(grad[0]);
+                badgeIcon.setBackground(createTelegramSquircleDrawable(effectiveAccent, 14f));
                 badgeIcon.setColorFilter(iconInk, android.graphics.PorterDuff.Mode.SRC_IN);
                 badgeIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                badgeIcon.setPadding(dp(9.5f), dp(9.5f), dp(9.5f), dp(9.5f));
+                badgeIcon.setPadding(dp(10.5f), dp(10.5f), dp(10.5f), dp(10.5f));
                 badgeIcon.setImageResource(effectiveIconRes);
             }
 
@@ -1112,21 +1288,22 @@ public final class ColgramMenuChrome {
             if (chips != null) {
                 for (String c : chips) {
                     if (TextUtils.isEmpty(c)) continue;
+                    boolean firstChip = (chipCount == 0);
                     TextView chip = new TextView(getContext());
                     chip.setText(c);
-                    chip.setTextColor(chipTextCol);
+                    chip.setTextColor(firstChip ? pillTextCol : chipTextCol);
                     chip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
                     chip.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
                     chip.setSingleLine(true);
                     chip.setGravity(Gravity.CENTER);
-                    chip.setMinHeight(dp(26));
+                    chip.setMinHeight(dp(27));
                     chip.setPadding(dp(10), dp(4), dp(10), dp(4));
                     GradientDrawable chipBg = new GradientDrawable();
-                    chipBg.setCornerRadius(dp(8));
-                    chipBg.setColor(chipBgCol);
+                    chipBg.setCornerRadius(dp(9.5f));
+                    chipBg.setColor(firstChip ? withAlpha(effectiveAccent, dark ? 0x20 : 0x12) : chipBgCol);
                     chip.setBackground(chipBg);
                     chipsRow.addView(chip, LayoutHelper.createLinear(
-                            LayoutHelper.WRAP_CONTENT, 26, Gravity.CENTER_VERTICAL,
+                            LayoutHelper.WRAP_CONTENT, 27, Gravity.CENTER_VERTICAL,
                             chipCount == 0 ? 0 : 6, 0, 0, 0));
                     chipCount++;
                 }

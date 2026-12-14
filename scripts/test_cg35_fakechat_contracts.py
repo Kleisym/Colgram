@@ -163,12 +163,11 @@ class TestCg35FakeChatContracts(unittest.TestCase):
         ):
             self.assertIn(sym, act_txt, f"missing swipe-to-reply guard: {sym}")
 
-        # 1:1 visual parity: 42dp header avatar, composer quick switch, overflow extras
+        # 1:1 visual parity: 42dp header avatar, zero alien composer switch button, overflow extras
         for sym in (
             "avatarView.setRoundRadius(AndroidUtilities.dp(21));",
             "int avatarSize = AndroidUtilities.dp(42);",
             '"42_42"',
-            "senderQuickSwitchBtn",
             "SUB_ADD_MEMBER",
             "SUB_WALLPAPER",
             "SUB_EXPORT_JSON",
@@ -178,6 +177,9 @@ class TestCg35FakeChatContracts(unittest.TestCase):
             "exportCurrentThreadJsonAsync()",
         ):
             self.assertIn(sym, act_txt, f"missing visual parity symbol: {sym}")
+
+        # Alien input-bar switch button MUST NOT exist in FakeChat composer
+        self.assertNotIn("senderQuickSwitchBtn", act_txt)
 
         # Native composer hint count strictly == 1
         self.assertEqual(act_txt.count("editText.setHint("), 1)
@@ -325,6 +327,93 @@ class TestCg35FakeChatContracts(unittest.TestCase):
             "0xFFA78BFA",
         ):
             self.assertNotIn(forbidden, list_txt, f"AI-slop artifact still present in FakeChatListActivity: {forbidden}")
+
+    def test_08_cg36_clean_composer_and_real_sticker_gif_sending(self):
+        act_txt = (TEMPLATES_DIR / "ColgramFakeChatActivity.java").read_text(encoding="utf-8")
+        store_txt = (CORE_DIR / "ColgramFakeChatStore.java").read_text(encoding="utf-8")
+
+        # 1. Clean 1:1 Telegram composer bar: ZERO senderQuickSwitchBtn / msg_replace button inside buildComposer
+        self.assertNotIn("senderQuickSwitchBtn", act_txt, "senderQuickSwitchBtn must be completely removed")
+        comp_start = act_txt.index("private void buildComposer(")
+        comp_end = act_txt.index("private boolean hasComposerText()", comp_start)
+        comp_body = act_txt[comp_start:comp_end]
+        self.assertNotIn("msg_replace", comp_body, "msg_replace button must NOT exist inside FakeChat composer bar")
+        self.assertEqual(
+            comp_body.count("inputRow.addView("),
+            3,
+            "inputRow must contain strictly 3 Telegram views: [emojiToggleBtn, editText, attachBtn]",
+        )
+        for sym in (
+            "inputRow.addView(emojiToggleBtn,",
+            "inputRow.addView(editText,",
+            "inputRow.addView(attachBtn,",
+            "toggleActiveSenderStealthily();",
+        ):
+            self.assertIn(sym, comp_body, f"missing clean composer symbol in buildComposer: {sym}")
+
+        # Stealth sender switch gives haptic + brief BulletinFactory feedback
+        for sym in (
+            "BulletinFactory.of(this).createSimpleBulletin(",
+            "Bulletin.DURATION_SHORT",
+            "HapticFeedbackConstants.KEYBOARD_TAP",
+        ):
+            self.assertIn(sym, act_txt, f"missing stealth sender feedback symbol: {sym}")
+
+        # 2. Full Sticker & GIF structured persistence/serialization in ColgramFakeChatStore
+        for sym in (
+            "public long documentId;",
+            "public long accessHash;",
+            'public String fileReferenceB64 = "";',
+            "public int dcId;",
+            'public String mimeType = "";',
+            'public String stickerAlt = "";',
+            "public byte[] getFileReferenceBytes()",
+            "public void setFileReferenceBytes(",
+            "public void applyDocumentMetadata(",
+            "public void syncDocumentMetaToServiceMeta()",
+            "public void hydrateDocumentMetaFromServiceMeta()",
+            "public static int[] clampGifDimensions(",
+            "public static String normalizeStickerOrGifMime(",
+            "buildPersistedServiceMetaJson(",
+            '"documentId"',
+            '"accessHash"',
+            '"fileReferenceB64"',
+            '"dcId"',
+            '"mimeType"',
+            '"stickerAlt"',
+            '"localMediaPath"',
+        ):
+            self.assertIn(sym, store_txt, f"missing Sticker/GIF store persistence symbol: {sym}")
+
+        # 3. Full 3-tab EmojiView + Sticker/GIF Quick Picker + TL_messageMediaDocument rendering in FakeChatActivity
+        for sym in (
+            "ev.fixBottomTabContainerTranslation = false;",
+            "ev.setAllow(true, true, true, false);",
+            "ev.setStickersBanned(false, false, 0L);",
+            "emojiView.setBottomInset(",
+            "emojiView.switchToGifRecent()",
+            "handlePickedGifObject(",
+            "downloadAndSendRemoteGif(",
+            "showStickerGifPickerSheet(",
+            "importLocalStickerOrGif(",
+            "populateFakeMessageFromDocument(",
+            "buildStickerOrGifDocument(",
+            "new TLRPC.TL_messageMediaDocument()",
+            "new TLRPC.TL_documentAttributeSticker()",
+            "new TLRPC.TL_documentAttributeAnimated()",
+            "new TLRPC.TL_documentAttributeImageSize()",
+            "new TLRPC.TL_documentAttributeVideo()",
+            "new TLRPC.TL_inputStickerSetEmpty()",
+            "MessageObject.isAnimatedStickerDocument(doc, true)",
+            "MessageObject.isVideoStickerDocument(doc)",
+            "ImageLoader.AUTOPLAY_FILTER",
+            "mdc.getStickerSets(MediaDataController.TYPE_IMAGE)",
+            "mdc.getRecentStickers(MediaDataController.TYPE_FAVE)",
+            "mdc.getRecentGifs()",
+            "R.drawable.msg_sticker",
+            "R.drawable.msg_gif",
+        ):
+            self.assertIn(sym, act_txt, f"missing Sticker/GIF picker or rendering symbol: {sym}")
 
 
 if __name__ == "__main__":

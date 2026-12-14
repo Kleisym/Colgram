@@ -686,6 +686,9 @@ public final class ColgramSpamGuard {
     }
 
     public static final int TINY_NON_PING_FAST_SKIP_LEN = 15;
+    private static final SpamReport SHORT_CLEAN_FAST_REPORT = new SpamReport(
+            0, false, false, false, false, false, "short_clean_fast_path",
+            Collections.emptyList(), Collections.emptySet(), "");
 
     /**
      * Fast-path filter for tiny non-ping messages (< 15 chars) without links, mentions,
@@ -725,8 +728,7 @@ public final class ColgramSpamGuard {
         String text = rawText == null ? "" : rawText;
         String meta = metadata == null ? "" : metadata;
         if (isTinyCleanFastSkip(text, meta, pingKind, isPing, hiddenOrMassEntity, hasInlineUrlButtons, hasUrlEntity)) {
-            return new SpamReport(0, false, false, false, false, false, "short_clean_fast_path",
-                    Collections.emptyList(), Collections.emptySet(), "");
+            return SHORT_CLEAN_FAST_REPORT;
         }
         NormalizedResult combined = normalizeText(meta.isEmpty() ? text : (text + "\n" + meta));
         List<String> factors = new ArrayList<>();

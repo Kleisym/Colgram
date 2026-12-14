@@ -16,6 +16,7 @@ import java.util.concurrent.Semaphore;
 /** Byte-preserving local shaping in front of the exact selected proxy, not another relay. */
 public final class ColgramLocalTcpFront implements AutoCloseable {
     private static final int SOCKET_BUFFER_BYTES = 262144;
+    static final int HIGH_SPEED_SOCKET_BUFFER_BYTES = 524288;
     private static final int STREAM_COPY_BUFFER_BYTES = 64 * 1024;
     private static final int MAX_POOLED_COPY_BUFFERS = 24;
     private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> COPY_BUFFER_POOL =
@@ -276,6 +277,8 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         try { socket.setKeepAlive(true); } catch (Throwable ignored) {}
         try { socket.setReceiveBufferSize(SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
         try { socket.setSendBufferSize(SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
+        try { socket.setReceiveBufferSize(HIGH_SPEED_SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
+        try { socket.setSendBufferSize(HIGH_SPEED_SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
     }
 
     private static void flushIfDrained(InputStream in, OutputStream out) throws IOException {

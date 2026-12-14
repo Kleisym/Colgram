@@ -2103,7 +2103,7 @@ public class ColgramProxyManager {
         if (ctx == null) return;
         if (shouldSkipWatchdogTick(
                 ColgramConfig.isWarpEnabled() && ColgramWarpTunnel.isUp(),
-                ColgramUiBridge.isAppInForeground(),
+                ColgramUiBridge.isForegroundOrLaunching(),
                 defaultNetworkLost,
                 ColgramPowerGuard.isScreenInteractive(ctx))) {
             return;
@@ -2148,9 +2148,12 @@ public class ColgramProxyManager {
                         boolean throttled = ColgramPowerGuard.shouldThrottle(ctx);
                         int tick = ++healthyWatchdogTicks;
                         if ((tick % (throttled ? 4 : 2)) == 1) {
-                            ColgramDpiBypass.reapStalledTcpSessions();
+                            boolean[] reapedMain = new boolean[1];
+                            if (ColgramDpiBypass.reapStalledTcpSessions(reapedMain) > 0 && reapedMain[0]) {
+                                tgnetSoftResume("reaped stalled main-dc");
+                            }
                         }
-                        if ((tick % (throttled ? 6 : 3)) == 1) {
+                        if ((tick % (throttled ? 4 : 2)) == 1) {
                             ColgramTelegramWsBridge.maintainForegroundPrewarmIfNeeded(ctx);
                         }
                         if ((tick % (throttled ? 8 : 4)) == 0

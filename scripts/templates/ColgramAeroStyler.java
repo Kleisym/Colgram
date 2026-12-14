@@ -487,7 +487,7 @@ public final class ColgramAeroStyler {
 
     /**
      * Applies native Telegram 12.x BottomSheet chrome: clean solid dialog surface,
-     * crisp 20dp top corners without artificial outer stroke borders, and edge-to-edge
+     * crisp 24dp top corners without artificial outer stroke borders, and edge-to-edge
      * navigation bar tinting across Day, Night, Dark Blue, Cyber, and custom themes.
      */
     public static void applyFlagshipSheetChrome(BottomSheet sheet, View root, Palette p) {
@@ -502,7 +502,7 @@ public final class ColgramAeroStyler {
         } catch (Throwable ignored) {}
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(p.sheetBgTop);
-        bg.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
+        bg.setCornerRadii(new float[]{dp(24), dp(24), dp(24), dp(24), 0, 0, 0, 0});
         root.setBackground(bg);
         if (Build.VERSION.SDK_INT >= 21) {
             root.setElevation(dp(12));

@@ -39,18 +39,57 @@ public final class ColgramAutoReplyPolicy {
         return String.format(Locale.US, "%02d:%02d", m / 60, m % 60);
     }
 
-    /** True when {@code dialogId} appears in the comma/space-separated blacklist string. */
+    /** True when {@code dialogId} appears in the comma/space-separated blacklist string (zero-alloc, zero-regex hot path). */
     public static boolean isBlacklisted(long dialogId, String blacklistCsv) {
-        if (blacklistCsv == null || blacklistCsv.trim().isEmpty()) {
+        if (blacklistCsv == null || blacklistCsv.isEmpty()) {
             return false;
         }
-        String target = Long.toString(dialogId);
-        for (String token : blacklistCsv.split("[,;\\s]+")) {
-            if (target.equals(token.trim())) {
+        int len = blacklistCsv.length();
+        int i = 0;
+        while (i < len) {
+            while (i < len && isBlacklistSep(blacklistCsv.charAt(i))) {
+                i++;
+            }
+            int start = i;
+            while (i < len && !isBlacklistSep(blacklistCsv.charAt(i))) {
+                i++;
+            }
+            if (i > start && tokenEqualsLong(blacklistCsv, start, i, dialogId)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean tokenEqualsLong(String s, int start, int end, long expected) {
+        int pos = start;
+        boolean neg = false;
+        char first = s.charAt(pos);
+        if (first == '-') {
+            neg = true;
+            pos++;
+            if (pos >= end) return false;
+        } else if (first == '+') {
+            return false;
+        }
+        // Reject leading zeros on multi-digit tokens so "007" does not match Long.toString(7)
+        if ((end - pos) > 1 && s.charAt(pos) == '0') return false;
+        long acc = 0L;
+        while (pos < end) {
+            char c = s.charAt(pos++);
+            if (c < '0' || c > '9') return false;
+            int digit = c - '0';
+            if (acc < (Long.MIN_VALUE + digit) / 10L) return false;
+            acc = acc * 10L - digit;
+        }
+        if (neg) {
+            return acc == expected;
+        }
+        return acc != Long.MIN_VALUE && (-acc) == expected;
+    }
+
+    private static boolean isBlacklistSep(char c) {
+        return c == ',' || c == ';' || Character.isWhitespace(c);
     }
 
     /** Matches Telegram's DialogObject.isEncryptedDialog / isFolderDialogId (requires sign bit 0!). */
@@ -156,15 +195,20 @@ public final class ColgramAutoReplyPolicy {
         return primaryText;
     }
 
-    /** Replaces Business placeholders ({name}, {first_name}, {username}, {time}) safely. */
+    /** Replaces Business placeholders ({name}, {first_name}, {username}, {time}) safely without regex allocations. */
     public static String renderTemplate(String template, String fullName, String username, int hour, int minute) {
         if (template == null) return "";
+        if (template.indexOf('{') < 0) return template;
         String cleanName = (fullName != null && !fullName.trim().isEmpty()) ? fullName.trim() : "друг";
         int space = cleanName.indexOf(' ');
         String firstName = space > 0 ? cleanName.substring(0, space) : cleanName;
-        String cleanUser = (username != null && !username.trim().isEmpty())
-                ? ("@" + username.trim().replaceFirst("^@", ""))
-                : cleanName;
+        String cleanUser;
+        if (username != null && !username.trim().isEmpty()) {
+            String trimmedUser = username.trim();
+            cleanUser = trimmedUser.startsWith("@") ? trimmedUser : ("@" + trimmedUser);
+        } else {
+            cleanUser = cleanName;
+        }
         String timeStr = String.format(Locale.US, "%02d:%02d",
                 Math.floorMod(hour, 24), Math.floorMod(minute, 60));
 

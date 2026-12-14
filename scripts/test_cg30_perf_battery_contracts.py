@@ -193,7 +193,7 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         _assert_uniform_eol(self, TEMPLATES / "ColgramSettingsActivity.java", expect_crlf=True)
         self.assertIn("NETWORK_STATE_POLL_INTERVAL_MS = 3000L", csa)
         self.assertIn("ColgramPowerGuard.isPowerSaveMode(pollCtx)", csa)
-        self.assertIn("uiHandler.postDelayed(this, NETWORK_STATE_POLL_INTERVAL_MS);", csa)
+        self.assertIn("uiHandler.postDelayed(this, powerSave ? 5000L : NETWORK_STATE_POLL_INTERVAL_MS);", csa)
         self.assertNotIn("uiHandler.postDelayed(this, 1500L);", csa)
 
         # 7. Patch scripts pure LF

@@ -414,6 +414,9 @@ public final class ColgramWarp {
         try {
             r = ColgramHttp.post(REG_URL, body.toString(), null);
         } catch (java.io.IOException firstFailure) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Регистрация WARP отменена");
+            }
             Log.w(TAG, "WARP registration attempt 1 failed (" + firstFailure.getMessage()
                     + "); refreshing DoH/DPI bypass and retrying");
             try {
@@ -423,6 +426,9 @@ public final class ColgramWarp {
                 }
                 ColgramDohResolver.resolve("api.cloudflareclient.com");
             } catch (Throwable ignored) {}
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Регистрация WARP отменена");
+            }
             r = ColgramHttp.post(REG_URL, body.toString(), null);
         }
         if (r.code == 409) throw new Exception("устройство уже зарегистрировано");

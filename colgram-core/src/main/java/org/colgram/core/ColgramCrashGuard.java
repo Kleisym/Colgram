@@ -9,8 +9,11 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * ColgramCrashGuard — makes a crash say what it was.
@@ -47,10 +50,19 @@ public final class ColgramCrashGuard {
     private static final int MAX_BYTES = 256 * 1024;
     /** Hard upper bound when reading crash logs into RAM for redaction or diagnostics. */
     private static final int MAX_REDACT_BYTES = 512 * 1024;
+    /** Bounded in-memory ring for non-fatal hook errors (zero disk I/O on hot path). */
+    public static final int NON_FATAL_RING_CAP = 64;
+    private static final long NON_FATAL_RATE_LIMIT_MS = 1_000L;
+    private static final int NON_FATAL_RATE_MAP_CAP = 128;
 
     private static volatile boolean installed;
     private static volatile Context storedAppContext;
     private static Thread.UncaughtExceptionHandler previousHandler;
+    private static final Object NON_FATAL_LOCK = new Object();
+    private static final String[] nonFatalRing = new String[NON_FATAL_RING_CAP];
+    private static int nonFatalHead = 0;
+    private static int nonFatalCount = 0;
+    private static final ConcurrentHashMap<String, Long> nonFatalLastRecordedAtMs = new ConcurrentHashMap<>();
 
     private ColgramCrashGuard() {}
 
@@ -260,5 +272,77 @@ public final class ColgramCrashGuard {
         }
         write(new File(ctx.getFilesDir(), FILE_NAME),
                 header("note") + ColgramSecurityPolicy.redactSensitiveLogs(message == null ? "" : message) + "\n");
+    }
+
+    /**
+     * Records a caught non-fatal background/hook failure into a bounded in-memory ring buffer
+     * with per-source rate limiting (1 entry/sec per tag, max 64 entries, zero disk I/O).
+     */
+    public static void recordNonFatal(String source, Throwable throwable) {
+        try {
+            String tag = (source == null || source.isEmpty()) ? "hook" : source;
+            long now = System.currentTimeMillis();
+            Long prev = nonFatalLastRecordedAtMs.get(tag);
+            if (prev != null && (now - prev) < NON_FATAL_RATE_LIMIT_MS) {
+                return;
+            }
+            if (nonFatalLastRecordedAtMs.size() >= NON_FATAL_RATE_MAP_CAP
+                    && !nonFatalLastRecordedAtMs.containsKey(tag)) {
+                nonFatalLastRecordedAtMs.entrySet().removeIf(
+                        e -> e.getValue() == null || (now - e.getValue()) > 60_000L);
+                if (nonFatalLastRecordedAtMs.size() >= NON_FATAL_RATE_MAP_CAP) {
+                    java.util.Iterator<String> it = nonFatalLastRecordedAtMs.keySet().iterator();
+                    if (it.hasNext()) {
+                        it.next();
+                        it.remove();
+                    }
+                }
+            }
+            nonFatalLastRecordedAtMs.put(tag, now);
+
+            String errName = throwable == null ? "null" : throwable.getClass().getSimpleName();
+            String errMsg = (throwable == null || throwable.getMessage() == null) ? "" : throwable.getMessage();
+            if (errMsg.length() > 160) {
+                errMsg = errMsg.substring(0, 160);
+            }
+            String entry = now + " [" + tag + "] " + errName
+                    + (errMsg.isEmpty() ? "" : (": " + ColgramSecurityPolicy.redactSensitiveLogs(errMsg)));
+            synchronized (NON_FATAL_LOCK) {
+                nonFatalRing[nonFatalHead] = entry;
+                nonFatalHead = (nonFatalHead + 1) % NON_FATAL_RING_CAP;
+                if (nonFatalCount < NON_FATAL_RING_CAP) {
+                    nonFatalCount++;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Returns an oldest-to-newest snapshot of recent non-fatal hook errors. */
+    public static List<String> snapshotNonFatalRing() {
+        synchronized (NON_FATAL_LOCK) {
+            if (nonFatalCount == 0) return java.util.Collections.emptyList();
+            List<String> out = new ArrayList<>(nonFatalCount);
+            int start = (nonFatalHead - nonFatalCount + NON_FATAL_RING_CAP) % NON_FATAL_RING_CAP;
+            for (int i = 0; i < nonFatalCount; i++) {
+                String line = nonFatalRing[(start + i) % NON_FATAL_RING_CAP];
+                if (line != null) out.add(line);
+            }
+            return out;
+        }
+    }
+
+    public static int getNonFatalRingSize() {
+        synchronized (NON_FATAL_LOCK) {
+            return nonFatalCount;
+        }
+    }
+
+    public static void clearNonFatalRingForTest() {
+        synchronized (NON_FATAL_LOCK) {
+            java.util.Arrays.fill(nonFatalRing, null);
+            nonFatalHead = 0;
+            nonFatalCount = 0;
+        }
+        nonFatalLastRecordedAtMs.clear();
     }
 }

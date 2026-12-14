@@ -187,7 +187,9 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("public static String getLiveTelemetrySummary()", ws)
         self.assertIn("public static int getLastHandshakeRttMs()", ws)
         self.assertIn("public static int getPrewarmedTotalCount()", ws)
-        replenish = extract_method(ws, "private static void replenishPrewarmedAsync(")
+        replenish_wrapper = extract_method(ws, "private static void replenishPrewarmedAsync(")
+        self.assertIn("replenishHotPoolAsync(normDc, media, maxToSpawn);", replenish_wrapper)
+        replenish = extract_method(ws, "private static void replenishHotPoolAsync(")
         self.assertIn("!isForegroundActiveForPrewarm()", replenish)
         self.assertIn("int deficit = Math.min(Math.max(1, maxToSpawn), freeSlots);", replenish)
         self.assertIn(
@@ -220,8 +222,8 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertNotIn("setSendBufferSize(262144)", race)
 
         pump = extract_method(ws, "public static long pumpUpstreamFrames(")
-        self.assertIn("ColgramDpiBypass.borrowRelayBuffer()", pump)
-        self.assertIn("ColgramDpiBypass.recycleRelayBuffer(buf)", pump)
+        self.assertIn("ColgramDpiBypass.borrowHighSpeedRelayBuffer()", pump)
+        self.assertIn("ColgramDpiBypass.recycleHighSpeedRelayBuffer(buf)", pump)
         self.assertIn("session.socket.setSoTimeout(0)", pump)
         self.assertNotIn("sendPing(", pump)
 
@@ -318,7 +320,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
 
         bot = read_text(CORE / "ColgramBotSync.java")
         bot_loop = extract_method(bot, "private static void ensureMtprotoBotLoop(")
-        self.assertIn("ColgramPowerGuard.shouldThrottle(context)", bot_loop)
+        self.assertIn("ColgramPowerGuard.shouldThrottle(appCtx)", bot_loop)
         self.assertIn("180_000L", bot_loop)
         self.assertIn("stageQueue", bot)
 

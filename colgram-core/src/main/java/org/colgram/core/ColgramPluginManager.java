@@ -19,6 +19,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * ColgramPluginManager — ExteraGram/AyuGram-compatible plugin engine and store manager.
@@ -55,7 +60,46 @@ public class ColgramPluginManager {
 
     private static final List<PluginInfo> loadedPlugins = Collections.synchronizedList(new ArrayList<>());
     private static final Map<String, PluginInfo> activeCommands = Collections.synchronizedMap(new HashMap<>());
+    private static final ExecutorService PLUGIN_TASK_EXECUTOR = createBoundedPluginExecutor();
+    private static volatile android.os.Handler cachedMainHandler;
     private static Context appContext = null;
+
+    private static ExecutorService createBoundedPluginExecutor() {
+        AtomicInteger seq = new AtomicInteger(1);
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                3,
+                3,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(32),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-plugin-worker-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    private static android.os.Handler getMainHandlerSafe() {
+        android.os.Handler h = cachedMainHandler;
+        if (h != null) return h;
+        try {
+            android.os.Looper looper = android.os.Looper.getMainLooper();
+            if (looper != null) {
+                h = new android.os.Handler(looper);
+                cachedMainHandler = h;
+                return h;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
     private static File internalPluginsDir = null;
     private static File externalPluginsDir = null;
     private static File legacyPublicPluginsDir = null;
@@ -383,13 +427,17 @@ public class ColgramPluginManager {
         } else if ("calc".equals(cmd) || "py".equals(cmd) || "eval".equals(cmd)) {
             final long targetDialog = dialogId;
             final String codeArg = args;
-            new Thread(() -> {
-                String res = ColgramPythonEngine.executePluginCode(codeArg);
-                if (res == null) {
-                    res = ColgramPythonEngine.executeCode(codeArg);
+            PLUGIN_TASK_EXECUTOR.execute(() -> {
+                try {
+                    String res = ColgramPythonEngine.executePluginCode(codeArg);
+                    if (res == null) {
+                        res = ColgramPythonEngine.executeCode(codeArg);
+                    }
+                    ColgramPythonEngine.sendMessage(safeAcc, targetDialog, "🐍 Результат: " + res);
+                } catch (Throwable t) {
+                    ColgramCrashGuard.recordNonFatal("plugin_py_cmd", t);
                 }
-                ColgramPythonEngine.sendMessage(safeAcc, targetDialog, "🐍 Результат: " + res);
-            }, "colgram-py-cmd").start();
+            });
             return true;
         } else if ("ping".equals(cmd) || "id".equals(cmd) || "del".equals(cmd) || "help".equals(cmd) || "plugins".equals(cmd)) {
             return ColgramPythonEngine.handleCommand(safeAcc, dialogId, 0, "." + cmd + (args == null || args.isEmpty() ? "" : (" " + args)));
@@ -405,7 +453,7 @@ public class ColgramPluginManager {
         }
 
         if (ColgramPythonEngine.isPythonReady() && ColgramPythonEngine.isShimCommandRegistered(cmd)) {
-            new Thread(() -> dispatchExteraShimCommand(safeAcc, dialogId, cmd, args), "colgram-extera-cmd").start();
+            PLUGIN_TASK_EXECUTOR.execute(() -> dispatchExteraShimCommand(safeAcc, dialogId, cmd, args));
             return true;
         }
 
@@ -499,14 +547,16 @@ public class ColgramPluginManager {
         try {
             final Context ctx = ColgramPythonEngine.appContext();
             if (ctx == null) return;
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
-                    android.widget.Toast.makeText(ctx, text, android.widget.Toast.LENGTH_SHORT).show());
+            android.os.Handler h = getMainHandlerSafe();
+            if (h != null) {
+                h.post(() -> android.widget.Toast.makeText(ctx, text, android.widget.Toast.LENGTH_SHORT).show());
+            }
         } catch (Throwable ignored) {
         }
     }
 
     private static void handleSpamCommand(int account, long dialogId, String args) {
-        new Thread(() -> {
+        PLUGIN_TASK_EXECUTOR.execute(() -> {
             try {
                 String[] parts = args.split("\\s+", 2);
                 int count = Integer.parseInt(parts[0]);
@@ -519,7 +569,7 @@ public class ColgramPluginManager {
             } catch (Throwable t) {
                 ColgramPythonEngine.sendMessage(account, dialogId, "Использование: `.spam <кол-во> <текст>`");
             }
-        }).start();
+        });
     }
 
     /**
@@ -527,14 +577,14 @@ public class ColgramPluginManager {
      */
     private static void handleExportCommand(long dialogId) {
         toast("Собираю экспорт диалога…");
-        new Thread(() -> {
+        PLUGIN_TASK_EXECUTOR.execute(() -> {
             final java.io.File file = ColgramChatExport.exportDialog(dialogId);
             if (file != null) {
                 toast("Экспорт готов: " + file.getAbsolutePath());
             } else {
                 toast("Экспорт не удался: в кэше нет сообщений этого диалога");
             }
-        }, "colgram-export").start();
+        });
     }
 
     private static void handleInfoCommand(int account, long dialogId) {

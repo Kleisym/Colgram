@@ -135,7 +135,7 @@ class TestCg35NativeUiContracts(unittest.TestCase):
             "Theme.getColor(Theme.key_actionBarDefaultIcon)",
             "Theme.getColor(Theme.key_actionBarDefaultSelector)",
             "Theme.getColor(Theme.key_windowBackgroundWhiteBlueHeader)",
-            "Theme.createRoundRectDrawable(dp(9), fillColor)",
+            "createTelegramSquircleDrawable(",
         ):
             self.assertIn(sym, chrome, f"ColgramMenuChrome.java missing native Telegram token: {sym}")
 

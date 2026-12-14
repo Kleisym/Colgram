@@ -847,7 +847,7 @@ class Cg16FixLocksTest(unittest.TestCase):
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
         self.assertIn("wrapBufferedOutput(", wss)
-        self.assertIn("32768", wss)
+        self.assertIn("WS_STREAM_BUFFER_BYTES = 65_536", wss)
 
     def test_proxylist_and_ui_chrome_locks(self):
         tg_ui = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui"
@@ -875,7 +875,7 @@ class Cg16FixLocksTest(unittest.TestCase):
         tcc = _read(tg_ui / "Cells" / "TextCheckCell.java")
         self.assertIn("// colgram-textcheck-dynamic-layout-v2", tcc)
         self.assertIn("boolean colgramHasValue = !TextUtils.isEmpty(valueTextView.getText());", tcc)
-        self.assertIn("AndroidUtilities.dp(62)", tcc)
+        self.assertIn("AndroidUtilities.dp(64)", tcc)
         self.assertIn("AndroidUtilities.dp(padding)", tcc)
 
 

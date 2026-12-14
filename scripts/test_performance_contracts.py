@@ -522,7 +522,7 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
         self.assertIn("if (!fg && !shouldKeepBackgroundAlive())", start_hb)
         self.assertIn("stopHeartbeat();", start_hb)
         idx_stop = start_hb.index("stopHeartbeat();")
-        idx_post = start_hb.index("handler.postDelayed(this, delay);")
+        idx_post = start_hb.index("curHandler.postDelayed(this, delay);")
         self.assertLess(idx_stop, idx_post)
         self.assertIn("return;", start_hb[idx_stop:idx_post])
 

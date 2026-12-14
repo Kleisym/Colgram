@@ -2718,26 +2718,26 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 if (position == openOwnProfileRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Открыть мой профиль",
                             "Посмотреть шапку, плавающие подарки и вкладку «Подарки»",
-                            R.drawable.msg_openprofile, ColgramMenuChrome.COLOR_EMERALD, false);
+                            R.drawable.msg_openprofile, ColgramMenuChrome.COLOR_EMERALD, false, true);
                 } else if (position == catalogQuickAddRow) {
                     int catSize = collectLiveCatalogGifts().size();
                     String catSub = catSize > 0
                             ? ("Все " + catSize + " реальных подарков Telegram · добавить как обычный или NFT в 1 тап")
                             : "Открыть живой каталог подарков Telegram";
                     ColgramMenuChrome.applyDetailIcon(d, "Каталог подарков Telegram (Живой)",
-                            catSub, R.drawable.menu_stars_gift, ColgramMenuChrome.COLOR_AMBER, true);
+                            catSub, R.drawable.menu_stars_gift, ColgramMenuChrome.COLOR_AMBER, true, true);
                 } else if (position == addGiftRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Коллекционные NFT-подарки (Конструктор)",
                             "Пресеты, 3D-модели апгрейда, 24 палитры Telegram + HEX, #номер, редкость и тема шапки",
-                            R.drawable.msg_add, ColgramMenuChrome.COLOR_VIOLET, true);
+                            R.drawable.msg_add, ColgramMenuChrome.COLOR_VIOLET, true, true);
                 } else if (position == stickerGiftRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Любой стикер / премиум-эмодзи как подарок",
                             "Выберите любой анимированный TGS/WebM стикер из ваших наборов или TG Premium эмодзи",
-                            R.drawable.msg_emoji_stickers, ColgramMenuChrome.COLOR_CYAN, !cachedGifts.isEmpty());
+                            R.drawable.msg_emoji_stickers, ColgramMenuChrome.COLOR_CYAN, !cachedGifts.isEmpty(), true);
                 } else if (position == clearAllGiftsRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Очистить все локальные подарки",
                             "Удалить все " + cachedGifts.size() + " подарков (остальные настройки профиля останутся)",
-                            R.drawable.msg_delete, ColgramMenuChrome.COLOR_CRIMSON, false);
+                            R.drawable.msg_delete, ColgramMenuChrome.COLOR_CRIMSON, false, false);
                 } else if (position == verifiedModeRow) {
                     String val;
                     if (ColgramLocalProfileStore.VERIFIED_OFFICIAL.equals(cos.verifiedMode)) {
@@ -2750,7 +2750,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         val = "Выключено";
                     }
                     ColgramMenuChrome.applyDetailIcon(d, "Галочка и значок верификации", val,
-                            R.drawable.verified_area, ColgramMenuChrome.COLOR_BLUE, true);
+                            R.drawable.verified_area, ColgramMenuChrome.COLOR_BLUE, true, true);
                 } else if (position == emojiStatusRow) {
                     String val;
                     if (cos.emojiStatusCollectibleGiftId > 0L) {
@@ -2762,7 +2762,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         val = "Не выбран";
                     }
                     ColgramMenuChrome.applyDetailIcon(d, "Локальный эмодзи-статус", val,
-                            R.drawable.menu_feature_status, ColgramMenuChrome.COLOR_CYAN, true);
+                            R.drawable.menu_feature_status, ColgramMenuChrome.COLOR_CYAN, true, true);
                 } else if (position == profileColorRow) {
                     String val;
                     if (cos.profileColorId == ColgramLocalProfileStore.PROFILE_COLOR_CUSTOM) {
@@ -2775,43 +2775,43 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         val = "По умолчанию";
                     }
                     ColgramMenuChrome.applyDetailIcon(d, "Цвет фона шапки профиля", val,
-                            R.drawable.menu_profile_colors, ColgramMenuChrome.COLOR_VIOLET, true);
+                            R.drawable.menu_profile_colors, ColgramMenuChrome.COLOR_VIOLET, true, true);
                 } else if (position == profilePatternRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Узор фона шапки профиля",
                             cos.profilePatternDocId != 0L ? ("Установлен (#" + cos.profilePatternDocId + ")") : "Не выбран",
-                            R.drawable.msg_emoji_smiles, ColgramMenuChrome.COLOR_ROSE, true);
+                            R.drawable.msg_emoji_smiles, ColgramMenuChrome.COLOR_ROSE, true, true);
                 } else if (position == accentColorRow) {
                     String val = cos.accentColorId >= 0
                             ? (cos.accentColorId < PEER_COLOR_NAMES.length ? PEER_COLOR_NAMES[cos.accentColorId] : ("Палитра #" + cos.accentColorId))
                             : "По умолчанию";
                     ColgramMenuChrome.applyDetailIcon(d, "Цвет имени и ответов (Акцент)", val,
-                            R.drawable.msg_colors, ColgramMenuChrome.COLOR_TEAL, true);
+                            R.drawable.msg_colors, ColgramMenuChrome.COLOR_TEAL, true, true);
                 } else if (position == accentPatternRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Узор цитат и ответов",
                             cos.accentPatternDocId != 0L ? ("Установлен (#" + cos.accentPatternDocId + ")") : "Не выбран",
-                            R.drawable.msg_customize, ColgramMenuChrome.COLOR_INDIGO, true);
+                            R.drawable.msg_customize, ColgramMenuChrome.COLOR_INDIGO, true, true);
                 } else if (position == starRatingRow) {
                     String val = cos.starRatingEnabled
                             ? ("Уровень " + cos.starRatingLevel + " · " + cos.starRatingStars + " зв.")
                             : "Выключено";
                     ColgramMenuChrome.applyDetailIcon(d, "Локальный рейтинг звёзд", val,
-                            R.drawable.filled_rating_crown, ColgramMenuChrome.COLOR_AMBER, true);
+                            R.drawable.filled_rating_crown, ColgramMenuChrome.COLOR_AMBER, true, true);
                 } else if (position == bioOverrideRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Локальное «О себе» (Bio)",
                             TextUtils.isEmpty(cos.bioOverride) ? "Не задано (используется реальное)" : cos.bioOverride,
-                            R.drawable.msg_edit, ColgramMenuChrome.COLOR_EMERALD, false);
+                            R.drawable.msg_edit, ColgramMenuChrome.COLOR_EMERALD, false, true);
                 } else if (position == exportJsonRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Экспортировать профиль (JSON)",
                             "Скопировать все локальные подарки и оформление в буфер",
-                            R.drawable.msg_share, ColgramMenuChrome.COLOR_EMERALD, true);
+                            R.drawable.msg_share, ColgramMenuChrome.COLOR_EMERALD, true, false);
                 } else if (position == importJsonRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Импортировать профиль (JSON)",
                             "Восстановить локальные подарки и оформление из текста",
-                            R.drawable.msg_download, ColgramMenuChrome.COLOR_BLUE, true);
+                            R.drawable.msg_download, ColgramMenuChrome.COLOR_BLUE, true, false);
                 } else if (position == resetAccountRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Сбросить всё для этого аккаунта",
                             "Удалить все локальные подарки, значки и цвета",
-                            R.drawable.msg_clear, ColgramMenuChrome.COLOR_CRIMSON, false);
+                            R.drawable.msg_clear, ColgramMenuChrome.COLOR_CRIMSON, false, false);
                 }
             } else if (type == VIEW_TYPE_INFO) {
                 TextInfoPrivacyCell cell = (TextInfoPrivacyCell) holder.itemView;

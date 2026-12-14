@@ -148,6 +148,18 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     private final ConcurrentHashMap<String, Set<Integer>> deletedMessagesByDialog = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ConcurrentHashMap<Integer, String>> collapsedSpamByDialog = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> shadowPreviewCache = new ConcurrentHashMap<>();
+    private static final int MAX_SHADOW_PREVIEW_CACHE_RAM = 4096;
+    private static final int MAX_COLLAPSED_SPAM_DIALOGS_RAM = 256;
+    private static final int MAX_COLLAPSED_SPAM_PER_DIALOG_RAM = 128;
+    private static final int MAX_PENDING_PURGES_LOAD = 4096;
+    private static final int MAX_MEDIA_REV_PROBE_CACHE = 2048;
+    private final java.util.Map<String, Boolean> mediaRevisionProbeCache =
+            new java.util.LinkedHashMap<String, Boolean>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_MEDIA_REV_PROBE_CACHE;
+                }
+            };
     private final AtomicInteger collapsedInsertTick = new AtomicInteger(0);
     private final AtomicInteger shadowInsertTick = new AtomicInteger(0);
     private final Set<String> deletedDialogsCache = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -845,8 +857,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 values.put(COL_BLOCK_USER_ID, userId);
                 values.put(COL_BLOCK_ADDED_AT, System.currentTimeMillis());
                 db.insertWithOnConflict(TABLE_BLOCKED_USERS, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-            } catch (Exception e) {
-                // Never let this throw into the message pipeline.
+            } catch (Throwable t) {
+                ColgramCrashGuard.recordNonFatal("db_block_notify", t);
             }
         }
     }
@@ -1028,19 +1040,35 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public void removeMessageDeleted(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return;
+        removeMessageDeletedMemoryOnly(account, dialogId, messageId);
+        removeMessageDeletedDiskOnly(account, dialogId, messageId);
+    }
+
+    public void removeMessageDeletedMemoryOnly(int account, long dialogId, int messageId) {
+        if (dialogId == 0L || messageId == 0) return;
         int acc = normAccount(account);
-        if (!deletedCachesLoaded) {
+        if (!deletedCachesLoaded && pendingPurgesDuringLoad.size() < MAX_PENDING_PURGES_LOAD) {
             pendingPurgesDuringLoad.add(accountMsgKey(acc, dialogId, messageId));
         }
-        Set<Integer> dialogSet = deletedMessagesByDialog.get(accountDialogKey(acc, dialogId));
+        String key = accountDialogKey(acc, dialogId);
+        Set<Integer> dialogSet = deletedMessagesByDialog.get(key);
         if (dialogSet != null) {
             dialogSet.remove(messageId);
+            if (dialogSet.isEmpty()) {
+                deletedMessagesByDialog.remove(key, dialogSet);
+            }
         }
+    }
+
+    public void removeMessageDeletedDiskOnly(int account, long dialogId, int messageId) {
+        if (dialogId == 0L || messageId == 0) return;
+        int acc = normAccount(account);
         try {
             getWritableDatabase().delete(TABLE_DELETED,
                     COL_ACCOUNT + "=? AND " + COL_DEL_DIALOG_ID + "=? AND " + COL_DEL_MSG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_remove_deleted", t);
         }
     }
 
@@ -1071,8 +1099,10 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         ConcurrentHashMap<Integer, String> spamMap = collapsedSpamByDialog != null ? collapsedSpamByDialog.get(accDidKey) : null;
         for (Integer id : messageIds) {
             if (id == null || id == 0) continue;
-            if (!deletedCachesLoaded && pendingPurgesDuringLoad != null) {
-                pendingPurgesDuringLoad.add(accountMsgKey(acc, dialogId, id));
+            String msgKey = accountMsgKey(acc, dialogId, id);
+            if (!deletedCachesLoaded && pendingPurgesDuringLoad != null
+                    && pendingPurgesDuringLoad.size() < MAX_PENDING_PURGES_LOAD) {
+                pendingPurgesDuringLoad.add(msgKey);
             }
             if (dialogSet != null) {
                 dialogSet.remove(id);
@@ -1081,8 +1111,19 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 spamMap.remove(id);
             }
             if (shadowPreviewCache != null) {
-                shadowPreviewCache.remove(accountMsgKey(acc, dialogId, id));
+                shadowPreviewCache.remove(msgKey);
             }
+            if (mediaRevisionProbeCache != null) {
+                synchronized (mediaRevisionProbeCache) {
+                    mediaRevisionProbeCache.put(msgKey, Boolean.FALSE);
+                }
+            }
+        }
+        if (dialogSet != null && dialogSet.isEmpty()) {
+            deletedMessagesByDialog.remove(accDidKey, dialogSet);
+        }
+        if (spamMap != null && spamMap.isEmpty()) {
+            collapsedSpamByDialog.remove(accDidKey, spamMap);
         }
     }
 
@@ -1180,7 +1221,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 shadowStmt.executeUpdateDelete();
             }
             db.setTransactionSuccessful();
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_purge_disk", t);
         } finally {
             if (delStmt != null) try { delStmt.close(); } catch (Throwable ignored) {}
             if (editStmt != null) try { editStmt.close(); } catch (Throwable ignored) {}
@@ -1265,7 +1307,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             values.put(COL_DEL_DLG_TIMESTAMP, System.currentTimeMillis());
             values.put(COL_DEL_DLG_TITLE, title == null ? "" : title);
             db.insertWithOnConflict(TABLE_DELETED_DIALOGS, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_mark_dlg_deleted", t);
         }
     }
 
@@ -1276,13 +1319,24 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public void clearDialogDeleted(int account, long dialogId) {
         if (dialogId == 0) return;
+        clearDialogDeletedMemoryOnly(account, dialogId);
+        clearDialogDeletedDiskOnly(account, dialogId);
+    }
+
+    public void clearDialogDeletedMemoryOnly(int account, long dialogId) {
+        if (dialogId == 0) return;
+        deletedDialogsCache.remove(accountDialogKey(normAccount(account), dialogId));
+    }
+
+    public void clearDialogDeletedDiskOnly(int account, long dialogId) {
+        if (dialogId == 0) return;
         int acc = normAccount(account);
-        deletedDialogsCache.remove(accountDialogKey(acc, dialogId));
         try {
             getWritableDatabase().delete(TABLE_DELETED_DIALOGS,
                     COL_ACCOUNT + "=? AND " + COL_DEL_DLG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId)});
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_clear_dlg_deleted", t);
         }
     }
 
@@ -1351,8 +1405,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 values.put(COL_EDIT_ENTITIES, normEntities);
             }
             db.insert(TABLE_EDITS, null, values);
-        } catch (Exception e) {
-            // Silently handle
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_save_edit", t);
         }
     }
 
@@ -1520,8 +1574,13 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 values.put(COL_MEDIA_TL, cleanTl);
             }
             db.insert(TABLE_MEDIA, null, values);
-        } catch (Exception e) {
-            // Silently handle — never break Telegram's update loop over history bookkeeping.
+            if (mediaRevisionProbeCache != null) {
+                synchronized (mediaRevisionProbeCache) {
+                    mediaRevisionProbeCache.put(accountMsgKey(acc, dialogId, messageId), Boolean.TRUE);
+                }
+            }
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_save_media_rev", t);
         }
     }
 
@@ -1589,13 +1648,13 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                             cursor.isNull(7) ? null : cursor.getString(7)));
                 }
             }
-        } catch (Exception e) {
-            // Silently handle
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_get_media_rev", t);
         }
         return out;
     }
 
-    /** True when at least one revision exists — cheap existence probe for menu gating. */
+    /** True when at least one revision exists — cheap existence probe for menu gating (LRU cached). */
     public boolean hasMediaRevisions(long dialogId, int messageId) {
         return hasMediaRevisions(0, dialogId, messageId);
     }
@@ -1603,15 +1662,30 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public boolean hasMediaRevisions(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return false;
         int acc = normAccount(account);
+        String probeKey = accountMsgKey(acc, dialogId, messageId);
+        if (mediaRevisionProbeCache != null) {
+            synchronized (mediaRevisionProbeCache) {
+                Boolean cached = mediaRevisionProbeCache.get(probeKey);
+                if (cached != null) return cached;
+            }
+        }
+        boolean found = false;
         try (Cursor cursor = getReadableDatabase().query(TABLE_MEDIA,
                 new String[]{COL_MEDIA_ID},
                 COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
                 new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)},
                 null, null, null, "1")) {
-            return cursor != null && cursor.getCount() > 0;
-        } catch (Exception e) {
+            found = cursor != null && cursor.getCount() > 0;
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_has_media_rev", t);
             return false;
         }
+        if (mediaRevisionProbeCache != null) {
+            synchronized (mediaRevisionProbeCache) {
+                mediaRevisionProbeCache.put(probeKey, found);
+            }
+        }
+        return found;
     }
 
     /** Drops the sandbox copies of a message's media revisions and their rows. */
@@ -1621,6 +1695,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public void deleteMediaRevisions(int account, long dialogId, int messageId) {
         int acc = normAccount(account);
+        if (mediaRevisionProbeCache != null) {
+            synchronized (mediaRevisionProbeCache) {
+                mediaRevisionProbeCache.put(accountMsgKey(acc, dialogId, messageId), Boolean.FALSE);
+            }
+        }
         try {
             List<MediaRevision> revs = getMediaRevisions(acc, dialogId, messageId);
             for (MediaRevision r : revs) {
@@ -1631,8 +1710,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             getWritableDatabase().delete(TABLE_MEDIA,
                     COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
-        } catch (Exception e) {
-            // Silently handle
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_del_media_rev", t);
         }
     }
 
@@ -1684,8 +1763,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     history.add(new MessageEditEntry(ts, text, entJson));
                 }
             }
-        } catch (Exception e) {
-            // Silently handle
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_get_edit_hist", t);
         }
         return history;
     }
@@ -1703,9 +1782,24 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void recordCollapsedSpamMemoryOnly(int account, long dialogId, int messageId, String reason) {
         if (dialogId == 0L || messageId == 0) return;
         String safeReason = (reason == null || reason.isEmpty()) ? "spam" : reason;
-        collapsedSpamByDialog
-                .computeIfAbsent(accountDialogKey(account, dialogId), k -> new ConcurrentHashMap<>())
-                .put(messageId, safeReason);
+        String dKey = accountDialogKey(account, dialogId);
+        if (collapsedSpamByDialog.size() >= MAX_COLLAPSED_SPAM_DIALOGS_RAM && !collapsedSpamByDialog.containsKey(dKey)) {
+            java.util.Iterator<String> it = collapsedSpamByDialog.keySet().iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        ConcurrentHashMap<Integer, String> inner = collapsedSpamByDialog
+                .computeIfAbsent(dKey, k -> new ConcurrentHashMap<>());
+        if (inner.size() >= MAX_COLLAPSED_SPAM_PER_DIALOG_RAM && !inner.containsKey(messageId)) {
+            java.util.Iterator<Integer> it = inner.keySet().iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        inner.put(messageId, safeReason);
     }
 
     public void recordCollapsedSpamDiskOnly(int account, long dialogId, int messageId, long senderId, String reason) {
@@ -1744,9 +1838,13 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 + "SELECT rowid FROM " + TABLE_COLLAPSED_SPAM
                 + " ORDER BY " + COL_SPAM_AT + " DESC LIMIT -1 OFFSET " + MAX_COLLAPSED_SPAM_ROWS + ");");
         for (long[] triple : evicted) {
-            ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey((int) triple[0], triple[1]));
+            String dKey = accountDialogKey((int) triple[0], triple[1]);
+            ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(dKey);
             if (m != null) {
                 m.remove((int) triple[2]);
+                if (m.isEmpty()) {
+                    collapsedSpamByDialog.remove(dKey, m);
+                }
             }
         }
     }
@@ -1845,7 +1943,17 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         for (int i = 0; i < records.size(); i++) {
             ShadowMessageRecord r = records.get(i);
             if (r != null && r.dialogId != 0L && r.messageId > 0 && r.previewPath != null && !r.previewPath.isEmpty()) {
-                shadowPreviewCache.put(accountMsgKey(r.account, r.dialogId, r.messageId), r.previewPath);
+                String skey = accountMsgKey(r.account, r.dialogId, r.messageId);
+                if (shadowPreviewCache.size() >= MAX_SHADOW_PREVIEW_CACHE_RAM && !shadowPreviewCache.containsKey(skey)) {
+                    int toDrop = Math.max(1, shadowPreviewCache.size() - MAX_SHADOW_PREVIEW_CACHE_RAM + 64);
+                    java.util.Iterator<String> it = shadowPreviewCache.keySet().iterator();
+                    while (toDrop > 0 && it.hasNext()) {
+                        it.next();
+                        it.remove();
+                        toDrop--;
+                    }
+                }
+                shadowPreviewCache.put(skey, r.previewPath);
             }
         }
         SQLiteDatabase db = null;

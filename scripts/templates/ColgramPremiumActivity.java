@@ -562,39 +562,39 @@ public class ColgramPremiumActivity extends BaseFragment {
                     int tagged = ColgramSavedTagsStore.getTotalTaggedMessagesCount(currentAccount);
                     ColgramMenuChrome.applyDetailIcon(td, "Экспорт тегов Избранного (JSON)",
                             "Сохранено тегов для " + tagged + " сообщений · скопировать в буфер",
-                            R.drawable.msg_copy, ColgramMenuChrome.COLOR_EMERALD, divider);
+                            R.drawable.msg_copy, ColgramMenuChrome.COLOR_EMERALD, divider, false);
                 } else if (position == savedTagsImportRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Импорт тегов Избранного",
                             "Восстановить локальные теги из JSON-резервной копии",
-                            R.drawable.msg_download, ColgramMenuChrome.COLOR_BLUE, divider);
+                            R.drawable.msg_download, ColgramMenuChrome.COLOR_BLUE, divider, false);
                 } else if (position == startFolderRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Стартовая папка при открытии",
                             formatStartFolderSummary(),
-                            R.drawable.msg_folders, ColgramMenuChrome.COLOR_VIOLET, divider);
+                            R.drawable.msg_folders, ColgramMenuChrome.COLOR_VIOLET, divider, true);
                 } else if (position == doubleTapReactionRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Быстрая реакция двойным тапом",
                             formatReactionSummary(),
-                            R.drawable.msg_reactions, ColgramMenuChrome.COLOR_ROSE, divider);
+                            R.drawable.msg_reactions, ColgramMenuChrome.COLOR_ROSE, divider, true);
                 } else if (position == appIconsRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Иконки приложения",
                             formatActiveIconSummary(),
-                            R.drawable.msg_theme, ColgramMenuChrome.COLOR_INDIGO, divider);
+                            R.drawable.msg_theme, ColgramMenuChrome.COLOR_INDIGO, divider, true);
                 } else if (position == infiniteStorageRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Облачное хранилище и кэш",
                             org.colgram.core.ColgramStorageCapEnforcer.formatSingularSettingsSubtitle(mContext),
-                            R.drawable.msg_folders, ColgramMenuChrome.COLOR_AMBER, divider);
+                            R.drawable.msg_folders, ColgramMenuChrome.COLOR_AMBER, divider, true);
                 } else if (position == ghostHubRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Режим призрака и Анти-Удаление",
                             "Скрытие прочтения, печати, онлайна, историй и сейф удалённых",
-                            R.drawable.msg_secret, ColgramMenuChrome.COLOR_CRIMSON, divider);
+                            R.drawable.msg_secret, ColgramMenuChrome.COLOR_CRIMSON, divider, true);
                 } else if (position == antiSpamHubRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Антиспам, Анти-Пинг и Colemailer",
                             "Очистка спам-упоминаний, рассылки и защита от «317 @»",
-                            R.drawable.msg_block, ColgramMenuChrome.COLOR_CRIMSON, divider);
+                            R.drawable.msg_block, ColgramMenuChrome.COLOR_CRIMSON, divider, true);
                 } else if (position == defenderHubRow) {
                     ColgramMenuChrome.applyDetailIcon(td, "Бот-защитник Telegram",
                             ColgramConfig.isDefenderEnabled() ? "Авто-аудит и закрытие утечек активны" : "Выключен",
-                            R.drawable.outline_shield_check, ColgramMenuChrome.COLOR_EMERALD, divider);
+                            R.drawable.outline_shield_check, ColgramMenuChrome.COLOR_EMERALD, divider, true);
                 }
             } else if (type == 4) {
                 ((TextInfoPrivacyCell) holder.itemView).setText(

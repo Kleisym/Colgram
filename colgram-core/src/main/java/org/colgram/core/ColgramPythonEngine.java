@@ -10,7 +10,10 @@ import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * ColgramPythonEngine — Mobile CPython (Chaquopy) Runtime & Telegram Bridge.
@@ -24,8 +27,52 @@ import java.util.concurrent.Executors;
 public class ColgramPythonEngine {
 
     private static final String TAG = "ColgramPythonEngine";
-    private static final ExecutorService pyExecutor = Executors.newCachedThreadPool();
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final ExecutorService pyExecutor = createBoundedPyExecutor();
+
+    private static ExecutorService createBoundedPyExecutor() {
+        AtomicInteger seq = new AtomicInteger(1);
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                4,
+                4,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(64),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-py-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+    private static volatile Handler mainHandler;
+
+    private static void postToMain(Runnable r) {
+        if (r == null) return;
+        Handler h = mainHandler;
+        if (h == null) {
+            try {
+                Looper mainLooper = Looper.getMainLooper();
+                if (mainLooper != null) {
+                    h = new Handler(mainLooper);
+                    mainHandler = h;
+                }
+            } catch (Throwable ignored) {
+                h = null;
+            }
+        }
+        if (h != null) {
+            h.post(r);
+        } else {
+            r.run();
+        }
+    }
     private static Context appContext = null;
     private static volatile boolean pythonInitialized = false;
     /** Guards against two concurrent ensureInitialized() calls both starting the runtime. */
@@ -499,11 +546,11 @@ public class ColgramPythonEngine {
             try {
                 final String result = runPythonCode(script);
                 if (callback != null) {
-                    mainHandler.post(() -> callback.onSuccess(result));
+                    postToMain(() -> callback.onSuccess(result));
                 }
             } catch (final Throwable t) {
                 if (callback != null) {
-                    mainHandler.post(() -> callback.onError(t.getMessage()));
+                    postToMain(() -> callback.onError(t.getMessage()));
                 }
             }
         });
@@ -807,7 +854,7 @@ public class ColgramPythonEngine {
             Class<?> encryptedChatClass = Class.forName("org.telegram.tgnet.TLRPC$EncryptedChat");
             // Public overload: (ArrayList, ArrayList, EncryptedChat, long, int, boolean, int)
             // mode 0 == MODE_DEFAULT, forAll=false so it behaves like a normal local delete.
-            mainHandler.post(() -> {
+            postToMain(() -> {
                 try {
                     mcClass.getMethod("deleteMessages", java.util.ArrayList.class, java.util.ArrayList.class,
                                     encryptedChatClass, long.class, int.class, boolean.class, int.class)
@@ -950,10 +997,15 @@ public class ColgramPythonEngine {
                 Log.w(TAG, "sendMessage(acc=" + safeAccount + ", " + targetDialogId + ") failed: " + t);
             }
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) {
+        boolean onMain = false;
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            onMain = mainLooper != null && Looper.myLooper() == mainLooper;
+        } catch (Throwable ignored) {}
+        if (onMain) {
             dispatch.run();
         } else {
-            mainHandler.post(dispatch);
+            postToMain(dispatch);
         }
     }
 
@@ -1009,7 +1061,7 @@ public class ColgramPythonEngine {
 
             Class<?> encryptedChatClass = Class.forName("org.telegram.tgnet.TLRPC$EncryptedChat");
             final java.util.ArrayList<Integer> finalIds = idsToDelete;
-            mainHandler.post(() -> {
+            postToMain(() -> {
                 try {
                     mcClass.getMethod("deleteMessages", java.util.ArrayList.class, java.util.ArrayList.class,
                                     encryptedChatClass, long.class, int.class, boolean.class, int.class)

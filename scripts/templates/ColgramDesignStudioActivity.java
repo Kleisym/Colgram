@@ -787,8 +787,11 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             GradientDrawable frameBg = new GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
                     new int[]{pal.sheetBgTop, pal.sheetBgBottom});
-            frameBg.setCornerRadius(dp(Math.max(14, rad)));
-            frameBg.setStroke(dp(1), pal.borderAccent);
+            frameBg.setCornerRadius(dp(Math.max(16, rad)));
+            int frameStroke = pal.cyber
+                    ? pal.borderAccent
+                    : ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x16 : 0x10);
+            frameBg.setStroke(Math.max(1, dp(0.75f)), frameStroke);
             phoneFrame.setBackground(frameBg);
 
             titleTv.setText(ColgramDesignConfig.getEffectiveHeaderTitle());
@@ -838,9 +841,15 @@ public class ColgramDesignStudioActivity extends BaseFragment {
 
             if (bubbleOut != null) {
                 GradientDrawable bubbleBg = new GradientDrawable();
-                bubbleBg.setCornerRadius(dp(rad));
-                bubbleBg.setColor(pal.accentSoft);
-                bubbleBg.setStroke(dp(0.8f), pal.borderAccent);
+                float rBig = dp(Math.max(14, rad));
+                float rTail = dp(5);
+                bubbleBg.setCornerRadii(new float[]{rBig, rBig, rBig, rBig, rTail, rTail, rBig, rBig});
+                int outBubble = pal.cyber ? pal.accentSoft : Theme.getColor(Theme.key_chat_outBubble);
+                if (outBubble == 0) outBubble = pal.accentSoft;
+                bubbleBg.setColor(outBubble);
+                if (pal.cyber) {
+                    bubbleBg.setStroke(dp(0.8f), pal.borderAccent);
+                }
                 bubbleOut.setBackground(bubbleBg);
                 bubbleOut.setTextColor(pal.textPrimary);
             }
@@ -1261,49 +1270,49 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 TextDetailSettingsCell d = (TextDetailSettingsCell) holder.itemView;
                 if (position == cardStyleRow) {
                     String[] st = {"Полупрозрачные карточки", "Акцентная рамка", "Классический плоский", "Мягкие капсулы"};
-                    ColgramMenuChrome.applyDetailIcon(d, "Стиль карточек чатов", st[clampIndex(ColgramDesignConfig.getCardStyle(), st.length)], R.drawable.msg_theme, ColgramMenuChrome.COLOR_CRIMSON, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "Стиль карточек чатов", st[clampIndex(ColgramDesignConfig.getCardStyle(), st.length)], R.drawable.msg_theme, ColgramMenuChrome.COLOR_CRIMSON, true, true);
                 } else if (position == neonIntensityRow) {
                     String[] ni = {"Выключено", "Мягкая (55%)", "Стандарт (100%)", "Яркая (140%)"};
-                    ColgramMenuChrome.applyDetailIcon(d, "Насыщенность акцентов", ni[clampIndex(ColgramDesignConfig.getNeonIntensity(), ni.length)], R.drawable.msg_speed, ColgramMenuChrome.COLOR_AMBER, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "Насыщенность акцентов", ni[clampIndex(ColgramDesignConfig.getNeonIntensity(), ni.length)], R.drawable.msg_speed, ColgramMenuChrome.COLOR_AMBER, true, true);
                 } else if (position == liveWallpaperRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Фоновые волны и обои",
                             ColgramLiveWallpaper.styleLabel(ColgramConfig.getLiveWallpaperStyle()),
-                            R.drawable.msg_media_gallery, ColgramMenuChrome.COLOR_ROSE, true);
+                            R.drawable.msg_media_gallery, ColgramMenuChrome.COLOR_ROSE, true, true);
                 } else if (position == quickBarPlacementRow) {
                     String[] qb = {"Под поиском (сворачивается при скролле)", "Свёрнута в шапке", "Скрыта"};
-                    ColgramMenuChrome.applyDetailIcon(d, "Панель быстрого доступа", qb[clampIndex(ColgramDesignConfig.getQuickBarPlacement(), qb.length)], R.drawable.msg_folders, ColgramMenuChrome.COLOR_BLUE, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "Панель быстрого доступа", qb[clampIndex(ColgramDesignConfig.getQuickBarPlacement(), qb.length)], R.drawable.msg_folders, ColgramMenuChrome.COLOR_BLUE, true, true);
                 } else if (position == bottomBarButtonsRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Нижняя панель и вкладки",
                             ColgramBottomBarConfig.getSummaryText() + " · вкладки и свайп",
-                            R.drawable.msg_list, ColgramMenuChrome.COLOR_INDIGO, true);
+                            R.drawable.msg_list, ColgramMenuChrome.COLOR_INDIGO, true, true);
                 } else if (position == customHeaderTitleRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "Заголовок в шапке чатов", ColgramDesignConfig.getEffectiveHeaderTitle() + " (нажмите, чтобы переименовать)", R.drawable.msg_edit, ColgramMenuChrome.COLOR_TEAL, false);
+                    ColgramMenuChrome.applyDetailIcon(d, "Заголовок в шапке чатов", ColgramDesignConfig.getEffectiveHeaderTitle() + " (нажмите, чтобы переименовать)", R.drawable.msg_edit, ColgramMenuChrome.COLOR_TEAL, false, true);
                 } else if (position == kolitiOrbDockRow) {
                     String[] dk = {"Слева", "Справа", "Помнить последнее место"};
-                    ColgramMenuChrome.applyDetailIcon(d, "Сторона закрепления кнопки Koliti", dk[clampIndex(ColgramDesignConfig.getKolitiOrbDock(), dk.length)], R.drawable.msg_bot, ColgramMenuChrome.COLOR_INDIGO, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "Сторона закрепления кнопки Koliti", dk[clampIndex(ColgramDesignConfig.getKolitiOrbDock(), dk.length)], R.drawable.msg_bot, ColgramMenuChrome.COLOR_INDIGO, true, true);
                 } else if (position == kolitiAvatarPickRow) {
                     boolean hasCustom = !TextUtils.isEmpty(ColgramDesignConfig.getKolitiCustomAvatarPath());
                     ColgramMenuChrome.applyDetailIcon(d, "Своя аватарка для Koliti",
                             hasCustom ? "Установлено своё фото • нажмите, чтобы заменить" : "Выбрать любое фото из галереи (для кружка и чата)",
-                            R.drawable.msg_media, ColgramMenuChrome.COLOR_ROSE, true);
+                            R.drawable.msg_media, ColgramMenuChrome.COLOR_ROSE, true, true);
                 } else if (kolitiAvatarResetRow >= 0 && position == kolitiAvatarResetRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "Сбросить аватар Koliti", "Вернуть фирменный аватар Koliti", R.drawable.msg_clear, ColgramMenuChrome.COLOR_SLATE, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "Сбросить аватар Koliti", "Вернуть фирменный аватар Koliti", R.drawable.msg_clear, ColgramMenuChrome.COLOR_SLATE, true, false);
                 } else if (position == kolitiNameRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "Имя ассистента", ColgramDesignConfig.getKolitiDisplayName() + " • отображается в чате и панели", R.drawable.msg_edit, ColgramMenuChrome.COLOR_INDIGO, false);
+                    ColgramMenuChrome.applyDetailIcon(d, "Имя ассистента", ColgramDesignConfig.getKolitiDisplayName() + " • отображается в чате и панели", R.drawable.msg_edit, ColgramMenuChrome.COLOR_INDIGO, false, true);
                 } else if (position == cleanTelegramPresetRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Чистый Telegram (без волн и эффектов)",
                             "Отключить волны, свечение, блики, акценты и обои в 1 нажатие",
-                            R.drawable.msg_check_s, ColgramMenuChrome.COLOR_TEAL, true);
+                            R.drawable.msg_check_s, ColgramMenuChrome.COLOR_TEAL, true, false);
                 } else if (position == exportJsonRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "Экспортировать дизайн (JSON)", "Скопировать все настройки дизайна в буфер обмена", R.drawable.msg_share, ColgramMenuChrome.COLOR_EMERALD, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "Экспортировать дизайн (JSON)", "Скопировать все настройки дизайна в буфер обмена", R.drawable.msg_share, ColgramMenuChrome.COLOR_EMERALD, true, false);
                 } else if (position == importJsonRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "Импортировать дизайн (JSON)", "Загрузить сохранённый конфиг из текста", R.drawable.msg_download, ColgramMenuChrome.COLOR_BLUE, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "Импортировать дизайн (JSON)", "Загрузить сохранённый конфиг из текста", R.drawable.msg_download, ColgramMenuChrome.COLOR_BLUE, true, false);
                 } else if (resetAllRow >= 0 && position == resetAllRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Сбросить всё к стандарту",
                             ColgramBuildFlags.KOLITI_ENABLED
                                     ? "Вернуть заводскую тему, раскладку и аватар"
                                     : "Вернуть заводскую тему и раскладку",
-                            R.drawable.msg_clear, ColgramMenuChrome.COLOR_CRIMSON, false);
+                            R.drawable.msg_clear, ColgramMenuChrome.COLOR_CRIMSON, false, false);
                 }
             } else if (type == 4) {
                 ((TextInfoPrivacyCell) holder.itemView).setText(

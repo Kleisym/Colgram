@@ -16,6 +16,31 @@ public class ColgramHookHandler {
 
     private static final String PREFS_NAME = "colgram_prefs";
     private static Context appContext;
+    private static volatile android.os.Handler cachedMainHandler;
+    private static final Boolean[] phoneHiddenCache = new Boolean[5];
+
+    private static android.os.Handler getMainHandlerSafe() {
+        android.os.Handler h = cachedMainHandler;
+        if (h != null) return h;
+        try {
+            android.os.Looper looper = android.os.Looper.getMainLooper();
+            if (looper != null) {
+                h = new android.os.Handler(looper);
+                cachedMainHandler = h;
+                return h;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static boolean isMainThreadSafe() {
+        try {
+            android.os.Looper main = android.os.Looper.getMainLooper();
+            return main != null && android.os.Looper.myLooper() == main;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     public static void init(Context context) {
         if (context == null || ColgramProcess.isMasqueProcess(context)) return;
@@ -310,7 +335,10 @@ public class ColgramHookHandler {
         hookIoExecutor.execute(() -> {
             String report = ColgramSecurityDefender.handleCommand(ctx, trimmed);
             if (ctx != null && report != null && !report.isEmpty()) {
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> showNoticeSafe(ctx, report));
+                android.os.Handler mh = getMainHandlerSafe();
+                if (mh != null) {
+                    mh.post(() -> showNoticeSafe(ctx, report));
+                }
             }
         });
     }
@@ -550,53 +578,78 @@ public class ColgramHookHandler {
     }
 
     public static void hookOnMessageReceived(int account, long dialogId, int messageId, String text, long senderId, boolean isOut) {
-        if (dialogId == 0L || ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(dialogId)) return;
-        int resolvedAcc = account >= 0 && account < 5 ? account : resolveSelectedAccount();
-        if (isOut && messageId > 0) {
-            recordLiveOutgoingMessage(resolvedAcc, dialogId, messageId, true);
+        try {
+            if (dialogId == 0L || ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(dialogId)) return;
+            int resolvedAcc = account >= 0 && account < 5 ? account : resolveSelectedAccount();
+            if (isOut && messageId > 0) {
+                recordLiveOutgoingMessage(resolvedAcc, dialogId, messageId, true);
+            }
+            colgramMessageLog(resolvedAcc, dialogId, messageId, text, isOut);
+            if (isOut) return;
+            if (!colgramRememberDispatch(resolvedAcc, dialogId, messageId)) return;
+            // Strict Saved Messages / self-sender / system dialog isolation: never dispatch inbound
+            // plugins, auto-reply, or keyword alerts on Saved Messages, own messages, or Telegram system chats.
+            long selfUserId = resolveSelfUserId(resolvedAcc);
+            if (selfUserId <= 0L || dialogId == selfUserId
+                    || (senderId != 0L && senderId == selfUserId)
+                    || ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(dialogId)) {
+                return;
+            }
+            ColgramPluginManager.hookOnMessageReceived(resolvedAcc, dialogId, messageId, text, false);
+            colgramAutoReply(resolvedAcc, dialogId, senderId);
+            colgramKeywordAlerts(resolvedAcc, dialogId, text, false);
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("hook_msg_recv", t);
         }
-        colgramMessageLog(resolvedAcc, dialogId, messageId, text, isOut);
-        if (isOut) return;
-        if (!colgramRememberDispatch(resolvedAcc, dialogId, messageId)) return;
-        // Strict Saved Messages / self-sender / system dialog isolation: never dispatch inbound
-        // plugins, auto-reply, or keyword alerts on Saved Messages, own messages, or Telegram system chats.
-        long selfUserId = resolveSelfUserId(resolvedAcc);
-        if (selfUserId <= 0L || dialogId == selfUserId
-                || (senderId != 0L && senderId == selfUserId)
-                || ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(dialogId)) {
-            return;
-        }
-        ColgramPluginManager.hookOnMessageReceived(resolvedAcc, dialogId, messageId, text, false);
-        colgramAutoReply(resolvedAcc, dialogId, senderId);
-        colgramKeywordAlerts(resolvedAcc, dialogId, text, false);
     }
 
     /** Per-(account, dialog) bounded LRU timestamp map of the last automatic answer. */
     private static final int MAX_AUTO_REPLY_ENTRIES = 256;
     private static final java.util.LinkedHashMap<String, Long> colgramAutoReplyAt =
             new java.util.LinkedHashMap<>(64, 0.75f, true);
-    private static final java.util.concurrent.ScheduledExecutorService hookIoExecutor =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(() -> {
-                    try {
-                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                    } catch (Throwable ignored) {}
-                    r.run();
-                }, "colgram-hook-io");
-                t.setDaemon(true);
-                return t;
-            });
-    private static final java.util.concurrent.ExecutorService editHistoryExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(() -> {
-                    try {
-                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                    } catch (Throwable ignored) {}
-                    r.run();
-                }, "colgram-edit-history");
-                t.setDaemon(true);
-                return t;
-            });
+    private static final java.util.concurrent.ScheduledExecutorService hookIoExecutor = createIdleExpiringHookIoExecutor();
+
+    private static java.util.concurrent.ScheduledExecutorService createIdleExpiringHookIoExecutor() {
+        java.util.concurrent.ScheduledThreadPoolExecutor exec =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-hook-io");
+                    t.setDaemon(true);
+                    return t;
+                });
+        exec.setKeepAliveTime(30, java.util.concurrent.TimeUnit.SECONDS);
+        exec.allowCoreThreadTimeOut(true);
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
+    private static final java.util.concurrent.ExecutorService editHistoryExecutor = createIdleExpiringEditExecutor();
+
+    private static java.util.concurrent.ExecutorService createIdleExpiringEditExecutor() {
+        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(512),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-edit-history");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
 
     /**
      * Built-in keyword alerts (was plugins/keyword_alerts.py).
@@ -654,14 +707,16 @@ public class ColgramHookHandler {
             }
             String body = who + ": " + (message.length() > 120 ? message.substring(0, 120) + "…" : message);
             final String line = title + "\n" + body;
-            android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
-            h.post(() -> {
-                try {
-                    android.content.Context ctx = appContext;
-                    if (ctx == null) return;
-                    android.widget.Toast.makeText(ctx, line, android.widget.Toast.LENGTH_LONG).show();
-                } catch (Throwable ignored) {}
-            });
+            android.os.Handler h = getMainHandlerSafe();
+            if (h != null) {
+                h.post(() -> {
+                    try {
+                        android.content.Context ctx = appContext;
+                        if (ctx == null) return;
+                        android.widget.Toast.makeText(ctx, line, android.widget.Toast.LENGTH_LONG).show();
+                    } catch (Throwable ignored) {}
+                });
+            }
         });
     }
 
@@ -1168,7 +1223,18 @@ public class ColgramHookHandler {
 
     public static void unmarkMessageDeleted(int account, long dialogId, int messageId) {
         if (appContext != null) {
-            ColgramDatabase.getInstance(appContext).removeMessageDeleted(resolveAccountOrSelected(account), dialogId, messageId);
+            try {
+                final int acc = resolveAccountOrSelected(account);
+                final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
+                db.removeMessageDeletedMemoryOnly(acc, dialogId, messageId);
+                if (isMainThreadSafe()) {
+                    hookIoExecutor.execute(() -> db.removeMessageDeletedDiskOnly(acc, dialogId, messageId));
+                } else {
+                    db.removeMessageDeletedDiskOnly(acc, dialogId, messageId);
+                }
+            } catch (Throwable t) {
+                ColgramCrashGuard.recordNonFatal("hook_unmark_msg", t);
+            }
         }
     }
 
@@ -1179,7 +1245,18 @@ public class ColgramHookHandler {
 
     public static void unmarkDialogDeleted(int account, long dialogId) {
         if (appContext != null) {
-            ColgramDatabase.getInstance(appContext).clearDialogDeleted(resolveAccountOrSelected(account), dialogId);
+            try {
+                final int acc = resolveAccountOrSelected(account);
+                final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
+                db.clearDialogDeletedMemoryOnly(acc, dialogId);
+                if (isMainThreadSafe()) {
+                    hookIoExecutor.execute(() -> db.clearDialogDeletedDiskOnly(acc, dialogId));
+                } else {
+                    db.clearDialogDeletedDiskOnly(acc, dialogId);
+                }
+            } catch (Throwable t) {
+                ColgramCrashGuard.recordNonFatal("hook_unmark_dlg", t);
+            }
         }
     }
 
@@ -1194,7 +1271,12 @@ public class ColgramHookHandler {
         if (!ColgramConfig.isAntiDeleteEnabled() || appContext == null || dialogId == 0) {
             return false;
         }
-        return ColgramDatabase.getInstance(appContext).isDialogDeleted(resolveAccountOrSelected(account), dialogId);
+        try {
+            return ColgramDatabase.getInstance(appContext).isDialogDeleted(resolveAccountOrSelected(account), dialogId);
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("hook_is_dlg_del", t);
+            return false;
+        }
     }
 
     /**
@@ -1685,6 +1767,7 @@ public class ColgramHookHandler {
     }
 
     private static final long FORCE_PURGE_TTL_MS = 30_000L;
+    public static final int MAX_FORCE_PURGED_KEYS = 1024;
     private static final java.util.concurrent.ConcurrentHashMap<String, Long> FORCE_PURGED_KEYS =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -1697,8 +1780,21 @@ public class ColgramHookHandler {
         long now = System.currentTimeMillis();
         FORCE_PURGED_KEYS.put(accountMsgKey(account, dialogId, messageId), now);
         if (FORCE_PURGED_KEYS.size() > 512) {
-            FORCE_PURGED_KEYS.entrySet().removeIf(e -> now - e.getValue() > FORCE_PURGE_TTL_MS);
+            FORCE_PURGED_KEYS.entrySet().removeIf(e -> e.getValue() == null || (now - e.getValue()) > FORCE_PURGE_TTL_MS);
+            if (FORCE_PURGED_KEYS.size() > MAX_FORCE_PURGED_KEYS) {
+                int toDrop = FORCE_PURGED_KEYS.size() - MAX_FORCE_PURGED_KEYS;
+                java.util.Iterator<String> it = FORCE_PURGED_KEYS.keySet().iterator();
+                while (toDrop > 0 && it.hasNext()) {
+                    it.next();
+                    it.remove();
+                    toDrop--;
+                }
+            }
         }
+    }
+
+    public static int getForcePurgedCacheSizeForTest() {
+        return FORCE_PURGED_KEYS.size();
     }
 
     /** Completely removes deleted tombstones and saved edit/media revisions for a message batch. */
@@ -1763,7 +1859,12 @@ public class ColgramHookHandler {
         if (!ColgramConfig.isAntiDeleteEnabled() || appContext == null || dialogId == 0L || messageId <= 0) {
             return false;
         }
-        return ColgramDatabase.getInstance(appContext).isMessageDeleted(resolveAccountOrSelected(account), dialogId, messageId);
+        try {
+            return ColgramDatabase.getInstance(appContext).isMessageDeleted(resolveAccountOrSelected(account), dialogId, messageId);
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("hook_is_msg_del", t);
+            return false;
+        }
     }
 
     /**
@@ -2303,9 +2404,17 @@ public class ColgramHookHandler {
         if (appContext == null) return false;
         // Respect the user-level toggle: if the feature is off, never fire.
         if (!ColgramConfig.isAutoHidePhoneEnabled()) return false;
+        if (account >= 0 && account < phoneHiddenCache.length) {
+            Boolean cached = phoneHiddenCache[account];
+            if (cached != null) return !cached;
+        }
         try {
             SharedPreferences p = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            return !p.getBoolean("phone_hidden_" + account, false);
+            boolean alreadyHidden = p.getBoolean("phone_hidden_" + account, false);
+            if (account >= 0 && account < phoneHiddenCache.length) {
+                phoneHiddenCache[account] = alreadyHidden;
+            }
+            return !alreadyHidden;
         } catch (Throwable t) {
             return false;
         }
@@ -2318,6 +2427,9 @@ public class ColgramHookHandler {
 
     /** HOOK: records that the phone-number privacy request has been accepted. */
     public static void markPhoneNumberHidden(int account) {
+        if (account >= 0 && account < phoneHiddenCache.length) {
+            phoneHiddenCache[account] = Boolean.TRUE;
+        }
         if (appContext == null) return;
         try {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -2392,8 +2504,14 @@ public class ColgramHookHandler {
 
     // --- Anti-Ping Collapsed Stubs, Interaction Cache, Shadow Vault & Hard Cap hooks ---
 
-    private static final java.util.Set<String> expandedSpamSessionKeys =
-            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+    public static final int MAX_EXPANDED_SPAM_SESSION_KEYS = 512;
+    private static final java.util.Map<String, Boolean> expandedSpamSessionKeys =
+            new java.util.LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_EXPANDED_SPAM_SESSION_KEYS;
+                }
+            };
 
     public static void recordCollapsedSpam(long dialogId, int messageId, long senderId, String reason) {
         recordCollapsedSpam(resolveSelectedAccount(), dialogId, messageId, senderId, reason);
@@ -2415,7 +2533,9 @@ public class ColgramHookHandler {
         if (appContext == null || dialogId == 0L || messageId == 0) return false;
         if (!ColgramShieldConfig.isCollapseSpamPingsEnabled()) return false;
         int acc = resolveAccountOrSelected(account);
-        if (expandedSpamSessionKeys.contains(accountMsgKey(acc, dialogId, messageId))) return false;
+        synchronized (expandedSpamSessionKeys) {
+            if (expandedSpamSessionKeys.containsKey(accountMsgKey(acc, dialogId, messageId))) return false;
+        }
         return ColgramDatabase.getInstance(appContext).isCollapsedSpam(acc, dialogId, messageId);
     }
 
@@ -2435,17 +2555,29 @@ public class ColgramHookHandler {
     public static void toggleExpandCollapsedSpam(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return;
         String key = accountMsgKey(account, dialogId, messageId);
-        if (!expandedSpamSessionKeys.add(key)) {
-            expandedSpamSessionKeys.remove(key);
+        synchronized (expandedSpamSessionKeys) {
+            if (expandedSpamSessionKeys.remove(key) == null) {
+                expandedSpamSessionKeys.put(key, Boolean.TRUE);
+            }
         }
     }
 
     static boolean isSpamExpandedInSessionForTest(int account, long dialogId, int messageId) {
-        return expandedSpamSessionKeys.contains(accountMsgKey(account, dialogId, messageId));
+        synchronized (expandedSpamSessionKeys) {
+            return expandedSpamSessionKeys.containsKey(accountMsgKey(account, dialogId, messageId));
+        }
+    }
+
+    public static int getExpandedSpamSessionSizeForTest() {
+        synchronized (expandedSpamSessionKeys) {
+            return expandedSpamSessionKeys.size();
+        }
     }
 
     public static void clearCollapsedSpamHistory() {
-        expandedSpamSessionKeys.clear();
+        synchronized (expandedSpamSessionKeys) {
+            expandedSpamSessionKeys.clear();
+        }
         if (appContext == null) return;
         try {
             final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
@@ -2457,7 +2589,9 @@ public class ColgramHookHandler {
     public static void clearCollapsedSpamHistory(int account) {
         final int acc = resolveAccountOrSelected(account);
         String prefix = acc + ":";
-        expandedSpamSessionKeys.removeIf(k -> k != null && k.startsWith(prefix));
+        synchronized (expandedSpamSessionKeys) {
+            expandedSpamSessionKeys.keySet().removeIf(k -> k != null && k.startsWith(prefix));
+        }
         if (appContext == null) return;
         try {
             final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
