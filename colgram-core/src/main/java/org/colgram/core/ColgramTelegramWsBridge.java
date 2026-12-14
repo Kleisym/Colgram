@@ -384,7 +384,7 @@ public final class ColgramTelegramWsBridge {
     private static final ExecutorService PREWARM_POOL = createWsDaemonPool(
             MAX_PREWARM_POOL_THREADS, "colgram-ws-prewarm", "ws prewarm err: ", android.os.Process.THREAD_PRIORITY_BACKGROUND);
     private static final ExecutorService PREWARM_MAIN_POOL = createWsDaemonPool(
-            4, "colgram-ws-hot-main", "ws hot main err: ", android.os.Process.THREAD_PRIORITY_DEFAULT);
+            8, "colgram-ws-hot-main", "ws hot main err: ", android.os.Process.THREAD_PRIORITY_DEFAULT);
     private static final ExecutorService PREWARM_MEDIA_POOL = createWsDaemonPool(
             6, "colgram-ws-hot-media", "ws hot media err: ", android.os.Process.THREAD_PRIORITY_DEFAULT + 1);
 
@@ -2069,45 +2069,50 @@ public final class ColgramTelegramWsBridge {
                 if (normDc == 2) dc2Ready.countDown();
                 continue;
             }
-            try {
-                PREWARM_MAIN_POOL.execute(() -> {
-                    WsSession session = null;
-                    try {
-                        if (gen != HOT_MAIN_POOL.currentGeneration()
-                                || ColgramDpiBypass.wasExplicitlyStopped()
-                                || ColgramDpiBypass.isOverlayVpnActive()
-                                || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
-                            return;
-                        }
-                        if (testDialer != null) {
-                            session = testDialer.apply(normDc);
-                        } else if (dialSlotsByDc[bucket].tryAcquire()) {
-                            try {
-                                long deadlineMs = System.currentTimeMillis() + Math.min(1800L, maxDialWallMs());
-                                session = dialFreshInternal(normDc, false, null, null, deadlineMs, true, true);
-                            } finally {
-                                dialSlotsByDc[bucket].release();
-                            }
-                        }
-                        if (session != null) {
-                            if (gen == HOT_MAIN_POOL.currentGeneration()
-                                    && !ColgramDpiBypass.wasExplicitlyStopped()
-                                    && HOT_MAIN_POOL.offer(
-                                            new PrewarmedEntry(session, System.currentTimeMillis(), gen, false, bucket),
-                                            System.currentTimeMillis())) {
-                                session = null;
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (session != null) session.close();
-                        if (normDc == 2) dc2Ready.countDown();
-                        allDone.countDown();
+            final Runnable raceTask = () -> {
+                WsSession session = null;
+                try {
+                    if (gen != HOT_MAIN_POOL.currentGeneration()
+                            || ColgramDpiBypass.wasExplicitlyStopped()
+                            || ColgramDpiBypass.isOverlayVpnActive()
+                            || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                        return;
                     }
-                });
+                    if (testDialer != null) {
+                        session = testDialer.apply(normDc);
+                    } else if (dialSlotsByDc[bucket].tryAcquire()) {
+                        try {
+                            long deadlineMs = System.currentTimeMillis() + Math.min(1800L, maxDialWallMs());
+                            session = dialFreshInternal(normDc, false, null, null, deadlineMs, true, true);
+                        } finally {
+                            dialSlotsByDc[bucket].release();
+                        }
+                    }
+                    if (session != null) {
+                        if (gen == HOT_MAIN_POOL.currentGeneration()
+                                && !ColgramDpiBypass.wasExplicitlyStopped()
+                                && HOT_MAIN_POOL.offer(
+                                        new PrewarmedEntry(session, System.currentTimeMillis(), gen, false, bucket),
+                                        System.currentTimeMillis())) {
+                            session = null;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (session != null) session.close();
+                    if (normDc == 2) dc2Ready.countDown();
+                    allDone.countDown();
+                }
+            };
+            try {
+                PREWARM_MAIN_POOL.execute(raceTask);
             } catch (Throwable rejected) {
-                if (normDc == 2) dc2Ready.countDown();
-                allDone.countDown();
+                try {
+                    RACE_POOL.execute(raceTask);
+                } catch (Throwable fallbackRejected) {
+                    if (normDc == 2) dc2Ready.countDown();
+                    allDone.countDown();
+                }
             }
         }
         // Kick background Media-DC2 prewarm asynchronously in parallel without blocking Main-DC return.
