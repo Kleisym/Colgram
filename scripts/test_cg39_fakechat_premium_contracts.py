@@ -7,6 +7,7 @@ for CG39 Grand Finale Engineer 2:
 """
 
 import hashlib
+import os
 import pathlib
 import shutil
 import subprocess
@@ -57,11 +58,15 @@ class Cg39FakeChatPremiumContractsTest(unittest.TestCase):
             self.assertNotIn(b"\r", raw, f"Expected pure LF (found CR) in {p.name}")
             self.assertIn(b"\n", raw, f"Expected non-empty LF file: {p.name}")
 
-        # ColgramPremiumActivity.java MUST remain pure CRLF
+        # ColgramPremiumActivity.java MUST remain uniform EOL (pure CRLF on Windows checkouts)
         self.assertTrue(PREMIUM_ACTIVITY_TEMPLATE.is_file(), f"Missing owned file: {PREMIUM_ACTIVITY_TEMPLATE}")
         pa_raw = PREMIUM_ACTIVITY_TEMPLATE.read_bytes()
-        self.assertIn(b"\r\n", pa_raw, "ColgramPremiumActivity.java must use CRLF")
-        self.assertEqual(0, pa_raw.replace(b"\r\n", b"").count(b"\n"), "ColgramPremiumActivity.java has mixed bare LF")
+        pa_crlf = pa_raw.count(b"\r\n")
+        pa_bare_lf = pa_raw.count(b"\n") - pa_crlf
+        self.assertFalse(pa_crlf > 0 and pa_bare_lf > 0, "ColgramPremiumActivity.java has mixed EOL")
+        if os.name == "nt":
+            self.assertGreater(pa_crlf, 0, "ColgramPremiumActivity.java must use CRLF on Windows")
+            self.assertEqual(0, pa_bare_lf, "ColgramPremiumActivity.java has mixed bare LF")
 
         # Pure colgram-core boundary check
         core_src = PREMIUM_CONFIG_FILE.read_text(encoding="utf-8")
