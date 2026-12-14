@@ -5621,7 +5621,7 @@ public static void reportProxyFailure() {
     private static boolean isFreshProtocolVerified(ProxyItem proxy) {
         return proxy != null && proxy.verifiedEndpoint.equals(probeEndpoint(proxy))
                 && ColgramProxyPolicy.isSelectable(rankingState(proxy), proxy.lastCheckAt,
-                SystemClock.elapsedRealtime(), REMEMBERED_VALID_MS);
+                safeClockMs(), REMEMBERED_VALID_MS);
     }
 
     /** Ordinary public choices allow direct or local-DPI-front backed routes, never external relays. */
@@ -5638,7 +5638,7 @@ public static void reportProxyFailure() {
 
     public static List<ProxyItem> getSelectableProxies() {
         List<ProxyItem> sorted = new ArrayList<>();
-        for (ProxyItem proxy : new ArrayList<>(verifiedPool)) {
+        for (ProxyItem proxy : snapshotVerifiedPool()) {
             if (isPubliclySelectable(proxy)) sorted.add(proxy);
         }
         sortCandidates(sorted);
@@ -5671,7 +5671,7 @@ public static void reportProxyFailure() {
 
     private static void sortCandidates(List<ProxyItem> candidates) {
         if (candidates == null || candidates.size() <= 1) return;
-        final long now = SystemClock.elapsedRealtime();
+        final long now = safeClockMs();
         final java.util.IdentityHashMap<ProxyItem, ColgramProxyPolicy.State> states = new java.util.IdentityHashMap<>(candidates.size());
         final java.util.IdentityHashMap<ProxyItem, Integer> order = new java.util.IdentityHashMap<>(candidates.size());
         int idx = 0;
