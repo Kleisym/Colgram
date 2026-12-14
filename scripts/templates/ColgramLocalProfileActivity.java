@@ -509,6 +509,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
 
         final LinearLayout content = new LinearLayout(act);
         content.setOrientation(LinearLayout.VERTICAL);
+        final boolean[] sheetDismissed = new boolean[]{false};
 
         final EditTextBoldCursor searchIn = ColgramUiKit.makeStyledEditText(
                 act, getResourceProvider(), pal, "Поиск по названию или звёздам (например 50, Bear, Rose)...", "",
@@ -712,6 +713,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
 
         final LinearLayout content = new LinearLayout(act);
         content.setOrientation(LinearLayout.VERTICAL);
+        final boolean[] sheetDismissed = new boolean[]{false};
 
         // Live Gift Preview Card (tap to preview real Telegram StarGiftSheet!)
         final LinearLayout previewCard = new LinearLayout(act);
@@ -961,13 +963,18 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                         return;
                     }
                     sc.getStarGiftPreview(probeGiftId, preview -> {
+                        if (sheetDismissed[0] || isFinishing()
+                                || act == null || act.isFinishing() || act.isDestroyed()
+                                || !previewModelsHost.isAttachedToWindow()) {
+                            return;
+                        }
                         ArrayList<TL_stars.starGiftAttributeModel> models = (preview != null && preview.sample_attributes != null)
                                 ? StarsController.findAttributes(preview.sample_attributes, TL_stars.starGiftAttributeModel.class)
                                 : null;
                         ArrayList<TL_stars.starGiftAttributeBackdrop> sampleBackdrops = (preview != null && preview.sample_attributes != null)
                                 ? StarsController.findAttributes(preview.sample_attributes, TL_stars.starGiftAttributeBackdrop.class)
                                 : null;
-                        if (isFinishing() || models == null || models.isEmpty()) {
+                        if (models == null || models.isEmpty()) {
                             ColgramUiKit.showNotice(ColgramLocalProfileActivity.this,
                                     "Модели апгрейда для этого подарка недоступны", false);
                             return;
@@ -1355,6 +1362,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
         );
         if (sheet != null) {
             sheet.setOnDismissListener(d -> {
+                sheetDismissed[0] = true;
                 pendingCatalogRefresh = null;
                 pendingStickersRefresh = null;
                 recycleOfflineDrawablesInTree(content);

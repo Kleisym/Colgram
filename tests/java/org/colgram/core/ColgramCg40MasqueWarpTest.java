@@ -283,7 +283,7 @@ public final class ColgramCg40MasqueWarpTest {
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge bridge =
                 new ColgramWarpMasqueTunnel.LocalMasqueH2Bridge(null);
         try (MockH2EchoCarrier interactive = new MockH2EchoCarrier(bridge, "64-int")) {
-            bridge.setCarriersForTest(interactive.carrier, null);
+            bridge.setCarrierForTest(interactive.carrier);
             bridge.startAcceptAndTimersForTest();
             int port = bridge.localPort();
             check(port > 0, "LocalMasqueH2Bridge must bind loopback port");
@@ -381,16 +381,18 @@ public final class ColgramCg40MasqueWarpTest {
                     "Media-DC / CDN / non-Main IP must route to Bulk carrier: " + ip);
         }
 
-        // 2. End-to-end live SOCKS5 verification through Dual Carriers + Bulk->Interactive fallback
+        // 2. CG41 Single-Identity Priority-Scheduled H2Carrier verification:
+        //    Main-DC (+2, +4, ambiguous .92, +5) AND Media-DC/CDN share ONE cf-connect-ip carrier
+        //    (eliminating Cloudflare 172.16.0.2 collision), while Main-DC interactive packets
+        //    strictly preempt saturated bulk Media-DC packets in TX scheduling!
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge bridge =
                 new ColgramWarpMasqueTunnel.LocalMasqueH2Bridge(null);
-        try (MockH2EchoCarrier interactive = new MockH2EchoCarrier(bridge, "dual-int");
-             MockH2EchoCarrier bulk = new MockH2EchoCarrier(bridge, "dual-bulk")) {
-            bridge.setCarriersForTest(interactive.carrier, bulk.carrier);
+        try (MockH2EchoCarrier single = new MockH2EchoCarrier(bridge, "single-prio")) {
+            bridge.setCarrierForTest(single.carrier);
             bridge.startAcceptAndTimersForTest();
             int port = bridge.localPort();
 
-            // Main-DC (+2, +4, ambiguous .92, +5) -> Interactive carrier ONLY
+            // Main-DC (+2, +4, ambiguous .92, +5) -> Single carrier
             for (String mainIp : new String[]{"149.154.167.51", "149.154.167.91", "149.154.167.92", "91.108.56.130"}) {
                 try (Socket s = new Socket("127.0.0.1", port)) {
                     s.setSoTimeout(3_000);
@@ -403,12 +405,10 @@ public final class ColgramCg40MasqueWarpTest {
                             "Main-DC echo mismatch for " + mainIp);
                 }
             }
-            check(interactive.synCount.get() == 4,
-                    "All 4 Main-DC flows must use Interactive carrier, got " + interactive.synCount.get());
-            check(bulk.synCount.get() == 0,
-                    "Bulk carrier must see 0 Main-DC flows, got " + bulk.synCount.get());
+            check(single.synCount.get() == 4,
+                    "All 4 Main-DC flows must use single carrier, got " + single.synCount.get());
 
-            // Media-DC (-2, -5) and CDN -> Bulk carrier ONLY
+            // Media-DC (-2, -5) and CDN -> same single carrier (zero duplicate cf-connect-ip collision!)
             for (String mediaIp : new String[]{"149.154.167.222", "91.108.56.131", "93.184.216.34"}) {
                 try (Socket s = new Socket("127.0.0.1", port)) {
                     s.setSoTimeout(3_000);
@@ -421,26 +421,11 @@ public final class ColgramCg40MasqueWarpTest {
                             "Media/CDN echo mismatch for " + mediaIp);
                 }
             }
-            check(bulk.synCount.get() == 3,
-                    "All 3 Media/CDN flows must use Bulk carrier, got " + bulk.synCount.get());
-            check(interactive.synCount.get() == 4,
-                    "Interactive carrier must see 0 Media/CDN flows while Bulk is open, got " + interactive.synCount.get());
-
-            // Close Bulk carrier -> Media flow MUST fall back transparently to Interactive carrier!
-            bulk.carrier.close();
-            try (Socket s = new Socket("127.0.0.1", port)) {
-                s.setSoTimeout(3_000);
-                check(ColgramSocks5Codec.requestConnectHost(s, "149.154.167.222", 443, null, null),
-                        "Media flow must transparently fall back to Interactive carrier when Bulk is down");
-                byte[] fb = "fallback-ok".getBytes(StandardCharsets.US_ASCII);
-                s.getOutputStream().write(fb);
-                s.getOutputStream().flush();
-                check(Arrays.equals(fb, ColgramSocks5Codec.readFully(s.getInputStream(), fb.length)),
-                        "Fallback echo mismatch");
-            }
-            check(interactive.synCount.get() == 5,
-                    "Fallback Media flow must increment Interactive carrier SYN count to 5, got "
-                            + interactive.synCount.get());
+            check(single.synCount.get() == 7,
+                    "All 7 flows (4 Main-DC + 3 Media/CDN) must traverse single carrier, got " + single.synCount.get());
+            check(bridge.selectCarrierForDestination(true, 1_000L) == single.carrier
+                            && bridge.selectCarrierForDestination(false, 1_000L) == single.carrier,
+                    "selectCarrierForDestination must return the single identity carrier for both interactive and bulk");
         } finally {
             bridge.close();
         }

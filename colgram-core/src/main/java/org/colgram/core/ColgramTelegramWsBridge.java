@@ -223,13 +223,40 @@ public final class ColgramTelegramWsBridge {
                 });
     }
 
-    private static final int MAX_RACE_POOL_THREADS = 24;
-    private static final int MAX_TCP_RACE_POOL_THREADS = 32;
+    private static ExecutorService createWsBoundedDaemonPool(int maxThreads, int queueCapacity,
+                                                             final String prefix, final String errLabel,
+                                                             final int androidPriority) {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                maxThreads, maxThreads, 90L, TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(queueCapacity),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        ColgramDpiBypass.setThreadPriorityQuiet(androidPriority);
+                        r.run();
+                    }, prefix);
+                    t.setDaemon(true);
+                    t.setUncaughtExceptionHandler((th, ex) -> Log.w(TAG, errLabel + ex));
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    private static final int MAX_RACE_POOL_THREADS = 48;
+    private static final int RACE_POOL_QUEUE_CAPACITY = 64;
+    private static final int MAX_TCP_RACE_POOL_THREADS = 64;
+    private static final int TCP_RACE_POOL_QUEUE_CAPACITY = 64;
     private static final int MAX_PREWARM_POOL_THREADS = 4;
-    private static final ExecutorService RACE_POOL = createWsDaemonPool(
-            MAX_RACE_POOL_THREADS, "colgram-ws-dial", "ws dial err: ", android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
-    private static final ExecutorService TCP_RACE_POOL = createWsDaemonPool(
-            MAX_TCP_RACE_POOL_THREADS, "colgram-ws-tcp", "ws tcp err: ", android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
+    private static final int MAX_PREWARM_MEDIA_POOL_THREADS = 12;
+    private static final int PREWARM_MEDIA_POOL_QUEUE_CAPACITY = 32;
+    private static final int MAX_L3_PREWARM_POOL_THREADS = 6;
+    private static final int L3_PREWARM_POOL_QUEUE_CAPACITY = 16;
+    private static final ExecutorService RACE_POOL = createWsBoundedDaemonPool(
+            MAX_RACE_POOL_THREADS, RACE_POOL_QUEUE_CAPACITY,
+            "colgram-ws-dial", "ws dial err: ", android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
+    private static final ExecutorService TCP_RACE_POOL = createWsBoundedDaemonPool(
+            MAX_TCP_RACE_POOL_THREADS, TCP_RACE_POOL_QUEUE_CAPACITY,
+            "colgram-ws-tcp", "ws tcp err: ", android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
     private static final ExecutorService DNS_REFRESH_POOL = createDnsRefreshPool();
 
     static int racePoolMaxThreadsForTest() {
@@ -242,6 +269,30 @@ public final class ColgramTelegramWsBridge {
 
     static int prewarmPoolMaxThreadsForTest() {
         return MAX_PREWARM_POOL_THREADS;
+    }
+
+    static int prewarmMediaPoolMaxThreadsForTest() {
+        return MAX_PREWARM_MEDIA_POOL_THREADS;
+    }
+
+    static int l3PrewarmPoolMaxThreadsForTest() {
+        return MAX_L3_PREWARM_POOL_THREADS;
+    }
+
+    static int racePoolQueueCapacityForTest() {
+        return RACE_POOL_QUEUE_CAPACITY;
+    }
+
+    static int tcpRacePoolQueueCapacityForTest() {
+        return TCP_RACE_POOL_QUEUE_CAPACITY;
+    }
+
+    static int prewarmMediaPoolQueueCapacityForTest() {
+        return PREWARM_MEDIA_POOL_QUEUE_CAPACITY;
+    }
+
+    static int l3PrewarmPoolQueueCapacityForTest() {
+        return L3_PREWARM_POOL_QUEUE_CAPACITY;
     }
 
     static long dnsFailureBackoffMs(boolean cellular, int failStreak) {
@@ -385,8 +436,9 @@ public final class ColgramTelegramWsBridge {
             MAX_PREWARM_POOL_THREADS, "colgram-ws-prewarm", "ws prewarm err: ", android.os.Process.THREAD_PRIORITY_BACKGROUND);
     private static final ExecutorService PREWARM_MAIN_POOL = createWsDaemonPool(
             8, "colgram-ws-hot-main", "ws hot main err: ", android.os.Process.THREAD_PRIORITY_DEFAULT);
-    private static final ExecutorService PREWARM_MEDIA_POOL = createWsDaemonPool(
-            6, "colgram-ws-hot-media", "ws hot media err: ", android.os.Process.THREAD_PRIORITY_DEFAULT + 1);
+    private static final ExecutorService PREWARM_MEDIA_POOL = createWsBoundedDaemonPool(
+            MAX_PREWARM_MEDIA_POOL_THREADS, PREWARM_MEDIA_POOL_QUEUE_CAPACITY,
+            "colgram-ws-hot-media", "ws hot media err: ", android.os.Process.THREAD_PRIORITY_DEFAULT + 1);
 
     static int[] activePrewarmTargetDcs(boolean cellular) {
         return cellular ? CELLULAR_PREWARM_TARGET_DCS : PREWARM_TARGET_DCS;
@@ -403,8 +455,9 @@ public final class ColgramTelegramWsBridge {
     static final long L3_HOT_POOL_TTL_MS = 35_000L;
     static final long L3_HOT_POOL_REFRESH_MS = 24_000L;
     static final int[] L3_HOT_DEFAULT_TARGETS = {2, 4, -2};
-    private static final ExecutorService L3_PREWARM_POOL = createWsDaemonPool(
-            2, "colgram-ws-l3-hot", "ws l3 hot err: ", android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    private static final ExecutorService L3_PREWARM_POOL = createWsBoundedDaemonPool(
+            MAX_L3_PREWARM_POOL_THREADS, L3_PREWARM_POOL_QUEUE_CAPACITY,
+            "colgram-ws-l3-hot", "ws l3 hot err: ", android.os.Process.THREAD_PRIORITY_BACKGROUND);
     private static final L3HotWsPool L3_HOT_POOL = new L3HotWsPool();
     private static volatile int lastActiveL3MediaSignedDc = -2;
     private static volatile java.util.function.BiFunction<Integer, Integer, WsSession> l3HotDialerForTest = null;
@@ -1699,7 +1752,7 @@ public final class ColgramTelegramWsBridge {
         if (masquePort <= 0) return;
         if (l3HotDialerForTest == null
                 && !ColgramDpiBypass.shouldPreferWssOverL3Relay(true, null)) {
-            prewarmMasqueDirectMtprotoAsync(masquePort);
+            drainMasqueDirectPool();
             return;
         }
         replenishL3HotPoolAsync(2, masquePort);
@@ -1730,18 +1783,22 @@ public final class ColgramTelegramWsBridge {
         if (ColgramShieldConfig.isDataSaverModeEnabled()) return;
         if (l3HotDialerForTest == null && !ColgramDpiBypass.shouldPreferWssOverL3Relay(true, null)) {
             L3_HOT_POOL.clearAll();
-            prewarmMasqueDirectMtprotoAsync(masquePort);
+            drainMasqueDirectPool();
             return;
         }
         prewarmL3HotBucketsAsync(masquePort);
     }
 
     // ----------------------------------------------------------------------------------
-    // CG40: Fast Direct-MTProto over LocalMasqueH2Bridge Pre-Connect & Health Pool
+    // CG41 P0-2C: Raw unauthenticated MTProto TCP pre-connect over LocalMasqueH2Bridge is
+    // DISABLED because Telegram FINs idle unauth raw TCP sockets (~10-15s), and available()==0
+    // cannot detect remote FIN — handing out stale sockets caused silent EOF -> penalizeL3Relay
+    // -> recycleCarrier death spirals. Fresh raw SYN over an already-open H2 carrier takes ~60-120ms.
     // ----------------------------------------------------------------------------------
-    static final long MASQUE_DIRECT_PRECONNECT_TTL_MS = 30_000L;
-    static final long MASQUE_DIRECT_PRECONNECT_REFRESH_MS = 20_000L;
-    static final int MASQUE_DIRECT_POOL_MAX_ENTRIES = 3;
+    static final boolean MASQUE_DIRECT_PRECONNECT_ENABLED = false;
+    static final long MASQUE_DIRECT_PRECONNECT_TTL_MS = 0L;
+    static final long MASQUE_DIRECT_PRECONNECT_REFRESH_MS = 0L;
+    static final int MASQUE_DIRECT_POOL_MAX_ENTRIES = 0;
     static final String[] MASQUE_DIRECT_PRECONNECT_TARGETS = {
             "149.154.167.51", "149.154.167.91"
     };
@@ -1828,6 +1885,13 @@ public final class ColgramTelegramWsBridge {
 
     static Socket takeMasqueDirectMtprotoPrewarmedAt(String targetHost, int targetPort, int masquePort,
                                                      long nowMs, boolean triggerReplenish) {
+        if (!MASQUE_DIRECT_PRECONNECT_ENABLED) {
+            if (targetHost != null && !targetHost.isEmpty() && targetPort > 0) {
+                MasqueDirectEntry stale = MASQUE_DIRECT_POOL.remove(masqueDirectKey(targetHost, targetPort));
+                if (stale != null) closeSocketQuietly(stale.socket);
+            }
+            return null;
+        }
         if (targetHost == null || targetHost.isEmpty() || targetPort <= 0 || masquePort <= 0) return null;
         String key = masqueDirectKey(targetHost, targetPort);
         MasqueDirectEntry entry = MASQUE_DIRECT_POOL.remove(key);
@@ -1848,13 +1912,17 @@ public final class ColgramTelegramWsBridge {
     }
 
     public static void prewarmMasqueDirectMtprotoAsync(int masquePort) {
-        if (masquePort <= 0) return;
+        if (!MASQUE_DIRECT_PRECONNECT_ENABLED || masquePort <= 0) {
+            drainMasqueDirectPool();
+            return;
+        }
         for (String ip : MASQUE_DIRECT_PRECONNECT_TARGETS) {
             replenishMasqueDirectMtprotoAsync(ip, 443, masquePort);
         }
     }
 
     public static void replenishMasqueDirectMtprotoAsync(String targetHost, int targetPort, int masquePort) {
+        if (!MASQUE_DIRECT_PRECONNECT_ENABLED) return;
         if (targetHost == null || targetHost.isEmpty() || targetPort <= 0 || masquePort <= 0) return;
         if (!prewarmEnabled || ColgramProxyManager.isNetworkOffline()) return;
         if (ColgramDpiBypass.wasExplicitlyStopped() || ColgramDpiBypass.isOverlayVpnActive()) return;

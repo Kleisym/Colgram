@@ -7805,9 +7805,11 @@ def configure_package_and_branding(repo_path):
                 print(" [!] FATAL: </application> not found - background sync NOT registered")
         else:
             # Upgrade legacy dataSync ColgramForegroundService declaration to specialUse + property.
+            # Use [^/>]* before (?:/\s*>|>[\s\S]*?</service>) so self-closing <service ... /> never eats
+            # subsequent ColgramBootReceiver / ColgramNotificationListenerService entries.
             legacy_fgs = re.compile(
-                r'<service\s+android:name="org\.colgram\.core\.ColgramForegroundService"[^>]*'
-                r'android:foregroundServiceType="dataSync"[^>]*(?:/\s*>|>[\s\S]*?</service>)',
+                r'<service\s+android:name="org\.colgram\.core\.ColgramForegroundService"[^/>]*'
+                r'android:foregroundServiceType="dataSync"[^/>]*(?:/\s*>|>[\s\S]*?</service>)',
             )
             modern_fgs = (
                 '<service\n'
@@ -7825,26 +7827,12 @@ def configure_package_and_branding(repo_path):
             if fgs_upgraded:
                 print(" [+] Upgraded ColgramForegroundService to specialUse in AndroidManifest.xml")
 
-            if "org.colgram.core.ColgramBootJobService" not in m_content:
-                # The guard above keys on ColgramForegroundService, which an already-patched tree
-                # contains — so a later addition to bg_block would never reach that tree, and the
-                # boot bridge below would be missing from every build except a fresh clone. This
-                # pass brings an existing tree up to the same manifest.
-                job_block = (
-                    '\n'
-                    '        <!-- Colgram: the boot broadcast cannot start a foreground service on\n'
-                    '             Android 12+, but a running job can. This is the bridge. -->\n'
-                    '        <service\n'
-                    '            android:name="org.colgram.core.ColgramBootJobService"\n'
-                    '            android:enabled="true"\n'
-                    '            android:exported="false"\n'
-                    '            android:permission="android.permission.BIND_JOB_SERVICE" />\n'
-                )
-                if '    </application>' in m_content:
-                    m_content = m_content.replace('    </application>', job_block + '    </application>', 1)
-                    print(" [+] Added Colgram boot bridge JobService to AndroidManifest.xml")
-                else:
-                    print(" [!] FATAL: </application> not found - boot bridge NOT registered")
+        # Idempotent recovery guards: guarantee ColgramBootReceiver (BOOT_COMPLETED / QUICKBOOT_POWERON /
+        # MY_PACKAGE_REPLACED + explicit ACTION_DOZE_KEEPALIVE alarms), ColgramBootJobService, and
+        # ColgramNotificationListenerService are ALWAYS present in AndroidManifest.xml.
+        m_content, recovered_components = ensure_colgram_manifest_components(m_content)
+        for comp_label in recovered_components:
+            print(f" [+] Added {comp_label} to AndroidManifest.xml")
 
         # Keep location|dataSync on LocationSharingService so Android 14-16 live-location FGS matches location perms.
         loc_fgs = re.compile(
@@ -8107,6 +8095,67 @@ def inject_masque_process_isolation(repo_path):
     patch_file(path, inject, None, "ApplicationLoader isolated MASQUE process")
 
 
+def ensure_colgram_manifest_components(m_content):
+    """Idempotently ensure critical Colgram boot/keepalive and notification-filter manifest entries exist."""
+    eol = "\r\n" if "\r\n" in m_content else "\n"
+    added = []
+    if "</application>" not in m_content:
+        return m_content, added
+    anchor = "    </application>" if "    </application>" in m_content else "</application>"
+
+    if "org.colgram.core.ColgramBootReceiver" not in m_content:
+        boot_rx_block = (
+            '\n'
+            '        <!-- Colgram: bring sync back after reboot/update and receive explicit ACTION_DOZE_KEEPALIVE alarms. -->\n'
+            '        <receiver\n'
+            '            android:name="org.colgram.core.ColgramBootReceiver"\n'
+            '            android:enabled="true"\n'
+            '            android:exported="true"\n'
+            '            android:directBootAware="false">\n'
+            '            <intent-filter android:priority="1000">\n'
+            '                <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
+            '                <action android:name="android.intent.action.QUICKBOOT_POWERON" />\n'
+            '                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />\n'
+            '                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n'
+            '            </intent-filter>\n'
+            '        </receiver>\n'
+        ).replace("\n", eol)
+        m_content = m_content.replace(anchor, boot_rx_block + anchor, 1)
+        added.append("ColgramBootReceiver")
+
+    if "org.colgram.core.ColgramBootJobService" not in m_content:
+        job_block = (
+            '\n'
+            '        <!-- Colgram: the boot broadcast cannot start a foreground service on\n'
+            '             Android 12+, but a running job can. This is the bridge. -->\n'
+            '        <service\n'
+            '            android:name="org.colgram.core.ColgramBootJobService"\n'
+            '            android:enabled="true"\n'
+            '            android:exported="false"\n'
+            '            android:permission="android.permission.BIND_JOB_SERVICE" />\n'
+        ).replace("\n", eol)
+        m_content = m_content.replace(anchor, job_block + anchor, 1)
+        added.append("ColgramBootJobService")
+
+    if "org.telegram.messenger.ColgramNotificationListenerService" not in m_content:
+        nls_block = (
+            '\n'
+            '        <service\n'
+            '            android:name="org.telegram.messenger.ColgramNotificationListenerService"\n'
+            '            android:exported="true"\n'
+            '            android:label="Colgram Антиспам"\n'
+            '            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">\n'
+            '            <intent-filter>\n'
+            '                <action android:name="android.service.notification.NotificationListenerService" />\n'
+            '            </intent-filter>\n'
+            '        </service>\n'
+        ).replace("\n", eol)
+        m_content = m_content.replace(anchor, nls_block + anchor, 1)
+        added.append("ColgramNotificationListenerService")
+
+    return m_content, added
+
+
 def remove_measurement_components(content):
     eol = "\r\n" if "\r\n" in content else "\n"
     if 'xmlns:tools=' not in content:
@@ -8117,7 +8166,7 @@ def remove_measurement_components(content):
                       ("receiver", "com.google.firebase.iid.FirebaseInstanceIdReceiver"),
                       ("service", "com.google.firebase.messaging.FirebaseMessagingService"),
                       ("provider", "com.google.mlkit.common.internal.MlKitInitProvider")):
-        pattern = r'<' + tag + r'\b(?=[^>]*android:name="' + re.escape(name) + r'")[^>]*(?:/\s*>|>[\s\S]*?</' + tag + r'\s*>)'
+        pattern = r'<' + tag + r'\b(?=[^>]*android:name="' + re.escape(name) + r'")[^/>]*(?:/\s*>|>[\s\S]*?</' + tag + r'\s*>)'
         node = '<' + tag + ' android:name="' + name + '" tools:node="remove" />'
         content, count = re.subn(pattern, node, content)
         if count == 0 and '</application>' in content:
@@ -8153,7 +8202,7 @@ def strip_variant_manifest_privacy_leaks(content):
         flags=re.MULTILINE,
     )
     content = re.sub(
-        r'^[ \t]*<service\b(?=[^>]*android:name="org\.telegram\.messenger\.GcmPushListenerService")[^>]*(?:/\s*>|>[\s\S]*?</service\s*>)\r?\n?',
+        r'^[ \t]*<service\b(?=[^>]*android:name="org\.telegram\.messenger\.GcmPushListenerService")[^/>]*(?:/\s*>|>[\s\S]*?</service\s*>)\r?\n?',
         '',
         content,
         flags=re.MULTILINE,
@@ -8218,12 +8267,13 @@ def inject_bypass_boot_and_manifest_hotfixes(repo_path):
                 )
 
             updated = re.sub(
-                r'<service\b[^>]*android:name="org\.colgram\.singbox\.ColgramVpnService"[^>]*(?:/>|>[\s\S]*?</service>)',
+                r'<service\b[^/>]*android:name="org\.colgram\.singbox\.ColgramVpnService"[^/>]*(?:/\s*>|>[\s\S]*?</service>)',
                 _ensure_vpn_filter,
                 updated,
                 count=1,
             )
         if idx == 0:
+            updated, _ = ensure_colgram_manifest_components(updated)
             # #878 #14: distinct share-sheet label for ColgramSubscriptionShareActivity
             if (
                 'android:name="org.colgram.core.ColgramSubscriptionShareActivity"' in updated
@@ -20266,17 +20316,30 @@ def strip_settings_activity_list_animation(repo_path):
 
 
 def ensure_buildvars_proguard_keep(repo_path):
-    """Ensure R8 keeps BuildVars.BUILD_VERSION_STRING for reflective plugin version lookup."""
+    """Ensure R8 keeps BuildVars.BUILD_VERSION_STRING without appending a duplicate single-line rule."""
     rules_path = os.path.join(repo_path, "TMessagesProj", "proguard-rules.pro")
     if not os.path.isfile(rules_path):
         return
     with open(rules_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         raw = fh.read()
-    keep_rule = "-keep class org.telegram.messenger.BuildVars { public static java.lang.String BUILD_VERSION_STRING; }"
-    if keep_rule in raw:
-        return
     eol = "\r\n" if "\r\n" in raw else "\n"
-    updated = raw.rstrip("\r\n") + eol + keep_rule + eol
+    norm = raw.replace("\r\n", "\n")
+    single_line_dup = "-keep class org.telegram.messenger.BuildVars { public static java.lang.String BUILD_VERSION_STRING; }"
+    multi_line_rule = (
+        "-keep class org.telegram.messenger.BuildVars {\n"
+        "    public static java.lang.String BUILD_VERSION_STRING;\n"
+        "}"
+    )
+    if multi_line_rule in norm:
+        # Remove any redundant single-line BuildVars duplicate appended by older patcher runs.
+        cleaned = re.sub(r"\n*" + re.escape(single_line_dup) + r"[ \t]*", "", norm).rstrip("\n") + "\n"
+        updated = cleaned.replace("\n", eol)
+        if write_text_if_changed(rules_path, updated, encoding="utf-8", newline=""):
+            print(" [+] Removed duplicate single-line BuildVars rule from TMessagesProj/proguard-rules.pro")
+        return
+    if "org.telegram.messenger.BuildVars" in norm and "public static java.lang.String BUILD_VERSION_STRING;" in norm:
+        return
+    updated = (norm.rstrip("\n") + "\n" + multi_line_rule + "\n").replace("\n", eol)
     if write_text_if_changed(rules_path, updated, encoding="utf-8", newline=""):
         print(" [+] Added BuildVars.BUILD_VERSION_STRING R8 keep rule to TMessagesProj/proguard-rules.pro")
 

@@ -129,30 +129,90 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     app_loader = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ApplicationLoader.java"
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         app_loader,
-        """    private static volatile  ConnectivityManager.NetworkCallback networkCallback;
-    private static long lastNetworkCheckTypeTime;""",
-        """    private static volatile  ConnectivityManager.NetworkCallback networkCallback;
+        [
+            """    private static volatile  ConnectivityManager.NetworkCallback networkCallback;
     private static volatile long colgramLastNetHandle = -1L;
     private static volatile int colgramLastNetMask = -1;
     private static volatile boolean colgramLastNetValidated = false;
     private static volatile long colgramLastCapRefreshMs = 0L;
     private static long lastNetworkCheckTypeTime;""",
-        "ApplicationLoader.java network callback state fields",
+            """    private static volatile  ConnectivityManager.NetworkCallback networkCallback;
+    private static long lastNetworkCheckTypeTime;""",
+        ],
+        """    private static volatile  ConnectivityManager.NetworkCallback networkCallback;
+    private static final Object colgramNetworkCallbackLock = new Object();
+    private static volatile long colgramLastNetHandle = -1L;
+    private static volatile int colgramLastNetMask = -1;
+    private static volatile boolean colgramLastNetValidated = false;
+    private static volatile long colgramLastCapRefreshMs = 0L;
+    private static long lastNetworkCheckTypeTime;""",
+        "ApplicationLoader.java network callback state fields & registration lock",
     )
-    eol_patch_fn(
+    # CG41: Gate premature startPushService() in onCreate until postInitApplication() initializes LocaleController/SharedConfig
+    _patch_eol_variants(
+        eol_patch_fn,
         app_loader,
-        """        } else {
-            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
-                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                    try {
-                        if (UserConfig.getInstance(a).isClientActivated()) {
-                            ConnectionsManager.getInstance(a).setPushConnectionEnabled(true);
+        [
+            """        applicationHandler = new Handler(applicationContext.getMainLooper());
+
+        AndroidUtilities.runOnUIThread(ApplicationLoader::startPushService);""",
+        ],
+        """        applicationHandler = new Handler(applicationContext.getMainLooper());
+
+        // colgram-cg41-gate-start-push-until-inited
+        AndroidUtilities.runOnUIThread(() -> {
+            if (applicationInited) {
+                startPushService();
+            }
+        });""",
+        "ApplicationLoader.java gate cold-start startPushService until applicationInited (CG41)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """        ApplicationLoader app = (ApplicationLoader) ApplicationLoader.applicationContext;
+        app.initPushServices();""",
+        ],
+        """        ApplicationLoader app = (ApplicationLoader) ApplicationLoader.applicationContext;
+        app.initPushServices();
+        // colgram-cg41-start-push-after-init
+        AndroidUtilities.runOnUIThread(ApplicationLoader::startPushService);""",
+        "ApplicationLoader.java trigger startPushService once postInitApplication completes (CG41)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
+                    for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                        try {
+                            if (UserConfig.getInstance(a).isClientActivated()) {
+                                ConnectionsManager.getInstance(a).setPushConnectionEnabled(true);
+                            }
+                        } catch (Throwable ignored) {}
+                    }""",
+        ],
+        """                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
+                    if (applicationInited) {
+                        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                            try {
+                                if (UserConfig.getInstance(a).isClientActivated()) {
+                                    ConnectionsManager.getInstance(a).setPushConnectionEnabled(true);
+                                }
+                            } catch (Throwable ignored) {}
                         }
-                    } catch (Throwable ignored) {}
-                }""",
-        """        } else {
+                    }""",
+        "ApplicationLoader.java guard startPushService enabled branch ConnectionsManager init on applicationInited (CG41)",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """        } else {
             if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
                 if (org.colgram.core.ColgramUiBridge.isAppInForeground()
                         || org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(applicationContext)) {
@@ -173,7 +233,40 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         }
                     } catch (Throwable ignored) {}
                 }""",
-        "ApplicationLoader.java decouple always-background start from pushService pref",
+            """        } else {
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
+                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                    try {
+                        if (UserConfig.getInstance(a).isClientActivated()) {
+                            ConnectionsManager.getInstance(a).setPushConnectionEnabled(true);
+                        }
+                    } catch (Throwable ignored) {}
+                }""",
+        ],
+        """        } else {
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
+                if (org.colgram.core.ColgramUiBridge.isAppInForeground()
+                        || org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(applicationContext)) {
+                    try {
+                        org.colgram.core.ColgramForegroundService.start(applicationContext);
+                    } catch (Throwable ignored) {}
+                }
+                try {
+                    org.colgram.core.ColgramForegroundService.scheduleDozeKeepalive(applicationContext);
+                } catch (Throwable ignored) {}
+                try {
+                    org.colgram.core.ColgramBootJobService.scheduleProxyRefresh(applicationContext);
+                } catch (Throwable ignored) {}
+                if (applicationInited) {
+                    for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                        try {
+                            if (UserConfig.getInstance(a).isClientActivated()) {
+                                ConnectionsManager.getInstance(a).setPushConnectionEnabled(true);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }""",
+        "ApplicationLoader.java decouple always-background start from pushService pref & guard ConnectionsManager init",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -458,8 +551,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 refreshNetworkAndNotify();
                             }
                         };""",
-        ],
-        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+            "                        " + """networkCallback = new ConnectivityManager.NetworkCallback() {
                             private int colgramCapsMask(NetworkCapabilities caps) {
                                 if (caps == null) return 0;
                                 int mask = 0;
@@ -543,7 +635,136 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 refreshNetworkAndNotify(vpnChanged);
                             }
                         };""",
-        "ApplicationLoader.java diff network capabilities to filter LTE RSSI jitter",
+        ],
+        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+                            private int colgramCapsMask(NetworkCapabilities caps) {
+                                if (caps == null) return 0;
+                                int mask = 0;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask |= 1;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask |= 2;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask |= 4;
+                                return mask;
+                            }
+
+                            @Override
+                            public void onAvailable(@NonNull Network network) {
+                                try {
+                                    colgramLastNetHandle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                    NetworkCapabilities caps = null;
+                                    try {
+                                        if (connectivityManager != null) {
+                                            caps = connectivityManager.getNetworkCapabilities(network);
+                                        }
+                                    } catch (Throwable ignored) {}
+                                    int prevMask = colgramLastNetMask;
+                                    int nextMask = colgramCapsMask(caps);
+                                    boolean vpnChanged = prevMask != -1 && ((prevMask & 4) != (nextMask & 4));
+                                    colgramLastNetMask = nextMask;
+                                    colgramLastNetValidated = caps != null
+                                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                    colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                    colgramNotifySystemNetworkTransition(vpnChanged);
+                                    refreshNetworkAndNotify(vpnChanged);
+                                } catch (Throwable colgramCbErr) {
+                                    FileLog.e(colgramCbErr);
+                                }
+                            }
+
+                            @Override
+                            public void onLost(@NonNull Network network) {
+                                try {
+                                    long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                    boolean hadVpn = colgramLastNetMask != -1 && (colgramLastNetMask & 4) != 0;
+                                    if (colgramLastNetHandle != -1L && handle != 0L && handle != colgramLastNetHandle && !hadVpn) {
+                                        return;
+                                    }
+                                    colgramLastNetHandle = -1L;
+                                    colgramLastNetMask = -1;
+                                    colgramLastNetValidated = false;
+                                    colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                    colgramNotifySystemNetworkTransition(hadVpn);
+                                    refreshNetworkAndNotify(hadVpn);
+                                } catch (Throwable colgramCbErr) {
+                                    FileLog.e(colgramCbErr);
+                                }
+                            }
+
+                            @Override
+                            public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
+                                try {
+                                    long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                    int mask = colgramCapsMask(networkCapabilities);
+                                    boolean vpnChanged = colgramLastNetMask != -1 && ((colgramLastNetMask & 4) != (mask & 4));
+                                    boolean validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                    if (!vpnChanged
+                                            && handle == colgramLastNetHandle
+                                            && mask == colgramLastNetMask
+                                            && validated == colgramLastNetValidated) {
+                                        return;
+                                    }
+                                    boolean cellularOnly = (mask & 2) != 0 && (mask & 1) == 0 && (mask & 4) == 0;
+                                    if (!vpnChanged
+                                            && handle == colgramLastNetHandle
+                                            && mask == colgramLastNetMask
+                                            && cellularOnly
+                                            && !validated) {
+                                        colgramLastNetValidated = false;
+                                        return;
+                                    }
+                                    boolean validatedRecovered = !colgramLastNetValidated && validated;
+                                    long nowMs = android.os.SystemClock.elapsedRealtime();
+                                    if (!vpnChanged
+                                            && handle == colgramLastNetHandle
+                                            && mask == colgramLastNetMask
+                                            && !validatedRecovered
+                                            && colgramLastCapRefreshMs > 0L
+                                            && (nowMs - colgramLastCapRefreshMs) < 1500L) {
+                                        return;
+                                    }
+                                    colgramLastNetHandle = handle;
+                                    colgramLastNetMask = mask;
+                                    colgramLastNetValidated = validated;
+                                    colgramLastCapRefreshMs = nowMs;
+                                    colgramNotifySystemNetworkTransition(vpnChanged);
+                                    refreshNetworkAndNotify(vpnChanged);
+                                } catch (Throwable colgramCbErr) {
+                                    FileLog.e(colgramCbErr);
+                                }
+                            }
+                        };""",
+        "ApplicationLoader.java wrap NetworkCallback overrides in try/catch (CG41)",
+    )
+    eol_patch_fn(
+        app_loader,
+        """                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    if (networkCallback == null) {
+                        networkCallback = new ConnectivityManager.NetworkCallback() {""",
+        """                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    // colgram-cg41-sync-network-callback
+                    synchronized (colgramNetworkCallbackLock) {
+                    if (networkCallback == null) {
+                        networkCallback = new ConnectivityManager.NetworkCallback() {""",
+        "ApplicationLoader.java synchronize ensureCurrentNetworkGet callback registration start (CG41)",
+    )
+    eol_patch_fn(
+        app_loader,
+        """                        };
+                        connectivityManager.registerDefaultNetworkCallback(networkCallback);
+                    }
+                }
+            } catch (Throwable ignore) {""",
+        """                        };
+                        try {
+                            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+                        } catch (Throwable colgramRegErr) {
+                            networkCallback = null;
+                            throw colgramRegErr;
+                        }
+                    }
+                    }
+                }
+            } catch (Throwable ignore) {""",
+        "ApplicationLoader.java synchronize ensureCurrentNetworkGet callback registration end (CG41)",
     )
     # Clean up if an earlier suffix-ordered run left the legacy CG24 colgramDeferredNetworkRefresh header above the CG25 block
     if os.path.exists(app_loader):
@@ -5038,11 +5259,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private void colgramShowSourceDiagnostics() {""",
         "ProxyListActivity.java add colgramShowStrictL3RecoverySheet()",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        proxy_act,
-        [
-            """                case VIEW_TYPE_COLGRAM_HERO: {
+    _pa_txt_hero = ""
+    if os.path.exists(proxy_act):
+        with open(proxy_act, "r", encoding="utf-8", errors="ignore") as _pf:
+            _pa_txt_hero = _pf.read()
+    if "COLGRAM_CG41_HERO_EXTERNAL_VPN" not in _pa_txt_hero:
+        _patch_eol_variants(
+            eol_patch_fn,
+            proxy_act,
+            [
+                """                case VIEW_TYPE_COLGRAM_HERO: {
                     ColgramMenuChrome.HeroBannerCell hero = (ColgramMenuChrome.HeroBannerCell) holder.itemView;
                     boolean warpUp = org.colgram.core.ColgramConfig.isWarpEnabled()
                             && org.colgram.core.ColgramWarpTunnel.isConnected();
@@ -6167,11 +6393,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     colorKey = Theme.key_windowBackgroundWhiteGreenText;""",
         "ProxyListActivity.java label proxies available via local DPI bypass",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        proxy_act,
-        [
-            """            final Runnable timeout = () -> {
+    _pa_txt_probe = ""
+    if os.path.exists(proxy_act):
+        with open(proxy_act, "r", encoding="utf-8", errors="ignore") as _pf:
+            _pa_txt_probe = _pf.read()
+    if "COLGRAM_CG41_TRACK_PROBE_FRONTS" not in _pa_txt_probe:
+        _patch_eol_variants(
+            eol_patch_fn,
+            proxy_act,
+            [
+                """            final Runnable timeout = () -> {
                 if (!completed.compareAndSet(false, true)) {
                     return;
                 }
@@ -6537,10 +6768,34 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java"
     )
     if os.path.exists(screen_rx):
+        with open(screen_rx, "r", encoding="utf-8", errors="ignore") as _srf:
+            _screen_rx_txt = _srf.read()
         _patch_eol_variants(
             eol_patch_fn,
             screen_rx,
             [
+                """    @Override
+    public void onReceive(Context context, Intent intent) {
+        if (intent.getAction().equals(Intent.ACTION_SCREEN_OFF)) {""",
+            ],
+            """    @Override
+    public void onReceive(Context context, Intent intent) {
+        // colgram-cg41-screen-receiver-null-guard
+        if (intent == null || intent.getAction() == null) {
+            return;
+        }
+        String colgramAction = intent.getAction();
+        if (Intent.ACTION_SCREEN_OFF.equals(colgramAction)) {""",
+            "ScreenReceiver.java null-guard intent and action (CG41)",
+        )
+        _patch_eol_variants(
+            eol_patch_fn,
+            screen_rx,
+            [
+                """            try {
+                org.colgram.core.ColgramProxyManager.onScreenTurnedOff();
+            } catch (Throwable ignored) {}
+        } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {""",
                 """            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(true, true);
             ApplicationLoader.isScreenOn = false;
             try {
@@ -6551,7 +6806,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             ApplicationLoader.isScreenOn = false;
         } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {""",
             ],
-            """            ApplicationLoader.isScreenOn = false;
+            """            try {
+                org.colgram.core.ColgramProxyManager.onScreenTurnedOff();
+            } catch (Throwable ignored) {}
+        } else if (Intent.ACTION_SCREEN_ON.equals(colgramAction)) {""" if "for (int colgramAcc = 0; colgramAcc < UserConfig.MAX_ACCOUNT_COUNT; colgramAcc++)" in _screen_rx_txt else """            ApplicationLoader.isScreenOn = false;
             for (int colgramAcc = 0; colgramAcc < UserConfig.MAX_ACCOUNT_COUNT; colgramAcc++) {
                 if (colgramAcc == UserConfig.selectedAccount) continue;
                 try {
@@ -6565,7 +6823,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             try {
                 org.colgram.core.ColgramProxyManager.onScreenTurnedOff();
             } catch (Throwable ignored) {}
-        } else if (intent.getAction().equals(Intent.ACTION_SCREEN_ON)) {""",
+        } else if (Intent.ACTION_SCREEN_ON.equals(colgramAction)) {""",
             "ScreenReceiver.java notify ColgramProxyManager.onScreenTurnedOff and pause all accounts on ACTION_SCREEN_OFF",
         )
         _patch_eol_variants(

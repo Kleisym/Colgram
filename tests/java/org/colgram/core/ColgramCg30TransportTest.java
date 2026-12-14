@@ -328,9 +328,9 @@ public final class ColgramCg30TransportTest {
         check(eco[0] == 75 && eco[3] == 35_000, "Cellular ECO keepalive must be 75s / 35000ms");
         check(doze[0] == 120 && doze[3] == 45_000, "Cellular DOZE keepalive must be 120s / 45000ms");
 
-        // 8. Right-sized thread pools (CG33: raised dialRacePool=96 & systemWideWorkerPool=512 to eliminate starvation)
+        // 8. Right-sized thread pools (CG33: dialRacePool=96, sysWide=512; CG41 P0-1: handshakePool=64 == HANDSHAKE_SLOTS)
         check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 96, "workerPool cap must be 96");
-        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 48, "handshakePool cap must be 48");
+        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 64, "handshakePool cap must be 64");
         check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 96, "dialRacePool cap must be 96");
         check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 512, "systemWideWorkerPool cap must be 512");
     }
@@ -434,9 +434,9 @@ public final class ColgramCg30TransportTest {
             check(ColgramTelegramWsBridge.dnsFailureBackoffMs(true, 4) == 300_000L, "Cell DNS backoff #4 == 300s cap");
             check(ColgramTelegramWsBridge.dnsFailureBackoffMs(true, 9) == 300_000L, "Cell DNS backoff #9 == 300s cap");
 
-            // 5. Right-sized pools
-            check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 24, "RACE_POOL must be 24");
-            check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 32, "TCP_RACE_POOL must be 32");
+            // 5. Right-sized pools (CG41 P1-2: RACE_POOL=48, TCP_RACE_POOL=64 with bounded queues)
+            check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 48, "RACE_POOL must be 48");
+            check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 64, "TCP_RACE_POOL must be 64");
             check(ColgramTelegramWsBridge.prewarmPoolMaxThreadsForTest() == 4, "PREWARM_POOL must be 4");
         } finally {
             ColgramTelegramWsBridge.setRawPrewarmHealthProbeForTest(null);

@@ -2857,7 +2857,7 @@ class Cg30FixLocksTest(unittest.TestCase):
             "isSessionEffectivelyStalled(",
             "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
             "MAX_WORKER_POOL_THREADS = 96;",
-            "MAX_HANDSHAKE_POOL_THREADS = 48;",
+            "MAX_HANDSHAKE_POOL_THREADS = 64;",
             "MAX_DIAL_RACE_THREADS = 96;",
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 512;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",

@@ -280,7 +280,7 @@ class TestCg40VpnAndChatloadContracts(unittest.TestCase):
         ws = (CORE_DIR / "ColgramTelegramWsBridge.java").read_text(encoding="utf-8")
         for sym in (
             "shouldPrewarmL3WssOverRelay(",
-            "MASQUE_DIRECT_PRECONNECT_TTL_MS = 30_000L",
+            "MASQUE_DIRECT_PRECONNECT_ENABLED = false",
             "takeMasqueDirectMtprotoPrewarmed(",
             "prewarmMasqueDirectMtprotoAsync(",
             "drainMasqueDirectPool()",

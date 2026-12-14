@@ -436,13 +436,16 @@ public class ColgramPluginsActivity extends BaseFragment {
                 raw -> {
                     saved[0] = true;
                     org.colgram.core.ColgramConfig.setKeywordAlertsList(raw == null ? "" : raw);
-                    listAdapter.notifyDataSetChanged();
+                    if (!destroyed && listAdapter != null) {
+                        listAdapter.notifyDataSetChanged();
+                    }
                 },
                 null,
                 null
         );
         if (sheet != null) {
             sheet.setOnDismissListener(d -> {
+                if (destroyed || listAdapter == null) return;
                 if (!saved[0] && org.colgram.core.ColgramConfig.getKeywordAlertsList().trim().isEmpty()) {
                     org.colgram.core.ColgramConfig.setKeywordAlertsEnabled(false);
                     listAdapter.notifyDataSetChanged();
@@ -940,6 +943,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                     final String code = codeInput.getText().toString();
                     safeExecute(() -> {
                         final boolean ok = ColgramPluginManager.installPlugin(fileName, code);
+                        if (ok) refreshInstalledCacheOnBg(null);
                         mainHandler.post(() -> {
                             if (destroyed || getParentActivity() == null) return;
                             rebuildRows();
@@ -1045,11 +1049,18 @@ public class ColgramPluginsActivity extends BaseFragment {
                     for (ColgramPluginManager.PluginInfo pi : installedList) {
                         if (!pi.builtIn) customCount++;
                     }
+                    int builtInTotal = 0;
+                    for (int ri = 0, rn = rows.size(); ri < rn; ri++) {
+                        int rk = rows.get(ri).kind;
+                        if (rk == Row.KIND_FEATURE || rk == Row.KIND_OPEN_BROADCASTER || rk == Row.KIND_BUILTIN) {
+                            builtInTotal++;
+                        }
+                    }
                     hero.bind(R.drawable.msg_customize, ColgramMenuChrome.COLOR_VIOLET,
                             "Плагины",
                             "Встроенные инструменты и Python-модули",
                             "",
-                            "Встроенных: 5",
+                            "Встроенных: " + builtInTotal,
                             "Своих: " + customCount,
                             catalogLoading ? "Обновление…" : (catalogIsRemote ? "Каталог онлайн" : "Офлайн"));
                     break;

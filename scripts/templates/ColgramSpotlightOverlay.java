@@ -191,9 +191,11 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
     private final RectF nextRectScratch = new RectF();
     private final int[] tmpLocA = new int[2];
     private final int[] tmpLocB = new int[2];
+    private final int[] tmpLocC = new int[2];
 
     private int currentStepIndex = 0;
     private int scrollScanAttempts = 0;
+    private int scanDirection = 1;
     private int transitionRetries = 0;
     private boolean hasTarget = false;
     private boolean cardAboveTarget = false;
@@ -208,6 +210,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
     private ValueAnimator pulseAnimator;
     private Runnable pendingResolveTask;
     private Runnable pendingAutoAdvanceTask;
+    private Object backInvokedCallback;
 
     private final LinearLayout cardContainer;
     private final TextView stepPillView;
@@ -233,8 +236,8 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
     };
 
     private final ViewTreeObserver.OnGlobalLayoutListener globalLayoutListener = () -> {
-        if (!dismissed.get() && isAttachedToWindow()) {
-            scheduleResolveCurrentStep(0L, false);
+        if (!dismissed.get() && isAttachedToWindow() && pendingResolveTask == null) {
+            scheduleResolveCurrentStep(32L, false);
         }
     };
 
@@ -262,7 +265,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
 
     public static ColgramSpotlightOverlay startForGuide(BaseFragment fragment, String guideId) {
         if (fragment == null || TextUtils.isEmpty(guideId)) return null;
-        List<Step> built = ColgramGuideSheet.buildSpotlightSteps(guideId);
+        List<Step> built = ColgramGuideSheet.buildSpotlightSteps(guideId, fragment);
         if (built == null || built.isEmpty()) return null;
         return start(fragment, built, () -> {
             Activity act = fragment.getParentActivity();
@@ -527,6 +530,14 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
                 scope.getViewTreeObserver().addOnGlobalLayoutListener(globalLayoutListener);
             } catch (Throwable ignored) {}
         }
+        if (Build.VERSION.SDK_INT >= 33 && activity != null && backInvokedCallback == null) {
+            try {
+                android.window.OnBackInvokedCallback cb = this::dismiss;
+                activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, cb);
+                backInvokedCallback = cb;
+            } catch (Throwable ignored) {}
+        }
         setAlpha(0f);
         if (ColgramMenuChrome.canRunRichMotion(getContext())) {
             animate().alpha(1f).setDuration(200L).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).start();
@@ -592,6 +603,13 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             } catch (Throwable ignored) {}
         }
 
+        if (Build.VERSION.SDK_INT >= 33 && activity != null && backInvokedCallback != null) {
+            try {
+                activity.getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                        (android.window.OnBackInvokedCallback) backInvokedCallback);
+            } catch (Throwable ignored) {}
+            backInvokedCallback = null;
+        }
         if (ColgramBuildFlags.KOLITI_ENABLED && modalSuppressed.compareAndSet(true, false)) {
             ColgramGlobalOrbController.popModalSuppression();
         }
@@ -733,6 +751,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
 
     private void stepBackward() {
         if (dismissed.get() || currentStepIndex <= 0) return;
+        scanDirection = -1;
         currentStepIndex--;
         bindCurrentStep(true);
     }
@@ -749,6 +768,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             }
             return;
         }
+        scanDirection = 1;
         currentStepIndex++;
         bindCurrentStep(true);
     }
@@ -796,10 +816,16 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
                         && scrollScanAttempts < MAX_SCROLL_SCAN_ATTEMPTS) {
                     scrollScanAttempts++;
                     int stepPx = Math.max(dp(180), (int) (rv.getHeight() * 0.55f));
-                    if (rv.canScrollVertically(1)) {
-                        rv.scrollBy(0, stepPx);
-                    } else if (rv.canScrollVertically(-1)) {
-                        scrollRecyclerCentered(rv, 0);
+                    int dir = scanDirection < 0 ? -1 : 1;
+                    if (rv.canScrollVertically(dir)) {
+                        rv.scrollBy(0, dir * stepPx);
+                    } else {
+                        scanDirection = -dir;
+                        if (rv.canScrollVertically(scanDirection)) {
+                            rv.scrollBy(0, scanDirection * stepPx);
+                        } else {
+                            scrollRecyclerCentered(rv, 0);
+                        }
                     }
                     scheduleResolveCurrentStep(160L, true);
                     return;
@@ -811,41 +837,88 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             getLocationOnScreen(tmpLocA);
             target.getLocationOnScreen(tmpLocB);
             float pad = dp(CUTOUT_PAD_DP);
-            float l = (tmpLocB[0] - tmpLocA[0]) - pad;
-            float t = (tmpLocB[1] - tmpLocA[1]) - pad;
-            float r = l + target.getWidth() + pad * 2f;
-            float b = t + target.getHeight() + pad * 2f;
+            float rawL = (tmpLocB[0] - tmpLocA[0]);
+            float rawT = (tmpLocB[1] - tmpLocA[1]);
+            float rawB = rawT + target.getHeight();
 
             float ovW = Math.max(1f, getWidth());
             float ovH = Math.max(1f, getHeight());
+            int actionBarBottom = AndroidUtilities.statusBarHeight;
+            ActionBar ab = actionBarRef.get();
+            if (ab != null && ab.isShown() && ab.getHeight() > 0) {
+                ab.getLocationOnScreen(tmpLocC);
+                actionBarBottom = Math.max(actionBarBottom, (tmpLocC[1] - tmpLocA[1]) + ab.getHeight());
+            }
+            int safeTop = actionBarBottom + dp(8);
+            int safeBottom = Math.max(safeTop + dp(48), (int) ovH - AndroidUtilities.navigationBarHeight - dp(8));
+
+            // If target row inside RecyclerListView is clipped under ActionBar/StatusBar or NavBar, scroll it into safe viewport
+            if (allowAutoScroll && scrollScanAttempts < 3) {
+                RecyclerListView rv = findRecyclerListView(rootScopeRef.get());
+                if (rv != null && isDescendantOf(rv, target) && (rawT < safeTop || rawB > safeBottom)) {
+                    View rowChild = findDirectRecyclerChild(rv, target);
+                    int adapterPos = rowChild != null ? rv.getChildAdapterPosition(rowChild) : RecyclerView.NO_POSITION;
+                    if (adapterPos >= 0) {
+                        scrollScanAttempts++;
+                        scrollRecyclerCentered(rv, adapterPos);
+                        scheduleResolveCurrentStep(170L, true);
+                        return;
+                    }
+                }
+            }
+
+            float l = rawL - pad;
+            float t = rawT - pad;
+            float r = rawL + target.getWidth() + pad;
+            float b = rawB + pad;
+
+            boolean inActionBar = ab != null && isDescendantOf(ab, target);
+            float minTopClamp = inActionBar ? dp(4) : Math.max(dp(4), safeTop - pad);
             l = Math.max(dp(4), Math.min(ovW - dp(24), l));
-            t = Math.max(dp(4), Math.min(ovH - dp(24), t));
+            t = Math.max(minTopClamp, Math.min(ovH - dp(24), t));
             r = Math.max(l + dp(20), Math.min(ovW - dp(4), r));
             b = Math.max(t + dp(20), Math.min(ovH - dp(4), b));
 
             nextRectScratch.set(l, t, r, b);
             boolean hadPrev = hasTarget && !currentCutoutRect.isEmpty();
+            boolean cutoutUnchanged = hadPrev
+                    && Math.abs(nextRectScratch.left - targetCutoutRect.left) < 1f
+                    && Math.abs(nextRectScratch.top - targetCutoutRect.top) < 1f
+                    && Math.abs(nextRectScratch.right - targetCutoutRect.right) < 1f
+                    && Math.abs(nextRectScratch.bottom - targetCutoutRect.bottom) < 1f;
             hasTarget = true;
             hitCutoutRect.set(nextRectScratch);
 
-            if (hadPrev && ColgramMenuChrome.canRunRichMotion(getContext())) {
-                animateCutoutMorph(nextRectScratch);
-            } else {
-                targetCutoutRect.set(nextRectScratch);
-                currentCutoutRect.set(nextRectScratch);
-                invalidate();
+            if (!cutoutUnchanged) {
+                if (hadPrev && ColgramMenuChrome.canRunRichMotion(getContext())) {
+                    animateCutoutMorph(nextRectScratch);
+                } else {
+                    targetCutoutRect.set(nextRectScratch);
+                    currentCutoutRect.set(nextRectScratch);
+                    invalidate();
+                }
             }
             positionFloatingCard(nextRectScratch);
         } else {
+            boolean hadPrevTarget = hasTarget;
             hasTarget = false;
             currentCutoutRect.setEmpty();
+            targetCutoutRect.setEmpty();
             hitCutoutRect.setEmpty();
             positionFloatingCard(null);
-            invalidate();
+            if (hadPrevTarget) {
+                invalidate();
+            }
         }
     }
 
     private void animateCutoutMorph(RectF nextRect) {
+        if (Math.abs(nextRect.left - targetCutoutRect.left) < 1f
+                && Math.abs(nextRect.top - targetCutoutRect.top) < 1f
+                && Math.abs(nextRect.right - targetCutoutRect.right) < 1f
+                && Math.abs(nextRect.bottom - targetCutoutRect.bottom) < 1f) {
+            return;
+        }
         if (morphAnimator != null) {
             morphAnimator.cancel();
             morphAnimator.removeAllUpdateListeners();
@@ -886,15 +959,20 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         );
         int cardH = Math.max(dp(124), cardContainer.getMeasuredHeight());
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) cardContainer.getLayoutParams();
+        int nextTop;
 
         if (cutout == null || cutout.isEmpty()) {
             cardAboveTarget = false;
             kolitiAboveCard = true;
             int minTop = topSafe + kolitiClearance;
             int maxTop = Math.max(minTop, ovH - botSafe - cardH);
-            lp.topMargin = Math.max(minTop, Math.min(maxTop, (ovH - cardH) / 2 + dp(16)));
-            cardContainer.setLayoutParams(lp);
-            computeKolitiAnchor(ovW, ovH, lp.topMargin, cardW, cardH, null, topSafe, botSafe);
+            nextTop = Math.max(minTop, Math.min(maxTop, (ovH - cardH) / 2 + dp(16)));
+            if (lp.topMargin != nextTop || lp.width != cardW) {
+                lp.width = cardW;
+                lp.topMargin = nextTop;
+                cardContainer.setLayoutParams(lp);
+            }
+            computeKolitiAnchor(ovW, ovH, nextTop, cardW, cardH, null, topSafe, botSafe);
             return;
         }
 
@@ -909,21 +987,47 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             int desiredTop = (int) cutout.bottom + gapWithKoliti;
             int minTop = topSafe + kolitiClearance;
             int maxTop = Math.max(minTop, ovH - botSafe - cardH);
-            lp.topMargin = Math.max(minTop, Math.min(maxTop, desiredTop));
+            nextTop = Math.max(minTop, Math.min(maxTop, desiredTop));
         } else {
             cardAboveTarget = true;
             kolitiAboveCard = false;
             int desiredTop = (int) cutout.top - gapWithKoliti - cardH;
             int minTop = topSafe;
             int maxTop = Math.max(minTop, ovH - botSafe - cardH - kolitiClearance);
-            lp.topMargin = Math.max(minTop, Math.min(maxTop, desiredTop));
+            nextTop = Math.max(minTop, Math.min(maxTop, desiredTop));
             // If cutout is very large and leaves insufficient room below card, perch Koliti cleanly above card
-            if (lp.topMargin + cardH + dp(46) > cutout.top - dp(4) && lp.topMargin - kolitiClearance >= topSafe) {
+            if (nextTop + cardH + dp(46) > cutout.top - dp(4) && nextTop - kolitiClearance >= topSafe) {
                 kolitiAboveCard = true;
             }
         }
-        cardContainer.setLayoutParams(lp);
-        computeKolitiAnchor(ovW, ovH, lp.topMargin, cardW, cardH, cutout, topSafe, botSafe);
+        if (lp.topMargin != nextTop || lp.width != cardW) {
+            lp.width = cardW;
+            lp.topMargin = nextTop;
+            cardContainer.setLayoutParams(lp);
+        }
+        computeKolitiAnchor(ovW, ovH, nextTop, cardW, cardH, cutout, topSafe, botSafe);
+    }
+
+    private static boolean isDescendantOf(View ancestor, View child) {
+        if (ancestor == null || child == null) return false;
+        View cur = child;
+        while (cur != null) {
+            if (cur == ancestor) return true;
+            if (!(cur.getParent() instanceof View)) break;
+            cur = (View) cur.getParent();
+        }
+        return false;
+    }
+
+    private static View findDirectRecyclerChild(RecyclerListView rv, View descendant) {
+        if (rv == null || descendant == null) return null;
+        View cur = descendant;
+        while (cur != null && cur.getParent() instanceof View) {
+            View p = (View) cur.getParent();
+            if (p == rv) return cur;
+            cur = p;
+        }
+        return null;
     }
 
     private void computeKolitiAnchor(

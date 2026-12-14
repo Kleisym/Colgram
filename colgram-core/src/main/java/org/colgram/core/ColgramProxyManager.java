@@ -231,6 +231,9 @@ public class ColgramProxyManager {
                     }, prefix + "-" + seq.getAndIncrement());
                     t.setDaemon(true);
                     t.setPriority(Thread.MIN_PRIORITY + 1);
+                    t.setUncaughtExceptionHandler((th, ex) -> {
+                        try { Log.e(TAG, "Uncaught exception in " + th.getName(), ex); } catch (Throwable ignored) {}
+                    });
                     return t;
                 });
         pool.allowCoreThreadTimeOut(true);
@@ -254,6 +257,9 @@ public class ColgramProxyManager {
                     }, prefix + "-" + seq.getAndIncrement());
                     t.setDaemon(true);
                     t.setPriority(Thread.NORM_PRIORITY);
+                    t.setUncaughtExceptionHandler((th, ex) -> {
+                        try { Log.e(TAG, "Uncaught exception in " + th.getName(), ex); } catch (Throwable ignored) {}
+                    });
                     return t;
                 });
         pool.allowCoreThreadTimeOut(true);
@@ -288,23 +294,33 @@ public class ColgramProxyManager {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final int SOURCE_IO_TIMEOUT_MS = 4_000;
     private static final int SOURCE_MAX_BYTES = 512 * 1024;
+    static final int SCHEDULER_CORE_THREADS = 3;
     private static final ScheduledExecutorService scheduler = createBgScheduler();
 
     private static ScheduledExecutorService createBgScheduler() {
-        java.util.concurrent.ScheduledThreadPoolExecutor sched = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
-            Thread t = new Thread(() -> {
-                try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                } catch (Throwable ignored) {}
-                r.run();
-            }, "colgram-proxy-sched");
-            t.setDaemon(true);
-            t.setPriority(Thread.MIN_PRIORITY + 1);
-            return t;
-        });
+        final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
+        java.util.concurrent.ScheduledThreadPoolExecutor sched =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(SCHEDULER_CORE_THREADS, r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-proxy-sched-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    t.setPriority(Thread.MIN_PRIORITY + 1);
+                    t.setUncaughtExceptionHandler((th, ex) -> {
+                        try { Log.e(TAG, "Uncaught exception in " + th.getName(), ex); } catch (Throwable ignored) {}
+                    });
+                    return t;
+                });
         sched.setKeepAliveTime(30L, TimeUnit.SECONDS);
         sched.allowCoreThreadTimeOut(true);
         return sched;
+    }
+
+    static int schedulerCorePoolSizeForTest() {
+        return ((java.util.concurrent.ScheduledThreadPoolExecutor) scheduler).getCorePoolSize();
     }
     private static final Handler mainHandler = createMainHandler();
 
@@ -768,14 +784,18 @@ public class ColgramProxyManager {
         // or tears down sessions twice on cold start.
         try { ColgramDpiBypass.setAppContext(appContext); } catch (Throwable t) { Log.e(TAG, "DPI setAppContext failed", t); }
         try { ColgramDpiBypass.startImmediately(); } catch (Throwable t) { Log.e(TAG, "Sync DPI startImmediately failed", t); }
-        ProxyItem savedAtBoot = loadStartupSavedProxy(appContext);
-        startupSavedProxy = savedAtBoot;
-        if (!hasExternalSavedStartupProxy(savedAtBoot) && ColgramDpiBypass.isBound()) {
-            if (shouldDetachLocalBaseForOverlay(appContext)) {
-                try { detachLocalBaseRouteForOverlay(appContext, "cold-start-overlay"); } catch (Throwable t) { Log.e(TAG, "Sync detachLocalBaseRouteForOverlay failed", t); }
-            } else if (!ColgramConfig.isWarpEnabled()) {
-                try { ensureLocalBaseRoute(appContext); } catch (Throwable t) { Log.e(TAG, "Sync ensureLocalBaseRoute failed", t); }
+        try {
+            ProxyItem savedAtBoot = loadStartupSavedProxy(appContext);
+            startupSavedProxy = savedAtBoot;
+            if (!hasExternalSavedStartupProxy(savedAtBoot) && ColgramDpiBypass.isBound()) {
+                if (shouldDetachLocalBaseForOverlay(appContext)) {
+                    try { detachLocalBaseRouteForOverlay(appContext, "cold-start-overlay"); } catch (Throwable t) { Log.e(TAG, "Sync detachLocalBaseRouteForOverlay failed", t); }
+                } else if (!ColgramConfig.isWarpEnabled()) {
+                    try { ensureLocalBaseRoute(appContext); } catch (Throwable t) { Log.e(TAG, "Sync ensureLocalBaseRoute failed", t); }
+                }
             }
+        } catch (Throwable t) {
+            Log.e(TAG, "Cold-start proxy route setup failed", t);
         }
         scheduleBackgroundProxyCheck(PROXY_START_DELAY_MS);
         startupBootstrapExecutor.execute(() -> {
@@ -986,11 +1006,12 @@ public class ColgramProxyManager {
         private static boolean isThirdPartyVpnCaps(android.net.NetworkCapabilities caps) {
             return caps != null
                     && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
-                    && !isOwnSystemDpiVpn(caps);
+                    && !isOwnSystemDpiVpn(caps)
+                    && !ColgramWarpTunnel.isUp();
         }
 
-        private static void handleThirdPartyVpnTransitionIfChanged(
-                ConnectivityManager manager, boolean thirdPartyVpnNow, String trigger) {
+        private static void dispatchThirdPartyVpnTransitionIfChanged(
+                final ConnectivityManager manager, final boolean thirdPartyVpnNow, final String trigger) {
             if (thirdPartyVpnNow == lastThirdPartyVpnActive) {
                 return;
             }
@@ -998,6 +1019,17 @@ public class ColgramProxyManager {
             lastThirdPartyVpnActive = thirdPartyVpnNow;
             lastSystemVpnCheckedAtMs = 0L;
             lastSystemVpnResult = thirdPartyVpnNow;
+            executor.execute(() -> {
+                try {
+                    handleThirdPartyVpnTransitionOffCallback(manager, thirdPartyVpnNow, trigger);
+                } catch (Throwable t) {
+                    Log.w(TAG, "third-party VPN transition handler failed (" + trigger + ")", t);
+                }
+            });
+        }
+
+        private static void handleThirdPartyVpnTransitionOffCallback(
+                ConnectivityManager manager, boolean thirdPartyVpnNow, String trigger) {
             long physHandle = -1L;
             if (!thirdPartyVpnNow && manager != null) {
                 try {
@@ -1037,327 +1069,343 @@ public class ColgramProxyManager {
             ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    cancelPendingLostReap();
-                    lastSystemVpnCheckedAtMs = 0L;
-                    ColgramDpiBypass.invalidateOverlayVpnCache();
-                    android.net.NetworkCapabilities caps = null;
-                    try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
-                    if (isOwnSystemDpiVpn(caps)) {
-                        lastThirdPartyVpnActive = false;
-                        android.net.NetworkCapabilities physical = findPhysicalNetworkCapabilities(manager);
-                        int physTransport = classifyTransport(physical);
+                    try {
+                        cancelPendingLostReap();
+                        lastSystemVpnCheckedAtMs = 0L;
+                        ColgramDpiBypass.invalidateOverlayVpnCache();
+                        android.net.NetworkCapabilities caps = null;
+                        try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
+                        if (isOwnSystemDpiVpn(caps)) {
+                            lastThirdPartyVpnActive = false;
+                            android.net.NetworkCapabilities physical = findPhysicalNetworkCapabilities(manager);
+                            int physTransport = classifyTransport(physical);
+                            int prevTransport = lastConfirmedTransport;
+                            boolean prevCellular = ColgramDpiBypass.isCellularNetwork();
+                            updateTransportCapabilities(manager, null);
+                            if (physTransport != TRANSPORT_NONE) {
+                                lastConfirmedTransport = physTransport;
+                            }
+                            boolean crossTransport = (prevTransport != TRANSPORT_NONE && physTransport != TRANSPORT_NONE
+                                    && prevTransport != physTransport)
+                                    || (ColgramDpiBypass.isCellularNetwork() != prevCellular);
+                            if (crossTransport
+                                    && !shouldDedupeNetworkTransition(lastPhysicalTransitionTransport,
+                                            physTransport != TRANSPORT_NONE ? physTransport
+                                                    : (ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI),
+                                            lastPhysicalTransitionHandledAtMs, safeClockMs())) {
+                                executor.execute(() -> invalidateNetworkProbeState("cellular transport changed"));
+                            }
+                            return;
+                        }
+                        boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
+                        if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
+                            initialNetworkSeen = true;
+                            defaultNetworkLost = false;
+                            dispatchThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "available");
+                            return;
+                        }
+                        long handle = networkHandleOf(network);
+                        boolean validated = caps != null
+                                && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                        String linkSig = (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
+                                ? "" : linkSignatureOf(manager, network);
                         int prevTransport = lastConfirmedTransport;
+                        String prevIface = !lastConfirmedIface.isEmpty()
+                                ? lastConfirmedIface : interfaceNameOf(lastLinkSignature);
                         boolean prevCellular = ColgramDpiBypass.isCellularNetwork();
-                        updateTransportCapabilities(manager, null);
-                        if (physTransport != TRANSPORT_NONE) {
-                            lastConfirmedTransport = physTransport;
+                        android.net.NetworkCapabilities physicalCaps =
+                                (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
+                                        ? findPhysicalNetworkCapabilities(manager) : caps;
+                        int newTransport = classifyTransport(physicalCaps);
+                        updateTransportCapabilities(manager, network);
+                        if (newTransport == TRANSPORT_NONE) {
+                            newTransport = ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI;
                         }
-                        boolean crossTransport = (prevTransport != TRANSPORT_NONE && physTransport != TRANSPORT_NONE
-                                && prevTransport != physTransport)
-                                || (ColgramDpiBypass.isCellularNetwork() != prevCellular);
-                        if (crossTransport
-                                && !shouldDedupeNetworkTransition(lastPhysicalTransitionTransport,
-                                        physTransport != TRANSPORT_NONE ? physTransport
-                                                : (ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI),
-                                        lastPhysicalTransitionHandledAtMs, safeClockMs())) {
-                            invalidateNetworkProbeState("cellular transport changed");
-                        }
-                        return;
-                    }
-                    boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
-                    if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
+                        boolean cellularChanged = (ColgramDpiBypass.isCellularNetwork() != prevCellular);
+                        boolean crossTransport = cellularChanged
+                                || (prevTransport != TRANSPORT_NONE && prevTransport != newTransport);
+                        lastConfirmedTransport = newTransport;
+                        boolean firstStartup = !initialNetworkSeen;
                         initialNetworkSeen = true;
+                        boolean wasLost = defaultNetworkLost;
                         defaultNetworkLost = false;
-                        handleThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "available");
-                        return;
-                    }
-                    long handle = networkHandleOf(network);
-                    boolean validated = caps != null
-                            && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                    String linkSig = (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
-                            ? "" : linkSignatureOf(manager, network);
-                    int prevTransport = lastConfirmedTransport;
-                    String prevIface = !lastConfirmedIface.isEmpty()
-                            ? lastConfirmedIface : interfaceNameOf(lastLinkSignature);
-                    boolean prevCellular = ColgramDpiBypass.isCellularNetwork();
-                    android.net.NetworkCapabilities physicalCaps =
-                            (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
-                                    ? findPhysicalNetworkCapabilities(manager) : caps;
-                    int newTransport = classifyTransport(physicalCaps);
-                    updateTransportCapabilities(manager, network);
-                    if (newTransport == TRANSPORT_NONE) {
-                        newTransport = ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI;
-                    }
-                    boolean cellularChanged = (ColgramDpiBypass.isCellularNetwork() != prevCellular);
-                    boolean crossTransport = cellularChanged
-                            || (prevTransport != TRANSPORT_NONE && prevTransport != newTransport);
-                    lastConfirmedTransport = newTransport;
-                    boolean firstStartup = !initialNetworkSeen;
-                    initialNetworkSeen = true;
-                    boolean wasLost = defaultNetworkLost;
-                    defaultNetworkLost = false;
-                    boolean handleChanged = (handle != lastActiveNetworkHandle);
-                    String newIface = interfaceNameOf(linkSig);
-                    boolean linkChanged = !newIface.isEmpty() && !prevIface.isEmpty() && !newIface.equals(prevIface);
-                    boolean validatedRecovered = !lastNetworkValidated && validated;
-                    lastActiveNetworkHandle = handle;
-                    lastNetworkValidated = validated;
-                    if (!newIface.isEmpty()) lastConfirmedIface = newIface;
-                    if (!linkSig.isEmpty()) lastLinkSignature = linkSig;
-                    publishNetworkWinnerFingerprint(
-                            ColgramDpiBypass.isCellularNetwork(),
-                            lastConfirmedIface,
-                            lastThirdPartyVpnActive);
-                    if (firstStartup) {
-                        // Initial registration callback on startup: record handle without wiping learned state.
-                        if (crossTransport) {
-                            invalidateNetworkProbeState("cellular transport changed");
-                        }
-                        return;
-                    }
-                    if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
-                        executor.execute(() -> {
-                            if (ColgramDpiBypass.restartIfDeadAndWait(1_500L) && appContext != null && mainHandler != null) {
-                                mainHandler.post(() -> ensureLocalBaseRoute(appContext));
-                            }
-                        });
-                    }
-                    if (appContext != null) {
-                        ColgramWarpTunnel.onNetworkAvailableForAutoRecovery(appContext);
-                    }
-                    ProxyItem activeOnAvailable = currentActiveProxy;
-                    if (activeOnAvailable != null && !activeOnAvailable.isLocalDpi() && activeOnAvailable != dcRemapItem) {
-                        executor.execute(() -> checkAndFailoverActiveProxyFast("network-available"));
-                    }
-                    long nowMs = SystemClock.elapsedRealtime();
-                    if (!crossTransport) {
-                        boolean briefBlip = wasLost && lastLostAtMs > 0L && (nowMs - lastLostAtMs) < 3_000L;
-                        boolean sameCellular = ColgramDpiBypass.isCellularNetwork();
-                        boolean liveConnection = isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L);
-                        if (sameCellular && !linkChanged && (liveConnection || briefBlip)) {
-                            if (!isTelegramConnected() && (validatedRecovered || wasLost || handleChanged)) {
-                                executor.execute(() -> {
-                                    if (!ColgramConfig.isWarpEnabled() && !ColgramDpiBypass.isOverlayVpnActive()) {
-                                        ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(220L);
-                                    }
-                                    tgnetSoftResume("cellular soft resume");
-                                });
+                        boolean handleChanged = (handle != lastActiveNetworkHandle);
+                        String newIface = interfaceNameOf(linkSig);
+                        boolean linkChanged = !newIface.isEmpty() && !prevIface.isEmpty() && !newIface.equals(prevIface);
+                        boolean validatedRecovered = !lastNetworkValidated && validated;
+                        lastActiveNetworkHandle = handle;
+                        lastNetworkValidated = validated;
+                        if (!newIface.isEmpty()) lastConfirmedIface = newIface;
+                        if (!linkSig.isEmpty()) lastLinkSignature = linkSig;
+                        publishNetworkWinnerFingerprint(
+                                ColgramDpiBypass.isCellularNetwork(),
+                                lastConfirmedIface,
+                                lastThirdPartyVpnActive);
+                        if (firstStartup) {
+                            // Initial registration callback on startup: record handle without wiping learned state.
+                            if (crossTransport) {
+                                executor.execute(() -> invalidateNetworkProbeState("cellular transport changed"));
                             }
                             return;
                         }
-                        if (!wasLost && !handleChanged && !linkChanged) {
-                            if (validatedRecovered && !isTelegramConnected()) {
-                                executor.execute(() -> {
-                                    if (!ColgramConfig.isWarpEnabled() && !ColgramDpiBypass.isOverlayVpnActive()) {
-                                        ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(180L);
-                                    }
-                                    tgnetSoftResume("network validated");
-                                });
-                            }
-                            return;
+                        if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
+                            executor.execute(() -> {
+                                if (ColgramDpiBypass.restartIfDeadAndWait(1_500L) && appContext != null && mainHandler != null) {
+                                    mainHandler.post(() -> ensureLocalBaseRoute(appContext));
+                                }
+                            });
                         }
+                        if (appContext != null) {
+                            ColgramWarpTunnel.onNetworkAvailableForAutoRecovery(appContext);
+                        }
+                        ProxyItem activeOnAvailable = currentActiveProxy;
+                        if (activeOnAvailable != null && !activeOnAvailable.isLocalDpi() && activeOnAvailable != dcRemapItem) {
+                            executor.execute(() -> checkAndFailoverActiveProxyFast("network-available"));
+                        }
+                        long nowMs = SystemClock.elapsedRealtime();
+                        if (!crossTransport) {
+                            boolean briefBlip = wasLost && lastLostAtMs > 0L && (nowMs - lastLostAtMs) < 3_000L;
+                            boolean sameCellular = ColgramDpiBypass.isCellularNetwork();
+                            boolean liveConnection = isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L);
+                            if (sameCellular && !linkChanged && (liveConnection || briefBlip)) {
+                                if (!isTelegramConnected() && (validatedRecovered || wasLost || handleChanged)) {
+                                    executor.execute(() -> {
+                                        if (!ColgramConfig.isWarpEnabled() && !ColgramDpiBypass.isOverlayVpnActive()) {
+                                            ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(220L);
+                                        }
+                                        tgnetSoftResume("cellular soft resume");
+                                    });
+                                }
+                                return;
+                            }
+                            if (!wasLost && !handleChanged && !linkChanged) {
+                                if (validatedRecovered && !isTelegramConnected()) {
+                                    executor.execute(() -> {
+                                        if (!ColgramConfig.isWarpEnabled() && !ColgramDpiBypass.isOverlayVpnActive()) {
+                                            ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(180L);
+                                        }
+                                        tgnetSoftResume("network validated");
+                                    });
+                                }
+                                return;
+                            }
+                        }
+                        final String reason = crossTransport ? "cellular transport changed"
+                                : (linkChanged ? "link properties changed" : "network available");
+                        executor.execute(() -> invalidateNetworkProbeState(reason));
+                    } catch (Throwable t) {
+                        Log.w(TAG, "NetworkCallback.onAvailable failed", t);
                     }
-                    String reason = crossTransport ? "cellular transport changed"
-                            : (linkChanged ? "link properties changed" : "network available");
-                    invalidateNetworkProbeState(reason);
                 }
 
                 @Override
                 public void onCapabilitiesChanged(Network network, android.net.NetworkCapabilities caps) {
-                    if (caps == null) return;
-                    lastSystemVpnCheckedAtMs = 0L;
-                    ColgramDpiBypass.invalidateOverlayVpnCache();
-                    long nowMs = SystemClock.elapsedRealtime();
-                    if (!isOwnSystemDpiVpn(caps)) {
-                        boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
-                        if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
-                            initialNetworkSeen = true;
-                            handleThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "capabilities");
+                    try {
+                        if (caps == null) return;
+                        lastSystemVpnCheckedAtMs = 0L;
+                        ColgramDpiBypass.invalidateOverlayVpnCache();
+                        long nowMs = SystemClock.elapsedRealtime();
+                        if (!isOwnSystemDpiVpn(caps)) {
+                            boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
+                            if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
+                                initialNetworkSeen = true;
+                                dispatchThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "capabilities");
+                                return;
+                            }
+                        }
+                        if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            // Never clear cellularNetwork when our own VPN/local-DPI TUN comes up;
+                            // inspect the underlying physical network instead.
+                            int prevTransport = lastConfirmedTransport;
+                            boolean prevCellular = ColgramDpiBypass.isCellularNetwork();
+                            updateTransportCapabilities(manager, null);
+                            android.net.NetworkCapabilities physical = findPhysicalNetworkCapabilities(manager);
+                            int physTransport = classifyTransport(physical);
+                            if (physTransport != TRANSPORT_NONE) {
+                                lastConfirmedTransport = physTransport;
+                            }
+                            boolean physValidated = physical != null
+                                    && physical.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                            boolean validatedRecovered = !lastNetworkValidated && physValidated;
+                            lastNetworkValidated = physValidated;
+                            boolean crossTransport = (prevTransport != TRANSPORT_NONE && physTransport != TRANSPORT_NONE
+                                    && prevTransport != physTransport)
+                                    || (ColgramDpiBypass.isCellularNetwork() != prevCellular);
+                            if (crossTransport) {
+                                if (!shouldDedupeNetworkTransition(lastPhysicalTransitionTransport,
+                                        physTransport != TRANSPORT_NONE ? physTransport
+                                                : (ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI),
+                                        lastPhysicalTransitionHandledAtMs, nowMs)) {
+                                    lastCapInvalidateAtMs = nowMs;
+                                    executor.execute(() -> invalidateNetworkProbeState("cellular transport changed"));
+                                }
+                            } else if (validatedRecovered && initialNetworkSeen
+                                    && !isTelegramConnected()
+                                    && (lastCapInvalidateAtMs == 0L || nowMs - lastCapInvalidateAtMs >= 1_500L)) {
+                                lastCapInvalidateAtMs = nowMs;
+                                executor.execute(() -> tgnetSoftResume("network validated"));
+                            }
                             return;
                         }
-                    }
-                    if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                        // Never clear cellularNetwork when our own VPN/local-DPI TUN comes up;
-                        // inspect the underlying physical network instead.
-                        int prevTransport = lastConfirmedTransport;
-                        boolean prevCellular = ColgramDpiBypass.isCellularNetwork();
-                        updateTransportCapabilities(manager, null);
-                        android.net.NetworkCapabilities physical = findPhysicalNetworkCapabilities(manager);
-                        int physTransport = classifyTransport(physical);
-                        if (physTransport != TRANSPORT_NONE) {
-                            lastConfirmedTransport = physTransport;
+                        boolean hasWifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                        boolean hasCell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
+                        boolean meteredHotspot = isMeteredWifiHotspot(caps);
+                        boolean validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                        int transportMask = (hasWifi ? 1 : 0) | (hasCell ? 2 : 0) | (meteredHotspot ? 4 : 0);
+                        long handle = networkHandleOf(network);
+
+                        // Ignore LTE RSSI / link-bandwidth ticks when handle, (wifi,cell,hotspot), and validation didn't change.
+                        if (handle == lastCapNetworkHandle
+                                && transportMask == lastCapTransportMask
+                                && validated == lastCapValidated) {
+                            return;
                         }
-                        boolean physValidated = physical != null
-                                && physical.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                        boolean validatedRecovered = !lastNetworkValidated && physValidated;
-                        lastNetworkValidated = physValidated;
-                        boolean crossTransport = (prevTransport != TRANSPORT_NONE && physTransport != TRANSPORT_NONE
-                                && prevTransport != physTransport)
-                                || (ColgramDpiBypass.isCellularNetwork() != prevCellular);
+                        lastCapNetworkHandle = handle;
+                        lastCapTransportMask = transportMask;
+                        lastCapValidated = validated;
+
+                        int newTransport = classifyTransport(caps);
+                        int prevTransport = lastConfirmedTransport;
+                        if (newTransport != TRANSPORT_NONE) {
+                            lastConfirmedTransport = newTransport;
+                        }
+                        boolean cellular = (hasCell && !hasWifi) || meteredHotspot;
+                        boolean cellularChanged = (cellular != ColgramDpiBypass.isCellularNetwork());
+                        boolean crossTransport = cellularChanged
+                                || (prevTransport != TRANSPORT_NONE && newTransport != TRANSPORT_NONE
+                                && prevTransport != newTransport);
+                        boolean validatedRecovered = (!lastNetworkValidated && validated);
+                        lastNetworkValidated = validated;
+                        boolean handleChanged = initialNetworkSeen
+                                && lastActiveNetworkHandle != -1L
+                                && handle != lastActiveNetworkHandle;
+                        if (handleChanged) {
+                            lastActiveNetworkHandle = handle;
+                        }
                         if (crossTransport) {
-                            if (!shouldDedupeNetworkTransition(lastPhysicalTransitionTransport,
-                                    physTransport != TRANSPORT_NONE ? physTransport
-                                            : (ColgramDpiBypass.isCellularNetwork() ? TRANSPORT_CELLULAR : TRANSPORT_WIFI),
-                                    lastPhysicalTransitionHandledAtMs, nowMs)) {
-                                lastCapInvalidateAtMs = nowMs;
-                                invalidateNetworkProbeState("cellular transport changed");
+                            lastCapInvalidateAtMs = nowMs;
+                            ColgramDpiBypass.setCellularNetwork(cellular);
+                            Log.i(TAG, "network transport changed: cellular=" + cellular);
+                            executor.execute(() -> invalidateNetworkProbeState("cellular transport changed"));
+                        } else if (handleChanged) {
+                            if (cellular && (isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L))) {
+                                return;
                             }
+                            lastCapInvalidateAtMs = nowMs;
+                            executor.execute(() -> invalidateNetworkProbeState("network available"));
                         } else if (validatedRecovered && initialNetworkSeen
                                 && !isTelegramConnected()
                                 && (lastCapInvalidateAtMs == 0L || nowMs - lastCapInvalidateAtMs >= 1_500L)) {
                             lastCapInvalidateAtMs = nowMs;
-                            tgnetSoftResume("network validated");
+                            Log.i(TAG, "network became validated (soft resume)");
+                            executor.execute(() -> tgnetSoftResume("network validated"));
                         }
-                        return;
-                    }
-                    boolean hasWifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
-                    boolean hasCell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
-                    boolean meteredHotspot = isMeteredWifiHotspot(caps);
-                    boolean validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                    int transportMask = (hasWifi ? 1 : 0) | (hasCell ? 2 : 0) | (meteredHotspot ? 4 : 0);
-                    long handle = networkHandleOf(network);
-
-                    // Ignore LTE RSSI / link-bandwidth ticks when handle, (wifi,cell,hotspot), and validation didn't change.
-                    if (handle == lastCapNetworkHandle
-                            && transportMask == lastCapTransportMask
-                            && validated == lastCapValidated) {
-                        return;
-                    }
-                    lastCapNetworkHandle = handle;
-                    lastCapTransportMask = transportMask;
-                    lastCapValidated = validated;
-
-                    int newTransport = classifyTransport(caps);
-                    int prevTransport = lastConfirmedTransport;
-                    if (newTransport != TRANSPORT_NONE) {
-                        lastConfirmedTransport = newTransport;
-                    }
-                    boolean cellular = (hasCell && !hasWifi) || meteredHotspot;
-                    boolean cellularChanged = (cellular != ColgramDpiBypass.isCellularNetwork());
-                    boolean crossTransport = cellularChanged
-                            || (prevTransport != TRANSPORT_NONE && newTransport != TRANSPORT_NONE
-                            && prevTransport != newTransport);
-                    boolean validatedRecovered = (!lastNetworkValidated && validated);
-                    lastNetworkValidated = validated;
-                    boolean handleChanged = initialNetworkSeen
-                            && lastActiveNetworkHandle != -1L
-                            && handle != lastActiveNetworkHandle;
-                    if (handleChanged) {
-                        lastActiveNetworkHandle = handle;
-                    }
-                    if (crossTransport) {
-                        lastCapInvalidateAtMs = nowMs;
-                        ColgramDpiBypass.setCellularNetwork(cellular);
-                        Log.i(TAG, "network transport changed: cellular=" + cellular);
-                        invalidateNetworkProbeState("cellular transport changed");
-                    } else if (handleChanged) {
-                        if (cellular && (isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L))) {
-                            return;
-                        }
-                        lastCapInvalidateAtMs = nowMs;
-                        invalidateNetworkProbeState("network available");
-                    } else if (validatedRecovered && initialNetworkSeen
-                            && !isTelegramConnected()
-                            && (lastCapInvalidateAtMs == 0L || nowMs - lastCapInvalidateAtMs >= 1_500L)) {
-                        lastCapInvalidateAtMs = nowMs;
-                        Log.i(TAG, "network became validated (soft resume)");
-                        tgnetSoftResume("network validated");
+                    } catch (Throwable t) {
+                        Log.w(TAG, "NetworkCallback.onCapabilitiesChanged failed", t);
                     }
                 }
 
                 @Override
                 public void onLinkPropertiesChanged(Network network, android.net.LinkProperties lp) {
-                    android.net.NetworkCapabilities caps = null;
-                    try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
-                    if (isOwnSystemDpiVpn(caps)
-                            || (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))) {
-                        return;
-                    }
-                    long handle = networkHandleOf(network);
-                    if (lastActiveNetworkHandle != -1L && handle != 0L && handle != lastActiveNetworkHandle) {
-                        return;
-                    }
-                    String newSig = linkSignatureOf(lp);
-                    if (newSig.isEmpty()) return;
-                    String iface = interfaceNameOf(newSig);
-                    if (!iface.isEmpty()) lastConfirmedIface = iface;
-                    publishNetworkWinnerFingerprint(
-                            ColgramDpiBypass.isCellularNetwork(),
-                            lastConfirmedIface,
-                            lastThirdPartyVpnActive);
-                    String prevSig = lastLinkSignature;
-                    lastLinkSignature = newSig;
-                    if (initialNetworkSeen && !prevSig.isEmpty() && !prevSig.equals(newSig)) {
-                        // Ignore pure DNS/RA wobbles on the same interface; debounce genuine iface swaps.
-                        int sepOld = prevSig.indexOf('|');
-                        int sepNew = newSig.indexOf('|');
-                        String prevIface = sepOld >= 0 ? prevSig.substring(0, sepOld) : prevSig;
-                        String newIface = sepNew >= 0 ? newSig.substring(0, sepNew) : newSig;
-                        long nowMs = SystemClock.elapsedRealtime();
-                        if (prevIface.equals(newIface)
-                                || (lastLinkInvalidateAtMs > 0L && nowMs - lastLinkInvalidateAtMs < 2_000L)) {
+                    try {
+                        android.net.NetworkCapabilities caps = null;
+                        try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
+                        if (isOwnSystemDpiVpn(caps)
+                                || (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))) {
                             return;
                         }
-                        lastLinkInvalidateAtMs = nowMs;
-                        Log.i(TAG, "network link properties changed: " + prevSig + " -> " + newSig);
-                        invalidateNetworkProbeState("link properties changed");
+                        long handle = networkHandleOf(network);
+                        if (lastActiveNetworkHandle != -1L && handle != 0L && handle != lastActiveNetworkHandle) {
+                            return;
+                        }
+                        String newSig = linkSignatureOf(lp);
+                        if (newSig.isEmpty()) return;
+                        String iface = interfaceNameOf(newSig);
+                        if (!iface.isEmpty()) lastConfirmedIface = iface;
+                        publishNetworkWinnerFingerprint(
+                                ColgramDpiBypass.isCellularNetwork(),
+                                lastConfirmedIface,
+                                lastThirdPartyVpnActive);
+                        String prevSig = lastLinkSignature;
+                        lastLinkSignature = newSig;
+                        if (initialNetworkSeen && !prevSig.isEmpty() && !prevSig.equals(newSig)) {
+                            // Ignore pure DNS/RA wobbles on the same interface; debounce genuine iface swaps.
+                            int sepOld = prevSig.indexOf('|');
+                            int sepNew = newSig.indexOf('|');
+                            String prevIface = sepOld >= 0 ? prevSig.substring(0, sepOld) : prevSig;
+                            String newIface = sepNew >= 0 ? newSig.substring(0, sepNew) : newSig;
+                            long nowMs = SystemClock.elapsedRealtime();
+                            if (prevIface.equals(newIface)
+                                    || (lastLinkInvalidateAtMs > 0L && nowMs - lastLinkInvalidateAtMs < 2_000L)) {
+                                return;
+                            }
+                            lastLinkInvalidateAtMs = nowMs;
+                            Log.i(TAG, "network link properties changed: " + prevSig + " -> " + newSig);
+                            executor.execute(() -> invalidateNetworkProbeState("link properties changed"));
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "NetworkCallback.onLinkPropertiesChanged failed", t);
                     }
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    lastSystemVpnCheckedAtMs = 0L;
-                    ColgramDpiBypass.invalidateOverlayVpnCache();
-                    if (lastThirdPartyVpnActive) {
-                        try {
-                            Network active = manager.getActiveNetwork();
-                            android.net.NetworkCapabilities activeCaps = active != null
-                                    ? manager.getNetworkCapabilities(active) : null;
-                            if (!isThirdPartyVpnCaps(activeCaps)) {
-                                handleThirdPartyVpnTransitionIfChanged(manager, false, "lost");
-                                if (active != null && activeCaps != null
-                                        && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                                    // Underlying physical network is already up: do NOT mark defaultNetworkLost
-                                    // or arm WIFI_LOST_DEBOUNCE_MS, which would kill the newly reconnected bypass sockets.
-                                    return;
+                    try {
+                        lastSystemVpnCheckedAtMs = 0L;
+                        ColgramDpiBypass.invalidateOverlayVpnCache();
+                        if (lastThirdPartyVpnActive) {
+                            try {
+                                Network active = manager.getActiveNetwork();
+                                android.net.NetworkCapabilities activeCaps = active != null
+                                        ? manager.getNetworkCapabilities(active) : null;
+                                if (!isThirdPartyVpnCaps(activeCaps)) {
+                                    dispatchThirdPartyVpnTransitionIfChanged(manager, false, "lost");
+                                    if (active != null && activeCaps != null
+                                            && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                                        // Underlying physical network is already up: do NOT mark defaultNetworkLost
+                                        // or arm WIFI_LOST_DEBOUNCE_MS, which would kill the newly reconnected bypass sockets.
+                                        return;
+                                    }
                                 }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                    long handle = networkHandleOf(network);
-                    if (lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) {
-                        return;
-                    }
-                    boolean wasCellular = (lastConfirmedTransport == TRANSPORT_CELLULAR)
-                            || (lastConfirmedTransport == TRANSPORT_NONE && ColgramDpiBypass.isCellularNetwork());
-                    defaultNetworkLost = true;
-                    lastLostAtMs = SystemClock.elapsedRealtime();
-                    lastNetworkValidated = false;
-                    lastActiveNetworkHandle = -1L;
-                    // Never wipe lastConfirmedTransport/lastConfirmedIface or flip cellularNetwork here:
-                    // Android brings up LTE before onLost(wifi) fires, so flipping early causes onAvailable(cell)
-                    // to hit sameCellular and skip handoff cleanup.
-                    if (wasCellular) {
-                        scheduleDebouncedCellularLostReap();
-                    } else {
-                        boolean alternateUp = false;
-                        try {
-                            Network activeNow = manager.getActiveNetwork();
-                            if (activeNow != null && networkHandleOf(activeNow) != handle) {
-                                android.net.NetworkCapabilities ac = manager.getNetworkCapabilities(activeNow);
-                                alternateUp = ac != null
-                                        && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
-                            }
-                        } catch (Throwable ignored) {}
-                        if (!alternateUp) {
-                            scheduleDebouncedLostTask(WIFI_LOST_DEBOUNCE_MS, () -> {
-                                if (defaultNetworkLost && !ColgramDpiBypass.hasRecentRxWithin(3_000L)) {
-                                    ColgramDpiBypass.closeAllActiveSessions();
-                                    ColgramDpiBypass.closeAllSystemWideSessions();
-                                    ColgramDpiBypass.clearTransientCooldowns();
-                                }
-                            });
+                            } catch (Throwable ignored) {}
                         }
+                        long handle = networkHandleOf(network);
+                        if (lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) {
+                            return;
+                        }
+                        boolean wasCellular = (lastConfirmedTransport == TRANSPORT_CELLULAR)
+                                || (lastConfirmedTransport == TRANSPORT_NONE && ColgramDpiBypass.isCellularNetwork());
+                        defaultNetworkLost = true;
+                        lastLostAtMs = SystemClock.elapsedRealtime();
+                        lastNetworkValidated = false;
+                        lastActiveNetworkHandle = -1L;
+                        // Never wipe lastConfirmedTransport/lastConfirmedIface or flip cellularNetwork here:
+                        // Android brings up LTE before onLost(wifi) fires, so flipping early causes onAvailable(cell)
+                        // to hit sameCellular and skip handoff cleanup.
+                        if (wasCellular) {
+                            scheduleDebouncedCellularLostReap();
+                        } else {
+                            boolean alternateUp = false;
+                            try {
+                                Network activeNow = manager.getActiveNetwork();
+                                if (activeNow != null && networkHandleOf(activeNow) != handle) {
+                                    android.net.NetworkCapabilities ac = manager.getNetworkCapabilities(activeNow);
+                                    alternateUp = ac != null
+                                            && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                                }
+                            } catch (Throwable ignored) {}
+                            if (!alternateUp) {
+                                scheduleDebouncedLostTask(WIFI_LOST_DEBOUNCE_MS, () -> {
+                                    if (defaultNetworkLost && !ColgramDpiBypass.hasRecentRxWithin(3_000L)) {
+                                        ColgramDpiBypass.closeAllActiveSessions();
+                                        ColgramDpiBypass.closeAllSystemWideSessions();
+                                        ColgramDpiBypass.clearTransientCooldowns();
+                                    }
+                                });
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "NetworkCallback.onLost failed", t);
                     }
                 }
             };
@@ -1520,8 +1568,36 @@ public class ColgramProxyManager {
                 || (reason != null && reason.startsWith("overlay transport changed"));
     }
 
+    private static volatile long selfInitiatedWarpStopRouteEpoch = -1L;
+    private static volatile long selfInitiatedWarpStopSuppressUntilMs = 0L;
+    private static final long SELF_WARP_STOP_EPOCH_SUPPRESS_MS = 5_000L;
+
+    static boolean shouldSuppressNetworkEpochBumpForSelfWarpStop(
+            String reason, long activeSelectionRouteEpoch, long suppressedRouteEpoch,
+            long suppressUntilMs, long nowMs) {
+        if (reason == null || !reason.startsWith("overlay transport changed")) return false;
+        if (activeSelectionRouteEpoch < 0L || suppressedRouteEpoch < 0L) return false;
+        return activeSelectionRouteEpoch == suppressedRouteEpoch
+                && suppressUntilMs > 0L && nowMs <= suppressUntilMs;
+    }
+
+    private static List<ProxyItem> snapshotVerifiedPool() {
+        synchronized (verifiedPool) {
+            return new ArrayList<>(verifiedPool);
+        }
+    }
+
     private static void invalidateNetworkProbeState(String reason) {
-        networkProbeEpoch.incrementAndGet();
+        ProxySelection activeSel = proxySelection;
+        boolean suppressEpochBump = shouldSuppressNetworkEpochBumpForSelfWarpStop(
+                reason,
+                activeSel != null ? activeSel.routeEpoch : -1L,
+                selfInitiatedWarpStopRouteEpoch,
+                selfInitiatedWarpStopSuppressUntilMs,
+                safeClockMs());
+        if (!suppressEpochBump) {
+            networkProbeEpoch.incrementAndGet();
+        }
         boolean manual = "manual recheck".equals(reason);
         final boolean transportSwitched = isTransportSwitchReason(reason);
         final boolean networkSwitched = "network available".equals(reason)
@@ -1530,7 +1606,7 @@ public class ColgramProxyManager {
         ProxyItem active = currentActiveProxy;
         boolean recentlyAppliedRemote = !manual && active != null && !active.isLocalDpi()
                 && SystemClock.elapsedRealtime() - lastApplyAt < 20_000L;
-        for (ProxyItem proxy : new ArrayList<>(verifiedPool)) {
+        for (ProxyItem proxy : snapshotVerifiedPool()) {
             if (!manual && !transportSwitched && (preConnected || recentlyAppliedRemote)
                     && (proxy == active || proxy.nativeVerified)) {
                 continue;
@@ -1619,13 +1695,16 @@ public class ColgramProxyManager {
             l3ZeroRelayStreak = 0;
             lastL3RelayRefreshAt = 0L;
             l3FirstWinnerSignaled.set(false);
-            // Tear down any strict-L3 local WARP MASQUE H2 bridge on transport/network switch so
-            // returning to Wi-Fi cleanly uses direct WSS without staying stuck on WARP.
-            ColgramWarpMasqueTunnel.stopLocalSocksBridge();
+            // Tear down any strict-L3 local WARP MASQUE H2 bridge asynchronously off ConnectivityThread
+            // so returning to Wi-Fi cleanly uses direct WSS without blocking on LOCAL_BRIDGE_LOCK.
+            executor.execute(ColgramWarpMasqueTunnel::stopLocalSocksBridge);
             if (autoWarpL3FallbackActive && !ColgramDpiBypass.isCellularNetwork()) {
                 autoWarpL3FallbackActive = false;
-                if (appContext != null && !ColgramConfig.isWarpEnabled()) {
-                    try { ColgramWarpTunnel.bringDown(appContext); } catch (Throwable ignored) {}
+                final Context downCtx = appContext;
+                if (downCtx != null && !ColgramConfig.isWarpEnabled()) {
+                    executor.execute(() -> {
+                        try { ColgramWarpTunnel.bringDown(downCtx); } catch (Throwable ignored) {}
+                    });
                 }
             }
             if (appContext != null) {
@@ -1845,13 +1924,15 @@ public class ColgramProxyManager {
             startupSavedProxy = loadStartupSavedProxy(appContext);
         }
         ColgramDpiBypass.startImmediately();
-        mainHandler.post(() -> ColgramRouteEpoch.runIfCurrent(startupEpoch, () -> {
+        Runnable startupRouteAction = () -> ColgramRouteEpoch.runIfCurrent(startupEpoch, () -> {
             ProxyItem saved = startupSavedProxy;
             if (!ColgramConfig.isWarpEnabled() && !isUserProxyDisabled()
                     && saved != null && !isInternalLoopbackEndpoint(saved)) {
                 selectUserProxyForEpoch(appContext, saved, startupEpoch, false);
             } else ensureLocalBaseRoute(appContext);
-        }));
+        });
+        if (mainHandler != null) mainHandler.post(startupRouteAction);
+        else startupRouteAction.run();
         if (ColgramConfig.isBuiltinProxyEnabled()) {
             initVerifiedPool();
             if (!isBackgroundCatalogSuppressedForDirectBypass()
@@ -1905,45 +1986,48 @@ public class ColgramProxyManager {
             long periodSec = computeLocalWatchPeriodSec(foreground, screenOn);
             localRouteWatchTask = scheduler.scheduleWithFixedDelay(() -> {
                 // Event-driven 127.0.0.1:9876 bypass stays alive 24/7 (even in background);
-                // in deep background skip unnecessary work when listener is healthy & device idle.
+                // offload blocking I/O onto executor so scheduler threads never stall.
                 final boolean inFg = ColgramUiBridge.isAppInForeground();
                 final boolean throttled = ColgramPowerGuard.shouldThrottle(appContext);
                 if (!inFg && ColgramDpiBypass.isBound() && throttled) {
                     return;
                 }
-                if (!ColgramDpiBypass.wasExplicitlyStopped()
-                        && (!ColgramDpiBypass.isBound()
-                            || (inFg && currentActiveProxy == null && !shouldDetachLocalBaseForOverlay(appContext)))) {
-                    ColgramDpiBypass.restartIfDead();
-                    mainHandler.post(() -> ensureLocalBaseRoute(appContext));
-                }
-                try {
-                    if (ColgramDpiBypass.activeSystemDpiVpn() != null
-                            || ColgramDpiBypass.systemWideSessionCountForTest() > 0) {
-                        ColgramDpiBypass.reapStaleSystemWideSessions();
-                    }
-                    if (!isTelegramConnected()) {
-                        ProxyItem bgActive = currentActiveProxy;
-                        if (bgActive != null && !bgActive.isLocalDpi() && bgActive != dcRemapItem) {
-                            checkAndFailoverActiveProxyFast("bg-local-watch");
+                executor.execute(() -> {
+                    try {
+                        if (!ColgramDpiBypass.wasExplicitlyStopped()
+                                && (!ColgramDpiBypass.isBound()
+                                    || (inFg && currentActiveProxy == null && !shouldDetachLocalBaseForOverlay(appContext)))) {
+                            ColgramDpiBypass.restartIfDead();
+                            if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(appContext));
+                            else ensureLocalBaseRoute(appContext);
                         }
-                        if (!inFg && ColgramConfig.isAlwaysBackgroundEnabled() && !throttled) {
-                            if (ColgramDpiBypass.isStrictL3WhitelistDetected()
-                                    && ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
-                                ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
-                            }
-                            ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
-                            tgnetSoftResume("bg-local-watch");
-                        } else {
-                            if (ColgramDpiBypass.isStrictL3WhitelistDetected()
-                                    && ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
-                                    && !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
-                                ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
-                            }
-                            ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
+                        if (ColgramDpiBypass.activeSystemDpiVpn() != null
+                                || ColgramDpiBypass.systemWideSessionCountForTest() > 0) {
+                            ColgramDpiBypass.reapStaleSystemWideSessions();
                         }
-                    }
-                } catch (Throwable ignored) {}
+                        if (!isTelegramConnected()) {
+                            ProxyItem bgActive = currentActiveProxy;
+                            if (bgActive != null && !bgActive.isLocalDpi() && bgActive != dcRemapItem) {
+                                checkAndFailoverActiveProxyFast("bg-local-watch");
+                            }
+                            if (!inFg && ColgramConfig.isAlwaysBackgroundEnabled() && !throttled) {
+                                if (ColgramDpiBypass.isStrictL3WhitelistDetected()
+                                        && ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+                                    ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
+                                }
+                                ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
+                                tgnetSoftResume("bg-local-watch");
+                            } else {
+                                if (ColgramDpiBypass.isStrictL3WhitelistDetected()
+                                        && ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
+                                        && !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
+                                    ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
+                                }
+                                ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                });
             }, periodSec, periodSec, TimeUnit.SECONDS);
         }
     }
@@ -1980,7 +2064,11 @@ public class ColgramProxyManager {
                                 || (!catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false))) {
                             return;
                         }
-                        if (ColgramConfig.isBuiltinProxyEnabled()) sweepFast(null);
+                        if (ColgramConfig.isBuiltinProxyEnabled()) {
+                            executor.execute(() -> {
+                                try { sweepFast(null); } catch (Throwable t) { Log.w(TAG, "periodic sweep failed", t); }
+                            });
+                        }
                     } catch (Throwable t) {
                         Log.w(TAG, "periodic sweep failed", t);
                     }
@@ -1997,10 +2085,15 @@ public class ColgramProxyManager {
                             // runs silently inside ColgramDpiBypass without resetting tgnet!
                             if (ColgramDpiBypass.isBound()) return;
                             Log.w(TAG, "local DPI listener not bound; restarting fixed port 9876");
-                            if (ColgramDpiBypass.restartIfDeadAndWait(3000)) {
-                                localRouteUnavailableUntil = 0L;
-                                mainHandler.post(() -> ensureLocalBaseRoute(appContext));
-                            }
+                            executor.execute(() -> {
+                                try {
+                                    if (ColgramDpiBypass.restartIfDeadAndWait(3000)) {
+                                        localRouteUnavailableUntil = 0L;
+                                        if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(appContext));
+                                        else ensureLocalBaseRoute(appContext);
+                                    }
+                                } catch (Throwable ignored) {}
+                            });
                             return;
                         }
                     } catch (Throwable ignored) {}
@@ -2025,7 +2118,13 @@ public class ColgramProxyManager {
                                 || (!catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false))) {
                             return;
                         }
-                        fetchAndVerifyAllSources();
+                        executor.execute(() -> {
+                            try {
+                                fetchAndVerifyAllSources();
+                            } catch (Throwable t) {
+                                Log.w(TAG, "periodic proxy feed refresh failed", t);
+                            }
+                        });
                     } catch (Throwable t) {
                         Log.w(TAG, "periodic proxy feed refresh failed", t);
                     }
@@ -2276,9 +2375,12 @@ public class ColgramProxyManager {
     private static boolean isWarpActiveOrEnabledForOverlay() {
         Boolean testOvr = testWarpActiveOverride;
         if (testOvr != null) return testOvr;
+        // CG41 #11: Only detach local base when WARP TUN is actually up/connected/reconnecting/starting,
+        // NOT merely because isWarpEnabled()==true while the TUN is dead (which caused permanent disconnect).
         return ColgramWarpTunnel.isConnected()
                 || ColgramWarpTunnel.isUp()
-                || ColgramConfig.isWarpEnabled();
+                || ColgramWarpTunnel.isReconnecting()
+                || ColgramRouteControl.WARP_GATE.isPending();
     }
 
     private static boolean hasThirdPartyVpn(Context ctx) {
@@ -2485,6 +2587,7 @@ public class ColgramProxyManager {
         boolean inForeground = ColgramUiBridge.isForegroundOrLaunching();
         boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(ctx);
         boolean warpUp = ColgramConfig.isWarpEnabled() && ColgramWarpTunnel.isUp();
+        boolean warpManaged = ColgramConfig.isWarpEnabled() || ColgramWarpTunnel.isUp();
         if (shouldSkipWatchdogTick(false, inForeground, defaultNetworkLost, screenInteractive)) {
             overlayStallSinceMs = 0L;
             return;
@@ -2497,9 +2600,9 @@ public class ColgramProxyManager {
             tgConnectedSinceElapsedMs = 0L;
         }
         boolean extVpnNow = hasThirdPartyVpn(ctx);
-        if (warpUp || extVpnNow) {
-            runOverlayHealthWatchdogTick(ctx, warpUp, state, nowElapsed);
-            if (shouldSkipWatchdogTick(warpUp, inForeground, defaultNetworkLost, screenInteractive)) {
+        if (warpManaged || extVpnNow) {
+            runOverlayHealthWatchdogTick(ctx, warpManaged, state, nowElapsed);
+            if (shouldSkipWatchdogTick(warpUp || ColgramWarpTunnel.isUp(), inForeground, defaultNetworkLost, screenInteractive)) {
                 return;
             }
         } else {
@@ -2818,37 +2921,46 @@ public class ColgramProxyManager {
             tgnetCheckConnection();
             return;
         }
-        ProxyItem active = currentActiveProxy;
+        final ProxyItem active = currentActiveProxy;
         if (active == null) {
             requestFreshDcAddresses("no proxy applied and not connected");
             autoConnectIfBlocked();
             return;
         }
-        boolean reachable = probeTcp(active.effectiveHost(), active.effectivePort(), 4000) >= 0;
-        if (!reachable) {
-            // Require two consecutive failures before killing an active user/pool proxy.
-            if (++watchdogRedials < 2) {
+        final int capturedState = state;
+        executor.execute(() -> {
+            try {
+                if (currentActiveProxy != active) return;
+                boolean reachable = probeTcp(active.effectiveHost(), active.effectivePort(), 4000) >= 0;
+                if (currentActiveProxy != active) return;
+                if (!reachable) {
+                    // Require two consecutive failures before killing an active user/pool proxy.
+                    if (++watchdogRedials < 2) {
+                        Log.i(TAG, "applied proxy " + active.address + ":" + active.port
+                                + " missed one TCP check while disconnected; retrying before rotation");
+                        tgnetCheckConnection();
+                        return;
+                    }
+                    watchdogRedials = 0;
+                    Log.i(TAG, "applied proxy " + active.address + ":" + active.port
+                            + " stopped answering twice while disconnected; rotating");
+                    onVerdict(active, false);
+                    return;
+                }
+                if (watchdogRedials++ < 3) {
+                    Log.i(TAG, "applied proxy answers but Telegram is not connected (state "
+                            + capturedState + "); asking tgnet to re-dial");
+                    tgnetCheckConnection();
+                    return;
+                }
                 Log.i(TAG, "applied proxy " + active.address + ":" + active.port
-                        + " missed one TCP check while disconnected; retrying before rotation");
-                tgnetCheckConnection();
-                return;
+                        + " answers but carries nothing; rotating to another node");
+                watchdogRedials = 0;
+                switchToNextProxy(true);
+            } catch (Throwable t) {
+                Log.w(TAG, "watchdog active-proxy TCP probe failed", t);
             }
-            watchdogRedials = 0;
-            Log.i(TAG, "applied proxy " + active.address + ":" + active.port
-                    + " stopped answering twice while disconnected; rotating");
-            onVerdict(active, false);
-            return;
-        }
-        if (watchdogRedials++ < 3) {
-            Log.i(TAG, "applied proxy answers but Telegram is not connected (state "
-                    + state + "); asking tgnet to re-dial");
-            tgnetCheckConnection();
-            return;
-        }
-        Log.i(TAG, "applied proxy " + active.address + ":" + active.port
-                + " answers but carries nothing; rotating to another node");
-        watchdogRedials = 0;
-        switchToNextProxy(true);
+        });
     }
 
     /** Invalidates cached own-vs-third-party VPN classification across lifecycle transitions. */
@@ -2921,9 +3033,10 @@ public class ColgramProxyManager {
     private static boolean hasSystemVpn(Context context) {
         if (context == null) return false;
         try {
-            // Exclude Colgram's own whole-device local DPI TUN (colgram-system-dpi) across
-            // starting/running/stopping states so watchdog and listener checks stay active.
-            if (ColgramDpiBypass.activeSystemDpiVpn() != null
+            // Exclude Colgram's own WARP VPN and whole-device local DPI TUN (colgram-system-dpi)
+            // so emergency recovery / watchdog / third-party VPN checks never misclassify our own VPN.
+            if (ColgramWarpTunnel.isUp()
+                    || ColgramDpiBypass.activeSystemDpiVpn() != null
                     || ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(context)
                     || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(context))) {
                 lastSystemVpnResult = false;
@@ -2952,7 +3065,7 @@ public class ColgramProxyManager {
             lastSystemVpnResult = vpned;
             lastSystemVpnCheckedAtMs = nowMs;
             return vpned;
-        } catch (RuntimeException unavailable) {
+        } catch (Throwable unavailable) {
             return false;
         }
     }
@@ -2968,8 +3081,9 @@ public class ColgramProxyManager {
         }
     }
 
-    private static boolean isTelegramApplicationInited() {
+    static boolean isTelegramApplicationInited() {
         try {
+            ensureTgReflection();
             Field f = tgAlApplicationInited;
             if (f == null) return true;
             return f.getBoolean(null);
@@ -2983,7 +3097,7 @@ public class ColgramProxyManager {
      * {@code synchronized (ConnectionsManager.class)} or constructs {@code ConnectionsManager}
      * from a background thread before {@code ApplicationLoader.postInitApplication()} has run.
      */
-    private static Object peekConnectionsManagerInstance(int slot) {
+    static Object peekConnectionsManagerInstance(int slot) {
         try {
             ensureTgReflection();
             Field arrField = tgCmInstanceArray;
@@ -3068,9 +3182,8 @@ public class ColgramProxyManager {
         testSoftResumeCount.incrementAndGet();
         try {
             ensureTgReflection();
-            if (tgCmGetInstance == null || tgCmCheckConnection == null) return;
+            if (tgCmCheckConnection == null) return;
             int selected = selectedAccountSlot();
-            Method cmGet = tgCmGetInstance;
             Method nativeResume = tgCmNativeResumeNetwork;
             Method resumeNet = tgCmResumeNetworkMaybe;
             Method checkConn = tgCmCheckConnection;
@@ -3086,7 +3199,8 @@ public class ColgramProxyManager {
                     } catch (Throwable ignored) {}
                 }
                 if (!active) continue;
-                Object inst = cmGet.invoke(null, a);
+                Object inst = peekConnectionsManagerInstance(a);
+                if (inst == null) continue;
                 if (nativeResume != null) {
                     try { nativeResume.invoke(null, a, false); } catch (Throwable ignored) {}
                 } else if (resumeNet != null) {
@@ -3105,8 +3219,9 @@ public class ColgramProxyManager {
     private static void tgnetCheckConnection() {
         try {
             ensureTgReflection();
-            if (tgCmGetInstance == null || tgCmCheckConnection == null) return;
-            Object inst = tgCmGetInstance.invoke(null, selectedAccountSlot());
+            if (tgCmCheckConnection == null) return;
+            Object inst = peekConnectionsManagerInstance(selectedAccountSlot());
+            if (inst == null) return;
             tgCmCheckConnection.invoke(inst);
         } catch (Throwable t) {
             Log.w(TAG, "could not ask tgnet to re-dial: " + t);
@@ -3294,10 +3409,9 @@ public class ColgramProxyManager {
         tgnetSoftResume(reason + " (offline-toggle)");
         try {
             ensureTgReflection();
-            if (tgCmGetInstance == null || tgCmSetNetAvail == null || tgCmCheckConnection == null) {
+            if (tgCmSetNetAvail == null || tgCmCheckConnection == null) {
                 throw new ClassNotFoundException("ConnectionsManager unavailable");
             }
-            java.lang.reflect.Method cmGet = tgCmGetInstance;
             java.lang.reflect.Method setNetAvail = tgCmSetNetAvail;
             java.lang.reflect.Method checkConn = tgCmCheckConnection;
             java.lang.reflect.Method resumeNet = tgCmResumeNetworkMaybe;
@@ -3317,7 +3431,8 @@ public class ColgramProxyManager {
                     } catch (Throwable ignored) {}
                 }
                 if (!active) continue;
-                Object inst = cmGet.invoke(null, a);
+                Object inst = peekConnectionsManagerInstance(a);
+                if (inst == null) continue;
                 try {
                     setNetAvail.invoke(null, a, false, 1, false);
                     if (online) {
@@ -3348,17 +3463,13 @@ public class ColgramProxyManager {
 
     /** Recreate app-owned MTProto sockets on a new overlay instead of retaining direct retries. */
     public static void onOverlayTransportChanged(Context context, long routeEpoch) {
-        mainHandler.post(() -> {
+        Runnable action = () -> {
             if (!ColgramRouteEpoch.isCurrent(routeEpoch)) return;
             lastSystemVpnCheckedAtMs = 0L;
             ColgramDpiBypass.invalidateOverlayVpnCache();
             boolean warpActive = isWarpActiveOrEnabledForOverlay();
-            if (!warpActive) {
-                NetworkCallbackBridge.lastThirdPartyVpnActive = false;
-                ColgramDpiBypass.primeOverlayVpnHint(false);
-            } else {
-                ColgramDpiBypass.primeOverlayVpnHint(true);
-            }
+            boolean extVpnActive = hasThirdPartyVpn(context);
+            ColgramDpiBypass.primeOverlayVpnHint(warpActive || extVpnActive);
             invalidateNetworkProbeState("overlay transport changed");
             ColgramDpiBypass.resetRawFailureState();
             if (!ColgramConfig.isWarpEnabled() && "выключен · активен WARP".equals(proxySelectionStatus)) {
@@ -3389,22 +3500,28 @@ public class ColgramProxyManager {
                 }
                 testSetNetworkUnavailableCount.incrementAndGet();
                 try {
-                    Class<?> cm = Class.forName("org.telegram.tgnet.ConnectionsManager");
-                    Object instance = cm.getMethod("getInstance", int.class).invoke(null, account);
-                    java.lang.reflect.Method setNetAvail = cm.getMethod(
-                            "native_setNetworkAvailable", int.class, boolean.class, int.class, boolean.class);
+                    ensureTgReflection();
+                    Object instance = peekConnectionsManagerInstance(account);
+                    if (instance == null || tgCmSetNetAvail == null || tgCmCheckConnection == null) return;
+                    int restoreNetType = netState[1] >= 0 ? netState[1]
+                            : (ColgramDpiBypass.isCellularNetwork() ? 0 : 1);
+                    boolean restoreSlow = netState[2] != 0;
                     try {
-                        setNetAvail.invoke(null, account, false, 1, false);
+                        tgCmSetNetAvail.invoke(null, account, false, 1, false);
+                        tgCmSetNetAvail.invoke(null, account, true, restoreNetType, restoreSlow);
                     } finally {
                         // Always restore the captured account, even if the user changed routes meanwhile.
-                        cm.getMethod("checkConnection").invoke(instance);
+                        tgCmCheckConnection.invoke(instance);
                     }
-                    Log.i(TAG, "OVERLAY_RECONNECT account=" + account + " local_base=true native_network_reset=true");
-                } catch (ReflectiveOperationException error) {
+                    Log.i(TAG, "OVERLAY_RECONNECT account=" + account + " local_base=" + (!detachedForOverlay)
+                            + " native_network_reset=true");
+                } catch (Throwable error) {
                     Log.w(TAG, "overlay reconnect failed", error);
                 }
             });
-        });
+        };
+        if (mainHandler != null) mainHandler.post(action);
+        else action.run();
     }
 
     /**
@@ -3887,9 +4004,11 @@ public class ColgramProxyManager {
             return "Оператор включил белый список IP (L3) — локальный обход не пройдёт, нужен RU-релей или прокси";
         }
         if (localBypassUsable()) {
-            for (ProxyItem p : verifiedPool) {
-                if (p.isLocalDpi() && p.nativeVerified) {
-                    return "SNI/DPI-фильтр — обходчик без прокси работает";
+            synchronized (verifiedPool) {
+                for (ProxyItem p : verifiedPool) {
+                    if (p.isLocalDpi() && p.nativeVerified) {
+                        return "SNI/DPI-фильтр — обходчик без прокси работает";
+                    }
                 }
             }
             return "Серверы Telegram не отвечают напрямую";
@@ -4438,14 +4557,19 @@ public class ColgramProxyManager {
         if (item.type != 1 || !item.fakeTls) return false;
         if (!ColgramConfig.isDpiBypassEnabled() || !ColgramConfig.isTlsMimicEnabled()) return false;
         item.mimicTried = true;
-        // An IP-level block defeats the front too: nothing the front rewrites changes whether
-        // the socket to the node can open at all. Check that cheaply before paying for a port.
-        if (probeTcp(item.address, item.port, 1500) < 0) {
-            Log.i(TAG, "mimic front skipped for " + item.address + ":" + item.port
-                    + " (no TCP route to the node itself)");
-            return false;
-        }
+        // CG41 #14: Always run TCP probe off mainHandler on executor so UI thread never hits
+        // NetworkOnMainThreadException when onVerdict() triggers mimic rescue.
         executor.execute(() -> {
+            if (probeTcp(item.address, item.port, 1500) < 0) {
+                Log.i(TAG, "mimic front skipped for " + item.address + ":" + item.port
+                        + " (no TCP route to the node itself)");
+                if (item.failedVerdicts >= MAX_FAILED_VERDICTS) {
+                    item.isAvailable = false;
+                    item.pingMs = -2;
+                }
+                prunePool();
+                return;
+            }
             int port = ColgramProxyChain.openMimicFront(item.address, item.port);
             if (port <= 0) {
                 Log.w(TAG, "mimic front could not bind for " + item.address);
@@ -4490,37 +4614,36 @@ public class ColgramProxyManager {
      * Drop nodes that have failed enough times to stop being interesting. The user's own applied
      * proxy is never dropped, and the harvest re-adds anything the lists still advertise.
      */
-    private static void prunePool() {        for (int i = verifiedPool.size() - 1; i >= 0; i--) {
-            ProxyItem p = verifiedPool.get(i);
-            // The active entry is kept so its failure can be read; the local desync front is kept
-            // because it is not a candidate to begin with.
-            if (p == currentActiveProxy || p.isLocalDpi()) continue;
-            // Everything else goes once it has failed enough times -- and it goes into a quarantine
-            // with a deadline rather than out of memory.
-            //
-            // Removal was final, and that is what "all proxies are unavailable" is made of: every node
-            // in a public pool is down at some moment, a node is judged on three samples, and after
-            // that it was never asked again. A pool that churns that way empties itself within a few
-            // minutes and stays empty, which is a fact about the network reported as a fault in the
-            // checker. The endpoint is also remembered in harvestedEndpoints, so findSavedProxy no
-            // longer hands it back as a user-entered proxy - the two problems are closed together.
-            //
-            // The old comment here described an unrelated bug it fixed at the same time - a relay front
-            // on an ephemeral loopback port being re-checked forever - which is why isLocalDpi() was
-            // left out of the loop. That exclusion is kept.
-            if (p.failedVerdicts >= MAX_FAILED_VERDICTS) {
-                p.failedVerdicts = 0;
-                p.nativeFailures = 0;
-                p.isAvailable = false;
-                p.pingMs = -1;
-                // Back in the rotation, minutes later rather than never. A node that has come back
-                // once and failed again is on the same schedule as one that never did, and the counter
-                // above is what stops that from being a loop.
-                p.nextEligibleAt = SystemClock.elapsedRealtime() + NODE_QUARANTINE_MS;
-                verifiedPool.remove(i);
-                quarantined.add(p);
-                if (quarantined.size() > MAX_QUARANTINED) quarantined.remove(0);
-                if (proberCursor > 0) proberCursor--;
+    private static void prunePool() {
+        List<ProxyItem> newlyQuarantined = null;
+        synchronized (verifiedPool) {
+            for (int i = verifiedPool.size() - 1; i >= 0; i--) {
+                ProxyItem p = verifiedPool.get(i);
+                // The active entry is kept so its failure can be read; the local desync front is kept
+                // because it is not a candidate to begin with.
+                if (p == currentActiveProxy || p.isLocalDpi()) continue;
+                // Everything else goes once it has failed enough times -- and it goes into a quarantine
+                // with a deadline rather than out of memory.
+                if (p.failedVerdicts >= MAX_FAILED_VERDICTS) {
+                    p.failedVerdicts = 0;
+                    p.nativeFailures = 0;
+                    p.isAvailable = false;
+                    p.pingMs = -1;
+                    p.nextEligibleAt = SystemClock.elapsedRealtime() + NODE_QUARANTINE_MS;
+                    verifiedPool.remove(i);
+                    if (newlyQuarantined == null) newlyQuarantined = new ArrayList<>();
+                    newlyQuarantined.add(p);
+                    if (proberCursor > 0) proberCursor--;
+                }
+            }
+        }
+        if (newlyQuarantined != null) {
+            // Acquire quarantined AFTER releasing verifiedPool to prevent AB-BA lock inversion with releaseQuarantine().
+            synchronized (quarantined) {
+                for (ProxyItem p : newlyQuarantined) {
+                    quarantined.add(p);
+                    if (quarantined.size() > MAX_QUARANTINED) quarantined.remove(0);
+                }
             }
         }
         releaseQuarantine();
@@ -4992,7 +5115,10 @@ public class ColgramProxyManager {
                         return null;
                     });
 
-            Object cm = cmClass.getMethod("getInstance", int.class).invoke(null, 0);
+            Object cm = peekConnectionsManagerInstance(0);
+            if (cm == null) {
+                throw new IllegalStateException("ConnectionsManager[0] not initialized yet");
+            }
             cmClass.getMethod("checkProxy", settings.getClass(), rtdClass).invoke(cm, settings, delegate);
             // Native checks can remain pending on a silent peer; every caller needs the
             // same bounded failure, including mimic/private-route checks outside the sweeps.
@@ -5393,10 +5519,12 @@ public static void reportProxyFailure() {
         lastRotationAt = now;
 
         int currentIndex = -1;
-        for (int i = 0; i < verifiedPool.size(); i++) {
-            if (verifiedPool.get(i).equals(currentActiveProxy)) {
-                currentIndex = i;
-                break;
+        synchronized (verifiedPool) {
+            for (int i = 0; i < verifiedPool.size(); i++) {
+                if (verifiedPool.get(i).equals(currentActiveProxy)) {
+                    currentIndex = i;
+                    break;
+                }
             }
         }
         // Only protocol-verified endpoints can carry the automatic route. A TCP-open
@@ -6622,8 +6750,12 @@ public static void reportProxyFailure() {
         }
         if (contentLength > maxBytes) throw new IOException("feed exceeds byte budget");
         if (!chunked) {
-            java.io.InputStream bodyStream = gzip ? new java.util.zip.GZIPInputStream(in) : in;
-            return ColgramProxyPolicy.readBounded(bodyStream, maxBytes, deadlineNanos);
+            if (gzip) {
+                try (java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(in)) {
+                    return ColgramProxyPolicy.readBounded(gz, maxBytes, deadlineNanos);
+                }
+            }
+            return ColgramProxyPolicy.readBounded(in, maxBytes, deadlineNanos);
         }
         java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream(4096);
         byte[] buf = new byte[4096];
@@ -6786,10 +6918,11 @@ public static void reportProxyFailure() {
                 if (connection.getContentLengthLong() > SOURCE_MAX_BYTES) throw new IOException("feed exceeds byte budget");
                 String ce = connection.getContentEncoding();
                 boolean isGzip = ce != null && ce.toLowerCase(java.util.Locale.US).contains("gzip");
-                java.io.InputStream bodyIn = isGzip
+                try (java.io.InputStream bodyIn = isGzip
                         ? new java.util.zip.GZIPInputStream(connection.getInputStream())
-                        : connection.getInputStream();
-                return ColgramProxyPolicy.readBounded(bodyIn, SOURCE_MAX_BYTES, deadline);
+                        : connection.getInputStream()) {
+                    return ColgramProxyPolicy.readBounded(bodyIn, SOURCE_MAX_BYTES, deadline);
+                }
             } finally {
                 connection.disconnect();
             }
@@ -7184,7 +7317,7 @@ public static void reportProxyFailure() {
                     }
                     proxy.baseFront = new ColgramLocalTcpFront(proxy.address, proxy.port, useBypass);
                 }
-            } catch (IOException failed) {
+            } catch (Throwable failed) {
                 Log.e(TAG, "Could not attach the local base to the selected proxy", failed);
                 return;
             }
@@ -8678,14 +8811,21 @@ public static void reportProxyFailure() {
             ColgramDpiBypass.startImmediately();
             dcRemapItem = null;
             ColgramDcRemap.stop();
+            boolean stoppingWarpForProxy = ColgramConfig.isWarpEnabled()
+                    || ColgramWarpTunnel.isUp()
+                    || ColgramWarpTunnel.isReconnecting();
             ColgramConfig.setWarpEnabled(false);
             ColgramWarpTunnel.cancelPendingStart();
+            if (stoppingWarpForProxy) {
+                selfInitiatedWarpStopRouteEpoch = routeEpoch;
+                selfInitiatedWarpStopSuppressUntilMs = safeClockMs() + SELF_WARP_STOP_EPOCH_SUPPRESS_MS;
+            }
             ColgramCallSocksTunnel.stopSystemDpi(ctx);
             try {
                 Class.forName("org.colgram.singbox.ColgramVpnService")
                         .getMethod("stopProfile", Context.class, String.class)
                         .invoke(null, ctx, ColgramSubscriptionStore.profileLocation(ctx));
-            } catch (ReflectiveOperationException ignored) { }
+            } catch (Throwable ignored) { }
             executor.execute(() -> {
                 if (ColgramRouteEpoch.isCurrent(routeEpoch)) ColgramWarpTunnel.bringDown(ctx);
             });
@@ -9381,11 +9521,16 @@ public static void reportProxyFailure() {
             // the loopback port that WebProxyTransport bound instead. Rejecting port <= 0 here
             // would silently discard exactly the proxy type that beats an IP block.
             if (type != 2 && port <= 0) return null;
-            for (ProxyItem p : verifiedPool) {
-                if (p.address.equals(ip) && p.port == port && p.type == type
-                        && p.secret.equals(secret == null ? "" : secret)
-                        && p.user.equals(mainPrefs.getString("proxy_user", ""))
-                        && p.password.equals(mainPrefs.getString("proxy_pass", ""))) return p;
+            String expectedSecret = secret == null ? "" : secret;
+            String expectedUser = mainPrefs.getString("proxy_user", "");
+            String expectedPass = mainPrefs.getString("proxy_pass", "");
+            synchronized (verifiedPool) {
+                for (ProxyItem p : verifiedPool) {
+                    if (p.address.equals(ip) && p.port == port && p.type == type
+                            && p.secret.equals(expectedSecret)
+                            && p.user.equals(expectedUser)
+                            && p.password.equals(expectedPass)) return p;
+                }
             }
             // A saved endpoint that IS in the pool but has failed is not a user-entered proxy - it is
             // a dead node this app wrote itself, and handing it back is how the phone ends up on a
@@ -10210,15 +10355,17 @@ public static void reportProxyFailure() {
     }
 
     private static boolean containsProxy(ProxyItem item) {
-        for (ProxyItem p : verifiedPool) {
-            if (p.equals(item)) return true;
+        synchronized (verifiedPool) {
+            for (ProxyItem p : verifiedPool) {
+                if (p.equals(item)) return true;
+            }
         }
         return false;
     }
 
     public static ProxyItem getCurrentActiveProxy() { return currentActiveProxy; }
     public static List<ProxyItem> getVerifiedPool() {
-        List<ProxyItem> result = new ArrayList<>(verifiedPool);
+        List<ProxyItem> result = snapshotVerifiedPool();
         sortCandidates(result);
         return result;
     }
@@ -10226,16 +10373,18 @@ public static void reportProxyFailure() {
     /** Entries the native protocol checker actually confirmed working. */
     public static int getAliveCount() {
         int c = 0;
-        for (ProxyItem p : new ArrayList<>(verifiedPool)) if (isFreshProtocolVerified(p)) c++;
+        for (ProxyItem p : snapshotVerifiedPool()) if (isFreshProtocolVerified(p)) c++;
         return c;
     }
 
     /** Entries that have been checked and failed, with no relay that can reach them either. */
     public static int getDeadCount() {
         int c = 0;
-        for (ProxyItem p : verifiedPool) {
-            if (p.chainRelay != null) continue;
-            if (p.pingMs == -2 || p.tcpMs == -2) c++;
+        synchronized (verifiedPool) {
+            for (ProxyItem p : verifiedPool) {
+                if (p.chainRelay != null) continue;
+                if (p.pingMs == -2 || p.tcpMs == -2) c++;
+            }
         }
         return c;
     }
@@ -10243,14 +10392,18 @@ public static void reportProxyFailure() {
     /** Entries no verdict exists for yet. */
     public static int getUncheckedCount() {
         int c = 0;
-        for (ProxyItem p : verifiedPool) if (p.pingMs == -1 && p.tcpMs == -1) c++;
+        synchronized (verifiedPool) {
+            for (ProxyItem p : verifiedPool) if (p.pingMs == -1 && p.tcpMs == -1) c++;
+        }
         return c;
     }
 
     /** Entries a direct socket cannot reach but a relay can: usable only through a chain. */
     public static int getChainedCount() {
         int c = 0;
-        for (ProxyItem p : verifiedPool) if (p.chainRelay != null) c++;
+        synchronized (verifiedPool) {
+            for (ProxyItem p : verifiedPool) if (p.chainRelay != null) c++;
+        }
         return c;
     }
 
@@ -10859,7 +11012,9 @@ public static void reportProxyFailure() {
     /** Entries that carry a fake-TLS secret, i.e. the handshake looks like ordinary HTTPS. */
     public static int getFakeTlsCount() {
         int c = 0;
-        for (ProxyItem p : verifiedPool) if (p.fakeTls) c++;
+        synchronized (verifiedPool) {
+            for (ProxyItem p : verifiedPool) if (p.fakeTls) c++;
+        }
         return c;
     }
 

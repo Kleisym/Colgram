@@ -467,11 +467,24 @@ def _configure_proguard_rules(repo_path: str) -> None:
         return
     with open(rules_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         raw = fh.read()
-    if "# COLGRAM_R8_KEEP_RULES = 4" in raw and "org.telegram.messenger.BuildVars" in raw:
+    single_line_dup = "-keep class org.telegram.messenger.BuildVars { public static java.lang.String BUILD_VERSION_STRING; }"
+    if (
+        "# COLGRAM_R8_KEEP_RULES = 4" in raw
+        and "org.telegram.messenger.BuildVars" in raw
+        and "-keep class org.telegram.ui.Colgram** { *; }" in raw
+        and "-keep class org.telegram.messenger.Colgram** { *; }" in raw
+        and "-keep class org.telegram.ui.ActionBar.Theme$* { *; }" in raw
+        and "-keep class org.telegram.ui.ChatActivity$* { *; }" in raw
+        and "-keep class org.telegram.ui.LaunchActivity$* { *; }" in raw
+        and "-keep class org.telegram.ui.DialogsActivity { *; }" in raw
+        and "-keep class org.telegram.ui.ProxyListActivity { *; }" in raw
+        and single_line_dup not in raw
+    ):
         return
     eol = "\r\n" if "\r\n" in raw else "\n"
     text = raw.replace("\r\n", "\n")
-    text = re.sub(r"\n*# COLGRAM_R8_KEEP_RULES = (?:1|2|3|4)[\s\S]*$", "", text).rstrip("\n")
+    text = re.sub(r"\n*# COLGRAM_R8_KEEP_RULES = (?:1|2|3|4)[\s\S]*$", "", text)
+    text = re.sub(r"\n*" + re.escape(single_line_dup) + r"[ \t]*", "", text).rstrip("\n")
     block = (
         "\n\n# COLGRAM_R8_KEEP_RULES = 4\n"
         "-dontobfuscate\n"
@@ -484,17 +497,20 @@ def _configure_proguard_rules(repo_path: str) -> None:
         "-keep class org.colgram.** { *; }\n"
         "-keep class org.colgram.core.ColgramKolitiVoice { *; }\n"
         "-keep interface org.colgram.core.ColgramKolitiVoice$TranscriptionCallback { *; }\n"
-        "-keep class org.telegram.ui.Colgram* { *; }\n"
-        "-keep class org.telegram.ui.Colgram*$* { *; }\n"
-        "-keep class org.telegram.messenger.Colgram* { *; }\n"
-        "-keep class org.telegram.messenger.Colgram*$* { *; }\n"
+        "-keep class org.telegram.ui.Colgram** { *; }\n"
+        "-keep class org.telegram.messenger.Colgram** { *; }\n"
         "-keep class org.telegram.ui.ActionBar.AlertDialog { *; }\n"
         "-keep class org.telegram.ui.ActionBar.AlertDialog$* { *; }\n"
         "-keep class org.telegram.ui.ActionBar.BaseFragment { *; }\n"
         "-keep class org.telegram.ui.ActionBar.INavigationLayout { *; }\n"
         "-keep class org.telegram.ui.ActionBar.Theme { *; }\n"
+        "-keep class org.telegram.ui.ActionBar.Theme$* { *; }\n"
         "-keep class org.telegram.ui.ChatActivity { *; }\n"
+        "-keep class org.telegram.ui.ChatActivity$* { *; }\n"
         "-keep class org.telegram.ui.LaunchActivity { *; }\n"
+        "-keep class org.telegram.ui.LaunchActivity$* { *; }\n"
+        "-keep class org.telegram.ui.DialogsActivity { *; }\n"
+        "-keep class org.telegram.ui.ProxyListActivity { *; }\n"
         "-keep class org.telegram.utils.proxy.** { *; }\n"
         "-keep class androidx.collection.LongSparseArray { *; }\n"
         "-keep class androidx.core.content.FileProvider { *; }\n"

@@ -1136,8 +1136,16 @@ public class ColgramNewsFeedActivity extends BaseFragment
             }
         });
 
+        final boolean isDarkChrome = ColgramAeroStyler.Palette.resolve(resourceProvider).dark;
+        final int circleRipple = isDarkChrome ? 0x28FFFFFF : 0x1A000000;
+        final int screenDp = AndroidUtilities.displaySize != null && AndroidUtilities.displaySize.x > 0
+                ? Math.round(AndroidUtilities.displaySize.x / Math.max(0.5f, AndroidUtilities.density)) : 360;
+        final boolean compactStandalone = !hasMainTabs && screenDp < 400;
+        final int topBtnSizeDp = compactStandalone ? 36 : 40;
+        final int topBtnGapDp = compactStandalone ? 6 : 8;
+
         topBarRow = new FrameLayout(context);
-        topBarRow.setPadding(dp(12), dp(2), dp(12), dp(2));
+        topBarRow.setPadding(dp(compactStandalone ? 8 : 12), dp(2), dp(compactStandalone ? 8 : 12), dp(2));
         premiumHeaderContainer.addView(topBarRow, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, 46));
 
@@ -1151,13 +1159,13 @@ public class ColgramNewsFeedActivity extends BaseFragment
             backGlassBg = new GradientDrawable();
             backGlassBg.setShape(GradientDrawable.OVAL);
             backGlassBtn.setBackground(backGlassBg);
-            backGlassBtn.setForeground(Theme.createCircleSelectorDrawable(0x28FFFFFF, 0, 0));
+            backGlassBtn.setForeground(Theme.createCircleSelectorDrawable(circleRipple, 0, 0));
             backGlassIcon = new ImageView(context);
             backGlassIcon.setImageResource(R.drawable.ic_ab_back);
             backGlassIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             backGlassBtn.addView(backGlassIcon, LayoutHelper.createFrame(20, 20, Gravity.CENTER));
             backGlassBtn.setOnClickListener(v -> finishFragment());
-            leftButtonsRow.addView(backGlassBtn, LayoutHelper.createLinear(40, 40, 0, 0, 8, 0));
+            leftButtonsRow.addView(backGlassBtn, LayoutHelper.createLinear(topBtnSizeDp, topBtnSizeDp, 0, 0, topBtnGapDp, 0));
         }
 
         slidersGlassBtn = new FrameLayout(context);
@@ -1165,15 +1173,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
         slidersGlassBg = new GradientDrawable();
         slidersGlassBg.setShape(GradientDrawable.OVAL);
         slidersGlassBtn.setBackground(slidersGlassBg);
-        slidersGlassBtn.setForeground(Theme.createCircleSelectorDrawable(0x28FFFFFF, 0, 0));
+        slidersGlassBtn.setForeground(Theme.createCircleSelectorDrawable(circleRipple, 0, 0));
         slidersGlassBtn.setContentDescription(ru ? "Настройка ленты и каналов" : "Customize feed and channels");
         slidersIconView = new SlidersIconView(context);
         slidersGlassBtn.addView(slidersIconView, LayoutHelper.createFrame(22, 22, Gravity.CENTER));
         slidersGlassBtn.setOnClickListener(v -> showCustomizationSheet(false));
-        leftButtonsRow.addView(slidersGlassBtn, LayoutHelper.createLinear(40, 40));
-
-        topBarRow.addView(leftButtonsRow, LayoutHelper.createFrame(
-                LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL));
+        leftButtonsRow.addView(slidersGlassBtn, LayoutHelper.createLinear(topBtnSizeDp, topBtnSizeDp));
 
         /* Center rounded glass capsule segmented switcher: "Для Вас" | "Добавлены" with sliding indicator */
         segmentedCapsule = new FrameLayout(context);
@@ -1196,13 +1201,17 @@ public class ColgramNewsFeedActivity extends BaseFragment
         segmentedCapsule.addView(segmentedButtonsRow, LayoutHelper.createFrame(
                 LayoutHelper.WRAP_CONTENT, 34, Gravity.CENTER_VERTICAL));
 
+        final int tabPadH = compactStandalone ? dp(10) : dp(15);
+        final float tabTextSp = compactStandalone ? 13f : 14f;
+
         tabForYouBtn = new TextView(context);
         tabForYouBtn.setText(ru ? "Для Вас" : "For You");
-        tabForYouBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        tabForYouBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, tabTextSp);
         tabForYouBtn.setTypeface(AndroidUtilities.bold());
         tabForYouBtn.setGravity(Gravity.CENTER);
         tabForYouBtn.setSingleLine(true);
-        tabForYouBtn.setPadding(dp(15), 0, dp(15), 0);
+        tabForYouBtn.setEllipsize(TextUtils.TruncateAt.END);
+        tabForYouBtn.setPadding(tabPadH, 0, tabPadH, 0);
         tabForYouBg = new GradientDrawable();
         tabForYouBg.setCornerRadius(dp(999));
         tabForYouBg.setColor(Color.TRANSPARENT);
@@ -1213,11 +1222,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         tabAddedBtn = new TextView(context);
         tabAddedBtn.setText(ru ? "Добавлены" : "Added");
-        tabAddedBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        tabAddedBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, tabTextSp);
         tabAddedBtn.setTypeface(AndroidUtilities.bold());
         tabAddedBtn.setGravity(Gravity.CENTER);
         tabAddedBtn.setSingleLine(true);
-        tabAddedBtn.setPadding(dp(15), 0, dp(15), 0);
+        tabAddedBtn.setEllipsize(TextUtils.TruncateAt.END);
+        tabAddedBtn.setPadding(tabPadH, 0, tabPadH, 0);
         tabAddedBg = new GradientDrawable();
         tabAddedBg.setCornerRadius(dp(999));
         tabAddedBg.setColor(Color.TRANSPARENT);
@@ -1246,23 +1256,43 @@ public class ColgramNewsFeedActivity extends BaseFragment
             }
         });
 
-        topBarRow.addView(segmentedCapsule, LayoutHelper.createFrame(
-                LayoutHelper.WRAP_CONTENT, 40, Gravity.CENTER));
-
         /* Right circular glass Expand/Collapse mode toggle button */
         expandGlassBtn = new FrameLayout(context);
         expandGlassBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_compact");
         expandGlassBg = new GradientDrawable();
         expandGlassBg.setShape(GradientDrawable.OVAL);
         expandGlassBtn.setBackground(expandGlassBg);
-        expandGlassBtn.setForeground(Theme.createCircleSelectorDrawable(0x28FFFFFF, 0, 0));
+        expandGlassBtn.setForeground(Theme.createCircleSelectorDrawable(circleRipple, 0, 0));
         expandGlassBtn.setContentDescription(ru ? "Компактный или развёрнутый вид" : "Compact or expanded mode");
         expandIconView = new ExpandToggleIconView(context);
         expandIconView.setExpandedMode(!compactMode);
         expandGlassBtn.addView(expandIconView, LayoutHelper.createFrame(22, 22, Gravity.CENTER));
         expandGlassBtn.setOnClickListener(v -> toggleCompactMode());
-        topBarRow.addView(expandGlassBtn, LayoutHelper.createFrame(
-                40, 40, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+
+        if (!hasMainTabs) {
+            // Standalone mode: weighted horizontal bar prevents leftButtonsRow (Back+Sliders) from colliding with segmentedCapsule on 360dp phones
+            LinearLayout standaloneRow = new LinearLayout(context);
+            standaloneRow.setOrientation(LinearLayout.HORIZONTAL);
+            standaloneRow.setGravity(Gravity.CENTER_VERTICAL);
+            standaloneRow.addView(leftButtonsRow, LayoutHelper.createLinear(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 0, 0, 6, 0));
+            FrameLayout capsuleSlot = new FrameLayout(context);
+            capsuleSlot.addView(segmentedCapsule, LayoutHelper.createFrame(
+                    LayoutHelper.WRAP_CONTENT, 40, Gravity.CENTER));
+            standaloneRow.addView(capsuleSlot, LayoutHelper.createLinear(
+                    0, LayoutHelper.MATCH_PARENT, 1f, 0, 0, 6, 0));
+            standaloneRow.addView(expandGlassBtn, LayoutHelper.createLinear(
+                    topBtnSizeDp, topBtnSizeDp, Gravity.CENTER_VERTICAL));
+            topBarRow.addView(standaloneRow, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        } else {
+            topBarRow.addView(leftButtonsRow, LayoutHelper.createFrame(
+                    LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL));
+            topBarRow.addView(segmentedCapsule, LayoutHelper.createFrame(
+                    LayoutHelper.WRAP_CONTENT, 40, Gravity.CENTER));
+            topBarRow.addView(expandGlassBtn, LayoutHelper.createFrame(
+                    40, 40, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+        }
 
         /* Full-width Rounded Search Pill directly below top bar */
         searchBarContainer = new LinearLayout(context);
@@ -1341,7 +1371,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         searchBarContainer.addView(searchClearBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL));
 
         searchGuideBtn = new ImageView(context);
-        searchGuideBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_translate");
+        searchGuideBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_news_help");
         searchGuideBtn.setImageResource(R.drawable.msg_info);
         searchGuideBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         searchGuideBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
@@ -2141,6 +2171,10 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (premiumHeaderContainer != null) {
             premiumHeaderContainer.setBackgroundColor(nc.headerScrim);
         }
+        int circleRipple = ColgramAeroStyler.Palette.resolve(resourceProvider).dark ? 0x28FFFFFF : 0x1A000000;
+        if (backGlassBtn != null) {
+            backGlassBtn.setForeground(Theme.createCircleSelectorDrawable(circleRipple, 0, 0));
+        }
         if (backGlassBg != null) {
             backGlassBg.setColor(nc.glassFill);
             backGlassBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
@@ -2148,12 +2182,18 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (backGlassIcon != null) {
             backGlassIcon.setColorFilter(new PorterDuffColorFilter(titleColor, PorterDuff.Mode.SRC_IN));
         }
+        if (slidersGlassBtn != null) {
+            slidersGlassBtn.setForeground(Theme.createCircleSelectorDrawable(circleRipple, 0, 0));
+        }
         if (slidersGlassBg != null) {
             slidersGlassBg.setColor(nc.glassFill);
             slidersGlassBg.setStroke(Math.max(1, dp(0.7f)), nc.glassStroke);
         }
         if (slidersIconView != null) {
             slidersIconView.setTintColor(titleColor);
+        }
+        if (expandGlassBtn != null) {
+            expandGlassBtn.setForeground(Theme.createCircleSelectorDrawable(circleRipple, 0, 0));
         }
         if (expandGlassBg != null) {
             expandGlassBg.setColor(nc.glassFill);
@@ -4189,25 +4229,35 @@ public class ColgramNewsFeedActivity extends BaseFragment
             content.addView(quickActions, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 10));
 
-            if (!hiddenChannelIds.isEmpty()) {
-                TextView restoreHiddenBtn = makeSheetPill(act, nc,
-                        ru ? ("Показать скрытые каналы (" + hiddenChannelIds.size() + ")")
-                                : ("Restore hidden channels (" + hiddenChannelIds.size() + ")"),
-                        false);
-                restoreHiddenBtn.setOnClickListener(v -> {
-                    hiddenChannelIds.clear();
-                    ColgramNewsConfig.clearHiddenChannels(resolveSafeContext());
-                    applyChannelFilterAndNotify();
-                    updateSubtitle();
-                    ColgramUiKit.showNotice(this, R.drawable.msg_unmute,
-                            ru ? "Скрытые каналы возвращены в ленту" : "Hidden channels restored", false);
-                    if (activeBottomSheet != null) {
-                        activeBottomSheet.dismiss();
-                    }
-                });
-                content.addView(restoreHiddenBtn, LayoutHelper.createLinear(
-                        LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
-            }
+            final TextView restoreHiddenBtn = makeSheetPill(act, nc, "", false);
+            final Runnable syncRestoreHiddenBtn = () -> {
+                if (hiddenChannelIds.isEmpty()) {
+                    restoreHiddenBtn.setVisibility(View.GONE);
+                } else {
+                    restoreHiddenBtn.setText(ru
+                            ? ("Показать скрытые каналы (" + hiddenChannelIds.size() + ")")
+                            : ("Restore hidden channels (" + hiddenChannelIds.size() + ")"));
+                    restoreHiddenBtn.setVisibility(View.VISIBLE);
+                }
+            };
+            syncRestoreHiddenBtn.run();
+            final Runnable[] populateRowsRefOuter = new Runnable[1];
+            restoreHiddenBtn.setOnClickListener(v -> {
+                hiddenChannelIds.clear();
+                ColgramNewsConfig.clearHiddenChannels(resolveSafeContext());
+                applyChannelFilterAndNotify();
+                updateSubtitle();
+                syncRestoreHiddenBtn.run();
+                if (populateRowsRefOuter[0] != null) {
+                    populateRowsRefOuter[0].run();
+                }
+                ColgramUiKit.showNotice(this, R.drawable.msg_unmute,
+                        ru ? "Скрытые каналы возвращены в ленту" : "Hidden channels restored", false);
+            });
+            content.addView(restoreHiddenBtn, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+            content.setTag(0x636f6c51, syncRestoreHiddenBtn);
+            content.setTag(0x636f6c52, populateRowsRefOuter);
         }
 
         /* Section 2: Channel Picker for "Добавлены" + Hide/Mute noisy channels */
@@ -4244,9 +4294,14 @@ public class ColgramNewsFeedActivity extends BaseFragment
         content.addView(channelsListBox, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
+        final Runnable[] populateChannelRowsRef = new Runnable[1];
         final Runnable populateChannelRows = () -> {
             channelsListBox.removeAllViews();
             updateSecTitle.run();
+            Object syncHiddenObj = content.getTag(0x636f6c51);
+            if (syncHiddenObj instanceof Runnable) {
+                ((Runnable) syncHiddenObj).run();
+            }
             if (channels.isEmpty()) {
                 TextView noneTv = new TextView(act);
                 noneTv.setText(ru ? "Подписанных каналов пока нет" : "No subscribed channels yet");
@@ -4317,7 +4372,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
                     ColgramNewsConfig.setChannelHidden(resolveSafeContext(), ch.dialogId, nextHide);
                     applyChannelFilterAndNotify();
                     updateSubtitle();
-                    showCustomizationSheet(focusChannelPicker);
+                    if (populateChannelRowsRef[0] != null) {
+                        populateChannelRowsRef[0].run();
+                    }
                 });
                 row.addView(hideBtn, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 0, 0, 4, 0));
 
@@ -4345,20 +4402,20 @@ public class ColgramNewsFeedActivity extends BaseFragment
                     ColgramNewsConfig.setAddedFilterCustom(resolveSafeContext(), addedFilterCustom);
                     ColgramNewsConfig.setChannelAdded(resolveSafeContext(), ch.dialogId, nextAdded);
                     applyChannelFilterAndNotify();
-                    checkPill.setText(nextAdded ? "✓" : "+");
-                    checkPill.setTextColor(nextAdded ? nc.onAccentBlue : nc.segmentActiveText);
-                    checkPill.setBackground(ColgramUiKit.makeRoundedBg(
-                            nextAdded ? nc.accentBlue : nc.notNowBg, 999f, 0, 0f));
-                    row.setBackground(ColgramUiKit.makeRoundedBg(
-                            nextAdded ? nc.segmentActiveBg : nc.cardSurface, 12f,
-                            nextAdded ? nc.accentBlue : nc.glassStroke, 0.7f));
-                    updateSecTitle.run();
+                    if (populateChannelRowsRef[0] != null) {
+                        populateChannelRowsRef[0].run();
+                    }
                 });
 
                 channelsListBox.addView(row, LayoutHelper.createLinear(
                         LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 6));
             }
         };
+        populateChannelRowsRef[0] = populateChannelRows;
+        Object outerRefObj = content.getTag(0x636f6c52);
+        if (outerRefObj instanceof Runnable[]) {
+            ((Runnable[]) outerRefObj)[0] = populateChannelRows;
+        }
 
         selectAllBtn.setOnClickListener(v -> {
             addedFilterCustom = false;

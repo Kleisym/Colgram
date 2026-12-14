@@ -178,10 +178,15 @@ public final class ColgramCallRoutes {
     }
 
     private static boolean hasVpn(Context context) {
-        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-        Network network = manager == null ? null : manager.getActiveNetwork();
-        NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
-        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+        if (context == null) return false;
+        try {
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            Network network = manager == null ? null : manager.getActiveNetwork();
+            NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
+            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static ColgramCallRoutePolicy.Decision verdict(Context context, Mode mode) {

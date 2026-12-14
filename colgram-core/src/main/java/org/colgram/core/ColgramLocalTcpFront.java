@@ -84,10 +84,14 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         ACTIVE_FRONT_PORTS.add(listener.getLocalPort());
         try {
             IO.execute(this::accept);
-        } catch (Throwable rejected) {
+        } catch (RuntimeException rejected) {
             acceptExited.countDown();
             close();
-            throw rejected;
+            throw new IOException("Local TCP front executor rejected accept loop", rejected);
+        } catch (Error error) {
+            acceptExited.countDown();
+            close();
+            throw error;
         }
     }
 

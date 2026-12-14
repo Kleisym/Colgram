@@ -73,7 +73,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
     def test_dpi_bypass_pool_split_reverse_eviction_prewarm_and_buffers(self):
         dpi = read_text(CORE / "ColgramDpiBypass.java")
         self.assertIn("MAX_WORKER_POOL_THREADS = 96", dpi)
-        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 48", dpi)
+        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 64", dpi)
         self.assertIn("MAX_DIAL_RACE_THREADS = 96", dpi)
         self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 512", dpi)
         self.assertIn("MAX_L3_PROBE_THREADS = 12", dpi)

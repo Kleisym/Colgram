@@ -204,8 +204,15 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean destroyed;
 
+    private static final long PROGRESS_UI_DEBOUNCE_MS = 250L;
+
     private List<ColgramNativeColemailerBridge.FolderInfo> cachedFolders = new ArrayList<>();
     private int cachedResolvedCount = 0;
+    private final java.util.Map<String, Integer> cachedSavedTargetCounts = new java.util.HashMap<>();
+    private long lastProgressUiUpdateMs = 0L;
+    private boolean progressRefreshScheduled = false;
+    private final Runnable debouncedProgressRefreshRunnable = this::applyProgressUiUpdate;
+    private final Runnable runProgressListener = this::scheduleDebouncedProgressUpdate;
 
     private long focusDialogId = 0L;
     private String focusTitle = "";
@@ -524,7 +531,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     formatChatsCountRu(targetCount) + " · " + sched,
                     i + 1 < n,
                     checked -> {
-                        ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, checked);
+                        boolean changed = ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, checked);
                         if (onChanged != null) onChanged.run();
                         if (sheetHolder[0] != null) sheetHolder[0].dismiss();
                         if (!checked) {
@@ -537,6 +544,9 @@ public class ColgramBroadcastActivity extends BaseFragment {
                                         ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, true);
                                         if (onChanged != null) onChanged.run();
                                     });
+                        } else if (!changed && ColgramColemailerEngine.isManualOnlyCampaign(camp)) {
+                            ColgramUiKit.showNotice(fragment, R.drawable.msg_info,
+                                    "Автоповтор выкл (ручной режим): запустите вручную или задайте автоповтор", false);
                         } else {
                             showBroadcastBulletin(
                                     fragment,
@@ -658,6 +668,38 @@ public class ColgramBroadcastActivity extends BaseFragment {
                             ColgramUiKit.showNotice(fragment, R.drawable.msg_info,
                                     "Сначала задайте текст или медиа-вложение", true);
                             if (onEditCampaign != null) onEditCampaign.run();
+                            return;
+                        }
+                        if (next && ColgramColemailerEngine.isManualOnlyCampaign(camp)) {
+                            ColgramNativeColemailerBridge.RunSnapshot curSnap = ColgramNativeColemailerBridge.getRunSnapshot();
+                            if (curSnap.running && curSnap.paused && camp.name.equals(curSnap.campaignName)) {
+                                ColgramNativeColemailerBridge.resumeActiveBroadcast();
+                                if (onChanged != null) onChanged.run();
+                                showBroadcastBulletin(
+                                        fragment,
+                                        "Рассылка возобновлена",
+                                        "«" + displayName + "» продолжает отправку",
+                                        "Пауза",
+                                        () -> {
+                                            ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, false);
+                                            if (onChanged != null) onChanged.run();
+                                        });
+                            } else {
+                                ColgramConfig.setBroadcasterEnabled(true);
+                                int startedCount = ColgramNativeColemailerBridge.startFolderBroadcastRun(account, camp.name);
+                                if (onChanged != null) onChanged.run();
+                                if (startedCount > 0) {
+                                    showBroadcastBulletin(
+                                            fragment,
+                                            "Рассылка запущена",
+                                            "«" + displayName + "» · получателей: " + startedCount,
+                                            "Пауза",
+                                            () -> {
+                                                ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, false);
+                                                if (onChanged != null) onChanged.run();
+                                            });
+                                }
+                            }
                             return;
                         }
                         ColgramNativeColemailerBridge.setCampaignPausedState(account, camp.name, next);
@@ -945,11 +987,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
             handleRowClick(view, rows.get(position));
         });
 
-        ColgramNativeColemailerBridge.setRunProgressListener(() -> {
-            if (!destroyed) {
-                rebuildRows();
-            }
-        });
+        ColgramNativeColemailerBridge.setRunProgressListener(runProgressListener);
         ColgramNativeColemailerBridge.addBroadcastStateListener(broadcastStateListener);
 
         if (focusFolderId > 0 && !focusFolderAutoApplied) {
@@ -983,8 +1021,9 @@ public class ColgramBroadcastActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        progressRefreshScheduled = false;
         dismissActiveTemplateSheet();
-        ColgramNativeColemailerBridge.setRunProgressListener(null);
+        ColgramNativeColemailerBridge.clearRunProgressListener(runProgressListener);
         ColgramNativeColemailerBridge.removeBroadcastStateListener(broadcastStateListener);
         mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
@@ -1013,9 +1052,66 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private void refreshFoldersAndCount() {
         if (destroyed) return;
         cachedFolders = ColgramNativeColemailerBridge.listAvailableFolders(currentAccount);
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         ColgramColemailerEngine.BroadcastCampaign camp = activeCampaign();
         cachedResolvedCount = ColgramNativeColemailerBridge.resolveCampaignCandidates(currentAccount, camp).size();
+        cachedSavedTargetCounts.clear();
+        List<ColgramColemailerEngine.BroadcastCampaign> saved = engine.listSavedCampaigns(currentAccount);
+        for (int i = 0, n = saved.size(); i < n; i++) {
+            ColgramColemailerEngine.BroadcastCampaign sc = saved.get(i);
+            int cnt = Math.max(sc.getTargetChatsSnapshot().size(),
+                    ColgramNativeColemailerBridge.resolveCampaignCandidates(currentAccount, sc).size());
+            cachedSavedTargetCounts.put(sc.name, cnt);
+        }
         rebuildRows();
+    }
+
+    private void scheduleDebouncedProgressUpdate() {
+        if (destroyed) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        long elapsed = now - lastProgressUiUpdateMs;
+        if (elapsed >= PROGRESS_UI_DEBOUNCE_MS) {
+            mainHandler.removeCallbacks(debouncedProgressRefreshRunnable);
+            progressRefreshScheduled = false;
+            applyProgressUiUpdate();
+        } else if (!progressRefreshScheduled) {
+            progressRefreshScheduled = true;
+            mainHandler.postDelayed(debouncedProgressRefreshRunnable, Math.max(16L, PROGRESS_UI_DEBOUNCE_MS - elapsed));
+        }
+    }
+
+    private void applyProgressUiUpdate() {
+        progressRefreshScheduled = false;
+        if (destroyed || listAdapter == null) return;
+        lastProgressUiUpdateMs = android.os.SystemClock.uptimeMillis();
+        ColgramNativeColemailerBridge.RunSnapshot snap = ColgramNativeColemailerBridge.getRunSnapshot();
+        int heroIdx = -1;
+        int progressIdx = -1;
+        for (int i = 0, n = rows.size(); i < n; i++) {
+            int vt = rows.get(i).viewType;
+            if (vt == ROW_HERO && heroIdx < 0) heroIdx = i;
+            else if (vt == ROW_PROGRESS && progressIdx < 0) progressIdx = i;
+        }
+        if (progressIdx < 0 || !snap.running) {
+            rebuildRows();
+            return;
+        }
+        if (heroIdx >= 0) {
+            Row prevHero = rows.get(heroIdx);
+            String heroSub = snap.paused
+                    ? ("На паузе: " + snap.processed + "/" + snap.total)
+                    : ("Отправка: " + snap.processed + "/" + snap.total);
+            rows.set(heroIdx, new Row(ROW_HERO, prevHero.title, heroSub,
+                    prevHero.checked, prevHero.actionId, prevHero.iconRes, prevHero.iconColor));
+            listAdapter.notifyItemChanged(heroIdx);
+        }
+        Row prevProg = rows.get(progressIdx);
+        rows.set(progressIdx, new Row(ROW_PROGRESS,
+                snap.paused ? "Пауза" : "Идёт отправка",
+                snap.currentChatTitle,
+                !snap.paused || prevProg.iconColor > 0,
+                ACT_NONE, 0, prevProg.iconColor));
+        listAdapter.notifyItemChanged(progressIdx);
     }
 
     private void handleRowClick(View view, Row row) {
@@ -1599,6 +1695,8 @@ public class ColgramBroadcastActivity extends BaseFragment {
                         ColgramColemailerEngine.getInstance().armMissingBaselines(currentAccount, System.currentTimeMillis() / 1000L);
                         ColgramNativeColemailerBridge.rescheduleScheduler();
                     } else {
+                        camp.mode = ColgramColemailerEngine.MODE_INTERVAL;
+                        camp.intervalSec = 0L;
                         camp.enabled = false;
                         ColgramColemailerEngine.getInstance().addOrUpdateCampaign(camp);
                         ColgramNativeColemailerBridge.rescheduleScheduler();
@@ -2636,8 +2734,11 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     if (idx == 0) {
                         openSafMediaPicker();
                     } else if (idx == 1) {
+                        String oldMediaPath = camp.mediaPath;
                         camp.mediaPath = "";
                         ColgramColemailerEngine.getInstance().addOrUpdateCampaign(camp);
+                        ColgramNativeColemailerBridge.deleteStagedMediaIfUnreferenced(
+                                act.getApplicationContext(), oldMediaPath, camp.name);
                         rebuildRows();
                     }
                 }
@@ -2676,8 +2777,12 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     return;
                 }
                 ColgramColemailerEngine.BroadcastCampaign camp = activeCampaign();
+                String oldMediaPath = camp.mediaPath;
                 camp.mediaPath = copiedPath;
                 ColgramColemailerEngine.getInstance().addOrUpdateCampaign(camp);
+                if (!TextUtils.isEmpty(oldMediaPath) && !oldMediaPath.equals(copiedPath)) {
+                    ColgramNativeColemailerBridge.deleteStagedMediaIfUnreferenced(appCtx, oldMediaPath, camp.name);
+                }
                 rebuildRows();
                 ColgramUiKit.showNotice(this, R.drawable.msg_filehq,
                         "Вложение прикреплено: " + new File(copiedPath).getName(), false);
@@ -2695,10 +2800,13 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 }
             } catch (Throwable ignored) {}
             name = name.replaceAll("[^a-zA-Z0-9._\\-а-яА-ЯёЁ]", "_");
-            File dir = new File(ctx.getCacheDir(), "colgram_broadcast_media");
-            if (!dir.isDirectory()) {
-                //noinspection ResultOfMethodCallIgnored
-                dir.mkdirs();
+            File dir = ColgramNativeColemailerBridge.getMailerMediaDir(ctx);
+            if (dir == null) {
+                dir = new File(ctx.getFilesDir(), ColgramNativeColemailerBridge.MAILER_MEDIA_DIR_NAME);
+                if (!dir.isDirectory()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                }
             }
             File out = new File(dir, System.currentTimeMillis() + "_" + name);
             try (InputStream in = ctx.getContentResolver().openInputStream(uri);
@@ -2823,8 +2931,12 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 "Сбросить",
                 true,
                 () -> {
+                    ColgramColemailerEngine.BroadcastCampaign cur = activeCampaign();
+                    String oldMediaPath = cur.mediaPath;
                     ColgramNativeColemailerBridge.stopActiveRun();
-                    ColgramColemailerEngine.getInstance().resetCampaignSettings(activeCampaign().name);
+                    ColgramColemailerEngine.getInstance().resetCampaignSettings(cur.name);
+                    ColgramNativeColemailerBridge.deleteStagedMediaIfUnreferenced(
+                            act.getApplicationContext(), oldMediaPath, cur.name);
                     refreshFoldersAndCount();
                     ColgramUiKit.showNotice(this, R.drawable.msg_delete, "Настройки рассылки сброшены", false);
                 },
@@ -2894,8 +3006,11 @@ public class ColgramBroadcastActivity extends BaseFragment {
             for (int i = 0, n = ordered.size(); i < n; i++) {
                 ColgramColemailerEngine.BroadcastCampaign sc = ordered.get(i);
                 boolean scRunning = ColgramNativeColemailerBridge.isCampaignActivelyRunning(sc);
-                int targetCnt = Math.max(sc.getTargetChatsSnapshot().size(),
-                        ColgramNativeColemailerBridge.resolveCampaignCandidates(currentAccount, sc).size());
+                Integer cachedCnt = cachedSavedTargetCounts.get(sc.name);
+                int targetCnt = cachedCnt != null
+                        ? Math.max(sc.getTargetChatsSnapshot().size(), cachedCnt)
+                        : Math.max(sc.getTargetChatsSnapshot().size(),
+                                ColgramNativeColemailerBridge.resolveCampaignCandidates(currentAccount, sc).size());
                 String sched = ColgramNativeColemailerBridge.formatCampaignScheduleSummary(sc);
                 boolean hitsFocus = focusDialogId != 0L
                         && ColgramNativeColemailerBridge.isDialogTargetedByCampaign(currentAccount, sc, focusDialogId);
@@ -3582,7 +3697,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                             refreshFoldersAndCount();
                             return;
                         }
-                        ColgramNativeColemailerBridge.setCampaignPausedState(currentAccount, campName, nextEnabled);
+                        boolean changed = ColgramNativeColemailerBridge.setCampaignPausedState(currentAccount, campName, nextEnabled);
                         refreshFoldersAndCount();
                         if (!nextEnabled) {
                             showBroadcastBulletin(
@@ -3594,6 +3709,9 @@ public class ColgramBroadcastActivity extends BaseFragment {
                                         ColgramNativeColemailerBridge.setCampaignPausedState(currentAccount, campName, true);
                                         refreshFoldersAndCount();
                                     });
+                        } else if (!changed && target != null && ColgramColemailerEngine.isManualOnlyCampaign(target)) {
+                            ColgramUiKit.showNotice(ColgramBroadcastActivity.this, R.drawable.msg_info,
+                                    "Автоповтор выкл (ручной режим): нажмите «Запустить сейчас» или настройте автоповтор", false);
                         } else {
                             showBroadcastBulletin(
                                     ColgramBroadcastActivity.this,

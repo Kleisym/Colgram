@@ -323,105 +323,144 @@ public final class ColgramPlatformInterface implements PlatformInterface {
 
     @Override
     public synchronized void startDefaultInterfaceMonitor(InterfaceUpdateListener listener) {
-        closeDefaultInterfaceMonitor(listener);
-        lastPublishedIface = null;
-        lastPublishedIfIndex = Integer.MIN_VALUE;
-        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-        if (manager == null || listener == null) return;
-        Network initialActive = manager.getActiveNetwork();
-        if (initialActive != null) {
-            NetworkCapabilities initCaps = manager.getNetworkCapabilities(initialActive);
-            if (initCaps != null
-                    && initCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    && initCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                trackedNetworks.put(initialActive, new TrackedNetwork(
-                        initialActive, initCaps, manager.getLinkProperties(initialActive)));
-            }
-        }
-        // When VPN is already active/reloading, getActiveNetwork() returns the TUN itself (lacking NOT_VPN).
-        // Seed trackedNetworks from all physical NOT_VPN+INTERNET networks so libbox immediately knows the
-        // real underlying interface instead of waiting or falling into LOST_DEBOUNCE_MS empty state.
-        if (trackedNetworks.isEmpty()) {
+        try {
+            closeDefaultInterfaceMonitor(listener);
+            lastPublishedIface = null;
+            lastPublishedIfIndex = Integer.MIN_VALUE;
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            if (manager == null || listener == null) return;
             try {
-                Network[] all = manager.getAllNetworks();
-                if (all != null) {
-                    for (Network net : all) {
-                        if (net == null) continue;
-                        NetworkCapabilities caps = manager.getNetworkCapabilities(net);
-                        if (caps != null
-                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                            trackedNetworks.put(net, new TrackedNetwork(
-                                    net, caps, manager.getLinkProperties(net)));
+                Network initialActive = manager.getActiveNetwork();
+                if (initialActive != null) {
+                    NetworkCapabilities initCaps = manager.getNetworkCapabilities(initialActive);
+                    if (initCaps != null
+                            && initCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                            && initCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        trackedNetworks.put(initialActive, new TrackedNetwork(
+                                initialActive, initCaps, manager.getLinkProperties(initialActive)));
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "initial active network lookup guarded: " + t.getClass().getSimpleName());
+            }
+            // When VPN is already active/reloading, getActiveNetwork() returns the TUN itself (lacking NOT_VPN).
+            // Seed trackedNetworks from all physical NOT_VPN+INTERNET networks so libbox immediately knows the
+            // real underlying interface instead of waiting or falling into LOST_DEBOUNCE_MS empty state.
+            if (trackedNetworks.isEmpty()) {
+                try {
+                    Network[] all = manager.getAllNetworks();
+                    if (all != null) {
+                        for (Network net : all) {
+                            if (net == null) continue;
+                            try {
+                                NetworkCapabilities caps = manager.getNetworkCapabilities(net);
+                                if (caps != null
+                                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                                    trackedNetworks.put(net, new TrackedNetwork(
+                                            net, caps, manager.getLinkProperties(net)));
+                                }
+                            } catch (Throwable ignored) {}
                         }
                     }
+                } catch (Throwable ignored) {}
+            }
+            final ConnectivityManager.NetworkCallback activeCb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    try {
+                        synchronized (ColgramPlatformInterface.this) {
+                            if (networkCallback != this || network == null) return;
+                            TrackedNetwork entry = trackedNetworks.get(network);
+                            NetworkCapabilities caps = null;
+                            LinkProperties lp = null;
+                            try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
+                            try { lp = manager.getLinkProperties(network); } catch (Throwable ignored) {}
+                            if (entry == null) {
+                                trackedNetworks.put(network, new TrackedNetwork(network, caps, lp));
+                            } else {
+                                if (caps != null) entry.caps = caps;
+                                if (lp != null) entry.linkProperties = lp;
+                            }
+                            publishPhysicalNetwork(manager, listener);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "interface monitor onAvailable guarded: " + t.getClass().getSimpleName());
+                    }
                 }
-            } catch (Throwable ignored) {}
+
+                @Override
+                public void onLost(Network network) {
+                    try {
+                        synchronized (ColgramPlatformInterface.this) {
+                            if (networkCallback != this || network == null) return;
+                            trackedNetworks.remove(network);
+                            publishPhysicalNetwork(manager, listener);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "interface monitor onLost guarded: " + t.getClass().getSimpleName());
+                    }
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                    try {
+                        synchronized (ColgramPlatformInterface.this) {
+                            if (networkCallback != this || network == null) return;
+                            TrackedNetwork entry = trackedNetworks.get(network);
+                            if (entry == null) {
+                                NetworkCapabilities caps = null;
+                                try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
+                                trackedNetworks.put(network, new TrackedNetwork(network, caps, properties));
+                            } else {
+                                entry.linkProperties = properties;
+                                if (entry.caps == null) {
+                                    try { entry.caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
+                                }
+                            }
+                            publishPhysicalNetwork(manager, listener);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "interface monitor onLinkPropertiesChanged guarded: " + t.getClass().getSimpleName());
+                    }
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    try {
+                        synchronized (ColgramPlatformInterface.this) {
+                            if (networkCallback != this || network == null) return;
+                            TrackedNetwork entry = trackedNetworks.get(network);
+                            if (entry == null) {
+                                LinkProperties lp = null;
+                                try { lp = manager.getLinkProperties(network); } catch (Throwable ignored) {}
+                                trackedNetworks.put(network, new TrackedNetwork(network, caps, lp));
+                            } else {
+                                entry.caps = caps;
+                                if (entry.linkProperties == null) {
+                                    try { entry.linkProperties = manager.getLinkProperties(network); } catch (Throwable ignored) {}
+                                }
+                            }
+                            publishPhysicalNetwork(manager, listener);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "interface monitor onCapabilitiesChanged guarded: " + t.getClass().getSimpleName());
+                    }
+                }
+            };
+            networkCallback = activeCb;
+            try {
+                manager.registerNetworkCallback(new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), activeCb);
+            } catch (Throwable regErr) {
+                networkCallback = null;
+                Log.w(TAG, "registerNetworkCallback guarded: " + regErr.getClass().getSimpleName());
+            }
+            publishPhysicalNetwork(manager, listener);
+        } catch (Throwable t) {
+            Log.w(TAG, "startDefaultInterfaceMonitor guarded: " + t.getClass().getSimpleName());
         }
-        final ConnectivityManager.NetworkCallback activeCb = new ConnectivityManager.NetworkCallback() {
-            @Override
-            public void onAvailable(Network network) {
-                synchronized (ColgramPlatformInterface.this) {
-                    if (networkCallback != this || network == null) return;
-                    TrackedNetwork entry = trackedNetworks.get(network);
-                    NetworkCapabilities caps = manager.getNetworkCapabilities(network);
-                    LinkProperties lp = manager.getLinkProperties(network);
-                    if (entry == null) {
-                        trackedNetworks.put(network, new TrackedNetwork(network, caps, lp));
-                    } else {
-                        if (caps != null) entry.caps = caps;
-                        if (lp != null) entry.linkProperties = lp;
-                    }
-                    publishPhysicalNetwork(manager, listener);
-                }
-            }
-
-            @Override
-            public void onLost(Network network) {
-                synchronized (ColgramPlatformInterface.this) {
-                    if (networkCallback != this || network == null) return;
-                    trackedNetworks.remove(network);
-                    publishPhysicalNetwork(manager, listener);
-                }
-            }
-
-            @Override
-            public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
-                synchronized (ColgramPlatformInterface.this) {
-                    if (networkCallback != this || network == null) return;
-                    TrackedNetwork entry = trackedNetworks.get(network);
-                    if (entry == null) {
-                        trackedNetworks.put(network, new TrackedNetwork(
-                                network, manager.getNetworkCapabilities(network), properties));
-                    } else {
-                        entry.linkProperties = properties;
-                        if (entry.caps == null) entry.caps = manager.getNetworkCapabilities(network);
-                    }
-                    publishPhysicalNetwork(manager, listener);
-                }
-            }
-
-            @Override
-            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                synchronized (ColgramPlatformInterface.this) {
-                    if (networkCallback != this || network == null) return;
-                    TrackedNetwork entry = trackedNetworks.get(network);
-                    if (entry == null) {
-                        trackedNetworks.put(network, new TrackedNetwork(
-                                network, caps, manager.getLinkProperties(network)));
-                    } else {
-                        entry.caps = caps;
-                        if (entry.linkProperties == null) entry.linkProperties = manager.getLinkProperties(network);
-                    }
-                    publishPhysicalNetwork(manager, listener);
-                }
-            }
-        };
-        networkCallback = activeCb;
-        manager.registerNetworkCallback(new NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), activeCb);
-        publishPhysicalNetwork(manager, listener);
     }
 
     @Override
@@ -441,7 +480,7 @@ public final class ColgramPlatformInterface implements PlatformInterface {
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
         try {
             if (manager != null) manager.unregisterNetworkCallback(networkCallback);
-        } catch (IllegalArgumentException ignored) { }
+        } catch (Throwable ignored) { }
         networkCallback = null;
     }
 
@@ -478,87 +517,97 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     }
 
     private void publishPhysicalNetwork(ConnectivityManager manager, InterfaceUpdateListener listener) {
-        Map<String, InterfaceMeta> metaSnapshot = new LinkedHashMap<>();
-        TrackedNetwork best = null;
-        LinkProperties bestLinkProperties = null;
-        String bestName = null;
-        int bestIfIndex = -1;
-        boolean bestMetered = false;
-        int bestScore = Integer.MIN_VALUE;
+        try {
+            Map<String, InterfaceMeta> metaSnapshot = new LinkedHashMap<>();
+            TrackedNetwork best = null;
+            LinkProperties bestLinkProperties = null;
+            String bestName = null;
+            int bestIfIndex = -1;
+            boolean bestMetered = false;
+            int bestScore = Integer.MIN_VALUE;
 
-        for (TrackedNetwork candidate : trackedNetworks.values()) {
-            if (candidate.network == null) continue;
-            NetworkCapabilities caps = candidate.caps != null
-                    ? candidate.caps : manager.getNetworkCapabilities(candidate.network);
-            LinkProperties lp = candidate.linkProperties != null
-                    ? candidate.linkProperties : manager.getLinkProperties(candidate.network);
-            if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                continue;
+            for (TrackedNetwork candidate : trackedNetworks.values()) {
+                if (candidate.network == null) continue;
+                try {
+                    NetworkCapabilities caps = candidate.caps != null
+                            ? candidate.caps : manager.getNetworkCapabilities(candidate.network);
+                    LinkProperties lp = candidate.linkProperties != null
+                            ? candidate.linkProperties : manager.getLinkProperties(candidate.network);
+                    if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                            || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        continue;
+                    }
+                    String name = lp == null ? null : lp.getInterfaceName();
+                    if (name == null || name.isEmpty()) continue;
+                    java.net.NetworkInterface device;
+                    try {
+                        device = java.net.NetworkInterface.getByName(name);
+                    } catch (java.net.SocketException ignored) {
+                        continue;
+                    }
+                    if (device == null || device.getIndex() <= 0) continue;
+
+                    int transportType = transportTypeForCaps(caps);
+                    boolean metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+                    metaSnapshot.put(name, new InterfaceMeta(transportType, metered));
+
+                    boolean nonCaptive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+                    boolean hasUsableLink = lp.getLinkAddresses() != null && !lp.getLinkAddresses().isEmpty()
+                            && lp.getRoutes() != null && !lp.getRoutes().isEmpty();
+                    int score = 0;
+                    // Prefer active Wi-Fi/Ethernet with internet, addresses, and routes over standby Cellular even
+                    // when Android VALIDATED stalls on blocked Google connectivity checks in RU.
+                    if (transportType == 0) score += (nonCaptive && hasUsableLink) ? 2000 : 300; // WIFI
+                    else if (transportType == 2) score += (nonCaptive && hasUsableLink) ? 1800 : 200; // ETHERNET
+                    else if (transportType == 1) score += 100; // CELLULAR
+                    else score += 50;
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 400;
+                    if (name.equals(lastPublishedIface)) score += 150;
+
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = candidate;
+                        bestLinkProperties = lp;
+                        bestName = name;
+                        bestIfIndex = device.getIndex();
+                        bestMetered = metered;
+                    }
+                } catch (Throwable ignored) {}
             }
-            String name = lp == null ? null : lp.getInterfaceName();
-            if (name == null || name.isEmpty()) continue;
-            java.net.NetworkInterface device;
-            try {
-                device = java.net.NetworkInterface.getByName(name);
-            } catch (java.net.SocketException ignored) {
-                continue;
-            }
-            if (device == null || device.getIndex() <= 0) continue;
+            latestInterfaceMeta = java.util.Collections.unmodifiableMap(metaSnapshot);
 
-            int transportType = transportTypeForCaps(caps);
-            boolean metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
-            metaSnapshot.put(name, new InterfaceMeta(transportType, metered));
-
-            boolean nonCaptive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
-            boolean hasUsableLink = lp.getLinkAddresses() != null && !lp.getLinkAddresses().isEmpty()
-                    && lp.getRoutes() != null && !lp.getRoutes().isEmpty();
-            int score = 0;
-            // Prefer active Wi-Fi/Ethernet with internet, addresses, and routes over standby Cellular even
-            // when Android VALIDATED stalls on blocked Google connectivity checks in RU.
-            if (transportType == 0) score += (nonCaptive && hasUsableLink) ? 2000 : 300; // WIFI
-            else if (transportType == 2) score += (nonCaptive && hasUsableLink) ? 1800 : 200; // ETHERNET
-            else if (transportType == 1) score += 100; // CELLULAR
-            else score += 50;
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 400;
-            if (name.equals(lastPublishedIface)) score += 150;
-
-            if (score > bestScore) {
-                bestScore = score;
-                best = candidate;
-                bestLinkProperties = lp;
-                bestName = name;
-                bestIfIndex = device.getIndex();
-                bestMetered = metered;
-            }
-        }
-        latestInterfaceMeta = java.util.Collections.unmodifiableMap(metaSnapshot);
-
-        if (best != null) {
-            if (pendingLostRunnable != null) {
-                mainHandler.removeCallbacks(pendingLostRunnable);
-                pendingLostRunnable = null;
-            }
-            publishPhysicalIpv6ToDohResolver(Boolean.valueOf(hasGlobalRoutableIpv6(bestLinkProperties)));
-            notifyPhysicalNetworkChanged(best.network, bestMetered);
-            emitDefaultInterfaceIfChanged(listener, bestName, bestIfIndex, bestMetered);
-            return;
-        }
-
-        // Debounce transient network-lost gaps (~2_500ms) so mobile carrier handovers don't reset
-        // every app's connections via an immediate ("", -1, false) update.
-        if (pendingLostRunnable == null && listener != null) {
-            final ConnectivityManager.NetworkCallback expectedCb = networkCallback;
-            pendingLostRunnable = () -> {
-                synchronized (ColgramPlatformInterface.this) {
+            if (best != null) {
+                if (pendingLostRunnable != null) {
+                    mainHandler.removeCallbacks(pendingLostRunnable);
                     pendingLostRunnable = null;
-                    if (networkCallback != expectedCb || !trackedNetworks.isEmpty()) return;
-                    publishPhysicalIpv6ToDohResolver(Boolean.FALSE);
-                    notifyPhysicalNetworkChanged(null, false);
-                    emitDefaultInterfaceIfChanged(listener, "", -1, false);
                 }
-            };
-            mainHandler.postDelayed(pendingLostRunnable, LOST_DEBOUNCE_MS);
+                publishPhysicalIpv6ToDohResolver(Boolean.valueOf(hasGlobalRoutableIpv6(bestLinkProperties)));
+                notifyPhysicalNetworkChanged(best.network, bestMetered);
+                emitDefaultInterfaceIfChanged(listener, bestName, bestIfIndex, bestMetered);
+                return;
+            }
+
+            // Debounce transient network-lost gaps (~2_500ms) so mobile carrier handovers don't reset
+            // every app's connections via an immediate ("", -1, false) update.
+            if (pendingLostRunnable == null && listener != null) {
+                final ConnectivityManager.NetworkCallback expectedCb = networkCallback;
+                pendingLostRunnable = () -> {
+                    try {
+                        synchronized (ColgramPlatformInterface.this) {
+                            pendingLostRunnable = null;
+                            if (networkCallback != expectedCb || !trackedNetworks.isEmpty()) return;
+                            publishPhysicalIpv6ToDohResolver(Boolean.FALSE);
+                            notifyPhysicalNetworkChanged(null, false);
+                            emitDefaultInterfaceIfChanged(listener, "", -1, false);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "pendingLostRunnable guarded: " + t.getClass().getSimpleName());
+                    }
+                };
+                mainHandler.postDelayed(pendingLostRunnable, LOST_DEBOUNCE_MS);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "publishPhysicalNetwork guarded: " + t.getClass().getSimpleName());
         }
     }
 

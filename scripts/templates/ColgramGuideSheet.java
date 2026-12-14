@@ -184,22 +184,13 @@ public final class ColgramGuideSheet {
                     "впн vpn обход dpi варп warp vless hysteria прокси звонки youtube браузер сеть",
                     Arrays.asList(
                             new StepSpec(
-                                    ColgramGuideStageView.SCENE_VPN_LOCAL,
-                                    "Встроенный обход работает сразу",
-                                    "Локальный обход блокировок включён по умолчанию только для Telegram — чаты, фото и видео открываются быстро без сторонних VPN и без потери скорости.",
-                                    "Если вы включили свой сторонний VPN, Colgram сам пропустит трафик напрямую без конфликтов.",
-                                    "guide_vpn_local", 0, "Локальный слой",
-                                    "Проверьте, что локальный обход активен",
-                                    "Встроенный обход уже защищает Telegram — работает сам, быстро и без лишних настроек!"
-                            ),
-                            new StepSpec(
-                                    ColgramGuideStageView.SCENE_VPN_SYSTEM,
-                                    "Обход для YouTube, браузера и всех приложений",
-                                    "Включите «Обход для всех приложений», чтобы поднять системный туннель Android — тогда свободно откроются не только чаты, но и YouTube с браузером.",
-                                    "Выключается в 1 касание — когда нужен доступ только к Telegram, можно оставить обычный режим.",
-                                    "guide_vpn_system", 0, "Обход для всех приложений",
-                                    "Переключите тумблер для обхода во всех приложениях",
-                                    "Нужен YouTube или браузер без блокировок? Включите этот тумблер — всё пойдёт через щит!"
+                                    ColgramGuideStageView.SCENE_VPN_ROUTING,
+                                    "Звонки без обрывов и живой статус",
+                                    "Настройте отдельный маршрут для голосовых и видеозвонков и проверяйте задержку соединения в верхней карточке телеметрии.",
+                                    "Зелёный пульсирующий значок означает стабильное быстрое подключение.",
+                                    "guide_vpn_calls", 0, "Звонки",
+                                    "Проверьте маршрут для звонков или нажмите «Далее»",
+                                    "Звонки можно пустить по отдельному быстрому маршруту — голос не будет пропадать!"
                             ),
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_VPN_SUBS,
@@ -211,6 +202,24 @@ public final class ColgramGuideSheet {
                                     "На жёсткой мобильной сети включите WARP — один тап и соединение сразу оживает!"
                             ),
                             new StepSpec(
+                                    ColgramGuideStageView.SCENE_VPN_SYSTEM,
+                                    "Обход для YouTube, браузера и всех приложений",
+                                    "Включите «Обход для всех приложений», чтобы поднять системный туннель Android — тогда свободно откроются не только чаты, но и YouTube с браузером.",
+                                    "Выключается в 1 касание — когда нужен доступ только к Telegram, можно оставить обычный режим.",
+                                    "guide_vpn_system", 0, "Обход для всех приложений",
+                                    "Переключите тумблер для обхода во всех приложениях",
+                                    "Нужен YouTube или браузер без блокировок? Включите этот тумблер — всё пойдёт через щит!"
+                            ),
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_VPN_LOCAL,
+                                    "Встроенный обход работает сразу",
+                                    "Локальный обход блокировок включён по умолчанию только для Telegram — чаты, фото и видео открываются быстро без сторонних VPN и без потери скорости.",
+                                    "Если вы включили свой сторонний VPN, Colgram сам пропустит трафик напрямую без конфликтов.",
+                                    "guide_vpn_local", 0, "Локальный слой",
+                                    "Проверьте, что локальный обход активен",
+                                    "Встроенный обход уже защищает Telegram — работает сам, быстро и без лишних настроек!"
+                            ),
+                            new StepSpec(
                                     ColgramGuideStageView.SCENE_VPN_SUBS,
                                     "Свои VPN-подписки (VLESS / Hysteria)",
                                     "Вставьте ссылку на свою подписку или ключ, чтобы выбирать конкретную страну и переключаться между серверами прямо внутри Colgram.",
@@ -218,15 +227,6 @@ public final class ColgramGuideSheet {
                                     "guide_vpn_sub_import", 0, "Импорт VPN-подписки",
                                     "Нажмите, чтобы вставить ссылку подписки или ключ",
                                     "Есть своя подписка VLESS или Hysteria? Вставьте ссылку сюда и выбирайте любую страну!"
-                            ),
-                            new StepSpec(
-                                    ColgramGuideStageView.SCENE_VPN_ROUTING,
-                                    "Звонки без обрывов и живой статус",
-                                    "Настройте отдельный маршрут для голосовых и видеозвонков и проверяйте задержку соединения в верхней карточке телеметрии.",
-                                    "Зелёный пульсирующий значок означает стабильное быстрое подключение.",
-                                    "guide_vpn_calls", 0, "Звонки",
-                                    "Проверьте маршрут для звонков или нажмите «Готово»",
-                                    "Звонки можно пустить по отдельному быстрому маршруту — голос не будет пропадать!"
                             )
                     )
             ),
@@ -367,13 +367,13 @@ public final class ColgramGuideSheet {
                                     "Включите этот тумблер — и замки на Premium-стикерах исчезнут во всех чатах!"
                             ),
                             new StepSpec(
-                                    ColgramGuideStageView.SCENE_PREMIUM_TRANSLATE,
-                                    "Перевод всего чата и расшифровка голосовых",
-                                    "Кнопка «Перевести чат» появляется вверху каждого иностранного канала и диалога, а встроенная расшифровка превращает голосовые и кружки в удобный текст.",
-                                    "Работает даже когда бесплатные попытки Telegram закончились.",
-                                    "guide_premium_translate", 0, "перевод",
-                                    "Включите мгновенный перевод и расшифровку голосовых",
-                                    "Иностранные каналы переводятся целиком, а голосовые читаются текстом в 1 тап!"
+                                    ColgramGuideStageView.SCENE_PREMIUM_ADBLOCK_SPEED,
+                                    "Ускорение скачивания файлов и 0 рекламы",
+                                    "Включите ускорение, чтобы видео и документы качались в максимум потоков, а назойливые баннеры покупки подписки и реклама в каналах исчезли полностью.",
+                                    "Экономит время на тяжёлых видео и очищает интерфейс от промо-строк.",
+                                    "guide_premium_speed", 0, "Ускорение скачивания",
+                                    "Включите ускорение загрузки файлов",
+                                    "Файлы и видео полетят быстрее, а промо-баннеры и реклама перестанут мешать!"
                             ),
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_PREMIUM_OVERVIEW,
@@ -385,13 +385,13 @@ public final class ColgramGuideSheet {
                                     "Пометьте заметки тегами в Избранном — больше не придётся бесконечно листать вверх!"
                             ),
                             new StepSpec(
-                                    ColgramGuideStageView.SCENE_PREMIUM_ADBLOCK_SPEED,
-                                    "Ускорение скачивания файлов и 0 рекламы",
-                                    "Включите ускорение, чтобы видео и документы качались в максимум потоков, а назойливые баннеры покупки подписки и реклама в каналах исчезли полностью.",
-                                    "Экономит время на тяжёлых видео и очищает интерфейс от промо-строк.",
-                                    "guide_premium_speed", 0, "Ускорение скачивания",
-                                    "Включите ускорение загрузки файлов",
-                                    "Файлы и видео полетят быстрее, а промо-баннеры и реклама перестанут мешать!"
+                                    ColgramGuideStageView.SCENE_PREMIUM_TRANSLATE,
+                                    "Перевод всего чата и расшифровка голосовых",
+                                    "Кнопка «Перевести чат» появляется вверху каждого иностранного канала и диалога, а встроенная расшифровка превращает голосовые и кружки в удобный текст.",
+                                    "Работает даже когда бесплатные попытки Telegram закончились.",
+                                    "guide_premium_translate", 0, "перевод",
+                                    "Включите мгновенный перевод и расшифровку голосовых",
+                                    "Иностранные каналы переводятся целиком, а голосовые читаются текстом в 1 тап!"
                             )
                     )
             ),
@@ -621,13 +621,13 @@ public final class ColgramGuideSheet {
                                     "Основная — максимально лёгкая, а Koliti AI включает помощника; нужный APK выбирается сам!"
                             ),
                             new StepSpec(
-                                    ColgramGuideStageView.SCENE_UPDATES_VERSIONS,
-                                    "Выберите свежий релиз из списка",
-                                    "Нажмите на любую опубликованную сборку Colgram — приложение само скачает файл, проверит контрольную сумму SHA-256 и откроет установщик Android.",
-                                    "Проверка SHA-256 гарантирует, что файл скачался целиком и без подмены.",
-                                    "guide_updates_list", 0, "Сборки Colgram",
-                                    "Нажмите на нужную версию в списке релизов",
-                                    "Выберите свежую сборку — я проверю SHA-256 и обновлю поверх без потери чатов!"
+                                    ColgramGuideStageView.SCENE_UPDATES_AUTO,
+                                    "Автопроверка обновлений",
+                                    "Включите «Автопроверка обновлений» — Colgram сам сообщит, когда выйдет новая версия, а кнопка ↻ вверху обновит список релизов прямо сейчас.",
+                                    "При желании ниже можно указать свой репозиторий сборок.",
+                                    "guide_updates_auto", 0, "Автопроверка обновлений",
+                                    "Включите автопроверку или нажмите ↻ в шапке",
+                                    "Включите автопроверку — вы всегда будете на самой свежей и быстрой версии Colgram!"
                             ),
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_UPDATES_PARALLEL,
@@ -639,13 +639,13 @@ public final class ColgramGuideSheet {
                                     "4 параллельных потока качают обновления в разы быстрее и докачивают после обрыва!"
                             ),
                             new StepSpec(
-                                    ColgramGuideStageView.SCENE_UPDATES_AUTO,
-                                    "Автопроверка обновлений",
-                                    "Включите «Автопроверка обновлений» — Colgram сам сообщит, когда выйдет новая версия, а кнопка ↻ вверху обновит список релизов прямо сейчас.",
-                                    "При желании ниже можно указать свой репозиторий сборок.",
-                                    "guide_updates_auto", 0, "Автопроверка обновлений",
-                                    "Включите автопроверку или нажмите ↻ в шапке",
-                                    "Включите автопроверку — вы всегда будете на самой свежей и быстрой версии Colgram!"
+                                    ColgramGuideStageView.SCENE_UPDATES_VERSIONS,
+                                    "Выберите свежий релиз из списка",
+                                    "Нажмите на любую опубликованную сборку Colgram — приложение само скачает файл, проверит контрольную сумму SHA-256 и откроет установщик Android.",
+                                    "Проверка SHA-256 гарантирует, что файл скачался целиком и без подмены.",
+                                    "guide_updates_list", 0, "Сборки Colgram",
+                                    "Нажмите на нужную версию в списке релизов",
+                                    "Выберите свежую сборку — я проверю SHA-256 и обновлю поверх без потери чатов!"
                             )
                     )
             ),
@@ -660,6 +660,15 @@ public final class ColgramGuideSheet {
                     CAT_TOOLS,
                     "батарея кэш память хранилище бесконечное файлы облако бэкап резервная копия перенос фон",
                     Arrays.asList(
+                            new StepSpec(
+                                    ColgramGuideStageView.SCENE_TRAFFIC_SAVER,
+                                    "Файлы Colgram в одном месте",
+                                    "Откройте «Файлы Colgram», чтобы быстро найти все скачанные документы, фото, видео и голосовые, отсортировать тяжёлые файлы и очистить лишнее.",
+                                    "Удобно чистить самые крупные видео одним списком.",
+                                    "guide_files_hub", 0, "Файлы",
+                                    "Откройте центр управления скачанными файлами",
+                                    "Все скачанные видео, фото и документы собраны здесь — лишнее чистится за пару секунд!"
+                            ),
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_INFINITE_STORAGE,
                                     "Бесконечное хранилище и лимит кэша",
@@ -677,15 +686,6 @@ public final class ColgramGuideSheet {
                                     "guide_battery_bg", 0, "фоновой",
                                     "Проверьте параметры фоновой работы и батареи",
                                     "Настройте фоновый режим один раз — уведомления приходят мгновенно, а батарея не тает!"
-                            ),
-                            new StepSpec(
-                                    ColgramGuideStageView.SCENE_TRAFFIC_SAVER,
-                                    "Файлы Colgram в одном месте",
-                                    "Откройте «Файлы Colgram», чтобы быстро найти все скачанные документы, фото, видео и голосовые, отсортировать тяжёлые файлы и очистить лишнее.",
-                                    "Удобно чистить самые крупные видео одним списком.",
-                                    "guide_files_hub", 0, "Файлы",
-                                    "Откройте центр управления скачанными файлами",
-                                    "Все скачанные видео, фото и документы собраны здесь — лишнее чистится за пару секунд!"
                             ),
                             new StepSpec(
                                     ColgramGuideStageView.SCENE_SETTINGS_BACKUP,
@@ -817,20 +817,44 @@ public final class ColgramGuideSheet {
     }
 
     public static List<ColgramSpotlightOverlay.Step> buildSpotlightSteps(String guideId) {
+        return buildSpotlightSteps(guideId, null);
+    }
+
+    public static List<ColgramSpotlightOverlay.Step> buildSpotlightSteps(String guideId, BaseFragment fragment) {
         GuideSpec spec = findGuide(guideId);
+        String cls = fragment != null ? fragment.getClass().getSimpleName() : "";
+        boolean onFakeChatList = "ColgramFakeChatListActivity".equals(cls);
+        boolean onFakeChatScreen = "ColgramFakeChatActivity".equals(cls);
         List<ColgramSpotlightOverlay.Step> out = new ArrayList<>(spec.steps.size());
         for (int i = 0; i < spec.steps.size(); i++) {
             StepSpec s = spec.steps.get(i);
+            String tag = s.spotlightTag;
+            String textHint = s.spotlightTextHint;
+            String cardHint = s.spotlightCardHint;
+            String speech = s.kolitiSpeech;
+            if (GUIDE_FAKECHAT.equals(spec.id)) {
+                if (onFakeChatList && "guide_fakechat_send".equals(tag)) {
+                    tag = "guide_fakechat_list";
+                    textHint = "Фейк-чат";
+                    cardHint = "Откройте любой чат — внутри зажмите «Отправить» для смены стороны";
+                    speech = "Откройте любой чат из списка: внутри зажмите «Отправить», чтобы писать от себя или от собеседника!";
+                } else if (onFakeChatScreen && "guide_fakechat_create".equals(tag)) {
+                    tag = "guide_fakechat_list";
+                    textHint = "Фейк-чат";
+                    cardHint = "Вы уже внутри фейк-чата — новые диалоги создаются кнопкой «+» на экране списка";
+                    speech = "Вы уже внутри фейк-чата — а новые диалоги создаются кнопкой «+» на экране списка!";
+                }
+            }
             out.add(new ColgramSpotlightOverlay.Step(
-                    s.spotlightTag,
+                    tag,
                     s.spotlightActionBarId,
                     -1,
-                    s.spotlightTextHint,
+                    textHint,
                     s.title,
                     s.body,
-                    s.spotlightCardHint,
+                    cardHint,
                     true,
-                    s.kolitiSpeech,
+                    speech,
                     s.tip,
                     spec.accentColor
             ));
@@ -1006,6 +1030,15 @@ public final class ColgramGuideSheet {
         ImageView closeBtn = ColgramMenuChrome.makeSheetCloseButton(act, pal, sheet::dismiss);
         headerRow.addView(closeBtn, LayoutHelper.createLinear(32, 32));
 
+        // Scrollable middle body (stage + controls + infoCard) so compact/scaled screens never clip CTAs
+        ScrollView playerScroll = new ScrollView(act);
+        playerScroll.setVerticalScrollBarEnabled(false);
+        playerScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        LinearLayout playerBody = new LinearLayout(act);
+        playerBody.setOrientation(LinearLayout.VERTICAL);
+        playerScroll.addView(playerBody, LayoutHelper.createScroll(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+        root.addView(playerScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f, 0, 0, 0, 10));
+
         // Animated 60fps Canvas Stage container (224dp, zero collision between phone, Koliti, and speech bar)
         FrameLayout stageWrap = new FrameLayout(act);
         stageWrap.setPadding(dp(2), dp(2), dp(2), dp(2));
@@ -1014,13 +1047,13 @@ public final class ColgramGuideSheet {
                 ColgramUiKit.withAlpha(pal.textPrimary, pal.dark ? 0x14 : 0x0C), 0.75f));
         final ColgramGuideStageView stageView = new ColgramGuideStageView(act, rp);
         stageWrap.addView(stageView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 224));
-        root.addView(stageWrap, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        playerBody.addView(stageWrap, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         // Step indicator pills + Prev / Play-Pause / Next control row
         LinearLayout controlsRow = new LinearLayout(act);
         controlsRow.setOrientation(LinearLayout.HORIZONTAL);
         controlsRow.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(controlsRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+        playerBody.addView(controlsRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         final TextView prevBtn = makeCompactControlBtn(act, pal, "Назад", pal.chipSurface, pal.textPrimary, 0);
         controlsRow.addView(prevBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 4, 0));
@@ -1107,7 +1140,7 @@ public final class ColgramGuideSheet {
                 0f
         ));
         infoCard.addView(stepTipView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-        root.addView(infoCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
+        playerBody.addView(infoCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 4));
 
         // Calm reading auto-advance timer (6s) + automatic pause when user navigates manually
         final Runnable[] autoTickRef = new Runnable[1];
@@ -1300,7 +1333,7 @@ public final class ColgramGuideSheet {
         final int[] selectedCategory = {CAT_ALL};
         final String[] searchQuery = {""};
 
-        final BottomSheet sheet = new BottomSheet(act, false, rp) {
+        final BottomSheet sheet = new BottomSheet(act, true, rp) {
             @Override
             protected boolean canDismissWithSwipe() {
                 return allowHandleDismiss[0];
@@ -1355,7 +1388,8 @@ public final class ColgramGuideSheet {
         hubTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f);
         hubTitle.setTypeface(AndroidUtilities.bold());
         hubTitle.setSingleLine(true);
-        titleLine.addView(hubTitle, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 8, 0));
+        hubTitle.setEllipsize(TextUtils.TruncateAt.END);
+        titleLine.addView(hubTitle, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
 
         int hubReadableAccent = ColgramMenuChrome.resolveReadableAccent(pal.accentPrimary, pal.cardSurface, 4.5);
         TextView progressPill = ColgramUiKit.makePillChip(
@@ -1375,7 +1409,13 @@ public final class ColgramGuideSheet {
         hubSubtitle.setMaxLines(2);
         welcomeTexts.addView(hubSubtitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
-        ImageView headerCloseBtn = ColgramMenuChrome.makeSheetCloseButton(act, pal, sheet::dismiss);
+        final EditTextBoldCursor[] searchInputRef = new EditTextBoldCursor[1];
+        ImageView headerCloseBtn = ColgramMenuChrome.makeSheetCloseButton(act, pal, () -> {
+            if (searchInputRef[0] != null) {
+                AndroidUtilities.hideKeyboard(searchInputRef[0]);
+            }
+            sheet.dismiss();
+        });
         welcomeRow.addView(headerCloseBtn, LayoutHelper.createLinear(32, 32, Gravity.TOP));
 
         // Instant Search Bar (EditTextBoldCursor + search icon + clear button)
@@ -1395,6 +1435,7 @@ public final class ColgramGuideSheet {
         searchBar.addView(searchIv, LayoutHelper.createLinear(18, 18, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
 
         final EditTextBoldCursor searchInput = new EditTextBoldCursor(act);
+        searchInputRef[0] = searchInput;
         searchInput.setBackground(null);
         searchInput.setSingleLine(true);
         searchInput.setMaxLines(1);
@@ -1675,16 +1716,20 @@ public final class ColgramGuideSheet {
         updateCategoryChipsStyle.run();
         rebuildGuideList.run();
 
-        root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 12));
+        root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f, 0, 0, 0, 12));
 
         TextView closeBtn = ColgramUiKit.makeCtaButton(
                 act, pal, "Закрыть",
                 pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
-        closeBtn.setOnClickListener(v -> sheet.dismiss());
+        closeBtn.setOnClickListener(v -> {
+            AndroidUtilities.hideKeyboard(searchInput);
+            sheet.dismiss();
+        });
         root.addView(closeBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         final Runnable cleanup = () -> {
             if (!cleaned.compareAndSet(false, true)) return;
+            AndroidUtilities.hideKeyboard(searchInput);
             if (ColgramBuildFlags.KOLITI_ENABLED && modalSuppressed.compareAndSet(true, false)) {
                 ColgramGlobalOrbController.popModalSuppression();
             }

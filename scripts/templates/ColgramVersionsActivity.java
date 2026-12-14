@@ -212,11 +212,7 @@ public class ColgramVersionsActivity extends BaseFragment {
 
         listAdapter = new ListAdapter(context);
         listView.setAdapter(listAdapter);
-        listView.post(() -> {
-            if (listView != null && listView.isAttachedToWindow()) {
-                ColgramMenuChrome.Motion.playSectionIconPop(listView);
-            }
-        });
+        // One-shot ColgramMenuChrome.Motion.playSectionIconPop(listView) is already scheduled by setupTelegramSectionsList(listView).
 
         listView.setOnItemClickListener((view, position) -> {
             if (position < 0 || position >= rows.size()) return;
@@ -1088,6 +1084,9 @@ public class ColgramVersionsActivity extends BaseFragment {
                 ColgramUpdater::cancelActiveDownload,
                 retryRef[0]);
         retryRef[0].run();
+        if (!destroyed) {
+            rebuildRows();
+        }
     }
 
     private void reattachActiveDownloadSheet() {
@@ -1247,7 +1246,8 @@ public class ColgramVersionsActivity extends BaseFragment {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_list");
             } else if (row.type == 0 && row.title != null && row.title.startsWith("Сборки Colgram") && releases.isEmpty()) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_list");
-            } else if (row.actionId == ACTION_CHECK_NOW || row.actionId == ACTION_OPEN_ACTIVE_DOWNLOAD) {
+            } else if (row.actionId == ACTION_OPEN_ACTIVE_DOWNLOAD
+                    || (row.actionId == ACTION_CHECK_NOW && row.title != null && row.title.startsWith("Проверить"))) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_download");
             } else if (row.actionId == ACTION_TOGGLE_AUTO) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_updates_auto");

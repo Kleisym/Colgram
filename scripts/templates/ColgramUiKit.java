@@ -936,26 +936,32 @@ public final class ColgramUiKit {
         private final ColgramProgressBarView progressBar;
         private final TextView percentView;
         private final TextView cancelBtn;
+        private final TextView minimizeBtn;
         private final TextView retryBtn;
         private final ColgramAeroStyler.Palette pal;
+        private final String activeCancelLabel;
         private Runnable activeCancelAction;
         private Runnable activeRetryAction;
         private boolean inErrorState;
 
         ProgressSheetHandle(BottomSheet sheet, TextView statusView, TextView metaView,
                             ColgramProgressBarView progressBar, TextView percentView,
-                            TextView cancelBtn, TextView retryBtn,
-                            ColgramAeroStyler.Palette pal, Runnable onCancel, Runnable onRetry) {
+                            TextView cancelBtn, TextView minimizeBtn, TextView retryBtn,
+                            ColgramAeroStyler.Palette pal, Runnable onCancel, Runnable onRetry,
+                            String activeCancelLabel) {
             this.sheet = sheet;
             this.statusView = statusView;
             this.metaView = metaView;
             this.progressBar = progressBar;
             this.percentView = percentView;
             this.cancelBtn = cancelBtn;
+            this.minimizeBtn = minimizeBtn;
             this.retryBtn = retryBtn;
             this.pal = pal;
             this.activeCancelAction = onCancel;
             this.activeRetryAction = onRetry;
+            this.activeCancelLabel = TextUtils.isEmpty(activeCancelLabel)
+                    ? LocaleController.getString(R.string.Cancel) : activeCancelLabel;
         }
 
         public void setStatus(String text) {
@@ -968,7 +974,8 @@ public final class ColgramUiKit {
             UI_HANDLER.post(() -> {
                 inErrorState = false;
                 if (retryBtn != null) retryBtn.setVisibility(View.GONE);
-                if (cancelBtn != null) cancelBtn.setText(LocaleController.getString(R.string.Cancel));
+                if (minimizeBtn != null) minimizeBtn.setVisibility(View.VISIBLE);
+                if (cancelBtn != null) cancelBtn.setText(activeCancelLabel);
                 int clamped = Math.max(0, Math.min(100, percent));
                 if (progressBar != null) {
                     if (percent >= 0) {
@@ -999,7 +1006,8 @@ public final class ColgramUiKit {
             UI_HANDLER.post(() -> {
                 inErrorState = false;
                 if (retryBtn != null) retryBtn.setVisibility(View.GONE);
-                if (cancelBtn != null) cancelBtn.setText(LocaleController.getString(R.string.Cancel));
+                if (minimizeBtn != null) minimizeBtn.setVisibility(View.VISIBLE);
+                if (cancelBtn != null) cancelBtn.setText(activeCancelLabel);
                 if (pal != null && statusView != null) {
                     statusView.setTextColor(pal.textPrimary);
                 }
@@ -1030,7 +1038,8 @@ public final class ColgramUiKit {
             UI_HANDLER.post(() -> {
                 inErrorState = false;
                 if (retryBtn != null) retryBtn.setVisibility(View.GONE);
-                if (cancelBtn != null) cancelBtn.setText(LocaleController.getString(R.string.Cancel));
+                if (minimizeBtn != null) minimizeBtn.setVisibility(View.VISIBLE);
+                if (cancelBtn != null) cancelBtn.setText(activeCancelLabel);
                 if (pal != null && statusView != null) {
                     statusView.setTextColor(pal.textPrimary);
                 }
@@ -1074,6 +1083,9 @@ public final class ColgramUiKit {
                 }
                 if (retryBtn != null && activeRetryAction != null) {
                     retryBtn.setVisibility(View.VISIBLE);
+                }
+                if (minimizeBtn != null) {
+                    minimizeBtn.setVisibility(View.GONE);
                 }
                 if (cancelBtn != null) {
                     cancelBtn.setText(LocaleController.getString(R.string.Close));
@@ -1192,6 +1204,8 @@ public final class ColgramUiKit {
         }
 
         TextView cancelBtn = null;
+        TextView minimizeBtn = null;
+        final String cancelLabel = "Отменить загрузку";
         if (onCancel != null) {
             final AtomicBoolean cancelledOnce = new AtomicBoolean(false);
             final Runnable fireCancelOnce = () -> {
@@ -1199,15 +1213,16 @@ public final class ColgramUiKit {
                     onCancel.run();
                 }
             };
+            // Outside tap & hardware Back dismiss (minimize) the sheet WITHOUT cancelling the background download.
             sheet.setCancelable(true);
-            sheet.setOnCancelListener(d -> {
-                ProgressSheetHandle h = handleRef[0];
-                if (h == null || !h.isInErrorState()) {
-                    fireCancelOnce.run();
-                }
-            });
-            cancelBtn = makeCtaButton(act, pal, LocaleController.getString(R.string.Cancel),
-                    pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
+            sheet.setCanceledOnTouchOutside(true);
+
+            minimizeBtn = makeCtaButton(act, pal, "Свернуть",
+                    pal.cardSurface, pal.accentPrimary, true, withAlpha(pal.accentPrimary, 0x45));
+            minimizeBtn.setOnClickListener(v -> sheet.dismiss());
+
+            cancelBtn = makeCtaButton(act, pal, cancelLabel,
+                    pal.cardSurface, pal.semanticCrimson, true, withAlpha(pal.semanticCrimson, 0x40));
             cancelBtn.setOnClickListener(v -> {
                 ProgressSheetHandle h = handleRef[0];
                 boolean wasError = h != null && h.isInErrorState();
@@ -1216,14 +1231,16 @@ public final class ColgramUiKit {
                     fireCancelOnce.run();
                 }
             });
-            root.addView(cancelBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            root.addView(buildAdaptiveActionButtons(act, minimizeBtn, cancelBtn, 1f, 1.35f),
+                    LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         } else {
             sheet.setCancelable(false);
             sheet.setCanceledOnTouchOutside(false);
         }
 
         ProgressSheetHandle handle = new ProgressSheetHandle(
-                sheet, statusView, metaView, hBar, pctView, cancelBtn, retryBtn, pal, onCancel, onRetry);
+                sheet, statusView, metaView, hBar, pctView, cancelBtn, minimizeBtn, retryBtn,
+                pal, onCancel, onRetry, cancelLabel);
         handleRef[0] = handle;
         presentBottomSheet(act, sheet);
         return handle;
@@ -1704,7 +1721,7 @@ public final class ColgramUiKit {
                     && getWindowVisibility() == VISIBLE
                     && !ApplicationLoader.mainInterfacePaused
                     && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext())
-                    && ValueAnimator.areAnimatorsEnabled();
+                    && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
             if (shouldRun && shimmerAnim == null) {
                 shimmerAnim = ValueAnimator.ofFloat(0f, 1f);
                 shimmerAnim.setDuration(1100L);
@@ -2082,6 +2099,7 @@ public final class ColgramUiKit {
             if (card.progressBar != null) {
                 card.progressBar.stopAnimations();
             }
+            card.cancelEnterSprings();
             float targetY = card.topOverlay ? -dp(24) : dp(24);
             card.animate().cancel();
             card.animate()
@@ -2104,6 +2122,7 @@ public final class ColgramUiKit {
 
         private void removeImmediate(HudCardView card) {
             if (card == null) return;
+            card.cancelEnterSprings();
             card.animate().setListener(null).cancel();
             ViewCompat.setOnApplyWindowInsetsListener(card, null);
             if (card.progressBar != null) {
@@ -2178,22 +2197,26 @@ public final class ColgramUiKit {
                     .setDuration(180L)
                     .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
                     .start();
+            card.cancelEnterSprings();
             androidx.dynamicanimation.animation.SpringAnimation ty =
                     new androidx.dynamicanimation.animation.SpringAnimation(
                             card, androidx.dynamicanimation.animation.DynamicAnimation.TRANSLATION_Y, 0f);
             ty.getSpring().setStiffness(420f).setDampingRatio(0.72f);
+            card.enterTy = ty;
             ty.start();
             androidx.dynamicanimation.animation.SpringAnimation sx =
                     new androidx.dynamicanimation.animation.SpringAnimation(
                             card, androidx.dynamicanimation.animation.DynamicAnimation.SCALE_X, 1f);
             sx.setMinimumVisibleChange(0.002f);
             sx.getSpring().setStiffness(420f).setDampingRatio(0.72f);
+            card.enterSx = sx;
             sx.start();
             androidx.dynamicanimation.animation.SpringAnimation sy =
                     new androidx.dynamicanimation.animation.SpringAnimation(
                             card, androidx.dynamicanimation.animation.DynamicAnimation.SCALE_Y, 1f);
             sy.setMinimumVisibleChange(0.002f);
             sy.getSpring().setStiffness(420f).setDampingRatio(0.72f);
+            card.enterSy = sy;
             sy.start();
         }
 
@@ -2248,9 +2271,27 @@ public final class ColgramUiKit {
             final ImageView closeBtn;
             final Runnable onClose;
             boolean isDismissing;
+            androidx.dynamicanimation.animation.SpringAnimation enterTy;
+            androidx.dynamicanimation.animation.SpringAnimation enterSx;
+            androidx.dynamicanimation.animation.SpringAnimation enterSy;
             private float downX;
             private float downY;
             private boolean swiping;
+
+            void cancelEnterSprings() {
+                if (enterTy != null) {
+                    enterTy.cancel();
+                    enterTy = null;
+                }
+                if (enterSx != null) {
+                    enterSx.cancel();
+                    enterSx = null;
+                }
+                if (enterSy != null) {
+                    enterSy.cancel();
+                    enterSy = null;
+                }
+            }
 
             HudCardView(Context ctx, boolean isProgress, Runnable onClose) {
                 super(ctx);
@@ -2531,6 +2572,7 @@ public final class ColgramUiKit {
 
             @Override
             protected void onDetachedFromWindow() {
+                cancelEnterSprings();
                 super.onDetachedFromWindow();
                 animate().setListener(null).cancel();
                 if (progressBar != null) {

@@ -106,7 +106,7 @@ public final class ColgramBottomBarController {
         this.resourceProvider = resourceProvider;
         this.indexMapper = indexMapper;
         this.onUiSyncCallback = onUiSyncCallback;
-        this.lastCallTabsVisible = activity.getUserConfig().showCallsTab;
+        this.lastCallTabsVisible = activity != null && activity.getUserConfig() != null && activity.getUserConfig().showCallsTab;
 
         registerListener();
         discoverAndProject(false, true);
@@ -156,7 +156,7 @@ public final class ColgramBottomBarController {
     }
 
     public void onDynamicTabsUpdated() {
-        this.lastCallTabsVisible = activity.getUserConfig().showCallsTab;
+        this.lastCallTabsVisible = activity != null && activity.getUserConfig() != null && activity.getUserConfig().showCallsTab;
         discoverAndProject(true, false);
         updateAdaptiveMaxWidth();
     }
@@ -892,6 +892,7 @@ public final class ColgramBottomBarController {
         private float downX;
         private float downY;
         private float lastX;
+        private int activePointerId = MotionEvent.INVALID_POINTER_ID;
         private boolean dragging;
 
         ColgramDockPager(Context context) {
@@ -1033,8 +1034,9 @@ public final class ColgramBottomBarController {
                     scroller.abortAnimation();
                     targetAnimatingPage = -1;
                 }
-                downX = lastX = ev.getX();
-                downY = ev.getY();
+                activePointerId = ev.getPointerId(0);
+                downX = lastX = ev.getX(0);
+                downY = ev.getY(0);
                 dragging = false;
                 if (velocityTracker == null) {
                     velocityTracker = VelocityTracker.obtain();
@@ -1045,27 +1047,52 @@ public final class ColgramBottomBarController {
                 return false;
             }
             if (action == MotionEvent.ACTION_MOVE) {
+                int pointerIdx = ev.findPointerIndex(activePointerId);
+                if (pointerIdx < 0) {
+                    return false;
+                }
                 if (velocityTracker != null) {
                     velocityTracker.addMovement(ev);
                 }
-                float dx = Math.abs(ev.getX() - downX);
-                float dy = Math.abs(ev.getY() - downY);
+                float curX = ev.getX(pointerIdx);
+                float curY = ev.getY(pointerIdx);
+                float dx = Math.abs(curX - downX);
+                float dy = Math.abs(curY - downY);
                 if (dx > touchSlop && dx > dy * 1.1f) {
                     dragging = true;
-                    lastX = ev.getX();
+                    lastX = curX;
                     if (getParent() != null) {
                         getParent().requestDisallowInterceptTouchEvent(true);
                     }
                     return true;
                 }
+            } else if (action == MotionEvent.ACTION_POINTER_UP) {
+                onSecondaryPointerUp(ev);
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 dragging = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
                 if (velocityTracker != null) {
                     velocityTracker.recycle();
                     velocityTracker = null;
                 }
             }
             return dragging;
+        }
+
+        private void onSecondaryPointerUp(MotionEvent ev) {
+            int pointerIndex = ev.getActionIndex();
+            int pointerId = ev.getPointerId(pointerIndex);
+            if (pointerId == activePointerId) {
+                int newPointerIndex = pointerIndex == 0 ? 1 : 0;
+                if (newPointerIndex < ev.getPointerCount()) {
+                    activePointerId = ev.getPointerId(newPointerIndex);
+                    lastX = ev.getX(newPointerIndex);
+                    downX = lastX;
+                    downY = ev.getY(newPointerIndex);
+                } else {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID;
+                }
+            }
         }
 
         @Override
@@ -1083,11 +1110,16 @@ public final class ColgramBottomBarController {
                     scroller.abortAnimation();
                     targetAnimatingPage = -1;
                 }
-                downX = lastX = ev.getX();
-                downY = ev.getY();
+                activePointerId = ev.getPointerId(0);
+                downX = lastX = ev.getX(0);
+                downY = ev.getY(0);
                 return true;
             } else if (action == MotionEvent.ACTION_MOVE) {
-                float curX = ev.getX();
+                int pointerIdx = ev.findPointerIndex(activePointerId);
+                if (pointerIdx < 0) {
+                    return true;
+                }
+                float curX = ev.getX(pointerIdx);
                 if (!dragging && Math.abs(curX - downX) > touchSlop) {
                     dragging = true;
                     if (getParent() != null) {
@@ -1105,11 +1137,15 @@ public final class ColgramBottomBarController {
                 }
                 lastX = curX;
                 return true;
+            } else if (action == MotionEvent.ACTION_POINTER_UP) {
+                onSecondaryPointerUp(ev);
+                return true;
             } else if (action == MotionEvent.ACTION_CANCEL) {
                 if (dragging) {
                     setCurrentPage(currentPage, true);
                 }
                 dragging = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
                 if (velocityTracker != null) {
                     velocityTracker.recycle();
                     velocityTracker = null;
@@ -1118,7 +1154,9 @@ public final class ColgramBottomBarController {
             } else if (action == MotionEvent.ACTION_UP) {
                 if (dragging && pageWidth > 0) {
                     velocityTracker.computeCurrentVelocity(1000, maxFlingVel);
-                    float vx = velocityTracker.getXVelocity();
+                    float vx = activePointerId != MotionEvent.INVALID_POINTER_ID
+                            ? velocityTracker.getXVelocity(activePointerId)
+                            : velocityTracker.getXVelocity();
                     int maxPage = Math.max(0, getChildCount() - 1);
                     int target;
                     if (vx < -minFlingVel) {
@@ -1131,6 +1169,7 @@ public final class ColgramBottomBarController {
                     setCurrentPage(target, true);
                 }
                 dragging = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
                 if (velocityTracker != null) {
                     velocityTracker.recycle();
                     velocityTracker = null;
@@ -1144,6 +1183,7 @@ public final class ColgramBottomBarController {
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
             dragging = false;
+            activePointerId = MotionEvent.INVALID_POINTER_ID;
             if (velocityTracker != null) {
                 velocityTracker.recycle();
                 velocityTracker = null;

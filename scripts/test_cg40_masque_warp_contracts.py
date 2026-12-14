@@ -145,9 +145,10 @@ class Cg40MasqueWarpContractsTest(unittest.TestCase):
             "txWorkers",
             "rxWorkers",
             "interactiveCarrier",
-            "bulkCarrier",
+            "mainDcQueue",
+            "TX_PRIO_MAIN_DC",
+            "peerWindowStalledSinceMs",
             "static boolean isInteractiveDestination(byte[] dstIpv4, int dstPort)",
-            "scheduleBulkCarrierWarmup(",
             "private int capsuleReadOff = 0;",
             "private int capsuleWriteOff = 0;",
             "private final ConcurrentLinkedQueue<TxItem> h2CtrlQueue",
@@ -157,7 +158,11 @@ class Cg40MasqueWarpContractsTest(unittest.TestCase):
             "inFastRecovery",
             "pendingAckSegs",
         ):
-            self.assertIn(sym, mt, f"Missing CG40 LocalMasqueH2Bridge symbol: {sym}")
+            self.assertIn(sym, mt, f"Missing CG40/CG41 LocalMasqueH2Bridge symbol: {sym}")
+
+        # CG41 P0-2B: Must NOT open two simultaneous cf-connect-ip carriers for one 172.16.0.2 identity
+        self.assertNotIn("private volatile H2Carrier bulkCarrier", mt)
+        self.assertNotIn("scheduleBulkCarrierWarmup(", mt)
 
         # Zero-copy capsuleBuf must NOT do O(N^2) Arrays.copyOfRange(buf, total, buf.length)
         drain_idx = mt.index("private void drainCapsules()")

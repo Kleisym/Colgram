@@ -65,6 +65,7 @@ public final class ColgramWarpTunnel {
     private static Object backend;
     private static Object tunnel;
     private static Object activeProfile;
+    private static volatile Context lastWireguardContext;
     /** Whether libwg-go.so has been executed, so it may safely be loaded after libbox.so. */
     private static boolean wireguardGoReady = false;
     /** Whether a session was ever started through the WireGuard backend, so teardown need not load it. */
@@ -385,11 +386,16 @@ public final class ColgramWarpTunnel {
             // A relay has one fixed port, so rotating Cloudflare's ports through it would only
             // produce profiles that cannot connect. The relay path is left alone.
             boolean viaRelay = ColgramWarp.hasUsableRelay();
+            // CG41: Advance KEY_ENDPOINT_INDEX exactly ONCE per rotation step, then read the aligned
+            // (address, port) pair without double-incrementing.
+            if (!viaRelay) {
+                ColgramWarp.advanceEndpointIndex();
+            }
             return ColgramWarpProfileBuilder.build(priv, parts[0].trim(),
                     parts.length > 1 ? parts[1].trim() : null,
                     ColgramWarp.reservedHex(),
-                    viaRelay ? ColgramWarp.relayAddress() : ColgramWarp.nextEndpointAddress(),
-                    viaRelay ? ColgramWarp.relayPort() : ColgramWarp.nextEndpointPort(), null,
+                    viaRelay ? ColgramWarp.relayAddress() : ColgramWarp.currentEndpointAddress(),
+                    viaRelay ? ColgramWarp.relayPort() : ColgramWarp.currentEndpointPort(), null,
                     viaRelay ? ColgramWarp.relayPublicKey() : null,
                     viaRelay ? ColgramWarp.relayPresharedKey() : null);
         } catch (Throwable t) {
@@ -481,7 +487,7 @@ public final class ColgramWarpTunnel {
         }
         int port = ColgramWarp.hasUsableRelay()
                 ? ColgramWarp.relayPort()
-                : ColgramWarp.nextEndpointPort();
+                : ColgramWarp.currentEndpointPort();
         String peerKey = ColgramWarp.hasUsableRelay()
                 ? ColgramWarp.relayPublicKey()
                 : ColgramWarp.WARP_PEER_PUBLIC_KEY;
@@ -823,9 +829,11 @@ public final class ColgramWarpTunnel {
         return rxDelta == 0L && txDelta >= MIN_HANDSHAKE_TX_BYTES;
     }
 
-    private static long[] readWireguardCounters() {
+    private static long[] readWireguardCounters(Context ctx) {
         try {
-            Object goBackend = backend(ColgramPythonEngine.appContext());
+            Context targetCtx = ctx != null ? ctx
+                    : (lastWireguardContext != null ? lastWireguardContext : ColgramPythonEngine.appContext());
+            Object goBackend = backend(targetCtx);
             Object stats = goBackend.getClass()
                     .getMethod("getStatistics", Class.forName("com.wireguard.android.backend.Tunnel"))
                     .invoke(goBackend, ensureTunnel());
@@ -845,8 +853,8 @@ public final class ColgramWarpTunnel {
         }
     }
 
-    private static boolean sessionCarryingTraffic() {
-        long[] counters = readWireguardCounters();
+    private static boolean sessionCarryingTraffic(Context ctx) {
+        long[] counters = readWireguardCounters(ctx);
         if (counters == null) return false;
         long rx = counters[0];
         long tx = counters[1];
@@ -981,7 +989,7 @@ public final class ColgramWarpTunnel {
                     // The Go backend can be asked directly: getStatistics reports bytes received
                     // by the live session, which is a fact about the tunnel rather than a guess from
                     // outside it, and a moving counter is a session that is carrying something.
-                    if (sessionCarryingTraffic()) {
+                    if (sessionCarryingTraffic(ctx)) {
                         connected = true;
                         Log.i(TAG, "the WARP session is carrying traffic; keeping it");
                         ColgramProxyManager.onOverlayTransportChanged(ctx, ColgramRouteEpoch.snapshot());
@@ -1000,7 +1008,7 @@ public final class ColgramWarpTunnel {
                             } catch (Throwable ignored) {}
                             long prevRx = lastSessionRx;
                             long prevTx = lastSessionTx;
-                            long[] cur = readWireguardCounters();
+                            long[] cur = readWireguardCounters(ctx);
                             if (cur == null) {
                                 blackoutStrikes++;
                             } else {
@@ -1128,6 +1136,10 @@ public final class ColgramWarpTunnel {
      *         than assuming that no exception means it came up
      */
     private static String startWireguardSession(Context ctx) throws Exception {
+        if (ctx != null) {
+            Context app = ctx.getApplicationContext();
+            lastWireguardContext = app != null ? app : ctx;
+        }
         // Recorded before the call, not after: a session that came up and then lost its connection
         // still has to be stopped, and a flag written on success would leave that one running.
         wireguardSessionStarted = true;
@@ -1157,8 +1169,14 @@ public final class ColgramWarpTunnel {
 
     /** Take the session down, so a test leaves nothing running behind it. */
     public static void stopSessionForTest() {
+        stopSessionForTest(lastWireguardContext != null ? lastWireguardContext : ColgramPythonEngine.appContext());
+    }
+
+    public static void stopSessionForTest(Context ctx) {
         try {
-            Object goBackend = backend(ColgramPythonEngine.appContext());
+            Context targetCtx = ctx != null ? ctx
+                    : (lastWireguardContext != null ? lastWireguardContext : ColgramPythonEngine.appContext());
+            Object goBackend = backend(targetCtx);
             Class<?> stateClass = Class.forName("com.wireguard.android.backend.Tunnel$State");
             goBackend.getClass()
                     .getMethod("setState", Class.forName("com.wireguard.android.backend.Tunnel"),

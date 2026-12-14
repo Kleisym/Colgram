@@ -4,11 +4,20 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.graphics.Outline;
+import android.graphics.PorterDuff;
+import android.os.Build;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -341,7 +350,7 @@ public class ColgramPremiumActivity extends BaseFragment {
             presentFragment(new ColgramFilesActivity());
         } else if (position == ghostHubRow) {
             if (!canNavigateNow()) return;
-            presentFragment(new ColgramSettingsActivity());
+            presentFragment(ColgramSettingsActivity.forCategory(ColgramSettingsActivity.CATEGORY_PRIVACY));
         } else if (position == antiSpamHubRow) {
             if (!canNavigateNow()) return;
             presentFragment(new ColgramAntiSpamActivity());
@@ -408,26 +417,116 @@ public class ColgramPremiumActivity extends BaseFragment {
 
     private void showLauncherIconPicker() {
         Activity act = getParentActivity();
-        if (act == null) return;
-        LauncherIconController.LauncherIcon[] icons = LauncherIconController.LauncherIcon.values();
-        List<ColgramUiKit.ChoiceItem> items = new ArrayList<>();
-        for (LauncherIconController.LauncherIcon icon : icons) {
-            boolean active = LauncherIconController.isEnabled(icon);
-            items.add(new ColgramUiKit.ChoiceItem(
-                    LocaleController.getString(icon.title),
-                    icon.premium ? "Разблокировано в Colgram Premium+" : "Стандартная иконка",
-                    icon.foreground, ColgramMenuChrome.COLOR_INDIGO, active, false,
-                    icon.premium ? "PLUS" : null));
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        final LauncherIconController.LauncherIcon[] icons = LauncherIconController.LauncherIcon.values();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(resourceProvider);
+        final int selectorColor = Theme.getColor(Theme.key_listSelector, resourceProvider);
+        int dividerColor = Theme.getColor(Theme.key_divider, resourceProvider);
+        if (dividerColor == 0) dividerColor = pal.borderSubtle;
+
+        LinearLayout listWrap = new LinearLayout(act);
+        listWrap.setOrientation(LinearLayout.VERTICAL);
+        listWrap.setBackground(ColgramUiKit.makeRoundedBg(pal.chipSurface, ColgramUiKit.CARD_RADIUS_DP, 0, 0f));
+        if (Build.VERSION.SDK_INT >= 21) {
+            listWrap.setOutlineProvider(new ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), AndroidUtilities.dp(ColgramUiKit.CARD_RADIUS_DP));
+                }
+            });
+            listWrap.setClipToOutline(true);
         }
-        ColgramUiKit.showChoiceSheet(act, resourceProvider, R.drawable.msg_theme,
-                "Иконка приложения", "Все встроенные иконки открыты без подписки", items, idx -> {
-                    if (idx >= 0 && idx < icons.length) {
-                        LauncherIconController.setIcon(icons[idx]);
-                        updateRows();
-                        ColgramUiKit.showNotice(this, R.drawable.msg_theme,
-                                "Иконка изменена: " + LocaleController.getString(icons[idx].title), false);
+
+        final org.telegram.ui.ActionBar.BottomSheet[] sheetRef = new org.telegram.ui.ActionBar.BottomSheet[1];
+        for (int i = 0; i < icons.length; i++) {
+            final LauncherIconController.LauncherIcon icon = icons[i];
+            final boolean active = LauncherIconController.isEnabled(icon);
+
+            LinearLayout row = new LinearLayout(act);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(AndroidUtilities.dp(14), AndroidUtilities.dp(11), AndroidUtilities.dp(14), AndroidUtilities.dp(11));
+            row.setBackground(Theme.createSelectorDrawable(selectorColor, Theme.RIPPLE_MASK_ALL));
+
+            // Render real layered adaptive icon (icon.background + icon.foreground, clipped rounded square, zero SRC_IN tint)
+            FrameLayout iconPreview = new FrameLayout(act);
+            if (Build.VERSION.SDK_INT >= 21) {
+                iconPreview.setOutlineProvider(new ViewOutlineProvider() {
+                    @Override
+                    public void getOutline(View view, Outline outline) {
+                        outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), AndroidUtilities.dp(10));
                     }
                 });
+                iconPreview.setClipToOutline(true);
+            }
+            ImageView bgIv = new ImageView(act);
+            bgIv.setImageResource(icon.background);
+            bgIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            bgIv.setColorFilter(null);
+            iconPreview.addView(bgIv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+
+            ImageView fgIv = new ImageView(act);
+            fgIv.setImageResource(icon.foreground);
+            fgIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            fgIv.setColorFilter(null);
+            iconPreview.addView(fgIv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+            row.addView(iconPreview, LayoutHelper.createLinear(38, 38, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
+
+            LinearLayout texts = new LinearLayout(act);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            row.addView(texts, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+
+            TextView tvTitle = new TextView(act);
+            tvTitle.setText(LocaleController.getString(icon.title));
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f);
+            tvTitle.setTypeface(active ? AndroidUtilities.bold() : AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
+            tvTitle.setTextColor(active ? pal.accentPrimary : pal.textPrimary);
+            texts.addView(tvTitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            TextView tvSub = new TextView(act);
+            tvSub.setText(icon.premium ? "Разблокировано в Colgram Premium+" : "Стандартная иконка");
+            tvSub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            tvSub.setTextColor(pal.textSecondary);
+            texts.addView(tvSub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+
+            if (icon.premium) {
+                TextView pill = ColgramUiKit.makePillChip(
+                        act, "PLUS",
+                        ColgramUiKit.withAlpha(pal.accentPrimary, pal.dark ? 0x24 : 0x14),
+                        pal.accentPrimary, 0);
+                row.addView(pill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                        Gravity.CENTER_VERTICAL, 8, 0, active ? 6 : 0, 0));
+            }
+            if (active) {
+                ImageView checkIv = new ImageView(act);
+                checkIv.setImageResource(R.drawable.msg_check_s);
+                checkIv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                checkIv.setColorFilter(pal.accentPrimary, PorterDuff.Mode.SRC_IN);
+                row.addView(checkIv, LayoutHelper.createLinear(22, 22, Gravity.CENTER_VERTICAL, 4, 0, 2, 0));
+            }
+
+            row.setOnClickListener(v -> {
+                if (sheetRef[0] != null) {
+                    sheetRef[0].dismiss();
+                }
+                LauncherIconController.setIcon(icon);
+                updateRows();
+                ColgramUiKit.showNotice(this, R.drawable.msg_theme,
+                        "Иконка изменена: " + LocaleController.getString(icon.title), false);
+            });
+            listWrap.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            if (i < icons.length - 1) {
+                View sep = new View(act);
+                sep.setBackgroundColor(dividerColor);
+                listWrap.addView(sep, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 64, 0, 0, 0));
+            }
+        }
+
+        sheetRef[0] = ColgramUiKit.showCustomViewSheet(
+                act, resourceProvider, R.drawable.msg_theme,
+                "Иконка приложения", "Все встроенные иконки открыты без подписки",
+                listWrap, null, null, null, null,
+                LocaleController.getString(R.string.Cancel), false, false);
     }
 
     private String formatStartFolderSummary() {

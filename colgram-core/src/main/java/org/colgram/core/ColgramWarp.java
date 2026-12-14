@@ -206,10 +206,15 @@ public final class ColgramWarp {
 
     /** Multi-endpoint/multi-port MASQUE candidate list for the current device/network. */
     public static String[] masqueEdgeCandidates(String explicitOverride) {
+        return masqueEdgeCandidates(ColgramPythonEngine.appContext(), explicitOverride);
+    }
+
+    /** Context-aware MASQUE candidate list (safe for isolated :colgram_masque process where appContext() is null). */
+    public static String[] masqueEdgeCandidates(Context ctx, String explicitOverride) {
         if (explicitOverride != null && !explicitOverride.trim().isEmpty()) {
             return new String[]{explicitOverride.trim()};
         }
-        return buildMasqueEdgeCandidates(endpointIps(), null);
+        return buildMasqueEdgeCandidates(endpointIps(ctx), null);
     }
 
     /** Ports the edge answers WireGuard on, merging registration-advertised ports with all alternate WARP ports. */
@@ -258,7 +263,11 @@ public final class ColgramWarp {
      * documented no-send behaviour lives.
      */
     private static String[] endpointIps() {
-        Context ctx = ColgramPythonEngine.appContext();
+        return endpointIps(ColgramPythonEngine.appContext());
+    }
+
+    private static String[] endpointIps(Context ctx) {
+        if (ctx == null) ctx = ColgramPythonEngine.appContext();
         SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         java.util.LinkedHashSet<String> unique = new java.util.LinkedHashSet<>();
         long now = System.currentTimeMillis();
@@ -330,7 +339,17 @@ public final class ColgramWarp {
         Context ctx = ColgramPythonEngine.appContext();
         SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         int i = prefs != null ? prefs.getInt(KEY_ENDPOINT_INDEX, 0) : 0;
-        return ips[Math.floorMod(i, ips.length)];
+        return ips[Math.floorMod(i / Math.max(1, endpointPorts().length), ips.length)];
+    }
+
+    /** Advances the shared (address, port) rotation cursor by exactly 1 step without double-incrementing. */
+    public static synchronized void advanceEndpointIndex() {
+        Context ctx = ColgramPythonEngine.appContext();
+        SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (prefs != null) {
+            int i = prefs.getInt(KEY_ENDPOINT_INDEX, 0);
+            prefs.edit().putInt(KEY_ENDPOINT_INDEX, i + 1).apply();
+        }
     }
 
     /**

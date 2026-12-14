@@ -2349,6 +2349,7 @@ public class ColgramBotSync {
             Class<?> userClass = Class.forName("org.telegram.tgnet.TLRPC$TL_user");
             Class<?> userStatusClass = Class.forName("org.telegram.tgnet.TLRPC$TL_userStatusRecently");
             Class<?> messageClass = Class.forName("org.telegram.tgnet.TLRPC$TL_message");
+            final Class<?> messageBaseClass = Class.forName("org.telegram.tgnet.TLRPC$Message");
             Class<?> peerUserClass = Class.forName("org.telegram.tgnet.TLRPC$TL_peerUser");
             Class<?> peerChatClass = Class.forName("org.telegram.tgnet.TLRPC$TL_peerChat");
             Class<?> peerChannelClass = Class.forName("org.telegram.tgnet.TLRPC$TL_peerChannel");
@@ -2848,13 +2849,13 @@ public class ColgramBotSync {
                         if (best != null) {
                             Object mo = null;
                             try {
-                                mo = msgObjCls.getConstructor(int.class, messageClass,
+                                mo = msgObjCls.getConstructor(int.class, messageBaseClass,
                                                 boolean.class, boolean.class)
                                         .newInstance(account, best, false, false);
                             } catch (NoSuchMethodException nsme) {
                                 // Fall back to the reply-taking overload for forks/newer
                                 // upstreams: (int, Message, MessageObject, boolean, boolean).
-                                mo = msgObjCls.getConstructor(int.class, messageClass,
+                                mo = msgObjCls.getConstructor(int.class, messageBaseClass,
                                                 msgObjCls, boolean.class, boolean.class)
                                         .newInstance(account, best, null, false, false);
                             }
@@ -2956,9 +2957,15 @@ public class ColgramBotSync {
                 try {
                     Class<?> colgramDialogBaseClass = Class.forName("org.telegram.tgnet.TLRPC$Dialog");
                     @SuppressWarnings("unchecked")
-                    java.util.ArrayList<Object> mcDialogs = (java.util.ArrayList<Object>) mcClass.getField("dialogs").get(mc);
-                    @SuppressWarnings("unchecked")
-                    java.util.ArrayList<Object> mcAllDialogs = (java.util.ArrayList<Object>) mcClass.getField("allDialogs").get(mc);
+                    java.util.ArrayList<Object> mcDialogs = (java.util.ArrayList<Object>) mcClass.getMethod("getDialogs", int.class).invoke(mc, 0);
+                    java.util.ArrayList<Object> mcAllDialogs = null;
+                    try {
+                        java.lang.reflect.Field allDialogsField = mcClass.getDeclaredField("allDialogs");
+                        allDialogsField.setAccessible(true);
+                        @SuppressWarnings("unchecked")
+                        java.util.ArrayList<Object> resolvedAllDialogs = (java.util.ArrayList<Object>) allDialogsField.get(mc);
+                        mcAllDialogs = resolvedAllDialogs;
+                    } catch (Throwable ignored) {}
                     java.util.HashSet<Long> existingIds = new java.util.HashSet<>();
                     if (mcDialogs != null) {
                         for (Object existing : mcDialogs) {
@@ -3021,10 +3028,10 @@ public class ColgramBotSync {
                                 if (!isEditedItem && !recordDispatchedLiveMsgKey(liveKey)) continue;
                                 Object liveMo = null;
                                 try {
-                                    liveMo = liveMsgObjCls.getConstructor(int.class, messageClass, boolean.class, boolean.class)
+                                    liveMo = liveMsgObjCls.getConstructor(int.class, messageBaseClass, boolean.class, boolean.class)
                                             .newInstance(account, msgItem, true, isEditedItem);
                                 } catch (NoSuchMethodException nsme) {
-                                    liveMo = liveMsgObjCls.getConstructor(int.class, messageClass, liveMsgObjCls, boolean.class, boolean.class)
+                                    liveMo = liveMsgObjCls.getConstructor(int.class, messageBaseClass, liveMsgObjCls, boolean.class, boolean.class)
                                             .newInstance(account, msgItem, null, true, isEditedItem);
                                 }
                                 if (liveMo != null) {

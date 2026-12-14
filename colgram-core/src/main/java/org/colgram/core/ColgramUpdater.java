@@ -643,15 +643,13 @@ public class ColgramUpdater {
         if (effectiveHintSize > 0L) {
             EXPECTED_SIZE_BY_URL.put(apkUrl, effectiveHintSize);
         }
-        if (!DOWNLOAD_ACTIVE.get()) {
-            cleanupStaleUpdateApks(appCtx, 0L);
-        }
         if (!DOWNLOAD_ACTIVE.compareAndSet(false, true)) {
             if (listener != null) {
                 attachProgressListener(listener);
             }
             return;
         }
+        resetProgressNotificationThrottle();
         activeProgressListener = listener;
         CANCEL_REQUESTED.set(false);
         final ColgramParallelDownloader.CancelToken cancelToken = new ColgramParallelDownloader.CancelToken();
@@ -783,7 +781,11 @@ public class ColgramUpdater {
 
     /** Deletes downloaded OTA APK files when already installed or older than maxAgeMs, unless active/pending. */
     public static long cleanupStaleUpdateApks(Context context, long maxAgeMs) {
-        if (context == null || DOWNLOAD_ACTIVE.get()) return 0L;
+        return cleanupStaleUpdateApksInternal(context, maxAgeMs, false);
+    }
+
+    private static long cleanupStaleUpdateApksInternal(Context context, long maxAgeMs, boolean allowDuringActiveDownload) {
+        if (context == null || (!allowDuringActiveDownload && DOWNLOAD_ACTIVE.get())) return 0L;
         Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         long reclaimed = 0L;
         long nowMs = System.currentTimeMillis();
@@ -901,6 +903,10 @@ public class ColgramUpdater {
             final ColgramParallelDownloader.CancelToken cancelToken
     ) {
         downloadExecutor.execute(() -> {
+            // Run stale APK cleanup off the UI thread before staging new OTA chunks.
+            try {
+                cleanupStaleUpdateApksInternal(ctx, 0L, true);
+            } catch (Throwable ignored) {}
             File otaDir = resolveOtaDir(ctx);
             String assetName = deriveAssetFileName(apkUrl);
             File finalApk = new File(otaDir, assetName);
@@ -1120,16 +1126,78 @@ public class ColgramUpdater {
         });
     }
 
+    private static final java.util.concurrent.atomic.AtomicBoolean OTA_CHANNEL_CREATED =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final Object OTA_NOTIFY_LOCK = new Object();
+    private static final long PROGRESS_NOTIFY_MIN_INTERVAL_MS = 250L;
+    private static final int PROGRESS_NOTIFY_MIN_PCT_DELTA = 2;
+    private static long lastProgressNotifyMs = 0L;
+    private static int lastProgressNotifyPct = Integer.MIN_VALUE;
+    private static boolean lastProgressNotifyOngoing = false;
+
+    private static void resetProgressNotificationThrottle() {
+        synchronized (OTA_NOTIFY_LOCK) {
+            lastProgressNotifyMs = 0L;
+            lastProgressNotifyPct = Integer.MIN_VALUE;
+            lastProgressNotifyOngoing = false;
+        }
+    }
+
+    static boolean shouldDispatchProgressNotification(
+            long nowMs,
+            int pct,
+            boolean ongoing,
+            long prevNotifyMs,
+            int prevPct,
+            boolean prevOngoing) {
+        if (!ongoing || !prevOngoing || pct < 0 || pct >= 100 || prevPct < 0) {
+            return true;
+        }
+        if (prevNotifyMs <= 0L || nowMs < prevNotifyMs) {
+            return true;
+        }
+        if ((nowMs - prevNotifyMs) >= PROGRESS_NOTIFY_MIN_INTERVAL_MS) {
+            return true;
+        }
+        return Math.abs(pct - prevPct) >= PROGRESS_NOTIFY_MIN_PCT_DELTA;
+    }
+
+    private static long nowElapsedSafeMs() {
+        try {
+            return android.os.SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {
+            return System.currentTimeMillis();
+        }
+    }
+
     private static void updateProgressNotification(
             Context ctx, String versionName, int pct, String status, boolean ongoing) {
         try {
+            int clampedPct = pct < 0 ? -1 : Math.max(0, Math.min(100, pct));
+            long nowMs = nowElapsedSafeMs();
+            synchronized (OTA_NOTIFY_LOCK) {
+                if (!shouldDispatchProgressNotification(
+                        nowMs, clampedPct, ongoing,
+                        lastProgressNotifyMs, lastProgressNotifyPct, lastProgressNotifyOngoing)) {
+                    return;
+                }
+                lastProgressNotifyMs = nowMs;
+                lastProgressNotifyPct = clampedPct;
+                lastProgressNotifyOngoing = ongoing;
+            }
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
             Notification.Builder b;
             if (Build.VERSION.SDK_INT >= 26) {
-                NotificationChannel ch = new NotificationChannel(
-                        OTA_CHANNEL_ID, "Обновления Colgram", NotificationManager.IMPORTANCE_LOW);
-                nm.createNotificationChannel(ch);
+                if (OTA_CHANNEL_CREATED.compareAndSet(false, true)) {
+                    try {
+                        NotificationChannel ch = new NotificationChannel(
+                                OTA_CHANNEL_ID, "Обновления Colgram", NotificationManager.IMPORTANCE_LOW);
+                        nm.createNotificationChannel(ch);
+                    } catch (Throwable channelErr) {
+                        OTA_CHANNEL_CREATED.set(false);
+                    }
+                }
                 b = new Notification.Builder(ctx, OTA_CHANNEL_ID);
             } else {
                 //noinspection deprecation
@@ -1142,7 +1210,7 @@ public class ColgramUpdater {
                     .setOngoing(ongoing)
                     .setAutoCancel(!ongoing);
             if (ongoing) {
-                b.setProgress(100, Math.max(0, Math.min(100, pct)), pct < 0);
+                b.setProgress(100, Math.max(0, Math.min(100, clampedPct)), clampedPct < 0);
             } else {
                 b.setProgress(0, 0, false);
             }
@@ -1151,6 +1219,7 @@ public class ColgramUpdater {
     }
 
     private static void cancelProgressNotification(Context ctx) {
+        resetProgressNotificationThrottle();
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {

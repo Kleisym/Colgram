@@ -744,11 +744,31 @@ public final class ColgramColemailerEngine {
         return c != null && (!c.text.isEmpty() || !c.mediaPath.isEmpty());
     }
 
+    /**
+     * Returns true for manual-only campaigns (MODE_INTERVAL with repeatIntervalMin == 0
+     * and either intervalSec == 0 or the default "main" UI campaign) that must NEVER
+     * auto-repeat on the background scheduler.
+     */
+    public static boolean isManualOnlyCampaign(BroadcastCampaign c) {
+        if (c == null) return false;
+        if (c.mode != MODE_INTERVAL) return false;
+        if (c.repeatIntervalMin > 0) return false;
+        return c.intervalSec <= 0L || DEFAULT_CAMPAIGN_NAME.equals(c.name);
+    }
+
+    private static void normalizeManualOnlyCampaign(BroadcastCampaign c) {
+        if (c == null) return;
+        if (isManualOnlyCampaign(c)) {
+            c.intervalSec = 0L;
+            c.enabled = false;
+        }
+    }
+
     private void recomputeActiveCampaignCountLocked() {
         int active = 0;
         int activeCounters = 0;
         for (BroadcastCampaign c : campaigns.values()) {
-            if (c != null && c.enabled && hasCampaignPayload(c)) {
+            if (c != null && c.enabled && !isManualOnlyCampaign(c) && hasCampaignPayload(c)) {
                 active++;
                 if (c.mode != MODE_INTERVAL) {
                     activeCounters++;
@@ -811,10 +831,12 @@ public final class ColgramColemailerEngine {
             if (account >= 0 && existing.ownerAccount < 0) {
                 existing.ownerAccount = account;
             }
+            normalizeManualOnlyCampaign(existing);
             return existing;
         }
-        BroadcastCampaign created = new BroadcastCampaign(DEFAULT_CAMPAIGN_NAME, "", MODE_INTERVAL, 1800L, 0, "");
+        BroadcastCampaign created = new BroadcastCampaign(DEFAULT_CAMPAIGN_NAME, "", MODE_INTERVAL, 0L, 0, "");
         created.ownerAccount = account;
+        created.repeatIntervalMin = 0;
         created.enabled = false;
         created.refreshTargetSnapshot();
         campaigns.put(DEFAULT_CAMPAIGN_NAME, created);
@@ -827,6 +849,9 @@ public final class ColgramColemailerEngine {
         BroadcastCampaign c = getCampaign(campaignName);
         if (c == null) return;
         c.text = "";
+        c.mode = MODE_INTERVAL;
+        c.intervalSec = 0L;
+        c.counterThreshold = 0;
         c.folderName = "";
         c.folderIds.clear();
         c.folderNames.clear();
@@ -913,7 +938,7 @@ public final class ColgramColemailerEngine {
         if (activeCampaignCount.get() == 0) return 0;
         int active = 0;
         for (BroadcastCampaign c : campaigns.values()) {
-            if (c == null || !c.enabled || !hasCampaignPayload(c)) continue;
+            if (c == null || !c.enabled || isManualOnlyCampaign(c) || !hasCampaignPayload(c)) continue;
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
             active++;
         }
@@ -926,6 +951,7 @@ public final class ColgramColemailerEngine {
 
     public synchronized void addOrUpdateCampaign(BroadcastCampaign campaign) {
         if (campaign == null || campaign.name.trim().isEmpty()) return;
+        normalizeManualOnlyCampaign(campaign);
         campaign.refreshTargetSnapshot();
         campaigns.put(campaign.name.trim(), campaign);
         recomputeActiveCampaignCountLocked();
@@ -1004,7 +1030,7 @@ public final class ColgramColemailerEngine {
         if (dialogId == 0L || activeCampaignCount.get() == 0) return Collections.emptyList();
         List<BroadcastCampaign> out = new ArrayList<>();
         for (BroadcastCampaign c : campaigns.values()) {
-            if (c == null || !c.enabled || !hasCampaignPayload(c)) continue;
+            if (c == null || !c.enabled || isManualOnlyCampaign(c) || !hasCampaignPayload(c)) continue;
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
             if (campaignTargetsDialog(c, dialogId)) {
                 out.add(c);
@@ -1016,6 +1042,12 @@ public final class ColgramColemailerEngine {
     public synchronized boolean setCampaignEnabled(String name, boolean enabled) {
         BroadcastCampaign c = getCampaign(name);
         if (c == null) return false;
+        if (enabled && isManualOnlyCampaign(c)) {
+            normalizeManualOnlyCampaign(c);
+            recomputeActiveCampaignCountLocked();
+            persistIfBound();
+            return false;
+        }
         c.enabled = enabled;
         if (!enabled) {
             releaseCampaignInFlightLeases(c.name);
@@ -1031,6 +1063,10 @@ public final class ColgramColemailerEngine {
         for (String name : names) {
             BroadcastCampaign c = getCampaign(name);
             if (c == null || c.enabled == enabled) continue;
+            if (enabled && isManualOnlyCampaign(c)) {
+                normalizeManualOnlyCampaign(c);
+                continue;
+            }
             c.enabled = enabled;
             if (!enabled) {
                 releaseCampaignInFlightLeases(c.name);
@@ -1077,7 +1113,7 @@ public final class ColgramColemailerEngine {
         if (dialogId == 0L || campaigns.isEmpty()) return Collections.emptyList();
         List<String> resumed = new ArrayList<>();
         for (BroadcastCampaign c : campaigns.values()) {
-            if (c == null || c.enabled || !hasCampaignPayload(c)) continue;
+            if (c == null || c.enabled || isManualOnlyCampaign(c) || !hasCampaignPayload(c)) continue;
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
             if (campaignTargetsDialog(c, dialogId)) {
                 c.enabled = true;
@@ -1494,7 +1530,7 @@ public final class ColgramColemailerEngine {
     public synchronized void armMissingBaselines(int account, long nowSec) {
         if (activeCampaignCount.get() == 0) return;
         for (BroadcastCampaign c : campaigns.values()) {
-            if (!c.enabled || !hasCampaignPayload(c) || c.targetChats.isEmpty()) continue;
+            if (!c.enabled || isManualOnlyCampaign(c) || !hasCampaignPayload(c) || c.targetChats.isEmpty()) continue;
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
             for (Long chatId : c.targetChats) {
                 if (chatId == null || ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(chatId)) continue;
@@ -1533,7 +1569,7 @@ public final class ColgramColemailerEngine {
         long nowSec = nowMs / 1000L;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             BroadcastCampaign c = snapshot.get(i);
-            if (c == null || !c.enabled || !hasCampaignPayload(c)) continue;
+            if (c == null || !c.enabled || isManualOnlyCampaign(c) || !hasCampaignPayload(c)) continue;
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
             if (account < 0 && activeAccountMask > 0 && c.ownerAccount >= 0
                     && (c.ownerAccount >= 5 || ((activeAccountMask & (1 << c.ownerAccount)) == 0))) {
@@ -1592,7 +1628,7 @@ public final class ColgramColemailerEngine {
         List<BroadcastDueEvent> due = new ArrayList<>();
         long nowMs = nowSec * 1000L;
         for (BroadcastCampaign c : campaigns.values()) {
-            if (!c.enabled || !hasCampaignPayload(c) || c.targetChats.isEmpty()) continue;
+            if (!c.enabled || isManualOnlyCampaign(c) || !hasCampaignPayload(c) || c.targetChats.isEmpty()) continue;
             if (account >= 0 && c.ownerAccount >= 0 && c.ownerAccount != account) continue;
             int effAccount = account >= 0 ? account : (c.ownerAccount >= 0 ? c.ownerAccount : 0);
             for (Long chatId : c.targetChats) {
@@ -3111,6 +3147,9 @@ public final class ColgramColemailerEngine {
                     if (!names.isEmpty()) rotations.put(name, new RotationRule(name, names));
                 }
             } catch (Throwable ignored) {}
+        }
+        for (BroadcastCampaign c : campaigns.values()) {
+            normalizeManualOnlyCampaign(c);
         }
         recomputeActiveCampaignCountLocked();
     }

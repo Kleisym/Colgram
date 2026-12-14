@@ -80,10 +80,15 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
 
     changed = False
 
-    # 1. Debounce timestamp field
+    # 1. Debounce timestamp field + CG41 background verifyLiveState helper & probe cleanup tracking
     changed |= _patch_variants(
         path,
         [
+            (
+                "    private long warpRouteEpoch = -1L;\n"
+                "    private long colgramLastWarpTapMs;\n"
+                "    private String warpUiFailure;"
+            ),
             (
                 "    private long warpRouteEpoch = -1L;\n"
                 "    private String warpUiFailure;"
@@ -92,17 +97,51 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "    private long warpRouteEpoch = -1L;\n"
             "    private long colgramLastWarpTapMs;\n"
-            "    private String warpUiFailure;"
+            "    private String warpUiFailure;\n"
+            "    // COLGRAM_CG41_WARP_VERIFY_HELPER = 1\n"
+            "    private final java.util.concurrent.atomic.AtomicBoolean colgramWarpVerifyInFlight =\n"
+            "            new java.util.concurrent.atomic.AtomicBoolean(false);\n"
+            "    private final java.util.Set<org.colgram.core.ColgramLocalTcpFront> colgramActiveProbeFronts =\n"
+            "            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());\n"
+            "    private final java.util.Set<Runnable> colgramPendingCheckTimeouts =\n"
+            "            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());\n"
+            "\n"
+            "    private void colgramVerifyWarpLiveStateAsync() {\n"
+            "        if (!colgramWarpVerifyInFlight.compareAndSet(false, true)) return;\n"
+            "        org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {\n"
+            "            try {\n"
+            "                org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());\n"
+            "            } catch (Throwable ignored) {\n"
+            "            } finally {\n"
+            "                colgramWarpVerifyInFlight.set(false);\n"
+            "            }\n"
+            "        });\n"
+            "    }"
         ),
-        "ProxyListActivity add colgramLastWarpTapMs field (CG36)",
-        marker="colgramLastWarpTapMs",
+        "ProxyListActivity add colgramLastWarpTapMs, async verifyLiveState helper, and probe cleanup sets (CG36+CG41)",
+        marker="// COLGRAM_CG41_WARP_VERIFY_HELPER = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
-    # 2. colgramRouteRefresh live verification + active/reconnecting sync
+    # 2. colgramRouteRefresh async live verification + active/reconnecting sync
     changed |= _patch_variants(
         path,
         [
+            (
+                "        @Override public void run() {\n"
+                "            if (getParentActivity() == null || listAdapter == null) return;\n"
+                "            // COLGRAM_CG36_WARP_POLL_SYNC = 1\n"
+                "            org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());\n"
+                "            warpStartPending = warpOperationsGate.isPending()\n"
+                "                    && (org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending);\n"
+                "            boolean enabled = colgramRemoteProxyEnabled();\n"
+                "            boolean proxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();\n"
+                "            boolean effectiveProxyOn = enabled || proxyPending;\n"
+                "            boolean warpDesired = org.colgram.core.ColgramConfig.isWarpEnabled()\n"
+                "                    || warpStartPending\n"
+                "                    || org.colgram.core.ColgramWarpTunnel.isUp()\n"
+                "                    || org.colgram.core.ColgramWarpTunnel.isReconnecting();"
+            ),
             (
                 "        @Override public void run() {\n"
                 "            if (getParentActivity() == null || listAdapter == null) return;\n"
@@ -132,7 +171,8 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             "        @Override public void run() {\n"
             "            if (getParentActivity() == null || listAdapter == null) return;\n"
             "            // COLGRAM_CG36_WARP_POLL_SYNC = 1\n"
-            "            org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());\n"
+            "            // COLGRAM_CG41_WARP_POLL_ASYNC = 1\n"
+            "            colgramVerifyWarpLiveStateAsync();\n"
             "            warpStartPending = warpOperationsGate.isPending()\n"
             "                    && (org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending);\n"
             "            boolean enabled = colgramRemoteProxyEnabled();\n"
@@ -143,15 +183,25 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             "                    || org.colgram.core.ColgramWarpTunnel.isUp()\n"
             "                    || org.colgram.core.ColgramWarpTunnel.isReconnecting();"
         ),
-        "ProxyListActivity colgramRouteRefresh live WARP verification (CG36)",
-        marker="// COLGRAM_CG36_WARP_POLL_SYNC = 1",
+        "ProxyListActivity colgramRouteRefresh async live WARP verification (CG36+CG41)",
+        marker="// COLGRAM_CG41_WARP_POLL_ASYNC = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
-    # 3. colgramSeedLastRouteState live verification
+    # 3. colgramSeedLastRouteState async live verification
     changed |= _patch_variants(
         path,
         [
+            (
+                "    private void colgramSeedLastRouteState() {\n"
+                "        // COLGRAM_CG36_WARP_SEED_SYNC = 1\n"
+                "        org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());\n"
+                "        colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();\n"
+                "        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled()\n"
+                "                || warpStartPending\n"
+                "                || org.colgram.core.ColgramWarpTunnel.isUp()\n"
+                "                || org.colgram.core.ColgramWarpTunnel.isReconnecting();"
+            ),
             (
                 "    private void colgramSeedLastRouteState() {\n"
                 "        colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();\n"
@@ -170,15 +220,16 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "    private void colgramSeedLastRouteState() {\n"
             "        // COLGRAM_CG36_WARP_SEED_SYNC = 1\n"
-            "        org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());\n"
+            "        // COLGRAM_CG41_WARP_SEED_ASYNC = 1\n"
+            "        colgramVerifyWarpLiveStateAsync();\n"
             "        colgramLastProxyPending = org.colgram.core.ColgramProxyManager.isProxySelectionPending();\n"
             "        colgramLastWarpDesired = org.colgram.core.ColgramConfig.isWarpEnabled()\n"
             "                || warpStartPending\n"
             "                || org.colgram.core.ColgramWarpTunnel.isUp()\n"
             "                || org.colgram.core.ColgramWarpTunnel.isReconnecting();"
         ),
-        "ProxyListActivity colgramSeedLastRouteState live WARP sync (CG36)",
-        marker="// COLGRAM_CG36_WARP_SEED_SYNC = 1",
+        "ProxyListActivity colgramSeedLastRouteState async live WARP sync (CG36+CG41)",
+        marker="// COLGRAM_CG41_WARP_SEED_ASYNC = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
@@ -374,7 +425,8 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         "        long now = android.os.SystemClock.elapsedRealtime();\n"
         "        if (org.colgram.core.ColgramWarpState.shouldIgnoreRapidTap(colgramLastWarpTapMs, now)) return;\n"
         "        colgramLastWarpTapMs = now;\n"
-        "        org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());\n"
+        "        // COLGRAM_CG41_TOGGLE_VERIFY_ASYNC = 1\n"
+        "        colgramVerifyWarpLiveStateAsync();\n"
         "        if (org.colgram.core.ColgramWarpState.shouldCancelOnTap(\n"
         "                org.colgram.core.ColgramConfig.isWarpEnabled(),\n"
         "                warpOperationsGate.isPending() || warpStartPending,\n"
@@ -492,6 +544,9 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         "                warpOperationsGate.finish(token);\n"
         "                return;\n"
         "            }\n"
+        "            boolean prevAutoProxy = org.colgram.core.ColgramConfig.isAutoProxyEnabled();\n"
+        "            boolean prevDcRemap = org.colgram.core.ColgramConfig.isDcRemapEnabled();\n"
+        "            boolean prevIpv6Bypass = org.colgram.core.ColgramConfig.isIpv6BypassEnabled();\n"
         "            String error = null;\n"
         "            try {\n"
         "                ColgramSubscriptionControls.stopStoredProfile(context);\n"
@@ -511,6 +566,15 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         "                }\n"
         "            } catch (Throwable failure) {\n"
         "                error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();\n"
+        "            }\n"
+        "            if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {\n"
+        "                // COLGRAM_CG41_RESTORE_BYPASS_ON_WARP_FAIL = 1\n"
+        "                if (prevAutoProxy) org.colgram.core.ColgramConfig.setAutoProxyEnabled(true);\n"
+        "                if (prevDcRemap) {\n"
+        "                    org.colgram.core.ColgramConfig.setDcRemapEnabled(true);\n"
+        "                    org.colgram.core.ColgramProxyManager.applyDcRemap(true);\n"
+        "                }\n"
+        "                if (prevIpv6Bypass) org.colgram.core.ColgramConfig.setIpv6BypassEnabled(true);\n"
         "            }\n"
         "            completeWarpAttempt(token, context, error);\n"
         "        });\n"
@@ -757,20 +821,84 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             eol_patch_fn=eol_patch_fn,
         )
 
-    # 10. CG40 WARP direct-TUN detach verification on already-CG36-patched ProxyListActivity
+    # 10. CG40 WARP direct-TUN detach + CG41 bypass-flag restore on bringWarpUp failure + async toggle verify
     changed |= _patch_variants(
         path,
         [
             (
+                "        colgramLastWarpTapMs = now;\n"
+                "        org.colgram.core.ColgramWarpTunnel.verifyLiveState(getContext());\n"
+                "        if (org.colgram.core.ColgramWarpState.shouldCancelOnTap("
+            ),
+        ],
+        (
+            "        colgramLastWarpTapMs = now;\n"
+            "        // COLGRAM_CG41_TOGGLE_VERIFY_ASYNC = 1\n"
+            "        colgramVerifyWarpLiveStateAsync();\n"
+            "        if (org.colgram.core.ColgramWarpState.shouldCancelOnTap("
+        ),
+        "ProxyListActivity toggleWarpFromProxyScreen offload verifyLiveState off UI thread (CG41)",
+        marker="// COLGRAM_CG41_TOGGLE_VERIFY_ASYNC = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "            String error = null;\n"
+                "            try {\n"
+                "                ColgramSubscriptionControls.stopStoredProfile(context);\n"
+                "                org.colgram.core.ColgramConfig.setAutoProxyEnabled(false);\n"
+                "                org.colgram.core.ColgramConfig.setDcRemapEnabled(false);\n"
+                "                org.colgram.core.ColgramConfig.setIpv6BypassEnabled(false);\n"
+                "                org.colgram.core.ColgramProxyManager.applyDcRemap(false);\n"
+                "                // COLGRAM_CG40_WARP_DIRECT_TUN = 1\n"
                 "                org.colgram.core.ColgramProxyManager.disableProxy(context);\n"
                 "                if (!warpRequested(token)) {\n"
                 "                    warpOperationsGate.finish(token);\n"
                 "                    return;\n"
                 "                }\n"
-                "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);"
+                "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
+                "                if (org.colgram.core.ColgramWarpTunnel.isUp() && warpRequested(token)) {\n"
+                "                    org.colgram.core.ColgramProxyManager.onOverlayTransportChanged(context, routeEpoch);\n"
+                "                }\n"
+                "            } catch (Throwable failure) {\n"
+                "                error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();\n"
+                "            }\n"
+                "            completeWarpAttempt(token, context, error);"
+            ),
+            (
+                "            String error = null;\n"
+                "            try {\n"
+                "                ColgramSubscriptionControls.stopStoredProfile(context);\n"
+                "                org.colgram.core.ColgramConfig.setAutoProxyEnabled(false);\n"
+                "                org.colgram.core.ColgramConfig.setDcRemapEnabled(false);\n"
+                "                org.colgram.core.ColgramConfig.setIpv6BypassEnabled(false);\n"
+                "                org.colgram.core.ColgramProxyManager.applyDcRemap(false);\n"
+                "                org.colgram.core.ColgramProxyManager.disableProxy(context);\n"
+                "                if (!warpRequested(token)) {\n"
+                "                    warpOperationsGate.finish(token);\n"
+                "                    return;\n"
+                "                }\n"
+                "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
+                "            } catch (Throwable failure) {\n"
+                "                error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();\n"
+                "            }\n"
+                "            completeWarpAttempt(token, context, error);"
             ),
         ],
         (
+            "            boolean prevAutoProxy = org.colgram.core.ColgramConfig.isAutoProxyEnabled();\n"
+            "            boolean prevDcRemap = org.colgram.core.ColgramConfig.isDcRemapEnabled();\n"
+            "            boolean prevIpv6Bypass = org.colgram.core.ColgramConfig.isIpv6BypassEnabled();\n"
+            "            String error = null;\n"
+            "            try {\n"
+            "                ColgramSubscriptionControls.stopStoredProfile(context);\n"
+            "                org.colgram.core.ColgramConfig.setAutoProxyEnabled(false);\n"
+            "                org.colgram.core.ColgramConfig.setDcRemapEnabled(false);\n"
+            "                org.colgram.core.ColgramConfig.setIpv6BypassEnabled(false);\n"
+            "                org.colgram.core.ColgramProxyManager.applyDcRemap(false);\n"
             "                // COLGRAM_CG40_WARP_DIRECT_TUN = 1\n"
             "                org.colgram.core.ColgramProxyManager.disableProxy(context);\n"
             "                if (!warpRequested(token)) {\n"
@@ -780,12 +908,317 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
             "                if (org.colgram.core.ColgramWarpTunnel.isUp() && warpRequested(token)) {\n"
             "                    org.colgram.core.ColgramProxyManager.onOverlayTransportChanged(context, routeEpoch);\n"
-            "                }"
+            "                }\n"
+            "            } catch (Throwable failure) {\n"
+            "                error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();\n"
+            "            }\n"
+            "            if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {\n"
+            "                // COLGRAM_CG41_RESTORE_BYPASS_ON_WARP_FAIL = 1\n"
+            "                if (prevAutoProxy) org.colgram.core.ColgramConfig.setAutoProxyEnabled(true);\n"
+            "                if (prevDcRemap) {\n"
+            "                    org.colgram.core.ColgramConfig.setDcRemapEnabled(true);\n"
+            "                    org.colgram.core.ColgramProxyManager.applyDcRemap(true);\n"
+            "                }\n"
+            "                if (prevIpv6Bypass) org.colgram.core.ColgramConfig.setIpv6BypassEnabled(true);\n"
+            "            }\n"
+            "            completeWarpAttempt(token, context, error);"
         ),
-        "ProxyListActivity WARP direct-TUN detach after bringUp (CG40)",
-        marker="// COLGRAM_CG40_WARP_DIRECT_TUN = 1",
+        "ProxyListActivity WARP direct-TUN detach & bypass-flag restore on bringWarpUp failure (CG40+CG41)",
+        marker="// COLGRAM_CG41_RESTORE_BYPASS_ON_WARP_FAIL = 1",
         eol_patch_fn=eol_patch_fn,
     )
+
+    # 11. CG41: Fix colgramRefreshBoundRow(colgramTelemetryRow) so LiveTelemetryCardView.refreshTelemetry() runs
+    norm_now, _ = _read_norm(path)
+    if "LiveTelemetryCardView" in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "    private void colgramRefreshBoundRow(int position) {\n"
+                    "        if (position < 0 || listAdapter == null) return;\n"
+                    "        if (listAdapter.getItemViewType(position) == 8) return;\n"
+                    "        if (listView != null) {\n"
+                    "            RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);\n"
+                    "            if (holder != null) {\n"
+                    "                if (holder.itemView instanceof ColgramUiKit.LiveTelemetryCardView) {\n"
+                    "                    return;\n"
+                    "                }"
+                ),
+            ],
+            (
+                "    private void colgramRefreshBoundRow(int position) {\n"
+                "        if (position < 0 || listAdapter == null) return;\n"
+                "        // COLGRAM_CG41_TELEMETRY_REFRESH = 1\n"
+                "        if (listView != null) {\n"
+                "            RecyclerView.ViewHolder holder = listView.findViewHolderForAdapterPosition(position);\n"
+                "            if (holder != null) {\n"
+                "                if (holder.itemView instanceof ColgramUiKit.LiveTelemetryCardView) {\n"
+                "                    ((ColgramUiKit.LiveTelemetryCardView) holder.itemView).refreshTelemetry();\n"
+                "                    return;\n"
+                "                }"
+            ),
+            "ProxyListActivity colgramRefreshBoundRow invoke LiveTelemetryCardView.refreshTelemetry() (CG41)",
+            marker="// COLGRAM_CG41_TELEMETRY_REFRESH = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "                listAdapter.onBindViewHolder(holder, position);\n"
+                    "                holder.itemView.requestLayout();\n"
+                    "                return;\n"
+                    "            }\n"
+                    "        }\n"
+                    "        listAdapter.notifyItemChanged(position);\n"
+                    "    }"
+                ),
+            ],
+            (
+                "                listAdapter.onBindViewHolder(holder, position);\n"
+                "                holder.itemView.requestLayout();\n"
+                "                return;\n"
+                "            }\n"
+                "        }\n"
+                "        // COLGRAM_CG41_TELEMETRY_UNBOUND_GUARD = 1\n"
+                "        if (listAdapter.getItemViewType(position) == 8) return;\n"
+                "        listAdapter.notifyItemChanged(position);\n"
+                "    }"
+            ),
+            "ProxyListActivity colgramRefreshBoundRow skip notifyItemChanged for unbound telemetry card (CG41)",
+            marker="// COLGRAM_CG41_TELEMETRY_UNBOUND_GUARD = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    # 12. CG41: Include external system VPN in HeroBannerCell status resolution so Hero & Telemetry never contradict
+    norm_now, _ = _read_norm(path)
+    if "HeroBannerCell" in norm_now and "unifiedUserStatus(" in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "                    boolean subUp = colgramSubscription.canDisconnect();\n"
+                    "                    boolean userProxyUp = useProxySettings && SharedConfig.currentProxy != null;\n"
+                    "                    String pill = org.colgram.core.ColgramDpiBypass.unifiedUserStatus(\n"
+                    "                            sysWideUp, subUp, warpUp, userProxyUp);\n"
+                    "                    int accent;\n"
+                    "                    int badgeIcon;\n"
+                    "                    String subtitle;\n"
+                    "                    if (warpUp) {\n"
+                    "                        accent = ColgramMenuChrome.COLOR_EMERALD;\n"
+                    "                        badgeIcon = R.drawable.outline_shield_check;\n"
+                    "                        subtitle = \"Cloudflare WARP активен поверх локального слоя\";\n"
+                    "                    } else if (subUp) {\n"
+                    "                        accent = ColgramMenuChrome.COLOR_CYAN;\n"
+                    "                        badgeIcon = R.drawable.settings_data;\n"
+                    "                        subtitle = colgramSubscription.statusLine();\n"
+                    "                    } else if (userProxyUp) {"
+                ),
+            ],
+            (
+                "                    // COLGRAM_CG41_HERO_EXTERNAL_VPN = 1\n"
+                "                    boolean subUp = colgramSubscription.canDisconnect();\n"
+                "                    boolean externalVpn = subUp\n"
+                "                            || (getContext() != null && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(getContext()));\n"
+                "                    boolean userProxyUp = useProxySettings && SharedConfig.currentProxy != null;\n"
+                "                    String pill = org.colgram.core.ColgramDpiBypass.unifiedUserStatus(\n"
+                "                            sysWideUp, externalVpn, warpUp, userProxyUp);\n"
+                "                    int accent;\n"
+                "                    int badgeIcon;\n"
+                "                    String subtitle;\n"
+                "                    if (warpUp) {\n"
+                "                        accent = ColgramMenuChrome.COLOR_EMERALD;\n"
+                "                        badgeIcon = R.drawable.outline_shield_check;\n"
+                "                        subtitle = \"Cloudflare WARP активен поверх локального слоя\";\n"
+                "                    } else if (subUp) {\n"
+                "                        accent = ColgramMenuChrome.COLOR_CYAN;\n"
+                "                        badgeIcon = R.drawable.settings_data;\n"
+                "                        subtitle = colgramSubscription.statusLine();\n"
+                "                    } else if (externalVpn) {\n"
+                "                        accent = ColgramMenuChrome.COLOR_CYAN;\n"
+                "                        badgeIcon = R.drawable.outline_shield_check;\n"
+                "                        subtitle = \"Внешний VPN активен · прямое подключение поверх VPN\";\n"
+                "                    } else if (userProxyUp) {"
+            ),
+            "ProxyListActivity HeroBannerCell include external system VPN in unifiedUserStatus (CG41)",
+            marker="// COLGRAM_CG41_HERO_EXTERNAL_VPN = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    # 13. CG41: Clean up in-flight ColgramLocalTcpFront & pending proxy check timeout runnables on onFragmentDestroy
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "    @Override\n"
+                "    public void onFragmentDestroy() {\n"
+                "        colgramRouteHandler.removeCallbacks(colgramRouteRefresh);\n"
+                "        colgramSubscription.abandonConsent();\n"
+                "        if (waitingWarpConsent >= 0 && warpRequested(waitingWarpConsent)) cancelWarpFromProxyScreen();"
+            ),
+        ],
+        (
+            "    @Override\n"
+            "    public void onFragmentDestroy() {\n"
+            "        colgramRouteHandler.removeCallbacks(colgramRouteRefresh);\n"
+            "        // COLGRAM_CG41_DESTROY_PROBE_CLEANUP = 1\n"
+            "        for (Runnable r : colgramPendingCheckTimeouts) {\n"
+            "            AndroidUtilities.cancelRunOnUIThread(r);\n"
+            "        }\n"
+            "        colgramPendingCheckTimeouts.clear();\n"
+            "        for (org.colgram.core.ColgramLocalTcpFront f : colgramActiveProbeFronts) {\n"
+            "            try { f.close(); } catch (Throwable ignored) {}\n"
+            "        }\n"
+            "        colgramActiveProbeFronts.clear();\n"
+            "        colgramSubscription.abandonConsent();\n"
+            "        if (waitingWarpConsent >= 0 && warpRequested(waitingWarpConsent)) cancelWarpFromProxyScreen();"
+        ),
+        "ProxyListActivity cancel pending check timeouts & close active probe fronts in onFragmentDestroy (CG41)",
+        marker="// COLGRAM_CG41_DESTROY_PROBE_CLEANUP = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    norm_now, _ = _read_norm(path)
+    if "colgramFinishOrRetryProxyCheck" in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "            final Runnable timeout = () -> {\n"
+                    "                if (!completed.compareAndSet(false, true)) {\n"
+                    "                    return;\n"
+                    "                }\n"
+                    "                colgramFinishOrRetryProxyCheck(proxyInfo, -1);\n"
+                    "            };\n"
+                    "            AndroidUtilities.runOnUIThread(timeout, STOCK_PROXY_CHECK_TIMEOUT_MS);\n"
+                    "            ConnectionsManager.getInstance(currentAccount).checkProxy(proxyInfo.settings, time -> AndroidUtilities.runOnUIThread(() -> {\n"
+                    "                if (!completed.compareAndSet(false, true)) {\n"
+                    "                    return;\n"
+                    "                }\n"
+                    "                AndroidUtilities.cancelRunOnUIThread(timeout);\n"
+                    "                colgramFinishOrRetryProxyCheck(proxyInfo, time);\n"
+                    "            }));"
+                ),
+            ],
+            (
+                "            // COLGRAM_CG41_TRACK_CHECK_TIMEOUTS = 1\n"
+                "            final Runnable[] timeoutRef = new Runnable[1];\n"
+                "            final Runnable timeout = () -> {\n"
+                "                colgramPendingCheckTimeouts.remove(timeoutRef[0]);\n"
+                "                if (!completed.compareAndSet(false, true)) {\n"
+                "                    return;\n"
+                "                }\n"
+                "                colgramFinishOrRetryProxyCheck(proxyInfo, -1);\n"
+                "            };\n"
+                "            timeoutRef[0] = timeout;\n"
+                "            colgramPendingCheckTimeouts.add(timeout);\n"
+                "            AndroidUtilities.runOnUIThread(timeout, STOCK_PROXY_CHECK_TIMEOUT_MS);\n"
+                "            ConnectionsManager.getInstance(currentAccount).checkProxy(proxyInfo.settings, time -> AndroidUtilities.runOnUIThread(() -> {\n"
+                "                colgramPendingCheckTimeouts.remove(timeout);\n"
+                "                if (!completed.compareAndSet(false, true)) {\n"
+                "                    return;\n"
+                "                }\n"
+                "                AndroidUtilities.cancelRunOnUIThread(timeout);\n"
+                "                colgramFinishOrRetryProxyCheck(proxyInfo, time);\n"
+                "            }));"
+            ),
+            "ProxyListActivity track stock proxy check timeout runnables for destroy cleanup (CG41)",
+            marker="// COLGRAM_CG41_TRACK_CHECK_TIMEOUTS = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        final org.colgram.core.ColgramLocalTcpFront front;\n"
+                    "        try {\n"
+                    "            front = new org.colgram.core.ColgramLocalTcpFront(\n"
+                    "                    proxyInfo.settings.getAddress(), proxyInfo.settings.getPort(), true);\n"
+                    "        } catch (Throwable unavailable) {\n"
+                    "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);\n"
+                    "            finishProxyCheck(proxyInfo, -1);\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        Object built = org.colgram.core.ColgramProxyManager.buildLocalFrontProxySettings(proxyInfo, front.port());\n"
+                    "        if (!(built instanceof ProxySettings)) {\n"
+                    "            front.close();\n"
+                    "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);\n"
+                    "            finishProxyCheck(proxyInfo, -1);\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        final AtomicBoolean bypassDone = new AtomicBoolean(false);\n"
+                    "        final Runnable bypassTimeout = () -> {\n"
+                    "            if (!bypassDone.compareAndSet(false, true)) {\n"
+                    "                return;\n"
+                    "            }\n"
+                    "            front.close();\n"
+                    "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);\n"
+                    "            finishProxyCheck(proxyInfo, -1);\n"
+                    "        };\n"
+                    "        AndroidUtilities.runOnUIThread(bypassTimeout, STOCK_PROXY_CHECK_TIMEOUT_MS);\n"
+                    "        ConnectionsManager.getInstance(currentAccount).checkProxy((ProxySettings) built, bypassTime -> AndroidUtilities.runOnUIThread(() -> {\n"
+                    "            if (!bypassDone.compareAndSet(false, true)) {\n"
+                    "                return;\n"
+                    "            }\n"
+                    "            AndroidUtilities.cancelRunOnUIThread(bypassTimeout);\n"
+                    "            front.close();\n"
+                    "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, bypassTime >= 0);\n"
+                    "            finishProxyCheck(proxyInfo, bypassTime);\n"
+                    "        }));"
+                ),
+            ],
+            (
+                "        // COLGRAM_CG41_TRACK_PROBE_FRONTS = 1\n"
+                "        final org.colgram.core.ColgramLocalTcpFront front;\n"
+                "        try {\n"
+                "            front = new org.colgram.core.ColgramLocalTcpFront(\n"
+                "                    proxyInfo.settings.getAddress(), proxyInfo.settings.getPort(), true);\n"
+                "        } catch (Throwable unavailable) {\n"
+                "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);\n"
+                "            finishProxyCheck(proxyInfo, -1);\n"
+                "            return;\n"
+                "        }\n"
+                "        colgramActiveProbeFronts.add(front);\n"
+                "        Object built = org.colgram.core.ColgramProxyManager.buildLocalFrontProxySettings(proxyInfo, front.port());\n"
+                "        if (!(built instanceof ProxySettings)) {\n"
+                "            colgramActiveProbeFronts.remove(front);\n"
+                "            front.close();\n"
+                "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);\n"
+                "            finishProxyCheck(proxyInfo, -1);\n"
+                "            return;\n"
+                "        }\n"
+                "        final AtomicBoolean bypassDone = new AtomicBoolean(false);\n"
+                "        final Runnable[] bypassTimeoutRef = new Runnable[1];\n"
+                "        final Runnable bypassTimeout = () -> {\n"
+                "            colgramPendingCheckTimeouts.remove(bypassTimeoutRef[0]);\n"
+                "            if (!bypassDone.compareAndSet(false, true)) {\n"
+                "                return;\n"
+                "            }\n"
+                "            colgramActiveProbeFronts.remove(front);\n"
+                "            front.close();\n"
+                "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, false);\n"
+                "            finishProxyCheck(proxyInfo, -1);\n"
+                "        };\n"
+                "        bypassTimeoutRef[0] = bypassTimeout;\n"
+                "        colgramPendingCheckTimeouts.add(bypassTimeout);\n"
+                "        AndroidUtilities.runOnUIThread(bypassTimeout, STOCK_PROXY_CHECK_TIMEOUT_MS);\n"
+                "        ConnectionsManager.getInstance(currentAccount).checkProxy((ProxySettings) built, bypassTime -> AndroidUtilities.runOnUIThread(() -> {\n"
+                "            colgramPendingCheckTimeouts.remove(bypassTimeout);\n"
+                "            if (!bypassDone.compareAndSet(false, true)) {\n"
+                "                return;\n"
+                "            }\n"
+                "            AndroidUtilities.cancelRunOnUIThread(bypassTimeout);\n"
+                "            colgramActiveProbeFronts.remove(front);\n"
+                "            front.close();\n"
+                "            org.colgram.core.ColgramProxyManager.markViaLocalBypass(proxyInfo, bypassTime >= 0);\n"
+                "            finishProxyCheck(proxyInfo, bypassTime);\n"
+                "        }));"
+            ),
+            "ProxyListActivity track ColgramLocalTcpFront & bypass check timeouts for destroy cleanup (CG41)",
+            marker="// COLGRAM_CG41_TRACK_PROBE_FRONTS = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
 
     return changed
 

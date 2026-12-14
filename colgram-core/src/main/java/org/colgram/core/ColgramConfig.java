@@ -420,7 +420,7 @@ public class ColgramConfig {
                 hygEd.putBoolean(KEY_AUTO_HIDE_PHONE, false);
                 hygEd.putBoolean(KEY_STEALTH_STORIES, false);
             }
-            hygEd.commit();
+            hygEd.apply();
         }
         // One-time v3 default-ON Device Cloak migration:
         // - Fresh installs and users downgraded by v1 get Cloak ON by default (unless explicit toggle saved)
@@ -445,7 +445,7 @@ public class ColgramConfig {
                 v3CloakEd.putString(KEY_SPOOF_MODEL, canonicalModel);
                 v3CloakEd.putString(KEY_SPOOF_SYSTEM_VERSION, canonicalSys);
             }
-            v3CloakEd.commit();
+            v3CloakEd.apply();
         }
     }
 

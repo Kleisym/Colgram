@@ -56,6 +56,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private volatile long generation = -1L;
     private volatile boolean tunEstablished;
     private volatile boolean tunHasIpv6;
+    private volatile boolean foregroundPromoted;
     private static volatile java.lang.reflect.Method dohSetPhysicalIpv6Method;
     private static volatile boolean dohSetPhysicalIpv6LookedUp;
     private final java.util.concurrent.atomic.AtomicBoolean systemDpiTransitionEnded =
@@ -71,11 +72,17 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private Boolean pendingIpv6Target;
     private Runnable pendingPhysicalLossTask;
     private final java.util.concurrent.ExecutorService vpnExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "colgram-vpn-exec");
+                t.setDaemon(true);
+                t.setUncaughtExceptionHandler((th, ex) -> Log.e(TAG, "Uncaught in " + th.getName(), ex));
+                return t;
+            });
     private final java.util.concurrent.ExecutorService teardownExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "colgram-vpn-teardown");
                 t.setDaemon(true);
+                t.setUncaughtExceptionHandler((th, ex) -> Log.e(TAG, "Uncaught in " + th.getName(), ex));
                 return t;
             });
 
@@ -391,6 +398,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         runningService = this;
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            // Android 12-15 FGS contract: if ACTION_STOP is queued behind startForegroundService(ACTION_START),
+            // promote briefly before tearing down so ForegroundServiceDidNotStartInTimeException never fires.
+            if (!foregroundPromoted) {
+                startForegroundCompat();
+            }
             if (intent != null && intent.getBooleanExtra(EXTRA_FORCE_STOP, false)) {
                 forceStopAll(this);
                 return START_NOT_STICKY;
@@ -407,7 +419,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     if (generation == controlGeneration) stopProfile(this, profilePath);
                 }
             } else if (profilePath == null) {
-                try { stopForeground(true); } catch (Throwable ignored) {}
+                stopForegroundSafe();
                 stopSelf(startId);
             }
             return START_NOT_STICKY;
@@ -417,9 +429,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 handleAlwaysOnLaunch(startId);
                 return START_NOT_STICKY;
             }
-            if (intent == null) {
+            if (intent == null || !foregroundPromoted) {
                 startForegroundCompat();
-                stopForeground(true);
+                stopForegroundSafe();
             }
             stopSelf(startId);
             return START_NOT_STICKY;
@@ -440,7 +452,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             if (requestedGeneration != controlGeneration || !"starting".equals(controlState)
                     || path == null || !path.equals(controlProfile)) {
                 if (server == null) {
-                    stopForeground(true);
+                    stopForegroundSafe();
                     stopSelf(startId);
                 }
                 return START_NOT_STICKY;
@@ -751,6 +763,17 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         Log.i(TAG, "the engine is initialised, working in " + base.getAbsolutePath());
     }
 
+    private void stopForegroundSafe() {
+        foregroundPromoted = false;
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private boolean startForegroundCompat() {
         try {
             Notification notification = buildOngoingNotification();
@@ -759,10 +782,32 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             } else {
                 startForeground(FOREGROUND_ID, notification);
             }
+            foregroundPromoted = true;
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "startForegroundCompat failed: " + t.getClass().getSimpleName());
-            return false;
+            // Fallback bare notification without action PendingIntent in case OEM blocks action build.
+            try {
+                ensureNotificationChannel();
+                Notification.Builder fallback = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? new Notification.Builder(this, "colgram_vpn_status")
+                        : new Notification.Builder(this);
+                Notification minimal = fallback.setContentTitle("Colgram VPN")
+                        .setContentText("VPN")
+                        .setSmallIcon(android.R.drawable.ic_lock_lock)
+                        .setOngoing(true)
+                        .build();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(FOREGROUND_ID, minimal, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                } else {
+                    startForeground(FOREGROUND_ID, minimal);
+                }
+                foregroundPromoted = true;
+                return true;
+            } catch (Throwable fallbackErr) {
+                Log.w(TAG, "startForegroundCompat fallback failed: " + fallbackErr.getClass().getSimpleName());
+                return false;
+            }
         }
     }
 
@@ -815,6 +860,10 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     private void releaseResources() {
+        releaseResources(true);
+    }
+
+    private void releaseResources(boolean waitForServerClose) {
         boolean wasSystemDpi;
         final CommandServer serverToClose;
         synchronized (resourceLock) {
@@ -848,9 +897,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             appProfileAttached = false;
             serverToClose = server;
             server = null;
-            try {
-                stopForeground(true);
-            } catch (Throwable ignored) {}
+            stopForegroundSafe();
         }
         if (serverToClose != null) {
             Thread closer = new Thread(() -> {
@@ -862,11 +909,19 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 } catch (Throwable ignored) {}
             }, "colgram-libbox-close");
             closer.setDaemon(true);
+            closer.setUncaughtExceptionHandler((th, ex) -> Log.w(TAG, "libbox closer error: " + ex));
             closer.start();
+            // CG41 P0 #4: NEVER block Android's main thread (e.g. onDestroy()) waiting on closer.join()!
+            boolean onMainThread = false;
             try {
-                closer.join(SERVER_CLOSE_WAIT_MS);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
+                onMainThread = Looper.myLooper() == Looper.getMainLooper();
+            } catch (Throwable ignored) {}
+            if (waitForServerClose && !onMainThread) {
+                try {
+                    closer.join(SERVER_CLOSE_WAIT_MS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
         invalidateSystemVpnCachesViaCore();
@@ -899,7 +954,8 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     @Override
     public void onDestroy() {
         if (runningService == this) runningService = null;
-        releaseResources();
+        // CG41 P0 #4: Close libbox asynchronously — never call closer.join(1500) on the main thread!
+        releaseResources(false);
         try {
             vpnExecutor.shutdownNow();
         } catch (Throwable ignored) {}
@@ -1383,16 +1439,16 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     private static android.net.Network findBestPhysicalNetwork(android.net.ConnectivityManager cm) {
         if (cm == null) return null;
-        android.net.Network active = cm.getActiveNetwork();
-        if (active != null) {
-            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-            if (caps != null
-                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                return active;
-            }
-        }
         try {
+            android.net.Network active = cm.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps != null
+                        && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    return active;
+                }
+            }
             android.net.Network[] all = cm.getAllNetworks();
             if (all == null) return null;
             android.net.Network best = null;
@@ -1437,21 +1493,25 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private static boolean isPhysicalNetworkMetered(android.net.ConnectivityManager cm,
                                                     android.net.Network physical) {
         if (cm == null) return false;
-        android.net.Network target = physical != null ? physical : findBestPhysicalNetwork(cm);
-        if (target != null) {
-            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(target);
-            if (caps != null) {
-                return !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        try {
+            android.net.Network target = physical != null ? physical : findBestPhysicalNetwork(cm);
+            if (target != null) {
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(target);
+                if (caps != null) {
+                    return !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+                }
             }
-        }
-        android.net.Network active = cm.getActiveNetwork();
-        if (active != null) {
-            android.net.NetworkCapabilities activeCaps = cm.getNetworkCapabilities(active);
-            if (activeCaps != null && !activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                return cm.isActiveNetworkMetered();
+            android.net.Network active = cm.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities activeCaps = cm.getNetworkCapabilities(active);
+                if (activeCaps != null && !activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    return cm.isActiveNetworkMetered();
+                }
             }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
         }
-        return false;
     }
 
     // ---- what the engine asks for --------------------------------------------------------
@@ -1475,7 +1535,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         builder.setMtu(mtu);
         builder.setBlocking(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setMetered(isPhysicalNetworkMetered(cm, physical));
+            try {
+                builder.setMetered(isPhysicalNetworkMetered(cm, physical));
+            } catch (Throwable ignored) {}
         }
 
         final java.util.List<String> v4TunCidrs = new java.util.ArrayList<>();

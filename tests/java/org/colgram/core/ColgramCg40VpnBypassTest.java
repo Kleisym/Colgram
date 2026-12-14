@@ -182,6 +182,7 @@ public final class ColgramCg40VpnBypassTest {
             ColgramDpiBypass.ActiveSession s =
                     ColgramDpiBypass.registerActiveSessionAt(srv, up, true, true, now - 15_000L);
             s.onUpstreamRx(now - 12_000L);
+            s.onClientTx(now - 9_000L);
 
             ColgramDpiBypass.primeOverlayVpnHint(true);
             check(ColgramDpiBypass.isOverlayVpnActive(), "primeOverlayVpnHint(true) makes isOverlayVpnActive() true");
@@ -232,59 +233,31 @@ public final class ColgramCg40VpnBypassTest {
             check(ColgramTelegramWsBridge.shouldPrewarmL3WssOverRelay(1080, false),
                     "WSS L3_HOT_POOL prewarm stays enabled for non-MASQUE WSS-over-relay");
 
-            // 3. Direct-MTProto MASQUE pre-connect pool: 0ms checkout, 30s TTL, health & port checks
+            // 3. CG41 P0-2C: Idle unauth raw-TCP MASQUE pre-connect pool is DISABLED so remotely-FIN'd
+            //    sockets can never trigger a silent-EOF -> penalizeL3Relay -> recycleCarrier death spiral.
             Socket[] p1 = openLoopbackPair();
             Socket[] p2 = openLoopbackPair();
-            Socket[] p3 = openLoopbackPair();
             try {
                 long t0 = 2_000_000L;
-                check(ColgramTelegramWsBridge.MASQUE_DIRECT_PRECONNECT_TTL_MS == 30_000L,
-                        "MASQUE direct pre-connect TTL must be 30_000ms");
+                check(!ColgramTelegramWsBridge.MASQUE_DIRECT_PRECONNECT_ENABLED,
+                        "CG41 P0-2C: idle raw-TCP MASQUE_DIRECT_POOL pre-connect MUST be disabled");
                 check(ColgramTelegramWsBridge.offerMasqueDirectForTest("149.154.167.51", 443, masquePort, p1[0], t0),
-                        "Offer pre-connected DC2 socket");
+                        "Test harness can still stage an entry to verify rejection");
+                Socket rejected = ColgramTelegramWsBridge.takeMasqueDirectMtprotoPrewarmedAt(
+                        "149.154.167.51", 443, masquePort, t0 + 1_000L, false);
+                check(rejected == null && p1[0].isClosed(),
+                        "takeMasqueDirectMtprotoPrewarmedAt MUST reject and close stale pooled raw sockets");
+
+                // Wrong port -> miss & closed
                 check(ColgramTelegramWsBridge.offerMasqueDirectForTest("149.154.167.91", 443, masquePort, p2[0], t0),
-                        "Offer pre-connected DC4 socket");
-                check(ColgramTelegramWsBridge.masqueDirectPoolSizeForTest() == 2,
-                        "MASQUE direct pool holds 2 pre-connected Main-DC sockets");
-
-                // Wrong port -> miss
+                        "Stage DC4 entry");
                 check(ColgramTelegramWsBridge.takeMasqueDirectMtprotoPrewarmedAt(
-                                "149.154.167.51", 443, masquePort + 1, t0 + 1_000L, false) == null,
-                        "Mismatched masquePort must NOT check out stale direct socket");
-
-                // Re-offer DC2 (wrong-port miss evicted stale slot cleanly) and check valid 0ms hit
-                check(ColgramTelegramWsBridge.offerMasqueDirectForTest("149.154.167.51", 443, masquePort, p3[0], t0),
-                        "Offer fresh DC2 socket");
-                Socket hit = ColgramTelegramWsBridge.takeMasqueDirectMtprotoPrewarmedAt(
-                        "149.154.167.51", 443, masquePort, t0 + 29_999L, false);
-                check(hit == p3[0], "Valid checkout within 30s TTL must return pre-connected socket in 0ms");
-
-                // Expired (> 30s TTL) -> rejected & closed
-                Socket expired = ColgramTelegramWsBridge.takeMasqueDirectMtprotoPrewarmedAt(
-                        "149.154.167.91", 443, masquePort, t0 + 30_001L, false);
-                check(expired == null && p2[0].isClosed(),
-                        "Expired direct-MTProto pre-connect socket MUST be rejected and closed");
-
-                // End-to-end connectViaL3RelayCascade pops pre-connected socket in 0ms without touching network
-                Socket[] p4 = openLoopbackPair();
-                try {
-                    ColgramTelegramWsBridge.offerMasqueDirectForTest(
-                            "149.154.167.51", 443, masquePort, p4[0], System.currentTimeMillis());
-                    long tStart = System.nanoTime();
-                    Socket popped = ColgramDpiBypass.connectViaL3RelayCascade(
-                            "149.154.167.51", 443, 2_000, null, Collections.singletonList(masqueRelay));
-                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tStart);
-                    check(popped == p4[0],
-                            "connectViaL3RelayCascade MUST pop pre-connected direct-MTProto MASQUE socket");
-                    check(elapsedMs < 150L,
-                            "Pre-connected direct-MTProto checkout must complete near-0ms, took " + elapsedMs + "ms");
-                } finally {
-                    try { p4[0].close(); } catch (Throwable ignored) {}
-                    try { p4[1].close(); } catch (Throwable ignored) {}
-                }
+                                "149.154.167.91", 443, masquePort + 1, t0 + 1_000L, false) == null
+                        && p2[0].isClosed(),
+                        "Disabled pool must reject and close staged entry cleanly");
             } finally {
                 ColgramTelegramWsBridge.drainMasqueDirectPool();
-                for (Socket[] pair : new Socket[][]{p1, p2, p3}) {
+                for (Socket[] pair : new Socket[][]{p1, p2}) {
                     try { pair[0].close(); } catch (Throwable ignored) {}
                     try { pair[1].close(); } catch (Throwable ignored) {}
                 }

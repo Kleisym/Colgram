@@ -36,6 +36,10 @@ public class ColgramPluginManager {
     private static final String TAG = "ColgramPluginManager";
     private static final String PREFS_NAME = "colgram_plugins_prefs";
 
+    public interface ReloadListener {
+        void onPluginsReloaded(List<PluginInfo> plugins);
+    }
+
     public static class PluginInfo {
         public final String name;
         public final String fileName;
@@ -44,9 +48,14 @@ public class ColgramPluginManager {
         public final String version;
         public final String command;
         public final boolean builtIn;
+        public final boolean hasOnMessageHook;
         public boolean isEnabled = true;
 
         public PluginInfo(String name, String fileName, String description, String author, String version, String command, boolean isEnabled, boolean builtIn) {
+            this(name, fileName, description, author, version, command, isEnabled, builtIn, false);
+        }
+
+        public PluginInfo(String name, String fileName, String description, String author, String version, String command, boolean isEnabled, boolean builtIn, boolean hasOnMessageHook) {
             this.name = name;
             this.fileName = fileName;
             this.description = description;
@@ -55,14 +64,51 @@ public class ColgramPluginManager {
             this.command = command;
             this.isEnabled = isEnabled;
             this.builtIn = builtIn;
+            this.hasOnMessageHook = hasOnMessageHook;
         }
     }
 
     private static final List<PluginInfo> loadedPlugins = Collections.synchronizedList(new ArrayList<>());
     private static final Map<String, PluginInfo> activeCommands = Collections.synchronizedMap(new HashMap<>());
+    private static final Object RELOAD_LOCK = new Object();
+    private static final java.util.concurrent.CopyOnWriteArrayList<ReloadListener> reloadListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static final java.util.regex.Pattern ON_MESSAGE_DEF_PATTERN =
+            java.util.regex.Pattern.compile("^\\s*(?:async\\s+)?def\\s+on_message\\s*\\(");
     private static final ExecutorService PLUGIN_TASK_EXECUTOR = createBoundedPluginExecutor();
     private static volatile android.os.Handler cachedMainHandler;
+    private static volatile boolean initialized = false;
+    private static final java.util.concurrent.atomic.AtomicBoolean initInProgress =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private static Context appContext = null;
+
+    public static void addReloadListener(ReloadListener listener) {
+        if (listener != null && !reloadListeners.contains(listener)) {
+            reloadListeners.add(listener);
+        }
+    }
+
+    public static void removeReloadListener(ReloadListener listener) {
+        if (listener != null) {
+            reloadListeners.remove(listener);
+        }
+    }
+
+    static boolean detectOnMessageHook(String code) {
+        if (code == null || code.isEmpty()) return false;
+        int start = 0;
+        int len = code.length();
+        while (start < len) {
+            int nl = code.indexOf('\n', start);
+            String line = nl >= 0 ? code.substring(start, nl) : code.substring(start);
+            if (ON_MESSAGE_DEF_PATTERN.matcher(line).find()) {
+                return true;
+            }
+            if (nl < 0) break;
+            start = nl + 1;
+        }
+        return false;
+    }
 
     private static ExecutorService createBoundedPluginExecutor() {
         AtomicInteger seq = new AtomicInteger(1);
@@ -106,8 +152,16 @@ public class ColgramPluginManager {
 
     public static void init(Context context) {
         if (context == null) return;
-        appContext = context.getApplicationContext();
-        internalPluginsDir = new File(appContext.getFilesDir(), "plugins");
+        Context nextCtx = context.getApplicationContext();
+        File nextInternalDir = new File(nextCtx.getFilesDir(), "plugins");
+        if (initialized && internalPluginsDir != null && internalPluginsDir.equals(nextInternalDir)) {
+            return;
+        }
+        if (!initInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        appContext = nextCtx;
+        internalPluginsDir = nextInternalDir;
         // Defer filesystem setup, shim writes, and plugin directory scanning off the cold-start UI thread.
         Thread t = new Thread(() -> {
             try {
@@ -153,8 +207,11 @@ public class ColgramPluginManager {
                 installExteraCompatShim(internalPluginsDir);
                 installBundledCatalog();
                 reloadPlugins();
+                initialized = true;
             } catch (Throwable err) {
                 Log.e(TAG, "Failed to initialize ColgramPluginManager", err);
+            } finally {
+                initInProgress.set(false);
             }
         }, "colgram-plugins-init");
         t.setDaemon(true);
@@ -194,35 +251,56 @@ public class ColgramPluginManager {
                 || "chat_exporter.py".equals(fileName);
     }
 
-    public static synchronized void reloadPlugins() {
-        loadedPlugins.clear();
-        activeCommands.clear();
+    public static void reloadPlugins() {
+        List<PluginInfo> snapshot;
+        synchronized (RELOAD_LOCK) {
+            if (internalPluginsDir == null) return;
 
-        if (internalPluginsDir == null) return;
+            SharedPreferences prefs = appContext != null ? appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) : null;
 
-        SharedPreferences prefs = appContext != null ? appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) : null;
+            // Register internal plugins directory in Python sys.path
+            ColgramPythonEngine.addPythonPath(internalPluginsDir.getAbsolutePath());
+            if (externalPluginsDir != null && externalPluginsDir.exists()) {
+                ColgramPythonEngine.addPythonPath(externalPluginsDir.getAbsolutePath());
+            }
+            if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
+                ColgramPythonEngine.addPythonPath(legacyPublicPluginsDir.getAbsolutePath());
+            }
 
-        // Register internal plugins directory in Python sys.path
-        ColgramPythonEngine.addPythonPath(internalPluginsDir.getAbsolutePath());
-        if (externalPluginsDir != null && externalPluginsDir.exists()) {
-            ColgramPythonEngine.addPythonPath(externalPluginsDir.getAbsolutePath());
-        }
-        if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
-            ColgramPythonEngine.addPythonPath(legacyPublicPluginsDir.getAbsolutePath());
-        }
+            // Build fresh lists/maps completely off-lock during disk I/O so readers never see empty/partial state.
+            List<PluginInfo> nextPlugins = new ArrayList<>();
+            Map<String, PluginInfo> nextCommands = new HashMap<>();
+            java.util.Set<String> seenFileNames = new java.util.HashSet<>();
 
-        normalizePluginExtensions(internalPluginsDir);
-        normalizePluginExtensions(externalPluginsDir);
-        normalizePluginExtensionsToTarget(legacyPublicPluginsDir, internalPluginsDir);
-        scanDir(internalPluginsDir, prefs);
-        if (externalPluginsDir != null && externalPluginsDir.exists()) {
-            scanDir(externalPluginsDir, prefs);
+            normalizePluginExtensions(internalPluginsDir);
+            normalizePluginExtensions(externalPluginsDir);
+            normalizePluginExtensionsToTarget(legacyPublicPluginsDir, internalPluginsDir);
+            scanDir(internalPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
+            if (externalPluginsDir != null && externalPluginsDir.exists()) {
+                scanDir(externalPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
+            }
+            if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
+                scanDir(legacyPublicPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
+            }
+
+            // Atomically swap published plugin list & command map under the shared loadedPlugins monitor.
+            synchronized (loadedPlugins) {
+                loadedPlugins.clear();
+                loadedPlugins.addAll(nextPlugins);
+                activeCommands.clear();
+                activeCommands.putAll(nextCommands);
+            }
+            snapshot = Collections.unmodifiableList(new ArrayList<>(nextPlugins));
+            if (ColgramPythonEngine.isPythonReady()) {
+                syncActiveExteraPlugins();
+            }
         }
-        if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
-            scanDir(legacyPublicPluginsDir, prefs);
-        }
-        if (ColgramPythonEngine.isPythonReady()) {
-            syncActiveExteraPlugins();
+        for (ReloadListener listener : reloadListeners) {
+            try {
+                listener.onPluginsReloaded(snapshot);
+            } catch (Throwable t) {
+                Log.w(TAG, "reload listener error: " + t.getMessage());
+            }
         }
     }
 
@@ -306,7 +384,12 @@ public class ColgramPluginManager {
         }
     }
 
-    private static void scanDir(File dir, SharedPreferences prefs) {
+    private static void scanDir(
+            File dir,
+            SharedPreferences prefs,
+            List<PluginInfo> targetPlugins,
+            Map<String, PluginInfo> targetCommands,
+            java.util.Set<String> seenFileNames) {
         if (dir == null || !dir.exists()) return;
         File[] files = dir.listFiles((d, name) -> name.endsWith(".py"));
         if (files == null) return;
@@ -315,28 +398,23 @@ public class ColgramPluginManager {
             try {
                 String fileName = f.getName();
                 if ("extera_compat.py".equals(fileName)) continue;
-                boolean alreadyLoaded = false;
-                synchronized (loadedPlugins) {
-                    for (PluginInfo existing : loadedPlugins) {
-                        if (existing != null && fileName.equals(existing.fileName)) {
-                            alreadyLoaded = true;
-                            break;
-                        }
-                    }
-                }
-                if (alreadyLoaded) continue;
+                if (!seenFileNames.add(fileName)) continue;
                 String name = fileName.replace(".py", "");
                 String description = "Colgram Script Plugin";
                 String author = "Colgram Team";
                 String version = "1.0";
                 String command = "";
+                boolean hasOnMessageHook = false;
 
                 StringBuilder head = new StringBuilder();
                 try (BufferedReader r = new BufferedReader(new FileReader(f))) {
-                    String line;
+                    String rawLine;
                     int headLines = 0;
-                    while ((line = r.readLine()) != null) {
-                        line = line.trim();
+                    while ((rawLine = r.readLine()) != null) {
+                        if (!hasOnMessageHook && ON_MESSAGE_DEF_PATTERN.matcher(rawLine).find()) {
+                            hasOnMessageHook = true;
+                        }
+                        String line = rawLine.trim();
                         if (headLines++ < 120) head.append(line).append('\n');
                         if (line.startsWith("# name:")) description = line.substring(7).trim();
                         else if (line.startsWith("# title:")) name = line.substring(8).trim();
@@ -361,11 +439,11 @@ public class ColgramPluginManager {
 
                 boolean isEnabled = prefs == null || prefs.getBoolean("plugin_enabled_" + fileName, true);
                 boolean builtIn = dir.equals(internalPluginsDir) && isBundledFeature(fileName);
-                PluginInfo p = new PluginInfo(name, fileName, description, author, version, command, isEnabled, builtIn);
-                loadedPlugins.add(p);
+                PluginInfo p = new PluginInfo(name, fileName, description, author, version, command, isEnabled, builtIn, hasOnMessageHook);
+                targetPlugins.add(p);
 
                 if (isEnabled && !command.isEmpty()) {
-                    activeCommands.put(command, p);
+                    targetCommands.put(command, p);
                 }
 
             } catch (Throwable t) {
@@ -650,11 +728,12 @@ public class ColgramPluginManager {
         if (isOut || text == null || dialogId == 0L
                 || ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(dialogId)) return;
         final int safeAcc = account >= 0 && account < 5 ? account : ColgramPythonEngine.resolveSelectedAccount();
-        // Fast bail-out BEFORE scheduling any worker thread if zero enabled plugins exist!
+        // Fast bail-out BEFORE scheduling any worker thread or booting CPython when no enabled plugin defines on_message!
         List<PluginInfo> enabledPlugins = null;
         synchronized (loadedPlugins) {
             for (PluginInfo p : loadedPlugins) {
-                if (p != null && p.isEnabled && p.fileName != null && p.fileName.endsWith(".py")) {
+                if (p != null && p.isEnabled && p.hasOnMessageHook
+                        && p.fileName != null && p.fileName.endsWith(".py")) {
                     if (enabledPlugins == null) enabledPlugins = new ArrayList<>();
                     enabledPlugins.add(p);
                 }

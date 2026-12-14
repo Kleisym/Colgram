@@ -119,6 +119,7 @@ public final class ColgramUdpTunnel {
             boundPort = ss.getLocalPort();
             Thread t = new Thread(ColgramUdpTunnel::acceptLoop, "colgram-udp-tunnel");
             t.setDaemon(true);
+            t.setUncaughtExceptionHandler((th, ex) -> {});
             t.start();
             Log.i(TAG, "UDP-over-TCP front on 127.0.0.1:" + boundPort);
         } catch (Throwable e) {
@@ -199,6 +200,7 @@ public final class ColgramUdpTunnel {
     /** One client: a SOCKS5 UDP ASSOCIATE whose datagrams ride the control connection. */
     private static void serve(Socket client) {
         DatagramSocket upstream = null;
+        SocksUdpRelay relay = null;
         try {
             client.setTcpNoDelay(true);
             client.setSoTimeout(WRITE_TIMEOUT_MS);
@@ -266,7 +268,7 @@ public final class ColgramUdpTunnel {
             // the tunnel's UDP out through a proxy's egress. That needs UDP ASSOCIATE on that proxy,
             // which is a separate capability from CONNECT and not every node has it; where it is
             // missing the relay refuses and the direct socket is used instead.
-            SocksUdpRelay relay = SocksUdpRelay.open(udpRelayName);
+            relay = SocksUdpRelay.open(udpRelayName);
             if (relay != null) {
                 upstream = relay.socket();
                 Log.i(TAG, "udp leaving through SOCKS relay " + udpRelayName
@@ -294,18 +296,41 @@ public final class ColgramUdpTunnel {
             // A final handle for the reader. upstream is assigned in this method and cleared in
             // its finally block, so it is not effectively final and a lambda may not capture it.
             final DatagramSocket socket = upstream;
+            final SocksUdpRelay activeRelay = relay;
             try {
-                TUNNEL_POOL.execute(() -> pumpBack(socket, out, client, relay));
+                TUNNEL_POOL.execute(() -> pumpBack(socket, out, client, activeRelay));
             } catch (Throwable rejected) {
                 return;
             }
 
-            pumpFront(socket, in, relay);
+            pumpFront(socket, in, activeRelay);
         } catch (Throwable t) {
             Log.w(TAG, "session ended: " + t.getClass().getSimpleName());
         } finally {
-            if (upstream != null) upstream.close();
+            closeRelayQuietly(relay);
+            if (upstream != null) {
+                try { upstream.close(); } catch (Throwable ignored) {}
+            }
             try { client.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Closes both the UDP socket and the underlying SOCKS5 TCP control socket held by SocksUdpRelay. */
+    static void closeRelayQuietly(SocksUdpRelay relay) {
+        if (relay == null) return;
+        try {
+            DatagramSocket ds = relay.socket();
+            if (ds != null) ds.close();
+        } catch (Throwable ignored) {}
+        for (String fieldName : new String[]{"in", "out", "control"}) {
+            try {
+                java.lang.reflect.Field f = SocksUdpRelay.class.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                Object v = f.get(relay);
+                if (v instanceof java.io.Closeable) {
+                    ((java.io.Closeable) v).close();
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -383,8 +408,8 @@ public final class ColgramUdpTunnel {
         }
     }
 
-    /** Copies both ways until either side closes, then returns. */
-    private static void splice(Socket client, Socket up) throws Exception {
+    /** Copies both ways until both directions finish or a half-closed peer stalls past timeout. */
+    static void splice(Socket client, Socket up) throws Exception {
         java.io.InputStream cin = client.getInputStream();
         java.io.InputStream uin = up.getInputStream();
         java.io.OutputStream uout = up.getOutputStream();
@@ -395,6 +420,7 @@ public final class ColgramUdpTunnel {
                 try {
                     copyStream(uin, cout);
                 } finally {
+                    try { client.shutdownOutput(); } catch (Throwable ignored) {}
                     backDone.countDown();
                 }
             });
@@ -402,8 +428,16 @@ public final class ColgramUdpTunnel {
             backDone.countDown();
             return;
         }
-        copyStream(cin, uout);
-        backDone.await();
+        try {
+            copyStream(cin, uout);
+        } finally {
+            try { up.shutdownOutput(); } catch (Throwable ignored) {}
+        }
+        if (!backDone.await(5_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            try { up.close(); } catch (Throwable ignored) {}
+            try { client.close(); } catch (Throwable ignored) {}
+            backDone.await(1_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
     }
 
     private static void copyStream(java.io.InputStream in, java.io.OutputStream out) {
@@ -519,31 +553,9 @@ public final class ColgramUdpTunnel {
                     if (reply.getLength() <= skip) continue;
                 }
 
-                // Two length bytes, then RSV(2) FRAG(1) ATYP=IPv4(1) ADDR(4) PORT(2), then payload.
-                // That is 12 bytes of header, not 10, because the two length bytes are counted too.
-                int header = 12;
-                int body = reply.getLength() - skip;
-                int total = header + body;
-                byte[] frame = new byte[2 + total];
-                frame[0] = (byte) (total >>> 8);
-                frame[1] = (byte) total;
-                // The client strips the two length bytes and then reads FRAG at index 2 of what is
-                // left and ATYP at index 3, which puts FRAG at frame[4] here and ATYP at frame[5].
-                // ATYP was being written at frame[4], so the client read the value 1 as a fragment
-                // number and refused the reply:
-                //
-                //   quic: transport closed: unexpected socks fragment 0x01
-                //
-                // Every index below is written explicitly rather than left to the array default,
-                // because the whole fault was an index that happened to already be zero in one
-                // direction and not in the other.
-                frame[2] = 0;
-                frame[3] = 0;
-                frame[4] = 0;
-                frame[5] = 1;
-                byte[] addr = client.getLocalAddress().getAddress();
-                System.arraycopy(addr, 0, frame, 6, Math.min(addr.length, 4));
-                System.arraycopy(reply.getData(), reply.getOffset() + skip, frame, header, body);
+                byte[] frame = encodeUdpBackFrame(
+                        reply.getData(), reply.getOffset(), reply.getLength(), skip, client.getLocalAddress());
+                if (frame == null) continue;
 
                 // Guarded: the front thread and this one both write, and an interleaved write would
                 // corrupt the client's framing in a way that reads as a network fault.
@@ -556,6 +568,41 @@ public final class ColgramUdpTunnel {
         } catch (Throwable gone) {
             // The client went away or the socket closed; either way this reader's job is over.
         }
+    }
+
+    /**
+     * Encodes one length-prefixed SOCKS5 IPv4 UDP reply frame for the TCP control stream:
+     * {@code [2B length = 10 + body] [RSV(2)=0,0] [FRAG(1)=0] [ATYP(1)=1] [IPv4(4)] [PORT(2)=0,0] [body]}.
+     * Exact wire size is {@code 12 + body} bytes (no trailing +2 zero-byte corruption!).
+     */
+    static byte[] encodeUdpBackFrame(byte[] replyData, int replyOffset, int replyLen,
+                                     int skip, InetAddress localAddr) {
+        int body = replyLen - skip;
+        if (body < 0 || replyData == null || replyOffset + skip + body > replyData.length) {
+            return null;
+        }
+        final int socksHeader = 10; // RSV(2) FRAG(1) ATYP=IPv4(1) ADDR(4) PORT(2)
+        final int frameBodyLen = socksHeader + body;
+        final int payloadOff = 2 + socksHeader; // 12
+        byte[] frame = new byte[payloadOff + body];
+        frame[0] = (byte) (frameBodyLen >>> 8);
+        frame[1] = (byte) frameBodyLen;
+        frame[2] = 0;
+        frame[3] = 0;
+        frame[4] = 0;
+        frame[5] = 1;
+        if (localAddr != null) {
+            byte[] addr = localAddr.getAddress();
+            if (addr != null) {
+                System.arraycopy(addr, 0, frame, 6, Math.min(addr.length, 4));
+            }
+        }
+        frame[10] = 0;
+        frame[11] = 0;
+        if (body > 0) {
+            System.arraycopy(replyData, replyOffset + skip, frame, payloadOff, body);
+        }
+        return frame;
     }
 
     /** Read exactly len bytes, or fail. A partial read must never be mistaken for data. */

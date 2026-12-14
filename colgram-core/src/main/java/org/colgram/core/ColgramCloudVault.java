@@ -464,28 +464,50 @@ public final class ColgramCloudVault {
         try {
             Class<?> uc = Class.forName("org.telegram.messenger.UserConfig");
             int acc = uc.getField("selectedAccount").getInt(null);
+            Class<?> aiClass = Class.forName("org.telegram.messenger.AccountInstance");
+            Object accountInstance = aiClass.getMethod("getInstance", int.class).invoke(null, acc);
+            if (accountInstance == null) return 0;
             Class<?> smh = Class.forName("org.telegram.messenger.SendMessagesHelper");
             java.util.ArrayList<String> paths = new java.util.ArrayList<>(1);
             paths.add(file.getAbsolutePath());
             java.util.ArrayList<String> origs = new java.util.ArrayList<>(1);
             origs.add(file.getName());
-            java.util.ArrayList<String> mimes = new java.util.ArrayList<>(1);
-            mimes.add(guessMimeType(file.getName()));
-            smh.getMethod("prepareSendingDocuments",
-                    java.util.ArrayList.class, java.util.ArrayList.class, java.util.ArrayList.class,
-                    String.class, String.class, long.class,
-                    Class.forName("org.telegram.messenger.MessageObject"),
-                    Class.forName("org.telegram.messenger.MessageObject"),
-                    Class.forName("org.telegram.tgnet.TLRPC$ReplyMarkup"),
-                    boolean.class, int.class,
-                    Class.forName("org.telegram.messenger.MessageObject"),
-                    String.class, int.class, boolean.class)
-                    .invoke(null, paths, origs, mimes, caption, null, dialogId,
-                            null, null, null, true, 0, null, null, acc, false);
+            String mime = guessMimeType(file.getName());
+
+            java.lang.reflect.Method targetMethod = resolvePrepareSendingDocumentsMethod(smh, aiClass);
+            if (targetMethod == null) return 0;
+            targetMethod.invoke(null,
+                    accountInstance, paths, origs, null, caption, mime, dialogId,
+                    null, null, null, null, null, true, 0, null, null, 0L, false, 0L);
             return (int) (System.currentTimeMillis() / 1000L);
         } catch (Throwable ignored) {
             return 0;
         }
+    }
+
+    static java.lang.reflect.Method resolvePrepareSendingDocumentsMethod(Class<?> smhClass, Class<?> accountInstanceClass) {
+        if (smhClass == null || accountInstanceClass == null) return null;
+        java.lang.reflect.Method charSeqFallback = null;
+        for (java.lang.reflect.Method m : smhClass.getMethods()) {
+            if (!"prepareSendingDocuments".equals(m.getName())) continue;
+            if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length != 19) continue;
+            if (!p[0].isAssignableFrom(accountInstanceClass)) continue;
+            if (p[1] != java.util.ArrayList.class || p[2] != java.util.ArrayList.class || p[3] != java.util.ArrayList.class) {
+                continue;
+            }
+            if (p[5] != String.class || p[6] != long.class) continue;
+            if (p[12] != boolean.class || p[13] != int.class) continue;
+            if (p[16] != long.class || p[17] != boolean.class || p[18] != long.class) continue;
+            if (p[4] == String.class) {
+                return m;
+            }
+            if (p[4] == CharSequence.class) {
+                charSeqFallback = m;
+            }
+        }
+        return charSeqFallback;
     }
 
     private static void putAndFlush(VaultItem item) {

@@ -340,8 +340,9 @@ public final class ColgramCg38DirectWssTest {
                 check(tracked.mainDc,
                         "ActiveSession.mainDc MUST become true once +4 Obfuscated2 header is parsed");
 
-                // Simulate wedged "Обновление..." silent for 9s (>= 8s threshold)
+                // Simulate wedged "Обновление..." silent for 9s (>= 8s threshold) with unreplied TX
                 tracked.onUpstreamRx(now - 9_000L);
+                tracked.onClientTx(now - 8_500L);
                 long t0 = System.nanoTime();
                 int reaped = ColgramDpiBypass.reapWedgedUpdatingMainDcSessionsAt(now, 8_000L);
                 check(reaped == 1,

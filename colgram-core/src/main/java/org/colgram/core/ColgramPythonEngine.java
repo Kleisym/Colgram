@@ -158,7 +158,7 @@ public class ColgramPythonEngine {
 
                 if (!isStarted) {
                     Object platform = platformClass.getConstructor(Context.class).newInstance(appContext);
-                    Method startMethod = pythonClass.getMethod("start", Class.forName("com.chaquo.python.PythonPlatform"));
+                    Method startMethod = pythonClass.getMethod("start", Class.forName("com.chaquo.python.Python$Platform"));
                     startMethod.invoke(null, platform);
                 }
 
@@ -606,6 +606,8 @@ public class ColgramPythonEngine {
                 try {
                     if (!args.isEmpty()) count = Integer.parseInt(args.trim());
                 } catch (Exception ignored) {}
+                if (count < 1) count = 1;
+                if (count > 100) count = 100;
                 deleteLastMessages(safeAcc, dialogId, count);
                 return true;
 
@@ -1010,7 +1012,8 @@ public class ColgramPythonEngine {
     }
 
     /**
-     * Deletes the most recent `count` outgoing messages from `dialogId` loaded in MessagesController.
+     * Deletes the most recent `count` outgoing messages from `dialogId` by querying `messages_v2`
+     * on `MessagesStorage.storageQueue` before dispatching `MessagesController.deleteMessages` on main thread.
      */
     public static void deleteLastMessages(long dialogId, int count) {
         deleteLastMessages(resolveSelectedAccount(), dialogId, count);
@@ -1018,14 +1021,74 @@ public class ColgramPythonEngine {
 
     public static void deleteLastMessages(int account, long dialogId, int count) {
         if (count <= 0 || dialogId == 0L || account < 0 || account >= 5) return;
+        final int safeCount = Math.min(count, 100);
         try {
-            Class<?> mcClass = Class.forName("org.telegram.messenger.MessagesController");
-            int currentAccount = account;
+            final Class<?> mcClass = Class.forName("org.telegram.messenger.MessagesController");
+            final Object mc = mcClass.getMethod("getInstance", int.class).invoke(null, account);
+            final Class<?> encryptedChatClass = Class.forName("org.telegram.tgnet.TLRPC$EncryptedChat");
+            final Class<?> msClass = Class.forName("org.telegram.messenger.MessagesStorage");
+            final Object ms = msClass.getMethod("getInstance", int.class).invoke(null, account);
+            final Object storageQueue = msClass.getMethod("getStorageQueue").invoke(ms);
+            final Method postRunnable = storageQueue.getClass().getMethod("postRunnable", Runnable.class);
 
-            Object mc = mcClass.getMethod("getInstance", int.class).invoke(null, currentAccount);
+            postRunnable.invoke(storageQueue, (Runnable) () -> {
+                java.util.ArrayList<Integer> idsToDelete = new java.util.ArrayList<>();
+                Object cursor = null;
+                try {
+                    Object db = msClass.getMethod("getDatabase").invoke(ms);
+                    if (db != null) {
+                        Method queryFinalized = db.getClass().getMethod("queryFinalized", String.class, Object[].class);
+                        cursor = queryFinalized.invoke(db,
+                                "SELECT mid FROM messages_v2 WHERE uid = ? AND out = 1 AND mid > 0 ORDER BY mid DESC LIMIT ?",
+                                new Object[]{ dialogId, safeCount });
+                        if (cursor != null) {
+                            Method nextMethod = cursor.getClass().getMethod("next");
+                            Method intValueMethod = cursor.getClass().getMethod("intValue", int.class);
+                            while (Boolean.TRUE.equals(nextMethod.invoke(cursor))) {
+                                int mid = ((Number) intValueMethod.invoke(cursor, 0)).intValue();
+                                if (mid > 0) {
+                                    idsToDelete.add(mid);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable sqlErr) {
+                    Log.w(TAG, "deleteLastMessages SQLite query failed: " + sqlErr.getMessage());
+                } finally {
+                    if (cursor != null) {
+                        try {
+                            cursor.getClass().getMethod("dispose").invoke(cursor);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+
+                final java.util.ArrayList<Integer> queriedIds = idsToDelete;
+                postToMain(() -> {
+                    try {
+                        java.util.ArrayList<Integer> finalIds = queriedIds;
+                        if (finalIds.isEmpty()) {
+                            finalIds = collectOutgoingDialogPreviewIdsOnMain(mcClass, mc, dialogId, safeCount);
+                        }
+                        if (finalIds.isEmpty()) return;
+                        mcClass.getMethod("deleteMessages", java.util.ArrayList.class, java.util.ArrayList.class,
+                                        encryptedChatClass, long.class, int.class, boolean.class, int.class)
+                                .invoke(mc, finalIds, null, null, dialogId, 0, true, 0);
+                    } catch (Throwable inner) {
+                        Log.w(TAG, "deleteLastMessages dispatch failed: " + inner.getMessage());
+                    }
+                });
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "deleteLastMessages failed: " + t.getMessage());
+        }
+    }
+
+    private static java.util.ArrayList<Integer> collectOutgoingDialogPreviewIdsOnMain(
+            Class<?> mcClass, Object mc, long dialogId, int count) {
+        java.util.ArrayList<Integer> idsToDelete = new java.util.ArrayList<>();
+        try {
             Object dialogMap = mcClass.getField("dialogMessage").get(mc);
-            if (dialogMap == null) return;
-
+            if (dialogMap == null) return idsToDelete;
             Object listObj = null;
             for (Method m : dialogMap.getClass().getMethods()) {
                 if ("get".equals(m.getName()) && m.getParameterTypes().length == 1
@@ -1034,45 +1097,24 @@ public class ColgramPythonEngine {
                     break;
                 }
             }
-            if (!(listObj instanceof java.util.List)) return;
-
+            if (!(listObj instanceof java.util.List)) return idsToDelete;
             java.util.List<?> msgs = (java.util.List<?>) listObj;
-            java.util.ArrayList<Integer> idsToDelete = new java.util.ArrayList<>();
             Class<?> msgObjClass = Class.forName("org.telegram.messenger.MessageObject");
             Method isOutMethod = msgObjClass.getMethod("isOut");
             Method getIdMethod = msgObjClass.getMethod("getId");
-
             for (Object msg : msgs) {
                 if (msg == null) continue;
-                Object isOut = isOutMethod.invoke(msg);
-                if (Boolean.TRUE.equals(isOut)) {
+                if (Boolean.TRUE.equals(isOutMethod.invoke(msg))) {
                     int id = ((Number) getIdMethod.invoke(msg)).intValue();
-                    if (id > 0) {
-                        idsToDelete.add(id);
-                    }
+                    if (id > 0) idsToDelete.add(id);
                 }
             }
-            if (idsToDelete.isEmpty()) return;
-
             java.util.Collections.sort(idsToDelete, java.util.Collections.reverseOrder());
             if (idsToDelete.size() > count) {
-                idsToDelete = new java.util.ArrayList<>(idsToDelete.subList(0, count));
+                return new java.util.ArrayList<>(idsToDelete.subList(0, count));
             }
-
-            Class<?> encryptedChatClass = Class.forName("org.telegram.tgnet.TLRPC$EncryptedChat");
-            final java.util.ArrayList<Integer> finalIds = idsToDelete;
-            postToMain(() -> {
-                try {
-                    mcClass.getMethod("deleteMessages", java.util.ArrayList.class, java.util.ArrayList.class,
-                                    encryptedChatClass, long.class, int.class, boolean.class, int.class)
-                            .invoke(mc, finalIds, null, null, dialogId, 0, true, 0);
-                } catch (Throwable inner) {
-                    Log.w(TAG, "deleteLastMessages dispatch failed: " + inner.getMessage());
-                }
-            });
-        } catch (Throwable t) {
-            Log.w(TAG, "deleteLastMessages failed: " + t.getMessage());
-        }
+        } catch (Throwable ignored) {}
+        return idsToDelete;
     }
 
     public interface ScriptCallback {

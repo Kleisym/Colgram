@@ -480,6 +480,7 @@ public final class ColgramCg37DirectBypassTest {
             ColgramDpiBypass.ActiveSession sWedged =
                     ColgramDpiBypass.registerActiveSessionAt(wedgedSrv, upWedged, true, true, now - 10_000L);
             sWedged.onUpstreamRx(now - 9_000L); // Established Main-DC wedged silent for 9s (>8s)
+            sWedged.onClientTx(now - 8_500L); // Unreplied TX waiting > 8s
 
             ColgramDpiBypass.ActiveSession sHealthy =
                     ColgramDpiBypass.registerActiveSessionAt(healthySrv, upHealthy, true, true, now - 10_000L);

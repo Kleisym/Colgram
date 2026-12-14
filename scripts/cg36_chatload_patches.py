@@ -108,33 +108,69 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
 
     changed = False
 
-    # 1. Expose thread-safe server-query cooldown clearer on MessagesController
+    # 1. Expose thread-safe server-query cooldown clearer on MessagesController (dialogId + threadMessageId for Saved Messages)
     changed |= _patch_eol_variants(
         path,
         [
-            "    private LongSparseArray<Long> lastSavedServerQueryTime = new LongSparseArray<>();\n"
-            "    private LongSparseArray<Long> lastServerQueryTime = new LongSparseArray<>();",
-        ],
-        (
-            "    private LongSparseArray<Long> lastSavedServerQueryTime = new LongSparseArray<>();\n"
-            "    private LongSparseArray<Long> lastServerQueryTime = new LongSparseArray<>();\n\n"
             "    // colgram-cg36-clear-query-cooldown\n"
             "    public void colgramClearServerQueryCooldown(long dialogId) {\n"
             "        Utilities.stageQueue.postRunnable(() -> {\n"
             "            lastServerQueryTime.remove(dialogId);\n"
             "            lastSavedServerQueryTime.remove(dialogId);\n"
             "        });\n"
+            "    }",
+            "    private LongSparseArray<Long> lastSavedServerQueryTime = new LongSparseArray<>();\n"
+            "    private LongSparseArray<Long> lastServerQueryTime = new LongSparseArray<>();",
+        ],
+        (
+            "    // colgram-cg36-clear-query-cooldown\n"
+            "    // colgram-cg41-clear-saved-cooldown-thread\n"
+            "    public void colgramClearServerQueryCooldown(long dialogId) {\n"
+            "        colgramClearServerQueryCooldown(dialogId, 0L);\n"
+            "    }\n\n"
+            "    public void colgramClearServerQueryCooldown(long dialogId, long threadMessageId) {\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            lastServerQueryTime.remove(dialogId);\n"
+            "            lastSavedServerQueryTime.remove(dialogId);\n"
+            "            if (threadMessageId != 0L) {\n"
+            "                lastSavedServerQueryTime.remove(threadMessageId);\n"
+            "            }\n"
+            "        });\n"
+            "    }"
+        ) if "// colgram-cg36-clear-query-cooldown" in _read_norm(path)[0] else (
+            "    private LongSparseArray<Long> lastSavedServerQueryTime = new LongSparseArray<>();\n"
+            "    private LongSparseArray<Long> lastServerQueryTime = new LongSparseArray<>();\n\n"
+            "    // colgram-cg36-clear-query-cooldown\n"
+            "    // colgram-cg41-clear-saved-cooldown-thread\n"
+            "    public void colgramClearServerQueryCooldown(long dialogId) {\n"
+            "        colgramClearServerQueryCooldown(dialogId, 0L);\n"
+            "    }\n\n"
+            "    public void colgramClearServerQueryCooldown(long dialogId, long threadMessageId) {\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            lastServerQueryTime.remove(dialogId);\n"
+            "            lastSavedServerQueryTime.remove(dialogId);\n"
+            "            if (threadMessageId != 0L) {\n"
+            "                lastSavedServerQueryTime.remove(threadMessageId);\n"
+            "            }\n"
+            "        });\n"
             "    }"
         ),
-        "MessagesController add colgramClearServerQueryCooldown helper (CG36)",
+        "MessagesController add colgramClearServerQueryCooldown(dialogId, threadMessageId) helper (CG36+CG41)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-clear-query-cooldown",
+        marker="// colgram-cg41-clear-saved-cooldown-thread",
     )
 
-    # 2. Clear stale empty-chat server-query cooldowns whenever connection transitions to Connected
+    # 2. Clear stale empty-chat server-query cooldowns and getDifference stall backoff on ConnectionStateConnected
     changed |= _patch_eol_variants(
         path,
         [
+            "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+            "            if (getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateConnected) {\n"
+            "                // colgram-cg36-clear-cooldown-on-connect\n"
+            "                Utilities.stageQueue.postRunnable(() -> {\n"
+            "                    lastServerQueryTime.clear();\n"
+            "                    lastSavedServerQueryTime.clear();\n"
+            "                });",
             "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
             "            if (getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateConnected\n"
             "                    && colgramDialogsRetryPending.size() > 0) {\n"
@@ -152,6 +188,20 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
             "            if (getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateConnected) {\n"
             "                // colgram-cg36-clear-cooldown-on-connect\n"
+            "                // colgram-cg41-reset-diff-backoff-on-connect\n"
+            "                colgramDiffAuthRevokedAtMs = 0L;\n"
+            "                colgramConsecutiveDiffStalls = 0;\n"
+            "                Utilities.stageQueue.postRunnable(() -> {\n"
+            "                    lastServerQueryTime.clear();\n"
+            "                    lastSavedServerQueryTime.clear();\n"
+            "                });"
+        ) if "// colgram-cg36-clear-cooldown-on-connect" in _read_norm(path)[0] else (
+            "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+            "            if (getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateConnected) {\n"
+            "                // colgram-cg36-clear-cooldown-on-connect\n"
+            "                // colgram-cg41-reset-diff-backoff-on-connect\n"
+            "                colgramDiffAuthRevokedAtMs = 0L;\n"
+            "                colgramConsecutiveDiffStalls = 0;\n"
             "                Utilities.stageQueue.postRunnable(() -> {\n"
             "                    lastServerQueryTime.clear();\n"
             "                    lastSavedServerQueryTime.clear();\n"
@@ -168,15 +218,24 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "            }\n"
             "        } else if (id == NotificationCenter.currentUserPremiumStatusChanged) {"
         ),
-        "MessagesController clear stale empty-chat query cooldown on ConnectionStateConnected (CG36)",
+        "MessagesController clear stale empty-chat query cooldown & getDifference stall backoff on ConnectionStateConnected (CG36+CG41)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-clear-cooldown-on-connect",
+        marker="// colgram-cg41-reset-diff-backoff-on-connect",
     )
 
-    # 3. Bind TL_messages_getPeerDialogs to classGuid and clear cooldown on error
+    # 3. Bind TL_messages_getPeerDialogs to classGuid and clear cooldown (including threadMessageId) on error
     changed |= _patch_eol_variants(
         path,
         [
+            "                        } else {\n"
+            "                            colgramClearServerQueryCooldown(dialogId);\n"
+            "                            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error);\n"
+            "                            });\n"
+            "                        }\n"
+            "                    });\n"
+            "                    getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);\n"
+            "                    return;",
             "                    getConnectionsManager().sendRequest(req, (response, error) -> {\n"
             "                        if (response != null) {\n"
             "                            TLRPC.TL_messages_peerDialogs res = (TLRPC.TL_messages_peerDialogs) response;\n"
@@ -203,6 +262,17 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                    return;",
         ],
         (
+            "                        } else {\n"
+            "                            // colgram-cg41-peer-dialogs-clear-thread\n"
+            "                            colgramClearServerQueryCooldown(dialogId, threadMessageId);\n"
+            "                            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error);\n"
+            "                            });\n"
+            "                        }\n"
+            "                    });\n"
+            "                    getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);\n"
+            "                    return;"
+        ) if "// colgram-cg36-peer-dialogs-bind-and-clear" in _read_norm(path)[0] else (
             "                    // colgram-cg36-peer-dialogs-bind-and-clear\n"
             "                    int colgramPeerDialogsReqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
             "                        if (response != null) {\n"
@@ -222,7 +292,8 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                                loadMessagesInternal(dialogId, mergeDialogId, loadInfo, count, max_id, offset_date, false, minDate, classGuid, load_type, 0, 0, threadMessageId, loadIndex, first_unread, unread_count, last_date, queryFromServer, mentionsCount, false, processMessages, isTopic, null, 0L);\n"
             "                            }\n"
             "                        } else {\n"
-            "                            colgramClearServerQueryCooldown(dialogId);\n"
+            "                            // colgram-cg41-peer-dialogs-clear-thread\n"
+            "                            colgramClearServerQueryCooldown(dialogId, threadMessageId);\n"
             "                            AndroidUtilities.runOnUIThread(() -> {\n"
             "                                getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error);\n"
             "                            });\n"
@@ -231,15 +302,18 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                    getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);\n"
             "                    return;"
         ),
-        "MessagesController bind getPeerDialogs to classGuid and clear cooldown on error (CG36)",
+        "MessagesController bind getPeerDialogs to classGuid and clear cooldown with threadMessageId on error (CG36+CG41)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-peer-dialogs-bind-and-clear",
+        marker="// colgram-cg41-peer-dialogs-clear-thread",
     )
 
-    # 4. Clear cooldown on TL_messages_getHistory & TL_messages_getSavedHistory error
+    # 4. Clear cooldown (including threadMessageId) on TL_messages_getHistory & TL_messages_getSavedHistory error
     changed |= _patch_eol_variants(
         path,
         [
+            "                        // colgram-cg36-gethistory-clear-cooldown\n"
+            "                        colgramClearServerQueryCooldown(dialogId);\n"
+            "                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));",
             "                        processLoadedMessages(res, res.messages.size(), dialogId, mergeDialogId, count, mid, offset_date, false, classGuid, first_unread, last_message_id, unread_count, last_date, load_type, false, mode, threadMessageId, loadIndex, queryFromServer, mentionsCount, processMessages, isTopic, null);\n"
             "                    } else {\n"
             "                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));\n"
@@ -251,10 +325,16 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "    }",
         ],
         (
+            "                        // colgram-cg36-gethistory-clear-cooldown\n"
+            "                        // colgram-cg41-gethistory-clear-thread\n"
+            "                        colgramClearServerQueryCooldown(dialogId, threadMessageId);\n"
+            "                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));"
+        ) if "// colgram-cg36-gethistory-clear-cooldown" in _read_norm(path)[0] else (
             "                        processLoadedMessages(res, res.messages.size(), dialogId, mergeDialogId, count, mid, offset_date, false, classGuid, first_unread, last_message_id, unread_count, last_date, load_type, false, mode, threadMessageId, loadIndex, queryFromServer, mentionsCount, processMessages, isTopic, null);\n"
             "                    } else {\n"
             "                        // colgram-cg36-gethistory-clear-cooldown\n"
-            "                        colgramClearServerQueryCooldown(dialogId);\n"
+            "                        // colgram-cg41-gethistory-clear-thread\n"
+            "                        colgramClearServerQueryCooldown(dialogId, threadMessageId);\n"
             "                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));\n"
             "                    }\n"
             "                });\n"
@@ -263,9 +343,9 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "        }\n"
             "    }"
         ),
-        "MessagesController clear server-query cooldown on TL_messages_getHistory error (CG36)",
+        "MessagesController clear server-query cooldown with threadMessageId on TL_messages_getHistory error (CG36+CG41)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-gethistory-clear-cooldown",
+        marker="// colgram-cg41-gethistory-clear-thread",
     )
 
     # 5. Do NOT pre-stamp lastServerQueryTime / lastSavedServerQueryTime BEFORE the server responds!
@@ -323,6 +403,185 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         marker="// colgram-cg36-stamp-confirmed-empty",
     )
 
+    # 6. CG41: Eliminate 5-minute getDifference incoming-message sync blackout on transient network stalls
+    #    (keep 5m lockout strictly for actual 401 auth errors or bots; use bounded short backoff for network stalls)
+    if "colgramConsecutiveDiffStalls" in _read_norm(path)[0]:
+        changed |= _patch_eol_variants(
+            path,
+            [
+                "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
+                "                boolean colgramIsBot = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;\n"
+                "                if (colgramIsBot || colgramStalls >= 3) {\n"
+                "                    colgramDiffAuthRevokedAtMs = colgramWatchNow;\n"
+                "                    FileLog.w(\"colgram: pausing getDifference retries for 5m after \" + colgramStalls\n"
+                "                            + \" stalls (bot=\" + colgramIsBot + \", slot=\" + currentAccount + \")\");\n"
+                "                } else {\n"
+                "                    Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
+                "                }",
+            ],
+            (
+                "                // colgram-cg41-no-5m-diff-stall-blackout\n"
+                "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
+                "                boolean colgramIsBot = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;\n"
+                "                if (colgramIsBot) {\n"
+                "                    colgramDiffAuthRevokedAtMs = colgramWatchNow;\n"
+                "                    FileLog.w(\"colgram: pausing bot getDifference retries for 5m after \" + colgramStalls\n"
+                "                            + \" stalls (slot=\" + currentAccount + \")\");\n"
+                "                } else {\n"
+                "                    long colgramStallBackoffMs = colgramStalls <= 2 ? 600L : Math.min(15_000L, 3_000L * (colgramStalls - 1));\n"
+                "                    Utilities.stageQueue.postRunnable(this::getDifference, colgramStallBackoffMs);\n"
+                "                }"
+            ),
+            "MessagesController avoid 5m getDifference blackout on transient network stalls (CG41)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg41-no-5m-diff-stall-blackout",
+        )
+
+    # 7. CG41: Serialize resetDialogs RPC callbacks onto Utilities.stageQueue so watchdog never races resetDialogsPinned/resetDialogsAll
+    if "colgramResetDialogsGen" in _read_norm(path)[0]:
+        changed |= _patch_eol_variants(
+            path,
+            [
+                "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
+                "            colgramResetPinnedReqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+                "                if (resetGen != colgramResetDialogsGen) {\n"
+                "                    return;\n"
+                "                }\n"
+                "                colgramResetPinnedReqId = 0;\n"
+                "                if (response != null) {\n"
+                "                    resetDialogsPinned = (TLRPC.TL_messages_peerDialogs) response;\n"
+                "                    for (int a = 0; a < resetDialogsPinned.dialogs.size(); a++) {\n"
+                "                        TLRPC.Dialog d = resetDialogsPinned.dialogs.get(a);\n"
+                "                        d.pinned = true;\n"
+                "                    }\n"
+                "                    resetDialogs(false, seq, newPts, date, qts);\n"
+                "                } else {\n"
+                "                    colgramResetDialogsGen++;\n"
+                "                    int siblingReq = colgramResetAllReqId;\n"
+                "                    colgramResetAllReqId = 0;\n"
+                "                    if (siblingReq != 0) {\n"
+                "                        getConnectionsManager().cancelRequest(siblingReq, true);\n"
+                "                    }\n"
+                "                    resetingDialogs = false;\n"
+                "                    colgramResetDialogsSinceMs = 0L;\n"
+                "                    resetDialogsPinned = null;\n"
+                "                    resetDialogsAll = null;\n"
+                "                    gettingDifference = false;\n"
+                "                    colgramGettingDifferenceSinceMs = 0L;\n"
+                "                    colgramGetDifferenceReqId = 0;\n"
+                "                    getConnectionsManager().setIsUpdating(false);\n"
+                "                    if (error == null || error.code != 401) {\n"
+                "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+                "                    }\n"
+                "                }\n"
+                "            });\n"
+                "            TLRPC.TL_messages_getDialogs req2 = new TLRPC.TL_messages_getDialogs();\n"
+                "            req2.limit = 100;\n"
+                "            req2.exclude_pinned = true;\n"
+                "            req2.offset_peer = new TLRPC.TL_inputPeerEmpty();\n"
+                "            colgramResetAllReqId = getConnectionsManager().sendRequest(req2, (response, error) -> {\n"
+                "                if (resetGen != colgramResetDialogsGen) {\n"
+                "                    return;\n"
+                "                }\n"
+                "                colgramResetAllReqId = 0;\n"
+                "                if (error == null && response != null) {\n"
+                "                    resetDialogsAll = (TLRPC.messages_Dialogs) response;\n"
+                "                    resetDialogs(false, seq, newPts, date, qts);\n"
+                "                } else {\n"
+                "                    colgramResetDialogsGen++;\n"
+                "                    int siblingReq = colgramResetPinnedReqId;\n"
+                "                    colgramResetPinnedReqId = 0;\n"
+                "                    if (siblingReq != 0) {\n"
+                "                        getConnectionsManager().cancelRequest(siblingReq, true);\n"
+                "                    }\n"
+                "                    resetingDialogs = false;\n"
+                "                    colgramResetDialogsSinceMs = 0L;\n"
+                "                    resetDialogsPinned = null;\n"
+                "                    resetDialogsAll = null;\n"
+                "                    gettingDifference = false;\n"
+                "                    colgramGettingDifferenceSinceMs = 0L;\n"
+                "                    colgramGetDifferenceReqId = 0;\n"
+                "                    getConnectionsManager().setIsUpdating(false);\n"
+                "                    if (error == null || error.code != 401) {\n"
+                "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+                "                    }\n"
+                "                }\n"
+                "            });",
+            ],
+            (
+                "            // colgram-cg41-resetdialogs-stagequeue-sync\n"
+                "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
+                "            colgramResetPinnedReqId = getConnectionsManager().sendRequest(req, (response, error) -> Utilities.stageQueue.postRunnable(() -> {\n"
+                "                if (resetGen != colgramResetDialogsGen) {\n"
+                "                    return;\n"
+                "                }\n"
+                "                colgramResetPinnedReqId = 0;\n"
+                "                if (response != null) {\n"
+                "                    TLRPC.TL_messages_peerDialogs pinnedRes = (TLRPC.TL_messages_peerDialogs) response;\n"
+                "                    for (int a = 0; a < pinnedRes.dialogs.size(); a++) {\n"
+                "                        TLRPC.Dialog d = pinnedRes.dialogs.get(a);\n"
+                "                        d.pinned = true;\n"
+                "                    }\n"
+                "                    resetDialogsPinned = pinnedRes;\n"
+                "                    resetDialogs(false, seq, newPts, date, qts);\n"
+                "                } else {\n"
+                "                    colgramResetDialogsGen++;\n"
+                "                    int siblingReq = colgramResetAllReqId;\n"
+                "                    colgramResetAllReqId = 0;\n"
+                "                    if (siblingReq != 0) {\n"
+                "                        getConnectionsManager().cancelRequest(siblingReq, true);\n"
+                "                    }\n"
+                "                    resetingDialogs = false;\n"
+                "                    colgramResetDialogsSinceMs = 0L;\n"
+                "                    resetDialogsPinned = null;\n"
+                "                    resetDialogsAll = null;\n"
+                "                    gettingDifference = false;\n"
+                "                    colgramGettingDifferenceSinceMs = 0L;\n"
+                "                    colgramGetDifferenceReqId = 0;\n"
+                "                    getConnectionsManager().setIsUpdating(false);\n"
+                "                    if (error == null || error.code != 401) {\n"
+                "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+                "                    }\n"
+                "                }\n"
+                "            }));\n"
+                "            TLRPC.TL_messages_getDialogs req2 = new TLRPC.TL_messages_getDialogs();\n"
+                "            req2.limit = 100;\n"
+                "            req2.exclude_pinned = true;\n"
+                "            req2.offset_peer = new TLRPC.TL_inputPeerEmpty();\n"
+                "            colgramResetAllReqId = getConnectionsManager().sendRequest(req2, (response, error) -> Utilities.stageQueue.postRunnable(() -> {\n"
+                "                if (resetGen != colgramResetDialogsGen) {\n"
+                "                    return;\n"
+                "                }\n"
+                "                colgramResetAllReqId = 0;\n"
+                "                if (error == null && response != null) {\n"
+                "                    resetDialogsAll = (TLRPC.messages_Dialogs) response;\n"
+                "                    resetDialogs(false, seq, newPts, date, qts);\n"
+                "                } else {\n"
+                "                    colgramResetDialogsGen++;\n"
+                "                    int siblingReq = colgramResetPinnedReqId;\n"
+                "                    colgramResetPinnedReqId = 0;\n"
+                "                    if (siblingReq != 0) {\n"
+                "                        getConnectionsManager().cancelRequest(siblingReq, true);\n"
+                "                    }\n"
+                "                    resetingDialogs = false;\n"
+                "                    colgramResetDialogsSinceMs = 0L;\n"
+                "                    resetDialogsPinned = null;\n"
+                "                    resetDialogsAll = null;\n"
+                "                    gettingDifference = false;\n"
+                "                    colgramGettingDifferenceSinceMs = 0L;\n"
+                "                    colgramGetDifferenceReqId = 0;\n"
+                "                    getConnectionsManager().setIsUpdating(false);\n"
+                "                    if (error == null || error.code != 401) {\n"
+                "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
+                "                    }\n"
+                "                }\n"
+                "            }));"
+            ),
+            "MessagesController serialize resetDialogs callbacks onto Utilities.stageQueue (CG41)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg41-resetdialogs-stagequeue-sync",
+        )
+
     return changed
 
 
@@ -343,11 +602,20 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
 
     changed = False
 
-    # 1. Add retry-on-connect & empty-load recovery fields + helpers (CG36 + CG40 zero-drop & shimmer cap)
+    # 1. Add retry-on-connect & empty-load recovery fields + helpers (CG36 + CG40 zero-drop & shimmer cap + CG41 9s tracking)
     if "// colgram-cg36-chatload-recovery-fields" in _read_norm(path)[0]:
         changed |= _patch_eol_variants(
             path,
             [
+                "    // colgram-cg36-chatload-recovery-fields\n"
+                "    // colgram-cg40-chatload-recovery-fields-v3\n"
+                "    private boolean colgramRetryHistoryOnConnect;\n"
+                "    private boolean colgramAroundFallbackTried;\n"
+                "    private int colgramEmptyLoadRetryCount;\n"
+                "    private long colgramShimmerStartElapsedMs;\n"
+                "    private Runnable colgramEmptyRetryRunnable;\n"
+                "    private Runnable colgramShimmerCapRunnable;\n"
+                "    private int initialMessagesSize;",
                 "    // colgram-cg36-chatload-recovery-fields\n"
                 "    private boolean colgramRetryHistoryOnConnect;\n"
                 "    private boolean colgramAroundFallbackTried;\n"
@@ -358,21 +626,106 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             (
                 "    // colgram-cg36-chatload-recovery-fields\n"
                 "    // colgram-cg40-chatload-recovery-fields-v3\n"
+                "    // colgram-cg41-ninesec-runnable-field\n"
                 "    private boolean colgramRetryHistoryOnConnect;\n"
                 "    private boolean colgramAroundFallbackTried;\n"
                 "    private int colgramEmptyLoadRetryCount;\n"
                 "    private long colgramShimmerStartElapsedMs;\n"
                 "    private Runnable colgramEmptyRetryRunnable;\n"
                 "    private Runnable colgramShimmerCapRunnable;\n"
+                "    private Runnable colgramNineSecRunnable;\n"
                 "    private int initialMessagesSize;"
             ),
-            "ChatActivity add CG40 shimmer cap tracking fields",
+            "ChatActivity add CG40 shimmer cap & CG41 9s timer tracking fields",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg40-chatload-recovery-fields-v3",
+            marker="// colgram-cg41-ninesec-runnable-field",
         )
         changed |= _patch_eol_variants(
             path,
             [
+                "    private void colgramCancelEmptyRetry() {\n"
+                "        if (colgramEmptyRetryRunnable != null) {\n"
+                "            AndroidUtilities.cancelRunOnUIThread(colgramEmptyRetryRunnable);\n"
+                "            colgramEmptyRetryRunnable = null;\n"
+                "        }\n"
+                "        if (colgramShimmerCapRunnable != null) {\n"
+                "            AndroidUtilities.cancelRunOnUIThread(colgramShimmerCapRunnable);\n"
+                "            colgramShimmerCapRunnable = null;\n"
+                "        }\n"
+                "    }\n\n"
+                "    private void colgramExitShimmerCap() {\n"
+                "        colgramCancelEmptyRetry();\n"
+                "        if (finishing || !messages.isEmpty()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        firstLoading = false;\n"
+                "        loading = false;\n"
+                "        showProgressView(false);\n"
+                "        checkDispatchHideSkeletons(true);\n"
+                "        if (chatListView != null) {\n"
+                "            createEmptyView(false);\n"
+                "            chatListView.setEmptyView(emptyViewContainer);\n"
+                "        }\n"
+                "        if (chatAdapter != null) {\n"
+                "            chatAdapter.notifyDataSetChanged(true);\n"
+                "        }\n"
+                "    }\n\n"
+                "    private void colgramScheduleEmptyChatHistoryReload(boolean immediate) {\n"
+                "        colgramScheduleEmptyChatHistoryReload(immediate, false);\n"
+                "    }\n\n"
+                "    private void colgramScheduleEmptyChatHistoryReload(boolean immediate, boolean forceReset) {\n"
+                "        // colgram-cg40-safe-empty-reload\n"
+                "        colgramCancelEmptyRetry();\n"
+                "        if (finishing || forceHistoryEmpty || !messages.isEmpty()\n"
+                "                || currentEncryptedChat != null\n"
+                "                || (chatMode != 0 && chatMode != MODE_SAVED)) {\n"
+                "            return;\n"
+                "        }\n"
+                "        TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+                "        if (colgramMe != null && colgramMe.bot) {\n"
+                "            return;\n"
+                "        }\n"
+                "        final Runnable trigger = () -> {\n"
+                "            colgramEmptyRetryRunnable = null;\n"
+                "            // colgram-cg36-chatload-recovery-fields-v2\n"
+                "            if (finishing || forceHistoryEmpty || !messages.isEmpty() || getParentActivity() == null || fragmentView == null) {\n"
+                "                return;\n"
+                "            }\n"
+                "            if (!forceReset && !waitingForLoad.isEmpty()) {\n"
+                "                return;\n"
+                "            }\n"
+                "            colgramRetryHistoryOnConnect = false;\n"
+                "            getMessagesController().colgramClearServerQueryCooldown(dialog_id);\n"
+                "            if (forceReset) {\n"
+                "                try {\n"
+                "                    getConnectionsManager().cancelRequestsForGuid(classGuid);\n"
+                "                } catch (Throwable ignored) {}\n"
+                "                waitingForLoad.clear();\n"
+                "            }\n"
+                "            firstMessagesLoaded = false;\n"
+                "            loading = true;\n"
+                "            firstLoading = true;\n"
+                "            first = true;\n"
+                "            endReached[0] = endReached[1] = false;\n"
+                "            forwardEndReached[0] = forwardEndReached[1] = false;\n"
+                "            cacheEndReached[0] = cacheEndReached[1] = false;\n"
+                "            if (chatListView != null) {\n"
+                "                chatListView.setEmptyView(null);\n"
+                "            }\n"
+                "            if (emptyViewContainer != null) {\n"
+                "                emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+                "            }\n"
+                "            showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "            firstLoadMessages();\n"
+                "        };\n"
+                "        if (immediate) {\n"
+                "            trigger.run();\n"
+                "        } else {\n"
+                "            colgramEmptyRetryRunnable = trigger;\n"
+                "            long delayMs = Math.min(4500L, 1200L * Math.max(1, colgramEmptyLoadRetryCount));\n"
+                "            AndroidUtilities.runOnUIThread(colgramEmptyRetryRunnable, delayMs);\n"
+                "        }\n"
+                "    }",
                 "    private void colgramCancelEmptyRetry() {\n"
                 "        if (colgramEmptyRetryRunnable != null) {\n"
                 "            AndroidUtilities.cancelRunOnUIThread(colgramEmptyRetryRunnable);\n"
@@ -475,6 +828,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             ],
             (
                 "    private void colgramCancelEmptyRetry() {\n"
+                "        // colgram-cg41-cancel-ninesec-runnable\n"
                 "        if (colgramEmptyRetryRunnable != null) {\n"
                 "            AndroidUtilities.cancelRunOnUIThread(colgramEmptyRetryRunnable);\n"
                 "            colgramEmptyRetryRunnable = null;\n"
@@ -482,6 +836,10 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "        if (colgramShimmerCapRunnable != null) {\n"
                 "            AndroidUtilities.cancelRunOnUIThread(colgramShimmerCapRunnable);\n"
                 "            colgramShimmerCapRunnable = null;\n"
+                "        }\n"
+                "        if (colgramNineSecRunnable != null) {\n"
+                "            AndroidUtilities.cancelRunOnUIThread(colgramNineSecRunnable);\n"
+                "            colgramNineSecRunnable = null;\n"
                 "        }\n"
                 "    }\n\n"
                 "    private void colgramExitShimmerCap() {\n"
@@ -526,7 +884,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                return;\n"
                 "            }\n"
                 "            colgramRetryHistoryOnConnect = false;\n"
-                "            getMessagesController().colgramClearServerQueryCooldown(dialog_id);\n"
+                "            getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);\n"
                 "            if (forceReset) {\n"
                 "                try {\n"
                 "                    getConnectionsManager().cancelRequestsForGuid(classGuid);\n"
@@ -558,9 +916,9 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "        }\n"
                 "    }"
             ),
-            "ChatActivity prevent waitingForLoad.clear() race and add bounded shimmer exit helper (CG40)",
+            "ChatActivity cancel colgramNineSecRunnable, pass threadMessageId cooldown, and keep bounded shimmer exit (CG40+CG41)",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg40-safe-empty-reload",
+            marker="// colgram-cg41-cancel-ninesec-runnable",
         )
     else:
         changed |= _patch_eol_variants(
@@ -573,12 +931,14 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "    private boolean waitingForGetDifference;\n"
                 "    // colgram-cg36-chatload-recovery-fields\n"
                 "    // colgram-cg40-chatload-recovery-fields-v3\n"
+                "    // colgram-cg41-ninesec-runnable-field\n"
                 "    private boolean colgramRetryHistoryOnConnect;\n"
                 "    private boolean colgramAroundFallbackTried;\n"
                 "    private int colgramEmptyLoadRetryCount;\n"
                 "    private long colgramShimmerStartElapsedMs;\n"
                 "    private Runnable colgramEmptyRetryRunnable;\n"
                 "    private Runnable colgramShimmerCapRunnable;\n"
+                "    private Runnable colgramNineSecRunnable;\n"
                 "    private int initialMessagesSize;\n\n"
                 "    private static boolean colgramIsPermanentHistoryError(TLRPC.TL_error err) {\n"
                 "        if (err == null || TextUtils.isEmpty(err.text)) {\n"
@@ -599,6 +959,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                || \"CHANNEL_MONOFORUM_UNSUPPORTED\".equals(t);\n"
                 "    }\n\n"
                 "    private void colgramCancelEmptyRetry() {\n"
+                "        // colgram-cg41-cancel-ninesec-runnable\n"
                 "        if (colgramEmptyRetryRunnable != null) {\n"
                 "            AndroidUtilities.cancelRunOnUIThread(colgramEmptyRetryRunnable);\n"
                 "            colgramEmptyRetryRunnable = null;\n"
@@ -606,6 +967,10 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "        if (colgramShimmerCapRunnable != null) {\n"
                 "            AndroidUtilities.cancelRunOnUIThread(colgramShimmerCapRunnable);\n"
                 "            colgramShimmerCapRunnable = null;\n"
+                "        }\n"
+                "        if (colgramNineSecRunnable != null) {\n"
+                "            AndroidUtilities.cancelRunOnUIThread(colgramNineSecRunnable);\n"
+                "            colgramNineSecRunnable = null;\n"
                 "        }\n"
                 "    }\n\n"
                 "    private void colgramExitShimmerCap() {\n"
@@ -650,7 +1015,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                return;\n"
                 "            }\n"
                 "            colgramRetryHistoryOnConnect = false;\n"
-                "            getMessagesController().colgramClearServerQueryCooldown(dialog_id);\n"
+                "            getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);\n"
                 "            if (forceReset) {\n"
                 "                try {\n"
                 "                    getConnectionsManager().cancelRequestsForGuid(classGuid);\n"
@@ -682,18 +1047,89 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "        }\n"
                 "    }"
             ),
-            "ChatActivity add empty-chat history load recovery helpers (CG36+CG40)",
+            "ChatActivity add empty-chat history load recovery helpers (CG36+CG40+CG41)",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg40-safe-empty-reload",
+            marker="// colgram-cg41-cancel-ninesec-runnable",
         )
 
     # 2. Prevent 9s firstLoadMessages timeout from latching «Здесь ничего нет» prematurely while
     #    STRICTLY capping shimmer deferral (max 2 retries / 25s total cap even for channels!),
+    #    tracking the 9s runnable in colgramNineSecRunnable so colgramCancelEmptyRetry/onFragmentDestroy cancels it,
     #    never calling reapWedgedUpdatingMainDcSessions(6_000L) when overlay VPN is active or
     #    Main-DC has healthy recent RX, and cancelling old classGuid requests before clearing waitingForLoad!
     changed |= _patch_eol_variants(
         path,
         [
+            "        AndroidUtilities.runOnUIThread(() -> {\n"
+            "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
+            "                // colgram-cg36-no-premature-empty-9s\n"
+            "                // colgram-cg36-no-premature-empty-9s-v2\n"
+            "                // colgram-cg40-no-premature-empty-9s-v4\n"
+            "                resumeDelayedFragmentAnimation();\n"
+            "                long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+            "                if (colgramShimmerStartElapsedMs == 0L || colgramNowMs < colgramShimmerStartElapsedMs) {\n"
+            "                    colgramShimmerStartElapsedMs = Math.max(0L, colgramNowMs - 9_000L);\n"
+            "                }\n"
+            "                long colgramShimmerElapsedMs = Math.max(0L, colgramNowMs - colgramShimmerStartElapsedMs);\n"
+            "                boolean colgramWithinCap = colgramShimmerElapsedMs < 25_000L;\n"
+            "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+            "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+            "                int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
+            "                boolean colgramCanRetry = !forceHistoryEmpty && !colgramBotLocal\n"
+            "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED);\n"
+            "                TLRPC.Dialog colgramDialog = getMessagesController().dialogs_dict.get(dialog_id);\n"
+            "                boolean colgramKnownNonEmpty = (colgramDialog != null && colgramDialog.top_message > 0)\n"
+            "                        || (currentChat != null && ChatObject.isChannel(currentChat));\n"
+            "                boolean colgramWaitingConnect = colgramConnState != ConnectionsManager.ConnectionStateConnected;\n"
+            "                boolean colgramCanKickRetry = colgramCanRetry\n"
+            "                        && colgramWithinCap\n"
+            "                        && colgramConnState == ConnectionsManager.ConnectionStateConnected\n"
+            "                        && (!waitingForLoad.isEmpty() || colgramKnownNonEmpty)\n"
+            "                        && colgramEmptyLoadRetryCount < 2;\n"
+            "                boolean colgramDeferForConnect = colgramCanRetry && colgramWithinCap && colgramWaitingConnect;\n"
+            "                if (colgramDeferForConnect || colgramCanKickRetry) {\n"
+            "                    colgramRetryHistoryOnConnect = true;\n"
+            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+            "                    if (colgramCanKickRetry) {\n"
+            "                        colgramEmptyLoadRetryCount++;\n"
+            "                        final long colgramRetryDialogId = dialog_id;\n"
+            "                        Utilities.globalQueue.postRunnable(() -> {\n"
+            "                            try {\n"
+            "                                if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()\n"
+            "                                        && !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(6_000L)) {\n"
+            "                                    org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(6_000L);\n"
+            "                                }\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                            try {\n"
+            "                                getConnectionsManager().checkConnection();\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                if (!finishing && !forceHistoryEmpty && messages.isEmpty()\n"
+            "                                        && dialog_id == colgramRetryDialogId\n"
+            "                                        && getParentActivity() != null && fragmentView != null) {\n"
+            "                                    colgramScheduleEmptyChatHistoryReload(true, true);\n"
+            "                                }\n"
+            "                            });\n"
+            "                        });\n"
+            "                    } else if (colgramDeferForConnect && colgramShimmerCapRunnable == null) {\n"
+            "                        long colgramRemainCapMs = Math.max(1_000L, 25_000L - colgramShimmerElapsedMs);\n"
+            "                        colgramShimmerCapRunnable = () -> {\n"
+            "                            colgramShimmerCapRunnable = null;\n"
+            "                            if (!finishing && firstLoading && messages.isEmpty()) {\n"
+            "                                colgramRetryHistoryOnConnect = true;\n"
+            "                                colgramExitShimmerCap();\n"
+            "                            }\n"
+            "                        };\n"
+            "                        AndroidUtilities.runOnUIThread(colgramShimmerCapRunnable, colgramRemainCapMs);\n"
+            "                    }\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (colgramCanRetry) {\n"
+            "                    colgramRetryHistoryOnConnect = true;\n"
+            "                }\n"
+            "                colgramExitShimmerCap();\n"
+            "            }\n"
+            "        }, 9000);",
             "        AndroidUtilities.runOnUIThread(() -> {\n"
             "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
             "                // colgram-cg36-no-premature-empty-9s\n"
@@ -850,7 +1286,12 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "        }, 9000);",
         ],
         (
-            "        AndroidUtilities.runOnUIThread(() -> {\n"
+            "        // colgram-cg41-tracked-9s-runnable\n"
+            "        if (colgramNineSecRunnable != null) {\n"
+            "            AndroidUtilities.cancelRunOnUIThread(colgramNineSecRunnable);\n"
+            "        }\n"
+            "        colgramNineSecRunnable = () -> {\n"
+            "            colgramNineSecRunnable = null;\n"
             "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
             "                // colgram-cg36-no-premature-empty-9s\n"
             "                // colgram-cg36-no-premature-empty-9s-v2\n"
@@ -919,11 +1360,12 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                }\n"
             "                colgramExitShimmerCap();\n"
             "            }\n"
-            "        }, 9000);"
+            "        };\n"
+            "        AndroidUtilities.runOnUIThread(colgramNineSecRunnable, 9000);"
         ),
-        "ChatActivity cap 9s shimmer deferral (max 2 retries / 25s) & guard Main-DC reap (CG40)",
+        "ChatActivity track & cancel 9s timer runnable with bounded shimmer cap (CG40+CG41)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg40-no-premature-empty-9s-v4",
+        marker="// colgram-cg41-tracked-9s-runnable",
     )
 
     # 3. Clean up retry runnable in onFragmentDestroy
@@ -1081,6 +1523,30 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             eol_patch_fn=eol_patch_fn,
             marker="// colgram-cg40-defer-empty-no-shadow",
         )
+        changed |= _patch_eol_variants(
+            path,
+            [
+                "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, 0, 0, false, 0, classGuid, 2, 0, chatMode, threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
+                "                    return;\n"
+                "                }\n"
+                "                // colgram-cg40-defer-empty-no-shadow",
+            ],
+            (
+                "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, 0, 0, false, 0, classGuid, 2, 0, chatMode, threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
+                "                    return;\n"
+                "                } else if (!isCache) {\n"
+                "                    // colgram-cg41-clear-retry-confirmed-empty\n"
+                "                    colgramRetryHistoryOnConnect = false;\n"
+                "                    colgramEmptyLoadRetryCount = 0;\n"
+                "                    colgramShimmerStartElapsedMs = 0L;\n"
+                "                    colgramCancelEmptyRetry();\n"
+                "                }\n"
+                "                // colgram-cg40-defer-empty-no-shadow"
+            ),
+            "ChatActivity clear colgramRetryHistoryOnConnect when server confirms empty chat (CG41)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg41-clear-retry-confirmed-empty",
+        )
     else:
         changed |= _patch_eol_variants(
             path,
@@ -1122,6 +1588,12 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
                 "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, 0, 0, false, 0, classGuid, 2, 0, chatMode, threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
                 "                    return;\n"
+                "                } else if (!isCache) {\n"
+                "                    // colgram-cg41-clear-retry-confirmed-empty\n"
+                "                    colgramRetryHistoryOnConnect = false;\n"
+                "                    colgramEmptyLoadRetryCount = 0;\n"
+                "                    colgramShimmerStartElapsedMs = 0L;\n"
+                "                    colgramCancelEmptyRetry();\n"
                 "                }\n"
                 "                // colgram-cg40-defer-empty-no-shadow\n"
                 "                colgramDeferEmptyView = false;\n"
@@ -1157,9 +1629,9 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                    }\n"
                 "                }"
             ),
-            "ChatActivity guard messagesDidLoad empty view on any empty cache miss and add LOAD_AROUND_MESSAGE fallback (CG36+CG39+CG40)",
+            "ChatActivity guard messagesDidLoad empty view on cache miss, clear retry on confirmed empty, and add LOAD_AROUND_MESSAGE fallback (CG36+CG39+CG40+CG41)",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg40-defer-empty-no-shadow",
+            marker="// colgram-cg41-clear-retry-confirmed-empty",
         )
 
     # 4c. Guard showProgressView(false) at ChatActivity.java:22504 so deferred empty caches never flicker/cancel progress
@@ -1199,9 +1671,21 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
 
     # 5. In NotificationCenter.loadingMessagesFailed: never latch endReached=true / «Здесь ничего нет» on transient errors
     #    CG40: Cancel old classGuid requests before clearing waitingForLoad and cap retries at 2.
+    #    CG41: Pass threadMessageId to colgramClearServerQueryCooldown for Saved Messages sub-chats.
     changed |= _patch_eol_variants(
         path,
         [
+            "                // colgram-cg36-transient-load-retry\n"
+            "                // colgram-cg40-transient-load-retry-v2\n"
+            "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
+            "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+            "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+            "                if (!colgramIsPermanentHistoryError(colgramFailErr)\n"
+            "                        && !forceHistoryEmpty && !colgramBotLocal\n"
+            "                        && currentEncryptedChat == null\n"
+            "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+            "                        && colgramEmptyLoadRetryCount < 2) {\n"
+            "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id);",
             "                // colgram-cg36-transient-load-retry\n"
             "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
             "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
@@ -1259,6 +1743,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                // colgram-cg36-transient-load-retry\n"
             "                // colgram-cg40-transient-load-retry-v2\n"
+            "                // colgram-cg41-transient-load-clear-thread\n"
             "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
             "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
             "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
@@ -1267,94 +1752,110 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                        && currentEncryptedChat == null\n"
             "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
             "                        && colgramEmptyLoadRetryCount < 2) {\n"
-            "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id);\n"
-            "                    try {\n"
-            "                        getConnectionsManager().cancelRequestsForGuid(classGuid);\n"
-            "                    } catch (Throwable ignored) {}\n"
-            "                    waitingForLoad.clear();\n"
-            "                    loading = true;\n"
-            "                    firstLoading = true;\n"
-            "                    endReached[0] = endReached[1] = false;\n"
-            "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
-            "                    colgramRetryHistoryOnConnect = true;\n"
-            "                    if (chatListView != null) {\n"
-            "                        chatListView.setEmptyView(null);\n"
-            "                    }\n"
-            "                    if (emptyViewContainer != null) {\n"
-            "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
-            "                    }\n"
-            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
-            "                    resumeDelayedFragmentAnimation();\n"
-            "                    int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
-            "                    if (colgramConnState == ConnectionsManager.ConnectionStateConnected) {\n"
-            "                        colgramEmptyLoadRetryCount++;\n"
-            "                        colgramScheduleEmptyChatHistoryReload(false, true);\n"
-            "                    }\n"
-            "                    return;\n"
-            "                }"
-        ) if "// colgram-cg36-transient-load-retry" in _read_norm(path)[0] else (
-            "                if (!messages.isEmpty()) {\n"
-            "                    loading = false;\n"
-            "                    firstLoading = false;\n"
-            "                    showProgressView(false);\n"
-            "                    checkDispatchHideSkeletons(true);\n"
-            "                    resumeDelayedFragmentAnimation();\n"
-            "                    return;\n"
-            "                }\n"
-            "                // colgram-cg36-transient-load-retry\n"
-            "                // colgram-cg40-transient-load-retry-v2\n"
-            "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
-            "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
-            "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
-            "                if (!colgramIsPermanentHistoryError(colgramFailErr)\n"
-            "                        && !forceHistoryEmpty && !colgramBotLocal\n"
-            "                        && currentEncryptedChat == null\n"
-            "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
-            "                        && colgramEmptyLoadRetryCount < 2) {\n"
-            "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id);\n"
-            "                    try {\n"
-            "                        getConnectionsManager().cancelRequestsForGuid(classGuid);\n"
-            "                    } catch (Throwable ignored) {}\n"
-            "                    waitingForLoad.clear();\n"
-            "                    loading = true;\n"
-            "                    firstLoading = true;\n"
-            "                    endReached[0] = endReached[1] = false;\n"
-            "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
-            "                    colgramRetryHistoryOnConnect = true;\n"
-            "                    if (chatListView != null) {\n"
-            "                        chatListView.setEmptyView(null);\n"
-            "                    }\n"
-            "                    if (emptyViewContainer != null) {\n"
-            "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
-            "                    }\n"
-            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
-            "                    resumeDelayedFragmentAnimation();\n"
-            "                    int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
-            "                    if (colgramConnState == ConnectionsManager.ConnectionStateConnected) {\n"
-            "                        colgramEmptyLoadRetryCount++;\n"
-            "                        colgramScheduleEmptyChatHistoryReload(false, true);\n"
-            "                    }\n"
-            "                    return;\n"
-            "                }\n"
-            "                waitingForLoad.clear();\n"
-            "                loading = false;\n"
-            "                firstLoading = false;\n"
-            "                endReached[0] = endReached[1] = true;\n"
-            "                forwardEndReached[0] = forwardEndReached[1] = true;\n"
-            "                showProgressView(false);\n"
-            "                checkDispatchHideSkeletons(true);\n"
-            "                if (chatListView != null) {\n"
-            "                    createEmptyView(false);\n"
-            "                    chatListView.setEmptyView(emptyViewContainer);\n"
-            "                }\n"
-            "                if (chatAdapter != null) {\n"
-            "                    chatAdapter.notifyDataSetChanged(true);\n"
-            "                }\n"
-            "                resumeDelayedFragmentAnimation();"
+            "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);"
+        ) if "// colgram-cg40-transient-load-retry-v2" in _read_norm(path)[0] else (
+            (
+                "                // colgram-cg36-transient-load-retry\n"
+                "                // colgram-cg40-transient-load-retry-v2\n"
+                "                // colgram-cg41-transient-load-clear-thread\n"
+                "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
+                "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+                "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+                "                if (!colgramIsPermanentHistoryError(colgramFailErr)\n"
+                "                        && !forceHistoryEmpty && !colgramBotLocal\n"
+                "                        && currentEncryptedChat == null\n"
+                "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                        && colgramEmptyLoadRetryCount < 2) {\n"
+                "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);\n"
+                "                    try {\n"
+                "                        getConnectionsManager().cancelRequestsForGuid(classGuid);\n"
+                "                    } catch (Throwable ignored) {}\n"
+                "                    waitingForLoad.clear();\n"
+                "                    loading = true;\n"
+                "                    firstLoading = true;\n"
+                "                    endReached[0] = endReached[1] = false;\n"
+                "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
+                "                    colgramRetryHistoryOnConnect = true;\n"
+                "                    if (chatListView != null) {\n"
+                "                        chatListView.setEmptyView(null);\n"
+                "                    }\n"
+                "                    if (emptyViewContainer != null) {\n"
+                "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+                "                    }\n"
+                "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    resumeDelayedFragmentAnimation();\n"
+                "                    int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
+                "                    if (colgramConnState == ConnectionsManager.ConnectionStateConnected) {\n"
+                "                        colgramEmptyLoadRetryCount++;\n"
+                "                        colgramScheduleEmptyChatHistoryReload(false, true);\n"
+                "                    }\n"
+                "                    return;\n"
+                "                }"
+            ) if "// colgram-cg36-transient-load-retry" in _read_norm(path)[0] else (
+                "                if (!messages.isEmpty()) {\n"
+                "                    loading = false;\n"
+                "                    firstLoading = false;\n"
+                "                    showProgressView(false);\n"
+                "                    checkDispatchHideSkeletons(true);\n"
+                "                    resumeDelayedFragmentAnimation();\n"
+                "                    return;\n"
+                "                }\n"
+                "                // colgram-cg36-transient-load-retry\n"
+                "                // colgram-cg40-transient-load-retry-v2\n"
+                "                // colgram-cg41-transient-load-clear-thread\n"
+                "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
+                "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+                "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+                "                if (!colgramIsPermanentHistoryError(colgramFailErr)\n"
+                "                        && !forceHistoryEmpty && !colgramBotLocal\n"
+                "                        && currentEncryptedChat == null\n"
+                "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                        && colgramEmptyLoadRetryCount < 2) {\n"
+                "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);\n"
+                "                    try {\n"
+                "                        getConnectionsManager().cancelRequestsForGuid(classGuid);\n"
+                "                    } catch (Throwable ignored) {}\n"
+                "                    waitingForLoad.clear();\n"
+                "                    loading = true;\n"
+                "                    firstLoading = true;\n"
+                "                    endReached[0] = endReached[1] = false;\n"
+                "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
+                "                    colgramRetryHistoryOnConnect = true;\n"
+                "                    if (chatListView != null) {\n"
+                "                        chatListView.setEmptyView(null);\n"
+                "                    }\n"
+                "                    if (emptyViewContainer != null) {\n"
+                "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+                "                    }\n"
+                "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    resumeDelayedFragmentAnimation();\n"
+                "                    int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
+                "                    if (colgramConnState == ConnectionsManager.ConnectionStateConnected) {\n"
+                "                        colgramEmptyLoadRetryCount++;\n"
+                "                        colgramScheduleEmptyChatHistoryReload(false, true);\n"
+                "                    }\n"
+                "                    return;\n"
+                "                }\n"
+                "                waitingForLoad.clear();\n"
+                "                loading = false;\n"
+                "                firstLoading = false;\n"
+                "                endReached[0] = endReached[1] = true;\n"
+                "                forwardEndReached[0] = forwardEndReached[1] = true;\n"
+                "                showProgressView(false);\n"
+                "                checkDispatchHideSkeletons(true);\n"
+                "                if (chatListView != null) {\n"
+                "                    createEmptyView(false);\n"
+                "                    chatListView.setEmptyView(emptyViewContainer);\n"
+                "                }\n"
+                "                if (chatAdapter != null) {\n"
+                "                    chatAdapter.notifyDataSetChanged(true);\n"
+                "                }\n"
+                "                resumeDelayedFragmentAnimation();"
+            )
         ),
-        "ChatActivity keep bounded loading state & FIFO cancel before retry on loadingMessagesFailed (CG36+CG40)",
+        "ChatActivity keep bounded loading state, FIFO cancel, and threadMessageId cooldown clear on loadingMessagesFailed (CG36+CG40+CG41)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg40-transient-load-retry-v2",
+        marker="// colgram-cg41-transient-load-clear-thread",
     )
 
     # 6. Upgrade NotificationCenter.didUpdateConnectionState to auto-retry empty uncached chats upon Connected

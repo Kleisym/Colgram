@@ -49,12 +49,12 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         self.assertIn("private static boolean ownsListener(ServerSocket listener, long generation)", dpi)
         for const_pattern in (
             r"MAX_WORKER_POOL_THREADS\s*=\s*96\b",
-            r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*48\b",
+            r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*64\b",
             r"MAX_DIAL_RACE_THREADS\s*=\s*96\b",
             r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*512\b",
             r"MAX_L3_PROBE_THREADS\s*=\s*12\b",
             r"SYSTEM_WIDE_CLIENT_CAP\s*=\s*256\b",
-            r"HANDSHAKE_SLOTS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*96\s*\)",
+            r"HANDSHAKE_SLOTS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*MAX_HANDSHAKE_POOL_THREADS\s*\)",
             r"DIAL_GROUPS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*28\s*\)",
             r"MAX_ACTIVE_SESSIONS\s*=\s*160\b",
             r"REJECT_RETRY_DELAY_MS\s*=\s*120L\b",

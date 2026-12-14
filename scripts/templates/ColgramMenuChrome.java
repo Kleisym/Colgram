@@ -619,7 +619,7 @@ public final class ColgramMenuChrome {
     /** Single-source-of-truth motion gate respecting "Чистый Telegram", OS animator scale, and Power Save mode. */
     public static boolean canRunRichMotion(Context ctx) {
         return org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
-                && ValueAnimator.areAnimatorsEnabled()
+                && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())
                 && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
                 && !isSystemPowerSaveMode(ctx);
     }
@@ -783,9 +783,16 @@ public final class ColgramMenuChrome {
         public static void playSectionIconPop(ViewGroup container) {
             if (container == null) return;
             ensureDetachCancelBound(container);
+            if (Boolean.TRUE.equals(container.getTag(TAG_SECTION_POP_DONE))) {
+                return;
+            }
+            int childCount = container.getChildCount();
+            if (childCount > 0) {
+                container.setTag(TAG_SECTION_POP_DONE, Boolean.TRUE);
+            }
             boolean allowed = isMotionAllowed(container.getContext());
             int iconIdx = 0;
-            for (int i = 0, n = Math.min(container.getChildCount(), 14); i < n; i++) {
+            for (int i = 0, n = Math.min(childCount, 14); i < n; i++) {
                 View row = container.getChildAt(i);
                 if (row == null) continue;
                 if (row instanceof HeroBannerCell) {
@@ -1254,41 +1261,60 @@ public final class ColgramMenuChrome {
             return;
         }
         target.setTag(0x636f6c01, Boolean.TRUE);
+        final SpringAnimation[] springPair = new SpringAnimation[2];
+        target.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(@NonNull View v) {}
+
+            @Override
+            public void onViewDetachedFromWindow(@NonNull View v) {
+                if (springPair[0] != null) {
+                    springPair[0].cancel();
+                }
+                if (springPair[1] != null) {
+                    springPair[1].cancel();
+                }
+                if (v.getScaleX() != 1f) v.setScaleX(1f);
+                if (v.getScaleY() != 1f) v.setScaleY(1f);
+            }
+        });
         target.setOnTouchListener(new View.OnTouchListener() {
             private boolean springCancelledByMove;
-            private SpringAnimation scaleXAnim;
-            private SpringAnimation scaleYAnim;
 
             private void ensureSprings(View v) {
-                if (scaleXAnim == null) {
-                    scaleXAnim = new SpringAnimation(v, DynamicAnimation.SCALE_X, 1f);
-                    scaleXAnim.setMinimumVisibleChange(0.002f);
-                    scaleXAnim.setSpring(new SpringForce(1f)
+                if (springPair[0] == null) {
+                    SpringAnimation sx = new SpringAnimation(v, DynamicAnimation.SCALE_X, 1f);
+                    sx.setMinimumVisibleChange(0.002f);
+                    sx.setSpring(new SpringForce(1f)
                             .setStiffness(SPRING_PRESS_STIFFNESS)
                             .setDampingRatio(SPRING_RELEASE_DAMPING));
+                    springPair[0] = sx;
+                    v.setTag(TAG_SPRING_X, sx);
                 }
-                if (scaleYAnim == null) {
-                    scaleYAnim = new SpringAnimation(v, DynamicAnimation.SCALE_Y, 1f);
-                    scaleYAnim.setMinimumVisibleChange(0.002f);
-                    scaleYAnim.setSpring(new SpringForce(1f)
+                if (springPair[1] == null) {
+                    SpringAnimation sy = new SpringAnimation(v, DynamicAnimation.SCALE_Y, 1f);
+                    sy.setMinimumVisibleChange(0.002f);
+                    sy.setSpring(new SpringForce(1f)
                             .setStiffness(SPRING_PRESS_STIFFNESS)
                             .setDampingRatio(SPRING_RELEASE_DAMPING));
+                    springPair[1] = sy;
+                    v.setTag(TAG_SPRING_Y, sy);
                 }
             }
 
             private void animateScale(View v, float targetScale, float dampingRatio) {
                 ensureSprings(v);
-                scaleXAnim.getSpring().setStiffness(SPRING_PRESS_STIFFNESS).setDampingRatio(dampingRatio);
-                scaleYAnim.getSpring().setStiffness(SPRING_PRESS_STIFFNESS).setDampingRatio(dampingRatio);
-                scaleXAnim.animateToFinalPosition(targetScale);
-                scaleYAnim.animateToFinalPosition(targetScale);
+                springPair[0].getSpring().setStiffness(SPRING_PRESS_STIFFNESS).setDampingRatio(dampingRatio);
+                springPair[1].getSpring().setStiffness(SPRING_PRESS_STIFFNESS).setDampingRatio(dampingRatio);
+                springPair[0].animateToFinalPosition(targetScale);
+                springPair[1].animateToFinalPosition(targetScale);
             }
 
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
                 if (!canRunRichMotion(v.getContext())) {
-                    if (scaleXAnim != null && scaleXAnim.isRunning()) scaleXAnim.cancel();
-                    if (scaleYAnim != null && scaleYAnim.isRunning()) scaleYAnim.cancel();
+                    if (springPair[0] != null && springPair[0].isRunning()) springPair[0].cancel();
+                    if (springPair[1] != null && springPair[1].isRunning()) springPair[1].cancel();
                     if (v.getScaleX() != 1f) v.setScaleX(1f);
                     if (v.getScaleY() != 1f) v.setScaleY(1f);
                     return false;
@@ -1342,7 +1368,7 @@ public final class ColgramMenuChrome {
             boolean run = isAttachedToWindow() && getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE
                     && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused
                     && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext())
-                    && ValueAnimator.areAnimatorsEnabled();
+                    && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
             if (run && anim == null) {
                 anim = ValueAnimator.ofFloat(0f, (float) (Math.PI * 2.0));
                 anim.setDuration(980L);

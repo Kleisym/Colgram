@@ -37,8 +37,11 @@ public final class ColgramCallSocksTunnel {
         Context app = requireAvailable(context);
         long route = ColgramRouteEpoch.snapshot();
         ColgramProfileBuilder.forCallSocks(host, port, user, password);
-        ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
-        Network network = manager == null ? null : manager.getActiveNetwork();
+        Network network = null;
+        try {
+            ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
+            network = manager == null ? null : manager.getActiveNetwork();
+        } catch (Throwable ignored) {}
         String address = resolveAndProbe(network, host, port, user, password);
         return launchIfCurrent(route, app, SOCKS,
                 ColgramProfileBuilder.forCallSocks(address, port, user, password), null, null);
@@ -92,8 +95,9 @@ public final class ColgramCallSocksTunnel {
     public static String systemDpiStatus(Context context) {
         if (context == null) return "unavailable";
         try {
-            return (String) service(context).getMethod("status", String.class).invoke(null, SYSTEM_DPI);
-        } catch (ReflectiveOperationException | LinkageError unavailable) {
+            Object st = service(context).getMethod("status", String.class).invoke(null, SYSTEM_DPI);
+            return st instanceof String ? (String) st : "unavailable";
+        } catch (Throwable unavailable) {
             return "unavailable";
         }
     }
@@ -277,14 +281,27 @@ public final class ColgramCallSocksTunnel {
     private static Context requireAvailable(Context context) throws IOException {
         if (context == null) throw new IOException("Нет контекста приложения");
         Context app = context.getApplicationContext();
-        if (VpnService.prepare(app) != null) throw new IOException("Нужно разрешение Android на VPN");
+        if (app == null) app = context;
+        try {
+            if (VpnService.prepare(app) != null) throw new IOException("Нужно разрешение Android на VPN");
+        } catch (IOException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IOException("Не удалось проверить разрешение Android на VPN", t);
+        }
         boolean ownSystemDpi = isSystemDpiActiveOrStopping(app);
         if (!ownSystemDpi) {
-            ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
-            Network network = manager == null ? null : manager.getActiveNetwork();
-            NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
-            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                throw new IOException("Уже работает другой Android VPN");
+            try {
+                ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
+                Network network = manager == null ? null : manager.getActiveNetwork();
+                NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    throw new IOException("Уже работает другой Android VPN");
+                }
+            } catch (IOException e) {
+                throw e;
+            } catch (Throwable ignored) {
+                // Android 11-15 OEM ConnectivityManager SecurityException must not crash the process.
             }
         }
         return app;
@@ -352,7 +369,7 @@ public final class ColgramCallSocksTunnel {
         }
         if (!auth) return;
         byte[] name = user.getBytes(StandardCharsets.UTF_8);
-        byte[] secret = password.getBytes(StandardCharsets.UTF_8);
+        byte[] secret = (password == null ? "" : password).getBytes(StandardCharsets.UTF_8);
         try {
             output.write(new byte[]{1, (byte) name.length});
             output.write(name);

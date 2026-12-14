@@ -197,7 +197,7 @@ class StabilityAndOverlayContractsTest(unittest.TestCase):
         self.assertIn("resetL3WhitelistCache()", dpi)
         dpi_norm = " ".join(dpi.split())
         self.assertIn(
-            "final boolean l3HandoffCapable = !overlayActive && (proxyHop ? isEligibleForL3RelayCascade(destHost, destPort, true) : (!telegram && isEligibleForL3RelayCascade(destHost, destPort)));",
+            "final boolean l3HandoffCapable = !overlayActive && isInternalL3RelayRescueAllowed() && (proxyHop ? isEligibleForL3RelayCascade(destHost, destPort, true) : (!telegram && isEligibleForL3RelayCascade(destHost, destPort)));",
             dpi_norm,
         )
 

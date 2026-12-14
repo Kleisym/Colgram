@@ -42,6 +42,7 @@ import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserObject;
+import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.ActionBarMenu;
@@ -75,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -425,8 +427,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         if (!searching) {
             rows.add(new RowItem(TYPE_INFO, 0,
                     "Внутри чата нет лишних кнопок и панелей — он выглядит 1:1 как настоящий Telegram. "
-                            + "Удерживайте кнопку отправки для быстрой смены отправителя, удерживайте скрепку для меню инструментов "
-                            + "(авто-ответ с «печатает…», статус, системные события, форматирование) или откройте меню ⋮ в шапке. "
+                            + "Короткое нажатие на микрофон (или удержание кнопки отправки с текстом) быстро меняет отправителя, "
+                            + "удержание микрофона записывает голосовое, удержание скрепки открывает меню инструментов "
+                            + "(авто-ответ с «печатает…», статус, системные события, форматирование), "
+                            + "а во время звонка удержание имени или аватара открывает параметры звонка. "
                             + "Нажатие на шапку открывает профиль 1:1.",
                     null, 0, 0, false, null));
         }
@@ -580,13 +584,23 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
 
     private void showThreadContextMenu(View anchorView, final ColgramFakeChatStore.FakeThread thread) {
         if (thread == null || getParentActivity() == null) return;
+        String editLabel = thread.isChannel()
+                ? "Редактировать канал"
+                : (thread.isGroup() ? "Редактировать группу" : "Профиль и статус собеседника");
         ItemOptions.makeOptions(this, anchorView)
                 .add(R.drawable.msg_openprofile, "Открыть чат", () ->
                         presentFragment(ColgramFakeChatActivity.openThread(thread.id)))
-                .add(R.drawable.msg_edit, "Профиль и статус собеседника", () ->
+                .add(R.drawable.msg_edit, editLabel, () -> {
+                    if (thread.isChatDialog()) {
+                        showGroupOrChannelEditorSheet(this, currentAccount, thread,
+                                (tid, cb) -> launchAvatarPicker(tid, cb),
+                                (saved, isNew) -> reloadThreadsAsync());
+                    } else {
                         showContactEditorSheet(this, currentAccount, thread,
                                 (tid, cb) -> launchAvatarPicker(tid, cb),
-                                (saved, isNew) -> reloadThreadsAsync()))
+                                (saved, isNew) -> reloadThreadsAsync());
+                    }
+                })
                 .add(thread.pinnedInList ? R.drawable.msg_unpin : R.drawable.msg_pin,
                         thread.pinnedInList ? "Открепить в списке" : "Закрепить сверху",
                         () -> togglePinInListAsync(thread))
@@ -713,17 +727,20 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             final AvatarPickedCallback cb = pendingAvatarCallback;
             final long tid = pendingAvatarThreadId;
             pendingAvatarCallback = null;
-            if (act == null || cb == null) return;
-            ioExec.execute(() -> {
-                String savedPath = copyAvatarUriToIsolatedMedia(act, tid, uri);
-                AndroidUtilities.runOnUIThread(() -> {
-                    if (!destroyed && !TextUtils.isEmpty(savedPath)) {
-                        cb.onAvatarPicked(savedPath);
-                    } else if (!destroyed) {
-                        ColgramUiKit.showNotice(this, R.drawable.msg_info, "Не удалось импортировать аватар", true);
-                    }
+            if (destroyed || ioExec.isShutdown() || act == null || cb == null) return;
+            final Context appCtx = act.getApplicationContext();
+            try {
+                ioExec.execute(() -> {
+                    String savedPath = copyAvatarUriToIsolatedMedia(appCtx, tid, uri);
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (!destroyed && !TextUtils.isEmpty(savedPath)) {
+                            cb.onAvatarPicked(savedPath);
+                        } else if (!destroyed) {
+                            ColgramUiKit.showNotice(this, R.drawable.msg_info, "Не удалось импортировать аватар", true);
+                        }
+                    });
                 });
-            });
+            } catch (RejectedExecutionException ignored) {}
         }
     }
 
@@ -836,6 +853,195 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         }
     }
 
+    public static void showGroupOrChannelEditorSheet(
+            final BaseFragment fragment,
+            final int account,
+            final ColgramFakeChatStore.FakeThread existing,
+            final AvatarPickerLauncher avatarLauncher,
+            final ContactEditorSavedCallback savedCallback) {
+        if (fragment == null || existing == null) return;
+        final Activity act = fragment.getParentActivity();
+        if (act == null || act.isFinishing()) return;
+
+        final Theme.ResourcesProvider rp = fragment.getResourceProvider();
+        final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
+        final ColgramFakeChatStore.FakeThread draft = existing.copy();
+        final boolean isChannel = draft.isChannel();
+
+        LinearLayout root = ColgramUiKit.makeSheetRoot(act, pal);
+        root.addView(ColgramUiKit.makeSheetHeader(
+                act, pal,
+                isChannel ? R.drawable.msg_channel : R.drawable.msg_groups_create,
+                pal.accentPrimary,
+                isChannel ? "Редактировать канал" : "Редактировать группу",
+                isChannel
+                        ? "Название, описание, число подписчиков, аватар и значок"
+                        : "Название, описание, число участников, аватар и значок",
+                null),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        ScrollView scroll = new ScrollView(act);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        LinearLayout body = new LinearLayout(act);
+        body.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(body, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout avatarCard = ColgramUiKit.makeCard(act, pal, false);
+        avatarCard.setOrientation(LinearLayout.HORIZONTAL);
+        avatarCard.setGravity(Gravity.CENTER_VERTICAL);
+
+        final BackupImageView avatarPreview = new BackupImageView(act);
+        avatarPreview.setRoundRadius(AndroidUtilities.dp(26));
+        final AvatarDrawable avatarDrawable = new AvatarDrawable(rp);
+        avatarCard.addView(avatarPreview, LayoutHelper.createLinear(52, 52, Gravity.CENTER_VERTICAL, 0, 0, 12, 0));
+
+        final Runnable refreshAvatarPreview = () -> {
+            String title = TextUtils.isEmpty(draft.customName) ? (isChannel ? "Канал" : "Группа") : draft.customName;
+            avatarDrawable.setInfo(ColgramFakeChatStore.SYNTHETIC_PEER_BASE + Math.max(1L, draft.id), title, null);
+            if (!TextUtils.isEmpty(draft.customAvatarPath) && new File(draft.customAvatarPath).isFile()) {
+                avatarPreview.setImage(ImageLocation.getForPath(draft.customAvatarPath), "52_52", avatarDrawable, draft);
+            } else if (draft.resolveRealChatId() > 0L) {
+                TLRPC.Chat realChat = MessagesController.getInstance(account).getChat(draft.resolveRealChatId());
+                if (realChat != null) {
+                    avatarDrawable.setInfo(account, realChat);
+                    avatarPreview.setForUserOrChat(realChat, avatarDrawable);
+                } else {
+                    avatarPreview.setImageDrawable(avatarDrawable);
+                }
+            } else {
+                avatarPreview.setImageDrawable(avatarDrawable);
+            }
+        };
+        refreshAvatarPreview.run();
+
+        LinearLayout avatarBtns = new LinearLayout(act);
+        avatarBtns.setOrientation(LinearLayout.VERTICAL);
+        TextView pickAvBtn = new TextView(act);
+        pickAvBtn.setText("Выбрать фото аватара");
+        pickAvBtn.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp));
+        pickAvBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
+        pickAvBtn.setTypeface(AndroidUtilities.bold());
+        pickAvBtn.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), 8, 8));
+        pickAvBtn.setPadding(AndroidUtilities.dp(4), AndroidUtilities.dp(6), AndroidUtilities.dp(8), AndroidUtilities.dp(6));
+        pickAvBtn.setOnClickListener(v -> {
+            if (avatarLauncher != null) {
+                avatarLauncher.launch(draft.id, localPath -> {
+                    draft.customAvatarPath = localPath == null ? "" : localPath;
+                    refreshAvatarPreview.run();
+                });
+            }
+        });
+        avatarBtns.addView(pickAvBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView clearAvBtn = new TextView(act);
+        clearAvBtn.setText("Сбросить локальное фото");
+        clearAvBtn.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText3, rp));
+        clearAvBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        clearAvBtn.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, rp), 8, 8));
+        clearAvBtn.setPadding(AndroidUtilities.dp(4), AndroidUtilities.dp(4), AndroidUtilities.dp(8), AndroidUtilities.dp(4));
+        clearAvBtn.setOnClickListener(v -> {
+            draft.customAvatarPath = "";
+            refreshAvatarPreview.run();
+        });
+        avatarBtns.addView(clearAvBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+        avatarCard.addView(avatarBtns, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+        body.addView(avatarCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
+        final EditTextBoldCursor nameInput = ColgramUiKit.makeStyledEditText(
+                act, rp, pal, isChannel ? "Название канала" : "Название группы", draft.customName,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, true);
+        body.addView(ColgramUiKit.makeInputContainer(act, pal, nameInput, false),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        final EditTextBoldCursor userInput = ColgramUiKit.makeStyledEditText(
+                act, rp, pal, "Ссылка / @username (необязательно)", draft.customUsername,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, true);
+        body.addView(ColgramUiKit.makeInputContainer(act, pal, userInput, false),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        final EditTextBoldCursor membersInput = ColgramUiKit.makeStyledEditText(
+                act, rp, pal, isChannel ? "Количество подписчиков" : "Количество участников",
+                String.valueOf(Math.max(0, draft.memberCount)),
+                InputType.TYPE_CLASS_NUMBER, true);
+        body.addView(ColgramUiKit.makeInputContainer(act, pal, membersInput, false),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        final EditTextBoldCursor bioInput = ColgramUiKit.makeStyledEditText(
+                act, rp, pal, "Описание", draft.customBio,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, false);
+        body.addView(ColgramUiKit.makeInputContainer(act, pal, bioInput, false),
+                LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
+        final TextCheckCell verifiedRow = new TextCheckCell(act, rp);
+        verifiedRow.setTextAndCheck("Галочка Verified", draft.verified, true);
+        verifiedRow.setOnClickListener(v -> {
+            draft.verified = !draft.verified;
+            verifiedRow.setChecked(draft.verified);
+        });
+        body.addView(verifiedRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        final TextSettingsCell emojiStatusRow = new TextSettingsCell(act, rp);
+        final Runnable refreshEmojiRow = () -> emojiStatusRow.setTextAndValue(
+                "Эмодзи-статус",
+                draft.emojiStatusDocId != 0L ? ("ID " + draft.emojiStatusDocId) : "Нет",
+                false);
+        refreshEmojiRow.run();
+        emojiStatusRow.setOnClickListener(v -> showEmojiStatusPickerSheet(fragment, account, docId -> {
+            draft.emojiStatusDocId = docId;
+            refreshEmojiRow.run();
+        }));
+        body.addView(emojiStatusRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+
+        int maxScrollH = Math.max(AndroidUtilities.dp(240), (int) (AndroidUtilities.displaySize.y * 0.56f));
+        root.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, Math.min(maxScrollH, AndroidUtilities.dp(420)), 0, 0, 0, 10));
+
+        final BottomSheet sheet = new BottomSheet(act, true, rp);
+        sheet.setApplyBottomPadding(false);
+        ColgramAeroStyler.applyFlagshipSheetChrome(sheet, root, pal);
+        sheet.setCustomView(root);
+
+        TextView cancelBtn = ColgramUiKit.makeCtaButton(
+                act, LocaleController.getString(R.string.Cancel),
+                pal.cardSurface, pal.textPrimary, true, pal.borderSubtle);
+        cancelBtn.setOnClickListener(v -> sheet.dismiss());
+
+        TextView saveBtn = ColgramUiKit.makeCtaButton(
+                act, "Сохранить",
+                pal.accentPrimary, pal.onAccentPrimary, false, 0);
+        saveBtn.setOnClickListener(v -> {
+            AndroidUtilities.hideKeyboard(nameInput);
+            String title = nameInput.getText() == null ? "" : nameInput.getText().toString().trim();
+            if (TextUtils.isEmpty(title)) {
+                title = isChannel ? "Канал" : "Группа";
+            }
+            draft.customName = title;
+            draft.customUsername = userInput.getText() == null ? "" : userInput.getText().toString().trim();
+            draft.customBio = bioInput.getText() == null ? "" : bioInput.getText().toString().trim();
+            try {
+                String rawMembers = membersInput.getText() == null ? "" : membersInput.getText().toString().trim();
+                if (!rawMembers.isEmpty()) {
+                    draft.memberCount = Math.max(0, Integer.parseInt(rawMembers));
+                }
+            } catch (NumberFormatException ignored) {}
+            draft.profileCustomized = true;
+            draft.updatedAt = System.currentTimeMillis();
+            ColgramFakeChatStore.updateThread(act, draft);
+            sheet.dismiss();
+            if (savedCallback != null) {
+                savedCallback.onSaved(draft, false);
+            }
+        });
+
+        LinearLayout ctaRow = ColgramUiKit.buildAdaptiveActionButtons(act, cancelBtn, saveBtn, 1f, 1.3f);
+        root.addView(ctaRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        try {
+            fragment.showDialog(sheet);
+        } catch (Throwable err) {
+            FileLog.e(err);
+        }
+    }
+
     /**
      * Reusable native Colgram BottomSheet for creating or editing a fake contact profile
      * (name, @username, bio, phone, birthday, channel, local avatar, Verified, Premium,
@@ -848,6 +1054,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
             final AvatarPickerLauncher avatarLauncher,
             final ContactEditorSavedCallback savedCallback) {
         if (fragment == null) return;
+        if (existing != null && existing.isChatDialog()) {
+            showGroupOrChannelEditorSheet(fragment, account, existing, avatarLauncher, savedCallback);
+            return;
+        }
         final Activity act = fragment.getParentActivity();
         if (act == null || act.isFinishing()) return;
 
@@ -1179,20 +1389,36 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                         draft.verified, draft.premium, draft.emojiStatusDocId,
                         draft.statusMode, draft.statusCustomText,
                         draft.customBio, draft.customPhone, draft.customBirthday, draft.customChannel, draft.badgeType);
-                // Relocate staged avatar from t_0 into t_<newId> for strict per-thread cleanup
+                // Relocate staged avatar from t_0 into t_<newId> off UI thread for strict per-thread cleanup
                 if (result != null && !TextUtils.isEmpty(draft.customAvatarPath)) {
-                    File staged = new File(draft.customAvatarPath);
-                    if (staged.isFile()) {
-                        String relocated = ColgramFakeChatStore.copyFileToThreadMedia(act, result.id, staged, "avatar");
-                        if (!TextUtils.isEmpty(relocated)) {
-                            result.customAvatarPath = relocated;
-                            ColgramFakeChatStore.updateThread(act, result);
-                            if (ColgramFakeChatStore.isPathInsideMediaRoot(act, staged.getAbsolutePath())
-                                    && !relocated.equals(staged.getAbsolutePath())) {
-                                try { staged.delete(); } catch (Throwable ignored) {}
+                    final Context appCtx = act.getApplicationContext();
+                    final ColgramFakeChatStore.FakeThread createdRef = result;
+                    final String stagedPath = draft.customAvatarPath;
+                    Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            File staged = new File(stagedPath);
+                            if (staged.isFile()) {
+                                String relocated = ColgramFakeChatStore.copyFileToThreadMedia(appCtx, createdRef.id, staged, "avatar");
+                                if (!TextUtils.isEmpty(relocated)) {
+                                    createdRef.customAvatarPath = relocated;
+                                    ColgramFakeChatStore.updateThread(appCtx, createdRef);
+                                    if (ColgramFakeChatStore.isPathInsideMediaRoot(appCtx, staged.getAbsolutePath())
+                                            && !relocated.equals(staged.getAbsolutePath())) {
+                                        try { staged.delete(); } catch (Throwable ignored) {}
+                                    }
+                                    if (savedCallback != null) {
+                                        AndroidUtilities.runOnUIThread(() -> {
+                                            if (!fragment.isFinishing() && fragment.getParentActivity() != null) {
+                                                savedCallback.onSaved(createdRef, false);
+                                            }
+                                        });
+                                    }
+                                }
                             }
+                        } catch (Throwable err) {
+                            FileLog.e(err);
                         }
-                    }
+                    });
                 }
             }
             sheet.dismiss();
@@ -1303,6 +1529,7 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         private final ImageView moreBtn;
         private final Paint dividerPaint;
         private boolean needDivider;
+        private boolean hasAttachedEmojiStatus;
         private ColgramFakeChatStore.FakeThread boundThread;
 
         FakeThreadCell(Context context) {
@@ -1398,6 +1625,14 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         }
 
         @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (hasAttachedEmojiStatus) {
+                emojiStatusDrawable.attach();
+            }
+        }
+
+        @Override
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
             emojiStatusDrawable.detach();
@@ -1435,6 +1670,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                             ? DialogObject.getEmojiStatusDocumentId(realUser.emoji_status)
                             : (realChat != null ? DialogObject.getEmojiStatusDocumentId(realChat.emoji_status) : 0L));
 
+            if (hasAttachedEmojiStatus) {
+                emojiStatusDrawable.detach();
+                hasAttachedEmojiStatus = false;
+            }
             if (ColgramFakeChatStore.BADGE_SCAM.equals(t.badgeType) || ColgramFakeChatStore.BADGE_FAKE.equals(t.badgeType)) {
                 ScamDrawable sd = new ScamDrawable(11, ColgramFakeChatStore.BADGE_FAKE.equals(t.badgeType) ? 1 : 0);
                 sd.checkText();
@@ -1456,7 +1695,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 }
             } else if (emojiDocId != 0L) {
                 emojiStatusDrawable.set(emojiDocId, false);
-                emojiStatusDrawable.attach();
+                hasAttachedEmojiStatus = true;
+                if (isAttachedToWindow()) {
+                    emojiStatusDrawable.attach();
+                }
                 titleView.setRightDrawable(emojiStatusDrawable);
             } else if (premium) {
                 Drawable star = ContextCompat.getDrawable(getContext(), R.drawable.msg_premium_liststar);

@@ -167,6 +167,10 @@ public final class ColgramGuideStageView extends View {
     private float phase = 0f;
     private float speechProgress = 1f;
     private String speechText = "";
+    private String cachedSpeechSource;
+    private int cachedSpeechVisibleLen = -1;
+    private String cachedSpeechLine1 = "";
+    private String cachedSpeechLine2;
     private boolean paused = false;
     private boolean motionEnabled = true;
     private ValueAnimator cycleAnimator;
@@ -201,6 +205,8 @@ public final class ColgramGuideStageView extends View {
     public void setScene(int newSceneId) {
         if (this.sceneId != newSceneId) {
             this.sceneId = newSceneId;
+            cachedSpeechSource = null;
+            cachedSpeechVisibleLen = -1;
             replayStep();
         } else {
             invalidate();
@@ -209,6 +215,8 @@ public final class ColgramGuideStageView extends View {
 
     public void setSpeechText(String text) {
         this.speechText = text == null ? "" : text.trim();
+        cachedSpeechSource = null;
+        cachedSpeechVisibleLen = -1;
         invalidate();
     }
 
@@ -2681,29 +2689,68 @@ public final class ColgramGuideStageView extends View {
                 "Колити", accent, 7.2f);
 
         String full = resolveActiveSpeechText();
-        int visibleLen = Math.max(1, Math.min(full.length(), Math.round(full.length() * speechProgress)));
-        String shown = full.substring(0, visibleLen);
+        int fullLen = full == null ? 0 : full.length();
+        if (fullLen == 0) return;
+        int visibleLen = Math.max(1, Math.min(fullLen, Math.round(fullLen * speechProgress)));
+        if (visibleLen > 0 && visibleLen < fullLen && Character.isHighSurrogate(full.charAt(visibleLen - 1))) {
+            visibleLen = (visibleLen + 1 <= fullLen) ? (visibleLen + 1) : (visibleLen - 1);
+        }
 
-        // Clean 2-line wrap inside the speech bubble (8.4sp crisp text, zero collision with phone)
+        // Clean 2-line wrap inside the speech bubble (8.4sp crisp text, cached across frames for zero GC churn)
         textPaint.setColor(pal.textPrimary);
         textPaint.setTextSize(8.4f);
         textPaint.setTextAlign(Paint.Align.LEFT);
         float textX = bx + 58f;
         float maxW = bw - 66f;
-        int split = textPaint.breakText(shown, true, maxW, null);
-        if (split >= shown.length()) {
-            c.drawText(shown, textX, by + 25.5f, textPaint);
+        if (visibleLen != cachedSpeechVisibleLen || !full.equals(cachedSpeechSource)) {
+            cachedSpeechSource = full;
+            cachedSpeechVisibleLen = visibleLen;
+            int split = textPaint.breakText(full, 0, visibleLen, true, maxW, null);
+            if (split >= visibleLen) {
+                cachedSpeechLine1 = (visibleLen == fullLen) ? full : full.substring(0, visibleLen);
+                cachedSpeechLine2 = null;
+            } else {
+                int spaceIdx = -1;
+                for (int i = split; i > 6; i--) {
+                    if (full.charAt(i - 1) == ' ') {
+                        spaceIdx = i - 1;
+                        break;
+                    }
+                }
+                int cut = (spaceIdx > 6) ? spaceIdx : split;
+                if (cut > 1 && cut < visibleLen && Character.isHighSurrogate(full.charAt(cut - 1))) {
+                    cut--;
+                }
+                int l1End = cut;
+                while (l1End > 0 && full.charAt(l1End - 1) <= ' ') l1End--;
+                int l2Start = cut;
+                while (l2Start < visibleLen && full.charAt(l2Start) <= ' ') l2Start++;
+                cachedSpeechLine1 = full.substring(0, l1End);
+                int restLen = Math.max(0, visibleLen - l2Start);
+                if (restLen <= 0) {
+                    cachedSpeechLine2 = null;
+                } else {
+                    int split2 = textPaint.breakText(full, l2Start, visibleLen, true, maxW, null);
+                    if (split2 < restLen) {
+                        int end2 = l2Start + Math.max(1, split2 - 1);
+                        if (end2 > l2Start && end2 < visibleLen && Character.isHighSurrogate(full.charAt(end2 - 1))) {
+                            end2--;
+                        }
+                        while (end2 > l2Start && full.charAt(end2 - 1) <= ' ') end2--;
+                        cachedSpeechLine2 = full.substring(l2Start, end2) + "…";
+                    } else {
+                        int end2 = visibleLen;
+                        while (end2 > l2Start && full.charAt(end2 - 1) <= ' ') end2--;
+                        cachedSpeechLine2 = full.substring(l2Start, end2);
+                    }
+                }
+            }
+        }
+        if (cachedSpeechLine2 == null) {
+            c.drawText(cachedSpeechLine1, textX, by + 25.5f, textPaint);
         } else {
-            int spaceIdx = shown.lastIndexOf(' ', split);
-            int cut = (spaceIdx > 6) ? spaceIdx : split;
-            String line1 = shown.substring(0, cut).trim();
-            String rest = shown.substring(cut).trim();
-            int split2 = textPaint.breakText(rest, true, maxW, null);
-            String line2 = split2 < rest.length()
-                    ? (rest.substring(0, Math.max(1, split2 - 1)).trim() + "…")
-                    : rest;
-            c.drawText(line1, textX, by + 19.2f, textPaint);
-            c.drawText(line2, textX, by + 32.8f, textPaint);
+            c.drawText(cachedSpeechLine1, textX, by + 19.2f, textPaint);
+            c.drawText(cachedSpeechLine2, textX, by + 32.8f, textPaint);
         }
     }
 

@@ -3,6 +3,7 @@ package org.telegram.ui;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.graphics.Rect;
+import android.os.Build;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -492,7 +493,7 @@ public final class ColgramGlobalOrbController {
 
     private void startSpringFlight() {
         if (detached) return;
-        if (hostPaused || !ValueAnimator.areAnimatorsEnabled()) {
+        if (hostPaused || !(Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())) {
             curX = targetX;
             curY = targetY;
             velX = 0f;

@@ -801,11 +801,7 @@ public class ColgramSettingsActivity extends BaseFragment {
 
         listAdapter = new ListAdapter(context);
         listView.setAdapter(listAdapter);
-        listView.post(() -> {
-            if (listView != null && listView.isAttachedToWindow()) {
-                ColgramMenuChrome.Motion.playSectionIconPop(listView);
-            }
-        });
+        // One-shot ColgramMenuChrome.Motion.playSectionIconPop(listView) is already scheduled by setupTelegramSectionsList(listView).
 
         listView.setOnItemClickListener((view, position) -> {
             if (isFinishing()) return;
@@ -2775,9 +2771,9 @@ public class ColgramSettingsActivity extends BaseFragment {
             case CATEGORY_CHATS: return ColgramGuideSheet.GUIDE_CHATS_FILTERS;
             case CATEGORY_NEWS: return ColgramGuideSheet.GUIDE_NEWS;
             case CATEGORY_APPEARANCE: return ColgramGuideSheet.GUIDE_DESIGN_BARS;
-            case CATEGORY_TOOLS: return ColgramGuideSheet.GUIDE_FAKECHAT;
+            case CATEGORY_TOOLS: return ColgramGuideSheet.GUIDE_BATTERY_BACKUP;
             case CATEGORY_BROADCAST: return ColgramGuideSheet.GUIDE_COLEMAILER;
-            case CATEGORY_ABOUT: return ColgramGuideSheet.GUIDE_BATTERY_BACKUP;
+            case CATEGORY_ABOUT: return ColgramGuideSheet.GUIDE_UPDATES;
             case CATEGORY_HUB:
             case CATEGORY_GUIDES:
             default:
@@ -2792,8 +2788,9 @@ public class ColgramSettingsActivity extends BaseFragment {
             case CATEGORY_CHATS: return "Гайд: антипинг, антиреакции и реклама";
             case CATEGORY_NEWS: return "Как работают Новости как в Premium?";
             case CATEGORY_APPEARANCE: return "Гайд: цвет выделения и внешний вид";
-            case CATEGORY_TOOLS: return "Гайд: Фейк-чаты, хранилище и бэкап";
+            case CATEGORY_TOOLS: return "Гайд: хранилище, файлы, батарея и бэкап";
             case CATEGORY_BROADCAST: return "Как настроить рассылку по шагам?";
+            case CATEGORY_ABOUT: return "Как работают версии и обновления?";
             default: return "Интерактивный гайд по разделу";
         }
     }
@@ -3034,18 +3031,24 @@ public class ColgramSettingsActivity extends BaseFragment {
     private void showChangelogSheet() {
         Activity act = getParentActivity();
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        java.util.List<ColgramGuideSheet.GuideSpec> allGuides = ColgramGuideSheet.getAllGuides();
+        int guideCount = allGuides.size();
+        int totalSteps = 0;
+        for (int i = 0; i < guideCount; i++) {
+            totalSteps += allGuides.get(i).steps.size();
+        }
         String changelog =
                 "• Исправлен зелёный кружок выделения сообщений — теперь всегда используется цвет акцента темы (и можно выбрать свой)\n"
-                + "• Новые 9 категорий настроек Colgram с живыми индикаторами и без дублей\n"
+                + "• 9 категорий настроек Colgram с живыми индикаторами и без дублей\n"
                 + "• Новости как в Telegram Premium: «Для Вас» / «Добавлены», дайджест, автоперевод и мгновенный кэш\n"
-                + "• Фейк-чаты 1:1: исправлена левитация поля ввода + полное мультивыделение и меню сообщений\n"
-                + "• Расширены интерактивные анимированные гайды (9 гайдов, 36 сцен) с пошаговой подсветкой\n"
-                + "• Оптимизация сети, батареи, трафика и Бесконечного хранилища с защитой анти-удаления";
+                + "• Фейк-чаты 1:1: чистый вид как в Telegram, мультивыделение, Premium-эмодзи и меню сообщений\n"
+                + "• «Гид от Колити» (" + guideCount + " гайдов, " + totalSteps + " шагов) с живым поиском и пошаговой подсветкой на экране\n"
+                + "• Фоновая загрузка OTA-обновлений с кнопкой «Свернуть», оптимизация сети, батареи и Бесконечного хранилища";
         ColgramUiKit.showInfoSheet(
                 act,
                 resourceProvider,
                 R.drawable.msg_info,
-                "Что нового в Colgram CG35",
+                "Что нового в Colgram v" + org.telegram.messenger.BuildVars.BUILD_VERSION_STRING,
                 changelog,
                 "Понятно",
                 null,
@@ -3058,7 +3061,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private void exportDiagnosticsReport() {
         Context ctx = getContext();
         if (ctx == null) return;
-        String report = "Colgram CG35 Diagnostics (no PII)\n"
+        String report = "Colgram Diagnostics (no PII)\n"
                 + "Build: " + org.telegram.messenger.BuildVars.BUILD_VERSION_STRING
                 + " (" + (ColgramBuildFlags.KOLITI_ENABLED ? "Koliti" : "Standard") + ")\n"
                 + "Android: API " + android.os.Build.VERSION.SDK_INT + "\n"
@@ -3268,7 +3271,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_battery_mode");
             } else if (position == dataSaverModeRow || position == trafficSaverModeRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_traffic_saver");
-            } else if (position == infiniteStorageRow || position == storageCapRow || position == cloudVaultRow) {
+            } else if (position == infiniteStorageRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_infinite_storage");
             } else if (position == alwaysBackgroundRow) {
                 holder.itemView.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_battery_bg");
@@ -3286,9 +3289,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
                 case 8: {
                     ColgramUiKit.KolitiTipBannerCell tipCell = (ColgramUiKit.KolitiTipBannerCell) holder.itemView;
-                    final String gId = (category == CATEGORY_ABOUT)
-                            ? ColgramGuideSheet.GUIDE_UPDATES
-                            : getCategoryGuideId();
+                    final String gId = getCategoryGuideId();
                     tipCell.bind(
                             "Подсказка Колити-учителя",
                             getCategoryKolitiTip(),
@@ -3636,8 +3637,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 org.colgram.core.ColgramNewsConfig.isChannelStripVisible(mContext), true, true);
                     } else if (position == fakeChatStealthRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.msg_secret);
-                        checkCell.setTextAndValueAndCheck("Режим «без палева» в фейк-чатах",
-                                "Скрывает индикаторы песочницы для 1:1 сходства с реальным Telegram",
+                        checkCell.setTextAndValueAndCheck("Строгий режим 1:1 в фейк-чатах",
+                                "Убирает вспомогательные подсказки — фейк-чат выглядит полностью как обычный Telegram",
                                 org.colgram.core.ColgramFakeChatStore.isStealthModeEnabled(mContext), true, true);
                     } else if (position == fakeChatSoundsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_TEAL, R.drawable.msg_notifications);
@@ -3708,32 +3709,36 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 "Темы, цвета, волны в меню, живые обои и стиль интерфейса",
                                 R.drawable.msg_theme, ColgramMenuChrome.COLOR_VIOLET, true, true);
                     } else if (position == privacyAdvancedToggleRow) {
+                        int privacyAdvCount = 9;
                         ColgramMenuChrome.applyDetailIcon(detailCell,
                                 privacyAdvancedExpanded ? "Скрыть доп. приватность" : "Доп. приватность и подтверждения",
                                 privacyAdvancedExpanded
                                         ? "Свернуть настройки номера, контактов, скриншотов и подтверждений"
-                                        : "Скрытие номера, контакты, одноразовые медиа, FLAG_SECURE, подтверждения (9)",
+                                        : "Скрытие номера, контакты, одноразовые медиа, FLAG_SECURE, подтверждения (" + privacyAdvCount + ")",
                                 R.drawable.msg_secret, ColgramMenuChrome.COLOR_SLATE, false);
                     } else if (position == networkAdvancedToggleRow) {
+                        int networkAdvCount = 15;
                         ColgramMenuChrome.applyDetailIcon(detailCell,
                                 networkAdvancedExpanded ? "Скрыть расширенные настройки сети" : "Расширенные настройки сети и прокси",
                                 networkAdvancedExpanded
                                         ? "Свернуть WARP, подписку, публичные прокси, DoH, IPv6 и маршруты"
-                                        : "WARP, VPN-подписка, публичные прокси, DoH, IPv6, звонки и браузер (16)",
+                                        : "WARP, VPN-подписка, публичные прокси, DoH, IPv6, звонки и браузер (" + networkAdvCount + ")",
                                 R.drawable.msg_speed, ColgramMenuChrome.COLOR_SLATE, false);
                     } else if (position == storageAdvancedToggleRow) {
+                        int storageAdvCount = 3;
                         ColgramMenuChrome.applyDetailIcon(detailCell,
-                                storageAdvancedExpanded ? "Скрыть доп. опции хранилища" : "Доп. опции хранилища и песочницы",
+                                storageAdvancedExpanded ? "Скрыть доп. опции хранилища" : "Доп. опции хранилища и защиты",
                                 storageAdvancedExpanded
-                                        ? "Свернуть облачный кэш, Shadow Vault, APK-щит и обои"
-                                        : "Облачный кэш, Shadow Vault, песочница, щит APK, живые обои (6)",
+                                        ? "Свернуть Shadow Vault, песочницу и щит APK"
+                                        : "Shadow Vault, песочница хранилища и щит APK (" + storageAdvCount + ")",
                                 R.drawable.msg_folders, ColgramMenuChrome.COLOR_SLATE, false);
                     } else if (position == toolsAdvancedToggleRow) {
+                        int toolsAdvCount = 2;
                         ColgramMenuChrome.applyDetailIcon(detailCell,
-                                toolsAdvancedExpanded ? "Скрыть диагностику и анти-пинг" : "Диагностика ботов и фильтры анти-пинга",
+                                toolsAdvancedExpanded ? "Скрыть диагностику ботов" : "Диагностика и реалтайм Bot API",
                                 toolsAdvancedExpanded
-                                        ? "Свернуть Bot API тест и быстрые переключатели анти-пинга"
-                                        : "Bot API тест, реалтайм-режим бота и тонкие фильтры анти-пинга (5)",
+                                        ? "Свернуть Bot API тест и реалтайм-режим бота"
+                                        : "Реалтайм-режим бота и проверка Bot API (" + toolsAdvCount + ")",
                                 R.drawable.msg_bots, ColgramMenuChrome.COLOR_SLATE, false);
                     } else if (position == bottomBarRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Нижняя панель и вкладки",
@@ -3942,7 +3947,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 R.drawable.msg_info, ColgramMenuChrome.COLOR_INDIGO, true, true);
                     } else if (position == catAboutRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "О Colgram",
-                                "CG35 · версия " + org.telegram.messenger.BuildVars.BUILD_VERSION_STRING + " · обновления и диагностика",
+                                "Версия " + org.telegram.messenger.BuildVars.BUILD_VERSION_STRING
+                                        + " · " + (ColgramBuildFlags.KOLITI_ENABLED ? "Koliti AI" : "Основная")
+                                        + " · обновления и диагностика",
                                 R.drawable.msg_settings, ColgramMenuChrome.COLOR_SLATE, false, true);
                     } else if (position == categoryGuideRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, getCategoryGuideLabel(),
@@ -4009,12 +4016,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 "Снять отметки «Пройден» со всех инструкций",
                                 R.drawable.msg_reset, ColgramMenuChrome.COLOR_SLATE, false);
                     } else if (position == aboutVersionRow) {
-                        ColgramMenuChrome.applyDetailIcon(detailCell, "Colgram CG35",
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Colgram Client",
                                 "Версия " + org.telegram.messenger.BuildVars.BUILD_VERSION_STRING
                                         + " · " + (ColgramBuildFlags.KOLITI_ENABLED ? "Сборка Koliti AI" : "Стандартная сборка"),
                                 R.drawable.outline_shield_check, ColgramMenuChrome.COLOR_EMERALD, true);
                     } else if (position == aboutChangelogRow) {
-                        ColgramMenuChrome.applyDetailIcon(detailCell, "Что нового в CG35",
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Что нового в Colgram",
                                 "Список исправлений и улучшений текущего релиза",
                                 R.drawable.msg_info, ColgramMenuChrome.COLOR_BLUE, true);
                     } else if (position == aboutDiagnosticsRow) {

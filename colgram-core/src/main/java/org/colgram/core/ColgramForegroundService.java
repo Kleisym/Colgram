@@ -142,7 +142,7 @@ public class ColgramForegroundService extends Service {
             handler = new Handler(Looper.getMainLooper());
         }
         activeInstance = this;
-        ensureForeground();
+        ensureForeground(-1);
         if (!foregroundStarted) {
             serviceRunning = false;
             if (activeInstance == this) activeInstance = null;
@@ -199,7 +199,7 @@ public class ColgramForegroundService extends Service {
         // leaving the app dead until the user opens it again.
         startInFlightUntilMs = 0L;
         activeInstance = this;
-        ensureForeground();
+        ensureForeground(startId);
         if (!foregroundStarted) {
             serviceRunning = false;
             if (activeInstance == this) activeInstance = null;
@@ -300,7 +300,39 @@ public class ColgramForegroundService extends Service {
     // Foreground notification
     // ---------------------------------------------------------------------------------------
 
-    private void ensureForeground() {
+    private Notification buildMinimalFallbackNotification() {
+        Notification.Builder fb = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
+        fb.setContentTitle("Colgram");
+        fb.setContentText("Тихий эко-фон 24/7");
+        fb.setSmallIcon(android.R.drawable.stat_notify_sync);
+        fb.setOngoing(true);
+        return Build.VERSION.SDK_INT >= 16 ? fb.build() : fb.getNotification();
+    }
+
+    private boolean tryStartForegroundWithNotification(Notification n) {
+        if (n == null) return false;
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                startForeground(NOTIFICATION_ID, n,
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                return true;
+            } catch (Throwable typed) {
+                Log.w(TAG, "typed specialUse startForeground refused (" + typed.getMessage()
+                        + "), retrying untyped");
+            }
+        }
+        try {
+            startForeground(NOTIFICATION_ID, n);
+            return true;
+        } catch (Throwable untyped) {
+            Log.w(TAG, "untyped startForeground refused (" + untyped.getMessage() + ")");
+            return false;
+        }
+    }
+
+    private void ensureForeground(int startId) {
         if (foregroundStarted) {
             return;
         }
@@ -318,11 +350,13 @@ public class ColgramForegroundService extends Service {
             }
             PendingIntent pi = null;
             if (open != null) {
-                int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-                if (Build.VERSION.SDK_INT >= 23) {
-                    piFlags |= PendingIntent.FLAG_IMMUTABLE;
-                }
-                pi = PendingIntent.getActivity(this, 0, open, piFlags);
+                try {
+                    int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        piFlags |= PendingIntent.FLAG_IMMUTABLE;
+                    }
+                    pi = PendingIntent.getActivity(this, 0, open, piFlags);
+                } catch (Throwable ignored) {}
             }
 
             Notification.Builder b;
@@ -351,47 +385,47 @@ public class ColgramForegroundService extends Service {
 
             Notification n = Build.VERSION.SDK_INT >= 16 ? b.build() : b.getNotification();
 
-            // 🔴 THREE-STEP FALLBACK, because a wrong or unsupported type is FATAL, not cosmetic.
-            //
-            // `startForeground(id, notification, type)` throws IllegalArgumentException when
-            // `type` is not a subset of the `android:foregroundServiceType` declared in the
-            // manifest. The first version of this file passed the literal 0x00000040, which is
-            // FOREGROUND_SERVICE_TYPE_CAMERA, while the manifest declares dataSync (= 1).
-            // The throw meant the service never reached the foreground, and Android then killed
-            // the whole process:
-            //
-            //   android.app.RemoteServiceException$ForegroundServiceDidNotStartInTimeException:
-            //     Context.startForegroundService() did not then call Service.startForeground()
-            //
-            // So: use the real constant, and if anything still goes wrong fall back rather than
-            // letting the exception escape into a process kill.
-            boolean wentForeground = false;
-            if (Build.VERSION.SDK_INT >= 34) {
+            // THREE-STEP FALLBACK: try rich notification (typed specialUse -> untyped), then
+            // a minimal notification fallback so transient notification/icon issues never leave
+            // startForegroundService() without a matching startForeground() call.
+            boolean wentForeground = tryStartForegroundWithNotification(n);
+            if (!wentForeground) {
                 try {
-                    startForeground(NOTIFICATION_ID, n,
-                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-                    wentForeground = true;
-                } catch (Throwable typed) {
-                    Log.w(TAG, "typed specialUse startForeground refused (" + typed.getMessage()
-                            + "), retrying untyped");
+                    wentForeground = tryStartForegroundWithNotification(buildMinimalFallbackNotification());
+                } catch (Throwable fallbackErr) {
+                    Log.w(TAG, "minimal fallback notification failed: " + fallbackErr);
                 }
             }
             if (!wentForeground) {
-                startForeground(NOTIFICATION_ID, n);
-                wentForeground = true;
+                throw new IllegalStateException("startForeground failed across all fallback paths");
             }
             foregroundStarted = true;
             Log.i(TAG, "foreground started");
         } catch (Throwable t) {
             // Most likely cause on a modern device: a missing FOREGROUND_SERVICE_* permission or
-            // an FGS-start restriction. Enter cooldown and stop cleanly rather than looping.
+            // an FGS-start restriction. Attempt one last minimal startForeground if the failure
+            // happened before startForeground(), otherwise enter cooldown and stop cleanly.
+            boolean recovered = false;
+            try {
+                createChannel();
+                recovered = tryStartForegroundWithNotification(buildMinimalFallbackNotification());
+            } catch (Throwable ignored) {}
+            if (recovered) {
+                foregroundStarted = true;
+                Log.w(TAG, "foreground recovered via minimal fallback after error: " + t);
+                return;
+            }
             foregroundStarted = false;
             serviceRunning = false;
             if (activeInstance == this) activeInstance = null;
             fgsCooldownUntilMs = safeElapsedRealtime() + FGS_TIMEOUT_COOLDOWN_MS;
             Log.w(TAG, "could not go foreground: " + t);
             try {
-                stopSelf();
+                if (startId >= 0) {
+                    stopSelf(startId);
+                } else {
+                    stopSelf();
+                }
                 Log.i(TAG, "stopped self to avoid ForegroundServiceDidNotStartInTime");
             } catch (Throwable ignored) {
             }
@@ -558,6 +592,9 @@ public class ColgramForegroundService extends Service {
             if (!cachedUcGetInstanceMethodAvailable() || cachedCmGetInstance == null) {
                 return;
             }
+            if (!ColgramProxyManager.isTelegramApplicationInited()) {
+                return;
+            }
             // Cold background wake fix: load UserConfig slot 0 BEFORE activating push connections so
             // UserConfig.selectedAccount and notification preferences are hydrated before updates arrive.
             try {
@@ -581,7 +618,7 @@ public class ColgramForegroundService extends Service {
                         if (cachedUserBotField.getBoolean(user)) continue;
                     } catch (Throwable ignored) {}
                 }
-                Object cm = cachedCmGetInstance.invoke(null, a);
+                Object cm = ColgramProxyManager.peekConnectionsManagerInstance(a);
                 if (cm != null) {
                     if (cachedCmSetPushConnectionEnabled != null) {
                         try { cachedCmSetPushConnectionEnabled.invoke(cm, true); } catch (Throwable ignored) {}

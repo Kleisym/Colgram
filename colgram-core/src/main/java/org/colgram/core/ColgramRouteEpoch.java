@@ -1,16 +1,24 @@
 package org.colgram.core;
 
-/** Shared process-local ownership for asynchronous network-mode selections. */
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Shared process-local ownership for asynchronous network-mode selections.
+ * Lock-free via {@link AtomicLong} so blocking route actions never stall UI-thread
+ * {@link #next()} / {@link #snapshot()} calls with lock-inversion ANRs.
+ */
 public final class ColgramRouteEpoch {
-    private static long generation;
+    private static final AtomicLong GENERATION = new AtomicLong(0L);
     private ColgramRouteEpoch() { }
-    public static synchronized long next() { return ++generation; }
-    public static synchronized long snapshot() { return generation; }
-    public static synchronized boolean isCurrent(long token) { return generation == token; }
-    /** The action must be short: install a route/request a service, never probe the network. */
-    public static synchronized boolean runIfCurrent(long token, Runnable action) {
-        if (generation != token) return false;
-        action.run();
+    public static long next() { return GENERATION.incrementAndGet(); }
+    public static long snapshot() { return GENERATION.get(); }
+    public static boolean isCurrent(long token) { return GENERATION.get() == token; }
+    /** Runs {@code action} without holding a global lock if {@code token} is still current. */
+    public static boolean runIfCurrent(long token, Runnable action) {
+        if (GENERATION.get() != token) return false;
+        if (action != null) {
+            action.run();
+        }
         return true;
     }
 }
