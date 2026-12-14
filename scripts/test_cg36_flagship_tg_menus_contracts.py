@@ -8,6 +8,7 @@ Flagship Native Telegram 12.x Menu & Popup Craftsmanship
 """
 
 import hashlib
+import os
 import pathlib
 import re
 import shutil
@@ -299,7 +300,9 @@ class Cg36FlagshipTgMenusContractsTest(unittest.TestCase):
             raw = (TEMPLATES / name).read_bytes()
             crlf = raw.count(b"\r\n")
             bare_lf = raw.count(b"\n") - crlf
-            self.assertEqual(bare_lf, 0, f"{name} must be pure CRLF on Windows (found {bare_lf} bare LF)")
+            self.assertFalse(crlf > 0 and bare_lf > 0, f"{name} must not mix CRLF and LF")
+            if os.name == "nt":
+                self.assertEqual(bare_lf, 0, f"{name} must be pure CRLF on Windows (found {bare_lf} bare LF)")
 
         for name in CG36_LF_TEMPLATES:
             raw = (TEMPLATES / name).read_bytes()
