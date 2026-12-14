@@ -413,18 +413,20 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "            final int resetGen = ++colgramResetDialogsGen;\n"
             "            resetDialogsPinned = null;\n"
             "            resetDialogsAll = null;\n"
+            "            // colgram-cg41-resetdialogs-stagequeue-sync\n"
             "            TLRPC.TL_messages_getPinnedDialogs req = new TLRPC.TL_messages_getPinnedDialogs();\n"
-            "            colgramResetPinnedReqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+            "            colgramResetPinnedReqId = getConnectionsManager().sendRequest(req, (response, error) -> Utilities.stageQueue.postRunnable(() -> {\n"
             "                if (resetGen != colgramResetDialogsGen) {\n"
             "                    return;\n"
             "                }\n"
             "                colgramResetPinnedReqId = 0;\n"
             "                if (response != null) {\n"
-            "                    resetDialogsPinned = (TLRPC.TL_messages_peerDialogs) response;\n"
-            "                    for (int a = 0; a < resetDialogsPinned.dialogs.size(); a++) {\n"
-            "                        TLRPC.Dialog d = resetDialogsPinned.dialogs.get(a);\n"
+            "                    TLRPC.TL_messages_peerDialogs pinnedRes = (TLRPC.TL_messages_peerDialogs) response;\n"
+            "                    for (int a = 0; a < pinnedRes.dialogs.size(); a++) {\n"
+            "                        TLRPC.Dialog d = pinnedRes.dialogs.get(a);\n"
             "                        d.pinned = true;\n"
             "                    }\n"
+            "                    resetDialogsPinned = pinnedRes;\n"
             "                    resetDialogs(false, seq, newPts, date, qts);\n"
             "                } else {\n"
             "                    colgramResetDialogsGen++;\n"
@@ -445,12 +447,12 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
             "                    }\n"
             "                }\n"
-            "            });\n"
+            "            }));\n"
             "            TLRPC.TL_messages_getDialogs req2 = new TLRPC.TL_messages_getDialogs();\n"
             "            req2.limit = 100;\n"
             "            req2.exclude_pinned = true;\n"
             "            req2.offset_peer = new TLRPC.TL_inputPeerEmpty();\n"
-            "            colgramResetAllReqId = getConnectionsManager().sendRequest(req2, (response, error) -> {\n"
+            "            colgramResetAllReqId = getConnectionsManager().sendRequest(req2, (response, error) -> Utilities.stageQueue.postRunnable(() -> {\n"
             "                if (resetGen != colgramResetDialogsGen) {\n"
             "                    return;\n"
             "                }\n"
@@ -477,7 +479,7 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
             "                        Utilities.stageQueue.postRunnable(this::getDifference, 2000);\n"
             "                    }\n"
             "                }\n"
-            "            });"
+            "            }));"
         ),
         "MessagesController.resetDialogs generation guard, sibling cancel & Updating recovery (CG29/CG30)",
         eol_patch_fn=eol_patch_fn,
@@ -793,14 +795,16 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
         ),
         (
             '                FileLog.w("colgram: recovered stalled getDifference (>35s in Updating)");\n'
+            "                // colgram-cg41-no-5m-diff-stall-blackout\n"
             "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
             "                boolean colgramIsBot = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;\n"
-            "                if (colgramIsBot || colgramStalls >= 3) {\n"
+            "                if (colgramIsBot) {\n"
             "                    colgramDiffAuthRevokedAtMs = colgramWatchNow;\n"
-            '                    FileLog.w("colgram: pausing getDifference retries for 5m after " + colgramStalls\n'
-            '                            + " stalls (bot=" + colgramIsBot + ", slot=" + currentAccount + ")");\n'
+            '                    FileLog.w("colgram: pausing bot getDifference retries for 5m after " + colgramStalls\n'
+            '                            + " stalls (slot=" + currentAccount + ")");\n'
             "                } else {\n"
-            "                    Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
+            "                    long colgramStallBackoffMs = colgramStalls <= 2 ? 600L : Math.min(15_000L, 3_000L * (colgramStalls - 1));\n"
+            "                    Utilities.stageQueue.postRunnable(this::getDifference, colgramStallBackoffMs);\n"
             "                }"
         ),
         "MessagesController.updateTimerProc pause repeated getDifference stalls on revoked/bot slots (CG33)",

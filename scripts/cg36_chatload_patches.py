@@ -405,7 +405,8 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
 
     # 6. CG41: Eliminate 5-minute getDifference incoming-message sync blackout on transient network stalls
     #    (keep 5m lockout strictly for actual 401 auth errors or bots; use bounded short backoff for network stalls)
-    if "colgramConsecutiveDiffStalls" in _read_norm(path)[0]:
+    mc_cur_norm = _read_norm(path)[0]
+    if "if (colgramIsBot || colgramStalls >= 3)" in mc_cur_norm or "// colgram-cg41-no-5m-diff-stall-blackout" in mc_cur_norm:
         changed |= _patch_eol_variants(
             path,
             [
