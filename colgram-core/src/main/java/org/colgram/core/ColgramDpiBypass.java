@@ -2132,12 +2132,12 @@ public class ColgramDpiBypass {
             activePort = listener.getLocalPort();
             upstreamState = UPSTREAM_WAIT;
             resetCarriageCounters();
-            bound = true;
             isRunning = true;
             final Thread acceptThread = new Thread(() -> acceptClients(listener, generation),
                     "colgram-dpi-accept-" + generation);
             acceptThread.setDaemon(true);
             acceptThread.start();
+            bound = true;
             synchronized (READY_LOCK) {
                 READY_LOCK.notifyAll();
             }
