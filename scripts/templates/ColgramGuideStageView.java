@@ -278,13 +278,22 @@ public final class ColgramGuideStageView extends View {
         }
     }
 
+    private long lastStageFrameMs;
+
     private boolean canAnimateNow() {
         if (paused || !motionEnabled) return false;
         if (!isAttachedToWindow() || getVisibility() != VISIBLE || getWindowVisibility() != VISIBLE) {
             return false;
         }
         if (ApplicationLoader.mainInterfacePaused) return false;
-        if (ColgramPowerGuard.isPowerSaveMode(getContext()) || isSystemPowerSave()) return false;
+        Context ctx = getContext();
+        if (ColgramPowerGuard.isPowerSaveMode(ctx)
+                || ColgramPowerGuard.isThermalThrottled(ctx)
+                || ColgramPowerGuard.shouldThrottle(ctx)
+                || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
+                || isSystemPowerSave()) {
+            return false;
+        }
         if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) return false;
         return true;
     }
@@ -292,12 +301,23 @@ public final class ColgramGuideStageView extends View {
     private void syncAnimator() {
         if (canAnimateNow()) {
             if (cycleAnimator == null) {
+                lastStageFrameMs = 0L;
                 final float startPhase = phase;
                 cycleAnimator = ValueAnimator.ofFloat(0f, 1f);
                 cycleAnimator.setDuration(CYCLE_DURATION_MS);
                 cycleAnimator.setRepeatCount(ValueAnimator.INFINITE);
                 cycleAnimator.setInterpolator(new LinearInterpolator());
                 cycleAnimator.addUpdateListener(anim -> {
+                    if (!canAnimateNow()) {
+                        cancelAnimator();
+                        return;
+                    }
+                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getContext()));
+                    long nowMs = android.os.SystemClock.uptimeMillis();
+                    if (nowMs - lastStageFrameMs < stepMs) {
+                        return;
+                    }
+                    lastStageFrameMs = nowMs;
                     float raw = (float) anim.getAnimatedValue();
                     phase = (startPhase + raw) % 1f;
                     invalidate();
@@ -306,7 +326,11 @@ public final class ColgramGuideStageView extends View {
             }
         } else {
             cancelAnimator();
-            if (!motionEnabled || ColgramPowerGuard.isPowerSaveMode(getContext())
+            Context ctx = getContext();
+            if (!motionEnabled || ColgramPowerGuard.isPowerSaveMode(ctx)
+                    || ColgramPowerGuard.isThermalThrottled(ctx)
+                    || ColgramPowerGuard.shouldThrottle(ctx)
+                    || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
                     || (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled())) {
                 phase = STATIC_KEYFRAME_PHASE;
             }

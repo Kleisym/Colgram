@@ -2025,27 +2025,47 @@ public class ColgramProxyManager {
         return screenInteractive ? 60L : 300L;
     }
 
+    static long computeLocalWatchEffectivePeriodSec(Context ctx, boolean foreground, boolean screenInteractive) {
+        long baseSec = computeLocalWatchPeriodSec(foreground, screenInteractive);
+        int factor = Math.max(1, ColgramPowerGuard.intervalFactor(ctx));
+        if (foreground) {
+            if ((ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx)) || factor >= 6) {
+                return baseSec * 2L;
+            }
+            return baseSec;
+        }
+        if (!screenInteractive && factor == 5) {
+            return Math.min(1_800L, baseSec * 3L);
+        }
+        return Math.min(1_800L, baseSec * factor);
+    }
+
+    private static volatile long localWatchScheduledPeriodSec = 0L;
+
     private static void ensureLocalWatchSchedulerRunning() {
         final boolean foreground = ColgramUiBridge.isAppInForeground();
         final boolean screenOn = appContext == null || ColgramPowerGuard.isScreenInteractive(appContext);
+        final long periodSec = computeLocalWatchEffectivePeriodSec(appContext, foreground, screenOn);
         synchronized (periodicTasksLock) {
             boolean needReschedule = (localRouteWatchTask == null
                     || localRouteWatchTask.isCancelled()
                     || localRouteWatchTask.isDone()
                     || localWatchScheduledForForeground != foreground
-                    || (!foreground && localWatchScheduledForScreenOn != screenOn));
+                    || (!foreground && localWatchScheduledForScreenOn != screenOn)
+                    || localWatchScheduledPeriodSec != periodSec);
             if (!needReschedule) return;
             if (localRouteWatchTask != null) {
                 localRouteWatchTask.cancel(false);
             }
             localWatchScheduledForForeground = foreground;
             localWatchScheduledForScreenOn = screenOn;
-            long periodSec = computeLocalWatchPeriodSec(foreground, screenOn);
+            localWatchScheduledPeriodSec = periodSec;
             localRouteWatchTask = scheduler.scheduleWithFixedDelay(() -> {
                 // Event-driven 127.0.0.1:9876 bypass stays alive 24/7 (even in background);
                 // offload blocking I/O onto executor so scheduler threads never stall.
                 final boolean inFg = ColgramUiBridge.isAppInForeground();
-                final boolean throttled = ColgramPowerGuard.shouldThrottle(appContext);
+                final boolean throttled = ColgramPowerGuard.shouldThrottle(appContext)
+                        || (appContext != null && ColgramOptimizer.shouldThrottleBackgroundWork(appContext));
                 if (!inFg && ColgramDpiBypass.isBound() && throttled) {
                     return;
                 }
@@ -2162,13 +2182,11 @@ public class ColgramProxyManager {
                 }, 30, 45, TimeUnit.SECONDS);
             }
             if (watchdogTask == null || watchdogTask.isCancelled() || watchdogTask.isDone()) {
-                watchdogTask = scheduler.scheduleWithFixedDelay(() -> {
-                    try {
-                        connectionWatchdogTick();
-                    } catch (Throwable t) {
-                        Log.w(TAG, "connection watchdog: " + t);
-                    }
-                }, 8, 8, TimeUnit.SECONDS);
+                watchdogActive = true;
+                watchdogTask = scheduler.schedule(
+                        ColgramProxyManager::runWatchdogTickAndReschedule,
+                        WATCHDOG_ACTIVE_PERIOD_SEC,
+                        TimeUnit.SECONDS);
             }
             if (feedRefreshTask == null || feedRefreshTask.isCancelled() || feedRefreshTask.isDone()) {
                 feedRefreshTask = scheduler.scheduleWithFixedDelay(() -> {
@@ -2195,8 +2213,52 @@ public class ColgramProxyManager {
         }
     }
 
+    private static volatile boolean watchdogActive = false;
+    static final long WATCHDOG_ACTIVE_PERIOD_SEC = 8L;
+    static final long WATCHDOG_IDLE_THROTTLED_PERIOD_SEC = 20L;
+
+    static long computeWatchdogPeriodSec(boolean connected, boolean hasRecentRx, boolean throttleBgWork) {
+        if (connected && (!hasRecentRx || throttleBgWork)) {
+            return WATCHDOG_IDLE_THROTTLED_PERIOD_SEC;
+        }
+        return WATCHDOG_ACTIVE_PERIOD_SEC;
+    }
+
+    private static long nextWatchdogDelaySec() {
+        Context ctx = appContext;
+        boolean connected = tgnetConnectionState() == TG_STATE_CONNECTED;
+        boolean recentRx = ColgramDpiBypass.hasRecentRxWithin(15_000L)
+                || ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L);
+        boolean throttleBg = ctx != null && (ColgramOptimizer.shouldThrottleBackgroundWork(ctx)
+                || ColgramPowerGuard.isWarmOrHotThermal(ctx));
+        return computeWatchdogPeriodSec(connected, recentRx, throttleBg);
+    }
+
+    private static void runWatchdogTickAndReschedule() {
+        try {
+            connectionWatchdogTick();
+        } catch (Throwable t) {
+            Log.w(TAG, "connection watchdog: " + t);
+        } finally {
+            synchronized (periodicTasksLock) {
+                if (watchdogActive && ColgramUiBridge.isForegroundOrLaunching()) {
+                    long delaySec = nextWatchdogDelaySec();
+                    try {
+                        watchdogTask = scheduler.schedule(
+                                ColgramProxyManager::runWatchdogTickAndReschedule,
+                                delaySec,
+                                TimeUnit.SECONDS);
+                    } catch (Throwable ignored) {
+                        watchdogTask = null;
+                    }
+                }
+            }
+        }
+    }
+
     private static void stopBackgroundFeedScraping() {
         synchronized (periodicTasksLock) {
+            watchdogActive = false;
             java.util.concurrent.ScheduledFuture<?>[] tasks = {
                 poolSweepTask, feedRefreshTask, watchdogTask, healthCheckTask, updatingFastCheckTask
             };

@@ -160,21 +160,41 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
                 t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)"),
             )
 
-            # Verify ConnectionsManager.colgramIsInstantSendRequest CG40+CG42 FIFO invariants
+            # Verify ConnectionsManager.colgramIsInstantSendRequest CG44 + FIFO read-RPC invariants
             cm_text = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
             inst_fn = _extract_method(cm_text, "private static boolean colgramIsInstantSendRequest(")
             self.assertIn("// colgram-cg42-fifo-read-rpcs", inst_fn)
-            self.assertIn("TL_messages_sendMessage", inst_fn)
-            self.assertNotIn("TL_messages_readEncryptedHistory", inst_fn)
-            for forbidden in (
+            self.assertIn("// colgram-cg43-instant-send-media", inst_fn)
+            self.assertIn("// colgram-cg44-instant-media-chat-rpcs", inst_fn)
+            for allowed in (
+                "TL_messages_sendMessage",
+                "TL_messages_sendMedia",
+                "TL_messages_sendMultiMedia",
+                "TL_messages_sendEncrypted",
+                "TL_messages_sendEncryptedService",
+                "TL_messages_sendEncryptedFile",
                 "TL_messages_getHistory",
                 "TL_messages_getPeerDialogs",
                 "TL_messages_getReplies",
+                "TL_users_getFullUser",
+                "TL_channels_getFullChannel",
+            ):
+                self.assertIn(allowed, inst_fn, f"Missing CG44 instant RPC: {allowed}")
+            for forbidden in (
                 "TL_messages_getSavedHistory",
-                "TL_messages_sendMultiMedia",
                 "TL_messages_uploadMedia",
                 "TL_updates_getDifference",
                 "TL_messages_getDialogs",
+                "TL_messages_readHistory",
+                "TL_channels_readHistory",
+                "TL_messages_readDiscussion",
+                "TL_messages_readSavedHistory",
+                "TL_messages_readMessageContents",
+                "TL_channels_readMessageContents",
+                "TL_messages_readMentions",
+                "TL_messages_readReactions",
+                "TL_messages_readPollVotes",
+                "TL_messages_readEncryptedHistory",
             ):
                 self.assertNotIn(
                     forbidden,
@@ -205,10 +225,12 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             self.assertFalse(cg36_chatload_patches._patch_connections_manager(str(tmp_root)))
             cm_repatched = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
             repatched_fn = _extract_method(cm_repatched, "private static boolean colgramIsInstantSendRequest(")
-            self.assertNotIn("TL_messages_getHistory", repatched_fn)
+            self.assertIn("TL_messages_sendMultiMedia", repatched_fn)
+            self.assertIn("TL_messages_getHistory", repatched_fn)
             self.assertNotIn("TL_messages_readEncryptedHistory", repatched_fn)
             self.assertIn("// colgram-cg42-fifo-read-rpcs", repatched_fn)
-            self.assertIn("|| object instanceof TLRPC.TL_messages_getBotCallbackAnswer;\n    }", cm_repatched)
+            self.assertIn("// colgram-cg44-instant-media-chat-rpcs", repatched_fn)
+            self.assertIn("|| object instanceof TLRPC.TL_channels_getFullChannel;\n    }", cm_repatched)
 
             # Syntax check on all 3 patched temp copies
             check_script = SCRIPTS_DIR / "colgram-check.py"

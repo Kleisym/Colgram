@@ -491,9 +491,15 @@ public final class ColgramGlobalOrbController {
         startSpringFlight();
     }
 
+    private long lastSpringStepMs;
+
     private void startSpringFlight() {
         if (detached) return;
-        if (hostPaused || !(Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())) {
+        boolean lowPowerMotion = activity != null && (org.colgram.core.ColgramPowerGuard.isPowerSaveMode(activity)
+                || org.colgram.core.ColgramPowerGuard.isThermalThrottled(activity)
+                || org.colgram.core.ColgramPowerGuard.shouldThrottle(activity)
+                || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(activity));
+        if (hostPaused || lowPowerMotion || !(Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())) {
             curX = targetX;
             curY = targetY;
             velX = 0f;
@@ -511,6 +517,7 @@ public final class ColgramGlobalOrbController {
         if (springAnimator != null && springAnimator.isRunning()) {
             return;
         }
+        lastSpringStepMs = 0L;
         lastTickNs = System.nanoTime();
         springAnimator = ValueAnimator.ofFloat(0f, 1f);
         springAnimator.setDuration(100000L);
@@ -522,6 +529,12 @@ public final class ColgramGlobalOrbController {
 
     private void stepSpringPhysics() {
         if (detached) return;
+        long stepMs = org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(activity);
+        long nowMs = android.os.SystemClock.uptimeMillis();
+        if (stepMs > 16L && nowMs - lastSpringStepMs < stepMs) {
+            return;
+        }
+        lastSpringStepMs = nowMs;
         long now = System.nanoTime();
         float dt = Math.min(0.032f, Math.max(0.004f, (now - lastTickNs) / 1_000_000_000f));
         lastTickNs = now;

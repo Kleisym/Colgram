@@ -616,11 +616,14 @@ public final class ColgramMenuChrome {
         }
     }
 
-    /** Single-source-of-truth motion gate respecting "Чистый Telegram", OS animator scale, and Power Save mode. */
+    /** Single-source-of-truth motion gate respecting "Чистый Telegram", OS animator scale, thermal, and Power Save mode. */
     public static boolean canRunRichMotion(Context ctx) {
         return org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
                 && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())
                 && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
+                && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
+                && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)
+                && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
                 && !isSystemPowerSaveMode(ctx);
     }
 
@@ -1349,6 +1352,7 @@ public final class ColgramMenuChrome {
         private ValueAnimator anim;
         private float phase = 0f;
         private int dotColor = COLOR_CRIMSON;
+        private long lastFrameStepMs = 0L;
 
         public TypingWaveView(Context ctx) {
             super(ctx);
@@ -1365,16 +1369,36 @@ public final class ColgramMenuChrome {
         }
 
         private void syncAnim() {
+            Context ctx = getContext();
             boolean run = isAttachedToWindow() && getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE
                     && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused
-                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext())
+                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
+                    && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
+                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)
+                    && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
                     && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
             if (run && anim == null) {
+                lastFrameStepMs = 0L;
                 anim = ValueAnimator.ofFloat(0f, (float) (Math.PI * 2.0));
                 anim.setDuration(980L);
                 anim.setRepeatCount(ValueAnimator.INFINITE);
                 anim.setInterpolator(new LinearInterpolator());
                 anim.addUpdateListener(a -> {
+                    Context c = getContext();
+                    if (!isAttachedToWindow()
+                            || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(c)
+                            || org.colgram.core.ColgramPowerGuard.isThermalThrottled(c)
+                            || org.colgram.core.ColgramPowerGuard.shouldThrottle(c)
+                            || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(c)) {
+                        syncAnim();
+                        return;
+                    }
+                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(c));
+                    long nowMs = android.os.SystemClock.uptimeMillis();
+                    if (nowMs - lastFrameStepMs < stepMs) {
+                        return;
+                    }
+                    lastFrameStepMs = nowMs;
                     phase = (float) a.getAnimatedValue();
                     invalidate();
                 });
@@ -1486,6 +1510,7 @@ public final class ColgramMenuChrome {
         private boolean livePulseActive = false;
         private int livePulseColor = 0;
         private float livePulsePhase = 0f;
+        private long lastPulseFrameMs = 0L;
         private float wavePhase = 0f;
         private float sheenProgress = -1f;
         private boolean sheenPlayed = false;
@@ -1796,11 +1821,23 @@ public final class ColgramMenuChrome {
                     && canRunRichMotion(getContext());
             if (shouldRun) {
                 if (livePulseAnim == null) {
+                    lastPulseFrameMs = 0L;
                     livePulseAnim = ValueAnimator.ofFloat(0f, 1f);
                     livePulseAnim.setDuration(2200L);
                     livePulseAnim.setRepeatCount(ValueAnimator.INFINITE);
                     livePulseAnim.setInterpolator(new LinearInterpolator());
                     livePulseAnim.addUpdateListener(a -> {
+                        Context c = getContext();
+                        if (!isAttachedToWindow() || !canRunRichMotion(c)) {
+                            syncLivePulseAnim();
+                            return;
+                        }
+                        long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(c));
+                        long nowMs = android.os.SystemClock.uptimeMillis();
+                        if (nowMs - lastPulseFrameMs < stepMs) {
+                            return;
+                        }
+                        lastPulseFrameMs = nowMs;
                         livePulsePhase = (float) a.getAnimatedValue();
                         card.invalidate();
                     });

@@ -213,16 +213,16 @@ public final class ColgramCg42ZeroLagBypassTest {
                     "Tiny 24B transport ack (<48B) must NOT arm firstUnansweredTxAtMs");
 
             boolean[] reapedMain = new boolean[1];
-            // Before 2.5s -> 0 reaped (CG43 tightened from 3.5s -> 2.5s)
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_499L, reapedMain) == 0,
-                    "Direct Main-DC must stay open at 2,499ms");
+            // Before 2.2s -> 0 reaped (CG44 tightened from 2.5s -> 2.2s)
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_199L, reapedMain) == 0,
+                    "Direct Main-DC must stay open at 2,199ms");
             check(!reapedMain[0] && replenishCount.get() == 0, "No replenish before reap");
 
-            // At 2.5s -> ONLY direct Main-DC 180B sendMessage reaped + hot-pool replenish triggered!
+            // At 2.2s -> ONLY direct Main-DC 180B sendMessage reaped + hot-pool replenish triggered!
             long rstStartNs = System.nanoTime();
-            int rDirect = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_500L, reapedMain);
+            int rDirect = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_200L, reapedMain);
             check(rDirect == 1 && reapedMain[0],
-                    "180B half-open direct Main-DC MUST be reaped at 2,500ms, got " + rDirect);
+                    "180B half-open direct Main-DC MUST be reaped at 2,200ms, got " + rDirect);
             check(upDirect.closed && mainDirectPair[1].isClosed(), "Direct Main-DC socket must be closed");
             check(replenishCount.get() == 1, "Reaping dead Main-DC MUST trigger async hot-pool replenish");
             // Client peer wakes up immediately (<200ms) via TCP RST / EOF
@@ -236,13 +236,13 @@ public final class ColgramCg42ZeroLagBypassTest {
             long rstMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - rstStartNs);
             check(peerWoke && rstMs < 200L, "TCP-RST must wake local client peer in <200ms, took " + rstMs + "ms");
 
-            // At 3.499s -> L3 Main-DC still open (CG43 tightened from 5.0s -> 3.5s)
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 3_499L, reapedMain) == 0,
-                    "L3 Main-DC must stay open at 3,499ms");
-            // At 3.5s -> L3 Main-DC reaped!
-            int rL3 = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 3_500L, reapedMain);
+            // At 2.799s -> L3 Main-DC still open (CG44 tightened from 3.5s -> 2.8s)
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_799L, reapedMain) == 0,
+                    "L3 Main-DC must stay open at 2,799ms");
+            // At 2.8s -> L3 Main-DC reaped!
+            int rL3 = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_800L, reapedMain);
             check(rL3 == 1 && reapedMain[0] && upL3.closed,
-                    "L3/MASQUE Main-DC 180B sendMessage MUST be reaped at 3,500ms");
+                    "L3/MASQUE Main-DC 180B sendMessage MUST be reaped at 2,800ms");
             check(replenishCount.get() == 2, "Reaping dead L3 Main-DC MUST trigger replenish");
 
             // At 5.999s -> Media-DC still open; at 6.0s -> Media-DC reaped (reapedMain=false)
@@ -270,7 +270,8 @@ public final class ColgramCg42ZeroLagBypassTest {
                             && upTinyAck.closed,
                     "180B established session MUST reap at 8,000ms (no 45s floor / no 256B blind spot!)");
 
-            // Live 1Hz watchdog starts ONLY when real session registers, and stops immediately when idle!
+            // Live 500ms watchdog stays 0Hz when idle (0 unanswered TX), starts on unanswered TX,
+            // and stops immediately once answered or unregistered!
             ColgramDpiBypass.closeAllActiveSessions();
             check(!ColgramDpiBypass.isSilentWriteWatchdogRunningForTest(),
                     "Watchdog must stop when ACTIVE_SESSIONS becomes empty");
@@ -279,11 +280,21 @@ public final class ColgramCg42ZeroLagBypassTest {
             try {
                 ColgramDpiBypass.ActiveSession live =
                         ColgramDpiBypass.registerActiveSession(livePair[1], liveUp, true, true);
+                check(!ColgramDpiBypass.isSilentWriteWatchdogRunningForTest(),
+                        "Idle session with 0 unanswered TX MUST keep watchdog parked at 0Hz");
+                long liveNow = ColgramDpiBypass.safeElapsedRealtime();
+                live.onClientTx(liveNow, 180);
                 check(ColgramDpiBypass.isSilentWriteWatchdogRunningForTest(),
-                        "1Hz silent-write watchdog MUST start when active Telegram session registers");
+                        "500ms silent-write watchdog MUST start when unanswered TX is in flight");
+                live.onUpstreamRx(liveNow + 5L);
+                check(!ColgramDpiBypass.isSilentWriteWatchdogRunningForTest(),
+                        "Watchdog MUST stop immediately once upstream answers");
+                live.onClientTx(liveNow + 10L, 180);
+                check(ColgramDpiBypass.isSilentWriteWatchdogRunningForTest(),
+                        "Watchdog MUST re-arm on next unanswered TX");
                 ColgramDpiBypass.unregisterActiveSession(live);
                 check(!ColgramDpiBypass.isSilentWriteWatchdogRunningForTest(),
-                        "1Hz silent-write watchdog MUST cancel immediately when ACTIVE_SESSIONS empties");
+                        "Silent-write watchdog MUST cancel immediately when ACTIVE_SESSIONS empties");
             } finally {
                 try { livePair[0].close(); } catch (Throwable ignored) {}
                 try { livePair[1].close(); } catch (Throwable ignored) {}

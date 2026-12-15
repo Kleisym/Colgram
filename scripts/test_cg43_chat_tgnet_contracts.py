@@ -204,6 +204,9 @@ class Cg43ChatTgnetContractsTest(unittest.TestCase):
             self.assertIn("// colgram-cg42-fifo-read-rpcs", inst_fn)
             self.assertIn("// colgram-cg43-instant-send-media", inst_fn)
             self.assertIn("TLRPC.TL_messages_sendMedia", inst_fn)
+            if "// colgram-cg44-instant-media-chat-rpcs" in inst_fn:
+                self.assertIn("TLRPC.TL_messages_sendMultiMedia", inst_fn)
+                self.assertIn("TLRPC.TL_messages_getHistory", inst_fn)
             for excluded_read in (
                 "TL_messages_readHistory",
                 "TL_channels_readHistory",
@@ -221,14 +224,9 @@ class Cg43ChatTgnetContractsTest(unittest.TestCase):
             paused_fn = _extract_method(cm, "public void setAppPaused(final boolean value, final boolean byScreenState)")
             self.assertIn("// colgram-cg42-setapppaused-safe-push", paused_fn)
             self.assertIn("// colgram-cg43-broadcast-keepalive", paused_fn)
-            self.assertIn(
-                "|| org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();",
-                paused_fn,
-            )
-            self.assertIn(
-                "boolean colgramKeepGenericAlive = (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()",
-                paused_fn,
-            )
+            self.assertIn("isBackgroundBroadcastActive()", paused_fn)
+            self.assertIn("colgramKeepGenericAlive", paused_fn)
+            self.assertIn("ColgramOptimizer.shouldKeepBackgroundNetwork(", paused_fn)
 
             # --- 4. ApplicationLoader.java postInitApplication scheduler start ---
             al = _read_norm(work / REL_FILES["al"])

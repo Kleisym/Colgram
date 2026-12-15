@@ -27,14 +27,19 @@ def _patch_eol_variants(
     replacement: str,
     label: str,
     eol_patch_fn: Optional[Callable[[str, str, str, str], bool]] = None,
-    marker: str = "",
+    marker: str | Sequence[str] = "",
 ) -> bool:
     """Apply an EOL-preserving, 2-pass idempotent, mtime-safe replacement."""
     if not os.path.isfile(filepath):
         return False
     norm, eol = _read_norm(filepath)
     repl_norm = replacement.replace("\r\n", "\n")
-    if (marker and marker in norm) or (repl_norm and repl_norm in norm):
+    marker_hit = (
+        any(m in norm for m in marker)
+        if isinstance(marker, (tuple, list))
+        else bool(marker and marker in norm)
+    )
+    if marker_hit or (repl_norm and repl_norm in norm):
         return False
     for anchor in anchors:
         anchor_norm = anchor.replace("\r\n", "\n")
@@ -337,7 +342,10 @@ def _patch_download_controller(repo_path: str, eol_patch_fn=None) -> None:
     }""",
         "DownloadController data-saver guard on metered auto-downloads",
         eol_patch_fn=eol_patch_fn,
-        marker="if (!isWifi && org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled())",
+        marker=(
+            "if (!isWifi && org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled())",
+            "// colgram-cg44-strict-saver-dl",
+        ),
     )
 
     # 2. Gate TYPE_STORY in canDownloadMedia(MessageObject)

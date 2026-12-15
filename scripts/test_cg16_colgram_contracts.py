@@ -101,9 +101,10 @@ class Cg16ColgramContractsTest(unittest.TestCase):
         pipe_full = _extract_method(dpi[idx:], "private static void pipeViaL3Relay(")
         self.assertIn("else if (!telegramTarget)", pipe_full)
         self.assertIn("TCP_IO_BUFFER_BYTES = 262_144", dpi)
+        self.assertIn("HIGH_SPEED_TCP_IO_BUFFER_BYTES = 524_288", dpi)
         tune_fn = _extract_method(dpi, "private static void tuneSocketBuffers(Socket s)")
-        self.assertIn("setReceiveBufferSize(TCP_IO_BUFFER_BYTES)", tune_fn)
-        self.assertIn("setSendBufferSize(TCP_IO_BUFFER_BYTES)", tune_fn)
+        self.assertIn("setReceiveBufferSize(HIGH_SPEED_TCP_IO_BUFFER_BYTES)", tune_fn)
+        self.assertIn("setSendBufferSize(HIGH_SPEED_TCP_IO_BUFFER_BYTES)", tune_fn)
 
         wss = (CORE / "ColgramTelegramWsBridge.java").read_text(encoding="utf-8")
         edge_fn = _extract_method(wss, "private static DialedTcp connectEdgeRace(")

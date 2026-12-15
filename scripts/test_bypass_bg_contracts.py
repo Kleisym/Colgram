@@ -278,7 +278,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("healthCheckTask", stop_bg)
 
         lwatch = extract_method(pm, "private static void ensureLocalWatchSchedulerRunning()")
-        self.assertIn("computeLocalWatchPeriodSec(foreground, screenOn)", lwatch)
+        self.assertIn("computeLocalWatchEffectivePeriodSec(appContext, foreground, screenOn)", lwatch)
         self.assertIn('tgnetSoftResume("bg-local-watch")', lwatch)
         self.assertIn("onBackgroundPause()", extract_method(pm, "public static void onAppBackgrounded()"))
         self.assertIn("reapStalledTcpSessions(", extract_method(pm, "public static void onAppForegrounded()"))
@@ -425,7 +425,14 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
                 self.assertIn("TL_messages_sendMedia", instant_send)
             else:
                 self.assertNotIn("TL_messages_sendMedia", instant_send)
-            self.assertNotIn("TL_messages_sendMultiMedia", instant_send)
+            if "// colgram-cg44-instant-media-chat-rpcs" in instant_send:
+                self.assertIn("TL_messages_sendMultiMedia", instant_send)
+                self.assertIn("TL_messages_sendEncrypted", instant_send)
+                self.assertIn("TL_messages_getHistory", instant_send)
+                self.assertIn("TL_messages_getPeerDialogs", instant_send)
+                self.assertIn("TL_messages_getReplies", instant_send)
+            else:
+                self.assertNotIn("TL_messages_sendMultiMedia", instant_send)
             self.assertNotIn("TL_messages_uploadMedia", instant_send)
             self.assertIn(
                 "org.colgram.core.ColgramHookHandler.canAutoRestartDpiBypass()\n"

@@ -811,7 +811,8 @@ public class ColgramForegroundService extends Service {
         boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
         if (ColgramUiBridge.isAppInForeground()
                 || (!ColgramConfig.isAlwaysBackgroundEnabled() && !broadcastActive)
-                || (!broadcastActive && ColgramPowerGuard.shouldThrottle(this))) {
+                || (!broadcastActive && (ColgramPowerGuard.shouldThrottle(this)
+                        || ColgramPowerGuard.isWarmOrHotThermal(this)))) {
             return;
         }
         long now = android.os.SystemClock.elapsedRealtime();
@@ -823,8 +824,12 @@ public class ColgramForegroundService extends Service {
         } else {
             screenOffSinceMs = 0L;
         }
-        // Eco cadence: 5m interactive background, 15m screen-off Doze.
+        // Eco cadence: 5m interactive background, 15m screen-off (30m under Smart/Ultra throttle).
         long minIntervalMs = screenOn ? 300_000L : DOZE_KEEPALIVE_INTERVAL_MS;
+        if (!screenOn && !broadcastActive && !hasAnyBotTokens()
+                && ColgramOptimizer.shouldThrottleBackgroundWork(this)) {
+            minIntervalMs = DOZE_KEEPALIVE_INTERVAL_MS * 2L;
+        }
         if (lastHumanSyncAtMs != 0L && now - lastHumanSyncAtMs < minIntervalMs) {
             return;
         }
@@ -896,6 +901,27 @@ public class ColgramForegroundService extends Service {
         return !foreground && !hasBots && telegramConnected && localDpiBound;
     }
 
+    static long computeAdaptiveHeartbeatDelayMs(long baseMs, int intervalFactor,
+                                                boolean foreground, boolean broadcastActive,
+                                                boolean warmOrHotThermal, boolean throttleBgWork) {
+        int effectiveFactor = Math.max(1, intervalFactor);
+        if (broadcastActive) {
+            return baseMs * effectiveFactor;
+        }
+        if (foreground) {
+            if (warmOrHotThermal || throttleBgWork) {
+                return baseMs * Math.max(3, effectiveFactor);
+            }
+            return baseMs * effectiveFactor;
+        }
+        if (warmOrHotThermal && effectiveFactor < 6) {
+            effectiveFactor = 6;
+        } else if (throttleBgWork && effectiveFactor < 5) {
+            effectiveFactor = 5;
+        }
+        return baseMs * effectiveFactor;
+    }
+
     private void startHeartbeat() {
         synchronized (heartbeatLock) {
             Handler h = handler;
@@ -911,7 +937,8 @@ public class ColgramForegroundService extends Service {
                         stopHeartbeat();
                         return;
                     }
-                    if (ColgramColemailerEngine.isBackgroundBroadcastActive()
+                    final boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+                    if (broadcastActive
                             || !shouldSkipIdleBackgroundHeartbeatWork(
                                     fg, hasAnyBotTokens(),
                                     ColgramProxyManager.isTelegramConnected(),
@@ -923,7 +950,13 @@ public class ColgramForegroundService extends Service {
                         if (curHandler != null && heartbeat == this) {
                             long baseMs = computeBackgroundHeartbeatMs(
                                     fg, ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this));
-                            long delay = baseMs * Math.max(1, ColgramPowerGuard.intervalFactor(ColgramForegroundService.this));
+                            long delay = computeAdaptiveHeartbeatDelayMs(
+                                    baseMs,
+                                    ColgramPowerGuard.intervalFactor(ColgramForegroundService.this),
+                                    fg,
+                                    broadcastActive,
+                                    ColgramPowerGuard.isWarmOrHotThermal(ColgramForegroundService.this),
+                                    ColgramOptimizer.shouldThrottleBackgroundWork(ColgramForegroundService.this));
                             curHandler.postDelayed(this, delay);
                         }
                     }
@@ -1078,7 +1111,9 @@ public class ColgramForegroundService extends Service {
         cachedAppContext = app;
         boolean hasBots = hasConfiguredBotTokens(app);
         boolean urgentBg = hasBots || broadcastActive;
-        if (!urgentBg && ColgramPowerGuard.shouldThrottle(app)) {
+        if (!urgentBg && (ColgramPowerGuard.shouldThrottle(app)
+                || ColgramPowerGuard.isWarmOrHotThermal(app)
+                || ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA)) {
             cancelDozeKeepalive(app);
             return;
         }
@@ -1147,7 +1182,9 @@ public class ColgramForegroundService extends Service {
         }
         final long screenOffDur = (!screenOn && screenOffSinceMs > 0L && nowElapsed >= screenOffSinceMs)
                 ? (nowElapsed - screenOffSinceMs) : 0L;
-        final boolean powerThrottled = ColgramPowerGuard.shouldThrottle(app);
+        final boolean powerThrottled = ColgramPowerGuard.shouldThrottle(app)
+                || ColgramPowerGuard.isWarmOrHotThermal(app)
+                || ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA;
         scheduleDozeKeepalive(app);
         if (shouldSkipDozeWakeForPower(hasBots, broadcastActive, powerThrottled, screenOn, screenOffDur)) {
             return;

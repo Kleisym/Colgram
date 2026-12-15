@@ -822,8 +822,9 @@ class Cg16FixLocksTest(unittest.TestCase):
             "rememberProvenL3Relay(relay);",
             "else if (!telegramTarget)",
             "TCP_IO_BUFFER_BYTES = 262_144",
-            "setReceiveBufferSize(TCP_IO_BUFFER_BYTES)",
-            "setSendBufferSize(TCP_IO_BUFFER_BYTES)",
+            "HIGH_SPEED_TCP_IO_BUFFER_BYTES = 524_288",
+            "setReceiveBufferSize(HIGH_SPEED_TCP_IO_BUFFER_BYTES)",
+            "setSendBufferSize(HIGH_SPEED_TCP_IO_BUFFER_BYTES)",
             "L3_SEARCH_EXHAUSTED_MS = 10_000L",
             "STREAM_COPY_BUFFER_BYTES = 32768",
         ):

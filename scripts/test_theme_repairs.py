@@ -620,8 +620,10 @@ class VideoWallpaperFixesTest(unittest.TestCase):
     def _assert_fixed_contracts(self, root: Path):
         ui = root / TG_UI_REL
         view_src = (ui / "ColgramVideoWallpaperView.java").read_text(encoding="utf-8")
-        self.assertNotIn("ColgramPowerGuard.isPowerSaveMode", view_src)
-        self.assertNotIn("ColgramPowerGuard.isThermalThrottled", view_src)
+        self.assertIn("ColgramPowerGuard.isPowerSaveMode(ctx)", view_src)
+        self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", view_src)
+        self.assertIn("ColgramPowerGuard.shouldThrottle(ctx)", view_src)
+        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", view_src)
         self.assertIn("private String activePlayerPath;", view_src)
         self.assertIn("VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING", view_src)
         self.assertIn("(firstFrameRendered || player.isPlaying()) && getAlpha() < 1f", view_src)

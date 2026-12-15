@@ -155,7 +155,10 @@ class TrackBContractsTest(unittest.TestCase):
         self.assertIn("releasePlayerAsync(preparedMp)", vw)
         self.assertIn("BACKGROUND_RELEASE_GRACE_MS", vw)
         self.assertIn("scheduleDelayedRelease()", vw)
-        self.assertNotIn("ColgramPowerGuard", vw)
+        self.assertIn("ColgramPowerGuard.isPowerSaveMode(ctx)", vw)
+        self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", vw)
+        self.assertIn("ColgramPowerGuard.shouldThrottle(ctx)", vw)
+        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", vw)
 
     def test_native_jni_hardening_contracts(self):
         jb = read_text("tools/warpgo/native/jni_bridge.c")
@@ -335,6 +338,10 @@ class TrackBContractsTest(unittest.TestCase):
             self.assertTrue(
                 "storageQueue.postRunnable(() -> {\n                if (mode == ChatActivity.MODE_DEFAULT) {\n                    colgramDispatchPlugins(messages);\n                }" in put8
                 or "storageQueue.postRunnable(() -> {\n                if (mode == ChatActivity.MODE_DEFAULT) {\n                    colgramPreFilterSpamMentions(messages);\n                    colgramDispatchPlugins(messages);\n                }" in put8
+                or (
+                    "final boolean colgramIncoming = mode == ChatActivity.MODE_DEFAULT && colgramHasIncomingMessage(messages);" in put8
+                    and "storageQueue.postRunnable(() -> {\n                if (colgramIncoming) {\n                    colgramPreFilterSpamMentions(messages);\n                    colgramDispatchPlugins(messages);\n                }" in put8
+                )
             )
 
             nc_text = patched_text("TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java").replace("\r\n", "\n")

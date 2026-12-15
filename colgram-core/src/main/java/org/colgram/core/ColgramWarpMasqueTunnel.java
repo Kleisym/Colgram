@@ -1898,6 +1898,7 @@ private static volatile String udpRelay;
         static final int MAX_BRIDGE_RX_WORKERS = 128;
         static final int SERVER_SOCKET_BACKLOG = 128;
         static final long BRIDGE_TIMER_TICK_MS = 25L;
+        static final long BRIDGE_TIMER_IDLE_SWEEP_MS = 1_000L;
         static final int DELAYED_ACK_SEG_THRESHOLD = 4;
         static final long DELAYED_ACK_TIMEOUT_MS = 25L;
         static final long INITIAL_RTO_MS = 450L;
@@ -1910,6 +1911,7 @@ private static volatile String udpRelay;
         static final long H2_WRITE_STALL_TIMEOUT_MS = 6_000L;
         static final long H2_SEND_WINDOW_STALL_TIMEOUT_MS = 12_000L;
         static final long H2_PING_INTERVAL_MS = 15_000L;
+        static final long H2_IDLE_PING_INTERVAL_MS = 75_000L;
         static final long H2_PING_ACK_TIMEOUT_MS = 4_500L;
         static final long H2_WAKE_PROBE_STALE_RX_MS = 5_000L;
         static final long H2_WAKE_PROBE_ALWAYS_FAST_MS = 2_500L;
@@ -1951,6 +1953,12 @@ private static volatile String udpRelay;
         private final ConcurrentHashMap<String, CachedDnsIpv4> dnsCache = new ConcurrentHashMap<>();
         private final AtomicInteger nextIpId = new AtomicInteger(1 + (new SecureRandom().nextInt(30_000)));
         private volatile long lastBridgeHygieneAtMs = 0L;
+        private final Object timerLock = new Object();
+        private java.util.concurrent.ScheduledFuture<?> rtoTimerTask;
+        private long timerGen = 0L;
+        private boolean runningTickInProgress = false;
+        private volatile long scheduledTimerDelayMs = 0L;
+        private final AtomicInteger timerTickCountForTest = new AtomicInteger(0);
 
         private static final class DialAttempt {
             final long epoch;
@@ -2063,12 +2071,34 @@ private static volatile String udpRelay;
             synchronized (carrierLock) {
                 this.interactiveCarrier = c;
             }
+            if (c != null && server != null) {
+                rescheduleRtoTimer();
+            }
         }
 
         void registerTcpFlowForTest(MasqueTcpFlow flow) {
             if (flow != null) {
                 tcpFlows.put(flow.key, flow);
+                wakeRtoTimer();
             }
+        }
+
+        boolean isFastTimerActiveForTest() {
+            java.util.concurrent.ScheduledFuture<?> task = rtoTimerTask;
+            return scheduledTimerDelayMs == BRIDGE_TIMER_TICK_MS
+                    && task != null && !task.isDone() && !task.isCancelled();
+        }
+
+        long scheduledTimerDelayMsForTest() {
+            return scheduledTimerDelayMs;
+        }
+
+        int timerTickCountForTest() {
+            return timerTickCountForTest.get();
+        }
+
+        void resetTimerTickCountForTest() {
+            timerTickCountForTest.set(0);
         }
 
         boolean probeCarrierLiveness() {
@@ -2144,7 +2174,7 @@ private static volatile String udpRelay;
             ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), SERVER_SOCKET_BACKLOG);
             server = ss;
             boundPort = ss.getLocalPort();
-            rtoTimer.scheduleWithFixedDelay(this::tickTimers, BRIDGE_TIMER_TICK_MS, BRIDGE_TIMER_TICK_MS, TimeUnit.MILLISECONDS);
+            rescheduleRtoTimer();
             Thread acceptThread = new Thread(this::acceptLoop, "colgram-masque-h2-accept");
             acceptThread.setDaemon(true);
             installUncaughtHandler(acceptThread);
@@ -2152,14 +2182,19 @@ private static volatile String udpRelay;
         }
 
         /**
-         * CG41 Single-Identity Priority Scheduler classifier:
+         * CG41/CG44 Single-Identity Priority Scheduler classifier:
          * - Interactive (mainDcQueue, strictly ahead of bulk): Telegram Main-DC IPs (+1..+5:
-         *   .50/.51/.53/.91/.130 etc.), ambiguous DC4 .92, Main WSS hosts, and DNS (port 53).
+         *   .50/.51/.53/.91/.130 etc.), ambiguous DC4 .92, verified Main WSS fallback IPv4 edges,
+         *   Main WSS hosts, and DNS (port 53).
          * - Bulk (txQueue): Telegram Media-DCs (-1..-5), Telegram web frontend (.99), CDNs,
          *   and non-Main HTTP/download traffic.
          */
         static boolean isInteractiveDestination(byte[] dstIpv4, int dstPort) {
-            if (dstPort == 53) return true;
+            return isInteractiveDestination(dstIpv4, dstPort, false);
+        }
+
+        static boolean isInteractiveDestination(byte[] dstIpv4, int dstPort, boolean mainDcHint) {
+            if (mainDcHint || dstPort == 53) return true;
             if (dstIpv4 == null || dstIpv4.length != 4) return true;
             int a = dstIpv4[0] & 0xff;
             int b = dstIpv4[1] & 0xff;
@@ -2170,6 +2205,7 @@ private static volatile String udpRelay;
             // Telegram web frontend .99 -> Bulk
             if (a == 149 && b == 154 && c == 167 && d == 99) return false;
             String ipStr = a + "." + b + "." + c + "." + d;
+            if (ColgramTelegramWsBridge.isVerifiedMainDcWssFallbackEdgeIp(ipStr)) return true;
             if (ColgramTelegramDcAddresses.isCdnHost(ipStr)) return false;
             return ColgramTelegramDcAddresses.signedDcIdFor(ipStr) > 0;
         }
@@ -2182,6 +2218,104 @@ private static volatile String udpRelay;
                 }
             }
             return isInteractiveDestination(dstIpv4, dstPort);
+        }
+
+        static long computeH2PingIntervalMs(boolean flowsEmpty, boolean screenInteractive, boolean throttleBgWork) {
+            if (flowsEmpty && (!screenInteractive || throttleBgWork)) {
+                return H2_IDLE_PING_INTERVAL_MS;
+            }
+            return H2_PING_INTERVAL_MS;
+        }
+
+        long effectiveH2PingIntervalMs() {
+            Context ctx = appContext != null ? appContext : resolveAppContext(null);
+            return computeH2PingIntervalMs(
+                    tcpFlows.isEmpty(),
+                    ColgramPowerGuard.isScreenInteractive(ctx),
+                    ColgramOptimizer.shouldThrottleBackgroundWork(ctx));
+        }
+
+        private boolean needsFastTimerTickLocked() {
+            if (closed) return false;
+            if (!tcpFlows.isEmpty()) return true;
+            H2Carrier c = interactiveCarrier;
+            return c != null && c.isOpen()
+                    && (c.pingSentAtMs() > 0L
+                        || c.writeInFlightSinceMs() > 0L
+                        || c.hasPendingTxForTimer());
+        }
+
+        private long computeNextTimerDelayMsLocked() {
+            if (needsFastTimerTickLocked()) {
+                return BRIDGE_TIMER_TICK_MS;
+            }
+            H2Carrier c = interactiveCarrier;
+            if (c != null && c.isOpen()) {
+                return BRIDGE_TIMER_IDLE_SWEEP_MS;
+            }
+            return -1L;
+        }
+
+        void wakeRtoTimer() {
+            if (closed || rtoTimer.isShutdown()) return;
+            if (scheduledTimerDelayMs == BRIDGE_TIMER_TICK_MS && !runningTickInProgress) {
+                java.util.concurrent.ScheduledFuture<?> cur = rtoTimerTask;
+                if (cur != null && !cur.isDone() && !cur.isCancelled()) return;
+            }
+            synchronized (timerLock) {
+                if (closed || rtoTimer.isShutdown()) return;
+                if (scheduledTimerDelayMs == BRIDGE_TIMER_TICK_MS
+                        && !runningTickInProgress
+                        && rtoTimerTask != null && !rtoTimerTask.isDone() && !rtoTimerTask.isCancelled()) {
+                    return;
+                }
+                if (rtoTimerTask != null && !runningTickInProgress) {
+                    rtoTimerTask.cancel(false);
+                }
+                final long nextGen = ++timerGen;
+                scheduledTimerDelayMs = BRIDGE_TIMER_TICK_MS;
+                try {
+                    rtoTimerTask = rtoTimer.schedule(() -> tickTimers(nextGen), BRIDGE_TIMER_TICK_MS, TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                    scheduledTimerDelayMs = 0L;
+                    rtoTimerTask = null;
+                }
+            }
+        }
+
+        private void rescheduleRtoTimer() {
+            rescheduleRtoTimer(0L);
+        }
+
+        private void rescheduleRtoTimer(long finishedGen) {
+            if (closed || rtoTimer.isShutdown()) return;
+            synchronized (timerLock) {
+                if (finishedGen > 0L) {
+                    runningTickInProgress = false;
+                }
+                if (closed || rtoTimer.isShutdown()) return;
+                if (finishedGen > 0L && finishedGen != timerGen) {
+                    return;
+                }
+                if (finishedGen == 0L && rtoTimerTask != null && !runningTickInProgress
+                        && !rtoTimerTask.isDone() && !rtoTimerTask.isCancelled()) {
+                    rtoTimerTask.cancel(false);
+                }
+                long nextDelay = computeNextTimerDelayMsLocked();
+                if (nextDelay <= 0L) {
+                    scheduledTimerDelayMs = 0L;
+                    rtoTimerTask = null;
+                    return;
+                }
+                final long nextGen = ++timerGen;
+                scheduledTimerDelayMs = nextDelay;
+                try {
+                    rtoTimerTask = rtoTimer.schedule(() -> tickTimers(nextGen), nextDelay, TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                    scheduledTimerDelayMs = 0L;
+                    rtoTimerTask = null;
+                }
+            }
         }
 
         void recycleCarrier(String reason) {
@@ -2219,7 +2353,7 @@ private static volatile String udpRelay;
             ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), SERVER_SOCKET_BACKLOG);
             server = ss;
             boundPort = ss.getLocalPort();
-            rtoTimer.scheduleWithFixedDelay(this::tickTimers, BRIDGE_TIMER_TICK_MS, BRIDGE_TIMER_TICK_MS, TimeUnit.MILLISECONDS);
+            rescheduleRtoTimer();
             Thread acceptThread = new Thread(this::acceptLoop, "colgram-masque-h2-accept");
             acceptThread.setDaemon(true);
             installUncaughtHandler(acceptThread);
@@ -2229,6 +2363,13 @@ private static volatile String udpRelay;
         void close() {
             closed = true;
             boundPort = 0;
+            scheduledTimerDelayMs = 0L;
+            synchronized (timerLock) {
+                if (rtoTimerTask != null) {
+                    rtoTimerTask.cancel(false);
+                    rtoTimerTask = null;
+                }
+            }
             ServerSocket ss = server;
             server = null;
             if (ss != null) try { ss.close(); } catch (Throwable ignored) {}
@@ -2353,6 +2494,9 @@ private static volatile String udpRelay;
                     throw cancelled;
                 }
                 attempt.complete(opened);
+                if (server != null) {
+                    rescheduleRtoTimer();
+                }
                 return opened;
             } catch (Exception ex) {
                 synchronized (carrierLock) {
@@ -2528,8 +2672,21 @@ private static volatile String udpRelay;
             }
         }
 
+        private static void abortSocksClientFast(Socket client) {
+            if (client == null) return;
+            try {
+                if (!client.isClosed()) {
+                    client.setSoLinger(true, 0);
+                }
+            } catch (Throwable ignored) {}
+            try {
+                client.close();
+            } catch (Throwable ignored) {}
+        }
+
         private void handleSocksClient(Socket client) {
             MasqueTcpFlow flow = null;
+            boolean clientEofReached = false;
             try {
                 client.setTcpNoDelay(true);
                 client.setSoTimeout(5_000);
@@ -2615,9 +2772,9 @@ private static volatile String udpRelay;
                     } catch (Throwable ignored) {
                     } finally {
                         if (f.isClosed()) {
-                            // Peer RST or carrier death: close client socket immediately so TX thread
-                            // blocked in in.read(txBuf) wakes up instead of hanging forever.
-                            try { client.close(); } catch (Throwable ignored) {}
+                            // Peer RST or carrier death: reset client socket immediately (SO_LINGER=0 ->
+                            // tgnet 0x68 -> 50ms retry) and wake TX thread blocked in in.read(txBuf).
+                            abortSocksClientFast(client);
                         } else {
                             try { client.shutdownOutput(); } catch (Throwable ignored) {}
                         }
@@ -2628,7 +2785,10 @@ private static volatile String udpRelay;
                 try {
                     while (true) {
                         int n = in.read(txBuf);
-                        if (n < 0) break;
+                        if (n < 0) {
+                            clientEofReached = true;
+                            break;
+                        }
                         if (n > 0) {
                             f.write(txBuf, 0, n);
                         }
@@ -2638,11 +2798,16 @@ private static volatile String udpRelay;
                 done.await(3_000L, TimeUnit.MILLISECONDS);
             } catch (Throwable ignored) {
             } finally {
+                boolean rstClient = !clientEofReached || flow == null || flow.isClosed();
                 if (flow != null) {
                     flow.close();
                     tcpFlows.remove(flow.key, flow);
                 }
-                try { client.close(); } catch (Throwable ignored) {}
+                if (rstClient) {
+                    abortSocksClientFast(client);
+                } else {
+                    try { client.close(); } catch (Throwable ignored) {}
+                }
             }
         }
 
@@ -2660,6 +2825,7 @@ private static volatile String udpRelay;
                     int srcPort = allocEphemeralPort(dstIpv4, dstPort);
                     f = new MasqueTcpFlow(this, c, srcIp, dstIpv4, srcPort, dstPort, interactive);
                     tcpFlows.put(f.key, f);
+                    wakeRtoTimer();
                     if (f.handshake(timeoutMs)) {
                         established = true;
                         return f;
@@ -2858,30 +3024,38 @@ private static volatile String udpRelay;
             return null;
         }
 
-        private void tickTimers() {
-            if (closed) return;
-            long now = nowMs();
-            H2Carrier c0 = interactiveCarrier;
-            if (c0 != null) {
-                c0.checkWatchdogAt(now);
+        private void tickTimers(long gen) {
+            synchronized (timerLock) {
+                if (closed || gen != timerGen) return;
+                runningTickInProgress = true;
             }
-            if (!tcpFlows.isEmpty()) {
-                for (MasqueTcpFlow f : tcpFlows.values()) {
-                    if (f.isClosed() || (f.carrier != null && !f.carrier.isOpen()) || f.isOrphanHandshakeAt(now)) {
-                        f.forceClose();
-                        tcpFlows.remove(f.key, f);
-                        continue;
-                    }
-                    f.checkRetransmit(now);
-                    if (f.isClosed()) {
-                        tcpFlows.remove(f.key, f);
+            timerTickCountForTest.incrementAndGet();
+            try {
+                long now = nowMs();
+                H2Carrier c0 = interactiveCarrier;
+                if (c0 != null) {
+                    c0.checkWatchdogAt(now);
+                }
+                if (!tcpFlows.isEmpty()) {
+                    for (MasqueTcpFlow f : tcpFlows.values()) {
+                        if (f.isClosed() || (f.carrier != null && !f.carrier.isOpen()) || f.isOrphanHandshakeAt(now)) {
+                            f.forceClose();
+                            tcpFlows.remove(f.key, f);
+                            continue;
+                        }
+                        f.checkRetransmit(now);
+                        if (f.isClosed()) {
+                            tcpFlows.remove(f.key, f);
+                        }
                     }
                 }
-            }
-            long lastHygiene = lastBridgeHygieneAtMs;
-            if (lastHygiene == 0L || now < lastHygiene || (now - lastHygiene) >= H2_BRIDGE_HYGIENE_INTERVAL_MS) {
-                lastBridgeHygieneAtMs = now;
-                pruneBridgeHygieneAt(now);
+                long lastHygiene = lastBridgeHygieneAtMs;
+                if (lastHygiene == 0L || now < lastHygiene || (now - lastHygiene) >= H2_BRIDGE_HYGIENE_INTERVAL_MS) {
+                    lastBridgeHygieneAtMs = now;
+                    pruneBridgeHygieneAt(now);
+                }
+            } finally {
+                rescheduleRtoTimer(gen);
             }
         }
 
@@ -3430,6 +3604,7 @@ private static volatile String udpRelay;
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
+                if (owner != null) owner.wakeRtoTimer();
             }
 
             private TxItem pollH2CtrlItem() {
@@ -3449,6 +3624,7 @@ private static volatile String udpRelay;
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
+                if (owner != null) owner.wakeRtoTimer();
             }
 
             private void enqueueControlFrame(int type, int flags, int streamId, byte[] payload) {
@@ -3511,7 +3687,7 @@ private static volatile String udpRelay;
                                 if (!open) break;
                                 if (h2CtrlQueue.isEmpty() && (!hasWritableDataLocked())) {
                                     try {
-                                        txWakeLock.wait(250L);
+                                        txWakeLock.wait();
                                     } catch (InterruptedException ie) {
                                         Thread.currentThread().interrupt();
                                         break;
@@ -3536,6 +3712,11 @@ private static volatile String udpRelay;
                     close();
                     if (owner != null) owner.onCarrierClosed(this);
                 }
+            }
+
+            boolean hasPendingTxForTimer() {
+                return !h2CtrlQueue.isEmpty() || !ctrlQueue.isEmpty()
+                        || !mainDcQueue.isEmpty() || !txQueue.isEmpty();
             }
 
             private boolean hasPendingDataQueues() {
@@ -3713,12 +3894,18 @@ private static volatile String udpRelay;
                     return false;
                 }
                 long lastRx = lastRxFrameAtMs;
-                if (now >= lastRx && (now - lastRx) >= H2_PING_INTERVAL_MS) {
+                long pingIntervalMs = effectiveH2PingIntervalMs();
+                if (now >= lastRx && (now - lastRx) >= pingIntervalMs) {
                     pingAckTimeoutOverrideMs = 0L;
                     pingSentAtMs = now;
                     enqueueControlFrame(0x6, 0x0, 0, PING_PAYLOAD);
                 }
                 return false;
+            }
+
+            long effectiveH2PingIntervalMs() {
+                if (owner == null) return H2_PING_INTERVAL_MS;
+                return owner.effectiveH2PingIntervalMs();
             }
 
             void forceCloseOnStall(String reason) {
@@ -4375,7 +4562,7 @@ private static volatile String udpRelay;
                 synchronized (lock) {
                     while (rxCount == 0 && !rxEof && !closed) {
                         try {
-                            lock.wait(250L);
+                            lock.wait();
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                             return -1;

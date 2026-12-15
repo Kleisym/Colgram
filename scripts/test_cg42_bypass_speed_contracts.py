@@ -58,10 +58,10 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
         for sym in (
             "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 48L;",
             "MIN_ESTABLISHED_PENDING_REAP_MS = 8_000L;",
-            "SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;",
+            "SILENT_WRITE_WATCHDOG_PERIOD_MS = 500L;",
             "SILENT_WRITE_MIN_TX_BYTES = 48L;",
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_500L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 3_500L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_200L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 2_800L;",
             "SILENT_WRITE_MEDIA_DC_MS = 6_000L;",
             "L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS = 2_200;",
             "L3_MASQUE_LOOPBACK_FIRST_READ_TIMEOUT_MS = 4_000;",

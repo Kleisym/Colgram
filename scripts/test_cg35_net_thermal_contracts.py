@@ -177,7 +177,7 @@ class Cg35NetThermalContractsTest(unittest.TestCase):
             self.assertIn("// COLGRAM_CG34_CDN_WSS_GATE = 1", flo)
 
             fl = snap1[rel_files[3]].decode("utf-8").replace("\r\n", "\n")
-            self.assertIn("ColgramTrafficSaver.isDuplicateRecentTransfer(", fl)
+            self.assertIn("ColgramTrafficSaver.isDuplicateRecentTransferIfOnDisk(", fl)
             self.assertIn("ColgramTrafficSaver.markTransferCompleted(", fl)
             self.assertIn("ColgramInfiniteStorage.pinAntiDeleteMedia(", fl)
 

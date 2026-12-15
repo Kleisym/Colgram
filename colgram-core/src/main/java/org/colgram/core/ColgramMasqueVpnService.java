@@ -23,9 +23,10 @@ public final class ColgramMasqueVpnService extends VpnService {
     private static final String ACTION_PING = "org.colgram.core.masque.PING";
     private static final String CHANNEL = "colgram_warp";
     private static final int FOREGROUND_ID = 0x4302;
-    /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze; always < 65s HEARTBEAT_TTL_MS). */
+    /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze, 50s idle screen-off 0-delta; always < 65s HEARTBEAT_TTL_MS). */
     static final long ACTIVE_HEARTBEAT_INTERVAL_MS = 20_000L;
     static final long DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;
+    static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 50_000L;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private static final java.util.concurrent.atomic.AtomicLong OWNERS = new java.util.concurrent.atomic.AtomicLong();
     private final long nativeOwner = OWNERS.incrementAndGet();
@@ -39,6 +40,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     private volatile long lastHeartbeatTx, lastHeartbeatRx;
     private volatile long lastNativeSent = -1L, lastNativeRecv = -1L;
     private volatile int consecutiveBlackoutChecks;
+    private volatile boolean lastHeartbeatZeroTrafficDelta;
     private volatile boolean terminalReported;
     private volatile String warpVerdict;
     private volatile String lastTrace = "";
@@ -71,6 +73,15 @@ public final class ColgramMasqueVpnService extends VpnService {
         return ACTIVE_HEARTBEAT_INTERVAL_MS;
     }
 
+    /** Stretches idle background heartbeat to 50s (< 65s HEARTBEAT_TTL_MS) when screen OFF and 0 packet deltas. */
+    static long computeHeartbeatIntervalMs(boolean screenInteractive, boolean powerThrottled,
+                                           boolean zeroTrafficDelta) {
+        if (!screenInteractive && zeroTrafficDelta) {
+            return IDLE_DOZE_HEARTBEAT_INTERVAL_MS;
+        }
+        return computeHeartbeatIntervalMs(screenInteractive, powerThrottled);
+    }
+
     /**
      * Selects the MASQUE edge for a given connection/retry attempt.
      * Explicit user overrides are preserved verbatim; attempt 0 lets the native client run its
@@ -101,8 +112,9 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     private long nextHeartbeatDelayMs() {
         boolean screenOn = ColgramPowerGuard.isScreenInteractive(ColgramMasqueVpnService.this);
-        boolean throttled = ColgramPowerGuard.shouldThrottle(ColgramMasqueVpnService.this);
-        return computeHeartbeatIntervalMs(screenOn, throttled);
+        boolean throttled = ColgramPowerGuard.shouldThrottle(ColgramMasqueVpnService.this)
+                || ColgramOptimizer.shouldThrottleBackgroundWork(ColgramMasqueVpnService.this);
+        return computeHeartbeatIntervalMs(screenOn, throttled, lastHeartbeatZeroTrafficDelta);
     }
 
     /** Parses native {@code colgram_masque_capsule_stats} ("sent=X received=Y ...") into {sent, recv}. */
@@ -218,6 +230,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             consecutiveBlackoutChecks = 0;
             consecutiveHeartbeatMisses = 0;
             reconnectFailures = 0;
+            lastHeartbeatZeroTrafficDelta = (txDelta == 0L && rxDelta == 0L);
             report(ColgramWarpState.UP, null);
             handler.postDelayed(this, nextHeartbeatDelayMs());
         }
@@ -370,6 +383,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         consecutiveHeartbeatMisses = 0;
         consecutiveBlackoutChecks = 0;
         reconnectFailures = 0;
+        lastHeartbeatZeroTrafficDelta = false;
         statusReceiver = intent.getParcelableExtra("status_receiver");
         try {
             foreground("WARP: подключение и проверка защищённого канала");
@@ -571,6 +585,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 consecutiveHeartbeatMisses = 0;
                 consecutiveBlackoutChecks = 0;
                 reconnectFailures = 0;
+                lastHeartbeatZeroTrafficDelta = false;
                 lastHeartbeatTx = packetsHandled;
                 lastHeartbeatRx = repliesWritten;
                 long[] initialCounters = parseNativeCapsuleCounters(ColgramMasqueNative.capsuleStats());

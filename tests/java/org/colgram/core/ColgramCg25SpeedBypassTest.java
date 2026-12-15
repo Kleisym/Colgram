@@ -76,6 +76,7 @@ public final class ColgramCg25SpeedBypassTest {
             ColgramDpiBypass.resetForTest();
             ColgramTelegramWsBridge.setCellularNetwork(false);
             ColgramTelegramWsBridge.resetNetworkState(false);
+            ColgramTrafficSaver.resetForTest();
             ColgramConfig.resetForTest();
         }
     }
@@ -177,10 +178,15 @@ public final class ColgramCg25SpeedBypassTest {
         }
         ColgramTelegramWsBridge.setCellularNetwork(true);
         ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.TRUE);
+        ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1,
                 "Cellular control effectivePrewarmCapFor(2,false) == 1");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0,
+                "MODE_SMART cellular media effectivePrewarmCapFor(2,true) == 0");
+        ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
-                "Cellular foreground media effectivePrewarmCapFor(2,true) == 1 (CG30 lean {2,-2} x 1 cap)");
+                "MODE_OFF cellular foreground media effectivePrewarmCapFor(2,true) == 1 (CG30 lean {2,-2} x 1 cap)");
+        ColgramTrafficSaver.resetForTest();
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 0,
                 "Cellular DC4 control effectivePrewarmCapFor(4,false) == 0 (CG30 lean {2,-2} cap)");
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0,

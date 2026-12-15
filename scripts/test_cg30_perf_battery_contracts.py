@@ -188,12 +188,13 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         self.assertNotIn('Class.forName("org.telegram.messenger.UserConfig")', poller)
         self.assertIn("isMtprotoBotAccount(account)", poller)
 
-        # 6. ColgramSettingsActivity.java: 3000ms poll + power-save pause, pure CRLF
+        # 6. ColgramSettingsActivity.java: 3000ms poll + 8000ms throttled poll, pure CRLF
         csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
         _assert_uniform_eol(self, TEMPLATES / "ColgramSettingsActivity.java", expect_crlf=True)
         self.assertIn("NETWORK_STATE_POLL_INTERVAL_MS = 3000L", csa)
+        self.assertIn("NETWORK_STATE_POLL_THROTTLED_MS = 8000L", csa)
         self.assertIn("ColgramPowerGuard.isPowerSaveMode(pollCtx)", csa)
-        self.assertIn("uiHandler.postDelayed(this, powerSave ? 5000L : NETWORK_STATE_POLL_INTERVAL_MS);", csa)
+        self.assertIn("uiHandler.postDelayed(this, throttled ? NETWORK_STATE_POLL_THROTTLED_MS : NETWORK_STATE_POLL_INTERVAL_MS);", csa)
         self.assertNotIn("uiHandler.postDelayed(this, 1500L);", csa)
 
         # 7. Patch scripts pure LF

@@ -446,8 +446,8 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
         self.assertNotIn("native_setPushConnectionEnabled(", init_fn)
 
         paused_fn = extract_method(cm, "public void setAppPaused(")
-        self.assertIn("if (!value && byScreenState)", paused_fn)
-        self.assertIn("resumeNetworkMaybe();", paused_fn)
+        self.assertIn("if (appResumeCount == 0 && !value && byScreenState)", paused_fn)
+        self.assertIn("ColgramOptimizer.shouldKeepBackgroundNetwork(", paused_fn)
         self.assertIn("native_resumeNetwork(currentAccount, false);", paused_fn)
         self.assertIn("checkConnection();", paused_fn)
         self.assertIn("isPushConnectionEnabled()", paused_fn)

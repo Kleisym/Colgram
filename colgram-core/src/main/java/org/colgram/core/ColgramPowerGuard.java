@@ -19,9 +19,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class ColgramPowerGuard {
 
+    public static final int THERMAL_COOL = 0;
+    public static final int THERMAL_WARM = 1;
+    public static final int THERMAL_HOT = 2;
+
     private static final int THROTTLE_BELOW_PERCENT = 20;
+    private static final int WARM_TEMP_TENTHS_C = 380;
+    private static final int HOT_TEMP_TENTHS_C = 400;
     private static final long BATTERY_CACHE_MS = 15_000L;
     private static final long POWER_SAVE_CACHE_MS = 15_000L;
+    private static final long THERMAL_CACHE_MS = 5_000L;
 
     private static volatile long cachedBatteryUpdatedAtMs = 0L;
     private static volatile boolean cachedCharging = false;
@@ -30,6 +37,8 @@ public final class ColgramPowerGuard {
 
     private static volatile long cachedPowerSaveUpdatedAtMs = 0L;
     private static volatile boolean cachedPowerSaveMode = false;
+    private static volatile long cachedThermalUpdatedAtMs = 0L;
+    private static volatile int cachedThermalStatus = 0;
     private static final AtomicBoolean powerSaveReceiverRegistered = new AtomicBoolean(false);
 
     private ColgramPowerGuard() {
@@ -165,28 +174,74 @@ public final class ColgramPowerGuard {
         return cachedCharging;
     }
 
+    /** Classifies Android thermal status and battery temperature (in tenths of °C) into COOL/WARM/HOT. */
+    static int classifyThermalLevel(int thermalStatus, int tempTenthsC) {
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE || tempTenthsC >= HOT_TEMP_TENTHS_C) {
+            return THERMAL_HOT;
+        }
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_LIGHT || tempTenthsC >= WARM_TEMP_TENTHS_C) {
+            return THERMAL_WARM;
+        }
+        return THERMAL_COOL;
+    }
+
+    private static int refreshThermalStatusIfNeeded(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < 29) {
+            return 0;
+        }
+        long now = elapsedMs();
+        long prev = cachedThermalUpdatedAtMs;
+        if (prev > 0L && now - prev >= 0L && now - prev < THERMAL_CACHE_MS) {
+            return cachedThermalStatus;
+        }
+        try {
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            int status = pm != null ? pm.getCurrentThermalStatus() : 0;
+            cachedThermalStatus = status;
+            cachedThermalUpdatedAtMs = now > 0L ? now : 1L;
+            return status;
+        } catch (Throwable ignored) {
+            return cachedThermalStatus;
+        }
+    }
+
+    /**
+     * Returns {@link #THERMAL_COOL}, {@link #THERMAL_WARM} (>= 38.0 C or THERMAL_STATUS_LIGHT),
+     * or {@link #THERMAL_HOT} (>= 40.0 C or THERMAL_STATUS_MODERATE+).
+     */
+    public static int getThermalLevel(Context context) {
+        if (context == null) return THERMAL_COOL;
+        int status = refreshThermalStatusIfNeeded(context);
+        refreshBatterySnapshotIfNeeded(context);
+        return classifyThermalLevel(status, cachedTempTenthsC);
+    }
+
+    /** True when the device is warm or hot (>= 38.0 C or THERMAL_STATUS_LIGHT+). */
+    public static boolean isWarmOrHotThermal(Context context) {
+        return getThermalLevel(context) >= THERMAL_WARM;
+    }
+
     /**
      * True when the device is under thermal pressure (Android 10+ THERMAL_STATUS_MODERATE or higher,
      * or battery temperature >= 40.0 C), so CPU-heavy background work like image transcoding should pause.
      */
     public static boolean isThermalThrottled(Context context) {
-        if (context == null) return false;
-        if (Build.VERSION.SDK_INT >= 29) {
-            try {
-                PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-                if (pm != null && pm.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_MODERATE) {
-                    return true;
-                }
-            } catch (Throwable ignored) {}
-        }
-        refreshBatterySnapshotIfNeeded(context);
-        return cachedTempTenthsC >= 400;
+        return getThermalLevel(context) >= THERMAL_HOT;
     }
 
-    /** True when background loops should stretch their intervals (low battery or Power Saver). */
+    static boolean evaluateShouldThrottle(boolean powerSave, boolean thermalThrottled,
+                                          boolean deviceIdle, boolean charging, int batteryPercent) {
+        if (powerSave || thermalThrottled || deviceIdle) return true;
+        if (charging) return false;
+        return batteryPercent <= THROTTLE_BELOW_PERCENT;
+    }
+
+    /** True when background loops should throttle (Power Saver, hot thermal, Doze, or <=20% on battery). */
     public static boolean shouldThrottle(Context context) {
         if (context == null) return false;
-        if (isPowerSaveMode(context)) return true;
+        if (isPowerSaveMode(context) || isThermalThrottled(context) || isDeviceIdle(context)) {
+            return true;
+        }
         refreshBatterySnapshotIfNeeded(context);
         if (cachedCharging) return false;
         return cachedBatteryPercent <= THROTTLE_BELOW_PERCENT;
@@ -194,21 +249,33 @@ public final class ColgramPowerGuard {
 
     /**
      * Adaptive eco multiplier for periodic background heartbeats:
-     * - 1x (60s) when screen is ON and battery is healthy
+     * - 1x (60s) when screen is ON and battery/thermals are healthy
      * - 5x (5m) when screen is OFF (pocket/idle; native MTProto socket stays connected in kernel)
-     * - 6x (6m) when the device is warm (>= 40C or THERMAL_STATUS_MODERATE)
-     * - 8x (8m) when Power Saver, Doze, or low battery (<= 20%) is active
+     * - 6x (6m) when the device is warm (>= 38.0 C or THERMAL_STATUS_LIGHT)
+     * - 8x (8m) when Power Saver, Doze, hot thermal (>= 40.0 C), or low battery (<= 20%) is active
      */
     public static int intervalFactor(Context context) {
-        if (shouldThrottle(context) || isDeviceIdle(context)) {
+        if (shouldThrottle(context)) {
             return 8;
         }
-        if (isThermalThrottled(context)) {
+        if (isWarmOrHotThermal(context)) {
             return 6;
         }
         if (!isScreenInteractive(context)) {
             return 5;
         }
         return 1;
+    }
+
+    /** Pure-JVM test reset for cached power/thermal snapshots. */
+    public static void resetForTest() {
+        cachedBatteryUpdatedAtMs = 0L;
+        cachedCharging = false;
+        cachedBatteryPercent = 100;
+        cachedTempTenthsC = 0;
+        cachedPowerSaveUpdatedAtMs = 0L;
+        cachedPowerSaveMode = false;
+        cachedThermalUpdatedAtMs = 0L;
+        cachedThermalStatus = 0;
     }
 }

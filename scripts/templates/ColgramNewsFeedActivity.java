@@ -643,6 +643,10 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private final ArrayList<RectF> iBlur3Positions = new ArrayList<>();
     private final RectF iBlur3PositionActionBar = new RectF();
     private final RectF iBlur3PositionMainTabs = new RectF();
+    private long lastBlurDrawMs;
+    private long lastBlurStateHash;
+    private boolean blurDirty = true;
+    private boolean blurActiveLastFrame;
 
     {
         iBlur3Positions.add(iBlur3PositionActionBar);
@@ -815,6 +819,66 @@ public class ColgramNewsFeedActivity extends BaseFragment
         nc.addObserver(this, NotificationCenter.messagesDidLoad);
         nc.addObserver(this, NotificationCenter.channelRecommendationsLoaded);
         return true;
+    }
+
+    @Override
+    public void clearViews() {
+        clearBatchWatchdog();
+        cancelRemoteSearch();
+        uiHandler.removeCallbacksAndMessages(null);
+        if (segmentSlideAnim != null) {
+            segmentSlideAnim.cancel();
+            segmentSlideAnim = null;
+        }
+        iBlur3Capture = null;
+        headerFadeDrawable = null;
+        headerFadeInnerBg = null;
+        backGlassBlurBg = null;
+        slidersGlassBlurBg = null;
+        segmentedCapsuleBlurBg = null;
+        expandGlassBlurBg = null;
+        iBlur3SourceColor = null;
+        lastBlurDrawMs = 0L;
+        lastBlurStateHash = 0L;
+        blurDirty = true;
+        blurActiveLastFrame = false;
+        super.clearViews();
+        rootContainer = null;
+        premiumHeaderContainer = null;
+        topBarRow = null;
+        backGlassBtn = null;
+        slidersGlassBtn = null;
+        segmentedCapsule = null;
+        segmentActiveIndicator = null;
+        segmentedButtonsRow = null;
+        tabForYouBtn = null;
+        tabAddedBtn = null;
+        expandGlassBtn = null;
+        searchBarContainer = null;
+        searchEditText = null;
+        searchClearBtn = null;
+        searchGuideBtn = null;
+        channelStripWrapper = null;
+        channelStripView = null;
+        channelStripAdapter = null;
+        pullStatusBar = null;
+        listView = null;
+        layoutManager = null;
+        adapter = null;
+    }
+
+    @Override
+    public boolean onBackPressed(boolean invoked) {
+        boolean hasSearchText = !TextUtils.isEmpty(searchQuery)
+                || (searchEditText != null && !TextUtils.isEmpty(searchEditText.getText()));
+        boolean hasSearchFocus = searchEditText != null && searchEditText.hasFocus();
+        if (hasSearchText || hasSearchFocus) {
+            if (invoked) {
+                clearSearchQuery();
+            }
+            return false;
+        }
+        return super.onBackPressed(invoked);
     }
 
     @Override
@@ -1046,7 +1110,44 @@ public class ColgramNewsFeedActivity extends BaseFragment
     }
 
     private void blur3_InvalidateBlur() {
+        blurDirty = true;
+        if (SharedConfig.chatBlurEnabled() && rootContainer != null) {
+            rootContainer.invalidate();
+        }
+    }
+
+    private long computeBlurStateHash(int width, int height, int bgColor) {
+        long h = 17L;
+        h = 31L * h + width;
+        h = 31L * h + height;
+        h = 31L * h + bgColor;
+        h = 31L * h + (hasMainTabs ? 1L : 0L);
+        h = 31L * h + computeHeaderBlockHeight();
+        h = 31L * h + (isChannelStripShown() ? 1L : 0L);
+        if (channelStripWrapper != null) {
+            h = 31L * h + channelStripWrapper.getMeasuredHeight();
+            h = 31L * h + Float.floatToIntBits(channelStripWrapper.getTranslationY());
+        }
+        if (listView != null) {
+            h = 31L * h + listView.getChildCount();
+            h = 31L * h + listView.computeVerticalScrollOffset();
+            h = 31L * h + Float.floatToIntBits(listView.getTranslationY());
+            if (listView.getChildCount() > 0) {
+                View first = listView.getChildAt(0);
+                h = 31L * h + listView.getChildAdapterPosition(first);
+                h = 31L * h + first.getTop();
+                h = 31L * h + Math.round(first.getTranslationY());
+            }
+        }
+        if (adapter != null) {
+            h = 31L * h + adapter.getItemCount();
+        }
+        return h;
+    }
+
+    private void blur3_InvalidateBlurNow() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || !SharedConfig.chatBlurEnabled()
                 || scrollableViewNoiseSuppressor == null
                 || iBlur3Capture == null
                 || fragmentView == null) {
@@ -1185,25 +1286,58 @@ public class ColgramNewsFeedActivity extends BaseFragment
             @Override
             protected void dispatchDraw(Canvas canvas) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && scrollableViewNoiseSuppressor != null) {
-                    blur3_InvalidateBlur();
+                    final boolean blurEnabled = SharedConfig.chatBlurEnabled();
                     final int width = getMeasuredWidth();
                     final int height = getMeasuredHeight();
                     final int bgColor = Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider);
-                    if (iBlur3SourceGlassFrosted != null && !iBlur3SourceGlassFrosted.inRecording()) {
-                        final Canvas c = iBlur3SourceGlassFrosted.beginRecording(width, height);
-                        c.drawColor(bgColor);
-                        if (SharedConfig.chatBlurEnabled()) {
-                            scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_FROSTED_GLASS);
+                    if (!blurEnabled) {
+                        if (blurActiveLastFrame && width > 0 && height > 0) {
+                            blurActiveLastFrame = false;
+                            blurDirty = false;
+                            lastBlurStateHash = 0L;
+                            if (iBlur3SourceGlassFrosted != null && !iBlur3SourceGlassFrosted.inRecording()) {
+                                final Canvas c = iBlur3SourceGlassFrosted.beginRecording(width, height);
+                                c.drawColor(bgColor);
+                                iBlur3SourceGlassFrosted.endRecording();
+                            }
+                            if (iBlur3SourceGlass != null && !iBlur3SourceGlass.inRecording()) {
+                                final Canvas c = iBlur3SourceGlass.beginRecording(width, height);
+                                c.drawColor(bgColor);
+                                iBlur3SourceGlass.endRecording();
+                            }
                         }
-                        iBlur3SourceGlassFrosted.endRecording();
-                    }
-                    if (iBlur3SourceGlass != null && !iBlur3SourceGlass.inRecording()) {
-                        final Canvas c = iBlur3SourceGlass.beginRecording(width, height);
-                        c.drawColor(bgColor);
-                        if (SharedConfig.chatBlurEnabled()) {
-                            scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
+                    } else if (width > 0 && height > 0) {
+                        final long stateHash = computeBlurStateHash(width, height, bgColor);
+                        final boolean stateChanged = blurDirty || !blurActiveLastFrame || stateHash != lastBlurStateHash;
+                        if (stateChanged) {
+                            final Context blurCtx = getContext();
+                            final long minIntervalMs = org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(blurCtx)
+                                    ? Math.max(33L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(blurCtx))
+                                    : Math.max(16L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(blurCtx));
+                            final long nowMs = SystemClock.uptimeMillis();
+                            final long elapsedMs = nowMs - lastBlurDrawMs;
+                            if (!blurActiveLastFrame || elapsedMs >= minIntervalMs) {
+                                lastBlurDrawMs = nowMs;
+                                blurActiveLastFrame = true;
+                                blurDirty = false;
+                                lastBlurStateHash = stateHash;
+                                blur3_InvalidateBlurNow();
+                                if (iBlur3SourceGlassFrosted != null && !iBlur3SourceGlassFrosted.inRecording()) {
+                                    final Canvas c = iBlur3SourceGlassFrosted.beginRecording(width, height);
+                                    c.drawColor(bgColor);
+                                    scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_FROSTED_GLASS);
+                                    iBlur3SourceGlassFrosted.endRecording();
+                                }
+                                if (iBlur3SourceGlass != null && !iBlur3SourceGlass.inRecording()) {
+                                    final Canvas c = iBlur3SourceGlass.beginRecording(width, height);
+                                    c.drawColor(bgColor);
+                                    scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
+                                    iBlur3SourceGlass.endRecording();
+                                }
+                            } else {
+                                postInvalidateDelayed(Math.max(1L, minIntervalMs - elapsedMs));
+                            }
                         }
-                        iBlur3SourceGlass.endRecording();
                     }
                 }
                 super.dispatchDraw(canvas);
@@ -6649,7 +6783,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         } else if (item.document != null && chosenDocThumb != null) {
             ImageLocation loc = ImageLocation.getForDocument(chosenDocThumb, item.document);
             iv.setImage(loc, filter, thumb, owner);
-        } else if (item.document != null) {
+        } else if (item.document != null && org.colgram.core.ColgramTrafficSaver.getMode(iv.getContext()) == org.colgram.core.ColgramTrafficSaver.MODE_OFF) {
             ImageLocation loc = ImageLocation.getForDocument(item.document);
             iv.setImage(loc, filter, thumb, owner);
         } else {
@@ -8099,7 +8233,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                     mlp.height = targetHpx;
                     singleMediaView.setLayoutParams(mlp);
                 }
-                bindMediaToImageView(singleMediaView, item, "400_320", mediaPlaceholderBg, false);
+                bindMediaToImageView(singleMediaView, item, "400_320", mediaPlaceholderBg, compactMode);
                 if (item.isVideo) {
                     videoBadgeRow.setVisibility(View.VISIBLE);
                     videoDurationTv.setText(item.durationSec > 0
@@ -8115,7 +8249,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 for (int i = 0; i < MAX_COLLAGE_ITEMS; i++) {
                     if (i < mediaCount) {
                         collageCells[i].setVisibility(View.VISIBLE);
-                        bindMediaToImageView(collageViews[i], post.mediaItems.get(i), "240_200", mediaPlaceholderBg, false);
+                        bindMediaToImageView(collageViews[i], post.mediaItems.get(i), "240_200", mediaPlaceholderBg, compactMode);
                     } else {
                         collageCells[i].setVisibility(View.GONE);
                         collageViews[i].clearImage();

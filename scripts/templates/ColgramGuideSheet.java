@@ -940,6 +940,7 @@ public final class ColgramGuideSheet {
             final GuideSpec guide,
             int initialStep
     ) {
+        if (!isValidActivity(act)) return null;
         dismissActiveSheet();
         ColgramGuideStageView.ensureRealKolitiBitmap(act);
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
@@ -1269,7 +1270,11 @@ public final class ColgramGuideSheet {
                 pal.cardSurface, pal.textSecondary, true, pal.borderSubtle);
         hubCta.setOnClickListener(v -> {
             sheet.dismiss();
-            UI_HANDLER.postDelayed(() -> openGuidesHubSheet(act, fragment, rp), 160L);
+            UI_HANDLER.postDelayed(() -> {
+                if (isValidActivity(act)) {
+                    openGuidesHubSheet(act, fragment, rp);
+                }
+            }, 160L);
         });
 
         root.addView(ColgramUiKit.buildAdaptiveActionButtons(act, hubCta, spotlightCta, 0.9f, 1.45f),
@@ -1324,6 +1329,7 @@ public final class ColgramGuideSheet {
             final BaseFragment fragment,
             final Theme.ResourcesProvider rp
     ) {
+        if (!isValidActivity(act)) return null;
         dismissActiveSheet();
         ColgramGuideStageView.ensureRealKolitiBitmap(act);
         final ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve(rp);
@@ -1649,7 +1655,11 @@ public final class ColgramGuideSheet {
                 previewPill.setOnClickListener(v -> {
                     AndroidUtilities.hideKeyboard(searchInput);
                     sheet.dismiss();
-                    UI_HANDLER.postDelayed(() -> openGuidePlayerSheet(act, fragment, rp, g, 0), 150L);
+                    UI_HANDLER.postDelayed(() -> {
+                        if (isValidActivity(act)) {
+                            openGuidePlayerSheet(act, fragment, rp, g, 0);
+                        }
+                    }, 150L);
                 });
                 actionRow.addView(previewPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 8, 0));
 
@@ -1674,7 +1684,11 @@ public final class ColgramGuideSheet {
                 card.setOnClickListener(v -> {
                     AndroidUtilities.hideKeyboard(searchInput);
                     sheet.dismiss();
-                    UI_HANDLER.postDelayed(() -> openGuidePlayerSheet(act, fragment, rp, g, 0), 150L);
+                    UI_HANDLER.postDelayed(() -> {
+                        if (isValidActivity(act)) {
+                            openGuidePlayerSheet(act, fragment, rp, g, 0);
+                        }
+                    }, 150L);
                 });
                 listCol.addView(card, LayoutHelper.createLinear(
                         LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -1820,7 +1834,7 @@ public final class ColgramGuideSheet {
         if (isMatchingTargetFragment(host, guideId)) {
             final BaseFragment target = host;
             UI_HANDLER.postDelayed(() -> {
-                if (!target.isFinishing() && target.getParentActivity() != null) {
+                if (isValidFragment(target)) {
                     ColgramSpotlightOverlay.startForGuide(target, guideId);
                 }
             }, 190L);
@@ -1837,7 +1851,7 @@ public final class ColgramGuideSheet {
                 if (host.presentFragment(nextScreen)) {
                     final BaseFragment presented = nextScreen;
                     UI_HANDLER.postDelayed(() -> {
-                        if (!presented.isFinishing() && presented.getParentActivity() != null) {
+                        if (isValidFragment(presented)) {
                             ColgramSpotlightOverlay.startForGuide(presented, guideId);
                         }
                     }, 430L);
@@ -1848,7 +1862,7 @@ public final class ColgramGuideSheet {
 
         final BaseFragment fallback = host;
         UI_HANDLER.postDelayed(() -> {
-            if (!fallback.isFinishing() && fallback.getParentActivity() != null) {
+            if (isValidFragment(fallback)) {
                 ColgramSpotlightOverlay.startForGuide(fallback, guideId);
             }
         }, 200L);
@@ -1983,7 +1997,20 @@ public final class ColgramGuideSheet {
         }
     }
 
+    private static boolean isValidActivity(Activity act) {
+        return act != null && !act.isFinishing() && !act.isDestroyed();
+    }
+
+    private static boolean isValidFragment(BaseFragment fragment) {
+        return fragment != null && !fragment.isFinishing() && !fragment.isFinished
+                && isValidActivity(fragment.getParentActivity());
+    }
+
     private static void presentSheetSafely(Activity act, BaseFragment fragment, BottomSheet sheet, Runnable cleanup) {
+        if (!isValidActivity(act)) {
+            cleanup.run();
+            return;
+        }
         activeSheetRef = new WeakReference<>(sheet);
         try {
             if (fragment != null && !fragment.isFinishing() && fragment.getParentLayout() != null

@@ -319,6 +319,11 @@ public final class ColgramShieldConfig {
         return dataSaverModeEnabled;
     }
 
+    /** True when either strict Data Saver or Smart/Ultra Traffic Saver is active. */
+    public static boolean isSmartOrStrictDataSaverActive() {
+        return dataSaverModeEnabled || ColgramTrafficSaver.isSmartOrUltraSaverActive();
+    }
+
     public static void setDataSaverModeEnabled(boolean v) {
         dataSaverModeEnabled = v;
         SharedPreferences sp = prefs;

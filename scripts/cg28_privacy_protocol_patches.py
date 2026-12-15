@@ -32,12 +32,17 @@ Covers (100% 2-pass idempotent on fresh and already-patched Telegram-Src trees):
 import os
 
 
-def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker: str = "") -> None:
+def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker= "") -> None:
     if not os.path.isfile(path):
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if (marker and marker in norm) or (new and new in norm):
+    marker_hit = (
+        any(m in norm for m in marker)
+        if isinstance(marker, (tuple, list))
+        else bool(marker and marker in norm)
+    )
+    if marker_hit or (new and new in norm):
         return
     eol_patch_fn(path, old, new, label)
 
@@ -1634,7 +1639,10 @@ def _patch_bg_metered_traffic_diet(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.colgramTriggerHotMediaPrefetch gate on bg metered diet & data saver",
         eol_patch_fn,
-        marker="if (DownloadController.isColgramBackgroundMeteredDietActive()\n                || org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled())",
+        marker=(
+            "if (DownloadController.isColgramBackgroundMeteredDietActive()\n                || org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled())",
+            "// colgram-cg44-skip-hotmedia-prefetch",
+        ),
     )
     _eol_replace(
         mc_path,

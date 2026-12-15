@@ -90,7 +90,6 @@ def patch_story_hints(source):
 def _patch_video_wallpaper_view_source(source):
     if (
         VIDEO_WP_VIEW_MARKER in source
-        and "ColgramPowerGuard" not in source
         and "private String activePlayerPath;" in source
         and "mp.setAudioAttributes(" in source
         and "mp.setDataSource(fis.getFD())" in source
@@ -283,12 +282,17 @@ def _patch_video_wallpaper_view_source(source):
         "        }\n"
         "    }\n\n"
         "    private boolean shouldBePlaying() {\n"
+        "        Context ctx = getContext();\n"
         "        return !pausedByHost\n"
         "                && windowVisible\n"
         "                && isAttachedToWindow()\n"
         "                && getVisibility() == View.VISIBLE\n"
         "                && videoPath != null\n"
-        "                && !videoPath.isEmpty();\n"
+        "                && !videoPath.isEmpty()\n"
+        "                && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)\n"
+        "                && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)\n"
+        "                && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)\n"
+        "                && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx);\n"
         "    }",
         "ColgramVideoWallpaperView shouldBePlaying and applyValidatedVideoPath",
     )

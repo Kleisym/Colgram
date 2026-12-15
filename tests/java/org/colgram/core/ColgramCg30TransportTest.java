@@ -385,8 +385,12 @@ public final class ColgramCg30TransportTest {
             check(Arrays.equals(ColgramTelegramWsBridge.activePrewarmTargetDcs(true), new int[]{2, -2}),
                     "Cellular prewarm targets must be {2, -2}");
             ColgramTelegramWsBridge.setCellularNetwork(true);
+            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1, "Cell DC2 control cap == 1");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1, "Cell DC2 media cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0, "MODE_SMART Cell DC2 media cap == 0");
+            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1, "MODE_OFF Cell DC2 media cap == 1");
+            ColgramTrafficSaver.resetForTest();
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 0, "Cell DC4 control cap == 0");
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0, "Cell DC4 media cap == 0");
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0, "Cell DC5 media cap == 0");
@@ -442,6 +446,7 @@ public final class ColgramCg30TransportTest {
             ColgramTelegramWsBridge.setRawPrewarmHealthProbeForTest(null);
             ColgramTelegramWsBridge.setCellularNetwork(false);
             ColgramTelegramWsBridge.resetNetworkState(false);
+            ColgramTrafficSaver.resetForTest();
         }
     }
 

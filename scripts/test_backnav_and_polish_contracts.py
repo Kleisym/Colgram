@@ -20,8 +20,12 @@ import backnav_patches as bp
 TARGET_RELS = (
     "TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java",
     "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ActionBarLayout.java",
+    "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/BaseFragment.java",
     "TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java",
     "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java",
+    "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java",
+    "TMessagesProj/src/main/java/org/telegram/ui/Components/ViewPagerFixed.java",
+    "TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java",
     "TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java",
     "TMessagesProj/src/main/java/org/telegram/ui/TwoStepVerificationSetupActivity.java",
 )
@@ -52,7 +56,9 @@ def _make_recorder(misses: list):
 def _write_synthetic_repo(repo: Path) -> None:
     ui = repo / "TMessagesProj/src/main/java/org/telegram/ui"
     abl_dir = ui / "ActionBar"
+    comp_dir = ui / "Components"
     abl_dir.mkdir(parents=True, exist_ok=True)
+    comp_dir.mkdir(parents=True, exist_ok=True)
 
     (ui / "IntroActivity.java").write_text(
         "public class IntroActivity {\n"
@@ -80,6 +86,14 @@ def _write_synthetic_repo(repo: Path) -> None:
 
     (abl_dir / "ActionBarLayout.java").write_text(
         "public class ActionBarLayout {\n"
+        "    private void animateBackEndAnimation(boolean backAnimation) {\n"
+        "        Animator customTransition = currentFragment.getCustomSlideTransition(false, backAnimation, distToMove);\n"
+        "        if (customTransition != null) {\n"
+        "            animatorSet.playTogether(customTransition);\n"
+        "        }\n"
+        "\n"
+        "        BaseFragment lastFragment = fragmentsStack.get(fragmentsStack.size() - 2);\n"
+        "    }\n"
         "    @Override\n"
         "    public boolean onTouchEvent(MotionEvent ev) {\n"
         "        if (!checkTransitionAnimation() && !inActionMode && !animationInProgress && !predictiveBackInProgress) {\n"
@@ -115,6 +129,21 @@ def _write_synthetic_repo(repo: Path) -> None:
         "            return;\n"
         "        }\n"
         "    }\n"
+        "    private void removeFragmentFromStackInternal(BaseFragment fragment, boolean allowFinishFragment) {\n"
+        "        if (allowFinishFragment && fragmentsStack.get(fragmentsStack.size() - 1) == fragment) {\n"
+        "            fragment.finishFragment();\n"
+        "        } else {\n"
+        "            if (fragmentsStack.get(fragmentsStack.size() - 1) == fragment && fragmentsStack.size() > 1) {\n"
+        "                fragment.finishFragment(false);\n"
+        "            } else {\n"
+        "                fragment.onPause();\n"
+        "                fragment.onFragmentDestroy();\n"
+        "                fragment.setParentLayout(null);\n"
+        "                fragmentsStack.remove(fragment);\n"
+        '                onFragmentStackChanged("removeFragmentFromStackInternal " + allowFinishFragment);\n'
+        "            }\n"
+        "        }\n"
+        "    }\n"
         "    public void removeAllFragments() {\n"
         "        for (int a = 0; a < fragmentsStack.size(); a++) {\n"
         "            removeFragmentFromStackInternal(fragmentsStack.get(a), false);\n"
@@ -124,6 +153,17 @@ def _write_synthetic_repo(repo: Path) -> None:
         "            backgroundView.animate().alpha(0.0f).setDuration(180).withEndAction(() -> {\n"
         "                backgroundView.setVisibility(View.GONE);\n"
         "            }).start();\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (abl_dir / "BaseFragment.java").write_text(
+        "public class BaseFragment {\n"
+        "    public void onFragmentDestroy() {\n"
+        "        if (hasForceLightStatusBar() && !AndroidUtilities.isTablet() && getParentLayout().getLastFragment() == this && getParentActivity() != null && !finishing) {\n"
+        "            AndroidUtilities.setLightStatusBar(getParentActivity(), Theme.getColor(Theme.key_actionBarDefault) == Color.WHITE);\n"
         "        }\n"
         "    }\n"
         "}\n",
@@ -143,6 +183,90 @@ def _write_synthetic_repo(repo: Path) -> None:
 
     (ui / "LaunchActivity.java").write_text(
         "public class LaunchActivity {\n"
+        "    void registerBack() {\n"
+        "        if (Build.VERSION.SDK_INT >= 34) {\n"
+        "            if (onBackAnimationCallback == null) {\n"
+        "                onBackAnimationCallback = new OnBackAnimationCallback() {\n"
+        "                    @Override\n"
+        "                    public void onBackInvoked() {\n"
+        "                        invoked = true;\n"
+        "                        if (locked) {\n"
+        "                            locker.unlock();\n"
+        "                            locked = false;\n"
+        "                        }\n"
+        "                    }\n"
+        "                };\n"
+        "            }\n"
+        "        } else if (Build.VERSION.SDK_INT >= 33) {\n"
+        "            if (onBackInvokedCallback == null) {\n"
+        "                onBackInvokedCallback = new OnBackInvokedCallback() {\n"
+        "                    @Override\n"
+        "                    public void onBackInvoked() {\n"
+        "                        if (AndroidUtilities.isTablet()) {\n"
+        "                            onBackPressed();\n"
+        "                            return;\n"
+        "                        }\n"
+        "                    }\n"
+        "                };\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    protected void onDestroy() {\n"
+        "        if (Build.VERSION.SDK_INT >= 34) {\n"
+        "            if (onBackAnimationCallback instanceof OnBackAnimationCallback) {\n"
+        "                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((OnBackAnimationCallback) onBackAnimationCallback);\n"
+        "            }\n"
+        "        } else if (Build.VERSION.SDK_INT >= 33) {\n"
+        "            if (onBackAnimationCallback instanceof OnBackInvokedCallback) {\n"
+        "                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((OnBackInvokedCallback) onBackInvokedCallback);\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    @Override\n"
+        "    public void onBackPressed() {\n"
+        "        if (!onBackPressed(true)) {\n"
+        "            return;\n"
+        "        }\n"
+        "        if (AndroidUtilities.isTablet()) {\n"
+        "            if (layersActionBarLayout != null && layersActionBarLayout.getView().getVisibility() == View.VISIBLE) {\n"
+        "                layersActionBarLayout.onBackPressed();\n"
+        "            } else {\n"
+        "                if (rightActionBarLayout != null && rightActionBarLayout.getView().getVisibility() == View.VISIBLE && !rightActionBarLayout.getFragmentStack().isEmpty()) {\n"
+        "                    BaseFragment lastFragment = rightActionBarLayout.getFragmentStack().get(rightActionBarLayout.getFragmentStack().size() - 1);\n"
+        "                    if (lastFragment.onBackPressed(true)) {\n"
+        "                        lastFragment.finishFragment();\n"
+        "                    }\n"
+        "                } else {\n"
+        "                    actionBarLayout.onBackPressed();\n"
+        "                }\n"
+        "            }\n"
+        "        } else {\n"
+        "            actionBarLayout.onBackPressed();\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    public boolean onBackPressed(boolean invoked) {\n"
+        "        if (FloatingDebugController.onBackPressed(invoked)) {\n"
+        "            return false;\n"
+        "        }\n"
+        "        return true;\n"
+        "    }\n"
+        "    public void clearFragments() {\n"
+        "        for (BaseFragment fragment : mainFragmentsStack) {\n"
+        "            fragment.onFragmentDestroy();\n"
+        "        }\n"
+        "        mainFragmentsStack.clear();\n"
+        "        if (AndroidUtilities.isTablet()) {\n"
+        "            for (BaseFragment fragment : layerFragmentsStack) {\n"
+        "                fragment.onFragmentDestroy();\n"
+        "            }\n"
+        "            layerFragmentsStack.clear();\n"
+        "            for (BaseFragment fragment : rightFragmentsStack) {\n"
+        "                fragment.onFragmentDestroy();\n"
+        "            }\n"
+        "            rightFragmentsStack.clear();\n"
+        "        }\n"
+        "    }\n"
         "    public void switchToAccount(int account, boolean removeAll) {\n"
         "        updateCurrentConnectionState(currentAccount);\n"
         "\n"
@@ -178,6 +302,141 @@ def _write_synthetic_repo(repo: Path) -> None:
         "    public boolean needCloseLastFragment(INavigationLayout layout) {\n"
         "        if (AndroidUtilities.isTablet()) {\n"
         "        }\n"
+        "        return true;\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (ui / "DialogsActivity.java").write_text(
+        "public class DialogsActivity {\n"
+        "    void initSearch() {\n"
+        "        item = new ActionBarMenuItem() {\n"
+        "            @Override\n"
+        "            public void closeSearchField(boolean closeKeyboard) {\n"
+        "                fragmentSearchField.editText.getText().clear();\n"
+        "                if (closeKeyboard && fragmentSearchField.editText.isFocused()) {\n"
+        "                    AndroidUtilities.hideKeyboard(fragmentSearchField.editText);\n"
+        "                }\n"
+        "                fragmentSearchField.editText.clearFocus();\n"
+        "                fragmentSearchFieldWatcher.toggleSearch(false);\n"
+        "            }\n"
+        "        };\n"
+        "    }\n"
+        "    @Override\n"
+        "    public boolean onBackPressed(boolean invoked) {\n"
+        "        if (hasShownSheet()) {\n"
+        "            if (invoked) closeSheet();\n"
+        "            return false;\n"
+        "        } else if (rightSlidingDialogContainer.hasFragment() && rightSlidingDialogContainer.getFragment().onBackPressed(invoked)) {\n"
+        "            return false;\n"
+        "        } else if (animatorSearchVisible.getValue()) {\n"
+        "            if (invoked) {\n"
+        "                fragmentSearchField.editText.getText().clear();\n"
+        "                fragmentSearchFieldWatcher.toggleSearch(false);\n"
+        "                fragmentSearchField.editText.clearFocus();\n"
+        "            }\n"
+        "            return false;\n"
+        "        } else if (filterTabsView != null && filterTabsView.getVisibility() == View.VISIBLE && !tabsAnimationInProgress && !filterTabsView.isAnimatingIndicator() && !startedTracking && !filterTabsView.isFirstTabSelected()) {\n"
+        "            if (invoked) filterTabsView.selectFirstTab();\n"
+        "            return false;\n"
+        "        } else if (commentView != null && commentView.isPopupShowing()) {\n"
+        "            if (invoked) commentView.hidePopup(true);\n"
+        "            return false;\n"
+        "        } else if (dialogStoriesCell.isFullExpanded() && dialogStoriesCell.scrollToFirst()) {\n"
+        "            return false;\n"
+        "        }\n"
+        "        return super.onBackPressed(invoked);\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (comp_dir / "ViewPagerFixed.java").write_text(
+        "public class ViewPagerFixed {\n"
+        "    public boolean scrollToPosition(int page) {\n"
+        "        manualScrolling = ValueAnimator.ofFloat(0, 1);\n"
+        "        manualScrolling.addUpdateListener(anm -> {\n"
+        "            float progress = (float) anm.getAnimatedValue();\n"
+        "            if (viewPages[1] == null) {\n"
+        "                return;\n"
+        "            }\n"
+        "            if (animatingForward) {\n"
+        "                setTranslationX(viewPages[1], viewPages[0].getMeasuredWidth() * (1f - progress));\n"
+        "                setTranslationX(viewPages[0], -viewPages[0].getMeasuredWidth() * progress);\n"
+        "            } else {\n"
+        "                setTranslationX(viewPages[1], -viewPages[0].getMeasuredWidth() * (1f - progress));\n"
+        "                setTranslationX(viewPages[0], viewPages[0].getMeasuredWidth() * progress);\n"
+        "            }\n"
+        "            currentProgress = progress;\n"
+        "            onTabAnimationUpdate(true);\n"
+        "            if (tabsView != null) {\n"
+        "                tabsView.listView.invalidate();\n"
+        "                tabsView.listView.invalidateViews();\n"
+        "                tabsView.invalidate();\n"
+        "            }\n"
+        "        });\n"
+        "        manualScrolling.addListener(new AnimatorListenerAdapter() {\n"
+        "            @Override\n"
+        "            public void onAnimationEnd(Animator animation) {\n"
+        "                if (viewPages[1] != null) {\n"
+        "                    swapViews();\n"
+        "                    viewsByType.put(viewTypes[1], viewPages[1]);\n"
+        "                    removeView(viewPages[1]);\n"
+        "                    setTranslationX(viewPages[0], 0);\n"
+        "                    viewPages[1] = null;\n"
+        "                }\n"
+        "                manualScrolling = null;\n"
+        "                onTabAnimationUpdate(true);\n"
+        "                if (tabsView != null) {\n"
+        "                    tabsView.listView.invalidate();\n"
+        "                    tabsView.listView.invalidateViews();\n"
+        "                    tabsView.invalidate();\n"
+        "                }\n"
+        "                onScrollEnd();\n"
+        "                notificationsLocker.unlock();\n"
+        "            }\n"
+        "        });\n"
+        "        return true;\n"
+        "    }\n"
+        "    public void setPosition(int position) {\n"
+        "        if (tabsAnimation != null) {\n"
+        "            tabsAnimation.cancel();\n"
+        "        }\n"
+        "        if (viewPages[1] != null) {\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (ui / "PhotoViewer.java").write_text(
+        "public class PhotoViewer {\n"
+        "    private NotificationCenter.ObserversGroup observersGroup;\n"
+        "    private void onHideView() {\n"
+        "        if (parentActivity instanceof LaunchActivity) {\n"
+        "        }\n"
+        "    }\n"
+        "    public boolean openPhoto() {\n"
+        "        try {\n"
+        "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n"
+        "                final OnBackInvokedDispatcher dispatcher = windowView.findOnBackInvokedDispatcher();\n"
+        "                if (dispatcher != null) {\n"
+        "                    dispatcher.registerOnBackInvokedCallback(\n"
+        "                        OnBackInvokedDispatcher.PRIORITY_DEFAULT,\n"
+        "                        () -> {\n"
+        "                            if (parentActivity instanceof LaunchActivity) {\n"
+        "                                ((LaunchActivity) parentActivity).onBackPressed();\n"
+        "                            } else {\n"
+        "                                if (isVisible()) {\n"
+        "                                    closePhoto(true, false);\n"
+        "                                }\n"
+        "                            }\n"
+        "                        }\n"
+        "                    );\n"
+        "                }\n"
+        "            }\n"
+        "        } catch (Exception e) {}\n"
         "        return true;\n"
         "    }\n"
         "}\n",
@@ -323,18 +582,24 @@ class BacknavPatchesTest(unittest.TestCase):
         self.assertNotIn("setIntroView(frameContainerView, startMessagingButton), false);", intro)
         self.assertEqual(2, intro.count("setIntroView(frameContainerView, startMessagingButton), true);"))
 
-        abl = (repo / TARGET_RELS[1]).read_text(encoding="utf-8")
+        abl = (repo / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ActionBarLayout.java").read_text(encoding="utf-8")
         self.assertEqual(1, abl.count("public void colgramRemoveFragmentDirect("))
         self.assertEqual(1, abl.count("public void colgramPruneStaleAuthBelowTop()"))
         self.assertEqual(4, abl.count("colgramPruneStaleAuthBelowTop();"))
+        self.assertIn("// colgram-cg44-back-stack-bounds", abl)
+        self.assertIn("// colgram-cg44-remove-direct-finishing", abl)
+        self.assertIn("// colgram-cg44-remove-internal-finishing", abl)
 
-        tabs = (repo / TARGET_RELS[2]).read_text(encoding="utf-8")
+        bf = (repo / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/BaseFragment.java").read_text(encoding="utf-8")
+        self.assertIn("// colgram-cg44-basefragment-parentlayout-npe", bf)
+
+        tabs = (repo / "TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java").read_text(encoding="utf-8")
         self.assertEqual(1, tabs.count("public boolean isSwipeBackEnabled(MotionEvent event)"))
         self.assertEqual(1, tabs.count("public boolean canBeginSlide()"))
         self.assertIn("public boolean isSwipeBackEnabled(MotionEvent event) {\n        return false;\n    }", tabs)
         self.assertIn("public boolean canBeginSlide() {\n        return false;\n    }", tabs)
 
-        launch = (repo / TARGET_RELS[3]).read_text(encoding="utf-8")
+        launch = (repo / "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java").read_text(encoding="utf-8")
         for token in (
             "public static boolean colgramIsAuthEntryFragment(",
             "public static boolean colgramIsRootHomeFragment(",
@@ -344,11 +609,30 @@ class BacknavPatchesTest(unittest.TestCase):
             "UserConfig.getActivatedAccountsCount() > 0 ? new MainTabsActivity() : new IntroActivity()",
             "if (colgramIsRootHomeFragment(fragment) && UserConfig.getActivatedAccountsCount() > 0)",
             "((ActionBarLayout) layout).colgramPruneStaleAuthBelowTop();",
+            "// colgram-cg44-launch-unregister-back",
+            "// colgram-cg44-launch-back-invoked-34",
+            "// colgram-cg44-launch-back-invoked-33",
+            "// colgram-cg44-launch-onbackpressed",
+            "// colgram-cg44-launch-clear-fragments",
         ):
             self.assertIn(token, launch)
         self.assertEqual(1, launch.count("public void colgramResetToMainTabsAfterAuth("))
 
-        login = (repo / TARGET_RELS[4]).read_text(encoding="utf-8")
+        dialogs = (repo / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java").read_text(encoding="utf-8")
+        self.assertIn("// colgram-cg44-dialogs-search-null", dialogs)
+        self.assertIn("rightSlidingDialogContainer != null && rightSlidingDialogContainer.hasFragment()", dialogs)
+        self.assertIn("// colgram-cg44-dialogs-folder-back", dialogs)
+        self.assertIn("dialogStoriesCell != null && dialogStoriesCell.isFullExpanded()", dialogs)
+
+        vp = (repo / "TMessagesProj/src/main/java/org/telegram/ui/Components/ViewPagerFixed.java").read_text(encoding="utf-8")
+        self.assertIn("// colgram-cg44-viewpager-manual-cancel", vp)
+        self.assertIn("// colgram-cg44-viewpager-setpos-cancel", vp)
+
+        pv = (repo / "TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java").read_text(encoding="utf-8")
+        self.assertIn("// colgram-cg44-photoviewer-back-unregister", pv)
+        self.assertIn("// colgram-cg44-photoviewer-back-guard", pv)
+
+        login = (repo / "TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java").read_text(encoding="utf-8")
         self.assertEqual(1, login.count("public boolean colgramIsLoginMode()"))
         self.assertIn("!newAccount && activityMode == MODE_LOGIN", login)
         self.assertIn("presentFragment(new IntroActivity(), true);", login)
@@ -356,7 +640,7 @@ class BacknavPatchesTest(unittest.TestCase):
         self.assertIn("launchActivity.colgramPurgeAuthFragmentsFromAllStacks(this);", login)
         self.assertEqual(2, login.count("launchActivity.colgramPurgeAuthFragmentsFromAllStacks(LoginActivity.this);"))
 
-        tsv = (repo / TARGET_RELS[5]).read_text(encoding="utf-8")
+        tsv = (repo / "TMessagesProj/src/main/java/org/telegram/ui/TwoStepVerificationSetupActivity.java").read_text(encoding="utf-8")
         self.assertEqual(2, tsv.count("colgramPruneStaleAuthBelowTop()"))
         self.assertEqual(2, tsv.count("colgramPurgeAuthFragmentsFromAllStacks(this);"))
 

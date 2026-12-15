@@ -135,11 +135,20 @@ public final class ColgramCg36BypassMediaTest {
             check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, false) == 2
                             && ColgramTelegramWsBridge.hotPoolCapFor(4, false, false) == 2,
                     "Wi-Fi Main-DC hot pool must cover DC2 & DC4 with cap 2");
+            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
+            check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 0
+                            && ColgramTelegramWsBridge.hotPoolCapFor(4, true, true) == 0,
+                    "MODE_SMART Cellular Media-DC hot pool cap must be 0");
+            check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, true) == 1
+                            && ColgramTelegramWsBridge.hotPoolCapFor(4, false, true) == 0,
+                    "MODE_SMART Cellular Main-DC hot pool must keep primary DC2=1 and secondary DC4=0");
+            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
             check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 2
                             && ColgramTelegramWsBridge.hotPoolCapFor(4, true, true) == 2,
-                    "Cellular Media-DC hot pool must cover BOTH DC2 & DC4 with cap 2");
+                    "MODE_OFF Cellular Media-DC hot pool must cover BOTH DC2 & DC4 with cap 2");
             check(ColgramTelegramWsBridge.hotPoolCapFor(4, false, true) == 1,
-                    "Cellular Main-DC hot pool must also cover DC4 with cap 1");
+                    "MODE_OFF Cellular Main-DC hot pool must also cover DC4 with cap 1");
+            ColgramTrafficSaver.resetForTest();
 
             ColgramTelegramWsBridge.setCellularNetwork(false);
             long now = System.currentTimeMillis();
@@ -342,14 +351,18 @@ public final class ColgramCg36BypassMediaTest {
                             ColgramTrafficSaver.MEDIA_VIDEO, 25L * 1024L * 1024L, false),
                     "Visible user-requested video must NEVER be blocked");
 
-            // 2. MODE_SMART foreground chat media (photos, videos <=10MB, voice, кружки, stickers, News thumbs)
-            //    MUST NOT be blocked on Wi-Fi OR cellular!
+            // 2. MODE_SMART foreground chat media (photos, compact <=1.5MB cellular channel clips,
+            //    PM/small-chat videos <=20MB, Wi-Fi channel videos <=12MB, voice, кружки, stickers, News thumbs)
+            //    MUST NOT be blocked!
             check(!ColgramTrafficSaver.shouldBlockAutoDownload(
                             ColgramTrafficSaver.MEDIA_PHOTO, 3L * 1024L * 1024L, false, true, false, false, false),
                     "MODE_SMART foreground channel photo on cellular must NOT be blocked");
             check(!ColgramTrafficSaver.shouldBlockAutoDownload(
-                            ColgramTrafficSaver.MEDIA_VIDEO, 6L * 1024L * 1024L, false, true, false, false, false),
-                    "MODE_SMART foreground 6MB channel video on cellular must NOT be blocked");
+                            ColgramTrafficSaver.MEDIA_VIDEO, 1024L * 1024L, false, true, false, false, false),
+                    "MODE_SMART foreground 1MB channel video on cellular must NOT be blocked");
+            check(!ColgramTrafficSaver.shouldBlockAutoDownload(
+                            ColgramTrafficSaver.MEDIA_VIDEO, 6L * 1024L * 1024L, false, true, true, false, true),
+                    "MODE_SMART foreground 6MB PM/small-chat video with Anti-Delete must NOT be blocked");
             check(!ColgramTrafficSaver.shouldBlockAutoDownload(
                             ColgramTrafficSaver.MEDIA_VIDEO, 9L * 1024L * 1024L, true, true, false, false, false),
                     "MODE_SMART foreground 9MB channel video on Wi-Fi must NOT be blocked");
@@ -366,18 +379,23 @@ public final class ColgramCg36BypassMediaTest {
                             ColgramTrafficSaver.MEDIA_NEWS_THUMB, 512L * 1024L, false, true, false, false, false),
                     "News thumbnails must NEVER be blocked");
 
-            // 3. Giant background/channel video auto-preloads (>10MB mobile) & stories ARE still deferred
+            // 3. Channel video auto-preloads (>1.5MB mobile) & stories ARE deferred
+            check(ColgramTrafficSaver.shouldBlockAutoDownload(
+                            ColgramTrafficSaver.MEDIA_VIDEO, 6L * 1024L * 1024L, false, true, false, false, false),
+                    "Non-PM 6MB channel video auto-download on cellular must be deferred in MODE_SMART");
             check(ColgramTrafficSaver.shouldBlockAutoDownload(
                             ColgramTrafficSaver.MEDIA_VIDEO, 15L * 1024L * 1024L, false, true, false, false, false),
                     "Giant 15MB channel video auto-preload on cellular must still be deferred");
             check(ColgramTrafficSaver.shouldBlockStoryPreload(true, 5L * 1024L * 1024L, false),
                     "Unviewed story video preload must still be deferred");
 
-            // 4. MODE_SMART must NOT throttle real chat downloads (only video preloads!)
+            // 4. MODE_SMART keeps foreground user-tapped cellular media fast while curbing cellular low-priority pulls
             check(!ColgramTrafficSaver.shouldSuppressSpeedBoost(false, false, false),
-                    "MODE_SMART must NOT suppress speed boost for foreground cellular chat media");
-            check(!ColgramTrafficSaver.shouldSuppressSpeedBoost(false, false, true),
-                    "MODE_SMART must NOT suppress speed boost for non-preload chat media");
+                    "MODE_SMART must NOT suppress speed boost for foreground user-tapped cellular media");
+            check(ColgramTrafficSaver.shouldSuppressSpeedBoost(false, false, true),
+                    "MODE_SMART must suppress speed boost for cellular low-priority background pulls");
+            check(!ColgramTrafficSaver.shouldSuppressSpeedBoost(false, true, true),
+                    "MODE_SMART must NOT suppress speed boost on Wi-Fi");
             check(ColgramTrafficSaver.shouldSuppressSpeedBoost(true, true, true),
                     "Background video prefix preload still suppresses boost");
 

@@ -247,13 +247,22 @@ public class ColgramSettingsActivity extends BaseFragment {
     }
 
     private static final long NETWORK_STATE_POLL_INTERVAL_MS = 3000L;
+    private static final long NETWORK_STATE_POLL_THROTTLED_MS = 8000L;
 
     private final Runnable refreshVisibleNetworkState = new Runnable() {
         @Override
         public void run() {
             if (!screenVisible) return;
             Context pollCtx = getParentActivity();
-            boolean powerSave = pollCtx != null && org.colgram.core.ColgramPowerGuard.isPowerSaveMode(pollCtx);
+            boolean paused = org.telegram.messenger.ApplicationLoader.mainInterfacePaused;
+            boolean throttled = pollCtx != null && (org.colgram.core.ColgramPowerGuard.shouldThrottle(pollCtx)
+                    || org.colgram.core.ColgramPowerGuard.isThermalThrottled(pollCtx)
+                    || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(pollCtx)
+                    || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(pollCtx));
+            if (paused) {
+                uiHandler.postDelayed(this, NETWORK_STATE_POLL_THROTTLED_MS);
+                return;
+            }
             String state = buildVisibleNetworkState();
             if (!state.equals(lastVisibleNetworkState)) {
                 lastVisibleNetworkState = state;
@@ -278,9 +287,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                     }
                 }
             }
-            if (!powerSave || category == CATEGORY_NETWORK || warpOperationsGate.isPending()
+            if (!throttled || category == CATEGORY_NETWORK || warpOperationsGate.isPending()
                     || org.colgram.core.ColgramWarpTunnel.isReconnecting()) {
-                uiHandler.postDelayed(this, powerSave ? 5000L : NETWORK_STATE_POLL_INTERVAL_MS);
+                uiHandler.postDelayed(this, throttled ? NETWORK_STATE_POLL_THROTTLED_MS : NETWORK_STATE_POLL_INTERVAL_MS);
             }
         }
     };
@@ -591,7 +600,6 @@ public class ColgramSettingsActivity extends BaseFragment {
             downloadSpeedBoostRow = rowCount++;
             trafficSaverModeRow = rowCount++;
             trafficSaverAntiDeleteRow = rowCount++;
-            dataSaverModeRow = rowCount++;
             autoProxyRow = rowCount++;
             ownProxyRow = rowCount++;
             networkAdvancedToggleRow = rowCount++;
@@ -963,6 +971,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 boolean next = !org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ctx);
                 org.colgram.core.ColgramTrafficSaver.setPreserveAntiDeleteMedia(ctx, next);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+                if (listAdapter != null) {
+                    if (trafficSaverModeRow >= 0) listAdapter.notifyItemChanged(trafficSaverModeRow);
+                    if (dataSaverModeRow >= 0) listAdapter.notifyItemChanged(dataSaverModeRow);
+                }
                 ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
                         next ? "Медиа для антиудаления защищены и кэшируются даже при экономии трафика"
                                 : "Сохранение медиа для антиудаления при экономии трафика выключено",
@@ -1082,15 +1094,18 @@ public class ColgramSettingsActivity extends BaseFragment {
                 return;
             } else if (position == dataSaverModeRow) {
                 boolean val = !ColgramShieldConfig.isDataSaverModeEnabled();
-                ColgramShieldConfig.setDataSaverModeEnabled(val);
-                org.colgram.core.ColgramTrafficSaver.setEnabled(getContext(), val);
+                int nextMode = val ? org.colgram.core.ColgramTrafficSaver.MODE_ULTRA : org.colgram.core.ColgramTrafficSaver.MODE_OFF;
+                org.colgram.core.ColgramTrafficSaver.setMode(getContext(), nextMode);
+                org.colgram.core.ColgramOptimizer.setEcoMode(getContext(), nextMode);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
-                if (listAdapter != null && trafficSaverModeRow >= 0) {
-                    listAdapter.notifyItemChanged(trafficSaverModeRow);
+                if (listAdapter != null) {
+                    if (trafficSaverModeRow >= 0) listAdapter.notifyItemChanged(trafficSaverModeRow);
+                    if (trafficSaverAntiDeleteRow >= 0) listAdapter.notifyItemChanged(trafficSaverAntiDeleteRow);
+                    if (dataSaverModeRow >= 0) listAdapter.notifyItemChanged(dataSaverModeRow);
                 }
                 ColgramUiKit.showNotice(this, R.drawable.settings_data,
-                        val ? "Экономия трафика ВКЛ: фоновая предзагрузка историй и видео ограничена"
-                                : "Экономия трафика ВЫКЛ",
+                        val ? "Экономия батареи и трафика ВКЛ: фоновая предзагрузка и лишние анимации ограничены"
+                                : "Экономия батареи и трафика ВЫКЛ",
                         false);
                 return;
             } else if (position == malwareShieldRow) {
@@ -2950,16 +2965,16 @@ public class ColgramSettingsActivity extends BaseFragment {
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
         int cur = org.colgram.core.ColgramTrafficSaver.getMode(act);
         java.util.List<ColgramUiKit.ChoiceItem> items = new java.util.ArrayList<>(4);
-        items.add(new ColgramUiKit.ChoiceItem("Выключено", "Стандартный расход трафика Telegram", R.drawable.msg_speed, 0, cur == org.colgram.core.ColgramTrafficSaver.MODE_OFF, false, null));
-        items.add(new ColgramUiKit.ChoiceItem("Умная экономия (Рекомендуется)", "Блокирует фоновые истории, авто-видео, тяжёлые GIF; видимые фото и Новости мгновенно", R.drawable.outline_shield_check, 0, cur == org.colgram.core.ColgramTrafficSaver.MODE_SMART, false, null));
-        items.add(new ColgramUiKit.ChoiceItem("Ультра-экономия", "Максимальное сжатие трафика на мобильной сети (минимум фоновых загрузок)", R.drawable.settings_data, 0, cur == org.colgram.core.ColgramTrafficSaver.MODE_ULTRA, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("Выключено", "Стандартный расход батареи и трафика Telegram", R.drawable.msg_speed, 0, cur == org.colgram.core.ColgramTrafficSaver.MODE_OFF, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("Умная экономия (Рекомендуется)", "Бережёт батарею, снижает нагрев и режет фоновые истории/видео; видимые фото и Новости мгновенно", R.drawable.outline_shield_check, 0, cur == org.colgram.core.ColgramTrafficSaver.MODE_SMART, false, null));
+        items.add(new ColgramUiKit.ChoiceItem("Ультра-экономия", "Максимальная экономия батареи, нагрева и трафика на мобильной сети", R.drawable.settings_data, 0, cur == org.colgram.core.ColgramTrafficSaver.MODE_ULTRA, false, null));
         items.add(new ColgramUiKit.ChoiceItem("Сбросить счётчик экономии", org.colgram.core.ColgramTrafficSaver.formatSavedSummary(act), R.drawable.msg_reset, 0, false, false, null));
         ColgramUiKit.showChoiceSheet(
                 act,
                 resourceProvider,
                 R.drawable.settings_data,
-                "Режим экономии трафика",
-                "Режет лишние фоновые загрузки. При включённом пункте «Сохранять медиа для антиудаления» фото/кружки/голосовые в ЛС продолжают сохраняться.",
+                "Умная экономия батареи и трафика",
+                "Единый режим бережёт заряд, охлаждает телефон и режет лишние фоновые загрузки. При включённом пункте «Сохранять медиа для антиудаления» фото/кружки/голосовые в ЛС сохраняются.",
                 items,
                 idx -> {
                     if (idx == 3) {
@@ -2967,10 +2982,13 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramUiKit.showNotice(this, R.drawable.msg_reset, "Счётчик сэкономленного трафика сброшен", false);
                     } else if (idx >= 0 && idx <= 2) {
                         org.colgram.core.ColgramTrafficSaver.setMode(act, idx);
-                        ColgramShieldConfig.setDataSaverModeEnabled(idx != org.colgram.core.ColgramTrafficSaver.MODE_OFF);
+                        org.colgram.core.ColgramOptimizer.setEcoMode(act, idx);
                     }
                     if (listAdapter != null) {
+                        if (heroBannerRow >= 0) listAdapter.notifyItemChanged(heroBannerRow);
+                        if (liveTelemetryRow >= 0) listAdapter.notifyItemChanged(liveTelemetryRow);
                         if (trafficSaverModeRow >= 0) listAdapter.notifyItemChanged(trafficSaverModeRow);
+                        if (trafficSaverAntiDeleteRow >= 0) listAdapter.notifyItemChanged(trafficSaverAntiDeleteRow);
                         if (dataSaverModeRow >= 0) listAdapter.notifyItemChanged(dataSaverModeRow);
                     }
                 }
@@ -3966,7 +3984,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 "Отключить все лишние эффекты и свечение в 1 тап",
                                 R.drawable.settings_power, ColgramMenuChrome.COLOR_EMERALD, true);
                     } else if (position == trafficSaverModeRow) {
-                        ColgramMenuChrome.applyDetailIcon(detailCell, "Умная экономия трафика",
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Умная экономия батареи и трафика",
                                 org.colgram.core.ColgramTrafficSaver.getModeLabel(mContext)
                                         + " · " + org.colgram.core.ColgramTrafficSaver.formatSavedSummary(mContext),
                                 R.drawable.settings_data, ColgramMenuChrome.COLOR_TEAL, true, true);

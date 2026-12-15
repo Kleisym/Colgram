@@ -234,6 +234,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
 
     public void processEphemeralMessages(ArrayList<TL_ephemeral.EphemeralMessage> messages, Runnable callback) {""",
         "MessagesStorage.java pre-filter incoming spam pings before putMessagesInternal",
+        superseded_marker="// colgram-cg44-skip-outgoing-spam-plugins",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -752,6 +753,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 path = FileLoader.getAttachFileName(photoSize);
             }""",
         "DownloadController.java processDownloadObjects shield + full photo size",
+        superseded_marker="// colgram-cg44-downloadcontroller-trafficsaver",
     )
 
     _patch_eol_variants(
@@ -993,6 +995,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
 
         if (operation != null) {""",
         "FileLoader.java explicit auto-download guard before startDownloadFile and UI map",
+        superseded_marker="// colgram-cg44-fl-int-traffic",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1073,7 +1076,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         fileLoaderQueue.postRunnable(runnable);
     }""",
         "FileLoader.java forward isAutoDownload in private loadFile",
-        superseded_marker="org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransfer(",
+        superseded_marker="org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransfer",
     )
     _patch_eol_variants(
         eol_patch_fn,

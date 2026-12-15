@@ -47,8 +47,9 @@ public final class ColgramTrafficSaver {
     public static final int MEDIA_STICKER = 11;
 
     public static final long SMART_MAX_GIF_BYTES = 512L * 1024L;
+    public static final long SMART_MAX_GIF_MOBILE_BYTES = 256L * 1024L;
     public static final long SMART_MAX_CHANNEL_VIDEO_WIFI_BYTES = 12L * 1024L * 1024L;
-    public static final long SMART_MAX_CHANNEL_VIDEO_MOBILE_BYTES = 10L * 1024L * 1024L;
+    public static final long SMART_MAX_CHANNEL_VIDEO_MOBILE_BYTES = 1_536_000L;
     public static final long ULTRA_MAX_PHOTO_MOBILE_BYTES = 512L * 1024L;
     public static final long SMART_MAX_DOC_MOBILE_BYTES = 2L * 1024L * 1024L;
     public static final long ULTRA_MAX_DOC_MOBILE_BYTES = 256L * 1024L;
@@ -167,7 +168,33 @@ public final class ColgramTrafficSaver {
         return getMode();
     }
 
+    public static boolean isSmartOrUltraSaverActive() {
+        return getMode() != MODE_OFF;
+    }
+
+    public static boolean isSmartOrUltraSaverActive(Context ctx) {
+        init(ctx);
+        return isSmartOrUltraSaverActive();
+    }
+
+    public static boolean isStrictDataSaverActive() {
+        return getMode() == MODE_ULTRA || ColgramShieldConfig.isDataSaverModeEnabled();
+    }
+
+    public static boolean isStrictDataSaverActive(Context ctx) {
+        init(ctx);
+        return isStrictDataSaverActive();
+    }
+
     public static void setMode(Context ctx, int newMode) {
+        setModeInternal(ctx, newMode, true);
+    }
+
+    static void syncModeFromOptimizer(Context ctx, int newMode) {
+        setModeInternal(ctx, newMode, false);
+    }
+
+    private static void setModeInternal(Context ctx, int newMode, boolean syncOptimizer) {
         init(ctx);
         int clamped = clampMode(newMode);
         mode = clamped;
@@ -179,6 +206,11 @@ public final class ColgramTrafficSaver {
             if (ctx != null) ColgramShieldConfig.init(ctx);
             ColgramShieldConfig.setDataSaverModeEnabled(clamped == MODE_ULTRA);
         } catch (Throwable ignored) {}
+        if (syncOptimizer) {
+            try {
+                ColgramOptimizer.syncEcoModeFromTrafficSaver(ctx, clamped);
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static String getModeLabel(Context ctx) {
@@ -364,9 +396,9 @@ public final class ColgramTrafficSaver {
                 recordBlockedBytes(CAT_VIDEO, estimateBytes(MEDIA_VIDEO, sizeBytes));
                 return true;
             }
-            // CG36: In MODE_SMART foreground, allow normal chat & channel videos immediately
-            // (<= 10 MB mobile / <= 12 MB Wi-Fi; <= 20 MB PM/small chat) and ONLY defer giant
-            // unviewed channel video auto-preloads (> threshold) or unknown-size background pulls.
+            // In MODE_SMART foreground, allow PM/small-chat videos (<= 20 MB), Wi-Fi channel videos
+            // (<= 12 MB), and compact cellular channel clips (<= 1.5 MB); defer larger unviewed
+            // channel videos on cellular to tap-to-play without touching Anti-Delete or visible chat media.
             long smartVideoCap = isPmOrSmallChat
                     ? ANTI_DELETE_MAX_VIDEO_BYTES
                     : (isWifi ? SMART_MAX_CHANNEL_VIDEO_WIFI_BYTES : SMART_MAX_CHANNEL_VIDEO_MOBILE_BYTES);
@@ -377,7 +409,9 @@ public final class ColgramTrafficSaver {
             }
         }
         if (mediaType == MEDIA_GIF && (m == MODE_ULTRA || blockLargeGifs)) {
-            long gifCap = (m == MODE_ULTRA) ? (128L * 1024L) : (1024L * 1024L);
+            long gifCap = (m == MODE_ULTRA)
+                    ? (128L * 1024L)
+                    : (isWifi ? SMART_MAX_GIF_BYTES : SMART_MAX_GIF_MOBILE_BYTES);
             if (sizeBytes > gifCap || (!isForeground && sizeBytes <= 0L)) {
                 recordBlockedBytes(CAT_GIF, estimateBytes(MEDIA_GIF, sizeBytes));
                 return true;
@@ -459,10 +493,8 @@ public final class ColgramTrafficSaver {
         int m = getMode();
         if (m == MODE_OFF) return false;
         if (isPreloadVideo) return true;
-        // CG36: NEVER throttle visible/user-requested chat photos & videos in MODE_SMART!
-        // Only suppress multi-stream boost on cellular low-priority background pulls in MODE_ULTRA.
-        if (m == MODE_ULTRA) return !isWifi && isLowPriority;
-        return false;
+        // Keep foreground user-tapped media fast while curbing cellular low-priority background pulls.
+        return !isWifi && isLowPriority;
     }
 
     public static void markTransferCompleted(String fileKey, long nowMs) {

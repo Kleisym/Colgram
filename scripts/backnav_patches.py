@@ -133,8 +133,12 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
             "                }\n"
             "            }\n"
             "        }\n"
-            "        fragment.onPause();\n"
-            "        fragment.onFragmentDestroy();\n"
+            "        // colgram-cg44-remove-direct-finishing\n"
+            "        if (!fragment.isFinished) {\n"
+            "            fragment.setFinishing(true);\n"
+            "            fragment.onPause();\n"
+            "            fragment.onFragmentDestroy();\n"
+            "        }\n"
             "        fragment.setParentLayout(null);\n"
             "        fragmentsStack.remove(fragment);\n"
             '        onFragmentStackChanged("colgramRemoveFragmentDirect");\n'
@@ -309,6 +313,91 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
             "            colgramPruneStaleAuthBelowTop();\n"
             "        }"
         ),
+    )
+
+    # 6. CG44: Upgrade legacy colgramRemoveFragmentDirect on already-patched trees
+    _eol_replace(
+        abl_path,
+        (
+            "        fragment.onPause();\n"
+            "        fragment.onFragmentDestroy();\n"
+            "        fragment.setParentLayout(null);\n"
+            "        fragmentsStack.remove(fragment);\n"
+            '        onFragmentStackChanged("colgramRemoveFragmentDirect");'
+        ),
+        (
+            "        // colgram-cg44-remove-direct-finishing\n"
+            "        if (!fragment.isFinished) {\n"
+            "            fragment.setFinishing(true);\n"
+            "            fragment.onPause();\n"
+            "            fragment.onFragmentDestroy();\n"
+            "        }\n"
+            "        fragment.setParentLayout(null);\n"
+            "        fragmentsStack.remove(fragment);\n"
+            '        onFragmentStackChanged("colgramRemoveFragmentDirect");'
+        ),
+        "ActionBarLayout.java colgramRemoveFragmentDirect finishing guard",
+        eol_patch_fn,
+        marker="// colgram-cg44-remove-direct-finishing",
+    )
+
+    # 7. CG44: Guard fragmentsStack.size() >= 2 in animateBackEndAnimation
+    _eol_replace(
+        abl_path,
+        (
+            "        Animator customTransition = currentFragment.getCustomSlideTransition(false, backAnimation, distToMove);\n"
+            "        if (customTransition != null) {\n"
+            "            animatorSet.playTogether(customTransition);\n"
+            "        }\n"
+            "\n"
+            "        BaseFragment lastFragment = fragmentsStack.get(fragmentsStack.size() - 2);"
+        ),
+        (
+            "        Animator customTransition = currentFragment.getCustomSlideTransition(false, backAnimation, distToMove);\n"
+            "        if (customTransition != null) {\n"
+            "            animatorSet.playTogether(customTransition);\n"
+            "        }\n"
+            "\n"
+            "        // colgram-cg44-back-stack-bounds\n"
+            "        BaseFragment lastFragment = fragmentsStack.size() >= 2 ? fragmentsStack.get(fragmentsStack.size() - 2) : null;"
+        ),
+        "ActionBarLayout.java animateBackEndAnimation stack bounds guard",
+        eol_patch_fn,
+        marker="// colgram-cg44-back-stack-bounds",
+    )
+
+    # 8. CG44: Set finishing before onFragmentDestroy in removeFragmentFromStackInternal
+    _eol_replace(
+        abl_path,
+        (
+            "            if (fragmentsStack.get(fragmentsStack.size() - 1) == fragment && fragmentsStack.size() > 1) {\n"
+            "                fragment.finishFragment(false);\n"
+            "            } else {\n"
+            "                fragment.onPause();\n"
+            "                fragment.onFragmentDestroy();\n"
+            "                fragment.setParentLayout(null);\n"
+            "                fragmentsStack.remove(fragment);\n"
+            '                onFragmentStackChanged("removeFragmentFromStackInternal " + allowFinishFragment);\n'
+            "            }"
+        ),
+        (
+            "            if (fragmentsStack.get(fragmentsStack.size() - 1) == fragment && fragmentsStack.size() > 1) {\n"
+            "                fragment.finishFragment(false);\n"
+            "            } else {\n"
+            "                // colgram-cg44-remove-internal-finishing\n"
+            "                if (!fragment.isFinished) {\n"
+            "                    fragment.setFinishing(true);\n"
+            "                    fragment.onPause();\n"
+            "                    fragment.onFragmentDestroy();\n"
+            "                }\n"
+            "                fragment.setParentLayout(null);\n"
+            "                fragmentsStack.remove(fragment);\n"
+            '                onFragmentStackChanged("removeFragmentFromStackInternal " + allowFinishFragment);\n'
+            "            }"
+        ),
+        "ActionBarLayout.java removeFragmentFromStackInternal finishing guard",
+        eol_patch_fn,
+        marker="// colgram-cg44-remove-internal-finishing",
     )
 
 
@@ -594,6 +683,220 @@ def _patch_launch_activity(repo_path: str, eol_patch_fn) -> None:
         "LaunchActivity.java needCloseLastFragment prune stale auth guard",
         eol_patch_fn,
         marker="((ActionBarLayout) layout).colgramPruneStaleAuthBelowTop();",
+    )
+
+    # 6. CG44: Fix API 33 OnBackInvokedCallback unregister typo in onDestroy
+    _eol_replace(
+        launch_path,
+        (
+            "        if (Build.VERSION.SDK_INT >= 34) {\n"
+            "            if (onBackAnimationCallback instanceof OnBackAnimationCallback) {\n"
+            "                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((OnBackAnimationCallback) onBackAnimationCallback);\n"
+            "            }\n"
+            "        } else if (Build.VERSION.SDK_INT >= 33) {\n"
+            "            if (onBackAnimationCallback instanceof OnBackInvokedCallback) {\n"
+            "                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((OnBackInvokedCallback) onBackInvokedCallback);\n"
+            "            }\n"
+            "        }"
+        ),
+        (
+            "        // colgram-cg44-launch-unregister-back\n"
+            "        if (Build.VERSION.SDK_INT >= 34) {\n"
+            "            if (onBackAnimationCallback instanceof OnBackAnimationCallback) {\n"
+            "                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((OnBackAnimationCallback) onBackAnimationCallback);\n"
+            "                onBackAnimationCallback = null;\n"
+            "            }\n"
+            "        } else if (Build.VERSION.SDK_INT >= 33) {\n"
+            "            if (onBackInvokedCallback instanceof OnBackInvokedCallback) {\n"
+            "                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((OnBackInvokedCallback) onBackInvokedCallback);\n"
+            "                onBackInvokedCallback = null;\n"
+            "            }\n"
+            "        }"
+        ),
+        "LaunchActivity.java fix API 33 onBackInvokedCallback unregister typo",
+        eol_patch_fn,
+        marker="// colgram-cg44-launch-unregister-back",
+    )
+
+    # 7. CG44: Guard onBackInvoked (API 34+) when LaunchActivity is finishing/destroyed
+    _eol_replace(
+        launch_path,
+        (
+            "                    @Override\n"
+            "                    public void onBackInvoked() {\n"
+            "                        invoked = true;\n"
+            "                        if (locked) {\n"
+            "                            locker.unlock();\n"
+            "                            locked = false;\n"
+            "                        }"
+        ),
+        (
+            "                    @Override\n"
+            "                    public void onBackInvoked() {\n"
+            "                        // colgram-cg44-launch-back-invoked-34\n"
+            "                        if (isFinishing() || isDestroyed() || finished) {\n"
+            "                            if (locked) {\n"
+            "                                locker.unlock();\n"
+            "                                locked = false;\n"
+            "                            }\n"
+            "                            return;\n"
+            "                        }\n"
+            "                        invoked = true;\n"
+            "                        if (locked) {\n"
+            "                            locker.unlock();\n"
+            "                            locked = false;\n"
+            "                        }"
+        ),
+        "LaunchActivity.java API 34+ onBackInvoked lifecycle guard",
+        eol_patch_fn,
+        marker="// colgram-cg44-launch-back-invoked-34",
+    )
+
+    # 8. CG44: Guard onBackInvoked (API 33) when LaunchActivity is finishing/destroyed
+    _eol_replace(
+        launch_path,
+        (
+            "                onBackInvokedCallback = new OnBackInvokedCallback() {\n"
+            "                    @Override\n"
+            "                    public void onBackInvoked() {\n"
+            "                        if (AndroidUtilities.isTablet()) {"
+        ),
+        (
+            "                onBackInvokedCallback = new OnBackInvokedCallback() {\n"
+            "                    @Override\n"
+            "                    public void onBackInvoked() {\n"
+            "                        // colgram-cg44-launch-back-invoked-33\n"
+            "                        if (isFinishing() || isDestroyed() || finished) {\n"
+            "                            return;\n"
+            "                        }\n"
+            "                        if (AndroidUtilities.isTablet()) {"
+        ),
+        "LaunchActivity.java API 33 onBackInvoked lifecycle guard",
+        eol_patch_fn,
+        marker="// colgram-cg44-launch-back-invoked-33",
+    )
+
+    # 9. CG44: Guard onBackPressed() & onBackPressed(boolean) + null-guard actionBarLayout
+    _eol_replace(
+        launch_path,
+        (
+            "    @Override\n"
+            "    public void onBackPressed() {\n"
+            "        if (!onBackPressed(true)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        if (AndroidUtilities.isTablet()) {\n"
+            "            if (layersActionBarLayout != null && layersActionBarLayout.getView().getVisibility() == View.VISIBLE) {\n"
+            "                layersActionBarLayout.onBackPressed();\n"
+            "            } else {\n"
+            "                if (rightActionBarLayout != null && rightActionBarLayout.getView().getVisibility() == View.VISIBLE && !rightActionBarLayout.getFragmentStack().isEmpty()) {\n"
+            "                    BaseFragment lastFragment = rightActionBarLayout.getFragmentStack().get(rightActionBarLayout.getFragmentStack().size() - 1);\n"
+            "                    if (lastFragment.onBackPressed(true)) {\n"
+            "                        lastFragment.finishFragment();\n"
+            "                    }\n"
+            "                } else {\n"
+            "                    actionBarLayout.onBackPressed();\n"
+            "                }\n"
+            "            }\n"
+            "        } else {\n"
+            "            actionBarLayout.onBackPressed();\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    public boolean onBackPressed(boolean invoked) {\n"
+            "        if (FloatingDebugController.onBackPressed(invoked)) {"
+        ),
+        (
+            "    @Override\n"
+            "    public void onBackPressed() {\n"
+            "        // colgram-cg44-launch-onbackpressed\n"
+            "        if (isFinishing() || isDestroyed() || finished) {\n"
+            "            return;\n"
+            "        }\n"
+            "        if (!onBackPressed(true)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        if (AndroidUtilities.isTablet()) {\n"
+            "            if (layersActionBarLayout != null && layersActionBarLayout.getView() != null && layersActionBarLayout.getView().getVisibility() == View.VISIBLE) {\n"
+            "                layersActionBarLayout.onBackPressed();\n"
+            "            } else {\n"
+            "                if (rightActionBarLayout != null && rightActionBarLayout.getView() != null && rightActionBarLayout.getView().getVisibility() == View.VISIBLE && !rightActionBarLayout.getFragmentStack().isEmpty()) {\n"
+            "                    BaseFragment lastFragment = rightActionBarLayout.getFragmentStack().get(rightActionBarLayout.getFragmentStack().size() - 1);\n"
+            "                    if (lastFragment != null && lastFragment.onBackPressed(true)) {\n"
+            "                        lastFragment.finishFragment();\n"
+            "                    }\n"
+            "                } else if (actionBarLayout != null) {\n"
+            "                    actionBarLayout.onBackPressed();\n"
+            "                }\n"
+            "            }\n"
+            "        } else if (actionBarLayout != null) {\n"
+            "            actionBarLayout.onBackPressed();\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    public boolean onBackPressed(boolean invoked) {\n"
+            "        if (isFinishing() || isDestroyed() || finished) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        if (FloatingDebugController.onBackPressed(invoked)) {"
+        ),
+        "LaunchActivity.java onBackPressed lifecycle and actionBarLayout null guards",
+        eol_patch_fn,
+        marker="// colgram-cg44-launch-onbackpressed",
+    )
+
+    # 10. CG44: Set finishing before onFragmentDestroy in clearFragments()
+    _eol_replace(
+        launch_path,
+        (
+            "    public void clearFragments() {\n"
+            "        for (BaseFragment fragment : mainFragmentsStack) {\n"
+            "            fragment.onFragmentDestroy();\n"
+            "        }\n"
+            "        mainFragmentsStack.clear();\n"
+            "        if (AndroidUtilities.isTablet()) {\n"
+            "            for (BaseFragment fragment : layerFragmentsStack) {\n"
+            "                fragment.onFragmentDestroy();\n"
+            "            }\n"
+            "            layerFragmentsStack.clear();\n"
+            "            for (BaseFragment fragment : rightFragmentsStack) {\n"
+            "                fragment.onFragmentDestroy();\n"
+            "            }\n"
+            "            rightFragmentsStack.clear();\n"
+            "        }\n"
+            "    }"
+        ),
+        (
+            "    public void clearFragments() {\n"
+            "        // colgram-cg44-launch-clear-fragments\n"
+            "        for (BaseFragment fragment : mainFragmentsStack) {\n"
+            "            if (fragment != null && !fragment.isFinished) {\n"
+            "                fragment.setFinishing(true);\n"
+            "                fragment.onFragmentDestroy();\n"
+            "            }\n"
+            "        }\n"
+            "        mainFragmentsStack.clear();\n"
+            "        if (AndroidUtilities.isTablet()) {\n"
+            "            for (BaseFragment fragment : layerFragmentsStack) {\n"
+            "                if (fragment != null && !fragment.isFinished) {\n"
+            "                    fragment.setFinishing(true);\n"
+            "                    fragment.onFragmentDestroy();\n"
+            "                }\n"
+            "            }\n"
+            "            layerFragmentsStack.clear();\n"
+            "            for (BaseFragment fragment : rightFragmentsStack) {\n"
+            "                if (fragment != null && !fragment.isFinished) {\n"
+            "                    fragment.setFinishing(true);\n"
+            "                    fragment.onFragmentDestroy();\n"
+            "                }\n"
+            "            }\n"
+            "            rightFragmentsStack.clear();\n"
+            "        }\n"
+            "    }"
+        ),
+        "LaunchActivity.java clearFragments finishing guard",
+        eol_patch_fn,
+        marker="// colgram-cg44-launch-clear-fragments",
     )
 
 
@@ -965,11 +1268,390 @@ def _patch_two_step_setup_activity(repo_path: str, eol_patch_fn) -> None:
     )
 
 
+def _patch_base_fragment(repo_path: str, eol_patch_fn) -> None:
+    bf_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar", "BaseFragment.java"
+    )
+    _eol_replace(
+        bf_path,
+        (
+            "        if (hasForceLightStatusBar() && !AndroidUtilities.isTablet() && getParentLayout().getLastFragment() == this && getParentActivity() != null && !finishing) {\n"
+            "            AndroidUtilities.setLightStatusBar(getParentActivity(), Theme.getColor(Theme.key_actionBarDefault) == Color.WHITE);\n"
+            "        }"
+        ),
+        (
+            "        // colgram-cg44-basefragment-parentlayout-npe\n"
+            "        final INavigationLayout parentLayoutRef = getParentLayout();\n"
+            "        if (hasForceLightStatusBar() && !AndroidUtilities.isTablet() && parentLayoutRef != null && parentLayoutRef.getLastFragment() == this && getParentActivity() != null && !finishing) {\n"
+            "            AndroidUtilities.setLightStatusBar(getParentActivity(), Theme.getColor(Theme.key_actionBarDefault) == Color.WHITE);\n"
+            "        }"
+        ),
+        "BaseFragment.java onFragmentDestroy null-guard getParentLayout()",
+        eol_patch_fn,
+        marker="// colgram-cg44-basefragment-parentlayout-npe",
+    )
+
+
+def _patch_dialogs_activity(repo_path: str, eol_patch_fn) -> None:
+    dialogs_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "DialogsActivity.java"
+    )
+    _eol_replace(
+        dialogs_path,
+        (
+            "            @Override\n"
+            "            public void closeSearchField(boolean closeKeyboard) {\n"
+            "                fragmentSearchField.editText.getText().clear();\n"
+            "                if (closeKeyboard && fragmentSearchField.editText.isFocused()) {\n"
+            "                    AndroidUtilities.hideKeyboard(fragmentSearchField.editText);\n"
+            "                }\n"
+            "                fragmentSearchField.editText.clearFocus();\n"
+            "                fragmentSearchFieldWatcher.toggleSearch(false);\n"
+            "            }"
+        ),
+        (
+            "            @Override\n"
+            "            public void closeSearchField(boolean closeKeyboard) {\n"
+            "                // colgram-cg44-dialogs-search-null\n"
+            "                if (fragmentSearchField != null && fragmentSearchField.editText != null) {\n"
+            "                    fragmentSearchField.editText.getText().clear();\n"
+            "                    if (closeKeyboard && fragmentSearchField.editText.isFocused()) {\n"
+            "                        AndroidUtilities.hideKeyboard(fragmentSearchField.editText);\n"
+            "                    }\n"
+            "                    fragmentSearchField.editText.clearFocus();\n"
+            "                }\n"
+            "                if (fragmentSearchFieldWatcher != null) {\n"
+            "                    fragmentSearchFieldWatcher.toggleSearch(false);\n"
+            "                }\n"
+            "            }"
+        ),
+        "DialogsActivity.java closeSearchField null guards",
+        eol_patch_fn,
+        marker="// colgram-cg44-dialogs-search-null",
+    )
+
+    _eol_replace(
+        dialogs_path,
+        (
+            "        if (hasShownSheet()) {\n"
+            "            if (invoked) closeSheet();\n"
+            "            return false;\n"
+            "        } else if (rightSlidingDialogContainer.hasFragment() && rightSlidingDialogContainer.getFragment().onBackPressed(invoked)) {"
+        ),
+        (
+            "        if (hasShownSheet()) {\n"
+            "            if (invoked) closeSheet();\n"
+            "            return false;\n"
+            "        } else if (rightSlidingDialogContainer != null && rightSlidingDialogContainer.hasFragment() && rightSlidingDialogContainer.getFragment().onBackPressed(invoked)) {"
+        ),
+        "DialogsActivity.java onBackPressed rightSlidingDialogContainer null guard",
+        eol_patch_fn,
+        marker="rightSlidingDialogContainer != null && rightSlidingDialogContainer.hasFragment() && rightSlidingDialogContainer.getFragment().onBackPressed(invoked)",
+    )
+
+    _eol_replace(
+        dialogs_path,
+        (
+            "        } else if (animatorSearchVisible.getValue()) {\n"
+            "            if (invoked) {\n"
+            "                fragmentSearchField.editText.getText().clear();\n"
+            "                fragmentSearchFieldWatcher.toggleSearch(false);\n"
+            "                fragmentSearchField.editText.clearFocus();\n"
+            "            }\n"
+            "            return false;\n"
+            "        } else if (filterTabsView != null && filterTabsView.getVisibility() == View.VISIBLE && !tabsAnimationInProgress && !filterTabsView.isAnimatingIndicator() && !startedTracking && !filterTabsView.isFirstTabSelected()) {\n"
+            "            if (invoked) filterTabsView.selectFirstTab();\n"
+            "            return false;\n"
+            "        } else if (commentView != null && commentView.isPopupShowing()) {\n"
+            "            if (invoked) commentView.hidePopup(true);\n"
+            "            return false;\n"
+            "        } else if (dialogStoriesCell.isFullExpanded() && dialogStoriesCell.scrollToFirst()) {\n"
+            "            return false;\n"
+            "        }"
+        ),
+        (
+            "        } else if (animatorSearchVisible.getValue()) {\n"
+            "            if (invoked) {\n"
+            "                if (fragmentSearchField != null && fragmentSearchField.editText != null) {\n"
+            "                    fragmentSearchField.editText.getText().clear();\n"
+            "                    fragmentSearchField.editText.clearFocus();\n"
+            "                }\n"
+            "                if (fragmentSearchFieldWatcher != null) {\n"
+            "                    fragmentSearchFieldWatcher.toggleSearch(false);\n"
+            "                }\n"
+            "            }\n"
+            "            return false;\n"
+            "        } else if (filterTabsView != null && filterTabsView.getVisibility() == View.VISIBLE && filterTabsView.isAnimatingIndicator()) {\n"
+            "            // colgram-cg44-dialogs-folder-back\n"
+            "            return false;\n"
+            "        } else if (filterTabsView != null && filterTabsView.getVisibility() == View.VISIBLE && !tabsAnimationInProgress && !filterTabsView.isAnimatingIndicator() && !startedTracking && !filterTabsView.isFirstTabSelected()) {\n"
+            "            if (invoked) filterTabsView.selectFirstTab();\n"
+            "            return false;\n"
+            "        } else if (commentView != null && commentView.isPopupShowing()) {\n"
+            "            if (invoked) commentView.hidePopup(true);\n"
+            "            return false;\n"
+            "        } else if (dialogStoriesCell != null && dialogStoriesCell.isFullExpanded() && dialogStoriesCell.scrollToFirst()) {\n"
+            "            return false;\n"
+            "        }"
+        ),
+        "DialogsActivity.java onBackPressed null guards and folder animation consume",
+        eol_patch_fn,
+        marker="// colgram-cg44-dialogs-folder-back",
+    )
+
+
+def _patch_view_pager_fixed(repo_path: str, eol_patch_fn) -> None:
+    vp_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "ViewPagerFixed.java"
+    )
+    _eol_replace(
+        vp_path,
+        (
+            "        manualScrolling = ValueAnimator.ofFloat(0, 1);\n"
+            "        manualScrolling.addUpdateListener(anm -> {\n"
+            "            float progress = (float) anm.getAnimatedValue();\n"
+            "            if (viewPages[1] == null) {\n"
+            "                return;\n"
+            "            }\n"
+            "            if (animatingForward) {\n"
+            "                setTranslationX(viewPages[1], viewPages[0].getMeasuredWidth() * (1f - progress));\n"
+            "                setTranslationX(viewPages[0], -viewPages[0].getMeasuredWidth() * progress);\n"
+            "            } else {\n"
+            "                setTranslationX(viewPages[1], -viewPages[0].getMeasuredWidth() * (1f - progress));\n"
+            "                setTranslationX(viewPages[0], viewPages[0].getMeasuredWidth() * progress);\n"
+            "            }\n"
+            "            currentProgress = progress;\n"
+            "            onTabAnimationUpdate(true);\n"
+            "            if (tabsView != null) {\n"
+            "                tabsView.listView.invalidate();\n"
+            "                tabsView.listView.invalidateViews();\n"
+            "                tabsView.invalidate();\n"
+            "            }\n"
+            "        });\n"
+            "        manualScrolling.addListener(new AnimatorListenerAdapter() {\n"
+            "            @Override\n"
+            "            public void onAnimationEnd(Animator animation) {\n"
+            "                if (viewPages[1] != null) {\n"
+            "                    swapViews();\n"
+            "                    viewsByType.put(viewTypes[1], viewPages[1]);\n"
+            "                    removeView(viewPages[1]);\n"
+            "                    setTranslationX(viewPages[0], 0);\n"
+            "                    viewPages[1] = null;\n"
+            "                }\n"
+            "                manualScrolling = null;\n"
+            "                onTabAnimationUpdate(true);\n"
+            "                if (tabsView != null) {\n"
+            "                    tabsView.listView.invalidate();\n"
+            "                    tabsView.listView.invalidateViews();\n"
+            "                    tabsView.invalidate();\n"
+            "                }\n"
+            "                onScrollEnd();\n"
+            "                notificationsLocker.unlock();\n"
+            "            }\n"
+            "        });"
+        ),
+        (
+            "        manualScrolling = ValueAnimator.ofFloat(0, 1);\n"
+            "        manualScrolling.addUpdateListener(anm -> {\n"
+            "            float progress = (float) anm.getAnimatedValue();\n"
+            "            if (viewPages[0] == null || viewPages[1] == null) {\n"
+            "                return;\n"
+            "            }\n"
+            "            if (animatingForward) {\n"
+            "                setTranslationX(viewPages[1], viewPages[0].getMeasuredWidth() * (1f - progress));\n"
+            "                setTranslationX(viewPages[0], -viewPages[0].getMeasuredWidth() * progress);\n"
+            "            } else {\n"
+            "                setTranslationX(viewPages[1], -viewPages[0].getMeasuredWidth() * (1f - progress));\n"
+            "                setTranslationX(viewPages[0], viewPages[0].getMeasuredWidth() * progress);\n"
+            "            }\n"
+            "            currentProgress = progress;\n"
+            "            onTabAnimationUpdate(true);\n"
+            "            if (tabsView != null && tabsView.listView != null) {\n"
+            "                tabsView.listView.invalidate();\n"
+            "                tabsView.listView.invalidateViews();\n"
+            "                tabsView.invalidate();\n"
+            "            }\n"
+            "        });\n"
+            "        manualScrolling.addListener(new AnimatorListenerAdapter() {\n"
+            "            // colgram-cg44-viewpager-manual-cancel\n"
+            "            private boolean canceled;\n"
+            "\n"
+            "            @Override\n"
+            "            public void onAnimationCancel(Animator animation) {\n"
+            "                canceled = true;\n"
+            "                if (manualScrolling == animation) {\n"
+            "                    manualScrolling = null;\n"
+            "                }\n"
+            "                notificationsLocker.unlock();\n"
+            "            }\n"
+            "\n"
+            "            @Override\n"
+            "            public void onAnimationEnd(Animator animation) {\n"
+            "                if (canceled) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (viewPages[1] != null) {\n"
+            "                    swapViews();\n"
+            "                    viewsByType.put(viewTypes[1], viewPages[1]);\n"
+            "                    removeView(viewPages[1]);\n"
+            "                    setTranslationX(viewPages[0], 0);\n"
+            "                    viewPages[1] = null;\n"
+            "                }\n"
+            "                if (manualScrolling == animation) {\n"
+            "                    manualScrolling = null;\n"
+            "                }\n"
+            "                onTabAnimationUpdate(true);\n"
+            "                if (tabsView != null && tabsView.listView != null) {\n"
+            "                    tabsView.listView.invalidate();\n"
+            "                    tabsView.listView.invalidateViews();\n"
+            "                    tabsView.invalidate();\n"
+            "                }\n"
+            "                onScrollEnd();\n"
+            "                notificationsLocker.unlock();\n"
+            "            }\n"
+            "        });"
+        ),
+        "ViewPagerFixed.java manualScrolling cancel and null guards",
+        eol_patch_fn,
+        marker="// colgram-cg44-viewpager-manual-cancel",
+    )
+
+    _eol_replace(
+        vp_path,
+        (
+            "        if (tabsAnimation != null) {\n"
+            "            tabsAnimation.cancel();\n"
+            "        }\n"
+            "        if (viewPages[1] != null) {"
+        ),
+        (
+            "        // colgram-cg44-viewpager-setpos-cancel\n"
+            "        if (manualScrolling != null) {\n"
+            "            manualScrolling.cancel();\n"
+            "            manualScrolling = null;\n"
+            "        }\n"
+            "        if (tabsAnimation != null) {\n"
+            "            tabsAnimation.cancel();\n"
+            "        }\n"
+            "        if (viewPages[1] != null) {"
+        ),
+        "ViewPagerFixed.java setPosition cancel manualScrolling",
+        eol_patch_fn,
+        marker="// colgram-cg44-viewpager-setpos-cancel",
+    )
+
+
+def _patch_photo_viewer(repo_path: str, eol_patch_fn) -> None:
+    pv_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "PhotoViewer.java"
+    )
+    _eol_replace(
+        pv_path,
+        "    private NotificationCenter.ObserversGroup observersGroup;",
+        (
+            "    private NotificationCenter.ObserversGroup observersGroup;\n"
+            "    private Object colgramBackInvokedCallback;\n"
+            "    private Object colgramBackInvokedDispatcher;\n"
+            "\n"
+            "    private void colgramUnregisterBackInvokedCallback() {\n"
+            "        // colgram-cg44-photoviewer-back-unregister\n"
+            "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && colgramBackInvokedCallback instanceof android.window.OnBackInvokedCallback) {\n"
+            "            try {\n"
+            "                OnBackInvokedDispatcher dispatcher = colgramBackInvokedDispatcher instanceof OnBackInvokedDispatcher\n"
+            "                        ? (OnBackInvokedDispatcher) colgramBackInvokedDispatcher\n"
+            "                        : (windowView != null ? windowView.findOnBackInvokedDispatcher() : null);\n"
+            "                if (dispatcher != null) {\n"
+            "                    dispatcher.unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) colgramBackInvokedCallback);\n"
+            "                }\n"
+            "            } catch (Throwable ignored) {\n"
+            "            }\n"
+            "        }\n"
+            "        colgramBackInvokedCallback = null;\n"
+            "        colgramBackInvokedDispatcher = null;\n"
+            "    }"
+        ),
+        "PhotoViewer.java add colgramUnregisterBackInvokedCallback helper",
+        eol_patch_fn,
+        marker="// colgram-cg44-photoviewer-back-unregister",
+    )
+
+    _eol_replace(
+        pv_path,
+        (
+            "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n"
+            "                final OnBackInvokedDispatcher dispatcher = windowView.findOnBackInvokedDispatcher();\n"
+            "                if (dispatcher != null) {\n"
+            "                    dispatcher.registerOnBackInvokedCallback(\n"
+            "                        OnBackInvokedDispatcher.PRIORITY_DEFAULT,\n"
+            "                        () -> {\n"
+            "                            if (parentActivity instanceof LaunchActivity) {\n"
+            "                                ((LaunchActivity) parentActivity).onBackPressed();\n"
+            "                            } else {\n"
+            "                                if (isVisible()) {\n"
+            "                                    closePhoto(true, false);\n"
+            "                                }\n"
+            "                            }\n"
+            "                        }\n"
+            "                    );\n"
+            "                }\n"
+            "            }"
+        ),
+        (
+            "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n"
+            "                colgramUnregisterBackInvokedCallback();\n"
+            "                final OnBackInvokedDispatcher dispatcher = windowView.findOnBackInvokedDispatcher();\n"
+            "                if (dispatcher != null) {\n"
+            "                    // colgram-cg44-photoviewer-back-guard\n"
+            "                    final android.window.OnBackInvokedCallback cb = () -> {\n"
+            "                        if (parentActivity == null || parentActivity.isFinishing() || parentActivity.isDestroyed()) {\n"
+            "                            return;\n"
+            "                        }\n"
+            "                        if (parentActivity instanceof LaunchActivity) {\n"
+            "                            ((LaunchActivity) parentActivity).onBackPressed();\n"
+            "                        } else if (isVisible()) {\n"
+            "                            closePhoto(true, false);\n"
+            "                        }\n"
+            "                    };\n"
+            "                    dispatcher.registerOnBackInvokedCallback(\n"
+            "                        OnBackInvokedDispatcher.PRIORITY_DEFAULT,\n"
+            "                        cb\n"
+            "                    );\n"
+            "                    colgramBackInvokedCallback = cb;\n"
+            "                    colgramBackInvokedDispatcher = dispatcher;\n"
+            "                }\n"
+            "            }"
+        ),
+        "PhotoViewer.java guard and track OnBackInvokedCallback",
+        eol_patch_fn,
+        marker="// colgram-cg44-photoviewer-back-guard",
+    )
+
+    _eol_replace(
+        pv_path,
+        (
+            "    private void onHideView() {\n"
+            "        if (parentActivity instanceof LaunchActivity) {"
+        ),
+        (
+            "    private void onHideView() {\n"
+            "        colgramUnregisterBackInvokedCallback();\n"
+            "        if (parentActivity instanceof LaunchActivity) {"
+        ),
+        "PhotoViewer.java unregister OnBackInvokedCallback in onHideView",
+        eol_patch_fn,
+        marker="    private void onHideView() {\n        colgramUnregisterBackInvokedCallback();",
+    )
+
+
 def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     _ = patch_file_fn
     _patch_intro_activity(repo_path, eol_patch_fn)
     _patch_action_bar_layout(repo_path, eol_patch_fn)
+    _patch_base_fragment(repo_path, eol_patch_fn)
     _patch_main_tabs_activity(repo_path, eol_patch_fn)
     _patch_launch_activity(repo_path, eol_patch_fn)
+    _patch_dialogs_activity(repo_path, eol_patch_fn)
+    _patch_view_pager_fixed(repo_path, eol_patch_fn)
+    _patch_photo_viewer(repo_path, eol_patch_fn)
     _patch_login_activity(repo_path, eol_patch_fn)
     _patch_two_step_setup_activity(repo_path, eol_patch_fn)

@@ -24,6 +24,13 @@ def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replace
     eol_patch_fn(filepath, anchors[-1], replacement, desc)
 
 
+def _safe_patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str, superseded_marker: str | tuple[str, ...] = "") -> None:
+    """Apply _patch_eol_variants ONLY when filepath exists (partial temp-dir safe)."""
+    if not os.path.isfile(filepath):
+        return
+    _patch_eol_variants(eol_patch_fn, filepath, anchors, replacement, desc, superseded_marker=superseded_marker)
+
+
 def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     """Apply all Track A patches cleanly and idempotently against Telegram-Src."""
     # 1. AndroidManifest.xml: restore POST_NOTIFICATIONS, harden backup & permissions,
@@ -2158,6 +2165,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         }
                     });""",
         "ConnectionsManager.java dispatch all inbound responses via stageQueue and always call freeResources",
+        superseded_marker="// colgram-cg44-bypass-stagequeue-callback",
     )
     eol_patch_fn(
         conn_mgr,
@@ -4127,6 +4135,37 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             });
         }""",
         "AnimatedEmojiDrawable.java gated cold-start SQLite animated_emoji prewarm (up to 256 rows)",
+        superseded_marker="// colgram-cg44-prewarm-traffic-guard",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        anim_emoji,
+        [
+            """        public void colgramPrewarmFromDatabaseIfAllowed() {
+            if (colgramPrewarmScheduled) {
+                return;
+            }
+            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                    || (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx))) {
+                return;
+            }""",
+        ],
+        """        public void colgramPrewarmFromDatabaseIfAllowed() {
+            // colgram-cg44-prewarm-traffic-guard
+            if (colgramPrewarmScheduled) {
+                return;
+            }
+            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                    || (!org.telegram.messenger.ApplicationLoader.isConnectedToWiFi()
+                            && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx))
+                    || (ctx != null && (org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundWork(ctx)
+                            || org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)))) {
+                return;
+            }""",
+        "AnimatedEmojiDrawable.java gate colgramPrewarmFromDatabaseIfAllowed via ColgramTrafficSaver + ColgramOptimizer (CG44)",
+        superseded_marker="// colgram-cg44-prewarm-traffic-guard",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -7051,26 +7090,160 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         themeDescriptions.add(new ThemeDescription(actionBar, 0, null, null, null, () -> ColgramMenuChrome.styleActionBar(actionBar), Theme.key_actionBarDefault));""",
         "ProxyListActivity.java restyle actionBar via ThemeDescriptionDelegate on theme switch",
     )
-    # Two-tier setAppPaused: Tier 1 (screen ON + minimized) skips native_pauseNetwork while still
-    # setting Java lastPauseTime (zero fake-online leak); Tier 2 (screen OFF / throttled / alwaysBg OFF)
-    # calls native_pauseNetwork for low overnight battery; screen-ON wake calls native_resumeNetwork(false)
-    # when alwaysBg && !throttled (leaving turbo #7's verbatim block intact for 0-miss Pass-2 convergence).
-    _patch_eol_variants(
+    # Two-tier setAppPaused + CG44 ColgramOptimizer smart background network gate:
+    # - Screen-ON while appResumeCount==0 skips native_resumeNetwork(false) + ping stampede
+    #   unless ColgramOptimizer.shouldKeepBackgroundNetwork(ctx, hasBots, broadcastActive).
+    # - Background/idle/warm/screen-off pauses cleanly when shouldKeepBackgroundNetwork is false.
+    _cm_has_push_dedup = False
+    if os.path.isfile(conn_mgr):
+        with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as _cmf:
+            _cm_has_push_dedup = "colgramEnsurePushConnectionEnabled(" in _cmf.read()
+    _push_enable_stmt = (
+        "colgramEnsurePushConnectionEnabled(true);"
+        if _cm_has_push_dedup
+        else "native_setPushConnectionEnabled(currentAccount, true);"
+    )
+    _set_app_paused_body_raw = f"""        if (appResumeCount == 0 && !value && byScreenState) {{
+            android.content.Context colgramWakeCtx = ApplicationLoader.applicationContext;
+            boolean colgramBroadcastWake = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();
+            boolean colgramWakeHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)
+                    || (colgramWakeCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramWakeCtx, currentAccount) != null);
+            boolean colgramAlwaysBgWake = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(
+                    colgramWakeCtx, colgramWakeHasBots, colgramBroadcastWake);
+            if (colgramAlwaysBgWake) {{
+                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {{
+                    try {{
+                        {_push_enable_stmt}
+                    }} catch (Throwable ignored) {{}}
+                }}
+                native_resumeNetwork(currentAccount, false);
+                checkConnection();
+            }} else if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {{
+                try {{
+                    {_push_enable_stmt}
+                }} catch (Throwable ignored) {{}}
+            }}
+            return;
+        }}
+        if (appResumeCount == 0) {{
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {{
+                try {{
+                    {_push_enable_stmt}
+                }} catch (Throwable ignored) {{}}
+            }}
+            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
+            boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();
+            boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)
+                    || (colgramPauseCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount) != null);
+            // colgram-cg43-broadcast-keepalive
+            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(
+                    colgramPauseCtx, colgramHasBots, colgramBroadcastActive)
+                    && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn));
+            if (!colgramKeepGenericAlive) {{
+                if (lastPauseTime == 0) {{
+                    lastPauseTime = System.currentTimeMillis();
+                }}
+                native_pauseNetwork(currentAccount);
+            }}
+        }} else {{
+            if (appPaused) {{
+                return;
+            }}
+            if (BuildVars.LOGS_ENABLED) {{
+                FileLog.d("reset app pause time");
+            }}
+            if (lastPauseTime != 0 && System.currentTimeMillis() - lastPauseTime > 5000) {{
+                getContactsController().checkContacts();
+            }}
+            lastPauseTime = 0;
+            native_resumeNetwork(currentAccount, false);
+            checkConnection();
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {{
+                try {{
+                    {_push_enable_stmt}
+                }} catch (Throwable ignored) {{}}
+            }}
+        }}"""
+    if _cm_has_push_dedup:
+        _set_app_paused_body = (
+            "        // colgram-cg42-setapppaused-safe-push\n"
+            "        // colgram-cg43-setapppaused-broadcast-safe-push\n"
+            "        // colgram-cg44-smart-bg-pause\n"
+            + _set_app_paused_body_raw
+        )
+    else:
+        _set_app_paused_body = (
+            "        // colgram-cg44-raw-bg-pause\n"
+            + _set_app_paused_body_raw
+        )
+    _safe_patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
         [
-            """            if (appResumeCount < 0) {
-                appResumeCount = 0;
+            """        // colgram-cg42-setapppaused-safe-push
+        // colgram-cg43-setapppaused-broadcast-safe-push
+        if (appResumeCount == 0 && !value && byScreenState) {
+            android.content.Context colgramWakeCtx = ApplicationLoader.applicationContext;
+            boolean colgramAlwaysBgWake = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
+            boolean colgramThrottleWake = colgramWakeCtx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramWakeCtx);
+            if (colgramAlwaysBgWake && !colgramThrottleWake) {
+                try {
+                    colgramEnsurePushConnectionEnabled(true);
+                } catch (Throwable ignored) {}
+                native_resumeNetwork(currentAccount, false);
+                checkConnection();
+                return;
             }
         }
         if (appResumeCount == 0) {
-            if (!value && byScreenState) {"""
-        ],
-        """            if (appResumeCount < 0) {
-                appResumeCount = 0;
+            if (!value && byScreenState) {
+                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                    try {
+                        colgramEnsurePushConnectionEnabled(true);
+                    } catch (Throwable ignored) {}
+                }
+                resumeNetworkMaybe();
+                checkConnection();
+                return;
             }
-        }
-        if (appResumeCount == 0 && !value && byScreenState) {
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                try {
+                    colgramEnsurePushConnectionEnabled(true);
+                } catch (Throwable ignored) {}
+            }
+            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
+            // colgram-cg43-broadcast-keepalive
+            boolean colgramKeepGenericAlive = (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
+                    && !byScreenState
+                    && ApplicationLoader.isScreenOn
+                    && (colgramPauseCtx == null || !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx)))
+                    || org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();
+            if (!colgramKeepGenericAlive) {
+                if (lastPauseTime == 0) {
+                    lastPauseTime = System.currentTimeMillis();
+                }
+                native_pauseNetwork(currentAccount);
+            }
+        } else {
+            if (appPaused) {
+                return;
+            }
+            if (BuildVars.LOGS_ENABLED) {
+                FileLog.d("reset app pause time");
+            }
+            if (lastPauseTime != 0 && System.currentTimeMillis() - lastPauseTime > 5000) {
+                getContactsController().checkContacts();
+            }
+            lastPauseTime = 0;
+            native_resumeNetwork(currentAccount, false);
+            checkConnection();
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                try {
+                    colgramEnsurePushConnectionEnabled(true);
+                } catch (Throwable ignored) {}
+            }
+        }""",
+            """        if (appResumeCount == 0 && !value && byScreenState) {
             android.content.Context colgramWakeCtx = ApplicationLoader.applicationContext;
             boolean colgramAlwaysBgWake = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
             boolean colgramThrottleWake = colgramWakeCtx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramWakeCtx);
@@ -7084,58 +7257,96 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         }
         if (appResumeCount == 0) {
-            if (!value && byScreenState) {""",
-        "ConnectionsManager.java CG26 screen-ON wake full native_resumeNetwork when always-background enabled",
-        superseded_marker="// colgram-cg42-setapppaused-safe-push",
-    )
-    _patch_eol_variants(
-        eol_patch_fn,
-        conn_mgr,
-        [
-            """            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
-                try {
-                    native_setPushConnectionEnabled(currentAccount, true);
-                } catch (Throwable ignored) {}
+            if (!value && byScreenState) {
+                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                    try {
+                        native_setPushConnectionEnabled(currentAccount, true);
+                    } catch (Throwable ignored) {}
+                }
+                resumeNetworkMaybe();
+                checkConnection();
+                return;
             }
-            native_pauseNetwork(currentAccount);
-        } else {"""
-        ],
-        """            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+            if (lastPauseTime == 0) {
+                lastPauseTime = System.currentTimeMillis();
+            }
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
                 try {
                     native_setPushConnectionEnabled(currentAccount, true);
                 } catch (Throwable ignored) {}
             }
             android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
-            boolean colgramKeepGenericAlive = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
-                    && !byScreenState
-                    && ApplicationLoader.isScreenOn
-                    && (colgramPauseCtx == null || !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx));
-            if (!colgramKeepGenericAlive) {
-                native_pauseNetwork(currentAccount);
-            }
-        } else {""",
-        "ConnectionsManager.java CG26 two-tier setAppPaused keep generic live while screen ON",
-        superseded_marker="// colgram-cg42-setapppaused-safe-push",
-    )
-    _patch_eol_variants(
-        eol_patch_fn,
-        conn_mgr,
-        [
-            """            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
-            boolean colgramKeepGenericAlive = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
-                    && !byScreenState
-                    && ApplicationLoader.isScreenOn
-                    && (colgramPauseCtx == null || !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx));""",
-        ],
-        """            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
             // colgram-cg43-broadcast-keepalive
             boolean colgramKeepGenericAlive = (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
                     && !byScreenState
                     && ApplicationLoader.isScreenOn
                     && (colgramPauseCtx == null || !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx)))
-                    || org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();""",
-        "ConnectionsManager.java CG43 keep generic alive during active background broadcasts in setAppPaused",
-        superseded_marker=("// colgram-cg43-broadcast-keepalive", "// colgram-cg43-setapppaused-broadcast-safe-push"),
+                    || org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();
+            if (!colgramKeepGenericAlive) {
+                native_pauseNetwork(currentAccount);
+            }
+        } else {
+            if (appPaused) {
+                return;
+            }
+            if (BuildVars.LOGS_ENABLED) {
+                FileLog.d("reset app pause time");
+            }
+            if (lastPauseTime != 0 && System.currentTimeMillis() - lastPauseTime > 5000) {
+                getContactsController().checkContacts();
+            }
+            lastPauseTime = 0;
+            native_resumeNetwork(currentAccount, false);
+            checkConnection();
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                try {
+                    native_setPushConnectionEnabled(currentAccount, true);
+                } catch (Throwable ignored) {}
+            }
+        }""",
+            """        if (appResumeCount == 0) {
+            if (!value && byScreenState) {
+                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                    try {
+                        native_setPushConnectionEnabled(currentAccount, true);
+                    } catch (Throwable ignored) {}
+                }
+                resumeNetworkMaybe();
+                checkConnection();
+                return;
+            }
+            if (lastPauseTime == 0) {
+                lastPauseTime = System.currentTimeMillis();
+            }
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                try {
+                    native_setPushConnectionEnabled(currentAccount, true);
+                } catch (Throwable ignored) {}
+            }
+            native_pauseNetwork(currentAccount);
+        } else {
+            if (appPaused) {
+                return;
+            }
+            if (BuildVars.LOGS_ENABLED) {
+                FileLog.d("reset app pause time");
+            }
+            if (lastPauseTime != 0 && System.currentTimeMillis() - lastPauseTime > 5000) {
+                getContactsController().checkContacts();
+            }
+            lastPauseTime = 0;
+            native_resumeNetwork(currentAccount, false);
+            checkConnection();
+            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {
+                try {
+                    native_setPushConnectionEnabled(currentAccount, true);
+                } catch (Throwable ignored) {}
+            }
+        }""",
+        ],
+        _set_app_paused_body,
+        "ConnectionsManager.java CG44 gate screen-ON wake and background pause via ColgramOptimizer.shouldKeepBackgroundNetwork",
+        superseded_marker=("// colgram-cg44-smart-bg-pause", "// colgram-cg44-raw-bg-pause"),
     )
     screen_rx = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java"
@@ -7271,3 +7482,989 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "ConnectionsManager.cpp CG43 send wake ping on full resumeNetwork when Main-DC generic connection is idle >=5s",
             superseded_marker="// colgram-cg43-wake-ping-main-dc",
         )
+
+    # 17. CG44: Eliminate UI-thread CountDownLatch.await() in SendMessagesHelper after sends.
+    send_helper = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "SendMessagesHelper.java"
+    )
+    if os.path.isfile(send_helper):
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            send_helper,
+            [
+                """                            if (!currentSchedule) {
+                                // colgram-cg44-async-send-read-max
+                                Integer value = getMessagesController().dialogs_read_outbox_max.get(newMsgObj.dialog_id);
+                                if (value == null) {
+                                    TLRPC.Dialog colgramOutDlg = getMessagesController().dialogs_dict.get(newMsgObj.dialog_id);
+                                    if (colgramOutDlg != null && newMsgObj.out) {
+                                        value = colgramOutDlg.read_outbox_max;
+                                        getMessagesController().dialogs_read_outbox_max.put(newMsgObj.dialog_id, value);
+                                    } else {
+                                        value = 0;
+                                        final boolean colgramOutFlag = newMsgObj.out;
+                                        final long colgramOutDid = newMsgObj.dialog_id;
+                                        Utilities.globalQueue.postRunnable(() -> {
+                                            int dbMax = getMessagesStorage().getDialogReadMax(colgramOutFlag, colgramOutDid);
+                                            getMessagesController().dialogs_read_outbox_max.putIfAbsent(colgramOutDid, dbMax);
+                                        });
+                                    }
+                                }
+                                newMsgObj.unread = value < newMsgObj.id;
+                            }""",
+                """                            if (!currentSchedule) {
+                                Integer value = getMessagesController().dialogs_read_outbox_max.get(newMsgObj.dialog_id);
+                                if (value == null) {
+                                    value = getMessagesStorage().getDialogReadMax(newMsgObj.out, newMsgObj.dialog_id);
+                                    getMessagesController().dialogs_read_outbox_max.put(newMsgObj.dialog_id, value);
+                                }
+                                newMsgObj.unread = value < newMsgObj.id;
+                            }""",
+            ],
+            """                            if (!currentSchedule) {
+                                // colgram-cg44-async-send-read-max
+                                Integer value = getMessagesController().dialogs_read_outbox_max.get(newMsgObj.dialog_id);
+                                if (value == null) {
+                                    TLRPC.Dialog colgramOutDlg = getMessagesController().dialogs_dict.get(newMsgObj.dialog_id);
+                                    if (colgramOutDlg != null && newMsgObj.out) {
+                                        value = colgramOutDlg.read_outbox_max_id;
+                                        getMessagesController().dialogs_read_outbox_max.put(newMsgObj.dialog_id, value);
+                                    } else {
+                                        value = 0;
+                                        final boolean colgramOutFlag = newMsgObj.out;
+                                        final long colgramOutDid = newMsgObj.dialog_id;
+                                        Utilities.globalQueue.postRunnable(() -> {
+                                            int dbMax = getMessagesStorage().getDialogReadMax(colgramOutFlag, colgramOutDid);
+                                            getMessagesController().dialogs_read_outbox_max.putIfAbsent(colgramOutDid, dbMax);
+                                        });
+                                    }
+                                }
+                                newMsgObj.unread = value < newMsgObj.id;
+                            }""",
+            "SendMessagesHelper.java avoid synchronous CountDownLatch getDialogReadMax on UI thread (single send CG44)",
+            superseded_marker="value = colgramOutDlg.read_outbox_max_id;\n                                        getMessagesController().dialogs_read_outbox_max.put(newMsgObj.dialog_id, value);",
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            send_helper,
+            [
+                """                                if (!currentSchedule) {
+                                    // colgram-cg44-async-send-read-max-upd
+                                    Integer value = getMessagesController().dialogs_read_outbox_max.get(message.dialog_id);
+                                    if (value == null) {
+                                        TLRPC.Dialog colgramOutDlg = getMessagesController().dialogs_dict.get(message.dialog_id);
+                                        if (colgramOutDlg != null && message.out) {
+                                            value = colgramOutDlg.read_outbox_max;
+                                            getMessagesController().dialogs_read_outbox_max.put(message.dialog_id, value);
+                                        } else {
+                                            value = 0;
+                                            final boolean colgramOutFlag = message.out;
+                                            final long colgramOutDid = message.dialog_id;
+                                            Utilities.globalQueue.postRunnable(() -> {
+                                                int dbMax = getMessagesStorage().getDialogReadMax(colgramOutFlag, colgramOutDid);
+                                                getMessagesController().dialogs_read_outbox_max.putIfAbsent(colgramOutDid, dbMax);
+                                            });
+                                        }
+                                    }
+                                    message.unread = value < message.id;
+                                }""",
+                """                                if (!currentSchedule) {
+                                    Integer value = getMessagesController().dialogs_read_outbox_max.get(message.dialog_id);
+                                    if (value == null) {
+                                        value = getMessagesStorage().getDialogReadMax(message.out, message.dialog_id);
+                                        getMessagesController().dialogs_read_outbox_max.put(message.dialog_id, value);
+                                    }
+                                    message.unread = value < message.id;
+                                }""",
+            ],
+            """                                if (!currentSchedule) {
+                                    // colgram-cg44-async-send-read-max-upd
+                                    Integer value = getMessagesController().dialogs_read_outbox_max.get(message.dialog_id);
+                                    if (value == null) {
+                                        TLRPC.Dialog colgramOutDlg = getMessagesController().dialogs_dict.get(message.dialog_id);
+                                        if (colgramOutDlg != null && message.out) {
+                                            value = colgramOutDlg.read_outbox_max_id;
+                                            getMessagesController().dialogs_read_outbox_max.put(message.dialog_id, value);
+                                        } else {
+                                            value = 0;
+                                            final boolean colgramOutFlag = message.out;
+                                            final long colgramOutDid = message.dialog_id;
+                                            Utilities.globalQueue.postRunnable(() -> {
+                                                int dbMax = getMessagesStorage().getDialogReadMax(colgramOutFlag, colgramOutDid);
+                                                getMessagesController().dialogs_read_outbox_max.putIfAbsent(colgramOutDid, dbMax);
+                                            });
+                                        }
+                                    }
+                                    message.unread = value < message.id;
+                                }""",
+            "SendMessagesHelper.java avoid synchronous CountDownLatch getDialogReadMax on UI thread (Updates send CG44)",
+            superseded_marker="value = colgramOutDlg.read_outbox_max_id;\n                                            getMessagesController().dialogs_read_outbox_max.put(message.dialog_id, value);",
+        )
+
+    # 18. CG44: Gate PhotoViewer adjacent 2MB video preload on cellular Smart/Ultra Saver.
+    photo_viewer = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "PhotoViewer.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        photo_viewer,
+        [
+            """                            final TLRPC.Document document = messageObjectFinal.getDocument();
+                            if (document != null) {
+                                FileLoader.getInstance(currentAccount).loadFile(document, messageObjectFinal, FileLoader.PRIORITY_LOW, 10);
+                            }""",
+        ],
+        """                            // colgram-cg44-photoviewer-preload-gate
+                            final TLRPC.Document document = messageObjectFinal.getDocument();
+                            if (document != null && !org.colgram.core.ColgramTrafficSaver.shouldBlockBackgroundPreload(
+                                    true, true, false, false, document.size, ApplicationLoader.isConnectedToWiFi())) {
+                                FileLoader.getInstance(currentAccount).loadFile(document, messageObjectFinal, FileLoader.PRIORITY_LOW, 10);
+                            }""",
+        "PhotoViewer.java skip adjacent cacheType=10 video preload when ColgramTrafficSaver blocks cellular preload (CG44)",
+        superseded_marker="// colgram-cg44-photoviewer-preload-gate",
+    )
+
+    # 19. CG44: Suppress cellular profile video autoplay & ProfileGalleryView neighbor preload under Smart/Ultra Saver.
+    profile_act = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProfileActivity.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        profile_act,
+        [
+            """            if (avatarBig == null) {
+                if (vectorAvatar != null) {
+                    avatarImage.setImageDrawable(vectorAvatarThumbDrawable);
+                } else if (videoThumbLocation != null && !user.photo.personal) {
+                    avatarImage.getImageReceiver().setVideoThumbIsSame(true);
+                    avatarImage.setImage(videoThumbLocation, "avatar", imageLocation, "50_50", thumbLocation, "50_50", avatarDrawable, user);
+                } else {
+                    avatarImage.setImage(videoLocation, ImageLoader.AUTOPLAY_FILTER, imageLocation, "100_100", thumbLocation, "50_50", avatarDrawable, user);
+                }
+            }""",
+        ],
+        """            if (avatarBig == null) {
+                // colgram-cg44-profile-video-saver
+                boolean colgramAllowProfileVideo = !org.colgram.core.ColgramTrafficSaver.isBlockProfileVideosEnabled(ApplicationLoader.applicationContext)
+                        && !org.colgram.core.ColgramTrafficSaver.shouldBlockBackgroundPreload(
+                                true, true, true, false, 0L, ApplicationLoader.isConnectedToWiFi());
+                if (vectorAvatar != null) {
+                    avatarImage.setImageDrawable(vectorAvatarThumbDrawable);
+                } else if (colgramAllowProfileVideo && videoThumbLocation != null && !user.photo.personal) {
+                    avatarImage.getImageReceiver().setVideoThumbIsSame(true);
+                    avatarImage.setImage(videoThumbLocation, "avatar", imageLocation, "50_50", thumbLocation, "50_50", avatarDrawable, user);
+                } else if (colgramAllowProfileVideo && videoLocation != null) {
+                    avatarImage.setImage(videoLocation, ImageLoader.AUTOPLAY_FILTER, imageLocation, "100_100", thumbLocation, "50_50", avatarDrawable, user);
+                } else {
+                    avatarImage.setImage(imageLocation, "100_100", thumbLocation, "50_50", avatarDrawable, user);
+                }
+            }""",
+        "ProfileActivity.java suppress cellular profile video autoplay for user avatar when ColgramTrafficSaver blocks it (CG44)",
+        superseded_marker="// colgram-cg44-profile-video-saver",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        profile_act,
+        [
+            """            String filter;
+            if (videoLocation != null && videoLocation.imageType == FileLoader.IMAGE_TYPE_ANIMATION) {
+                filter = ImageLoader.AUTOPLAY_FILTER;
+            } else {
+                filter = null;
+            }
+            if (avatarBig == null && !isTopic) {
+                avatarImage.setImage(videoLocation, filter, thumbLocation, "50_50", avatarDrawable, chat);
+            }""",
+        ],
+        """            // colgram-cg44-profile-chat-video-saver
+            boolean colgramAllowChatProfileVideo = !org.colgram.core.ColgramTrafficSaver.isBlockProfileVideosEnabled(ApplicationLoader.applicationContext)
+                    && !org.colgram.core.ColgramTrafficSaver.shouldBlockBackgroundPreload(
+                            true, true, true, false, 0L, ApplicationLoader.isConnectedToWiFi());
+            String filter;
+            ImageLocation colgramEffectiveVideo = colgramAllowChatProfileVideo ? videoLocation : imageLocation;
+            if (colgramAllowChatProfileVideo && videoLocation != null && videoLocation.imageType == FileLoader.IMAGE_TYPE_ANIMATION) {
+                filter = ImageLoader.AUTOPLAY_FILTER;
+            } else {
+                filter = colgramAllowChatProfileVideo ? null : "100_100";
+            }
+            if (avatarBig == null && !isTopic) {
+                avatarImage.setImage(colgramEffectiveVideo, filter, thumbLocation, "50_50", avatarDrawable, chat);
+            }""",
+        "ProfileActivity.java suppress cellular profile video autoplay for chat avatar when ColgramTrafficSaver blocks it (CG44)",
+        superseded_marker="// colgram-cg44-profile-chat-video-saver",
+    )
+    profile_gallery = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "ProfileGalleryView.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        profile_gallery,
+        [
+            """    private void loadNeighboringThumbs() {
+        final int locationsCount = thumbsLocations.size();""",
+        ],
+        """    private void loadNeighboringThumbs() {
+        // colgram-cg44-profile-gallery-saver
+        if (org.colgram.core.ColgramTrafficSaver.shouldBlockBackgroundPreload(
+                false, true, true, false, 0L, org.telegram.messenger.ApplicationLoader.isConnectedToWiFi())) {
+            return;
+        }
+        final int locationsCount = thumbsLocations.size();""",
+        "ProfileGalleryView.java skip offscreen neighbor avatar preload on cellular Smart/Ultra Saver (CG44)",
+        superseded_marker="// colgram-cg44-profile-gallery-saver",
+    )
+
+    # 20. CG44: Stretch MediaDataController 1h metadata refreshes -> 12h on cellular Smart/Ultra Saver or throttled bg.
+    if os.path.isfile(media_dc):
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            media_dc,
+            [
+                """    public void checkStickers(int type) {
+        if (!loadingStickers[type] && (!stickersLoaded[type] || Math.abs(System.currentTimeMillis() / 1000 - loadDate[type]) >= 60 * 60)) {
+            loadStickers(type, true, false);
+        }
+    }
+
+    public void checkReactions() {
+        if (!isLoadingReactions && Math.abs(System.currentTimeMillis() / 1000 - reactionsUpdateDate) >= 60 * 60) {
+            loadReactions(true, null);
+        }
+    }
+
+    public void checkMenuBots(boolean atStart) {
+        if (!isLoadingMenuBots && (atStart && !menuBotsUpdatedLocal || Math.abs(System.currentTimeMillis() / 1000 - menuBotsUpdateDate) >= 60 * 60)) {
+            loadAttachMenuBots(true, false);
+        }
+    }
+
+    public void checkPremiumPromo() {
+        if (!isLoadingPremiumPromo && (premiumPromo == null || Math.abs(System.currentTimeMillis() / 1000 - premiumPromoUpdateDate) >= 60 * 60)) {
+            loadPremiumPromo(true);
+        }
+    }""",
+            ],
+            """    // colgram-cg44-mdc-12h-backoff
+    private static long colgramMetadataRefreshIntervalSec() {
+        android.content.Context ctx = ApplicationLoader.applicationContext;
+        if (!ApplicationLoader.isConnectedToWiFi()
+                && (org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx)
+                        || (ctx != null && org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundWork(ctx)))) {
+            return 12L * 60L * 60L;
+        }
+        return 60L * 60L;
+    }
+
+    public void checkStickers(int type) {
+        if (!loadingStickers[type] && (!stickersLoaded[type] || Math.abs(System.currentTimeMillis() / 1000 - loadDate[type]) >= colgramMetadataRefreshIntervalSec())) {
+            loadStickers(type, true, false);
+        }
+    }
+
+    public void checkReactions() {
+        if (!isLoadingReactions && Math.abs(System.currentTimeMillis() / 1000 - reactionsUpdateDate) >= colgramMetadataRefreshIntervalSec()) {
+            loadReactions(true, null);
+        }
+    }
+
+    public void checkMenuBots(boolean atStart) {
+        if (!isLoadingMenuBots && (atStart && !menuBotsUpdatedLocal || Math.abs(System.currentTimeMillis() / 1000 - menuBotsUpdateDate) >= colgramMetadataRefreshIntervalSec())) {
+            loadAttachMenuBots(true, false);
+        }
+    }
+
+    public void checkPremiumPromo() {
+        if (!isLoadingPremiumPromo && (premiumPromo == null || Math.abs(System.currentTimeMillis() / 1000 - premiumPromoUpdateDate) >= colgramMetadataRefreshIntervalSec())) {
+            loadPremiumPromo(true);
+        }
+    }""",
+            "MediaDataController.java add 12h cellular metadata refresh backoff helper for stickers/reactions/menubots/promo (CG44)",
+            superseded_marker="// colgram-cg44-mdc-12h-backoff",
+        )
+        for _mdc_desc, _mdc_old, _mdc_new, _mdc_mark in (
+            (
+                "MediaDataController.java menu bots cache refresh backoff (CG44)",
+                "        } else if (forceReload || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) {",
+                "        } else if (forceReload || Math.abs(System.currentTimeMillis() / 1000 - date) >= colgramMetadataRefreshIntervalSec()) { // colgram-cg44-mdc-menubots",
+                "// colgram-cg44-mdc-menubots",
+            ),
+            (
+                "MediaDataController.java featured stickers/emoji refresh backoff (CG44)",
+                """    public void checkFeaturedStickers() {
+        if (!loadingFeaturedStickers[0] && (!featuredStickersLoaded[0] || Math.abs(System.currentTimeMillis() / 1000 - loadFeaturedDate[0]) >= 60 * 60)) {
+            loadFeaturedStickers(false, true);
+        }
+    }
+
+    public void checkFeaturedEmoji() {
+        if (!loadingFeaturedStickers[1] && (!featuredStickersLoaded[1] || Math.abs(System.currentTimeMillis() / 1000 - loadFeaturedDate[1]) >= 60 * 60)) {
+            loadFeaturedStickers(true, true);
+        }
+    }""",
+                """    public void checkFeaturedStickers() {
+        // colgram-cg44-mdc-featured
+        if (!loadingFeaturedStickers[0] && (!featuredStickersLoaded[0] || Math.abs(System.currentTimeMillis() / 1000 - loadFeaturedDate[0]) >= colgramMetadataRefreshIntervalSec())) {
+            loadFeaturedStickers(false, true);
+        }
+    }
+
+    public void checkFeaturedEmoji() {
+        if (!loadingFeaturedStickers[1] && (!featuredStickersLoaded[1] || Math.abs(System.currentTimeMillis() / 1000 - loadFeaturedDate[1]) >= colgramMetadataRefreshIntervalSec())) {
+            loadFeaturedStickers(true, true);
+        }
+    }""",
+                "// colgram-cg44-mdc-featured",
+            ),
+            (
+                "MediaDataController.java recent stickers/gifs refresh backoff (CG44)",
+                "                if (Math.abs(System.currentTimeMillis() - lastLoadTime) < 60 * 60 * 1000) {",
+                "                if (Math.abs(System.currentTimeMillis() - lastLoadTime) < colgramMetadataRefreshIntervalSec() * 1000L) { // colgram-cg44-mdc-recents",
+                "// colgram-cg44-mdc-recents",
+            ),
+            (
+                "MediaDataController.java stickers cache age backoff (CG44)",
+                "            if (cache && (res == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) || !cache && res == null && hash == 0) {",
+                "            if (cache && (res == null || Math.abs(System.currentTimeMillis() / 1000 - date) >= colgramMetadataRefreshIntervalSec()) || !cache && res == null && hash == 0) { // colgram-cg44-mdc-stickerscache",
+                "// colgram-cg44-mdc-stickerscache",
+            ),
+            (
+                "MediaDataController.java emoji-keywords cache age backoff (CG44)",
+                "            if (cache && (res == null || BuildVars.DEBUG_PRIVATE_VERSION || Math.abs(System.currentTimeMillis() / 1000 - date) >= 60 * 60) || !cache && res == null && hash == 0) {",
+                "            if (cache && (res == null || BuildVars.DEBUG_PRIVATE_VERSION || Math.abs(System.currentTimeMillis() / 1000 - date) >= colgramMetadataRefreshIntervalSec()) || !cache && res == null && hash == 0) { // colgram-cg44-mdc-stickerset",
+                "// colgram-cg44-mdc-stickerset",
+            ),
+            (
+                "MediaDataController.java emoji keyword langs refresh backoff (CG44)",
+                "                if (!BuildVars.DEBUG_VERSION && Math.abs(System.currentTimeMillis() - date) < 60 * 60 * 1000) {",
+                "                if (!BuildVars.DEBUG_VERSION && Math.abs(System.currentTimeMillis() - date) < colgramMetadataRefreshIntervalSec() * 1000L) { // colgram-cg44-mdc-emojikw",
+                "// colgram-cg44-mdc-emojikw",
+            ),
+        ):
+            _safe_patch_eol_variants(eol_patch_fn, media_dc, [_mdc_old], _mdc_new, _mdc_desc, superseded_marker=_mdc_mark)
+
+    # 21. CG44: C++ tgnet send-batching & socket I/O throughput/EOF fixes (Connection.cpp + ConnectionSocket.cpp).
+    conn_cpp = os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "Connection.cpp")
+    if os.path.isfile(conn_cpp):
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            conn_cpp,
+            [
+                """#include "NativeByteBuffer.h"
+#include "ByteArray.h\"""",
+            ],
+            """#include "NativeByteBuffer.h"
+#include "ByteArray.h"
+#include "ByteStream.h\"""",
+            "Connection.cpp include ByteStream.h for deferred adjustWriteOp batching (CG44)",
+            superseded_marker='#include "ByteStream.h"',
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            conn_cpp,
+            [
+                """    buffer->rewind();
+    writeBuffer(buffer);
+    buff->rewind();
+    AES_ctr128_encrypt(buff->bytes(), buff->bytes(), buff->limit(), &encryptKey, encryptIv, encryptCount, &encryptNum);
+    writeBuffer(buff);
+    if (buffer2 != nullptr) {
+        AES_ctr128_encrypt(buffer2->bytes(), buffer2->bytes(), buffer2->limit(), &encryptKey, encryptIv, encryptCount, &encryptNum);
+        writeBuffer(buffer2);
+    }""",
+            ],
+            """    // colgram-cg44-defer-adjust-write
+    buffer->rewind();
+    outgoingByteStream->append(buffer);
+    buff->rewind();
+    AES_ctr128_encrypt(buff->bytes(), buff->bytes(), buff->limit(), &encryptKey, encryptIv, encryptCount, &encryptNum);
+    outgoingByteStream->append(buff);
+    if (buffer2 != nullptr) {
+        AES_ctr128_encrypt(buffer2->bytes(), buffer2->bytes(), buffer2->limit(), &encryptKey, encryptIv, encryptCount, &encryptNum);
+        outgoingByteStream->append(buffer2);
+    }
+    adjustWriteOp();""",
+            "Connection.cpp defer adjustWriteOp() until after all packet buffers are appended in sendData (CG44)",
+            superseded_marker="// colgram-cg44-defer-adjust-write",
+        )
+
+    sock_cpp = os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "ConnectionSocket.cpp")
+    if os.path.isfile(sock_cpp):
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            sock_cpp,
+            [
+                """#ifdef DEBUG_VERSION
+    int size = 4 * 1024 * 1024;
+    if (setsockopt(socketFd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(int))) {
+        if (LOGS_ENABLED) DEBUG_E("connection(%p) set SO_SNDBUF failed", this);
+    }
+    if (setsockopt(socketFd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(int))) {
+        if (LOGS_ENABLED) DEBUG_E("connection(%p) set SO_RCVBUF failed", this);
+    }
+#endif""",
+            ],
+            """#ifdef DEBUG_VERSION
+    int size = 4 * 1024 * 1024;
+#else
+    // colgram-cg44-release-sockbuf
+    int size = 512 * 1024;
+#endif
+    if (setsockopt(socketFd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(int))) {
+        if (LOGS_ENABLED) DEBUG_E("connection(%p) set SO_SNDBUF failed", this);
+    }
+    if (setsockopt(socketFd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(int))) {
+        if (LOGS_ENABLED) DEBUG_E("connection(%p) set SO_RCVBUF failed", this);
+    }""",
+            "ConnectionSocket.cpp enable SO_SNDBUF/SO_RCVBUF socket buffer tuning in release builds (CG44)",
+            superseded_marker="// colgram-cg44-release-sockbuf",
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            sock_cpp,
+            [
+                """                } else if (readCount == 0) {
+                    break;
+                }""",
+            ],
+            """                } else if (readCount == 0) {
+                    // colgram-cg44-eof-close
+                    closeSocket(1, -1);
+                    if (LOGS_ENABLED) DEBUG_D("connection(%p) recv EOF", this);
+                    return;
+                }""",
+            "ConnectionSocket.cpp close socket cleanly on recv EOF readCount == 0 (CG44)",
+            superseded_marker="// colgram-cg44-eof-close",
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            sock_cpp,
+            [
+                """                uint32_t remaining = buffer->remaining();
+                if (remaining) {
+                    ssize_t sentLength;
+                    if (tlsState != 0) {
+                        if (remaining > 2878) {
+                            remaining = 2878;
+                        }
+                        size_t headersSize = 0;
+                        if (tlsState == 1) {
+                            static std::string header1 = std::string("\\x14\\x03\\x03\\x00\\x01\\x01", 6);
+                            std::memcpy(tempBuffer->bytes, header1.data(), header1.size());
+                            headersSize += header1.size();
+                            tlsState = 2;
+                        }
+                        static std::string header2 = std::string("\\x17\\x03\\x03", 3);
+                        std::memcpy(tempBuffer->bytes + headersSize, header2.data(), header2.size());
+                        headersSize += header2.size();
+
+                        tempBuffer->bytes[headersSize] = static_cast<uint8_t>((remaining >> 8) & 0xff);
+                        tempBuffer->bytes[headersSize + 1] = static_cast<uint8_t>(remaining & 0xff);
+                        headersSize += 2;
+
+                        std::memcpy(tempBuffer->bytes + headersSize, buffer->bytes(), remaining);
+
+                        if ((sentLength = send(socketFd, tempBuffer->bytes, headersSize + remaining, 0)) < headersSize) {
+                            if (LOGS_ENABLED) DEBUG_E("connection(%p) send failed", this);
+                            closeSocket(1, -1);
+                            return;
+                        } else {
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            outgoingByteStream->discard((uint32_t) (sentLength - headersSize));
+                            adjustWriteOp();
+                        }
+                    } else {
+                        if ((sentLength = send(socketFd, buffer->bytes(), remaining, 0)) < 0) {
+                            if (LOGS_ENABLED) DEBUG_D("connection(%p) send failed", this);
+                            closeSocket(1, -1);
+                            return;
+                        } else {
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            outgoingByteStream->discard((uint32_t) sentLength);
+                            adjustWriteOp();
+                        }
+                    }
+                }""",
+            ],
+            """                // colgram-cg44-drain-send-loop
+                uint32_t remaining = buffer->remaining();
+                if (remaining) {
+                    ssize_t sentLength;
+                    if (tlsState != 0) {
+                        uint32_t totalSentPayload = 0;
+                        while (remaining > 0) {
+                            uint32_t chunk = remaining > 2878 ? 2878 : remaining;
+                            size_t headersSize = 0;
+                            uint8_t prevTlsState = tlsState;
+                            if (tlsState == 1) {
+                                static std::string header1 = std::string("\\x14\\x03\\x03\\x00\\x01\\x01", 6);
+                                std::memcpy(tempBuffer->bytes, header1.data(), header1.size());
+                                headersSize += header1.size();
+                                tlsState = 2;
+                            }
+                            static std::string header2 = std::string("\\x17\\x03\\x03", 3);
+                            std::memcpy(tempBuffer->bytes + headersSize, header2.data(), header2.size());
+                            headersSize += header2.size();
+
+                            tempBuffer->bytes[headersSize] = static_cast<uint8_t>((chunk >> 8) & 0xff);
+                            tempBuffer->bytes[headersSize + 1] = static_cast<uint8_t>(chunk & 0xff);
+                            headersSize += 2;
+
+                            std::memcpy(tempBuffer->bytes + headersSize, buffer->bytes() + totalSentPayload, chunk);
+
+                            sentLength = send(socketFd, tempBuffer->bytes, headersSize + chunk, 0);
+                            if (sentLength < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                                tlsState = prevTlsState;
+                                break;
+                            }
+                            if (sentLength < (ssize_t) headersSize) {
+                                if (LOGS_ENABLED) DEBUG_E("connection(%p) send failed", this);
+                                closeSocket(1, -1);
+                                return;
+                            }
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            uint32_t payloadSent = (uint32_t) (sentLength - headersSize);
+                            outgoingByteStream->discard(payloadSent);
+                            totalSentPayload += payloadSent;
+                            remaining -= payloadSent;
+                            if (payloadSent < chunk) {
+                                break;
+                            }
+                        }
+                        adjustWriteOp();
+                    } else {
+                        uint32_t totalSent = 0;
+                        while (remaining > 0) {
+                            sentLength = send(socketFd, buffer->bytes() + totalSent, remaining, 0);
+                            if (sentLength < 0) {
+                                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                    break;
+                                }
+                                if (LOGS_ENABLED) DEBUG_D("connection(%p) send failed", this);
+                                closeSocket(1, -1);
+                                return;
+                            }
+                            if (sentLength == 0) {
+                                break;
+                            }
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            outgoingByteStream->discard((uint32_t) sentLength);
+                            totalSent += (uint32_t) sentLength;
+                            remaining -= (uint32_t) sentLength;
+                        }
+                        adjustWriteOp();
+                    }
+                }""",
+            "ConnectionSocket.cpp drain TLS and plain EPOLLOUT send buffer until remaining == 0 or EAGAIN (CG44)",
+            superseded_marker="// colgram-cg44-drain-send-loop",
+        )
+
+
+def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
+    """Apply CG44 post-CG35 traffic saver, adaptive LiteMode, OTA & unordered send patches idempotently."""
+    # 1. SendMessagesHelper.java: avoid RequestFlagInvokeAfter head-of-line stall on unordered reactions/edits/stickers.
+    send_helper = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "SendMessagesHelper.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        send_helper,
+        [
+            """        }, null, ConnectionsManager.RequestFlagCanCompress | ConnectionsManager.RequestFlagInvokeAfter | ((req instanceof TLRPC.TL_messages_sendMessage || req instanceof TLRPC.TL_messages_sendMedia || req instanceof TLRPC.TL_messages_sendMultiMedia || req instanceof TLRPC.TL_messages_editMessage || req instanceof TLRPC.TL_messages_forwardMessages || req instanceof TLRPC.TL_messages_sendReaction) ? ConnectionsManager.RequestFlagNeedQuickAck : 0), ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);""",
+            """        }, ConnectionsManager.RequestFlagCanCompress | ConnectionsManager.RequestFlagInvokeAfter | (req instanceof TLRPC.TL_messages_sendMessage ? ConnectionsManager.RequestFlagNeedQuickAck : 0));""",
+            """        }, null, ConnectionsManager.RequestFlagCanCompress | ConnectionsManager.RequestFlagInvokeAfter);""",
+        ],
+        """        // colgram-cg44-unordered-no-invoke-after
+        }, null, ConnectionsManager.RequestFlagCanCompress | (((req instanceof TLRPC.TL_messages_sendReaction) || (req instanceof TLRPC.TL_messages_editMessage) || (msgObj != null && msgObj.isAnyKindOfSticker())) ? 0 : ConnectionsManager.RequestFlagInvokeAfter) | ((req instanceof TLRPC.TL_messages_sendMessage || req instanceof TLRPC.TL_messages_sendMedia || req instanceof TLRPC.TL_messages_sendMultiMedia || req instanceof TLRPC.TL_messages_editMessage || req instanceof TLRPC.TL_messages_forwardMessages || req instanceof TLRPC.TL_messages_sendReaction) ? ConnectionsManager.RequestFlagNeedQuickAck : 0), ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);""",
+        "SendMessagesHelper.java omit RequestFlagInvokeAfter for unordered reactions/edits/stickers (CG44)",
+        superseded_marker="// colgram-cg44-unordered-no-invoke-after",
+    )
+
+    # 2. MessagesStorage.java: skip colgramPreFilterSpamMentions & incoming plugin dispatch on outgoing-only putMessages batches.
+    msg_storage = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesStorage.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        msg_storage,
+        [
+            """    public void putMessages(ArrayList<TLRPC.Message> messages, boolean withTransaction, boolean useQueue, boolean doNotUpdateDialogDate, int downloadMask, boolean ifNoLastMessage, int mode, long threadMessageId) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        if (useQueue) {
+            storageQueue.postRunnable(() -> {
+                if (mode == ChatActivity.MODE_DEFAULT) {
+                    colgramPreFilterSpamMentions(messages);
+                    colgramDispatchPlugins(messages);
+                }
+                putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId);
+            });
+        } else {
+            if (mode == ChatActivity.MODE_DEFAULT) {
+                colgramPreFilterSpamMentions(messages);
+                colgramDispatchPlugins(messages);
+            }
+            putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId);
+        }
+    }""",
+        ],
+        """    // colgram-cg44-skip-outgoing-spam-plugins
+    private static boolean colgramHasIncomingMessage(ArrayList<TLRPC.Message> messages) {
+        if (messages == null) {
+            return false;
+        }
+        for (int a = 0, n = messages.size(); a < n; a++) {
+            TLRPC.Message m = messages.get(a);
+            if (m != null && !m.out) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void putMessages(ArrayList<TLRPC.Message> messages, boolean withTransaction, boolean useQueue, boolean doNotUpdateDialogDate, int downloadMask, boolean ifNoLastMessage, int mode, long threadMessageId) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        final boolean colgramIncoming = mode == ChatActivity.MODE_DEFAULT && colgramHasIncomingMessage(messages);
+        if (useQueue) {
+            storageQueue.postRunnable(() -> {
+                if (colgramIncoming) {
+                    colgramPreFilterSpamMentions(messages);
+                    colgramDispatchPlugins(messages);
+                }
+                putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId);
+            });
+        } else {
+            if (colgramIncoming) {
+                colgramPreFilterSpamMentions(messages);
+                colgramDispatchPlugins(messages);
+            }
+            putMessagesInternal(messages, withTransaction, doNotUpdateDialogDate, downloadMask, ifNoLastMessage, mode, threadMessageId);
+        }
+    }""",
+        "MessagesStorage.putMessages skip incoming spam/plugin dispatch when batch is 100% outgoing (CG44)",
+        superseded_marker="// colgram-cg44-skip-outgoing-spam-plugins",
+    )
+
+    # 3. DownloadController.java: wire ColgramTrafficSaver into processDownloadObjects & size/policy check.
+    dl_ctrl = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "DownloadController.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """        boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        if (!isWifi && org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()) {
+            return true;
+        }""",
+        ],
+        """        boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        // colgram-cg44-strict-saver-dl
+        if (!isWifi && (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                || org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(ApplicationLoader.applicationContext))) {
+            return true;
+        }""",
+        "DownloadController.isColgramAutoDownloadSizeOrPolicyBlocked sync with ColgramTrafficSaver.isStrictDataSaverActive (CG44)",
+        superseded_marker="// colgram-cg44-strict-saver-dl",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """            if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                // colgram-cg44-downloadcontroller-trafficsaver
+                if (downloadObject.parent instanceof MessageObject) {
+                    if (isColgramAutoDownloadBlocked((MessageObject) downloadObject.parent, document.size)) {
+                        continue;
+                    }
+                } else {
+                    org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                    boolean colgramWifiDl = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                    boolean colgramFgDl = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                    int colgramDlKind = type == AUTODOWNLOAD_TYPE_AUDIO
+                            ? org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO
+                            : (type == AUTODOWNLOAD_TYPE_VIDEO ? org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO : org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT);
+                    boolean colgramDlPm = downloadObject.id > 0L;
+                    boolean colgramDlAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                    if (org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                            colgramDlKind, document.size, colgramWifiDl, colgramFgDl, colgramDlPm, downloadObject.secret, colgramDlAntiDel)
+                            || isColgramAutoDownloadSizeOrPolicyBlocked(FileLoader.getDocumentFileName(document), document.mime_type, document.size)) {
+                        continue;
+                    }
+                }
+                path = FileLoader.getAttachFileName(document);""",
+            """            if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                if (isColgramAutoDownloadSizeOrPolicyBlocked(FileLoader.getDocumentFileName(document), document.mime_type, document.size)) {
+                    continue;
+                }
+                path = FileLoader.getAttachFileName(document);""",
+        ],
+        """            if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                // colgram-cg44-downloadcontroller-trafficsaver-v2
+                org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                boolean colgramWifiDl = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                boolean colgramFgDl = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                int colgramDlKind = type == AUTODOWNLOAD_TYPE_AUDIO
+                        ? org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO
+                        : (type == AUTODOWNLOAD_TYPE_VIDEO ? org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO : org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT);
+                boolean colgramDlPm = downloadObject.id > 0L;
+                boolean colgramDlAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                if (org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                        colgramDlKind, document.size, colgramWifiDl, colgramFgDl, colgramDlPm, downloadObject.secret, colgramDlAntiDel)
+                        || isColgramAutoDownloadSizeOrPolicyBlocked(FileLoader.getDocumentFileName(document), document.mime_type, document.size)) {
+                    continue;
+                }
+                path = FileLoader.getAttachFileName(document);""",
+        "DownloadController.processDownloadObjects enforce ColgramTrafficSaver while keeping Anti-Delete PM/TTL exempt (CG44)",
+        superseded_marker="// colgram-cg44-downloadcontroller-trafficsaver-v2",
+    )
+
+    # 4. FileLoader.java: wire ColgramTrafficSaver helper into loadFileInternal/loadFile + use isDuplicateRecentTransferIfOnDisk.
+    file_loader = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoader.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """    private boolean isColgramAutoDownloadBlocked(TLRPC.Document document) {
+        if (document == null) {
+            return false;
+        }
+        org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+        boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+        return org.colgram.core.ColgramFileSafetyPolicy.shouldBlockAutoDownload(
+                getDocumentFileName(document), document.mime_type, document.size, isWifi, capBytes);
+    }""",
+        ],
+        """    private boolean isColgramAutoDownloadBlocked(TLRPC.Document document) {
+        if (document == null) {
+            return false;
+        }
+        org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+        boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+        return org.colgram.core.ColgramFileSafetyPolicy.shouldBlockAutoDownload(
+                getDocumentFileName(document), document.mime_type, document.size, isWifi, capBytes);
+    }
+
+    // colgram-cg44-fileloader-trafficsaver
+    private boolean isColgramTrafficBlocked(TLRPC.Document document, Object parentObject) {
+        if (document == null) {
+            return false;
+        }
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        boolean fg = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+        boolean pmOrSmall = false;
+        boolean ttl = false;
+        int mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        if (parentObject instanceof MessageObject) {
+            MessageObject mo = (MessageObject) parentObject;
+            long did = mo.getDialogId();
+            pmOrSmall = did > 0L || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+            ttl = mo.messageOwner != null && (mo.messageOwner.ttl > 0 || (mo.messageOwner.media != null && mo.messageOwner.media.ttl_seconds > 0));
+            if (mo.isVoice()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+            } else if (mo.isRoundVideo()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+            } else if (mo.isGif()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+            } else if (mo.isAnimatedSticker() || mo.isVideoSticker()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (mo.isVideo()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            } else if (mo.isPhoto()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+            }
+        } else if (document.mime_type != null && document.mime_type.startsWith("video/")) {
+            mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+        }
+        return org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                mediaType, document.size, isWifi, fg, pmOrSmall, ttl, org.colgram.core.ColgramConfig.isAntiDeleteEnabled());
+    }""",
+        "FileLoader.java add isColgramTrafficBlocked helper with Anti-Delete PM/small-chat/TTL exemption (CG44)",
+        superseded_marker="// colgram-cg44-fileloader-trafficsaver",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """        if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {
+            loadOperationPathsUI.remove(fileName);
+            return null;
+        }""",
+        ],
+        """        if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {
+            loadOperationPathsUI.remove(fileName);
+            return null;
+        }
+        if (isAutoDownload && isColgramTrafficBlocked(document, parentObject)) { // colgram-cg44-fl-int-traffic
+            loadOperationPathsUI.remove(fileName);
+            return null;
+        }""",
+        "FileLoader.loadFileInternal enforce isColgramTrafficBlocked for auto-downloads (CG44)",
+        superseded_marker="// colgram-cg44-fl-int-traffic",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """    private void loadFile(final TLRPC.Document document, final SecureDocument secureDocument, final WebFile webDocument, TLRPC.TL_fileLocationToBeDeprecated location, final ImageLocation imageLocation, final Object parentObject, final String locationExt, final long locationSize, final int priority, final int cacheType, final boolean isAutoDownload) {
+        if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {
+            return;
+        }""",
+        ],
+        """    private void loadFile(final TLRPC.Document document, final SecureDocument secureDocument, final WebFile webDocument, TLRPC.TL_fileLocationToBeDeprecated location, final ImageLocation imageLocation, final Object parentObject, final String locationExt, final long locationSize, final int priority, final int cacheType, final boolean isAutoDownload) {
+        if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {
+            return;
+        }
+        if (isAutoDownload && isColgramTrafficBlocked(document, parentObject)) { // colgram-cg44-fl-ext-traffic
+            return;
+        }""",
+        "FileLoader.loadFile enforce isColgramTrafficBlocked for auto-downloads (CG44)",
+        superseded_marker="// colgram-cg44-fl-ext-traffic",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """            boolean colgramOnDisk = colgramExisting != null && colgramExisting.isFile() && colgramExisting.length() > 0L;
+            if (colgramOnDisk && org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransfer(
+                    fileName, colgramExpectedBytes, System.currentTimeMillis())) {
+                return;
+            }""",
+        ],
+        """            boolean colgramOnDisk = colgramExisting != null && colgramExisting.isFile() && colgramExisting.length() > 0L;
+            // colgram-cg44-dup-if-on-disk
+            if (org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransferIfOnDisk(
+                    fileName, colgramExpectedBytes, System.currentTimeMillis(), colgramOnDisk)) {
+                return;
+            }""",
+        "FileLoader.loadFile delegate duplicate transfer skip to ColgramTrafficSaver.isDuplicateRecentTransferIfOnDisk (CG44)",
+        superseded_marker="// colgram-cg44-dup-if-on-disk",
+    )
+
+    # 5. LiteMode.java: cellular Smart/Ultra Saver video/GIF suppression & ColgramOptimizer low-power UI motion.
+    lite_mode = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "LiteMode.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        lite_mode,
+        [
+            """            if (lastPowerSaverApplied) {
+                onPowerSaverApplied(lastPowerSaverApplied = false);
+            }
+        }
+        return value;""",
+        ],
+        """            if (lastPowerSaverApplied) {
+                onPowerSaverApplied(lastPowerSaverApplied = false);
+            }
+        }
+        // colgram-cg44-litemode-adaptive
+        if (!ignorePowerSaving) {
+            android.content.Context colgramLiteCtx = ApplicationLoader.applicationContext;
+            if (colgramLiteCtx != null && org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(colgramLiteCtx)) {
+                return value & ~(FLAG_CHAT_BLUR | FLAG_PARTICLES | FLAG_LIQUID_GLASS
+                        | FLAG_CHAT_SCALE | FLAG_CHAT_THANOS | FLAG_AUTOPLAY_VIDEOS
+                        | FLAG_AUTOPLAY_GIFS | FLAG_CHAT_BACKGROUND);
+            }
+            if (!ApplicationLoader.isConnectedToWiFi() && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(colgramLiteCtx)) {
+                int colgramCellMask = org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(colgramLiteCtx)
+                        ? (FLAG_AUTOPLAY_VIDEOS | FLAG_AUTOPLAY_GIFS)
+                        : FLAG_AUTOPLAY_VIDEOS;
+                return value & ~colgramCellMask;
+            }
+        }
+        return value;""",
+        "LiteMode.java suppress decorative motion/autoplay under low-power/thermal and cellular Smart/Ultra Saver (CG44)",
+        superseded_marker="// colgram-cg44-litemode-adaptive",
+    )
+
+    # 6. ApplicationLoader.java: defer 4h OTA check to 24h on metered cellular unless charging, skip while thermal-throttled.
+    app_loader = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ApplicationLoader.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """            // Colgram: throttled background OTA update check (every 4 hours when auto-update is enabled)
+            try {
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - org.colgram.core.ColgramConfig.getLastAutoUpdateCheckMs() > 4L * 60L * 60L * 1000L) {""",
+        ],
+        """            // Colgram: throttled background OTA update check (every 4h Wi-Fi/charging, 24h metered LTE, deferred while hot)
+            try {
+                // colgram-cg44-ota-cellular-thermal-defer
+                long nowMs = System.currentTimeMillis();
+                boolean colgramOtaWifiOrCharging = ApplicationLoader.isConnectedToWiFi()
+                        || org.colgram.core.ColgramPowerGuard.isCharging(ApplicationLoader.applicationContext);
+                long colgramOtaIntervalMs = colgramOtaWifiOrCharging ? (4L * 60L * 60L * 1000L) : (24L * 60L * 60L * 1000L);
+                if (!org.colgram.core.ColgramPowerGuard.isThermalThrottled(ApplicationLoader.applicationContext)
+                        && nowMs - org.colgram.core.ColgramConfig.getLastAutoUpdateCheckMs() > colgramOtaIntervalMs) {""",
+        "ApplicationLoader.java defer OTA update check on metered LTE and thermal throttle (CG44)",
+        superseded_marker="// colgram-cg44-ota-cellular-thermal-defer",
+    )
+
+    # 7. MessagesController.java: skip speculative visible-dialog emoji/avatar & hot-media prefetches under cellular Smart/Ultra Saver.
+    msg_ctrl = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        msg_ctrl,
+        [
+            """        android.content.Context ctx = ApplicationLoader.applicationContext;
+        if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                || (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx))) {
+            return;
+        }""",
+        ],
+        """        android.content.Context ctx = ApplicationLoader.applicationContext;
+        // colgram-cg44-skip-cellular-prefetch
+        if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                || (!ApplicationLoader.isConnectedToWiFi() && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx))
+                || (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx))) {
+            return;
+        }""",
+        "MessagesController.colgramPrefetchVisibleDialogsMediaAndEmojis skip speculative cellular prefetch under Smart/Ultra Saver (CG44)",
+        superseded_marker="// colgram-cg44-skip-cellular-prefetch",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        msg_ctrl,
+        [
+            """        if (DownloadController.isColgramBackgroundMeteredDietActive()
+                || org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()) {
+            return;
+        }""",
+        ],
+        """        // colgram-cg44-skip-hotmedia-prefetch
+        if (DownloadController.isColgramBackgroundMeteredDietActive()
+                || org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                || (!ApplicationLoader.isConnectedToWiFi()
+                        && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext))) {
+            return;
+        }""",
+        "MessagesController.colgramTriggerHotMediaPrefetch skip speculative cellular hot prefetch under Smart/Ultra Saver (CG44)",
+        superseded_marker="// colgram-cg44-skip-hotmedia-prefetch",
+    )

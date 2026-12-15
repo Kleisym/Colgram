@@ -89,7 +89,7 @@ class TestCg43BgResumeContracts(unittest.TestCase):
         self.assertIn("enqueueConnWindowCredit(f.payload.length)", read_fn)
         self.assertIn("handleInboundPingAckAt(nowMs())", read_fn)
 
-        tick_fn = _extract_method(mt, "private void tickTimers()")
+        tick_fn = _extract_method(mt, "private void tickTimers(long gen)")
         self.assertIn("f.isOrphanHandshakeAt(now)", tick_fn)
         self.assertIn("tcpFlows.remove(f.key, f)", tick_fn)
         self.assertIn("pruneBridgeHygieneAt(now)", tick_fn)
@@ -136,8 +136,8 @@ class TestCg43BgResumeContracts(unittest.TestCase):
     def test_04_dpi_bypass_zero_rx_reap_thresholds_and_uptime_hygiene(self) -> None:
         dpi = (CORE_DIR / "ColgramDpiBypass.java").read_text(encoding="utf-8")
         for sym in (
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_500L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 3_500L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_200L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 2_800L;",
             "SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 4_500L;",
             "SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 5_500L;",
             "LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD = 2;",

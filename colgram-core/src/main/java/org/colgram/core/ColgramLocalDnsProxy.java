@@ -41,28 +41,16 @@ final class ColgramLocalDnsProxy implements Closeable {
     private static final long GOOGLEVIDEO_STALE_GRACE_MS = 30_000L;
     private static final long COALESCE_WAIT_MS = 12_000L;
     private static final String[] PREWARM_DOMAINS = {
-            "www.youtube.com",
-            "m.youtube.com",
-            "youtubei.googleapis.com",
-            "i.ytimg.com",
-            "yt3.ggpht.com",
-            "redirector.googlevideo.com",
-            "discord.com",
-            "gateway.discord.gg",
-            "cdn.discordapp.com",
-            "media.discordapp.net",
-            "instagram.com",
-            "x.com",
             "telegram.org",
             "api.telegram.org",
-            "web.telegram.org",
             "t.me",
             "kws2.web.telegram.org",
-            "kws4.web.telegram.org",
-            "www.twitch.tv",
-            "store.steampowered.com",
-            "www.roblox.com"
+            "kws4.web.telegram.org"
     };
+
+    static String[] prewarmDomainsForTest() {
+        return PREWARM_DOMAINS.clone();
+    }
 
     /** NetPulse v6.7 8-POP lowest-RTT DNS ranking constants. */
     static final int MAX_POP_CANDIDATES = 8;
@@ -207,7 +195,9 @@ final class ColgramLocalDnsProxy implements Closeable {
 
     private void prewarmHotDomains() {
         android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
-        if (ctx != null && (ColgramPowerGuard.shouldThrottle(ctx) || !ColgramPowerGuard.isScreenInteractive(ctx))) {
+        if (ctx != null && (ColgramPowerGuard.shouldThrottle(ctx)
+                || !ColgramPowerGuard.isScreenInteractive(ctx)
+                || ColgramOptimizer.shouldThrottleBackgroundWork(ctx))) {
             return;
         }
         for (String host : PREWARM_DOMAINS) {
@@ -376,7 +366,9 @@ final class ColgramLocalDnsProxy implements Closeable {
         if (key == null || closed.get() || inflightByKey.containsKey(key)) return;
         if (customForwarder == null) {
             android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
-            if (ctx != null && shouldSkipBackgroundSwrRefresh(ColgramPowerGuard.shouldThrottle(ctx))) {
+            if (ctx != null && shouldSkipBackgroundSwrRefresh(
+                    ColgramPowerGuard.shouldThrottle(ctx)
+                    || ColgramOptimizer.shouldThrottleBackgroundWork(ctx))) {
                 return;
             }
         }
@@ -462,6 +454,7 @@ final class ColgramLocalDnsProxy implements Closeable {
         cache.put(key, new CacheEntry(reply.clone(), putNow + ttlMs, putNow + ttlMs + staleMs));
     }
 
+    /** Matches GoogleVideo / YouTube CDN hosts (e.g. redirector.googlevideo.com) for shorter TTL. */
     private static boolean isGoogleVideoHost(String name) {
         return name != null && (name.equals("googlevideo.com") || name.endsWith(".googlevideo.com"));
     }
@@ -786,10 +779,43 @@ final class ColgramLocalDnsProxy implements Closeable {
         return reordered;
     }
 
+    static boolean shouldSkipPopRttProbe(boolean cellular, boolean smartOrUltraSaverActive,
+                                         boolean strictDataSaverActive, boolean systemWideVpnActive,
+                                         boolean throttleBgWork) {
+        if (throttleBgWork) return true;
+        if (cellular && strictDataSaverActive) return true;
+        return cellular && smartOrUltraSaverActive && !systemWideVpnActive;
+    }
+
+    private static boolean isMeteredOrCellularNetwork(android.content.Context ctx) {
+        if (ColgramDpiBypass.isCellularNetwork()) {
+            return true;
+        }
+        if (ctx != null) {
+            try {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                        ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+                if (cm != null && cm.isActiveNetworkMetered()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
     private void triggerAsyncPopRttProbeAndMerge(final String cacheKey, final String host,
                                                  final byte[] initialWire, final long startEpoch) {
         if (host == null || host.isEmpty() || closed.get()) return;
         if (ColgramDpiBypass.isDomesticDirectHost(host)) return;
+        android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+        if (shouldSkipPopRttProbe(
+                isMeteredOrCellularNetwork(ctx),
+                ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx),
+                ColgramTrafficSaver.isStrictDataSaverActive(ctx),
+                ColgramDpiBypass.activeSystemDpiVpn() != null,
+                ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx))) {
+            return;
+        }
         final int[] initialIps = extractWireARecordIps(initialWire);
         if (initialIps.length == 0) return;
         final boolean shouldEnrichSecondary = initialIps.length < 4 && !isGoogleVideoHost(host);

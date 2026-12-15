@@ -14141,7 +14141,8 @@ _PERFORMANCE_PATCH_SPECS = [
             '                if (stateChanged || blurActive) {\n'
             '                    colgramBlurredLastFrame = blurActive;\n'
             '                    long nowMs = android.os.SystemClock.uptimeMillis();\n'
-            '                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= 16L) {\n'
+            '                    // colgram-cg44-blur-adaptive-interval\n'
+            '                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())) {\n'
             '                        colgramLastBlurInvalidateMs = nowMs;\n'
             '                        blur3_InvalidateBlur();\n'
             '                    }\n'
@@ -14643,6 +14644,11 @@ _SUPERSEDED_PERF_MARKERS = {
     "ImageLoader.java perf #16": "int colgramHttpTaskCap =",
     "ImageLoader.java perf #17": "int colgramArtworkTaskCap =",
     "ImageLoader.java perf #18": "int colgramHttpFileTaskCap =",
+    "DialogsActivity.java perf #1": "org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())",
+    "ApplicationLoader.java perf #1 (defer BootJobService and Updater)": (
+        "ColgramOptimizer.scheduleAfterStartup(",
+        "// colgram-cg44-ota-cellular-thermal-defer",
+    ),
 }
 
 _SUPERSEDED_NETWORK_MARKERS = {
@@ -14671,6 +14677,7 @@ _SUPERSEDED_TURBO_MARKERS = {
         "// colgram-cg42-no-dup-instant-checkconn",
     ),
     "FileLoader.java turbo #1": "PRIORITY_VALUE_NORMAL_UP",
+    "SendMessagesHelper.java turbo #31": "// colgram-cg44-unordered-no-invoke-after",
 }
 
 _SUPERSEDED_ATTACH_SPOOF_MARKERS = {
@@ -14761,7 +14768,8 @@ def inject_performance_patches(repo_path):
                     "                if (stateChanged || blurActive) {\n"
                     "                    colgramBlurredLastFrame = blurActive;\n"
                     "                    long nowMs = android.os.SystemClock.uptimeMillis();\n"
-                    "                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= 16L) {\n"
+                    "                    // colgram-cg44-blur-adaptive-interval\n"
+                    "                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())) {\n"
                     "                        colgramLastBlurInvalidateMs = nowMs;\n"
                     "                        blur3_InvalidateBlur();\n"
                     "                    }\n"
@@ -14769,6 +14777,26 @@ def inject_performance_patches(repo_path):
                     "            }\n"
                 ),
                 "DialogsActivity.java perf #1 (upgrade blur coalesce)",
+            )
+        elif "nowMs - colgramLastBlurInvalidateMs >= 16L" in _dlg_src:
+            _patch_file_eol(
+                dialogs_path,
+                (
+                    "                    long nowMs = android.os.SystemClock.uptimeMillis();\n"
+                    "                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= 16L) {\n"
+                    "                        colgramLastBlurInvalidateMs = nowMs;\n"
+                    "                        blur3_InvalidateBlur();\n"
+                    "                    }"
+                ),
+                (
+                    "                    long nowMs = android.os.SystemClock.uptimeMillis();\n"
+                    "                    // colgram-cg44-blur-adaptive-interval\n"
+                    "                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())) {\n"
+                    "                        colgramLastBlurInvalidateMs = nowMs;\n"
+                    "                        blur3_InvalidateBlur();\n"
+                    "                    }"
+                ),
+                "DialogsActivity.java perf #1 (adaptive CG44 blur frame interval)",
             )
     for rel_path, label, bypass_marker, target, replacement in _PRE_BYPASS_BG_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
@@ -20600,6 +20628,8 @@ def main():
     inject_cg34_settings_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg35_ui_theme_patches import apply as inject_cg35_ui_theme_patches
     inject_cg35_ui_theme_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from bypass_bg_patches import apply_post_cg35 as inject_cg44_post_cg35_patches
+    inject_cg44_post_cg35_patches(target_repo, patch_file, _patch_file_eol)
     inject_cg42_tgnet_chatload_patches(target_repo)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)

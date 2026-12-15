@@ -619,24 +619,46 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         }
     }
 
+    private long lastPulseFrameMs;
+
     private void startPulseAnimatorIfAllowed() {
+        Context ctx = getContext();
         boolean ok = !dismissed.get()
                 && isAttachedToWindow()
                 && getWindowVisibility() == VISIBLE
                 && !ApplicationLoader.mainInterfacePaused
-                && !ColgramPowerGuard.isPowerSaveMode(getContext())
-                && ColgramMenuChrome.canRunRichMotion(getContext())
+                && !ColgramPowerGuard.isPowerSaveMode(ctx)
+                && !ColgramPowerGuard.isThermalThrottled(ctx)
+                && !ColgramPowerGuard.shouldThrottle(ctx)
+                && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
+                && ColgramMenuChrome.canRunRichMotion(ctx)
                 && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
         if (!ok) {
             stopPulseAnimator();
             return;
         }
         if (pulseAnimator == null) {
+            lastPulseFrameMs = 0L;
             pulseAnimator = ValueAnimator.ofFloat(0f, 1f);
             pulseAnimator.setDuration(1500L);
             pulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
             pulseAnimator.setInterpolator(new LinearInterpolator());
             pulseAnimator.addUpdateListener(a -> {
+                Context c = getContext();
+                if (dismissed.get() || !isAttachedToWindow()
+                        || ColgramPowerGuard.isPowerSaveMode(c)
+                        || ColgramPowerGuard.isThermalThrottled(c)
+                        || ColgramPowerGuard.shouldThrottle(c)
+                        || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(c)) {
+                    stopPulseAnimator();
+                    return;
+                }
+                long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(c));
+                long nowMs = android.os.SystemClock.uptimeMillis();
+                if (nowMs - lastPulseFrameMs < stepMs) {
+                    return;
+                }
+                lastPulseFrameMs = nowMs;
                 pulsePhase = (float) a.getAnimatedValue();
                 if (attentionBump > 0f) {
                     attentionBump = Math.max(0f, attentionBump - 0.08f);

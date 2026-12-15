@@ -124,7 +124,15 @@ public class ColgramBotSync {
         pool.allowCoreThreadTimeOut(true);
         return pool;
     }
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final Handler mainHandler = createMainHandler();
+
+    private static Handler createMainHandler() {
+        try {
+            return new Handler(Looper.getMainLooper());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
     /** The phantom-dialog sweep runs once per process, after the first cache seed. */
     private static final java.util.concurrent.atomic.AtomicBoolean phantomCleanupDone =
             new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -322,7 +330,12 @@ public class ColgramBotSync {
                 }
                 long delayMs;
                 if (fg) {
-                    delayMs = 30_000L;
+                    if (ColgramPowerGuard.isWarmOrHotThermal(appCtx)
+                            || ColgramOptimizer.shouldThrottleBackgroundWork(appCtx)) {
+                        delayMs = 30_000L * Math.max(2, ColgramPowerGuard.intervalFactor(appCtx) / 2);
+                    } else {
+                        delayMs = 30_000L;
+                    }
                 } else {
                     long baseBg = ColgramPowerGuard.isScreenInteractive(appCtx) ? 90_000L : 180_000L;
                     delayMs = baseBg * Math.max(1, ColgramPowerGuard.intervalFactor(appCtx));
@@ -1942,7 +1955,8 @@ public class ColgramBotSync {
 
                         if (responseCode != 200 || pollBody == null) {
                             consecutiveErrors++;
-                            Thread.sleep(Math.min(consecutiveErrors * 2000, 15000));
+                            int errFactor = Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
+                            Thread.sleep(Math.min(consecutiveErrors * 2000L * errFactor, 60_000L));
                             continue;
                         }
                         consecutiveErrors = 0;
@@ -1986,11 +2000,16 @@ public class ColgramBotSync {
                             long idleWaitMs = Math.min(20_000L, (1_500L << emptyZeroOffsetStreak) * powerFactor);
                             Thread.sleep(idleWaitMs);
                         } else if (ColgramUiBridge.isAppInForeground()) {
-                            Thread.sleep(300L * powerFactor);
+                            int fgSleepFactor = (ColgramPowerGuard.isWarmOrHotThermal(appContext)
+                                    || ColgramOptimizer.shouldThrottleBackgroundWork(appContext))
+                                    ? Math.max(powerFactor, 6) : powerFactor;
+                            Thread.sleep(300L * fgSleepFactor);
                         } else {
                             long bgSleepMs = 1500L * powerFactor;
-                            if (!ColgramPowerGuard.isScreenInteractive(appContext)) {
-                                bgSleepMs = Math.max(bgSleepMs, 5_000L);
+                            if (!ColgramPowerGuard.isScreenInteractive(appContext)
+                                    || ColgramOptimizer.shouldThrottleBackgroundWork(appContext)) {
+                                bgSleepMs = Math.max(bgSleepMs,
+                                        ColgramPowerGuard.isWarmOrHotThermal(appContext) ? 15_000L : 5_000L);
                             }
                             Thread.sleep(bgSleepMs);
                         }
@@ -2005,7 +2024,8 @@ public class ColgramBotSync {
                         // never going to answer. Escalate like the HTTP-error path and cap higher.
                         consecutiveErrors++;
                         try {
-                            Thread.sleep(Math.min(consecutiveErrors * 5000L, 60000L));
+                            int errFactor = Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
+                            Thread.sleep(Math.min(consecutiveErrors * 5000L * errFactor, 120_000L));
                         } catch (InterruptedException e) {
                             break;
                         }
@@ -4986,6 +5006,53 @@ public class ColgramBotSync {
         }
     }
 
+    static boolean isUnmeteredOrWifi(Context context) {
+        if (context == null) {
+            return !ColgramDpiBypass.isCellularNetwork();
+        }
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && android.os.Build.VERSION.SDK_INT >= 23) {
+                android.net.Network net = cm.getActiveNetwork();
+                if (net != null) {
+                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null) {
+                        if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                                || caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                            return true;
+                        }
+                        if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return !ColgramDpiBypass.isCellularNetwork();
+    }
+
+    static int computeMaxEagerBotStickers(boolean isCustomEmojiSet, boolean isWifiOrUnmetered,
+                                          boolean smartOrUltraSaver, boolean strictSaver) {
+        if (!isWifiOrUnmetered && strictSaver) {
+            return 0;
+        }
+        if (!isWifiOrUnmetered && smartOrUltraSaver) {
+            return isCustomEmojiSet ? 4 : 6;
+        }
+        return isCustomEmojiSet ? 16 : 20;
+    }
+
+    static boolean shouldDeferBotStickerBackgroundPull(boolean isWifiOrUnmetered,
+                                                       boolean smartOrUltraSaver,
+                                                       boolean throttleBgWork) {
+        if (throttleBgWork) {
+            return true;
+        }
+        return !isWifiOrUnmetered && smartOrUltraSaver;
+    }
+
     /**
      * Bot API fallback for StickersAlert when MTProto messages.getStickerSet fails on a bot account
      * or deleted sticker: fetches full sticker pack via Bot API getStickerSet?name=<shortName>.
@@ -5036,8 +5103,13 @@ public class ColgramBotSync {
                             int count = stickers != null ? Math.min(stickers.length(), isCustomEmojiSet ? 64 : 40) : 0;
                             setCls.getField("count").setInt(tlSet, count);
                             final ArrayList<Object[]> deferredDownloads = new ArrayList<>();
+                            final boolean unmeteredWifi = isUnmeteredOrWifi(context);
+                            final boolean smartSaver = ColgramTrafficSaver.isSmartOrUltraSaverActive(context);
+                            final boolean strictSaver = ColgramTrafficSaver.isStrictDataSaverActive(context);
+                            final boolean throttleBg = context != null && ColgramOptimizer.shouldThrottleBackgroundWork(context);
                             int eagerDownloads = 0;
-                            final int maxEagerDownloads = isCustomEmojiSet ? 16 : 20;
+                            final int maxEagerDownloads = computeMaxEagerBotStickers(
+                                    isCustomEmojiSet, unmeteredWifi, smartSaver, strictSaver);
                             for (int i = 0; i < count; i++) {
                                 JSONObject st = stickers.optJSONObject(i);
                                 if (st == null) continue;
@@ -5102,7 +5174,8 @@ public class ColgramBotSync {
                                     packs.add(pk);
                                 }
                             }
-                            if (!deferredDownloads.isEmpty()) {
+                            if (!deferredDownloads.isEmpty()
+                                    && !shouldDeferBotStickerBackgroundPull(unmeteredWifi, smartSaver, throttleBg)) {
                                 final String bgToken = token;
                                 executor.execute(() -> {
                                     for (Object[] item : deferredDownloads) {

@@ -90,6 +90,12 @@ public final class ColgramWarpTunnel {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     static final long AUTO_RECOVER_COOLDOWN_MS = 30_000L;
 
+    static final int ACTIVE_KEEPALIVE_SEC = 25;
+    static final int BACKGROUND_IDLE_KEEPALIVE_SEC = 75;
+    static final long WG_HEALTH_POLL_ACTIVE_MS = 15_000L;
+    static final long WG_HEALTH_POLL_IDLE_WARM_MS = 45_000L;
+    private static volatile long lastWireguardTrafficAtMs = 0L;
+
     private ColgramWarpTunnel() {}
 
     public static boolean isFailoverBypassActive() {
@@ -151,6 +157,7 @@ public final class ColgramWarpTunnel {
         lastSessionBytes = -1L;
         lastSessionRx = -1L;
         lastSessionTx = -1L;
+        lastWireguardTrafficAtMs = 0L;
         ColgramWarpMasqueTunnel.resetForTest();
     }
 
@@ -470,6 +477,72 @@ public final class ColgramWarpTunnel {
      * and the pin is rotated by nextEndpointAddress() rather than being permanent, because
      * Cloudflare's addresses are anycast and move.
      */
+    /**
+     * Adaptive WireGuard keepalive interval (seconds):
+     * - 25s when screen is interactive & cool or when an active call/transfer is running
+     * - 75s when screen is on under background/thermal throttling with no active call/transfer
+     * - 0 (disabled) when screen is off with no active call/transfer so pocketed devices sleep cold
+     */
+    static int computeAdaptiveKeepaliveSec(boolean screenInteractive,
+                                           boolean throttleBackgroundWork,
+                                           boolean hasActiveCallOrTransfer) {
+        if (hasActiveCallOrTransfer) {
+            return ACTIVE_KEEPALIVE_SEC;
+        }
+        if (!screenInteractive) {
+            return 0;
+        }
+        if (throttleBackgroundWork) {
+            return BACKGROUND_IDLE_KEEPALIVE_SEC;
+        }
+        return ACTIVE_KEEPALIVE_SEC;
+    }
+
+    /** Adaptive WireGuard counter poll interval: stretches 15s -> 45s when idle/screen-off/warm. */
+    static long computeCounterPollIntervalMs(boolean screenInteractive,
+                                             boolean throttleBackgroundWork,
+                                             boolean warmOrHotThermal,
+                                             boolean recentTraffic) {
+        if (!recentTraffic && (!screenInteractive || throttleBackgroundWork || warmOrHotThermal)) {
+            return WG_HEALTH_POLL_IDLE_WARM_MS;
+        }
+        return WG_HEALTH_POLL_ACTIVE_MS;
+    }
+
+    private static boolean hasActiveCallOrRecentTransfer(Context ctx) {
+        if (ColgramDpiBypass.hasRecentRxWithin(15_000L)) {
+            return true;
+        }
+        long lastWg = lastWireguardTrafficAtMs;
+        if (lastWg > 0L) {
+            long now = safeElapsedMs();
+            if (now >= lastWg && (now - lastWg) < 15_000L) {
+                return true;
+            }
+        }
+        if (ctx != null) {
+            try {
+                android.media.AudioManager am = (android.media.AudioManager)
+                        ctx.getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    int mode = am.getMode();
+                    if (mode == android.media.AudioManager.MODE_IN_COMMUNICATION
+                            || mode == android.media.AudioManager.MODE_IN_CALL) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    static int resolveAdaptiveKeepaliveSec(Context ctx) {
+        boolean screenOn = ctx == null || ColgramPowerGuard.isScreenInteractive(ctx);
+        boolean throttleBg = ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx);
+        boolean active = hasActiveCallOrRecentTransfer(ctx);
+        return computeAdaptiveKeepaliveSec(screenOn, throttleBg, active);
+    }
+
     private static String wireguardQuickConfig() throws Exception {
         String privateKey = ColgramWarp.getPrivateKey();
         if (privateKey == null || privateKey.trim().isEmpty()) {
@@ -515,7 +588,12 @@ public final class ColgramWarpTunnel {
         if (relayPsk != null && !relayPsk.trim().isEmpty()) {
             sb.append("PresharedKey = ").append(relayPsk.trim()).append('\n');
         }
-        sb.append("PersistentKeepalive = 25\n");
+        int keepaliveSec = resolveAdaptiveKeepaliveSec(lastWireguardContext);
+        if (keepaliveSec == ACTIVE_KEEPALIVE_SEC) {
+            sb.append("PersistentKeepalive = 25\n");
+        } else {
+            sb.append("PersistentKeepalive = ").append(keepaliveSec).append('\n');
+        }
         return sb.toString();
     }
 
@@ -997,8 +1075,15 @@ public final class ColgramWarpTunnel {
                         // Continue monitoring live WireGuard health so a post-connect blackout or
                         // VPN revocation never leaves a zombie "connected" status.
                         int blackoutStrikes = 0;
+                        boolean recentTraffic = true;
+                        lastWireguardTrafficAtMs = safeElapsedMs();
                         while (up && connected && !masqueSession) {
-                            Thread.sleep(15_000L);
+                            boolean screenOn = ctx == null || ColgramPowerGuard.isScreenInteractive(ctx);
+                            boolean throttleBg = ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx);
+                            boolean warmOrHot = ctx != null && ColgramPowerGuard.isWarmOrHotThermal(ctx);
+                            long pollSleepMs = computeCounterPollIntervalMs(
+                                    screenOn, throttleBg, warmOrHot, recentTraffic || hasActiveCallOrRecentTransfer(ctx));
+                            Thread.sleep(pollSleepMs);
                             if (!up || masqueSession) break;
                             try {
                                 if (ctx != null && android.net.VpnService.prepare(ctx) != null) {
@@ -1011,11 +1096,18 @@ public final class ColgramWarpTunnel {
                             long[] cur = readWireguardCounters(ctx);
                             if (cur == null) {
                                 blackoutStrikes++;
+                                recentTraffic = false;
                             } else {
                                 lastSessionRx = cur[0];
                                 lastSessionTx = cur[1];
                                 lastSessionBytes = cur[0] + cur[1];
-                                if (hasWireguardRxMovement(prevRx, cur[0])) {
+                                boolean rxMoved = hasWireguardRxMovement(prevRx, cur[0]);
+                                boolean txMoved = prevTx >= 0L && cur[1] > prevTx;
+                                recentTraffic = rxMoved || txMoved;
+                                if (recentTraffic) {
+                                    lastWireguardTrafficAtMs = safeElapsedMs();
+                                }
+                                if (rxMoved) {
                                     blackoutStrikes = 0;
                                 } else if (isWireguardBlackoutSample(prevRx, prevTx, cur[0], cur[1])) {
                                     blackoutStrikes++;
@@ -1149,6 +1241,7 @@ public final class ColgramWarpTunnel {
         lastSessionBytes = -1L;
         lastSessionRx = -1L;
         lastSessionTx = -1L;
+        lastWireguardTrafficAtMs = 0L;
         String config = wireguardQuickConfig();
         Object goBackend = backend(ctx);
         String reserved = ColgramWarp.reservedHex();

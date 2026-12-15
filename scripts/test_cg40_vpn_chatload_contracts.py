@@ -179,23 +179,41 @@ class TestCg40VpnAndChatloadContracts(unittest.TestCase):
                 "colgramDeferEmptyView must be declared exactly once in outer scope (no shadowing)",
             )
 
-            # 5. ConnectionsManager: history & read RPCs removed from colgramIsInstantSendRequest (FIFO on stageQueue)
+            # 5. ConnectionsManager: CG44 instant media/chat RPCs + FIFO read RPCs on stageQueue
             cm_text = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
             inst_fn = _extract_method(cm_text, "private static boolean colgramIsInstantSendRequest(")
-            self.assertIn("// colgram-cg40-fifo-history-rpcs", inst_fn)
             self.assertIn("// colgram-cg42-fifo-read-rpcs", inst_fn)
-            self.assertIn("TL_messages_sendMessage", inst_fn)
-            self.assertNotIn("TL_messages_readEncryptedHistory", inst_fn)
-            for excluded in (
+            self.assertIn("// colgram-cg44-instant-media-chat-rpcs", inst_fn)
+            for allowed in (
+                "TL_messages_sendMessage",
+                "TL_messages_sendMultiMedia",
+                "TL_messages_sendEncrypted",
+                "TL_messages_sendEncryptedService",
+                "TL_messages_sendEncryptedFile",
                 "TL_messages_getHistory",
                 "TL_messages_getPeerDialogs",
                 "TL_messages_getReplies",
+                "TL_users_getFullUser",
+                "TL_channels_getFullChannel",
+            ):
+                self.assertIn(allowed, inst_fn, f"Missing CG44 instant RPC {allowed}")
+            for excluded in (
                 "TL_messages_getSavedHistory",
+                "TL_messages_readHistory",
+                "TL_channels_readHistory",
+                "TL_messages_readDiscussion",
+                "TL_messages_readSavedHistory",
+                "TL_messages_readMessageContents",
+                "TL_channels_readMessageContents",
+                "TL_messages_readMentions",
+                "TL_messages_readReactions",
+                "TL_messages_readPollVotes",
+                "TL_messages_readEncryptedHistory",
             ):
                 self.assertNotIn(
                     excluded,
                     inst_fn,
-                    f"History RPC {excluded} MUST stay on Utilities.stageQueue for FIFO cancel ordering",
+                    f"Read/saved-history RPC {excluded} MUST stay on Utilities.stageQueue for FIFO ordering",
                 )
 
             # 6. Syntax check on all 3 patched temp copies
