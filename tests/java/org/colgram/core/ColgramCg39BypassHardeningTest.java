@@ -695,6 +695,7 @@ public final class ColgramCg39BypassHardeningTest {
         ColgramDpiBypass.setCellularNetwork(true);
         ColgramDpiBypass.setStrictL3WhitelistForTest(true);
 
+        // Case A: LocalMasqueH2Bridge dials direct raw MTProto 149.154.167.92:443 FIRST (no double TLS+WSS)
         List<String> requestedTargets = new CopyOnWriteArrayList<>();
         try (ServerSocket mockMasque = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
             int mockPort = mockMasque.getLocalPort();
@@ -743,7 +744,6 @@ public final class ColgramCg39BypassHardeningTest {
             int dpiPort = ColgramDpiBypass.activePort();
             check(dpiPort > 0, "DPI listener must bind for strict-L3 ambiguous IP test");
 
-            // Case A: LocalMasqueH2Bridge dials direct raw MTProto 149.154.167.92:443 FIRST (no double TLS+WSS)
             try (Socket c = new Socket("127.0.0.1", dpiPort)) {
                 c.setSoTimeout(3_000);
                 c.getOutputStream().write(new byte[]{0x05, 0x01, 0x00});
@@ -763,24 +763,67 @@ public final class ColgramCg39BypassHardeningTest {
             check(!requestedTargets.isEmpty() && "149.154.167.92:443".equals(requestedTargets.get(0)),
                     "CG40: LocalMasqueH2Bridge MUST dial raw MTProto 149.154.167.92:443 first (not double WSS), got "
                             + requestedTargets);
-
-            // Case B: Explicit WSS-over-relay fallback still preserves +4 -> kws4 and -4 -> kws4-1
-            requestedTargets.clear();
-            ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay("127.0.0.1", mockPort, true);
-            ColgramDpiBypass.dialWssViaL3RelayCascade(
-                    "149.154.167.92", 443, false, null, Collections.singletonList(relay));
-            check(requestedTargets.contains("kws4.web.telegram.org")
-                            && !requestedTargets.contains("kws4-1.web.telegram.org"),
-                    "WSS-over-relay fallback for Main-DC +4 on .92 MUST target kws4.web.telegram.org, got "
-                            + requestedTargets);
-            requestedTargets.clear();
-            ColgramDpiBypass.dialWssViaL3RelayCascade(
-                    "149.154.167.92", 443, true, null, Collections.singletonList(relay));
-            check(requestedTargets.contains("kws4-1.web.telegram.org"),
-                    "WSS-over-relay fallback for Media-DC -4 on .92 MUST target kws4-1.web.telegram.org, got "
-                            + requestedTargets);
         } finally {
             ColgramDpiBypass.stop();
+            ColgramDpiBypass.closeAllActiveSessions();
+            ColgramWarpMasqueTunnel.setLocalBridgePortForTest(0);
+        }
+
+        // Case B: Isolated mock SOCKS spy so late async fallback from Case A cannot pollute Case B targets;
+        // explicit WSS-over-relay fallback preserves +4 -> kws4 and -4 -> kws4-1.
+        List<String> wssTargets = new CopyOnWriteArrayList<>();
+        try (ServerSocket mockWssMasque = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            int mockWssPort = mockWssMasque.getLocalPort();
+            ColgramWarpMasqueTunnel.setLocalBridgePortForTest(mockWssPort);
+            Thread wssSpy = new Thread(() -> {
+                while (!mockWssMasque.isClosed()) {
+                    try (Socket s = mockWssMasque.accept()) {
+                        s.setSoTimeout(1_500);
+                        InputStream in = s.getInputStream();
+                        OutputStream out = s.getOutputStream();
+                        int v = in.read();
+                        int nm = in.read();
+                        if (v != 5 || nm <= 0) continue;
+                        ColgramSocks5Codec.readFully(in, nm);
+                        out.write(new byte[]{5, 0});
+                        out.flush();
+                        byte[] hdr = ColgramSocks5Codec.readFully(in, 4);
+                        int atyp = hdr[3] & 0xff;
+                        if (atyp == 3) {
+                            int hl = ColgramSocks5Codec.readByte(in);
+                            String host = new String(ColgramSocks5Codec.readFully(in, hl), StandardCharsets.UTF_8);
+                            ColgramSocks5Codec.readFully(in, 2);
+                            wssTargets.add(host);
+                        } else if (atyp == 1) {
+                            byte[] ip = ColgramSocks5Codec.readFully(in, 4);
+                            byte[] pt = ColgramSocks5Codec.readFully(in, 2);
+                            int port = ((pt[0] & 0xff) << 8) | (pt[1] & 0xff);
+                            wssTargets.add((ip[0] & 0xff) + "." + (ip[1] & 0xff) + "."
+                                    + (ip[2] & 0xff) + "." + (ip[3] & 0xff) + ":" + port);
+                        }
+                        out.write(new byte[]{5, 4, 0, 1, 0, 0, 0, 0, 0, 0});
+                        out.flush();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, "cg39-ambig-wss-spy");
+            wssSpy.setDaemon(true);
+            wssSpy.start();
+
+            ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay("127.0.0.1", mockWssPort, true);
+            ColgramDpiBypass.dialWssViaL3RelayCascade(
+                    "149.154.167.92", 443, false, null, Collections.singletonList(relay));
+            check(wssTargets.contains("kws4.web.telegram.org")
+                            && !wssTargets.contains("kws4-1.web.telegram.org"),
+                    "WSS-over-relay fallback for Main-DC +4 on .92 MUST target kws4.web.telegram.org, got "
+                            + wssTargets);
+            wssTargets.clear();
+            ColgramDpiBypass.dialWssViaL3RelayCascade(
+                    "149.154.167.92", 443, true, null, Collections.singletonList(relay));
+            check(wssTargets.contains("kws4-1.web.telegram.org"),
+                    "WSS-over-relay fallback for Media-DC -4 on .92 MUST target kws4-1.web.telegram.org, got "
+                            + wssTargets);
+        } finally {
             ColgramWarpMasqueTunnel.setLocalBridgePortForTest(0);
         }
 
