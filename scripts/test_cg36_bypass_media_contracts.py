@@ -169,7 +169,11 @@ class Cg36BypassMediaContractsTest(unittest.TestCase):
 
             flo = snap1[rel_files[2]].decode("utf-8").replace("\r\n", "\n")
             self.assertIn("downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;", flo)
-            self.assertIn("maxDownloadRequests = 6;", flo)
+            if "// colgram-cg42-keep-cellular-download-cap" in flo:
+                self.assertIn("maxDownloadRequests = 4;", flo)
+                self.assertNotIn("maxDownloadRequests = 6;", flo)
+            else:
+                self.assertIn("maxDownloadRequests = 6;", flo)
 
             fl = snap1[rel_files[3]].decode("utf-8").replace("\r\n", "\n")
             self.assertIn("isAutoDownload && priority <= PRIORITY_LOW && !TextUtils.isEmpty(fileName)", fl)

@@ -827,6 +827,11 @@ public class ColgramProxyManager {
                         && !isBackgroundCellularCatalogSuppressed()
                         && (ColgramConfig.isAutoProxyEnabled()
                                 || ColgramDpiBypass.hasRecentPersistedStrictL3Hint())) {
+                    if (ColgramDpiBypass.hasRecentPersistedStrictL3Hint()) {
+                        // CG42: Immediately pre-start LocalMasqueH2Bridge in parallel on cold start
+                        // when strict-L3 LTE hint is persisted so MASQUE is warm before tgnet dials!
+                        executor.execute(() -> maybeStartAutoWarpMasqueH2LocalBridge(appContext));
+                    }
                     if (!ColgramDpiBypass.isWsPreferredForCurrentTransport()) {
                         ColgramDpiBypass.triggerL3WhitelistProbeAsync();
                     }
@@ -1166,8 +1171,12 @@ public class ColgramProxyManager {
                         if (!crossTransport) {
                             boolean briefBlip = wasLost && lastLostAtMs > 0L && (nowMs - lastLostAtMs) < 3_000L;
                             boolean sameCellular = ColgramDpiBypass.isCellularNetwork();
-                            boolean liveConnection = isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L);
+                            boolean liveConnection = isTelegramConnected()
+                                    || ColgramDpiBypass.hasRecentRxWithin(15_000L)
+                                    || ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                                    || ColgramDpiBypass.hasLiveEstablishedMainDcSession();
                             if (sameCellular && !linkChanged && (liveConnection || briefBlip)) {
+                                ColgramWarpMasqueTunnel.probeLocalBridgeLivenessAsync();
                                 if (!isTelegramConnected() && (validatedRecovered || wasLost || handleChanged)) {
                                     executor.execute(() -> {
                                         if (!ColgramConfig.isWarpEnabled() && !ColgramDpiBypass.isOverlayVpnActive()) {
@@ -1288,7 +1297,11 @@ public class ColgramProxyManager {
                             Log.i(TAG, "network transport changed: cellular=" + cellular);
                             executor.execute(() -> invalidateNetworkProbeState("cellular transport changed"));
                         } else if (handleChanged) {
-                            if (cellular && (isTelegramConnected() || ColgramDpiBypass.hasRecentRxWithin(15_000L))) {
+                            if (cellular && (isTelegramConnected()
+                                    || ColgramDpiBypass.hasRecentRxWithin(15_000L)
+                                    || ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                                    || ColgramDpiBypass.hasLiveEstablishedMainDcSession())) {
+                                ColgramWarpMasqueTunnel.probeLocalBridgeLivenessAsync();
                                 return;
                             }
                             lastCapInvalidateAtMs = nowMs;
@@ -1587,7 +1600,44 @@ public class ColgramProxyManager {
         }
     }
 
+    static boolean shouldPreserveHealthyCellularSessionOnFlap(String reason,
+                                                              boolean isCellular,
+                                                              boolean masqueBridgeHealthy,
+                                                              boolean liveEstablishedMainDc) {
+        if (!isCellular) return false;
+        if ("manual recheck".equals(reason) || isTransportSwitchReason(reason)) return false;
+        return masqueBridgeHealthy || liveEstablishedMainDc;
+    }
+
+    static void invalidateNetworkProbeStateForTest(String reason) {
+        invalidateNetworkProbeState(reason);
+    }
+
     private static void invalidateNetworkProbeState(String reason) {
+        // CG42: On cellular->cellular bearer/handle flaps, NEVER nuke healthy MASQUE or live
+        // established Main-DC sessions with stopLocalSocksBridge() / closeAllActiveSessions() /
+        // resetL3WhitelistCache() — probe liveness non-destructively first!
+        if (shouldPreserveHealthyCellularSessionOnFlap(
+                reason,
+                ColgramDpiBypass.isCellularNetwork(),
+                ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy(),
+                ColgramDpiBypass.hasLiveEstablishedMainDcSession())) {
+            ColgramDpiBypass.clearTransientCooldowns();
+            ColgramWarpMasqueTunnel.probeLocalBridgeLivenessAsync();
+            boolean[] reapedSilent = new boolean[1];
+            boolean[] reapedStalled = new boolean[1];
+            int reaped = ColgramDpiBypass.reapSilentWriteDeadSessions(reapedSilent)
+                    + ColgramDpiBypass.reapStalledTcpSessions(reapedStalled);
+            if (reaped > 0 && (reapedSilent[0] || reapedStalled[0])) {
+                tgnetSoftResume("cellular-flap-reaped-dead");
+            } else if (!isTelegramConnected()) {
+                tgnetSoftResume("cellular-flap-preserve");
+            }
+            try {
+                Log.i(TAG, "CG42 preserved healthy cellular sessions on flap (" + reason + ")");
+            } catch (Throwable ignored) {}
+            return;
+        }
         ProxySelection activeSel = proxySelection;
         boolean suppressEpochBump = shouldSuppressNetworkEpochBumpForSelfWarpStop(
                 reason,
@@ -1963,6 +2013,13 @@ public class ColgramProxyManager {
         ensurePeriodicSchedulersRunning();
     }
 
+    static boolean shouldRecycleLocalBridgeOnWatchStall(boolean strictL3,
+                                                        boolean bridgeActive,
+                                                        boolean bridgeHealthy,
+                                                        boolean recentMainDcRx20s) {
+        return strictL3 && bridgeActive && !bridgeHealthy && !recentMainDcRx20s;
+    }
+
     static long computeLocalWatchPeriodSec(boolean foreground, boolean screenInteractive) {
         if (foreground) return 30L;
         return screenInteractive ? 60L : 300L;
@@ -2011,16 +2068,21 @@ public class ColgramProxyManager {
                                 checkAndFailoverActiveProxyFast("bg-local-watch");
                             }
                             if (!inFg && ColgramConfig.isAlwaysBackgroundEnabled() && !throttled) {
-                                if (ColgramDpiBypass.isStrictL3WhitelistDetected()
-                                        && ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+                                if (shouldRecycleLocalBridgeOnWatchStall(
+                                        ColgramDpiBypass.isStrictL3WhitelistDetected(),
+                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeActive(),
+                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy(),
+                                        ColgramDpiBypass.hasRecentMainDcRxWithin(20_000L))) {
                                     ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
                                 }
                                 ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
                                 tgnetSoftResume("bg-local-watch");
                             } else {
-                                if (ColgramDpiBypass.isStrictL3WhitelistDetected()
-                                        && ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
-                                        && !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
+                                if (shouldRecycleLocalBridgeOnWatchStall(
+                                        ColgramDpiBypass.isStrictL3WhitelistDetected(),
+                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeActive(),
+                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy(),
+                                        ColgramDpiBypass.hasRecentMainDcRxWithin(20_000L))) {
                                     ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
                                 }
                                 ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
@@ -2650,6 +2712,13 @@ public class ColgramProxyManager {
                     if (!hasSystemVpn(ctx)) {
                         boolean throttled = ColgramPowerGuard.shouldThrottle(ctx);
                         int tick = ++healthyWatchdogTicks;
+                        // CG42: Never blindly skip half-open Main-DC silent-write checks when
+                        // TG_STATE_CONNECTED — catches LTE NAT silent-blackholed sendMessage sockets!
+                        boolean[] reapedSilentMain = new boolean[1];
+                        if (ColgramDpiBypass.reapSilentWriteDeadSessions(reapedSilentMain) > 0
+                                && reapedSilentMain[0]) {
+                            tgnetSoftResume("reaped silent-write main-dc");
+                        }
                         if ((tick % (throttled ? 4 : 2)) == 1) {
                             boolean[] reapedMain = new boolean[1];
                             if (ColgramDpiBypass.reapStalledTcpSessions(reapedMain) > 0 && reapedMain[0]) {
@@ -10457,7 +10526,9 @@ public static void reportProxyFailure() {
     }
 
     static boolean maybeStartAutoWarpMasqueH2LocalBridge(Context ctx) {
-        boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected();
+        boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected()
+                || (ColgramDpiBypass.isCellularNetwork()
+                        && ColgramDpiBypass.hasRecentPersistedStrictL3Hint());
         boolean directWorked = ColgramDpiBypass.isDirectAlreadyWorkingOnEpoch(ColgramDpiBypass.currentNetworkEpoch());
         boolean userWarp = ColgramConfig.isWarpEnabled() || ColgramWarpTunnel.isUp();
         boolean extVpn = hasSystemVpn(ctx);
@@ -10641,6 +10712,30 @@ public static void reportProxyFailure() {
         }
     }
 
+    static boolean shouldQuarantineTier2PublicSocksRelays() {
+        return ColgramWarpMasqueTunnel.isLocalSocksBridgeStarting()
+                || ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy();
+    }
+
+    static boolean isTier2PublicSocksRelayHostPort(String host, int port) {
+        if (host == null || host.isEmpty() || port <= 0) return false;
+        String trimmed = host.trim();
+        List<ProxyItem> snap;
+        synchronized (verifiedPool) {
+            snap = new ArrayList<>(verifiedPool);
+        }
+        boolean matchedTier2 = false;
+        for (ProxyItem p : snap) {
+            if (p == null || p.port != port) continue;
+            boolean hostMatch = (p.address != null && p.address.equalsIgnoreCase(trimmed))
+                    || (p.catalogPinnedAddress != null && p.catalogPinnedAddress.equalsIgnoreCase(trimmed));
+            if (!hostMatch) continue;
+            if (isLiveCatalogSocksRelay(p)) return false;
+            if (isTier2GreetedSocksRelay(p)) matchedTier2 = true;
+        }
+        return matchedTier2;
+    }
+
     private static ColgramProxyChain.Relay buildRelayFromCatalogItem(ProxyItem p, int rttOffsetMs) {
         String host = (p.catalogPinnedAddress != null && !p.catalogPinnedAddress.isEmpty())
                 ? p.catalogPinnedAddress : p.address;
@@ -10674,11 +10769,15 @@ public static void reportProxyFailure() {
             if (!isLiveCatalogSocksRelay(p)) continue;
             putFastestRelay(byKey, buildRelayFromCatalogItem(p, 0));
         }
-        for (ProxyItem p : poolSnapshot) {
-            if (!isTier2GreetedSocksRelay(p)) continue;
-            ColgramProxyChain.Relay tier2 = buildRelayFromCatalogItem(p, TIER2_RELAY_RTT_OFFSET_MS);
-            if (tier2 != null && !byKey.containsKey(tier2.key())) {
-                byKey.put(tier2.key(), tier2);
+        // CG42: Quarantine unverified Tier-2 public SOCKS5 proxies while LocalMasqueH2Bridge
+        // is starting or healthy so Main-DC never spills onto broken scraped public relays!
+        if (!shouldQuarantineTier2PublicSocksRelays()) {
+            for (ProxyItem p : poolSnapshot) {
+                if (!isTier2GreetedSocksRelay(p)) continue;
+                ColgramProxyChain.Relay tier2 = buildRelayFromCatalogItem(p, TIER2_RELAY_RTT_OFFSET_MS);
+                if (tier2 != null && !byKey.containsKey(tier2.key())) {
+                    byKey.put(tier2.key(), tier2);
+                }
             }
         }
         List<ColgramProxyChain.Relay> out = new ArrayList<>(byKey.values());

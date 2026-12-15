@@ -17,7 +17,11 @@ def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if (marker and marker in norm) or new in norm:
+    if marker:
+        markers = (marker,) if isinstance(marker, str) else marker
+        if any(m and m in norm for m in markers):
+            return
+    if new in norm:
         return
     eol_patch_fn(path, old, new, label)
 
@@ -30,12 +34,13 @@ def _upgrade_or_patch(
     label: str,
     eol_patch_fn,
     marker: str = "",
+    superseded_marker: str = "",
 ) -> None:
     if not os.path.isfile(path):
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if (marker and marker in norm) or new in norm:
+    if (marker and marker in norm) or (superseded_marker and superseded_marker in norm) or new in norm:
         return
     for legacy in legacy_variants:
         if legacy and legacy in norm:
@@ -128,6 +133,7 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
         "ConnectionsManager.colgramIsInstantSendRequest keep interactive sends/reads only (CG29)",
         eol_patch_fn,
         marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory;\n    }",
+        superseded_marker="// colgram-cg42-fifo-read-rpcs",
     )
 
     # 2. Complete Ghost Read firewall coverage (include TL_messages_readDiscussion & TL_messages_readEncryptedHistory)

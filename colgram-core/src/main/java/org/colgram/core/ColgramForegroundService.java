@@ -532,6 +532,8 @@ public class ColgramForegroundService extends Service {
     private static volatile java.lang.reflect.Method cachedCmSetPushConnectionEnabled;
     private static volatile java.lang.reflect.Method cachedCmResumeNetworkMaybe;
     private static volatile java.lang.reflect.Method cachedCmCheckConnection;
+    private static volatile java.lang.reflect.Method cachedCmGetConnectionState;
+    private static volatile int cachedConnectionStateConnected = 3;
     private static volatile Class<?> cachedMessagesControllerClass;
     private static volatile java.lang.reflect.Method cachedMcGetInstance;
     private static volatile java.lang.reflect.Method cachedMcGetDifference;
@@ -563,6 +565,11 @@ public class ColgramForegroundService extends Service {
                 try { cachedCmSetPushConnectionEnabled = cmClass.getMethod("setPushConnectionEnabled", boolean.class); } catch (Throwable ignored) {}
                 try { cachedCmResumeNetworkMaybe = cmClass.getMethod("resumeNetworkMaybe"); } catch (Throwable ignored) {}
                 try { cachedCmCheckConnection = cmClass.getMethod("checkConnection"); } catch (Throwable ignored) {}
+                try { cachedCmGetConnectionState = cmClass.getMethod("getConnectionState"); } catch (Throwable ignored) {}
+                try {
+                    java.lang.reflect.Field connStateField = cmClass.getField("ConnectionStateConnected");
+                    cachedConnectionStateConnected = connStateField.getInt(null);
+                } catch (Throwable ignored) {}
             } catch (Throwable ignored) {}
             try {
                 Class<?> mcClass = Class.forName("org.telegram.messenger.MessagesController");
@@ -581,6 +588,10 @@ public class ColgramForegroundService extends Service {
             } catch (Throwable ignored) {}
             reflectionInitDone = true;
         }
+    }
+
+    static boolean shouldSkipRedundantAccountKick(int connectionState, int connectedStateConst) {
+        return connectionState == connectedStateConst;
     }
 
     static void kickActiveHumanAccounts(boolean triggerCheckConnection, boolean triggerGetDifference) {
@@ -619,6 +630,22 @@ public class ColgramForegroundService extends Service {
                     } catch (Throwable ignored) {}
                 }
                 Object cm = ColgramProxyManager.peekConnectionsManagerInstance(a);
+                boolean alreadyConnected = false;
+                if (cm != null && cachedCmGetConnectionState != null) {
+                    try {
+                        Object st = cachedCmGetConnectionState.invoke(cm);
+                        if (st instanceof Integer) {
+                            alreadyConnected = shouldSkipRedundantAccountKick(
+                                    (Integer) st, cachedConnectionStateConnected);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (alreadyConnected) {
+                    // CG42: Account is already ConnectionStateConnected — skip redundant
+                    // setPushConnectionEnabled(true) / resumeNetworkMaybe() / checkConnection() /
+                    // getDifference() kicks to prevent C++ push races and "Updating..." flaps!
+                    continue;
+                }
                 if (cm != null) {
                     if (cachedCmSetPushConnectionEnabled != null) {
                         try { cachedCmSetPushConnectionEnabled.invoke(cm, true); } catch (Throwable ignored) {}

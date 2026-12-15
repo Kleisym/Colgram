@@ -336,10 +336,10 @@ public final class ColgramCg41MasqueHardeningTest {
         check(!stalled.checkWatchdogAt(t0), "First stall observation arms peerWindowStalledSinceMs without closing");
         check(stalled.peerWindowStalledSinceMs() == t0,
                 "peerWindowStalledSinceMs must record t0=" + t0 + ", got " + stalled.peerWindowStalledSinceMs());
-        check(!stalled.checkWatchdogAt(t0 + 5_999L) && stalled.isOpen(),
-                "Carrier must stay open at 5,999ms (< 6,000ms threshold)");
-        check(stalled.checkWatchdogAt(t0 + 6_000L) && !stalled.isOpen(),
-                "Watchdog MUST force-close send-window-stalled carrier at >= 6,000ms!");
+        check(!stalled.checkWatchdogAt(t0 + 11_999L) && stalled.isOpen(),
+                "Carrier must stay open at 11,999ms (< 12,000ms threshold)");
+        check(stalled.checkWatchdogAt(t0 + 12_000L) && !stalled.isOpen(),
+                "Watchdog MUST force-close send-window-stalled carrier at >= 12,000ms!");
 
         // 2. WINDOW_UPDATE clears peerWindowStalledSinceMs cleanly so healthy carrier is NOT closed
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2Carrier recovering =

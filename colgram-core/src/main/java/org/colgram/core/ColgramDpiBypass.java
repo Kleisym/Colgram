@@ -810,14 +810,38 @@ public class ColgramDpiBypass {
     }
 
     private static final long MAX_ACTIVE_UPLOAD_UNREPLIED_MS = 60_000L;
-    static final long MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 256L;
-    static final long MIN_ESTABLISHED_PENDING_REAP_MS = 45_000L;
+    static final long MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 48L;
+    static final long MIN_ESTABLISHED_PENDING_REAP_MS = 8_000L;
     static final long LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;
     static final long LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;
     static final long MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;
     /** CG37: Targeted Main-DC wedged-Updating silent-RX threshold (TCP RST only the wedged socket). */
     static final long UPDATING_WEDGED_MAIN_DC_SILENT_RX_MS = 8_000L;
+    /** CG42: Lightweight 1Hz active-session silent-write dead-peer watchdog (zero idle battery). */
+    static final long SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;
+    static final long SILENT_WRITE_MIN_TX_BYTES = 48L;
+    static final long SILENT_WRITE_MAIN_DC_DIRECT_MS = 3_500L;
+    static final long SILENT_WRITE_MAIN_DC_L3_MS = 5_000L;
+    static final long SILENT_WRITE_MEDIA_DC_MS = 6_000L;
+    static final int L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS = 2_200;
+    static final int L3_MASQUE_LOOPBACK_FIRST_READ_TIMEOUT_MS = 4_000;
+    static volatile Runnable silentWriteReplenishHookForTest;
     static volatile java.util.function.Predicate<java.io.Closeable> tcpStallProbeForTest;
+
+    static void setSilentWriteReplenishHookForTest(Runnable hook) {
+        silentWriteReplenishHookForTest = hook;
+    }
+
+    static int l3RelayFirstReadTimeoutMs(boolean encryptedLoopbackRelay) {
+        return encryptedLoopbackRelay
+                ? L3_MASQUE_LOOPBACK_FIRST_READ_TIMEOUT_MS
+                : L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS;
+    }
+
+    static long silentWriteThresholdMs(boolean mainDc, boolean viaL3Relay) {
+        if (!mainDc) return SILENT_WRITE_MEDIA_DC_MS;
+        return viaL3Relay ? SILENT_WRITE_MAIN_DC_L3_MS : SILENT_WRITE_MAIN_DC_DIRECT_MS;
+    }
 
     static void setTcpStallProbeForTest(java.util.function.Predicate<java.io.Closeable> probe) {
         tcpStallProbeForTest = probe;
@@ -885,6 +909,7 @@ public class ColgramDpiBypass {
         volatile long lastTxAtMs;
         volatile long lastRxAtMs;
         volatile long pendingReplySinceMs;
+        volatile long firstUnansweredTxAtMs;
         volatile boolean writingUpstream;
         volatile boolean hasExplicitTxSizes;
         volatile long txBytesSinceReply;
@@ -930,6 +955,9 @@ public class ColgramDpiBypass {
             if (pendingReplySinceMs == 0L) {
                 pendingReplySinceMs = nowMs;
             }
+            if (!hasExplicitTxSizes && firstUnansweredTxAtMs == 0L) {
+                firstUnansweredTxAtMs = nowMs;
+            }
         }
 
         void onClientTx(long nowMs, int txBytes) {
@@ -939,13 +967,24 @@ public class ColgramDpiBypass {
                 return;
             }
             this.txBytesSinceReply += txBytes;
-            onClientTx(nowMs);
+            if (firstUnansweredTxAtMs == 0L
+                    && (txBytes >= SILENT_WRITE_MIN_TX_BYTES
+                        || this.txBytesSinceReply >= SILENT_WRITE_MIN_TX_BYTES)) {
+                firstUnansweredTxAtMs = nowMs;
+            }
+            this.lastTxAtMs = nowMs;
+            if (pendingReplySinceMs == 0L
+                    && (!hasReceivedUpstreamRx
+                        || this.txBytesSinceReply >= MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES)) {
+                pendingReplySinceMs = nowMs;
+            }
         }
 
         void onUpstreamRx(long nowMs) {
             hasReceivedUpstreamRx = true;
             lastRxAtMs = nowMs;
             pendingReplySinceMs = 0L;
+            firstUnansweredTxAtMs = 0L;
             txBytesSinceReply = 0L;
             if (!systemWide) {
                 lastRxTimestampMs.set(nowMs);
@@ -958,6 +997,9 @@ public class ColgramDpiBypass {
         boolean closeNow() {
             if (!closed.compareAndSet(false, true)) return false;
             (systemWide ? SYSTEM_WIDE_SESSIONS : ACTIVE_SESSIONS).remove(this);
+            if (!systemWide && ACTIVE_SESSIONS.isEmpty()) {
+                maybeStopSilentWriteWatchdogIfIdle();
+            }
             closeQuietly(upstream);
             abortClientSocketFast(client);
             return true;
@@ -986,17 +1028,22 @@ public class ColgramDpiBypass {
     }
 
     static ActiveSession registerActiveSession(Socket client, java.io.Closeable upstream, boolean telegram) {
-        return registerActiveSessionAt(client, upstream, telegram, false, false, safeElapsedRealtime());
+        return registerActiveSession(client, upstream, telegram, false, false);
     }
 
     static ActiveSession registerActiveSession(Socket client, java.io.Closeable upstream,
                                                boolean telegram, boolean mainDc) {
-        return registerActiveSessionAt(client, upstream, telegram, mainDc, false, safeElapsedRealtime());
+        return registerActiveSession(client, upstream, telegram, mainDc, false);
     }
 
     static ActiveSession registerActiveSession(Socket client, java.io.Closeable upstream,
                                                boolean telegram, boolean mainDc, boolean systemWide) {
-        return registerActiveSessionAt(client, upstream, telegram, mainDc, systemWide, safeElapsedRealtime());
+        ActiveSession session = registerActiveSessionAt(
+                client, upstream, telegram, mainDc, systemWide, safeElapsedRealtime());
+        if (!systemWide && telegram) {
+            ensureSilentWriteWatchdogStarted();
+        }
+        return session;
     }
 
     static ActiveSession registerActiveSessionAt(Socket client, java.io.Closeable upstream,
@@ -1123,7 +1170,163 @@ public class ColgramDpiBypass {
     static void unregisterActiveSession(ActiveSession session) {
         if (session != null) {
             (session.systemWide ? SYSTEM_WIDE_SESSIONS : ACTIVE_SESSIONS).remove(session);
+            if (!session.systemWide && ACTIVE_SESSIONS.isEmpty()) {
+                maybeStopSilentWriteWatchdogIfIdle();
+            }
         }
+    }
+
+    private static final Object SILENT_WRITE_WATCHDOG_LOCK = new Object();
+    private static volatile java.util.concurrent.ScheduledThreadPoolExecutor silentWriteScheduler;
+    private static volatile java.util.concurrent.ScheduledFuture<?> silentWriteWatchdogTask;
+
+    private static void ensureSilentWriteWatchdogStarted() {
+        if (ACTIVE_SESSIONS.isEmpty()) return;
+        synchronized (SILENT_WRITE_WATCHDOG_LOCK) {
+            if (ACTIVE_SESSIONS.isEmpty()) return;
+            java.util.concurrent.ScheduledFuture<?> existing = silentWriteWatchdogTask;
+            if (existing != null && !existing.isCancelled() && !existing.isDone()) {
+                return;
+            }
+            java.util.concurrent.ScheduledThreadPoolExecutor sched = silentWriteScheduler;
+            if (sched == null || sched.isShutdown()) {
+                sched = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                    Thread t = new Thread(r, "colgram-silent-tx-wd");
+                    t.setDaemon(true);
+                    t.setUncaughtExceptionHandler((th, ex) ->
+                            safeLogW("Silent-write watchdog uncaught: " + ex));
+                    return t;
+                });
+                sched.setKeepAliveTime(5L, java.util.concurrent.TimeUnit.SECONDS);
+                sched.allowCoreThreadTimeOut(true);
+                sched.setRemoveOnCancelPolicy(true);
+                silentWriteScheduler = sched;
+            }
+            silentWriteWatchdogTask = sched.scheduleWithFixedDelay(
+                    ColgramDpiBypass::runSilentWriteWatchdogTick,
+                    SILENT_WRITE_WATCHDOG_PERIOD_MS,
+                    SILENT_WRITE_WATCHDOG_PERIOD_MS,
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static void maybeStopSilentWriteWatchdogIfIdle() {
+        if (!ACTIVE_SESSIONS.isEmpty()) return;
+        synchronized (SILENT_WRITE_WATCHDOG_LOCK) {
+            if (!ACTIVE_SESSIONS.isEmpty()) return;
+            java.util.concurrent.ScheduledFuture<?> task = silentWriteWatchdogTask;
+            silentWriteWatchdogTask = null;
+            if (task != null) {
+                task.cancel(false);
+            }
+        }
+    }
+
+    static boolean isSilentWriteWatchdogRunningForTest() {
+        java.util.concurrent.ScheduledFuture<?> task = silentWriteWatchdogTask;
+        return task != null && !task.isCancelled() && !task.isDone();
+    }
+
+    private static void runSilentWriteWatchdogTick() {
+        try {
+            if (ACTIVE_SESSIONS.isEmpty()) {
+                maybeStopSilentWriteWatchdogIfIdle();
+                return;
+            }
+            reapSilentWriteDeadSessions();
+            if (ACTIVE_SESSIONS.isEmpty()) {
+                maybeStopSilentWriteWatchdogIfIdle();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * CG42 Active Per-Session Silent-Write Dead-Peer Watchdog:
+     * Immediately TCP-RSTs ({@code SO_LINGER=0} via {@link ActiveSession#closeNow()}) ONLY
+     * established Telegram sessions whose first unanswered TX (&gt;= 48B) received 0 upstream RX
+     * for {@code >= 3.5s} (direct Main-DC), {@code >= 5.0s} (L3/MASQUE Main-DC), or {@code >= 6.0s}
+     * (Media-DC), while NEVER reaping idle sessions with 0 unanswered TX, and triggers async
+     * hot-pool replenishment when a dead Main-DC socket is evicted.
+     */
+    public static int reapSilentWriteDeadSessions() {
+        return reapSilentWriteDeadSessions(null);
+    }
+
+    public static int reapSilentWriteDeadSessions(boolean[] outReapedMainDc) {
+        return reapSilentWriteDeadSessionsAt(safeElapsedRealtime(), outReapedMainDc);
+    }
+
+    static int reapSilentWriteDeadSessionsAt(long nowMs, boolean[] outReapedMainDc) {
+        if (isOverlayVpnActive()) {
+            if (outReapedMainDc != null && outReapedMainDc.length > 0) {
+                outReapedMainDc[0] = false;
+            }
+            return 0;
+        }
+        int reaped = 0;
+        boolean reapedMain = false;
+        boolean reapedMainL3 = false;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s == null || !s.telegram || s.systemWide) continue;
+            if (!s.hasReceivedUpstreamRx) continue;
+            if (s.client == null || s.client.isClosed()) continue;
+            long unansweredSince = s.firstUnansweredTxAtMs;
+            if (unansweredSince <= 0L) continue;
+            if (s.hasExplicitTxSizes && s.txBytesSinceReply < SILENT_WRITE_MIN_TX_BYTES) continue;
+            if (s.lastRxAtMs >= unansweredSince) continue;
+            if (nowMs < unansweredSince) continue;
+            long thresholdMs = silentWriteThresholdMs(s.mainDc, s.viaL3Relay);
+            long elapsedMs = nowMs - unansweredSince;
+            if (elapsedMs < thresholdMs) continue;
+            // Protect active large media uploads that are continuously pushing TX bytes.
+            if (!s.mainDc
+                    && s.hasExplicitTxSizes
+                    && s.txBytesSinceReply >= 8_192L
+                    && (nowMs - s.lastTxAtMs) < 2_500L
+                    && elapsedMs < MAX_ACTIVE_UPLOAD_UNREPLIED_MS) {
+                continue;
+            }
+            if (s.closeNow()) {
+                reaped++;
+                if (s.mainDc) {
+                    reapedMain = true;
+                    if (s.viaL3Relay) reapedMainL3 = true;
+                }
+            }
+        }
+        if (outReapedMainDc != null && outReapedMainDc.length > 0) {
+            outReapedMainDc[0] = reapedMain;
+        }
+        if (reaped > 0) {
+            safeLogW("REAPED_SILENT_WRITE_DEAD_SESSIONS count=" + reaped
+                    + " mainDc=" + reapedMain
+                    + " remaining=" + ACTIVE_SESSIONS.size());
+            if (reapedMain) {
+                triggerAsyncHotPoolReplenishAfterSilentWriteReap(reapedMainL3);
+            }
+        }
+        return reaped;
+    }
+
+    private static void triggerAsyncHotPoolReplenishAfterSilentWriteReap(final boolean viaL3Relay) {
+        Runnable hook = silentWriteReplenishHookForTest;
+        if (hook != null) {
+            try { hook.run(); } catch (Throwable ignored) {}
+            return;
+        }
+        if (isOverlayVpnActive()) return;
+        executeL3Probe(() -> {
+            try {
+                if (viaL3Relay || strictL3WhitelistDetected) {
+                    int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
+                    if (masquePort > 0 && ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
+                        ColgramTelegramWsBridge.maintainL3HotPrewarmIfNeeded(appContext);
+                    }
+                } else {
+                    ColgramTelegramWsBridge.warmUp();
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     /**
@@ -1199,6 +1402,11 @@ public class ColgramDpiBypass {
             if (s.client == null || s.client.isClosed()) continue;
             // CG41 P1-1: NEVER reap a healthy idle Main-DC session without an unreplied TX request!
             if (s.pendingReplySinceMs <= 0L) continue;
+            // CG42: Require >= 48B TX since last reply so tiny transport acks during slow LTE sync
+            // never trigger unnecessary RSTs.
+            if (s.hasExplicitTxSizes && s.txBytesSinceReply < MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES) {
+                continue;
+            }
             long pendingMs = nowMs >= s.pendingReplySinceMs ? (nowMs - s.pendingReplySinceMs) : 0L;
             if (pendingMs < thresholdMs) continue;
             // CG41 #15: Allow reaping even when writingUpstream == true once TX write has stalled >= thresholdMs.
@@ -1308,6 +1516,7 @@ public class ColgramDpiBypass {
                 closed++;
             }
         }
+        maybeStopSilentWriteWatchdogIfIdle();
         for (Socket dial : new java.util.ArrayList<>(ACTIVE_DIAL_SOCKETS)) {
             if (dial != null && ACTIVE_DIAL_SOCKETS.remove(dial)) {
                 closeQuietly(dial);
@@ -5389,12 +5598,24 @@ public class ColgramDpiBypass {
 
     private static java.util.List<ColgramProxyChain.Relay> selectL3RelayTopCandidatesExcluding(
             java.util.List<ColgramProxyChain.Relay> relays, String excludedKey) {
+        return selectL3RelayTopCandidatesExcluding(relays, excludedKey, false);
+    }
+
+    static java.util.List<ColgramProxyChain.Relay> selectL3RelayTopCandidatesExcluding(
+            java.util.List<ColgramProxyChain.Relay> relays, String excludedKey, boolean mainDcTarget) {
         if (relays == null || relays.isEmpty()) return java.util.Collections.emptyList();
+        boolean quarantineTier2ForMainDc = mainDcTarget
+                && (ColgramWarpMasqueTunnel.isLocalSocksBridgeStarting()
+                        || ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy());
         java.util.List<ColgramProxyChain.Relay> fresh = new java.util.ArrayList<>(relays.size());
         java.util.List<ColgramProxyChain.Relay> penalized = new java.util.ArrayList<>();
         for (ColgramProxyChain.Relay r : relays) {
             if (r == null || r.dead || r.host == null || r.host.isEmpty() || r.port <= 0) continue;
             if (excludedKey != null && excludedKey.equals(normalizeRelayKey(r.host, r.port))) continue;
+            if (quarantineTier2ForMainDc && !isLocalMasqueBridgeRelay(r)
+                    && ColgramProxyManager.isTier2PublicSocksRelayHostPort(r.host, r.port)) {
+                continue;
+            }
             ColgramProxyChain.applyStabilityStats(r);
             if (isL3RelayPenalized(r.host, r.port)) {
                 penalized.add(r);
@@ -5513,7 +5734,8 @@ public class ColgramDpiBypass {
                 }
             }
 
-            java.util.List<ColgramProxyChain.Relay> top = selectL3RelayTopCandidatesExcluding(relays, failedPinnedKey);
+            java.util.List<ColgramProxyChain.Relay> top =
+                    selectL3RelayTopCandidatesExcluding(relays, failedPinnedKey, telegramTarget && !mediaDcTarget);
             if (top.isEmpty()) return null;
 
             if (isProxyHop) {
@@ -6007,7 +6229,8 @@ public class ColgramDpiBypass {
                 markRelayFailed(pinned.host, pinned.port, signedDc == 2 || signedDc == 4);
             }
 
-            java.util.List<ColgramProxyChain.Relay> top = selectL3RelayTopCandidatesExcluding(relays, failedPinnedKey);
+            java.util.List<ColgramProxyChain.Relay> top =
+                    selectL3RelayTopCandidatesExcluding(relays, failedPinnedKey, !media);
             if (top.isEmpty()) return null;
 
             if (top.size() == 1) {
@@ -6599,7 +6822,7 @@ public class ColgramDpiBypass {
                 buf = borrowRelayBuffer();
                 int n;
                 if (telegramTarget) {
-                    int firstReadTimeoutMs = cellularNetwork ? 6000 : 4000;
+                    int firstReadTimeoutMs = l3RelayFirstReadTimeoutMs(encryptedLoopbackRelay);
                     // Wait cleanly after client init before timing out silent MTProto L3 relays.
                     n = ColgramFirstResponseReader.readFirst(relayDest, buf, firstReadTimeoutMs);
                 } else {

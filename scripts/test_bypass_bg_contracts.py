@@ -500,7 +500,7 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
             sm = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[9])
-            self.assertIn("connectionsManager.colgramIsRawDisconnected()", sm)
+            self.assertIn("// colgram-cg42-no-dup-instant-checkconn", sm)
 
             il = read_text(tmp_path / IMAGE_LOADER_REL)
             self.assertIn('new DispatchQueuePriority("cacheOutQueue", 2)', il)
@@ -656,9 +656,8 @@ public class ImageLoader {
 
             sm_pass1 = read_text(tmp_path / "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
             prep_pass1 = extract_method(sm_pass1, "private void colgramPrepareInstantSend()")
-            self.assertIn("connectionsManager.colgramIsRawDisconnected()", prep_pass1)
-            self.assertIn("Utilities.globalQueue.postRunnable(connectionsManager::checkConnection);", prep_pass1)
-            self.assertNotIn("connectionsManager.checkConnection()", prep_pass1)
+            self.assertIn("// colgram-cg42-no-dup-instant-checkconn", prep_pass1)
+            self.assertNotIn("checkConnection", prep_pass1)
 
             il_pass1 = read_text(il_path)
             self.assertIn('new DispatchQueuePriority("cacheOutQueue", 2)', il_pass1)

@@ -1940,7 +1940,7 @@ class Cg25FixLocksTest(unittest.TestCase):
             "persistWssTransportPreferred(",
             "speculativeWsByRawSocket",
             "hasLiveEstablishedMainDcSession()",
-            "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 256L;",
+            "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 48L;",
             "CONNECT_FAILURE_BASE_DELAY_MS = 400L;",
             "CONNECT_FAILURE_MAX_DELAY_MS = 4000L;",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",

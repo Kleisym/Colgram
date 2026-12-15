@@ -10,6 +10,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -34,6 +35,16 @@ public final class ColgramNewsConfig {
     private static final String KEY_ADDED_FILTER_CUSTOM = "added_filter_custom";
     private static final String KEY_HIDDEN_CHANNELS = "hidden_channel_ids";
     private static final String KEY_BOOKMARKS = "bookmarked_post_keys";
+    private static final String KEY_HIDE_MUTED_CHANNELS = "hide_muted_channels";
+    private static final String KEY_SHOW_ARCHIVED_CHANNELS = "show_archived_channels";
+    private static final String KEY_SELECTED_FOLDER_ID = "selected_folder_id";
+
+    /** Selected folder sentinel values for Sliders / Telegram Folders integration. */
+    public static final int FOLDER_ALL = 0;
+    public static final int FOLDER_ARCHIVED = -2;
+
+    /** Shared per-account flood-wait deadlines (elapsedRealtime ms) across all News RPC subsystems. */
+    private static final ConcurrentHashMap<Integer, Long> ACCOUNT_FLOOD_WAIT_UNTIL_MS = new ConcurrentHashMap<>();
 
     /** Telegram ConnectionsManager states where RPC requests can succeed immediately. */
     public static final int CONNECTION_STATE_CONNECTED = 3;
@@ -237,6 +248,76 @@ public final class ColgramNewsConfig {
         }
     }
 
+    public static boolean isHideMutedChannels(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        return sp != null && sp.getBoolean(KEY_HIDE_MUTED_CHANNELS, false);
+    }
+
+    public static void setHideMutedChannels(Context ctx, boolean hideMuted) {
+        SharedPreferences sp = prefs(ctx);
+        if (sp != null) {
+            sp.edit().putBoolean(KEY_HIDE_MUTED_CHANNELS, hideMuted).apply();
+        }
+    }
+
+    public static boolean isShowArchivedChannels(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        return sp != null && sp.getBoolean(KEY_SHOW_ARCHIVED_CHANNELS, false);
+    }
+
+    public static void setShowArchivedChannels(Context ctx, boolean showArchived) {
+        SharedPreferences sp = prefs(ctx);
+        if (sp != null) {
+            sp.edit().putBoolean(KEY_SHOW_ARCHIVED_CHANNELS, showArchived).apply();
+        }
+    }
+
+    public static int getSelectedFolderId(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        return sp != null ? sp.getInt(KEY_SELECTED_FOLDER_ID, FOLDER_ALL) : FOLDER_ALL;
+    }
+
+    public static void setSelectedFolderId(Context ctx, int folderId) {
+        SharedPreferences sp = prefs(ctx);
+        if (sp != null) {
+            sp.edit().putInt(KEY_SELECTED_FOLDER_ID, folderId).apply();
+        }
+    }
+
+    public static long recordFloodWait(int account, long nowElapsedMs, int floodSeconds) {
+        if (floodSeconds <= 0) {
+            return getFloodWaitUntilMs(account);
+        }
+        int clamped = Math.max(1, Math.min(floodSeconds, 300));
+        long nextUntil = nowElapsedMs + clamped * 1000L;
+        while (true) {
+            Long prev = ACCOUNT_FLOOD_WAIT_UNTIL_MS.get(account);
+            if (prev != null && prev >= nextUntil) {
+                return prev;
+            }
+            if (prev == null) {
+                if (ACCOUNT_FLOOD_WAIT_UNTIL_MS.putIfAbsent(account, nextUntil) == null) {
+                    return nextUntil;
+                }
+            } else if (ACCOUNT_FLOOD_WAIT_UNTIL_MS.replace(account, prev, nextUntil)) {
+                return nextUntil;
+            }
+        }
+    }
+
+    public static long getFloodWaitUntilMs(int account) {
+        Long until = ACCOUNT_FLOOD_WAIT_UNTIL_MS.get(account);
+        return until != null ? until : 0L;
+    }
+
+    public static boolean isFloodWaitActive(int account, long nowElapsedMs) {
+        return getFloodWaitUntilMs(account) > nowElapsedMs;
+    }
+
+    public static void clearFloodWait(int account) {
+        ACCOUNT_FLOOD_WAIT_UNTIL_MS.remove(account);
+    }
+
     public static long getCacheEpoch() {
         return CACHE_EPOCH.get();
     }
@@ -334,6 +415,56 @@ public final class ColgramNewsConfig {
         } catch (NumberFormatException ignored) {
             return 30;
         }
+    }
+
+    /**
+     * Parses star price from Telegram's FLOOD_WAIT_X_OR_STARS_Y error text, or 0 if absent.
+     */
+    public static long parsePaidSearchStars(String errorText) {
+        if (errorText == null || errorText.isEmpty()) {
+            return 0L;
+        }
+        String upper = errorText.toUpperCase(Locale.ROOT);
+        int idx = upper.indexOf("_OR_STARS_");
+        if (idx < 0) {
+            return 0L;
+        }
+        int pos = idx + "_OR_STARS_".length();
+        int end = pos;
+        while (end < upper.length() && Character.isDigit(upper.charAt(end))) {
+            end++;
+        }
+        if (end == pos) {
+            return 0L;
+        }
+        try {
+            return Math.max(0L, Long.parseLong(upper.substring(pos, end)));
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
+    }
+
+    public static boolean isPremiumRequiredError(String errorText) {
+        return errorText != null && "PREMIUM_ACCOUNT_REQUIRED".equalsIgnoreCase(errorText.trim());
+    }
+
+    /**
+     * Combines ML Kit LanguageDetector BCP-47 language code with the pure script heuristic fallback
+     * so mixed RU+EN technical/gaming posts never false-trigger while UK/DE/FR/ES/CJK are detected.
+     */
+    public static boolean isDetectedLangForeign(String detectedLangCode, String fallbackText, boolean targetRu) {
+        if (detectedLangCode != null) {
+            String trimmed = detectedLangCode.trim().toLowerCase(Locale.ROOT);
+            if (!trimmed.isEmpty() && !"und".equals(trimmed) && !"unknown".equals(trimmed)) {
+                int dash = trimmed.indexOf('-');
+                String primary = dash > 0 ? trimmed.substring(0, dash) : trimmed;
+                if (targetRu) {
+                    return !"ru".equals(primary);
+                }
+                return !"en".equals(primary);
+            }
+        }
+        return isForeignLanguageText(fallbackText, targetRu);
     }
 
     /**
@@ -469,25 +600,46 @@ public final class ColgramNewsConfig {
     }
 
     /**
-     * Builds a clean compact single-paragraph preview for the 3-line Telegram Premium digest row
-     * while preserving emojis and collapsing redundant line breaks cleanly.
+     * Compact single-paragraph preview text paired with exact UTF-16 index mapping from
+     * original message offsets into collapsed compact preview offsets so MessageEntity spans
+     * (including TL_messageEntityCustomEmoji) align 1-to-1 without shifting or corrupting offsets.
      */
-    public static String buildCompactPreviewText(String rawText) {
+    public static final class CompactPreviewMap {
+        public final String text;
+        public final int[] origToCompact;
+
+        CompactPreviewMap(String text, int[] origToCompact) {
+            this.text = text;
+            this.origToCompact = origToCompact;
+        }
+
+        public int mapOffset(int origIndex) {
+            if (origToCompact == null || origToCompact.length == 0) {
+                return 0;
+            }
+            if (origIndex <= 0) {
+                return origToCompact[0];
+            }
+            if (origIndex >= origToCompact.length) {
+                return origToCompact[origToCompact.length - 1];
+            }
+            return origToCompact[origIndex];
+        }
+    }
+
+    public static CompactPreviewMap buildCompactPreviewWithMap(String rawText) {
         if (rawText == null || rawText.isEmpty()) {
-            return "";
+            return new CompactPreviewMap("", new int[]{0});
         }
         int len = rawText.length();
+        int[] map = new int[len + 1];
         StringBuilder sb = new StringBuilder(Math.min(len, 320));
         boolean prevSpace = true;
         int limit = Math.min(len, 420);
         for (int i = 0; i < limit; i++) {
             char c = rawText.charAt(i);
-            if (c == '\r' || c == '\n' || c == '\t') {
-                if (!prevSpace) {
-                    sb.append(' ');
-                    prevSpace = true;
-                }
-            } else if (c == ' ') {
+            map[i] = sb.length();
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
                 if (!prevSpace) {
                     sb.append(' ');
                     prevSpace = true;
@@ -501,7 +653,91 @@ public final class ColgramNewsConfig {
         while (outLen > 0 && sb.charAt(outLen - 1) == ' ') {
             outLen--;
         }
-        return sb.substring(0, outLen);
+        for (int i = 0; i < limit; i++) {
+            if (map[i] > outLen) {
+                map[i] = outLen;
+            }
+        }
+        for (int i = limit; i <= len; i++) {
+            map[i] = outLen;
+        }
+        return new CompactPreviewMap(sb.substring(0, outLen), map);
+    }
+
+    /**
+     * Builds a clean compact single-paragraph preview for the 3-line Telegram Premium digest row
+     * while preserving emojis and collapsing redundant line breaks cleanly.
+     */
+    public static String buildCompactPreviewText(String rawText) {
+        return buildCompactPreviewWithMap(rawText).text;
+    }
+
+    /**
+     * Delta-only sync predicate: returns true only if the channel has no cached posts yet or
+     * Telegram's dialog top_message is strictly newer than the newest locally cached post.
+     */
+    public static boolean shouldDeltaFetchChannel(int dialogTopMsgId, int newestCachedMsgId, int cachedPostCount) {
+        if (cachedPostCount <= 0) {
+            return true;
+        }
+        return dialogTopMsgId > 0 && dialogTopMsgId > newestCachedMsgId;
+    }
+
+    /**
+     * Safe chat predicate preventing min=true / TL_channelForbidden / zero-hash chats from
+     * poisoning MessagesController/MessagesStorage or breaking ChatActivity opens.
+     */
+    public static boolean isSafeChannelForCacheOrOpen(
+            boolean isNull, boolean isMin, boolean isForbidden, boolean isChannel, long accessHash) {
+        return !isNull && !isMin && !isForbidden && (!isChannel || accessHash != 0L);
+    }
+
+    /**
+     * Returns true iff incoming chat should replace an existing entry in chatCacheById without
+     * downgrading a full chat to a min/forbidden/zero-hash shell.
+     */
+    public static boolean shouldReplaceCachedChat(
+            boolean existingNull, boolean existingMin, boolean existingForbidden, long existingHash,
+            boolean incomingMin, boolean incomingForbidden, long incomingHash) {
+        if (incomingForbidden) {
+            return false;
+        }
+        boolean existingFull = !existingNull && !existingMin && !existingForbidden && existingHash != 0L;
+        boolean incomingFull = !incomingMin && incomingHash != 0L;
+        if (incomingFull) {
+            return true;
+        }
+        if (existingFull) {
+            return false;
+        }
+        return existingNull || (!incomingMin && existingMin);
+    }
+
+    /**
+     * Fixes the "Добавить все" checkmark state in the Sliders sheet: when custom filtering is off,
+     * all subscribed channels are active in "Добавлены" and display a checkmark.
+     */
+    public static boolean isChannelSelectedInAddedSheet(long dialogId, boolean addedFilterCustom, Set<Long> addedIds) {
+        if (dialogId == 0L) {
+            return false;
+        }
+        if (!addedFilterCustom) {
+            return true;
+        }
+        return addedIds != null && addedIds.contains(dialogId);
+    }
+
+    /**
+     * Computes aspect-ratio-aware height in dp [160..320] for Expanded card single media previews
+     * so portrait infographics aren't aggressively cropped and wide images aren't over-stretched.
+     */
+    public static int computeExpandedMediaHeightDp(int mediaW, int mediaH, int containerWidthDp) {
+        if (mediaW <= 0 || mediaH <= 0 || containerWidthDp <= 0) {
+            return 210;
+        }
+        float ratio = (float) mediaH / (float) mediaW;
+        int target = Math.round(containerWidthDp * ratio);
+        return Math.max(160, Math.min(320, target));
     }
 
     /**

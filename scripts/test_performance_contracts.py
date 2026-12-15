@@ -395,11 +395,8 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
         prep = extract_method(sm, "private void colgramPrepareInstantSend()")
         self.assertIn("connectionsManager.getPauseTime() != 0", prep)
         self.assertIn("connectionsManager.resumeNetworkMaybe()", prep)
-        if "colgramIsRawDisconnected()" in prep:
-            self.assertIn("Utilities.globalQueue.postRunnable(connectionsManager::checkConnection);", prep)
-            self.assertNotIn("connectionsManager.checkConnection()", prep)
-        else:
-            self.assertIn("connectionsManager.checkConnection()", prep)
+        self.assertIn("// colgram-cg42-no-dup-instant-checkconn", prep)
+        self.assertNotIn("checkConnection", prep)
         self.assertIn("!org.colgram.core.ColgramDpiBypass.isBound()", prep)
         self.assertIn("Utilities.globalQueue.postRunnable(org.colgram.core.ColgramDpiBypass::restartIfDead)", prep)
         self.assertNotIn("Thread.sleep", prep)
@@ -425,7 +422,8 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
         ):
             body = extract_method(sm, method_sig)
             self.assertIn("colgramPrepareInstantSend();", body, method_sig)
-            self.assertIn("ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);", body, method_sig)
+            self.assertIn("}, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);", body, method_sig)
+            self.assertNotIn("}, null, null, ConnectionsManager.RequestFlagNeedQuickAck,", body, method_sig)
 
     def test_connections_manager_instant_wake_push_keepalive_and_jni_abi(self):
         cm = read_text(ROOT / "Telegram-Src/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
@@ -439,10 +437,13 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
 
         set_push = extract_method(cm, "public void setPushConnectionEnabled(boolean value)")
         self.assertIn("ColgramConfig.isAlwaysBackgroundEnabled()", set_push)
+        self.assertIn("colgramEnsurePushConnectionEnabled(value);", set_push)
 
         init_fn = extract_method(cm, "public void init(")
         self.assertIn("boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();", init_fn)
-        self.assertIn("native_setPushConnectionEnabled(currentAccount, true);", init_fn)
+        self.assertIn("// colgram-cg42-init-push-state", init_fn)
+        self.assertIn("colgramLastPushEnabledState = effectivePush ? 1 : 0;", init_fn)
+        self.assertNotIn("native_setPushConnectionEnabled(", init_fn)
 
         paused_fn = extract_method(cm, "public void setAppPaused(")
         self.assertIn("if (!value && byScreenState)", paused_fn)
@@ -471,17 +472,20 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
 
         mc = read_text(MSG / "MessagesController.java")
         self.assertIn("connectionsManager.isPushConnectionEnabled() || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()", mc)
-        self.assertIn("updatesStartWaitTime) <= 500", mc)
-        self.assertIn("updatesStartWaitTimePts) <= 500", mc)
-        self.assertIn("updatesStartWaitTimeSeq) <= 500", mc)
-        self.assertIn("updatesStartWaitTimeQts) <= 500", mc)
-        self.assertNotIn("updatesStartWaitTime) <= 1500", mc)
-        self.assertNotIn("updatesStartWaitTimePts) <= 1500", mc)
-        self.assertNotIn("updatesStartWaitTimeSeq) <= 1500", mc)
-        self.assertNotIn("updatesStartWaitTimeQts) <= 1500", mc)
-        self.assertNotIn("updatesStartWaitTime) >= 1500", mc)
-        self.assertNotIn("getUpdatesStartTime(a)) >= 1500", mc)
-        self.assertNotIn("getUpdatesStartTime(type)) <= 1500", mc)
+        self.assertIn("updatesStartWaitTime) <= 1500", mc)
+        self.assertIn("updatesStartWaitTimePts) <= 1500", mc)
+        self.assertIn("updatesStartWaitTimeSeq) <= 1500", mc)
+        self.assertIn("updatesStartWaitTimeQts) <= 1500", mc)
+        self.assertIn("updatesStartWaitTime) >= 1500", mc)
+        self.assertIn("getUpdatesStartTime(a)) >= 1500", mc)
+        self.assertIn("getUpdatesStartTime(type)) <= 1500", mc)
+        self.assertNotIn("updatesStartWaitTime) <= 500", mc)
+        self.assertNotIn("updatesStartWaitTimePts) <= 500", mc)
+        self.assertNotIn("updatesStartWaitTimeSeq) <= 500", mc)
+        self.assertNotIn("updatesStartWaitTimeQts) <= 500", mc)
+        self.assertNotIn("updatesStartWaitTime) >= 500", mc)
+        self.assertNotIn("getUpdatesStartTime(a)) >= 500", mc)
+        self.assertNotIn("getUpdatesStartTime(type)) <= 500", mc)
 
     def test_apply_patches_registers_and_converges_turbo_messaging_patches(self):
         import importlib.util

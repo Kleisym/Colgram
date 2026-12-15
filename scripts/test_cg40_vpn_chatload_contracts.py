@@ -110,9 +110,15 @@ class TestCg40VpnAndChatloadContracts(unittest.TestCase):
             self.assertFalse(pass2, "Pass 2 of cg36_chatload_patches.apply() MUST be strictly idempotent")
 
             # Verify cg24_sync_auth_patches after cg36_chatload_patches stays 100% clean
+            # (except for the CG29 read-RPC instant-send rule explicitly superseded by CG42 FIFO reads)
             cm_after_p1 = (tmp_root / rel_cm).read_text(encoding="utf-8")
 
             def _noop_patch_file(path, old, new, label=""):
+                if (
+                    label == "ConnectionsManager.colgramIsInstantSendRequest keep interactive sends/reads only (CG29)"
+                    and "// colgram-cg42-fifo-read-rpcs" in cm_after_p1
+                ):
+                    return
                 raise AssertionError(f"Unexpected cg24 mutation on {path}: {label}")
 
             cg24_sync_auth_patches._patch_connections_and_presence(str(tmp_root), _noop_patch_file)
@@ -173,12 +179,13 @@ class TestCg40VpnAndChatloadContracts(unittest.TestCase):
                 "colgramDeferEmptyView must be declared exactly once in outer scope (no shadowing)",
             )
 
-            # 5. ConnectionsManager: history RPCs removed from colgramIsInstantSendRequest (FIFO with cancel on stageQueue)
+            # 5. ConnectionsManager: history & read RPCs removed from colgramIsInstantSendRequest (FIFO on stageQueue)
             cm_text = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
             inst_fn = _extract_method(cm_text, "private static boolean colgramIsInstantSendRequest(")
             self.assertIn("// colgram-cg40-fifo-history-rpcs", inst_fn)
+            self.assertIn("// colgram-cg42-fifo-read-rpcs", inst_fn)
             self.assertIn("TL_messages_sendMessage", inst_fn)
-            self.assertIn("TL_messages_readEncryptedHistory", inst_fn)
+            self.assertNotIn("TL_messages_readEncryptedHistory", inst_fn)
             for excluded in (
                 "TL_messages_getHistory",
                 "TL_messages_getPeerDialogs",

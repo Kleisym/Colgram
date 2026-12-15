@@ -14643,13 +14643,21 @@ _SUPERSEDED_TURBO_MARKERS = {
         "                BroadcastReceiver networkStateReceiver = new BroadcastReceiver() {"
     ),
     "ApplicationLoader.java turbo #2": "&& (!mainInterfacePaused || org.colgram.core.ColgramUiBridge.isAppInForeground())) {",
+    "ApplicationLoader.java turbo #3": "// colgram-cg42-fg-skip-connected-refresh",
     "ApplicationLoader.java turbo #4": "ColgramBootJobService.scheduleProxyRefresh(applicationContext);",
     "ImageLoader.java turbo #3": "colgramLottieOutQueue.postRunnable(task, task.cacheImage.priority);",
     "ImageLoader.java turbo #4": "img.runningTask = colgramLottieOutQueue.postRunnable(img.cacheTask, img.priority);",
     "ImageLoader.java turbo #5": "colgramLottieOutQueue.postRunnable(task, task.cacheImage.priority);",
     "ConnectionsManager.java turbo #2": "private static boolean colgramIsInstantSendRequest(TLObject object)",
     "ConnectionsManager.java turbo #4": "colgramNeedConnCheck",
-    "SendMessagesHelper.java turbo #27": "colgramIsRawDisconnected()",
+    "ConnectionsManager.java turbo #5": "// colgram-cg42-push-dedup",
+    "ConnectionsManager.java turbo #6": "// colgram-cg42-init-push-state",
+    "ConnectionsManager.java turbo #7": "// colgram-cg42-setapppaused-safe-push",
+    "ConnectionsManager.java turbo #8": "// colgram-cg42-setapppaused-safe-push",
+    "SendMessagesHelper.java turbo #27": (
+        "colgramIsRawDisconnected()",
+        "// colgram-cg42-no-dup-instant-checkconn",
+    ),
     "FileLoader.java turbo #1": "PRIORITY_VALUE_NORMAL_UP",
 }
 
@@ -15355,14 +15363,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '            long updatesStartWaitTime = updatesStartWaitTimeChannels.get(channelId);\n'
             '            boolean gettingDifferenceChannel = gettingDifferenceChannels.get(channelId, false);\n'
-            '            if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 1500) {\n'
+            '            if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 500) {\n'
             '                if (BuildVars.LOGS_ENABLED) {\n'
             '                    FileLog.d("ADD CHANNEL UPDATE TO QUEUE pts = " + pts + " pts_count = " + pts_count);\n'
         ),
         (
             '            long updatesStartWaitTime = updatesStartWaitTimeChannels.get(channelId);\n'
             '            boolean gettingDifferenceChannel = gettingDifferenceChannels.get(channelId, false);\n'
-            '            if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 500) {\n'
+            '            if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 1500) {\n'
             '                if (BuildVars.LOGS_ENABLED) {\n'
             '                    FileLog.d("ADD CHANNEL UPDATE TO QUEUE pts = " + pts + " pts_count = " + pts_count);\n'
         ),
@@ -15373,14 +15381,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                getMessagesStorage().saveDiffParams(getMessagesStorage().getLastSeqValue(), getMessagesStorage().getLastPtsValue(), getMessagesStorage().getLastDateValue(), getMessagesStorage().getLastQtsValue());\n'
             '            } else if (getMessagesStorage().getLastPtsValue() != pts) {\n'
-            '                if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 1500) {\n'
+            '                if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 500) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d("ADD UPDATE TO QUEUE pts = " + pts + " pts_count = " + pts_count);\n'
         ),
         (
             '                getMessagesStorage().saveDiffParams(getMessagesStorage().getLastSeqValue(), getMessagesStorage().getLastPtsValue(), getMessagesStorage().getLastDateValue(), getMessagesStorage().getLastQtsValue());\n'
             '            } else if (getMessagesStorage().getLastPtsValue() != pts) {\n'
-            '                if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 500) {\n'
+            '                if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 1500) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d("ADD UPDATE TO QUEUE pts = " + pts + " pts_count = " + pts_count);\n'
         ),
@@ -15391,14 +15399,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                getMessagesStorage().saveDiffParams(getMessagesStorage().getLastSeqValue(), getMessagesStorage().getLastPtsValue(), getMessagesStorage().getLastDateValue(), getMessagesStorage().getLastQtsValue());\n'
             '            } else if (getMessagesStorage().getLastSeqValue() != seq) {\n'
-            '                if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 1500) {\n'
+            '                if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 500) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d("ADD UPDATE TO QUEUE seq = " + seq);\n'
         ),
         (
             '                getMessagesStorage().saveDiffParams(getMessagesStorage().getLastSeqValue(), getMessagesStorage().getLastPtsValue(), getMessagesStorage().getLastDateValue(), getMessagesStorage().getLastQtsValue());\n'
             '            } else if (getMessagesStorage().getLastSeqValue() != seq) {\n'
-            '                if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 500) {\n'
+            '                if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 1500) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d("ADD UPDATE TO QUEUE seq = " + seq);\n'
         ),
@@ -15409,14 +15417,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                    long key = updatesQueueChannels.keyAt(a);\n'
             '                    long updatesStartWaitTime = updatesStartWaitTimeChannels.valueAt(a);\n'
-            '                    if (Math.abs(currentTime - updatesStartWaitTime) >= 1500) {\n'
+            '                    if (Math.abs(currentTime - updatesStartWaitTime) >= 500) {\n'
             '                        if (BuildVars.LOGS_ENABLED) {\n'
             '                            FileLog.d("QUEUE CHANNEL " + key + " UPDATES WAIT TIMEOUT - CHECK QUEUE");\n'
         ),
         (
             '                    long key = updatesQueueChannels.keyAt(a);\n'
             '                    long updatesStartWaitTime = updatesStartWaitTimeChannels.valueAt(a);\n'
-            '                    if (Math.abs(currentTime - updatesStartWaitTime) >= 500) {\n'
+            '                    if (Math.abs(currentTime - updatesStartWaitTime) >= 1500) {\n'
             '                        if (BuildVars.LOGS_ENABLED) {\n'
             '                            FileLog.d("QUEUE CHANNEL " + key + " UPDATES WAIT TIMEOUT - CHECK QUEUE");\n'
         ),
@@ -15427,14 +15435,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '\n'
             '            for (int a = 0; a < 3; a++) {\n'
-            '                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 1500) {\n'
+            '                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 500) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d(a + " QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE");\n'
         ),
         (
             '\n'
             '            for (int a = 0; a < 3; a++) {\n'
-            '                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 500) {\n'
+            '                if (getUpdatesStartTime(a) != 0 && Math.abs(currentTime - getUpdatesStartTime(a)) >= 1500) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d(a + " QUEUE UPDATES WAIT TIMEOUT - CHECK QUEUE");\n'
         ),
@@ -15445,14 +15453,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '            } else if (updateState == 1) {\n'
             '                long updatesStartWaitTime = updatesStartWaitTimeChannels.get(channelId);\n'
-            '                if (updatesStartWaitTime != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 1500)) {\n'
+            '                if (updatesStartWaitTime != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 500)) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d("HOLE IN CHANNEL " + channelId + " UPDATES QUEUE - will wait more time");\n'
         ),
         (
             '            } else if (updateState == 1) {\n'
             '                long updatesStartWaitTime = updatesStartWaitTimeChannels.get(channelId);\n'
-            '                if (updatesStartWaitTime != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 500)) {\n'
+            '                if (updatesStartWaitTime != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 1500)) {\n'
             '                    if (BuildVars.LOGS_ENABLED) {\n'
             '                        FileLog.d("HOLE IN CHANNEL " + channelId + " UPDATES QUEUE - will wait more time");\n'
         ),
@@ -15463,14 +15471,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                    a--;\n'
             '                } else if (updateState == 1) {\n'
-            '                    if (getUpdatesStartTime(type) != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - getUpdatesStartTime(type)) <= 1500)) {\n'
+            '                    if (getUpdatesStartTime(type) != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - getUpdatesStartTime(type)) <= 500)) {\n'
             '                        if (BuildVars.LOGS_ENABLED) {\n'
             '                            FileLog.d("HOLE IN UPDATES QUEUE - will wait more time");\n'
         ),
         (
             '                    a--;\n'
             '                } else if (updateState == 1) {\n'
-            '                    if (getUpdatesStartTime(type) != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - getUpdatesStartTime(type)) <= 500)) {\n'
+            '                    if (getUpdatesStartTime(type) != 0 && (anyProceed || Math.abs(System.currentTimeMillis() - getUpdatesStartTime(type)) <= 1500)) {\n'
             '                        if (BuildVars.LOGS_ENABLED) {\n'
             '                            FileLog.d("HOLE IN UPDATES QUEUE - will wait more time");\n'
         ),
@@ -15481,14 +15489,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                        FileLog.d("need get diff short message, pts: " + getMessagesStorage().getLastPtsValue() + " " + updates.pts + " count = " + updates.pts_count);\n'
             '                    }\n'
-            '                    if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 1500) {\n'
+            '                    if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 500) {\n'
             '                        if (updatesStartWaitTimePts == 0) {\n'
             '                            updatesStartWaitTimePts = System.currentTimeMillis();\n'
         ),
         (
             '                        FileLog.d("need get diff short message, pts: " + getMessagesStorage().getLastPtsValue() + " " + updates.pts + " count = " + updates.pts_count);\n'
             '                    }\n'
-            '                    if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 500) {\n'
+            '                    if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 1500) {\n'
             '                        if (updatesStartWaitTimePts == 0) {\n'
             '                            updatesStartWaitTimePts = System.currentTimeMillis();\n'
         ),
@@ -15499,14 +15507,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                                FileLog.d(update + " need get diff, pts: " + getMessagesStorage().getLastPtsValue() + " " + updatesNew.pts + " count = " + updatesNew.pts_count);\n'
             '                            }\n'
-            '                            if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 1500) {\n'
+            '                            if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 500) {\n'
             '                                if (updatesStartWaitTimePts == 0) {\n'
             '                                    updatesStartWaitTimePts = System.currentTimeMillis();\n'
         ),
         (
             '                                FileLog.d(update + " need get diff, pts: " + getMessagesStorage().getLastPtsValue() + " " + updatesNew.pts + " count = " + updatesNew.pts_count);\n'
             '                            }\n'
-            '                            if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 500) {\n'
+            '                            if (gettingDifference || updatesStartWaitTimePts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimePts) <= 1500) {\n'
             '                                if (updatesStartWaitTimePts == 0) {\n'
             '                                    updatesStartWaitTimePts = System.currentTimeMillis();\n'
         ),
@@ -15517,14 +15525,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                                FileLog.d(update + " need get diff, qts: " + getMessagesStorage().getLastQtsValue() + " " + updatesNew.pts);\n'
             '                            }\n'
-            '                            if (gettingDifference || updatesStartWaitTimeQts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeQts) <= 1500) {\n'
+            '                            if (gettingDifference || updatesStartWaitTimeQts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeQts) <= 500) {\n'
             '                                if (updatesStartWaitTimeQts == 0) {\n'
             '                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n'
         ),
         (
             '                                FileLog.d(update + " need get diff, qts: " + getMessagesStorage().getLastQtsValue() + " " + updatesNew.pts);\n'
             '                            }\n'
-            '                            if (gettingDifference || updatesStartWaitTimeQts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeQts) <= 500) {\n'
+            '                            if (gettingDifference || updatesStartWaitTimeQts == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeQts) <= 1500) {\n'
             '                                if (updatesStartWaitTimeQts == 0) {\n'
             '                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n'
         ),
@@ -15535,14 +15543,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                                long updatesStartWaitTime = updatesStartWaitTimeChannels.get(channelId);\n'
             '                                boolean gettingDifferenceChannel = gettingDifferenceChannels.get(channelId, false);\n'
-            '                                if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 1500) {\n'
+            '                                if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 500) {\n'
             '                                    if (updatesStartWaitTime == 0) {\n'
             '                                        updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n'
         ),
         (
             '                                long updatesStartWaitTime = updatesStartWaitTimeChannels.get(channelId);\n'
             '                                boolean gettingDifferenceChannel = gettingDifferenceChannels.get(channelId, false);\n'
-            '                                if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 500) {\n'
+            '                                if (gettingDifferenceChannel || updatesStartWaitTime == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTime) <= 1500) {\n'
             '                                    if (updatesStartWaitTime == 0) {\n'
             '                                        updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n'
         ),
@@ -15553,14 +15561,14 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                    }\n'
             '\n'
-            '                    if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 1500) {\n'
+            '                    if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 500) {\n'
             '                        if (updatesStartWaitTimeSeq == 0) {\n'
             '                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n'
         ),
         (
             '                    }\n'
             '\n'
-            '                    if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 500) {\n'
+            '                    if (gettingDifference || updatesStartWaitTimeSeq == 0 || Math.abs(System.currentTimeMillis() - updatesStartWaitTimeSeq) <= 1500) {\n'
             '                        if (updatesStartWaitTimeSeq == 0) {\n'
             '                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n'
         ),
@@ -15638,7 +15646,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                AndroidUtilities.runOnUIThread(() -> AlertsCreator.processError(currentAccount, error, fragment, req));\n'
             '            }\n'
-            '        }, null, null, ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
+            '        }, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
             '    }\n'
             '\n'
         ),
@@ -15673,7 +15681,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                }\n'
             '            }\n'
-            '        }, null, null, ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
+            '        }, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
             '        if (messageObject != null && messageObject.messageOwner != null) {\n'
             '            messageObject.messageOwner.reqId = reqId;\n'
         ),
@@ -15711,7 +15719,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
             '                    finishRunnable.run();\n'
             '                }\n'
             '            });\n'
-            '        }, null, null, ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
+            '        }, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
             '    }\n'
             '\n'
             '    private final HashMap<Integer, Boolean> waitingForTodoUpdate = new HashMap<>();\n'
@@ -15750,7 +15758,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
             '                    finishRunnable.run();\n'
             '                }\n'
             '            });\n'
-            '        }, null, null, ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
+            '        }, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
             '    }\n'
             '\n'
             '    protected long getVoteSendTime(long pollId) {\n'
@@ -15786,7 +15794,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                org.colgram.core.ColgramBotSync.sendBotReaction(currentAccount, messageObject.getDialogId(), req.msg_id, chosenEmoji, chosenCustomDocId, big, callback);\n'
             '            }\n'
-            '        }, null, null, ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
+            '        }, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
             '    }\n'
             '\n'
         ),
@@ -15821,7 +15829,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                getMessagesStorage().removePendingTask(newTaskId);\n'
             '            }\n'
-            '        }, null, null, ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
+            '        }, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);\n'
             '    }\n'
             '\n'
         ),
@@ -16065,10 +16073,10 @@ _TURBO_MESSAGING_PATCH_SPECS = [
             '    }\n'
             '\n'
             '    private void colgramPrepareInstantSend() {\n'
+            '        // colgram-cg42-no-dup-instant-checkconn\n'
             '        ConnectionsManager connectionsManager = getConnectionsManager();\n'
-            '        if (connectionsManager.getPauseTime() != 0 || connectionsManager.getConnectionState() != ConnectionsManager.ConnectionStateConnected) {\n'
+            '        if (connectionsManager.getPauseTime() != 0) {\n'
             '            connectionsManager.resumeNetworkMaybe();\n'
-            '            connectionsManager.checkConnection();\n'
             '        }\n'
             '        if (org.colgram.core.ColgramConfig.isBuiltinProxyEnabled() && !org.colgram.core.ColgramDpiBypass.isBound()) {\n'
             '            Utilities.globalQueue.postRunnable(org.colgram.core.ColgramDpiBypass::restartIfDead);\n'
@@ -16169,6 +16177,44 @@ _TURBO_MESSAGING_PATCH_SPECS = [
 
 def inject_turbo_messaging_patches(repo_path):
     """Apply and converge instant TX/RX, push keepalive, and turbo avatar/media hunks."""
+    # CG42 idempotent pre-upgrade on already-patched SendMessagesHelper.java:
+    # 1) Stop forcing RequestFlagNeedQuickAck on callers passing null for onQuickAck.
+    # 2) Remove duplicate unthrottled checkConnection() from colgramPrepareInstantSend().
+    sm_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "SendMessagesHelper.java"
+    )
+    if os.path.isfile(sm_path):
+        with open(sm_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            sm_raw = f.read()
+        sm_eol = "\r\n" if "\r\n" in sm_raw else "\n"
+        sm_norm = sm_raw.replace("\r\n", "\n")
+        sm_updated = sm_norm.replace(
+            "}, null, null, ConnectionsManager.RequestFlagNeedQuickAck, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);",
+            "}, null, null, 0, ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);",
+        )
+        old_dup_prep = (
+            "        ConnectionsManager connectionsManager = getConnectionsManager();\n"
+            "        if (connectionsManager.getPauseTime() != 0) {\n"
+            "            connectionsManager.resumeNetworkMaybe();\n"
+            "        }\n"
+            "        if (connectionsManager.colgramIsRawDisconnected()) {\n"
+            "            Utilities.globalQueue.postRunnable(connectionsManager::checkConnection);\n"
+            "        }"
+        )
+        new_clean_prep = (
+            "        // colgram-cg42-no-dup-instant-checkconn\n"
+            "        ConnectionsManager connectionsManager = getConnectionsManager();\n"
+            "        if (connectionsManager.getPauseTime() != 0) {\n"
+            "            connectionsManager.resumeNetworkMaybe();\n"
+            "        }"
+        )
+        if old_dup_prep in sm_updated:
+            sm_updated = sm_updated.replace(old_dup_prep, new_clean_prep, 1)
+        if sm_updated != sm_norm:
+            with open(sm_path, "w", encoding="utf-8", newline="") as f:
+                f.write(sm_updated.replace("\n", sm_eol))
+            print(" [+] Upgraded SendMessagesHelper.java null-onQuickAck flags & removed duplicate checkConnection (CG42)")
+
     for rel_path, label, target, replacement in _TURBO_MESSAGING_PATCH_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         if _has_superseded_marker(full_path, label, _SUPERSEDED_TURBO_MARKERS):
@@ -16183,6 +16229,49 @@ def inject_turbo_messaging_patches(repo_path):
                 print(f" [=] Already patched (Cloak perfClass): {label}")
                 continue
         _patch_file_eol(full_path, target, replacement, label)
+
+
+def inject_cg42_tgnet_chatload_patches(repo_path):
+    """CG42 post-pass: keep FileLoadOperation cellular download cap intact under cellular / slow links."""
+    flo_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoadOperation.java"
+    )
+    if os.path.isfile(flo_path):
+        with open(flo_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            flo_norm = f.read().replace("\r\n", "\n")
+        if "// colgram-cg42-keep-cellular-download-cap" not in flo_norm:
+            old_override = (
+                "        if (boost && !forceSmallChunk && !colgramWifi && priority > FileLoader.PRIORITY_LOW && !isPreloadVideoOperation) {\n"
+                "            downloadChunkSize = isSmallOrThumbOrAvatar\n"
+                "                    ? (totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64)\n"
+                "                    : 1024 * 128;\n"
+                "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
+                "            maxDownloadRequests = 6;\n"
+                "            maxDownloadRequestsBig = 6;\n"
+                "            maxDownloadRequestsAnimation = 6;\n"
+                "        }"
+            )
+            new_override = (
+                "        // colgram-cg42-keep-cellular-download-cap\n"
+                "        if (boost && !forceSmallChunk && !colgramWifi && priority >= FileLoader.PRIORITY_HIGH\n"
+                "                && !isSmallOrThumbOrAvatar && !isPreloadVideoOperation\n"
+                "                && colgramNetType != StatsController.TYPE_MOBILE\n"
+                "                && !ApplicationLoader.isConnectionSlow()\n"
+                "                && !org.colgram.core.ColgramDpiBypass.isCellularNetwork()) {\n"
+                "            downloadChunkSize = 1024 * 128;\n"
+                "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
+                "            maxDownloadRequests = 4;\n"
+                "            maxDownloadRequestsBig = 4;\n"
+                "            maxDownloadRequestsAnimation = 4;\n"
+                "        }"
+            )
+            if old_override in flo_norm:
+                _patch_file_eol(
+                    flo_path,
+                    old_override,
+                    new_override,
+                    "FileLoadOperation.updateParams preserve cellular/slow download cap against 6x256KB override (CG42)",
+                )
 
 
 _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
@@ -20450,6 +20539,14 @@ def main():
     inject_updater_patches(target_repo, patch_file, _patch_file_eol)
     from cg24_sync_auth_patches import apply as inject_cg24_sync_auth_patches
     inject_cg24_sync_auth_patches(target_repo, patch_file, _patch_file_eol)
+    _cg24_read_instant_miss = "ConnectionsManager.colgramIsInstantSendRequest keep interactive sends/reads only (CG29)"
+    if _cg24_read_instant_miss in PATCH_MISSES:
+        _cm_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java")
+        if os.path.exists(_cm_file):
+            with open(_cm_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "// colgram-cg42-fifo-read-rpcs" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg24_read_instant_miss]
+                    print(f" [=] Already patched (CG42 FIFO read RPCs): {_cg24_read_instant_miss}")
     from cg24_miniapp_traffic_patches import apply as inject_cg24_miniapp_traffic_patches
     inject_cg24_miniapp_traffic_patches(target_repo, patch_file, _patch_file_eol)
     from cg24_def_mail_patches import apply as inject_cg24_def_mail_patches
@@ -20489,6 +20586,7 @@ def main():
     inject_cg34_settings_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg35_ui_theme_patches import apply as inject_cg35_ui_theme_patches
     inject_cg35_ui_theme_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    inject_cg42_tgnet_chatload_patches(target_repo)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

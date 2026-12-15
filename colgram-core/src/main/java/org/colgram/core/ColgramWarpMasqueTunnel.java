@@ -994,6 +994,7 @@ private static volatile String udpRelay;
     private static volatile LocalMasqueH2Bridge activeLocalBridge;
     private static volatile int testLocalBridgePortOverride = 0;
     private static volatile Boolean testLocalBridgeHealthyOverride = null;
+    private static volatile Boolean testLocalBridgeStartingOverride = null;
     private static volatile java.util.function.Consumer<String> localBridgeRecycleHookForTest;
     private static volatile long localBridgeLastFailAtMs = 0L;
     private static volatile LocalBridgeStarter localBridgeTestStarter;
@@ -1014,6 +1015,10 @@ private static volatile String udpRelay;
 
     static void setLocalBridgeHealthyForTest(Boolean healthy) {
         testLocalBridgeHealthyOverride = healthy;
+    }
+
+    static void setLocalBridgeStartingForTest(Boolean starting) {
+        testLocalBridgeStartingOverride = starting;
     }
 
     static void setLocalBridgeRecycleHookForTest(java.util.function.Consumer<String> hook) {
@@ -1065,12 +1070,24 @@ private static volatile String udpRelay;
     }
 
     public static boolean isLocalSocksBridgeStarting() {
-        return localBridgeStarting.get();
+        Boolean override = testLocalBridgeStartingOverride;
+        return override != null ? override : localBridgeStarting.get();
+    }
+
+    /**
+     * CG42: Non-destructive liveness probe for cellular->cellular bearer flaps: enqueues a single
+     * H2 PING on the active carrier without tearing down live flows or stopping the bridge.
+     */
+    public static boolean probeLocalBridgeLivenessAsync() {
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        if (bridge == null || !bridge.isAlive()) return false;
+        return bridge.probeCarrierLiveness();
     }
 
     public static void stopLocalSocksBridge() {
         testLocalBridgePortOverride = 0;
         testLocalBridgeHealthyOverride = null;
+        testLocalBridgeStartingOverride = null;
         localBridgeGeneration.incrementAndGet();
         try {
             ColgramTelegramWsBridge.drainL3HotPool();
@@ -1836,13 +1853,21 @@ private static volatile String udpRelay;
      */
     static final class LocalMasqueH2Bridge {
         private static final String EDGE_SNI = "consumer-masque.cloudflareclient.com";
-        private static final String[] H2_EDGE_IPS = {
+        static final String[] H2_EDGE_IPS = {
                 "162.159.198.2", "162.159.198.1", "162.159.193.10", "162.159.197.4"
         };
         private static final byte[] H2_PREFACE =
                 "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
         static final int MAX_TCP_SEG_PAYLOAD = 1200;
         static final long MAX_TX_WINDOW_BYTES = 262_144L;
+        static final long BULK_SMALL_CARRIER_TX_WINDOW_BYTES = 32_768L;
+        static final long BULK_CARRIER_WINDOW_CAP_THRESHOLD_BYTES = 131_072L;
+        static final long H2_HIGH_PRIO_WINDOW_RESERVE_BYTES = 8_192L;
+        static final int H2_MAX_COALESCED_DATA_FRAME_BYTES = 16_384;
+        static final int MAX_TCP_RTO_RETRIES = 8;
+        static final int H2_CARRIER_TCP_USER_TIMEOUT_MS = 18_000;
+        static final int H2_EDGE_CONNECT_CAP_MS = 2_500;
+        static final long[] H2_EDGE_RACE_STAGGER_MS = {0L, 150L, 300L, 450L};
         static final int RX_BUF_INITIAL_CAPACITY = 65_536;
         static final int RX_BUF_CAPACITY = 524_288;
         static final int MAX_BRIDGE_WORKERS = 64;
@@ -1860,9 +1885,9 @@ private static volatile String udpRelay;
         static final int H2_INITIAL_CONN_WINDOW_INCREMENT = H2_INITIAL_WINDOW_BYTES - H2_DEFAULT_WINDOW_BYTES;
         static final int H2_RX_WINDOW_CREDIT_BATCH = 262_144;
         static final long H2_WRITE_STALL_TIMEOUT_MS = 6_000L;
-        static final long H2_SEND_WINDOW_STALL_TIMEOUT_MS = 6_000L;
+        static final long H2_SEND_WINDOW_STALL_TIMEOUT_MS = 12_000L;
         static final long H2_PING_INTERVAL_MS = 15_000L;
-        static final long H2_PING_ACK_TIMEOUT_MS = 6_000L;
+        static final long H2_PING_ACK_TIMEOUT_MS = 12_000L;
         static final long H2_CARRIER_WEDGED_HEALTH_MS = 8_000L;
         static final int H2_MAX_HEALTHY_FAIL_STREAK = 4;
         static final int H2_TX_QUEUE_CAPACITY = 512;
@@ -1990,10 +2015,36 @@ private static volatile String udpRelay;
             return true;
         }
 
+        interface EdgeOpener {
+            H2Carrier open(LocalMasqueH2Bridge owner, MasqueIdentity id,
+                           String edgeIp, int port, int timeoutMs) throws Exception;
+        }
+
+        private static volatile EdgeOpener edgeOpenerForTest;
+
+        static void setEdgeOpenerForTest(EdgeOpener opener) {
+            edgeOpenerForTest = opener;
+        }
+
         void setCarrierForTest(H2Carrier c) {
             synchronized (carrierLock) {
                 this.interactiveCarrier = c;
             }
+        }
+
+        void registerTcpFlowForTest(MasqueTcpFlow flow) {
+            if (flow != null) {
+                tcpFlows.put(flow.key, flow);
+            }
+        }
+
+        boolean probeCarrierLiveness() {
+            H2Carrier c = interactiveCarrier;
+            return c != null && c.isOpen() && c.enqueueLivenessPingIfIdle();
+        }
+
+        H2Carrier ensureCarrierForTest(long timeoutMs) throws Exception {
+            return ensureCarrier(timeoutMs);
         }
 
         H2Carrier interactiveCarrierForTest() { return interactiveCarrier; }
@@ -2158,32 +2209,30 @@ private static volatile String udpRelay;
             }
 
             // Leader dials completely OFF carrierLock so close()/recycleCarrier() never block!
+            // CG42: Race H2_EDGE_IPS in parallel (staggered 0/150/300/450ms, 2.5s connect cap)
+            // instead of 4x4s = 16s serial timeout when edge[0] is blackholed.
             H2Carrier opened = null;
             Exception lastErr = null;
             boolean reenrolled = false;
             try {
-                int perEdge = (int) Math.max(2_000L, Math.min(timeoutMs, 4_000L));
-                outer:
+                int perEdge = (int) Math.max(1_000L, Math.min(timeoutMs, H2_EDGE_CONNECT_CAP_MS));
                 while (true) {
                     MasqueIdentity id = identity;
                     if (id == null) throw new IOException("no MASQUE identity");
-                    boolean spkiMismatch = false;
-                    for (String ip : H2_EDGE_IPS) {
-                        if (closed || carrierEpoch.get() != attempt.epoch) {
-                            throw new IOException("bridge closed");
-                        }
-                        try {
-                            opened = H2Carrier.open(this, id, ip, 443, perEdge);
-                            break outer;
-                        } catch (Exception e) {
-                            lastErr = e;
-                            if (isSpkiPinMismatch(e)) {
-                                spkiMismatch = true;
-                                break;
-                            }
-                        }
+                    if (closed || carrierEpoch.get() != attempt.epoch) {
+                        throw new IOException("bridge closed");
                     }
-                    if (spkiMismatch && !reenrolled && !closed && carrierEpoch.get() == attempt.epoch) {
+                    AtomicBoolean spkiMismatch = new AtomicBoolean(false);
+                    java.util.concurrent.atomic.AtomicReference<Exception> raceErr =
+                            new java.util.concurrent.atomic.AtomicReference<>();
+                    opened = raceEdgeIpsParallel(id, attempt.epoch, perEdge, spkiMismatch, raceErr);
+                    if (opened != null) {
+                        break;
+                    }
+                    if (raceErr.get() != null) {
+                        lastErr = raceErr.get();
+                    }
+                    if (spkiMismatch.get() && !reenrolled && !closed && carrierEpoch.get() == attempt.epoch) {
                         reenrolled = true;
                         safeLogW("MASQUE edge SPKI pin mismatch; clearing cached identity and re-enrolling once");
                         clearCachedLocalIdentity(appContext);
@@ -2233,6 +2282,95 @@ private static volatile String udpRelay;
                 }
                 throw ex;
             }
+        }
+
+        private H2Carrier raceEdgeIpsParallel(final MasqueIdentity id,
+                                              final long expectedEpoch,
+                                              final int perEdgeTimeoutMs,
+                                              final AtomicBoolean outSpkiMismatch,
+                                              final java.util.concurrent.atomic.AtomicReference<Exception> outLastErr) {
+            final EdgeOpener opener = edgeOpenerForTest != null ? edgeOpenerForTest : H2Carrier::open;
+            final int count = H2_EDGE_IPS.length;
+            final Object raceLock = new Object();
+            final H2Carrier[] winner = new H2Carrier[1];
+            final boolean[] finished = new boolean[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicInteger remaining = new AtomicInteger(count);
+            final Thread[] racers = new Thread[count];
+
+            for (int i = 0; i < count; i++) {
+                final String edgeIp = H2_EDGE_IPS[i];
+                final long staggerMs = i < H2_EDGE_RACE_STAGGER_MS.length
+                        ? H2_EDGE_RACE_STAGGER_MS[i]
+                        : (i * 150L);
+                Thread racer = new Thread(() -> {
+                    H2Carrier candidate = null;
+                    boolean claimed = false;
+                    try {
+                        if (staggerMs > 0L) {
+                            Thread.sleep(staggerMs);
+                        }
+                        synchronized (raceLock) {
+                            if (finished[0] || winner[0] != null) return;
+                        }
+                        if (closed || carrierEpoch.get() != expectedEpoch) return;
+                        candidate = opener.open(this, id, edgeIp, 443, perEdgeTimeoutMs);
+                        if (candidate != null) {
+                            synchronized (raceLock) {
+                                if (!finished[0] && winner[0] == null
+                                        && !closed && carrierEpoch.get() == expectedEpoch) {
+                                    winner[0] = candidate;
+                                    finished[0] = true;
+                                    claimed = true;
+                                    latch.countDown();
+                                }
+                            }
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } catch (Exception err) {
+                        outLastErr.set(err);
+                        if (isSpkiPinMismatch(err)) {
+                            outSpkiMismatch.set(true);
+                        }
+                    } finally {
+                        if (!claimed && candidate != null) {
+                            try { candidate.close(); } catch (Throwable ignored) {}
+                        }
+                        if (remaining.decrementAndGet() == 0) {
+                            synchronized (raceLock) {
+                                finished[0] = true;
+                            }
+                            latch.countDown();
+                        }
+                    }
+                }, "colgram-masque-edge-" + i);
+                racer.setDaemon(true);
+                installUncaughtHandler(racer);
+                racers[i] = racer;
+                racer.start();
+            }
+
+            long maxStagger = count > 0
+                    ? H2_EDGE_RACE_STAGGER_MS[Math.min(count - 1, H2_EDGE_RACE_STAGGER_MS.length - 1)]
+                    : 0L;
+            long waitBudgetMs = perEdgeTimeoutMs + maxStagger + 200L;
+            try {
+                latch.await(waitBudgetMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            H2Carrier won;
+            synchronized (raceLock) {
+                finished[0] = true;
+                won = winner[0];
+            }
+            for (Thread racer : racers) {
+                if (racer != null) {
+                    racer.interrupt();
+                }
+            }
+            return won;
         }
 
         H2Carrier selectCarrierForDestination(boolean interactive, long timeoutMs) throws Exception {
@@ -2598,10 +2736,10 @@ private static volatile String udpRelay;
             return 49152 + Math.floorMod(p, 15000);
         }
 
-        private void dispatchInboundIp(byte[] ip) {
-            if (ip == null || ip.length < 20 || ((ip[0] >>> 4) & 0xf) != 4) return;
+        private MasqueTcpFlow dispatchInboundIp(byte[] ip) {
+            if (ip == null || ip.length < 20 || ((ip[0] >>> 4) & 0xf) != 4) return null;
             int ihl = (ip[0] & 0x0f) * 4;
-            if (ihl < 20 || ip.length < ihl) return;
+            if (ihl < 20 || ip.length < ihl) return null;
             int proto = ip[9] & 0xff;
             if (proto == 6 && ip.length >= ihl + 20) {
                 int sport = ((ip[ihl] & 0xff) << 8) | (ip[ihl + 1] & 0xff);
@@ -2610,6 +2748,7 @@ private static volatile String udpRelay;
                 MasqueTcpFlow f = tcpFlows.get(k);
                 if (f != null) {
                     f.onInboundSegment(ip, ihl);
+                    return f;
                 }
             } else if (proto == 17 && ip.length >= ihl + 8) {
                 int dport = ((ip[ihl + 2] & 0xff) << 8) | (ip[ihl + 3] & 0xff);
@@ -2619,6 +2758,7 @@ private static volatile String udpRelay;
                     w.complete(payload);
                 }
             }
+            return null;
         }
 
         private void tickTimers() {
@@ -2707,14 +2847,16 @@ private static volatile String udpRelay;
             private static final byte[] PING_PAYLOAD = "cgmping!".getBytes(StandardCharsets.US_ASCII);
 
             private static final class TxItem {
-                final byte[] wireFrame;
+                final byte[] wireOrCapsule;
                 final int dataPayloadLen;
                 final int priority;
+                final boolean dataCapsule;
 
-                TxItem(byte[] wireFrame, int dataPayloadLen, int priority) {
-                    this.wireFrame = wireFrame;
+                TxItem(byte[] wireOrCapsule, int dataPayloadLen, int priority, boolean dataCapsule) {
+                    this.wireOrCapsule = wireOrCapsule;
                     this.dataPayloadLen = dataPayloadLen;
                     this.priority = priority;
+                    this.dataCapsule = dataCapsule;
                 }
             }
 
@@ -2751,6 +2893,7 @@ private static volatile String udpRelay;
             private int capsuleReadOff = 0;
             private int capsuleWriteOff = 0;
             private int capsuleCompactions = 0;
+            private final List<MasqueTcpFlow> batchTouchedFlows = new ArrayList<>(4);
             private Thread txThread;
             private java.util.function.Consumer<byte[]> testPacketSink;
 
@@ -2823,7 +2966,25 @@ private static volatile String udpRelay;
 
             byte[] pollNextWritableFrameForTest() {
                 TxItem item = pollNextWritableItemLocked();
-                return item != null ? item.wireFrame : null;
+                if (item == null) return null;
+                return item.dataCapsule
+                        ? encodeSingleH2Frame(0x0, 0x0, 1, item.wireOrCapsule)
+                        : item.wireOrCapsule;
+            }
+
+            byte[] pollNextCoalescedWireFrameForTest() {
+                TxItem h2Ctrl = h2CtrlQueue.poll();
+                if (h2Ctrl != null) return h2Ctrl.wireOrCapsule;
+                return pollNextCoalescedDataFrameLocked(new ByteArrayOutputStream(4_096));
+            }
+
+            boolean enqueueLivenessPingIfIdle() {
+                if (!open) return false;
+                if (pingSentAtMs == 0L) {
+                    pingSentAtMs = nowMs();
+                    enqueueControlFrame(0x6, 0x0, 0, PING_PAYLOAD);
+                }
+                return true;
             }
 
             boolean isWedgedAt(long now) {
@@ -2837,7 +2998,7 @@ private static volatile String udpRelay;
                     return true;
                 }
                 long pStart = pingSentAtMs;
-                if (pStart > 0L && now >= pStart && (now - pStart) > H2_CARRIER_WEDGED_HEALTH_MS) {
+                if (pStart > 0L && now >= pStart && (now - pStart) > H2_PING_ACK_TIMEOUT_MS) {
                     return true;
                 }
                 return false;
@@ -2899,10 +3060,10 @@ private static volatile String udpRelay;
                     } catch (Throwable ignored) {}
                     protectIfSystemDpi(raw);
                     raw.connect(new InetSocketAddress(edgeIp, port), timeoutMs);
-                    // CG39 RC2: Apply kernel TCP_USER_TIMEOUT (8s) + TCP keepalive (15/5/3) on the
-                    // raw H2 carrier socket so silent LTE NAT/tower blackholes die in <=8s instead of 15 min!
+                    // CG42: Apply kernel TCP_USER_TIMEOUT (18s) + TCP keepalive (15/5/3) on the
+                    // raw H2 carrier socket so brief LTE RF fades survive cleanly while dead peers still reap.
                     try {
-                        ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, 8_000);
+                        ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, H2_CARRIER_TCP_USER_TIMEOUT_MS);
                     } catch (Throwable ignored) {}
                     raw.setSoTimeout(timeoutMs);
                     Socket split = new HelloRecordSplitSocket(raw, EDGE_SNI);
@@ -3063,12 +3224,11 @@ private static volatile String udpRelay;
                 appendQuicVarint(cap, ipv4.length);
                 cap.write(ipv4);
                 byte[] capBytes = cap.toByteArray();
-                byte[] wire = encodeSingleH2Frame(0x0, 0x0, 1, capBytes);
                 if (!asyncTxActive) {
-                    writeRawSync(wire);
+                    writeRawSync(encodeSingleH2Frame(0x0, 0x0, 1, capBytes));
                     return;
                 }
-                TxItem item = new TxItem(wire, capBytes.length, priority);
+                TxItem item = new TxItem(capBytes, capBytes.length, priority, true);
                 if (priority >= TX_PRIO_CTRL) {
                     if (ctrlQueueSize.get() >= H2_CTRL_QUEUE_CAPACITY) {
                         return;
@@ -3093,7 +3253,7 @@ private static volatile String udpRelay;
             private void enqueueControlFrame(int type, int flags, int streamId, byte[] payload) {
                 if (!open) return;
                 byte[] wire = encodeSingleH2Frame(type, flags, streamId, payload);
-                h2CtrlQueue.offer(new TxItem(wire, 0, TX_PRIO_CTRL));
+                h2CtrlQueue.offer(new TxItem(wire, 0, TX_PRIO_CTRL, false));
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
@@ -3105,7 +3265,7 @@ private static volatile String udpRelay;
                 ByteArrayOutputStream both = new ByteArrayOutputStream(26);
                 writeH2FrameTo(both, 0x8, 0, 0, inc);
                 writeH2FrameTo(both, 0x8, 0, 1, inc);
-                h2CtrlQueue.offer(new TxItem(both.toByteArray(), 0, TX_PRIO_CTRL));
+                h2CtrlQueue.offer(new TxItem(both.toByteArray(), 0, TX_PRIO_CTRL, false));
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
@@ -3130,10 +3290,22 @@ private static volatile String udpRelay;
             private void txLoop() {
                 try {
                     ByteArrayOutputStream batch = new ByteArrayOutputStream(16_384);
+                    ByteArrayOutputStream dataPayload = new ByteArrayOutputStream(H2_MAX_COALESCED_DATA_FRAME_BYTES);
                     while (open) {
                         batch.reset();
-                        TxItem next = pollNextWritableItemLocked();
-                        if (next == null) {
+                        TxItem h2Ctrl;
+                        while (open && batch.size() < 32_768 && (h2Ctrl = h2CtrlQueue.poll()) != null) {
+                            batch.write(h2Ctrl.wireOrCapsule);
+                        }
+                        while (open && batch.size() < 32_768) {
+                            byte[] coalesced = pollNextCoalescedDataFrameLocked(dataPayload);
+                            if (coalesced == null) break;
+                            batch.write(coalesced);
+                            while (open && batch.size() < 32_768 && (h2Ctrl = h2CtrlQueue.poll()) != null) {
+                                batch.write(h2Ctrl.wireOrCapsule);
+                            }
+                        }
+                        if (batch.size() == 0) {
                             synchronized (txWakeLock) {
                                 if (!open) break;
                                 if (h2CtrlQueue.isEmpty() && (!hasWritableDataLocked())) {
@@ -3146,14 +3318,6 @@ private static volatile String udpRelay;
                                 }
                             }
                             continue;
-                        }
-                        batch.write(next.wireFrame);
-                        int frames = 1;
-                        while (open && frames < 16 && batch.size() < 32_768) {
-                            TxItem more = pollNextWritableItemLocked();
-                            if (more == null) break;
-                            batch.write(more.wireFrame);
-                            frames++;
                         }
                         byte[] toSend = batch.toByteArray();
                         writeInFlightSinceMs = nowMs();
@@ -3177,6 +3341,13 @@ private static volatile String udpRelay;
                 return !ctrlQueue.isEmpty() || !mainDcQueue.isEmpty() || !txQueue.isEmpty();
             }
 
+            private boolean canBulkConsumeWindowLocked(int dataLen) {
+                // CG42: Reserve 8,192B H2 send-window headroom exclusively for ctrlQueue + mainDcQueue
+                // so bulk Media-DC uploads NEVER HOL-starve interactive Telegram sendMessage RPCs!
+                return (peerConnSendWindow - dataLen) >= H2_HIGH_PRIO_WINDOW_RESERVE_BYTES
+                        && (peerStreamSendWindow - dataLen) >= H2_HIGH_PRIO_WINDOW_RESERVE_BYTES;
+            }
+
             private boolean hasWritableDataLocked() {
                 TxItem ctrlPeek = ctrlQueue.peek();
                 if (ctrlPeek != null) {
@@ -3190,8 +3361,64 @@ private static volatile String udpRelay;
                 }
                 TxItem peek = txQueue.peek();
                 if (peek == null) return false;
-                return peerConnSendWindow >= peek.dataPayloadLen
-                        && peerStreamSendWindow >= peek.dataPayloadLen;
+                return canBulkConsumeWindowLocked(peek.dataPayloadLen);
+            }
+
+            private byte[] pollNextCoalescedDataFrameLocked(ByteArrayOutputStream payloadScratch) {
+                payloadScratch.reset();
+                synchronized (txWakeLock) {
+                    int frameLimit = Math.max(1, Math.min(peerMaxFrameSize, H2_MAX_COALESCED_DATA_FRAME_BYTES));
+                    while (true) {
+                        int curLen = payloadScratch.size();
+                        TxItem ctrlPeek = ctrlQueue.peek();
+                        if (ctrlPeek != null) {
+                            int need = ctrlPeek.dataPayloadLen;
+                            if (curLen > 0 && curLen + need > frameLimit) break;
+                            if (peerConnSendWindow < need || peerStreamSendWindow < need) break;
+                            TxItem takenCtrl = ctrlQueue.poll();
+                            if (takenCtrl == null) continue;
+                            ctrlQueueSize.decrementAndGet();
+                            if (need > 0) {
+                                peerConnSendWindow -= need;
+                                peerStreamSendWindow -= need;
+                            }
+                            peerWindowStalledSinceMs = 0L;
+                            payloadScratch.write(takenCtrl.wireOrCapsule, 0, takenCtrl.wireOrCapsule.length);
+                            continue;
+                        }
+                        TxItem mainPeek = mainDcQueue.peek();
+                        if (mainPeek != null) {
+                            int need = mainPeek.dataPayloadLen;
+                            if (curLen > 0 && curLen + need > frameLimit) break;
+                            if (peerConnSendWindow < need || peerStreamSendWindow < need) break;
+                            TxItem takenMain = mainDcQueue.poll();
+                            if (takenMain == null) continue;
+                            mainDcQueueSize.decrementAndGet();
+                            if (need > 0) {
+                                peerConnSendWindow -= need;
+                                peerStreamSendWindow -= need;
+                            }
+                            peerWindowStalledSinceMs = 0L;
+                            payloadScratch.write(takenMain.wireOrCapsule, 0, takenMain.wireOrCapsule.length);
+                            continue;
+                        }
+                        TxItem bulkPeek = txQueue.peek();
+                        if (bulkPeek == null) break;
+                        int need = bulkPeek.dataPayloadLen;
+                        if (curLen > 0 && curLen + need > frameLimit) break;
+                        if (!canBulkConsumeWindowLocked(need)) break;
+                        TxItem takenBulk = txQueue.poll();
+                        if (takenBulk == null) continue;
+                        if (need > 0) {
+                            peerConnSendWindow -= need;
+                            peerStreamSendWindow -= need;
+                        }
+                        peerWindowStalledSinceMs = 0L;
+                        payloadScratch.write(takenBulk.wireOrCapsule, 0, takenBulk.wireOrCapsule.length);
+                    }
+                }
+                if (payloadScratch.size() == 0) return null;
+                return encodeSingleH2Frame(0x0, 0x0, 1, payloadScratch.toByteArray());
             }
 
             private TxItem pollNextWritableItemLocked() {
@@ -3238,8 +3465,7 @@ private static volatile String udpRelay;
                     }
                     TxItem peek = txQueue.peek();
                     if (peek == null) return null;
-                    if (peerConnSendWindow < peek.dataPayloadLen
-                            || peerStreamSendWindow < peek.dataPayloadLen) {
+                    if (!canBulkConsumeWindowLocked(peek.dataPayloadLen)) {
                         return null;
                     }
                     TxItem taken = txQueue.poll();
@@ -3437,27 +3663,72 @@ private static volatile String udpRelay;
                 capsuleWriteOff += len;
             }
 
-            private void dispatchPacket(byte[] pkt) {
+            private MasqueTcpFlow dispatchPacket(byte[] pkt) {
                 java.util.function.Consumer<byte[]> sink = testPacketSink;
                 if (sink != null) {
                     sink.accept(pkt);
+                    return null;
                 } else if (owner != null) {
-                    owner.dispatchInboundIp(pkt);
+                    return owner.dispatchInboundIp(pkt);
                 }
+                return null;
             }
 
             private void drainCapsules() {
-                while ((capsuleWriteOff - capsuleReadOff) >= 2) {
-                    byte[] buf = capsuleBuf;
-                    int r = capsuleReadOff;
-                    int w = capsuleWriteOff;
-                    int avail = w - r;
-                    // CG39 RC2: ALWAYS parse RFC 9297/9484 capsule type 0x00 (DATAGRAM) FIRST,
-                    // BEFORE any bare-IPv4 heuristic, so 2-byte QUIC varints (0x40..0x7f) are
-                    // NEVER misparsed as bare IPv4 headers!
-                    if (buf[r] == 0x00) {
+                MasqueTcpFlow singleTouched = null;
+                batchTouchedFlows.clear();
+                try {
+                    while ((capsuleWriteOff - capsuleReadOff) >= 2) {
+                        byte[] buf = capsuleBuf;
+                        int r = capsuleReadOff;
+                        int w = capsuleWriteOff;
+                        int avail = w - r;
+                        // CG39 RC2: ALWAYS parse RFC 9297/9484 capsule type 0x00 (DATAGRAM) FIRST,
+                        // BEFORE any bare-IPv4 heuristic, so 2-byte QUIC varints (0x40..0x7f) are
+                        // NEVER misparsed as bare IPv4 headers!
+                        if (buf[r] == 0x00) {
+                            long[] typeV = readQuicVarint(buf, r, w);
+                            if (typeV == null || typeV[0] != 0L) break;
+                            int typeLen = (int) typeV[1];
+                            long[] lenV = readQuicVarint(buf, r + typeLen, w);
+                            if (lenV == null) break;
+                            int lenLen = (int) lenV[1];
+                            int hdrLen = typeLen + lenLen;
+                            long capLenL = lenV[0];
+                            if (capLenL < 0 || capLenL > 65_535L) {
+                                capsuleReadOff = 0;
+                                capsuleWriteOff = 0;
+                                return;
+                            }
+                            int total = hdrLen + (int) capLenL;
+                            if (avail < total) break;
+                            seenFramedCapsule = true;
+                            byte[] pkt = Arrays.copyOfRange(buf, r + hdrLen, r + total);
+                            capsuleReadOff = r + total;
+                            if (capsuleReadOff == capsuleWriteOff) {
+                                capsuleReadOff = 0;
+                                capsuleWriteOff = 0;
+                            }
+                            singleTouched = recordBatchTouchedFlow(singleTouched, dispatchPacket(pkt));
+                            continue;
+                        }
+                        // Parse non-zero QUIC varint capsules (including 2-byte 0x40..0x7f types) cleanly,
+                        // only treating input as bare IPv4 if no framed capsule was ever seen AND the header
+                        // passes strict IPv4 IHL + protocol + header-checksum validation.
+                        if (!seenFramedCapsule && looksLikeBareIpv4Packet(buf, r, avail)) {
+                            int total = ((buf[r + 2] & 0xff) << 8) | (buf[r + 3] & 0xff);
+                            if (avail < total) break;
+                            byte[] pkt = Arrays.copyOfRange(buf, r, r + total);
+                            capsuleReadOff = r + total;
+                            if (capsuleReadOff == capsuleWriteOff) {
+                                capsuleReadOff = 0;
+                                capsuleWriteOff = 0;
+                            }
+                            singleTouched = recordBatchTouchedFlow(singleTouched, dispatchPacket(pkt));
+                            continue;
+                        }
                         long[] typeV = readQuicVarint(buf, r, w);
-                        if (typeV == null || typeV[0] != 0L) break;
+                        if (typeV == null) break;
                         int typeLen = (int) typeV[1];
                         long[] lenV = readQuicVarint(buf, r + typeLen, w);
                         if (lenV == null) break;
@@ -3472,69 +3743,56 @@ private static volatile String udpRelay;
                         int total = hdrLen + (int) capLenL;
                         if (avail < total) break;
                         seenFramedCapsule = true;
-                        byte[] pkt = Arrays.copyOfRange(buf, r + hdrLen, r + total);
+                        byte[] pkt = (typeV[0] == 0L) ? Arrays.copyOfRange(buf, r + hdrLen, r + total) : null;
                         capsuleReadOff = r + total;
                         if (capsuleReadOff == capsuleWriteOff) {
                             capsuleReadOff = 0;
                             capsuleWriteOff = 0;
                         }
-                        dispatchPacket(pkt);
-                        continue;
-                    }
-                    // Parse non-zero QUIC varint capsules (including 2-byte 0x40..0x7f types) cleanly,
-                    // only treating input as bare IPv4 if no framed capsule was ever seen AND the header
-                    // passes strict IPv4 IHL + protocol + header-checksum validation.
-                    if (!seenFramedCapsule && looksLikeBareIpv4Packet(buf, r, avail)) {
-                        int total = ((buf[r + 2] & 0xff) << 8) | (buf[r + 3] & 0xff);
-                        if (avail < total) break;
-                        byte[] pkt = Arrays.copyOfRange(buf, r, r + total);
-                        capsuleReadOff = r + total;
-                        if (capsuleReadOff == capsuleWriteOff) {
-                            capsuleReadOff = 0;
-                            capsuleWriteOff = 0;
+                        if (pkt != null) {
+                            singleTouched = recordBatchTouchedFlow(singleTouched, dispatchPacket(pkt));
                         }
-                        dispatchPacket(pkt);
-                        continue;
                     }
-                    long[] typeV = readQuicVarint(buf, r, w);
-                    if (typeV == null) break;
-                    int typeLen = (int) typeV[1];
-                    long[] lenV = readQuicVarint(buf, r + typeLen, w);
-                    if (lenV == null) break;
-                    int lenLen = (int) lenV[1];
-                    int hdrLen = typeLen + lenLen;
-                    long capLenL = lenV[0];
-                    if (capLenL < 0 || capLenL > 65_535L) {
-                        capsuleReadOff = 0;
-                        capsuleWriteOff = 0;
-                        return;
-                    }
-                    int total = hdrLen + (int) capLenL;
-                    if (avail < total) break;
-                    seenFramedCapsule = true;
-                    byte[] pkt = (typeV[0] == 0L) ? Arrays.copyOfRange(buf, r + hdrLen, r + total) : null;
-                    capsuleReadOff = r + total;
                     if (capsuleReadOff == capsuleWriteOff) {
                         capsuleReadOff = 0;
                         capsuleWriteOff = 0;
+                        if (capsuleBuf.length > 131_072) {
+                            capsuleBuf = new byte[32_768];
+                        }
+                    } else if (capsuleReadOff > 0 && capsuleReadOff >= (capsuleBuf.length >>> 1)) {
+                        int rem = capsuleWriteOff - capsuleReadOff;
+                        System.arraycopy(capsuleBuf, capsuleReadOff, capsuleBuf, 0, rem);
+                        capsuleReadOff = 0;
+                        capsuleWriteOff = rem;
+                        capsuleCompactions++;
                     }
-                    if (pkt != null) {
-                        dispatchPacket(pkt);
+                } finally {
+                    // CG42 Zero-Delay Batch-End ACK (0ms instead of 30-47ms timer lag):
+                    // synchronously flush pending ACKs for every flow touched in this H2 DATA batch!
+                    if (singleTouched != null) {
+                        if (batchTouchedFlows.isEmpty()) {
+                            singleTouched.flushPendingAck();
+                        } else {
+                            for (int i = 0; i < batchTouchedFlows.size(); i++) {
+                                batchTouchedFlows.get(i).flushPendingAck();
+                            }
+                            batchTouchedFlows.clear();
+                        }
                     }
                 }
-                if (capsuleReadOff == capsuleWriteOff) {
-                    capsuleReadOff = 0;
-                    capsuleWriteOff = 0;
-                    if (capsuleBuf.length > 131_072) {
-                        capsuleBuf = new byte[32_768];
-                    }
-                } else if (capsuleReadOff > 0 && capsuleReadOff >= (capsuleBuf.length >>> 1)) {
-                    int rem = capsuleWriteOff - capsuleReadOff;
-                    System.arraycopy(capsuleBuf, capsuleReadOff, capsuleBuf, 0, rem);
-                    capsuleReadOff = 0;
-                    capsuleWriteOff = rem;
-                    capsuleCompactions++;
+            }
+
+            private MasqueTcpFlow recordBatchTouchedFlow(MasqueTcpFlow single, MasqueTcpFlow flow) {
+                if (flow == null) return single;
+                if (single == null) return flow;
+                if (single == flow) return single;
+                if (batchTouchedFlows.isEmpty()) {
+                    batchTouchedFlows.add(single);
+                    batchTouchedFlows.add(flow);
+                } else if (!batchTouchedFlows.contains(flow)) {
+                    batchTouchedFlows.add(flow);
                 }
+                return single;
             }
 
             private static boolean looksLikeBareIpv4Packet(byte[] buf, int off, int len) {
@@ -3698,6 +3956,34 @@ private static volatile String udpRelay;
 
             int txUnackedCountForTest() {
                 synchronized (lock) { return txUnacked.size(); }
+            }
+
+            int headRetriesForTest() {
+                synchronized (lock) {
+                    TxSeg head = txUnacked.peekFirst();
+                    return head != null ? head.retries : 0;
+                }
+            }
+
+            long effectiveMaxTxWindowBytes() {
+                // CG42: Cap non-interactive bulk flow TX window to 32KB when H2 carrier connection
+                // window <= 128KB so bulk uploads never overfill the shared RFC 7540 send window.
+                if (!interactive && carrier != null
+                        && carrier.peerConnSendWindow() <= BULK_CARRIER_WINDOW_CAP_THRESHOLD_BYTES) {
+                    return BULK_SMALL_CARRIER_TX_WINDOW_BYTES;
+                }
+                return MAX_TX_WINDOW_BYTES;
+            }
+
+            void flushPendingAck() {
+                synchronized (lock) {
+                    if (closed || !synAcked || pendingAckSegs <= 0) return;
+                    pendingAckSegs = 0;
+                    pendingAckSinceMs = 0L;
+                    try {
+                        emitSegmentLocked(sndNxt, null, 0x10, false);
+                    } catch (Throwable ignored) {}
+                }
             }
 
             void setTestTxSink(java.util.function.Consumer<byte[]> sink) {
@@ -3888,7 +4174,8 @@ private static volatile String udpRelay;
                         // so outbound data never blasts unbounded segments into txUnacked.
                         while (!closed) {
                             long inFlight = (sndNxt - sndUna) & 0xffffffffL;
-                            long limit = Math.max(MAX_TCP_SEG_PAYLOAD * 4L, Math.min(peerAdvWnd, MAX_TX_WINDOW_BYTES));
+                            long limit = Math.max(MAX_TCP_SEG_PAYLOAD * 4L,
+                                    Math.min(peerAdvWnd, effectiveMaxTxWindowBytes()));
                             if (inFlight < limit) break;
                             try {
                                 lock.wait(100L);
@@ -3975,9 +4262,17 @@ private static volatile String udpRelay;
                     if (txUnacked.isEmpty()) return;
                     TxSeg head = txUnacked.peekFirst();
                     if (head == null) return;
-                    long segRto = Math.min(MAX_RTO_MS, rtoMs << Math.min(3, head.retries));
+                    // CG42: Pause RTO while locally queued behind peer H2 flow-control window
+                    // so we never burn head.retries or emit spurious RTO duplicate packets!
+                    if (carrier != null && carrier.peerWindowStalledSinceMs() > 0L) {
+                        if (now > head.lastSentMs) {
+                            head.lastSentMs = now;
+                        }
+                        return;
+                    }
+                    long segRto = Math.min(MAX_RTO_MS, rtoMs << Math.min(4, head.retries));
                     if (now - head.lastSentMs < segRto) return;
-                    if (head.retries >= 5) {
+                    if (head.retries >= MAX_TCP_RTO_RETRIES) {
                         closed = true;
                         rxEof = true;
                         txUnacked.clear();

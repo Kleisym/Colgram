@@ -100,6 +100,16 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             cm_after_p1 = (tmp_root / rel_cm).read_text(encoding="utf-8")
 
             def _noop_patch_file(path, old, new, label=""):
+                if (
+                    label == "ConnectionsManager.colgramIsInstantSendRequest keep interactive sends/reads only (CG29)"
+                    and "// colgram-cg42-fifo-read-rpcs" in cm_after_p1
+                ):
+                    self.assertNotIn(
+                        old,
+                        cm_after_p1,
+                        "Superseded CG29 patch must NOT match CG42 ConnectionsManager",
+                    )
+                    return False
                 raise AssertionError(f"Unexpected cg24 patch on already-patched {path}: {label}")
 
             cg24_sync_auth_patches._patch_connections_and_presence(str(tmp_root), _noop_patch_file)
@@ -130,7 +140,7 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             # guarded reapWedgedUpdatingMainDcSessions(6_000L) + checkConnection() on Utilities.globalQueue
             # BEFORE colgramScheduleEmptyChatHistoryReload(true, true).
             t9_idx = ca_text.index("// colgram-cg40-no-premature-empty-9s-v4")
-            t9_window = ca_text[t9_idx : t9_idx + 3600]
+            t9_window = ca_text[t9_idx : t9_idx + 5200]
             self.assertIn("colgramEmptyLoadRetryCount < 2", t9_window)
             self.assertIn("25_000L", t9_window)
             self.assertIn("dialogs_dict.get(dialog_id)", t9_window)
@@ -150,10 +160,12 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
                 t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)"),
             )
 
-            # Verify ConnectionsManager.colgramIsInstantSendRequest CG40 FIFO invariants
+            # Verify ConnectionsManager.colgramIsInstantSendRequest CG40+CG42 FIFO invariants
             cm_text = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
             inst_fn = _extract_method(cm_text, "private static boolean colgramIsInstantSendRequest(")
-            self.assertIn("TL_messages_readEncryptedHistory", inst_fn)
+            self.assertIn("// colgram-cg42-fifo-read-rpcs", inst_fn)
+            self.assertIn("TL_messages_sendMessage", inst_fn)
+            self.assertNotIn("TL_messages_readEncryptedHistory", inst_fn)
             for forbidden in (
                 "TL_messages_getHistory",
                 "TL_messages_getPeerDialogs",
@@ -195,7 +207,9 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             cm_repatched = (tmp_root / rel_cm).read_text(encoding="utf-8").replace("\r\n", "\n")
             repatched_fn = _extract_method(cm_repatched, "private static boolean colgramIsInstantSendRequest(")
             self.assertNotIn("TL_messages_getHistory", repatched_fn)
-            self.assertIn("|| object instanceof TLRPC.TL_messages_readEncryptedHistory;\n    }", cm_repatched)
+            self.assertNotIn("TL_messages_readEncryptedHistory", repatched_fn)
+            self.assertIn("// colgram-cg42-fifo-read-rpcs", repatched_fn)
+            self.assertIn("|| object instanceof TLRPC.TL_messages_getBotCallbackAnswer;\n    }", cm_repatched)
 
             # Syntax check on all 3 patched temp copies
             check_script = SCRIPTS_DIR / "colgram-check.py"
@@ -226,7 +240,8 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             "colgram-masque-h2-tx",
             "ArrayBlockingQueue",
             "writeInFlightSinceMs",
-            "ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, 8_000)",
+            "H2_CARRIER_TCP_USER_TIMEOUT_MS = 18_000",
+            "ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, H2_CARRIER_TCP_USER_TIMEOUT_MS)",
             "H2_INITIAL_CONN_WINDOW_INCREMENT",
             "H2_RX_WINDOW_CREDIT_BATCH = 262_144",
             "case 0x8: // WINDOW_UPDATE",

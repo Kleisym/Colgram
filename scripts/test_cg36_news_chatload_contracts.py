@@ -126,6 +126,10 @@ class TestCg36NewsAndChatLoadContracts(unittest.TestCase):
                 and "// colgram-cg40-guard-show-progress-false" in ca_before
                 and "// colgram-cg40-transient-load-retry-v2" in ca_before
                 and "// colgram-cg41-transient-load-clear-thread" in ca_before
+                and "// colgram-cg42-cache-around-field" in ca_before
+                and "// colgram-cg42-force-reset-rotate-guid" in ca_before
+                and "// colgram-cg42-ninesec-no-global-nuke" in ca_before
+                and "// colgram-cg42-cache-around-empty-fallback" in ca_before
             )
             pass1 = cg36_chatload_patches.apply(str(tmp_root))
             pass2 = cg36_chatload_patches.apply(str(tmp_root))

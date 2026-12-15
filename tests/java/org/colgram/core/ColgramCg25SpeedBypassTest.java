@@ -272,14 +272,14 @@ public final class ColgramCg25SpeedBypassTest {
         ColgramDpiBypass.closeAllActiveSessions();
         long t0 = 1_000_000L;
 
-        // 1) Established main-DC session receives valid MTProto RX, then sends a 68B one-way msgs_ack + 0B flush marker
+        // 1) Established main-DC session receives valid MTProto RX, then sends a 32B one-way msgs_ack + 0B flush marker
         DummySocket estClient = new DummySocket();
         DummyCloseable estUp = new DummyCloseable();
         ColgramDpiBypass.ActiveSession estMain =
                 ColgramDpiBypass.registerActiveSessionAt(estClient, estUp, true, true, false, t0);
         estMain.onClientTx(t0, 128);
         estMain.onUpstreamRx(t0 + 50L);
-        estMain.onClientTx(t0 + 1_000L, 68); // one-way MTProto msgs_ack (< 256B, expects NO server reply!)
+        estMain.onClientTx(t0 + 1_000L, 32); // one-way MTProto msgs_ack (< 48B, expects NO server reply!)
         estMain.onClientTx(t0 + 1_001L, 0);
 
         // 2) Unestablished half-open session (never received RX) sending 68B handshake

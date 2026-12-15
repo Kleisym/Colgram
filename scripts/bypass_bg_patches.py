@@ -5,13 +5,15 @@ import os
 import re
 
 
-def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str, superseded_marker: str = "") -> None:
+def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replacement: str, desc: str, superseded_marker: str | tuple[str, ...] = "") -> None:
     """Apply an idempotent EOL-normalized patch matching whichever anchor state the target file holds."""
     if os.path.exists(filepath):
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             norm = f.read().replace("\r\n", "\n")
-        if superseded_marker and superseded_marker in norm:
-            return
+        if superseded_marker:
+            markers = (superseded_marker,) if isinstance(superseded_marker, str) else superseded_marker
+            if any(m and m.replace("\r\n", "\n") in norm for m in markers):
+                return
         if replacement.replace("\r\n", "\n").strip() in norm:
             eol_patch_fn(filepath, replacement, replacement, desc)
             return
@@ -134,6 +136,13 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         app_loader,
         [
             """    private static volatile  ConnectivityManager.NetworkCallback networkCallback;
+    private static final Object colgramNetworkCallbackLock = new Object();
+    private static volatile long colgramLastNetHandle = -1L;
+    private static volatile int colgramLastNetMask = -1;
+    private static volatile boolean colgramLastNetValidated = false;
+    private static volatile long colgramLastCapRefreshMs = 0L;
+    private static long lastNetworkCheckTypeTime;""",
+            """    private static volatile  ConnectivityManager.NetworkCallback networkCallback;
     private static volatile long colgramLastNetHandle = -1L;
     private static volatile int colgramLastNetMask = -1;
     private static volatile boolean colgramLastNetValidated = false;
@@ -148,8 +157,13 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private static volatile int colgramLastNetMask = -1;
     private static volatile boolean colgramLastNetValidated = false;
     private static volatile long colgramLastCapRefreshMs = 0L;
+    // colgram-cg42-net-state-dedup
+    private static volatile int colgramLastNotifiedOnline = -1;
+    private static volatile int colgramLastNotifiedNetType = Integer.MIN_VALUE;
+    private static volatile int colgramLastNotifiedSlow = -1;
     private static long lastNetworkCheckTypeTime;""",
-        "ApplicationLoader.java network callback state fields & registration lock",
+        "ApplicationLoader.java network callback state fields, registration lock & notified-network tuple (CG41+CG42)",
+        superseded_marker="// colgram-cg42-net-state-dedup",
     )
     # CG41: Gate premature startPushService() in onCreate until postInitApplication() initializes LocaleController/SharedConfig
     _patch_eol_variants(
@@ -635,8 +649,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 refreshNetworkAndNotify(vpnChanged);
                             }
                         };""",
-        ],
-        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+            """                        networkCallback = new ConnectivityManager.NetworkCallback() {
                             private int colgramCapsMask(NetworkCapabilities caps) {
                                 if (caps == null) return 0;
                                 int mask = 0;
@@ -732,7 +745,124 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 }
                             }
                         };""",
-        "ApplicationLoader.java wrap NetworkCallback overrides in try/catch (CG41)",
+        ],
+        """                        networkCallback = new ConnectivityManager.NetworkCallback() {
+                            private int colgramCapsMask(NetworkCapabilities caps) {
+                                if (caps == null) return 0;
+                                int mask = 0;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask |= 1;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask |= 2;
+                                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask |= 4;
+                                return mask;
+                            }
+
+                            @Override
+                            public void onAvailable(@NonNull Network network) {
+                                try {
+                                    // colgram-cg42-dedup-onavailable
+                                    long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                    NetworkCapabilities caps = null;
+                                    try {
+                                        if (connectivityManager != null) {
+                                            caps = connectivityManager.getNetworkCapabilities(network);
+                                        }
+                                    } catch (Throwable ignored) {}
+                                    long prevHandle = colgramLastNetHandle;
+                                    int prevMask = colgramLastNetMask;
+                                    int nextMask = colgramCapsMask(caps);
+                                    boolean nextValidated = caps != null
+                                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                    long nowMs = android.os.SystemClock.elapsedRealtime();
+                                    if (prevHandle != -1L && handle == prevHandle && nextMask == prevMask) {
+                                        colgramLastNetValidated = nextValidated;
+                                        return;
+                                    }
+                                    boolean initialCallback = (prevHandle == -1L && prevMask == -1);
+                                    boolean vpnChanged = prevMask != -1 && ((prevMask & 4) != (nextMask & 4));
+                                    colgramLastNetHandle = handle;
+                                    colgramLastNetMask = nextMask;
+                                    colgramLastNetValidated = nextValidated;
+                                    colgramLastCapRefreshMs = nowMs;
+                                    if (initialCallback
+                                            && !colgramAnyActivatedAccountRawDisconnected()
+                                            && colgramAllActivatedAccountsConnected()) {
+                                        colgramSeedNotifiedNetworkTuple();
+                                        return;
+                                    }
+                                    colgramInvalidateNotifiedNetworkTuple();
+                                    colgramNotifySystemNetworkTransition(vpnChanged);
+                                    refreshNetworkAndNotify(vpnChanged);
+                                } catch (Throwable colgramCbErr) {
+                                    FileLog.e(colgramCbErr);
+                                }
+                            }
+
+                            @Override
+                            public void onLost(@NonNull Network network) {
+                                try {
+                                    long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                    boolean hadVpn = colgramLastNetMask != -1 && (colgramLastNetMask & 4) != 0;
+                                    if (colgramLastNetHandle != -1L && handle != 0L && handle != colgramLastNetHandle && !hadVpn) {
+                                        return;
+                                    }
+                                    colgramLastNetHandle = -1L;
+                                    colgramLastNetMask = -1;
+                                    colgramLastNetValidated = false;
+                                    colgramLastCapRefreshMs = android.os.SystemClock.elapsedRealtime();
+                                    colgramInvalidateNotifiedNetworkTuple();
+                                    colgramNotifySystemNetworkTransition(hadVpn);
+                                    refreshNetworkAndNotify(hadVpn);
+                                } catch (Throwable colgramCbErr) {
+                                    FileLog.e(colgramCbErr);
+                                }
+                            }
+
+                            @Override
+                            public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
+                                try {
+                                    long handle = Build.VERSION.SDK_INT >= 23 ? network.getNetworkHandle() : 0L;
+                                    int mask = colgramCapsMask(networkCapabilities);
+                                    boolean vpnChanged = colgramLastNetMask != -1 && ((colgramLastNetMask & 4) != (mask & 4));
+                                    boolean validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                                    if (!vpnChanged
+                                            && handle == colgramLastNetHandle
+                                            && mask == colgramLastNetMask
+                                            && validated == colgramLastNetValidated) {
+                                        return;
+                                    }
+                                    boolean validatedRecovered = !colgramLastNetValidated && validated;
+                                    // colgram-cg42-suppress-validated-flap
+                                    if (!vpnChanged
+                                            && handle == colgramLastNetHandle
+                                            && mask == colgramLastNetMask) {
+                                        colgramLastNetValidated = validated;
+                                        if (!validatedRecovered || !colgramAnyActivatedAccountRawDisconnected()) {
+                                            return;
+                                        }
+                                    }
+                                    long nowMs = android.os.SystemClock.elapsedRealtime();
+                                    if (!vpnChanged
+                                            && handle == colgramLastNetHandle
+                                            && mask == colgramLastNetMask
+                                            && !validatedRecovered
+                                            && colgramLastCapRefreshMs > 0L
+                                            && (nowMs - colgramLastCapRefreshMs) < 1500L) {
+                                        return;
+                                    }
+                                    colgramLastNetHandle = handle;
+                                    colgramLastNetMask = mask;
+                                    colgramLastNetValidated = validated;
+                                    colgramLastCapRefreshMs = nowMs;
+                                    colgramInvalidateNotifiedNetworkTuple();
+                                    colgramNotifySystemNetworkTransition(vpnChanged);
+                                    refreshNetworkAndNotify(vpnChanged);
+                                } catch (Throwable colgramCbErr) {
+                                    FileLog.e(colgramCbErr);
+                                }
+                            }
+                        };""",
+        "ApplicationLoader.java deduplicate onAvailable & suppress same-network VALIDATED flaps (CG41+CG42)",
+        superseded_marker="// colgram-cg42-suppress-validated-flap",
     )
     eol_patch_fn(
         app_loader,
@@ -819,6 +949,81 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         app_loader,
         [
+            """    private static final Runnable colgramDeferredNetworkRefresh = () -> {
+        if (org.colgram.core.ColgramProxyManager.hasRecentForceReconnectWithin(650L)) {
+            return;
+        }
+        refreshNetworkAndNotify();
+    };
+
+    private static void colgramNotifySystemNetworkTransition(boolean isVpnTransition) {
+        try {
+            org.colgram.core.ColgramProxyManager.onSystemNetworkTransition(applicationContext, isVpnTransition);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void refreshNetworkAndNotify(boolean deferOnVpnTransition) {
+        boolean colgramOwnsCallback = false;
+        try {
+            colgramOwnsCallback = org.colgram.core.ColgramProxyManager.isNetworkCallbackRegistered();
+        } catch (Throwable ignored) {}
+        if (!deferOnVpnTransition && !colgramOwnsCallback) {
+            refreshNetworkAndNotify();
+            return;
+        }
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        if (applicationHandler != null) {
+            applicationHandler.removeCallbacks(colgramDeferredNetworkRefresh);
+            applicationHandler.postDelayed(colgramDeferredNetworkRefresh, 180L);
+        } else if (!org.colgram.core.ColgramProxyManager.hasRecentForceReconnectWithin(650L)) {
+            refreshNetworkAndNotify();
+        }
+    }
+
+    private static void refreshNetworkAndNotify() {
+        lastKnownNetworkType = -1;
+        lastNetworkCheckTypeTime = 0;
+        try {
+            if (connectivityManager != null) {
+                currentNetworkInfo = connectivityManager.getActiveNetworkInfo();
+            }
+        } catch (Throwable ignore) {
+        }
+        if (!applicationInited) {
+            return;
+        }
+        boolean isSlow = isConnectionSlow();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    ConnectionsManager cm = ConnectionsManager.getInstance(a);
+                    cm.checkConnection();
+                    cm.resumeNetworkMaybe();
+                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+    }""",
             """    private static final Runnable colgramDeferredNetworkRefresh = ApplicationLoader::refreshNetworkAndNotify;
 
     private static void colgramNotifySystemNetworkTransition(boolean isVpnTransition) {
@@ -911,7 +1116,76 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
     }"""
         ],
-        """    private static final Runnable colgramDeferredNetworkRefresh = () -> {
+        """    private static void colgramInvalidateNotifiedNetworkTuple() {
+        colgramLastNotifiedOnline = -1;
+        colgramLastNotifiedNetType = Integer.MIN_VALUE;
+        colgramLastNotifiedSlow = -1;
+    }
+
+    private static void colgramSeedNotifiedNetworkTuple() {
+        try {
+            colgramLastNotifiedOnline = isNetworkOnline() ? 1 : 0;
+            colgramLastNotifiedNetType = getCurrentNetworkType();
+            colgramLastNotifiedSlow = isConnectionSlow() ? 1 : 0;
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean colgramAnyActivatedAccountRawDisconnected() {
+        if (!applicationInited) {
+            return false;
+        }
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    if (ConnectionsManager.getInstance(a).colgramIsRawDisconnected()) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static boolean colgramAllActivatedAccountsConnected() {
+        if (!applicationInited) {
+            return false;
+        }
+        boolean found = false;
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            try {
+                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
+                    found = true;
+                    if (ConnectionsManager.getInstance(a).getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
+                        return false;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return found;
+    }
+
+    private static boolean colgramShouldRefreshNetworkOnResume() {
+        if (!applicationInited) {
+            return false;
+        }
+        if (!colgramAllActivatedAccountsConnected()) {
+            return true;
+        }
+        int onlineFlag = isNetworkOnline() ? 1 : 0;
+        int netType = getCurrentNetworkType();
+        int slowFlag = isConnectionSlow() ? 1 : 0;
+        if (colgramLastNotifiedOnline == -1) {
+            colgramLastNotifiedOnline = onlineFlag;
+            colgramLastNotifiedNetType = netType;
+            colgramLastNotifiedSlow = slowFlag;
+            return false;
+        }
+        return colgramLastNotifiedOnline != onlineFlag
+                || colgramLastNotifiedNetType != netType
+                || colgramLastNotifiedSlow != slowFlag;
+    }
+
+    private static final Runnable colgramDeferredNetworkRefresh = () -> {
         if (org.colgram.core.ColgramProxyManager.hasRecentForceReconnectWithin(650L)) {
             return;
         }
@@ -944,15 +1218,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         if (!applicationInited) {
             return;
         }
-        boolean isSlow = isConnectionSlow();
-        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-            try {
-                if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
-                    FileLoader.getInstance(a).onNetworkChanged(isSlow);
-                }
-            } catch (Throwable ignore) {
-            }
-        }
+        // colgram-cg42-no-dup-fileloader-notify
         if (applicationHandler != null) {
             applicationHandler.removeCallbacks(colgramDeferredNetworkRefresh);
             applicationHandler.postDelayed(colgramDeferredNetworkRefresh, 180L);
@@ -962,6 +1228,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     }
 
     private static void refreshNetworkAndNotify() {
+        // colgram-cg42-zero-flap-refresh-network
         lastKnownNetworkType = -1;
         lastNetworkCheckTypeTime = 0;
         try {
@@ -973,37 +1240,86 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         if (!applicationInited) {
             return;
         }
+        boolean isOnline = isNetworkOnline();
+        int netType = getCurrentNetworkType();
         boolean isSlow = isConnectionSlow();
+        int onlineFlag = isOnline ? 1 : 0;
+        int slowFlag = isSlow ? 1 : 0;
+        boolean netUnchanged = colgramLastNotifiedOnline == onlineFlag
+                && colgramLastNotifiedNetType == netType
+                && colgramLastNotifiedSlow == slowFlag;
+        colgramLastNotifiedOnline = onlineFlag;
+        colgramLastNotifiedNetType = netType;
+        colgramLastNotifiedSlow = slowFlag;
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
             try {
                 if (a == UserConfig.selectedAccount || UserConfig.getInstance(a).isClientActivated()) {
                     ConnectionsManager cm = ConnectionsManager.getInstance(a);
-                    cm.checkConnection();
-                    cm.resumeNetworkMaybe();
+                    if (!netUnchanged || cm.getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
+                        cm.checkConnection();
+                        cm.resumeNetworkMaybe();
+                    }
                     FileLoader.getInstance(a).onNetworkChanged(isSlow);
                 }
             } catch (Throwable ignore) {
             }
         }
     }""",
-        "ApplicationLoader.java defer checkConnection/resumeNetworkMaybe 150ms on VPN transitions",
+        "ApplicationLoader.java zero-flap refreshNetworkAndNotify & remove duplicate FileLoader.onNetworkChanged (CG42)",
+        superseded_marker="// colgram-cg42-zero-flap-refresh-network",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         app_loader,
-        """            NotificationCenter.getGlobalInstance().addObserver((id, account, args) -> {
-                if (id == NotificationCenter.screenStateChanged && isScreenOn) {
-                    ensureCurrentNetworkGet(true);
-                    refreshNetworkAndNotify();
-                }
-            }, NotificationCenter.screenStateChanged);""",
-        """            NotificationCenter.getGlobalInstance().addObserver((id, account, args) -> {
+        [
+            """            NotificationCenter.getGlobalInstance().addObserver((id, account, args) -> {
                 if (id == NotificationCenter.screenStateChanged && isScreenOn
                         && (!mainInterfacePaused || org.colgram.core.ColgramUiBridge.isAppInForeground())) {
                     ensureCurrentNetworkGet(true);
                     refreshNetworkAndNotify();
                 }
             }, NotificationCenter.screenStateChanged);""",
-        "ApplicationLoader.java gate screenStateChanged network refresh on foreground",
+            """            NotificationCenter.getGlobalInstance().addObserver((id, account, args) -> {
+                if (id == NotificationCenter.screenStateChanged && isScreenOn) {
+                    ensureCurrentNetworkGet(true);
+                    refreshNetworkAndNotify();
+                }
+            }, NotificationCenter.screenStateChanged);""",
+        ],
+        """            NotificationCenter.getGlobalInstance().addObserver((id, account, args) -> {
+                if (id == NotificationCenter.screenStateChanged && isScreenOn
+                        && (!mainInterfacePaused || org.colgram.core.ColgramUiBridge.isAppInForeground())) {
+                    // colgram-cg42-screen-on-skip-connected-refresh
+                    ensureCurrentNetworkGet(true);
+                    if (colgramShouldRefreshNetworkOnResume()) {
+                        refreshNetworkAndNotify();
+                    }
+                }
+            }, NotificationCenter.screenStateChanged);""",
+        "ApplicationLoader.java gate screenStateChanged network refresh on foreground & network/state change (CG42)",
+        superseded_marker="// colgram-cg42-screen-on-skip-connected-refresh",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
+            """                if (wasInBackground) {
+                    ensureCurrentNetworkGet(true);
+                    refreshNetworkAndNotify();
+                }""",
+            """                if (wasInBackground) {
+                    ensureCurrentNetworkGet(true);
+                }""",
+        ],
+        """                if (wasInBackground) {
+                    // colgram-cg42-fg-skip-connected-refresh
+                    ensureCurrentNetworkGet(true);
+                    if (colgramShouldRefreshNetworkOnResume()) {
+                        refreshNetworkAndNotify();
+                    }
+                }""",
+        "ApplicationLoader.java skip redundant onActivityStarted refreshNetworkAndNotify when already connected on same network (CG42)",
+        superseded_marker="// colgram-cg42-fg-skip-connected-refresh",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1092,7 +1408,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 || object instanceof TLRPC.TL_messages_getBotCallbackAnswer;
     }""",
         "ConnectionsManager.java remove heavy media and upload RPCs from colgramIsInstantSendRequest",
-        superseded_marker="|| object instanceof TLRPC.TL_messages_readEncryptedHistory",
+        superseded_marker=(
+            "|| object instanceof TLRPC.TL_messages_readEncryptedHistory",
+            "// colgram-cg42-fifo-read-rpcs",
+        ),
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1847,19 +2166,25 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         send_helper,
         [
             """        ConnectionsManager connectionsManager = getConnectionsManager();
-        if (connectionsManager.getPauseTime() != 0 || connectionsManager.getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
-            connectionsManager.resumeNetworkMaybe();
-            connectionsManager.checkConnection();
-        }""",
-        ],
-        """        ConnectionsManager connectionsManager = getConnectionsManager();
         if (connectionsManager.getPauseTime() != 0) {
             connectionsManager.resumeNetworkMaybe();
         }
         if (connectionsManager.colgramIsRawDisconnected()) {
             Utilities.globalQueue.postRunnable(connectionsManager::checkConnection);
         }""",
-        "SendMessagesHelper.java make colgramPrepareInstantSend() non-blocking on UI thread",
+            """        ConnectionsManager connectionsManager = getConnectionsManager();
+        if (connectionsManager.getPauseTime() != 0 || connectionsManager.getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
+            connectionsManager.resumeNetworkMaybe();
+            connectionsManager.checkConnection();
+        }""",
+        ],
+        """        // colgram-cg42-no-dup-instant-checkconn
+        ConnectionsManager connectionsManager = getConnectionsManager();
+        if (connectionsManager.getPauseTime() != 0) {
+            connectionsManager.resumeNetworkMaybe();
+        }""",
+        "SendMessagesHelper.java remove duplicate unthrottled checkConnection() from colgramPrepareInstantSend() (CG42)",
+        superseded_marker="// colgram-cg42-no-dup-instant-checkconn",
     )
     eol_patch_fn(
         send_helper,
@@ -6735,6 +7060,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         if (appResumeCount == 0) {
             if (!value && byScreenState) {""",
         "ConnectionsManager.java CG26 screen-ON wake full native_resumeNetwork when always-background enabled",
+        superseded_marker="// colgram-cg42-setapppaused-safe-push",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -6763,6 +7089,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         } else {""",
         "ConnectionsManager.java CG26 two-tier setAppPaused keep generic live while screen ON",
+        superseded_marker="// colgram-cg42-setapppaused-safe-push",
     )
     screen_rx = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java"
