@@ -2728,6 +2728,18 @@ public class ColgramProxyManager {
                         if ((tick % (throttled ? 4 : 2)) == 1) {
                             ColgramTelegramWsBridge.maintainForegroundPrewarmIfNeeded(ctx);
                         }
+                        if ((tick % (throttled ? 16 : 8)) == 0) {
+                            executor.execute(() -> {
+                                try {
+                                    ColgramDpiBypass.performPeriodicUptimeHygiene();
+                                    ColgramTelegramWsBridge.performPeriodicUptimeHygiene();
+                                    pruneExpiredDeadRelaysAt(safeClockMs());
+                                    if (stockProxyViaLocalBypass.size() > 256) {
+                                        stockProxyViaLocalBypass.clear();
+                                    }
+                                } catch (Throwable ignored) {}
+                            });
+                        }
                         if ((tick % (throttled ? 8 : 4)) == 0
                                 && (ColgramDpiBypass.activeSystemDpiVpn() != null
                                         || ColgramDpiBypass.systemWideSessionCountForTest() > 0)) {
@@ -8063,11 +8075,49 @@ public static void reportProxyFailure() {
     }
 
     private static volatile long lastBackgroundedAtMs = 0L;
+    static final long CONNECTED_QUIET_WAKE_VERIFY_DELAY_MS = 3_500L;
+    static final long CONNECTED_QUIET_WAKE_AWAY_MS = 15_000L;
+
+    static boolean shouldScheduleConnectedQuietWakeVerify(
+            int tgState, long awayMs, boolean fromScreenOn, boolean hasRecentMainDcRx15s) {
+        return tgState == TG_STATE_CONNECTED
+                && (fromScreenOn || awayMs >= CONNECTED_QUIET_WAKE_AWAY_MS)
+                && !hasRecentMainDcRx15s;
+    }
+
     private static final Runnable postWakeVerifyRunner = () -> {
         if (!ColgramUiBridge.isAppInForeground() || appContext == null) return;
         if (isWarpActivelyOwningRoute() || hasSystemVpn(appContext)) return;
         int state = tgnetConnectionState();
-        if (state == TG_STATE_CONNECTED || state == TG_STATE_WAITING_FOR_NETWORK || state < 0) return;
+        if (state == TG_STATE_WAITING_FOR_NETWORK || state < 0) return;
+        if (state == TG_STATE_CONNECTED) {
+            if (ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) return;
+            executor.execute(() -> {
+                if (tgnetConnectionState() != TG_STATE_CONNECTED
+                        || ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) {
+                    return;
+                }
+                if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+                    ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);
+                    if (!ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
+                        ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("post-wake-connected-unhealthy");
+                    }
+                }
+                boolean[] reapedSilent = new boolean[1];
+                boolean[] reapedStalled = new boolean[1];
+                int r1 = ColgramDpiBypass.reapSilentWriteDeadSessions(reapedSilent);
+                int r2 = ColgramDpiBypass.reapStalledTcpSessions(reapedStalled);
+                if (reapedSilent[0] || reapedStalled[0]) {
+                    if (!ColgramConfig.isWarpEnabled()
+                            && !ColgramDpiBypass.isOverlayVpnActive()
+                            && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                        ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(180L);
+                    }
+                    tgnetSoftResume("post-wake connected-quiet-rx reaped=" + (r1 + r2));
+                }
+            });
+            return;
+        }
         boolean healthyRx = (state == TG_STATE_UPDATING)
                 ? ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)
                 : ColgramDpiBypass.hasRecentRxWithin(25_000L);
@@ -8146,16 +8196,23 @@ public static void reportProxyFailure() {
         }
         executor.execute(() -> {
             ColgramWarpTunnel.onForegroundOrWake(appContext);
+            if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+                ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(2_000L);
+            }
             ColgramDpiBypass.clearTransientCooldowns();
             ColgramTelegramWsBridge.clearCooldowns();
+            int preState = tgnetConnectionState();
             boolean[] reapedMainDc = new boolean[1];
-            if (isTelegramConnected()) {
-                // Never reap healthy connected Main-DC sockets on 45s quiet RX; reap only stalled sockets.
+            boolean[] reapedSilent = new boolean[1];
+            ColgramDpiBypass.reapSilentWriteDeadSessions(reapedSilent);
+            if (preState == TG_STATE_CONNECTED) {
+                // Never reap healthy connected Main-DC sockets on 45s quiet RX; reap only silent-write/stalled sockets.
                 ColgramDpiBypass.reapStalledTcpSessions(reapedMainDc);
             } else {
                 long disconnectedIdleMs = ColgramDpiBypass.isCellularNetwork() ? 180_000L : 120_000L;
                 ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, disconnectedIdleMs, reapedMainDc);
             }
+            reapedMainDc[0] |= reapedSilent[0];
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.restartIfDeadAndWait(1_500L);
                 mainHandler.post(() -> ensureLocalBaseRoute(appContext));
@@ -8168,6 +8225,16 @@ public static void reportProxyFailure() {
                     ColgramDpiBypass.resetL3WhitelistCache();
                 }
                 tgnetSoftResume("screen turned on state=" + state + " reapedMain=" + reapedMainDc[0]);
+            } else if (shouldScheduleConnectedQuietWakeVerify(
+                    preState, 0L, true, ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L))) {
+                if (!ColgramConfig.isWarpEnabled()
+                        && !ColgramDpiBypass.isOverlayVpnActive()
+                        && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                    ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(
+                            ColgramDpiBypass.isCellularNetwork() ? 200L : 140L);
+                }
+                mainHandler.removeCallbacks(postWakeVerifyRunner);
+                mainHandler.postDelayed(postWakeVerifyRunner, CONNECTED_QUIET_WAKE_VERIFY_DELAY_MS);
             }
         });
     }
@@ -8201,17 +8268,23 @@ public static void reportProxyFailure() {
             mainHandler.removeCallbacks(postWakeVerifyRunner);
             executor.execute(() -> {
                 ColgramWarpTunnel.onForegroundOrWake(appContext);
+                if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+                    ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(2_000L);
+                }
                 ColgramTelegramWsBridge.onForegroundResume();
                 int preState = tgnetConnectionState();
                 boolean[] reapedMainDc = new boolean[1];
+                boolean[] reapedSilent = new boolean[1];
+                ColgramDpiBypass.reapSilentWriteDeadSessions(reapedSilent);
                 if (preState != TG_STATE_CONNECTED) {
                     long idleReapMs = computeWakeIdleReapThresholdMs(false, awayMs);
                     long disconnectedIdleMs = awayMs >= 45_000L ? Math.max(180_000L, idleReapMs) : 120_000L;
                     ColgramDpiBypass.reapStaleSessionsReportMainDc(30_000L, disconnectedIdleMs, reapedMainDc);
                 } else {
-                    // Never reap healthy connected Main-DC sockets on 45s quiet RX; reap only kernel-stalled sockets.
+                    // Never reap healthy connected Main-DC sockets on 45s quiet RX; reap only silent-write/kernel-stalled sockets.
                     ColgramDpiBypass.reapStalledTcpSessions(reapedMainDc);
                 }
+                reapedMainDc[0] |= reapedSilent[0];
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.restartIfDeadAndWait(1_500L);
                     mainHandler.post(() -> ensureLocalBaseRoute(appContext));
@@ -8237,6 +8310,14 @@ public static void reportProxyFailure() {
                     }
                     tgnetSoftResume("app foregrounded awayMs=" + awayMs + " state=" + state
                             + " reapedMain=" + reapedMainDc[0]);
+                } else if (shouldScheduleConnectedQuietWakeVerify(
+                        preState, awayMs, false, ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L))) {
+                    if (!ColgramConfig.isWarpEnabled()
+                            && !ColgramDpiBypass.isOverlayVpnActive()
+                            && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                        ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(
+                                ColgramDpiBypass.isCellularNetwork() ? 200L : 140L);
+                    }
                 }
             });
             int curState = tgnetConnectionState();
@@ -8245,6 +8326,9 @@ public static void reportProxyFailure() {
                     && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L));
             if (curState != TG_STATE_CONNECTED && !curUpdatingHealthy) {
                 mainHandler.postDelayed(postWakeVerifyRunner, 6_500L);
+            } else if (shouldScheduleConnectedQuietWakeVerify(
+                    curState, awayMs, false, ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L))) {
+                mainHandler.postDelayed(postWakeVerifyRunner, CONNECTED_QUIET_WAKE_VERIFY_DELAY_MS);
             }
             if (!isBackgroundCatalogSuppressedForDirectBypass()
                     && (catalogDiscoveryNeeded() || backgroundRelayOrProxyWorkNeeded(false))) {
@@ -10660,11 +10744,59 @@ public static void reportProxyFailure() {
         return true;
     }
 
+    private static final int MAX_DEAD_RELAY_ENTRIES = 512;
+
+    /**
+     * CG43: Scrubs expired entries from {@code deadRelayUntil} AND restores {@code r.dead = false}
+     * on matching {@code relayPool} relays once their penalty TTL elapses so fast relays never stay
+     * permanently dead after a transient LTE hiccup.
+     */
+    static int pruneExpiredDeadRelaysAt(long nowMs) {
+        int pruned = 0;
+        java.util.Set<String> revivedKeys = null;
+        for (java.util.Map.Entry<String, Long> e : deadRelayUntil.entrySet()) {
+            Long until = e.getValue();
+            if (until == null || nowMs >= until) {
+                if (deadRelayUntil.remove(e.getKey(), until)) {
+                    pruned++;
+                    if (revivedKeys == null) revivedKeys = new java.util.HashSet<>();
+                    revivedKeys.add(e.getKey());
+                }
+            }
+        }
+        if (revivedKeys != null && !revivedKeys.isEmpty()) {
+            synchronized (relayPool) {
+                for (ColgramProxyChain.Relay r : relayPool) {
+                    if (r != null && r.dead && revivedKeys.contains(relayDeathKey(r.host, r.port))) {
+                        r.dead = false;
+                    }
+                }
+            }
+        }
+        return pruned;
+    }
+
+    static int deadRelayMapSizeForTest() {
+        return deadRelayUntil.size();
+    }
+
+    static void putDeadRelayUntilForTest(String host, int port, long untilMs) {
+        String key = relayDeathKey(host, port);
+        if (!key.isEmpty()) deadRelayUntil.put(key, untilMs);
+    }
+
     /** Marks a dead/silent relay endpoint invalid for 90s so cascade rotation skips it. */
     public static void markRelayDead(String host, int port) {
         String key = relayDeathKey(host, port);
         if (key.isEmpty()) return;
-        deadRelayUntil.put(key, safeClockMs() + DEAD_RELAY_TTL_MS);
+        long now = safeClockMs();
+        if (deadRelayUntil.size() >= MAX_DEAD_RELAY_ENTRIES) {
+            pruneExpiredDeadRelaysAt(now);
+            if (deadRelayUntil.size() >= MAX_DEAD_RELAY_ENTRIES) {
+                deadRelayUntil.clear();
+            }
+        }
+        deadRelayUntil.put(key, now + DEAD_RELAY_TTL_MS);
         String trimmed = host.trim();
         synchronized (relayPool) {
             for (ColgramProxyChain.Relay r : relayPool) {

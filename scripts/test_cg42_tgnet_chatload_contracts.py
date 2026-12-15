@@ -233,8 +233,7 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
                 "colgramNineSecRunnable MUST NOT set colgramRetryHistoryOnConnect=true before colgramCanKickRetry/checkConnection",
             )
             self.assertIn(
-                "getConnectionsManager().getConnectionState() != ConnectionsManager.ConnectionStateConnected\n"
-                "                                        && !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(6_000L)",
+                "!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(4_000L)",
                 t9_win,
             )
             self.assertIn("if (colgramNeedGlobalKick)", t9_win)

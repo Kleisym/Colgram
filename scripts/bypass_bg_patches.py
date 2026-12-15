@@ -201,6 +201,27 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         app_loader,
         [
+            """        // colgram-cg41-start-push-after-init
+        AndroidUtilities.runOnUIThread(ApplicationLoader::startPushService);""",
+        ],
+        """        // colgram-cg41-start-push-after-init
+        AndroidUtilities.runOnUIThread(ApplicationLoader::startPushService);
+        // colgram-cg43-broadcast-postinit-scheduler
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                if (org.colgram.core.ColgramConfig.isBroadcasterEnabled()
+                        && org.colgram.core.ColgramColemailerEngine.getInstance().hasActiveCampaigns()) {
+                    org.telegram.messenger.ColgramNativeColemailerBridge.startScheduler();
+                }
+            } catch (Throwable ignored) {}
+        });""",
+        "ApplicationLoader.java auto-start broadcast scheduler in postInitApplication when active campaigns exist (CG43)",
+        superseded_marker="// colgram-cg43-broadcast-postinit-scheduler",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        app_loader,
+        [
             """                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {
                     for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                         try {
@@ -1411,6 +1432,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         superseded_marker=(
             "|| object instanceof TLRPC.TL_messages_readEncryptedHistory",
             "// colgram-cg42-fifo-read-rpcs",
+            "// colgram-cg43-instant-send-media",
         ),
     )
     _patch_eol_variants(
@@ -1586,8 +1608,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     }""",
                 "ConnectionsManager.java fix synthetic firewall TL response types",
             )
-    with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as f:
-        _cm_norm = f.read().replace("\r\n", "\n") if os.path.exists(conn_mgr) else ""
+    _cm_norm = ""
+    if os.path.exists(conn_mgr):
+        with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as f:
+            _cm_norm = f.read().replace("\r\n", "\n")
     if "private static boolean colgramShouldDropFirewallRequest" not in _cm_norm:
         _patch_eol_variants(
             eol_patch_fn,
@@ -3106,8 +3130,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     file_loader = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoader.java"
     )
-    with open(file_loader, "r", encoding="utf-8", errors="replace") as _fl_f:
-        _fl_prio_src = _fl_f.read()
+    _fl_prio_src = ""
+    if os.path.isfile(file_loader):
+        with open(file_loader, "r", encoding="utf-8", errors="replace") as _fl_f:
+            _fl_prio_src = _fl_f.read()
     if "isAvatarOrSmallImage" in _fl_prio_src:
         eol_patch_fn(
             file_loader,
@@ -7091,6 +7117,26 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "ConnectionsManager.java CG26 two-tier setAppPaused keep generic live while screen ON",
         superseded_marker="// colgram-cg42-setapppaused-safe-push",
     )
+    _patch_eol_variants(
+        eol_patch_fn,
+        conn_mgr,
+        [
+            """            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
+            boolean colgramKeepGenericAlive = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
+                    && !byScreenState
+                    && ApplicationLoader.isScreenOn
+                    && (colgramPauseCtx == null || !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx));""",
+        ],
+        """            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;
+            // colgram-cg43-broadcast-keepalive
+            boolean colgramKeepGenericAlive = (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
+                    && !byScreenState
+                    && ApplicationLoader.isScreenOn
+                    && (colgramPauseCtx == null || !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx)))
+                    || org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();""",
+        "ConnectionsManager.java CG43 keep generic alive during active background broadcasts in setAppPaused",
+        superseded_marker=("// colgram-cg43-broadcast-keepalive", "// colgram-cg43-setapppaused-broadcast-safe-push"),
+    )
     screen_rx = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java"
     )
@@ -7183,4 +7229,45 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             } catch (Throwable ignored) {}
         }""",
             "ScreenReceiver.java wake all activated accounts and keep onScreenTurnedOn hook on ACTION_SCREEN_ON",
+        )
+
+    # CG43: Native tgnet ConnectionsManager::resumeNetwork(!partial) immediate Main-DC wake ping
+    # to detect silent Doze/NAT half-open generic sockets instead of waiting for the 60s ping timer.
+    cpp_path = os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "ConnectionsManager.cpp")
+    if os.path.isfile(cpp_path):
+        _patch_eol_variants(
+            eol_patch_fn,
+            cpp_path,
+            [
+                """        if (!networkPaused) {
+            for (auto & datacenter : datacenters) {
+                if (datacenter.second->isHandshaking(false)) {
+                    datacenter.second->createGenericConnection()->connect();
+                } else if (datacenter.second->isHandshaking(true)) {
+                    datacenter.second->createGenericMediaConnection()->connect();
+                }
+            }
+        }""",
+            ],
+            """        if (!networkPaused) {
+            for (auto & datacenter : datacenters) {
+                if (datacenter.second->isHandshaking(false)) {
+                    datacenter.second->createGenericConnection()->connect();
+                } else if (datacenter.second->isHandshaking(true)) {
+                    datacenter.second->createGenericMediaConnection()->connect();
+                }
+            }
+            // colgram-cg43-wake-ping-main-dc
+            if (!partial && !sendingPing && llabs(getCurrentTimeMonotonicMillis() - lastPingTime) >= 5000) {
+                Datacenter *dc = getDatacenterWithId(currentDatacenterId);
+                if (dc != nullptr) {
+                    Connection *genericConn = dc->getGenericConnection(false, 0);
+                    if (genericConn != nullptr && genericConn->getConnectionToken() != 0) {
+                        sendPing(dc, false);
+                    }
+                }
+            }
+        }""",
+            "ConnectionsManager.cpp CG43 send wake ping on full resumeNetwork when Main-DC generic connection is idle >=5s",
+            superseded_marker="// colgram-cg43-wake-ping-main-dc",
         )

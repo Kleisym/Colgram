@@ -171,7 +171,6 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
                 "TL_messages_getPeerDialogs",
                 "TL_messages_getReplies",
                 "TL_messages_getSavedHistory",
-                "TL_messages_sendMedia",
                 "TL_messages_sendMultiMedia",
                 "TL_messages_uploadMedia",
                 "TL_updates_getDifference",

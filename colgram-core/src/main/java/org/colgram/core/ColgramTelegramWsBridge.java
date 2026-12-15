@@ -307,7 +307,7 @@ public final class ColgramTelegramWsBridge {
     private static ExecutorService createDnsRefreshPool() {
         java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
                 4, 4, 30L, TimeUnit.SECONDS,
-                new java.util.concurrent.LinkedBlockingQueue<>(),
+                new java.util.concurrent.LinkedBlockingQueue<>(64),
                 r -> {
                     Thread t = new Thread(() -> {
                         ColgramDpiBypass.setThreadPriorityQuiet(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -1468,11 +1468,90 @@ public final class ColgramTelegramWsBridge {
         consecutiveTransportFailures.set(0);
     }
 
+    private static final int MAX_DEPRIORITIZED_ENDPOINTS = 128;
+
+    private static void markEndpointDeprioritized(String key, long untilMs, long nowMs) {
+        if (key == null || key.isEmpty()) return;
+        if (deprioritizedUntil.size() >= MAX_DEPRIORITIZED_ENDPOINTS) {
+            deprioritizedUntil.entrySet().removeIf(e -> e.getValue() == null || e.getValue() <= nowMs);
+            if (deprioritizedUntil.size() >= MAX_DEPRIORITIZED_ENDPOINTS) {
+                deprioritizedUntil.clear();
+            }
+        }
+        deprioritizedUntil.put(key, untilMs);
+    }
+
+    /**
+     * CG43 Long-Uptime Degradation Hygiene: evicts expired pooled sockets &amp; endpoint penalties and
+     * decays stale failure streaks whose cooldown already elapsed so sporadic LTE glitches hours
+     * apart never permanently throttle or demote direct WSS connections.
+     */
+    public static int performPeriodicUptimeHygiene() {
+        return performPeriodicUptimeHygieneAt(System.currentTimeMillis());
+    }
+
+    static int performPeriodicUptimeHygieneAt(long nowMs) {
+        int cleaned = 0;
+        cleaned += PREWARMED_POOL.evictExpired(nowMs);
+        cleaned += HOT_MAIN_POOL.evictExpired(nowMs);
+        cleaned += HOT_MEDIA_POOL.evictExpired(nowMs);
+        int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
+        cleaned += L3_HOT_POOL.evictExpired(masquePort, nowMs);
+        evictExpiredMasqueDirect(masquePort, nowMs);
+        for (Map.Entry<String, Long> e : deprioritizedUntil.entrySet()) {
+            Long until = e.getValue();
+            if (until == null || until <= nowMs) {
+                if (deprioritizedUntil.remove(e.getKey(), until)) cleaned++;
+            }
+        }
+        for (int i = 0; i < DC_BUCKET_COUNT; i++) {
+            long cdUntil = cooldownUntilByDc.get(i);
+            if (cdUntil <= nowMs && consecutiveFailuresByDc.get(i) > 0) {
+                consecutiveFailuresByDc.set(i, 0);
+                if (cdUntil > 0L) cooldownUntilByDc.set(i, 0L);
+                cleaned++;
+            }
+            long deadUntil = dc135DeadUntil.get(i);
+            if (deadUntil <= nowMs && dc135DeadStreak.get(i) > 0) {
+                dc135DeadStreak.set(i, 0);
+                if (deadUntil > 0L) dc135DeadUntil.set(i, 0L);
+                cleaned++;
+            }
+        }
+        if (workedOnNetwork && consecutiveTransportFailures.get() > 0) {
+            consecutiveTransportFailures.set(0);
+            cleaned++;
+        }
+        return cleaned;
+    }
+
+    static int deprioritizedCountForTest() {
+        return deprioritizedUntil.size();
+    }
+
+    static void setDeprioritizedForTest(String key, long untilMs) {
+        if (key != null && !key.isEmpty()) deprioritizedUntil.put(key, untilMs);
+    }
+
+    static void setDc135DeadStreakForTest(int normDc, boolean media, int streak, long deadUntilMs) {
+        int b = bucketFor(normDc, media);
+        if (b > 0) {
+            dc135DeadStreak.set(b, Math.max(0, streak));
+            dc135DeadUntil.set(b, Math.max(0L, deadUntilMs));
+        }
+    }
+
+    static int dc135DeadStreakForTest(int normDc, boolean media) {
+        int b = bucketFor(normDc, media);
+        return b > 0 ? dc135DeadStreak.get(b) : 0;
+    }
+
     public static void deprioritizeEndpoint(WsSession session) {
         if (session == null || session.edgeIp == null || session.sniHost == null) return;
         EdgeEndpoint ep = new EdgeEndpoint(session.edgeIp, session.sniHost);
+        long now = System.currentTimeMillis();
         long ttlMs = DEFAULT_EDGE_IP.equals(ep.ip) ? DEFAULT_EDGE_DEPRIORITIZE_TTL_MS : DEPRIORITIZE_TTL_MS;
-        deprioritizedUntil.put(ep.key(), System.currentTimeMillis() + ttlMs);
+        markEndpointDeprioritized(ep.key(), now + ttlMs, now);
         int bucket = dcBucket(session.rawDcId != 0 ? session.rawDcId : session.dcId);
         if (ep.equals(lastWorkingByDc.get(bucket))) {
             lastWorkingByDc.compareAndSet(bucket, ep, null);
@@ -1530,14 +1609,14 @@ public final class ColgramTelegramWsBridge {
             maintainL3HotPrewarmIfNeeded(ctx);
             return;
         }
-        if (ctx != null && (!ColgramPowerGuard.isScreenInteractive(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
-            return;
-        }
-        if (ColgramShieldConfig.isDataSaverModeEnabled()) return;
         long now = System.currentTimeMillis();
         PREWARMED_POOL.evictExpired(now);
         HOT_MAIN_POOL.evictExpired(now);
         HOT_MEDIA_POOL.evictExpired(now);
+        if (ctx != null && (!ColgramPowerGuard.isScreenInteractive(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
+            return;
+        }
+        if (ColgramShieldConfig.isDataSaverModeEnabled()) return;
         if (!workedOnNetwork && !ColgramDpiBypass.isWsPreferredAnyBucket()) {
             return;
         }
@@ -2755,7 +2834,8 @@ public final class ColgramTelegramWsBridge {
                     }
                     long ttlMs = DEFAULT_EDGE_IP.equals(tcp.endpoint.ip)
                             ? DEFAULT_EDGE_DEPRIORITIZE_TTL_MS : DEPRIORITIZE_TTL_MS;
-                    deprioritizedUntil.put(tcp.endpoint.key(), System.currentTimeMillis() + ttlMs);
+                    long depNow = System.currentTimeMillis();
+                    markEndpointDeprioritized(tcp.endpoint.key(), depNow + ttlMs, depNow);
                 }
             }
             if (!media && System.currentTimeMillis() + 300L >= deadlineMs) {
@@ -2917,7 +2997,8 @@ public final class ColgramTelegramWsBridge {
             }
             long ttlMs = DEFAULT_EDGE_IP.equals(tcp.endpoint.ip)
                     ? DEFAULT_EDGE_DEPRIORITIZE_TTL_MS : DEPRIORITIZE_TTL_MS;
-            deprioritizedUntil.put(tcp.endpoint.key(), System.currentTimeMillis() + ttlMs);
+            long depNow = System.currentTimeMillis();
+            markEndpointDeprioritized(tcp.endpoint.key(), depNow + ttlMs, depNow);
         }
         if (!forPrewarm) {
             recordBurstFailure(normDc, media);

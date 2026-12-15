@@ -28,6 +28,7 @@ import android.util.Log;
 public class ColgramBootReceiver extends BroadcastReceiver {
 
     private static final String TAG = "ColgramBootReceiver";
+    public static final String ACTION_BROADCAST_TICK = "org.colgram.messenger.ACTION_BROADCAST_TICK";
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -41,6 +42,30 @@ public class ColgramBootReceiver extends BroadcastReceiver {
                 pending = goAsync();
             } catch (Throwable ignored) {}
             ColgramForegroundService.handleDozeKeepalivePulse(context.getApplicationContext(), pending);
+            return;
+        }
+        if (ACTION_BROADCAST_TICK.equals(action)) {
+            BroadcastReceiver.PendingResult pending = null;
+            try {
+                pending = goAsync();
+            } catch (Throwable ignored) {}
+            Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            boolean handedOff = false;
+            try {
+                Class<?> bridge = Class.forName("org.telegram.messenger.ColgramNativeColemailerBridge");
+                java.lang.reflect.Method m = bridge.getMethod(
+                        "onDozeBroadcastAlarm", Context.class, BroadcastReceiver.PendingResult.class);
+                m.invoke(null, app, pending);
+                handedOff = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "broadcast tick dispatch failed: " + t.getMessage());
+            } finally {
+                if (!handedOff && pending != null) {
+                    try {
+                        pending.finish();
+                    } catch (Throwable ignored) {}
+                }
+            }
             return;
         }
         if (ColgramBypassNotice.ACTION_ENABLE_BYPASS.equals(action)) {

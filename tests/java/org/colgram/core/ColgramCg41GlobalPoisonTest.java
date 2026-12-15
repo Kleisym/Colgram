@@ -293,12 +293,11 @@ public final class ColgramCg41GlobalPoisonTest {
             }
             check(recycles.get() == 0, "Recent Main-DC RX must block carrier recycle");
 
-            // Once Main-DC RX is stale (> 6s ago), 3 Main-DC failures within 10s DO recycle carrier!
+            // Once Main-DC RX is stale (> 6s ago), 2 Main-DC failures within 10s DO recycle carrier! (CG43: threshold 3 -> 2)
             long staleNow = now + 10_000L;
             check(!ColgramDpiBypass.recordLoopbackBridgeDialFailureAt(staleNow, true), "1st fail");
-            check(!ColgramDpiBypass.recordLoopbackBridgeDialFailureAt(staleNow + 500L, true), "2nd fail");
-            check(ColgramDpiBypass.recordLoopbackBridgeDialFailureAt(staleNow + 1_000L, true),
-                    "3rd Main-DC fail with stale RX (>6s) must trigger carrier recycle");
+            check(ColgramDpiBypass.recordLoopbackBridgeDialFailureAt(staleNow + 500L, true),
+                    "2nd Main-DC fail with stale RX (>6s) must trigger carrier recycle");
             check(recycles.get() == 1, "Expected exactly 1 carrier recycle, got " + recycles.get());
         } finally {
             ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(null);

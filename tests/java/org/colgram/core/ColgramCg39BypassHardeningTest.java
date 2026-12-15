@@ -409,9 +409,9 @@ public final class ColgramCg39BypassHardeningTest {
         check(!pingCarrier.checkWatchdogAt(base + 15_500L), "At 15.5s idle, enqueue PING without closing yet");
         check(pingCarrier.pingSentAtMs() == base + 15_500L && pingCarrier.queuedTxCount() >= 1,
                 "Watchdog must enqueue H2 PING at >= 15s idle");
-        check(!pingCarrier.checkWatchdogAt(base + 15_500L + 11_500L), "No timeout before 12s PING ACK window");
-        check(pingCarrier.checkWatchdogAt(base + 15_500L + 12_500L),
-                "Missing H2 PING ACK for > 12s MUST force-close carrier");
+        check(!pingCarrier.checkWatchdogAt(base + 15_500L + 4_000L), "No timeout before 4.5s PING ACK window");
+        check(pingCarrier.checkWatchdogAt(base + 15_500L + 4_600L),
+                "Missing H2 PING ACK for > 4.5s MUST force-close carrier");
         check(!pingCarrier.isOpen(), "Carrier must be closed after H2 PING ACK timeout");
     }
 
@@ -673,11 +673,10 @@ public final class ColgramCg39BypassHardeningTest {
         try {
             ColgramDpiBypass.resetLoopbackBridgeFailStreak();
             ColgramDpiBypass.markRelayFailed("127.0.0.1", 43999);
-            ColgramDpiBypass.markRelayFailed("127.0.0.1", 43999);
-            check(recycleCount.get() == 0, "2 loopback dial fails must not trigger carrier recycle yet");
+            check(recycleCount.get() == 0, "1 loopback dial fail must not trigger carrier recycle yet");
             ColgramDpiBypass.markRelayFailed("127.0.0.1", 43999);
             check(recycleCount.get() == 1 && "dpi-fail-streak".equals(recycleReason.get()),
-                    "3rd loopback dial fail within 10s MUST trigger recycleLocalBridgeCarrier(\"dpi-fail-streak\")");
+                    "2nd loopback dial fail within 10s MUST trigger recycleLocalBridgeCarrier(\"dpi-fail-streak\")");
         } finally {
             ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(null);
             ColgramWarpMasqueTunnel.setLocalBridgePortForTest(0);

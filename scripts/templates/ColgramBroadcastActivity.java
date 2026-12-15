@@ -2,6 +2,7 @@ package org.telegram.ui;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.AlarmManager;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
@@ -16,6 +17,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.SpannableString;
@@ -44,6 +46,8 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramColemailerEngine;
 import org.colgram.core.ColgramConfig;
+import org.colgram.core.ColgramForegroundService;
+import org.colgram.core.ColgramPowerGuard;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.CodeHighlighting;
 import org.telegram.messenger.ColgramNativeColemailerBridge;
@@ -121,6 +125,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private static final int ROW_SHADOW = 7;
     private static final int ROW_SAVED_CAMPAIGN = 8;
     private static final int ROW_KOLITI_TIP = 9;
+    private static final int ROW_BG_WARNING = 10;
 
     private static final int ACT_NONE = 0;
     private static final int ACT_TOGGLE_ENABLED = 1;
@@ -153,6 +158,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private static final int ACT_SEND_INSTRUCTION_SAVED = 28;
     private static final int ACT_PAUSE_ALL_ACTIVE = 29;
     private static final int ACT_SAVED_CAMPAIGN_CLICK = 30;
+    private static final int ACT_FIX_BG_PERMS = 31;
 
     private static final String ARG_FOCUS_DIALOG_ID = "focus_dialog_id";
     private static final String ARG_FOCUS_TITLE = "focus_title";
@@ -1019,6 +1025,14 @@ public class ColgramBroadcastActivity extends BaseFragment {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        if (!destroyed && listAdapter != null) {
+            rebuildRows();
+        }
+    }
+
+    @Override
     public void onFragmentDestroy() {
         destroyed = true;
         progressRefreshScheduled = false;
@@ -1340,6 +1354,9 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 if (!TextUtils.isEmpty(row.campaignName)) {
                     showSavedCampaignActionSheet(row.campaignName);
                 }
+                break;
+            case ACT_FIX_BG_PERMS:
+                handleBackgroundReliabilityFixClick(row.checked, row.iconColor != 0);
                 break;
             default:
                 break;
@@ -2945,6 +2962,43 @@ public class ColgramBroadcastActivity extends BaseFragment {
         );
     }
 
+    private static boolean isExactAlarmPermissionMissing(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 31) return false;
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            return am != null && !am.canScheduleExactAlarms();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void handleBackgroundReliabilityFixClick(boolean needBattery, boolean needExactAlarm) {
+        Context ctx = getParentActivity() != null ? getParentActivity() : getContext();
+        if (ctx == null) return;
+        if (needBattery && !ColgramPowerGuard.isBatteryExemptionGranted(ctx)) {
+            ColgramForegroundService.requestBatteryExemption(ctx);
+            return;
+        }
+        if (needExactAlarm && Build.VERSION.SDK_INT >= 31) {
+            try {
+                Intent i = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                i.setData(Uri.parse("package:" + ctx.getPackageName()));
+                if (!(ctx instanceof Activity)) {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                ctx.startActivity(i);
+            } catch (Throwable t) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                    if (!(ctx instanceof Activity)) {
+                        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    }
+                    ctx.startActivity(fallback);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private void rebuildRows() {
         rows.clear();
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
@@ -2974,6 +3028,24 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     snap.running ? snap.currentChatTitle
                             : (anyRunning ? "Можно приостановить все сразу — настройки сохранятся" : snap.currentChatTitle),
                     anyRunning, ACT_NONE, 0, activeSavedCount));
+        }
+
+        Context warnCtx = getContext() != null ? getContext() : getParentActivity();
+        if (warnCtx != null) {
+            boolean needBattery = !ColgramPowerGuard.isBatteryExemptionGranted(warnCtx);
+            boolean needExactAlarm = isExactAlarmPermissionMissing(warnCtx);
+            if (needBattery || needExactAlarm) {
+                String warnTitle = needBattery && needExactAlarm
+                        ? "Ограничения фона для рассылок 24/7"
+                        : (needBattery ? "Экономия батареи ограничивает фон" : "Нужны точные будильники в Doze");
+                String warnSub = needBattery && needExactAlarm
+                        ? "Отключите оптимизацию батареи и разрешите точные будильники, чтобы рассылки не задерживались при выключенном экране."
+                        : (needBattery
+                                ? "Отключите оптимизацию батареи для Colgram, чтобы рассылки работали 24/7 при выключенном экране."
+                                : "Разрешите точные будильники Android, чтобы запланированные рассылки отправлялись точно по графику.");
+                rows.add(new Row(ROW_BG_WARNING, warnTitle, warnSub,
+                        needBattery, ACT_FIX_BG_PERMS, R.drawable.msg_info, needExactAlarm ? 1 : 0));
+            }
         }
 
         rows.add(new Row(ROW_KOLITI_TIP, "Подсказка Колити по рассылкам",
@@ -3605,6 +3677,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     view = new SavedCampaignRowCell(context, resourceProvider);
                     break;
                 case ROW_KOLITI_TIP:
+                case ROW_BG_WARNING:
                     view = new ColgramUiKit.KolitiTipBannerCell(context, resourceProvider);
                     view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
@@ -3681,6 +3754,17 @@ public class ColgramBroadcastActivity extends BaseFragment {
                             ColgramMenuChrome.COLOR_CYAN,
                             () -> ColgramGuideSheet.showGuide(ColgramBroadcastActivity.this, ColgramGuideSheet.GUIDE_COLEMAILER));
                     break;
+                case ROW_BG_WARNING: {
+                    final boolean needBattery = row.checked;
+                    final boolean needExactAlarm = row.iconColor != 0;
+                    ((ColgramUiKit.KolitiTipBannerCell) holder.itemView).bind(
+                            row.title,
+                            row.value,
+                            needBattery ? "Разрешить фон" : "Будильники",
+                            ColgramMenuChrome.COLOR_AMBER,
+                            () -> handleBackgroundReliabilityFixClick(needBattery, needExactAlarm));
+                    break;
+                }
                 case ROW_SAVED_CAMPAIGN: {
                     SavedCampaignRowCell sc = (SavedCampaignRowCell) holder.itemView;
                     final String campName = row.campaignName;

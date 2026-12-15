@@ -421,7 +421,10 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("TL_messages_sendMedia", online_trig)
             self.assertIn("TL_messages_sendMultiMedia", online_trig)
             instant_send = extract_method(cm, "private static boolean colgramIsInstantSendRequest(")
-            self.assertNotIn("TL_messages_sendMedia", instant_send)
+            if "// colgram-cg43-instant-send-media" in instant_send:
+                self.assertIn("TL_messages_sendMedia", instant_send)
+            else:
+                self.assertNotIn("TL_messages_sendMedia", instant_send)
             self.assertNotIn("TL_messages_sendMultiMedia", instant_send)
             self.assertNotIn("TL_messages_uploadMedia", instant_send)
             self.assertIn(

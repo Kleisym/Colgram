@@ -115,6 +115,7 @@ class TestCg36NewsAndChatLoadContracts(unittest.TestCase):
                 and "// colgram-cg41-gethistory-clear-thread" in mc_before
                 and "// colgram-cg41-no-5m-diff-stall-blackout" in mc_before
                 and "// colgram-cg41-resetdialogs-stagequeue-sync" in mc_before
+                and "// colgram-cg43-fast-unwedge-getdiff-12s" in mc_before
                 and "// colgram-cg36-chatload-recovery-fields-v2" in ca_before
                 and "// colgram-cg41-ninesec-runnable-field" in ca_before
                 and "// colgram-cg41-cancel-ninesec-runnable" in ca_before
@@ -130,6 +131,8 @@ class TestCg36NewsAndChatLoadContracts(unittest.TestCase):
                 and "// colgram-cg42-force-reset-rotate-guid" in ca_before
                 and "// colgram-cg42-ninesec-no-global-nuke" in ca_before
                 and "// colgram-cg42-cache-around-empty-fallback" in ca_before
+                and "// colgram-cg43-history-first-user-chat" in ca_before
+                and "// colgram-cg43-ninesec-5s-zombie-probe" in ca_before
             )
             pass1 = cg36_chatload_patches.apply(str(tmp_root))
             pass2 = cg36_chatload_patches.apply(str(tmp_root))

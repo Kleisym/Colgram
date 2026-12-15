@@ -7743,6 +7743,8 @@ def configure_package_and_branding(repo_path):
             "android.permission.RECEIVE_BOOT_COMPLETED",
             # Best-effort: asks to be exempt from Doze so the heartbeat is not deferred.
             "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+            # CG43: exact alarm scheduling for active background broadcasts & wake keepalive.
+            "android.permission.SCHEDULE_EXACT_ALARM",
         ]
         for perm in COLGRAM_FG_PERMISSIONS:
             if perm not in m_content:
@@ -8102,6 +8104,16 @@ def ensure_colgram_manifest_components(m_content):
     if "</application>" not in m_content:
         return m_content, added
     anchor = "    </application>" if "    </application>" in m_content else "</application>"
+
+    if "android.permission.SCHEDULE_EXACT_ALARM" not in m_content:
+        exact_alarm_decl = '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />'
+        inet_decl = '    <uses-permission android:name="android.permission.INTERNET" />'
+        if inet_decl in m_content:
+            m_content = m_content.replace(inet_decl, inet_decl + eol + exact_alarm_decl, 1)
+        elif "    <application" in m_content:
+            m_content = m_content.replace("    <application", exact_alarm_decl + eol + "    <application", 1)
+        elif "<application" in m_content:
+            m_content = m_content.replace("<application", exact_alarm_decl + eol + "<application", 1)
 
     if "org.colgram.core.ColgramBootReceiver" not in m_content:
         boot_rx_block = (
@@ -20566,6 +20578,8 @@ def main():
     inject_cg28_fake_chat_patches(target_repo, patch_file, _patch_file_eol)
     from cg29_fixes_patches import apply_cg29_fixes_patches as inject_cg29_fixes_patches
     inject_cg29_fixes_patches(target_repo, _patch_file_eol)
+    from cg36_chatload_patches import apply_post_cg29 as inject_cg43_post_cg29_patches
+    inject_cg43_post_cg29_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg30_archive_pin_patches import apply_cg30_archive_pin_patches as inject_cg30_archive_pin_patches
     inject_cg30_archive_pin_patches(target_repo, _patch_file_eol)
     from cg30_perf_battery_patches import apply_cg30_perf_battery_patches as inject_cg30_perf_battery_patches

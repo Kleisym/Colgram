@@ -934,6 +934,66 @@ public final class ColgramColemailerEngine {
         return activeCampaignCount.get() > 0;
     }
 
+    // --- CG43: authoritative background-broadcast predicate (pure Java, read by FGS / tgnet pause gate) ---
+
+    private static final AtomicBoolean LIVE_RUN_ACTIVE = new AtomicBoolean(false);
+    private static volatile java.lang.reflect.Method broadcasterEnabledMethod;
+    private static volatile boolean broadcasterEnabledResolved;
+
+    /** Mirrors the bridge's live manual run state (running && !paused) for colgram-core without reflection. */
+    public static void setLiveRunActive(boolean active) {
+        LIVE_RUN_ACTIVE.set(active);
+    }
+
+    public static boolean isLiveRunActive() {
+        return LIVE_RUN_ACTIVE.get();
+    }
+
+    /** Pure decision kernel: live manual run, or broadcaster ON with at least one schedulable campaign. */
+    public static boolean computeBackgroundBroadcastActive(boolean liveRunActive,
+                                                           boolean broadcasterEnabled,
+                                                           boolean hasActiveCampaigns) {
+        return liveRunActive || (broadcasterEnabled && hasActiveCampaigns);
+    }
+
+    /**
+     * ColgramConfig.isBroadcasterEnabled() resolved reflectively so standalone JVM probes that stub
+     * ColgramConfig with only the state accessors keep compiling this engine unchanged.
+     */
+    private static boolean isBroadcasterEnabledSafe() {
+        java.lang.reflect.Method m = broadcasterEnabledMethod;
+        if (m == null && !broadcasterEnabledResolved) {
+            try {
+                m = ColgramConfig.class.getMethod("isBroadcasterEnabled");
+                broadcasterEnabledMethod = m;
+            } catch (Throwable ignored) {
+                m = null;
+            }
+            broadcasterEnabledResolved = true;
+        }
+        if (m == null) return false;
+        try {
+            return Boolean.TRUE.equals(m.invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * True while a manual run is live OR the broadcaster is ON with active scheduled campaigns.
+     * hasActiveCampaigns() already excludes CG41 manual-only, paused/disabled and empty-payload campaigns.
+     * The engine singleton is only touched once the broadcaster flag is ON (i.e. prefs are loaded).
+     */
+    public static boolean isBackgroundBroadcastActive() {
+        if (LIVE_RUN_ACTIVE.get()) return true;
+        if (!isBroadcasterEnabledSafe()) return false;
+        try {
+            return computeBackgroundBroadcastActive(false, true, getInstance().hasActiveCampaigns());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public synchronized int getActiveCampaignCount(int account) {
         if (activeCampaignCount.get() == 0) return 0;
         int active = 0;

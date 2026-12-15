@@ -1084,6 +1084,29 @@ private static volatile String udpRelay;
         return bridge.probeCarrierLiveness();
     }
 
+    static volatile java.util.function.LongConsumer wakeProbeHookForTest;
+
+    static void setWakeProbeHookForTest(java.util.function.LongConsumer hook) {
+        wakeProbeHookForTest = hook;
+    }
+
+    /**
+     * CG43: Instant wake liveness probe for LocalMasqueH2Bridge. Sends an immediate H2 PING
+     * with a clamped fast ACK deadline (1_000..4_500 ms) when last RX is stale (>= 5s) or
+     * when fastAckTimeoutMs <= 2_500L and no ping is already in flight. Healthy carriers
+     * answer in ~100ms with zero teardown; dead carriers recycle in <2.2s.
+     */
+    public static void probeLocalBridgeLivenessOnWakeAsync(long fastAckTimeoutMs) {
+        long clamped = Math.max(1_000L, Math.min(LocalMasqueH2Bridge.H2_PING_ACK_TIMEOUT_MS, fastAckTimeoutMs));
+        java.util.function.LongConsumer hook = wakeProbeHookForTest;
+        if (hook != null) {
+            try { hook.accept(clamped); } catch (Throwable ignored) {}
+        }
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        if (bridge == null || !bridge.isAlive()) return;
+        bridge.probeCarrierLivenessOnWake(clamped);
+    }
+
     public static void stopLocalSocksBridge() {
         testLocalBridgePortOverride = 0;
         testLocalBridgeHealthyOverride = null;
@@ -1887,7 +1910,16 @@ private static volatile String udpRelay;
         static final long H2_WRITE_STALL_TIMEOUT_MS = 6_000L;
         static final long H2_SEND_WINDOW_STALL_TIMEOUT_MS = 12_000L;
         static final long H2_PING_INTERVAL_MS = 15_000L;
-        static final long H2_PING_ACK_TIMEOUT_MS = 12_000L;
+        static final long H2_PING_ACK_TIMEOUT_MS = 4_500L;
+        static final long H2_WAKE_PROBE_STALE_RX_MS = 5_000L;
+        static final long H2_WAKE_PROBE_ALWAYS_FAST_MS = 2_500L;
+        static final long H2_INTERACTIVE_HS_PING_DEADLINE_MS = 1_500L;
+        static final long H2_INTERACTIVE_HS_RX_STALE_MS = 10_000L;
+        static final long H2_DEGRADED_PING_RTT_MS = 2_500L;
+        static final int H2_DEGRADED_PING_STREAK_LIMIT = 3;
+        static final int H2_DNS_CACHE_MAX_ENTRIES = 256;
+        static final long H2_BRIDGE_HYGIENE_INTERVAL_MS = 60_000L;
+        static final long H2_ORPHAN_UNESTABLISHED_FLOW_TTL_MS = 15_000L;
         static final long H2_CARRIER_WEDGED_HEALTH_MS = 8_000L;
         static final int H2_MAX_HEALTHY_FAIL_STREAK = 4;
         static final int H2_TX_QUEUE_CAPACITY = 512;
@@ -1918,6 +1950,7 @@ private static volatile String udpRelay;
         private final ConcurrentHashMap<Integer, MasqueUdpWaiter> udpWaiters = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, CachedDnsIpv4> dnsCache = new ConcurrentHashMap<>();
         private final AtomicInteger nextIpId = new AtomicInteger(1 + (new SecureRandom().nextInt(30_000)));
+        private volatile long lastBridgeHygieneAtMs = 0L;
 
         private static final class DialAttempt {
             final long epoch;
@@ -2043,6 +2076,53 @@ private static volatile String udpRelay;
             return c != null && c.isOpen() && c.enqueueLivenessPingIfIdle();
         }
 
+        boolean probeCarrierLivenessOnWake(long fastAckTimeoutMs) {
+            H2Carrier c = interactiveCarrier;
+            if (c == null || !c.isOpen()) return false;
+            return c.armWakePingDeadline(fastAckTimeoutMs, nowMs());
+        }
+
+        int dnsCacheSizeForTest() { return dnsCache.size(); }
+
+        void putDnsCacheForTest(String host, byte[] ip, long expiresAtMs) {
+            if (host != null && ip != null) {
+                putDnsCache(host.trim().toLowerCase(Locale.ROOT), ip, expiresAtMs);
+            }
+        }
+
+        int pruneBridgeHygieneAtForTest(long now) {
+            return pruneBridgeHygieneAt(now);
+        }
+
+        private void putDnsCache(String key, byte[] ip, long expiresAtMs) {
+            if (key == null || key.isEmpty() || ip == null) return;
+            long now = nowMs();
+            if (dnsCache.size() >= H2_DNS_CACHE_MAX_ENTRIES) {
+                dnsCache.entrySet().removeIf(e -> e.getValue() == null || now >= e.getValue().expiresAtMs);
+                if (dnsCache.size() >= H2_DNS_CACHE_MAX_ENTRIES) {
+                    dnsCache.clear();
+                }
+            }
+            dnsCache.put(key, new CachedDnsIpv4(ip, expiresAtMs));
+        }
+
+        private int pruneBridgeHygieneAt(long now) {
+            int pruned = 0;
+            for (Map.Entry<String, CachedDnsIpv4> e : dnsCache.entrySet()) {
+                CachedDnsIpv4 val = e.getValue();
+                if (val == null || now >= val.expiresAtMs) {
+                    if (dnsCache.remove(e.getKey(), val)) pruned++;
+                }
+            }
+            for (MasqueTcpFlow f : tcpFlows.values()) {
+                if (f.isClosed() || (f.carrier != null && !f.carrier.isOpen()) || f.isOrphanHandshakeAt(now)) {
+                    f.forceClose();
+                    if (tcpFlows.remove(f.key, f)) pruned++;
+                }
+            }
+            return pruned;
+        }
+
         H2Carrier ensureCarrierForTest(long timeoutMs) throws Exception {
             return ensureCarrier(timeoutMs);
         }
@@ -2124,6 +2204,7 @@ private static volatile String udpRelay;
                 for (MasqueTcpFlow flow : tcpFlows.values()) {
                     if (flow.carrier == dead) {
                         flow.forceClose();
+                        tcpFlows.remove(flow.key, flow);
                     }
                 }
             }
@@ -2420,6 +2501,7 @@ private static volatile String udpRelay;
             for (MasqueTcpFlow flow : tcpFlows.values()) {
                 if (flow.carrier == dead) {
                     flow.forceClose();
+                    tcpFlows.remove(flow.key, flow);
                 }
             }
             if (detached && !closed) {
@@ -2583,6 +2665,21 @@ private static volatile String udpRelay;
                         return f;
                     }
                     if (!c.isOpen()) continue;
+                    if (interactive) {
+                        long now = nowMs();
+                        long pStart = c.pingSentAtMs();
+                        long lastRx = c.lastRxFrameAtMs();
+                        boolean pingOverdue = pStart > 0L && now >= pStart
+                                && (now - pStart) >= H2_INTERACTIVE_HS_PING_DEADLINE_MS;
+                        boolean rxVeryStale = lastRx > 0L && now >= lastRx
+                                && (now - lastRx) > H2_INTERACTIVE_HS_RX_STALE_MS;
+                        if (pingOverdue || rxVeryStale) {
+                            recycleCarrier(pingOverdue ? "interactive-hs-ping-overdue" : "interactive-hs-rx-stale");
+                            if (attempt == 0) continue;
+                        } else {
+                            c.armWakePingDeadline(H2_INTERACTIVE_HS_PING_DEADLINE_MS, now);
+                        }
+                    }
                     return null;
                 } catch (Throwable t) {
                     if (attempt == 1) return null;
@@ -2606,7 +2703,7 @@ private static volatile String udpRelay;
                 MasqueTcpFlow f = openTcpFlowWithRetry(ip, dstPort, perIpTimeout, interactive);
                 if (f != null) {
                     if (!key.isEmpty()) {
-                        dnsCache.put(key, new CachedDnsIpv4(ip, nowMs() + 300_000L));
+                        putDnsCache(key, ip, nowMs() + 300_000L);
                     }
                     return f;
                 }
@@ -2634,7 +2731,7 @@ private static volatile String udpRelay;
             if (out.isEmpty()) {
                 byte[] tunnelAns = resolveIpv4InTunnelDns(host, 2_200L);
                 if (tunnelAns != null) {
-                    dnsCache.put(key, new CachedDnsIpv4(tunnelAns, now + 300_000L));
+                    putDnsCache(key, tunnelAns, now + 300_000L);
                     addUniqueIpv4(out, tunnelAns);
                 }
             }
@@ -2770,8 +2867,21 @@ private static volatile String udpRelay;
             }
             if (!tcpFlows.isEmpty()) {
                 for (MasqueTcpFlow f : tcpFlows.values()) {
+                    if (f.isClosed() || (f.carrier != null && !f.carrier.isOpen()) || f.isOrphanHandshakeAt(now)) {
+                        f.forceClose();
+                        tcpFlows.remove(f.key, f);
+                        continue;
+                    }
                     f.checkRetransmit(now);
+                    if (f.isClosed()) {
+                        tcpFlows.remove(f.key, f);
+                    }
                 }
+            }
+            long lastHygiene = lastBridgeHygieneAtMs;
+            if (lastHygiene == 0L || now < lastHygiene || (now - lastHygiene) >= H2_BRIDGE_HYGIENE_INTERVAL_MS) {
+                lastBridgeHygieneAtMs = now;
+                pruneBridgeHygieneAt(now);
             }
         }
 
@@ -2871,6 +2981,7 @@ private static volatile String udpRelay;
             //   2. ctrlQueue (TCP SYN/ACK/FIN/RST & DNS :53) -> mainDcQueue (Telegram Main-DC interactive data)
             //   3. txQueue (Bulk Media-DC / CDN downloads)
             private final ConcurrentLinkedQueue<TxItem> h2CtrlQueue = new ConcurrentLinkedQueue<>();
+            private final AtomicInteger h2CtrlQueueSize = new AtomicInteger(0);
             private final ConcurrentLinkedQueue<TxItem> ctrlQueue = new ConcurrentLinkedQueue<>();
             private final AtomicInteger ctrlQueueSize = new AtomicInteger(0);
             private final ConcurrentLinkedQueue<TxItem> mainDcQueue = new ConcurrentLinkedQueue<>();
@@ -2882,6 +2993,9 @@ private static volatile String udpRelay;
             private volatile long peerWindowStalledSinceMs = 0L;
             private volatile long lastRxFrameAtMs;
             private volatile long pingSentAtMs = 0L;
+            private volatile long pingAckTimeoutOverrideMs = 0L;
+            private volatile long lastPingRttMs = -1L;
+            private final AtomicInteger consecutiveSlowPings = new AtomicInteger(0);
             private volatile long peerInitialStreamWindow = H2_DEFAULT_WINDOW_BYTES;
             private volatile long peerConnSendWindow = H2_DEFAULT_WINDOW_BYTES;
             private volatile long peerStreamSendWindow = H2_DEFAULT_WINDOW_BYTES;
@@ -2935,6 +3049,24 @@ private static volatile String udpRelay;
 
             long pingSentAtMs() { return pingSentAtMs; }
 
+            long lastRxFrameAtMs() { return lastRxFrameAtMs; }
+
+            void setLastRxFrameAtMsForTest(long ts) { this.lastRxFrameAtMs = ts; }
+
+            long pingAckTimeoutOverrideMsForTest() { return pingAckTimeoutOverrideMs; }
+
+            long lastPingRttMsForTest() { return lastPingRttMs; }
+
+            int consecutiveSlowPingsForTest() { return consecutiveSlowPings.get(); }
+
+            boolean armWakePingDeadlineForTest(long fastAckTimeoutMs, long now) {
+                return armWakePingDeadline(fastAckTimeoutMs, now);
+            }
+
+            boolean handleInboundPingAckAtForTest(long now) {
+                return handleInboundPingAckAt(now);
+            }
+
             long peerConnSendWindow() { return peerConnSendWindow; }
 
             long peerStreamSendWindow() { return peerStreamSendWindow; }
@@ -2973,7 +3105,7 @@ private static volatile String udpRelay;
             }
 
             byte[] pollNextCoalescedWireFrameForTest() {
-                TxItem h2Ctrl = h2CtrlQueue.poll();
+                TxItem h2Ctrl = pollH2CtrlItem();
                 if (h2Ctrl != null) return h2Ctrl.wireOrCapsule;
                 return pollNextCoalescedDataFrameLocked(new ByteArrayOutputStream(4_096));
             }
@@ -2987,6 +3119,56 @@ private static volatile String udpRelay;
                 return true;
             }
 
+            boolean armWakePingDeadline(long fastAckTimeoutMs, long now) {
+                if (!open) return false;
+                long clamped = Math.max(1_000L, Math.min(H2_PING_ACK_TIMEOUT_MS, fastAckTimeoutMs));
+                long pStart = pingSentAtMs;
+                if (pStart > 0L) {
+                    long prev = pingAckTimeoutOverrideMs;
+                    long tightened = prev > 0L ? Math.min(prev, clamped) : clamped;
+                    pingAckTimeoutOverrideMs = tightened;
+                    if (now >= pStart && (now - pStart) > tightened) {
+                        forceCloseOnStall("h2-wake-ping-overdue-" + (now - pStart) + "ms");
+                    }
+                    return true;
+                }
+                long lastRx = lastRxFrameAtMs;
+                boolean rxStale = lastRx <= 0L || (now >= lastRx && (now - lastRx) >= H2_WAKE_PROBE_STALE_RX_MS);
+                if (!rxStale && clamped > H2_WAKE_PROBE_ALWAYS_FAST_MS) {
+                    return false;
+                }
+                pingAckTimeoutOverrideMs = clamped;
+                pingSentAtMs = now;
+                enqueueControlFrame(0x6, 0x0, 0, PING_PAYLOAD);
+                return true;
+            }
+
+            private boolean handleInboundPingAckAt(long now) {
+                long sentAt = pingSentAtMs;
+                pingSentAtMs = 0L;
+                pingAckTimeoutOverrideMs = 0L;
+                lastRxFrameAtMs = now;
+                if (sentAt > 0L && now >= sentAt) {
+                    long rtt = now - sentAt;
+                    lastPingRttMs = rtt;
+                    if (rtt >= H2_DEGRADED_PING_RTT_MS) {
+                        if (consecutiveSlowPings.incrementAndGet() >= H2_DEGRADED_PING_STREAK_LIMIT) {
+                            consecutiveSlowPings.set(0);
+                            forceCloseOnStall("h2-sustained-high-rtt-" + rtt + "ms");
+                            return true;
+                        }
+                    } else {
+                        consecutiveSlowPings.set(0);
+                    }
+                }
+                return false;
+            }
+
+            private long effectivePingAckTimeoutMs() {
+                long ov = pingAckTimeoutOverrideMs;
+                return ov > 0L ? Math.min(H2_PING_ACK_TIMEOUT_MS, ov) : H2_PING_ACK_TIMEOUT_MS;
+            }
+
             boolean isWedgedAt(long now) {
                 if (!open) return true;
                 long wStart = writeInFlightSinceMs;
@@ -2998,7 +3180,7 @@ private static volatile String udpRelay;
                     return true;
                 }
                 long pStart = pingSentAtMs;
-                if (pStart > 0L && now >= pStart && (now - pStart) > H2_PING_ACK_TIMEOUT_MS) {
+                if (pStart > 0L && now >= pStart && (now - pStart) > effectivePingAckTimeoutMs()) {
                     return true;
                 }
                 return false;
@@ -3250,13 +3432,29 @@ private static volatile String udpRelay;
                 }
             }
 
-            private void enqueueControlFrame(int type, int flags, int streamId, byte[] payload) {
-                if (!open) return;
-                byte[] wire = encodeSingleH2Frame(type, flags, streamId, payload);
-                h2CtrlQueue.offer(new TxItem(wire, 0, TX_PRIO_CTRL, false));
+            private TxItem pollH2CtrlItem() {
+                TxItem item = h2CtrlQueue.poll();
+                if (item != null) {
+                    h2CtrlQueueSize.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                }
+                return item;
+            }
+
+            private void offerH2CtrlItem(TxItem item) {
+                if (h2CtrlQueueSize.get() >= H2_CTRL_QUEUE_CAPACITY) {
+                    return;
+                }
+                h2CtrlQueue.offer(item);
+                h2CtrlQueueSize.incrementAndGet();
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
+            }
+
+            private void enqueueControlFrame(int type, int flags, int streamId, byte[] payload) {
+                if (!open) return;
+                byte[] wire = encodeSingleH2Frame(type, flags, streamId, payload);
+                offerH2CtrlItem(new TxItem(wire, 0, TX_PRIO_CTRL, false));
             }
 
             private void enqueueWindowCredit(int delta) {
@@ -3265,10 +3463,13 @@ private static volatile String udpRelay;
                 ByteArrayOutputStream both = new ByteArrayOutputStream(26);
                 writeH2FrameTo(both, 0x8, 0, 0, inc);
                 writeH2FrameTo(both, 0x8, 0, 1, inc);
-                h2CtrlQueue.offer(new TxItem(both.toByteArray(), 0, TX_PRIO_CTRL, false));
-                synchronized (txWakeLock) {
-                    txWakeLock.notifyAll();
-                }
+                offerH2CtrlItem(new TxItem(both.toByteArray(), 0, TX_PRIO_CTRL, false));
+            }
+
+            private void enqueueConnWindowCredit(int delta) {
+                if (!open || delta <= 0) return;
+                byte[] inc = encodeWindowIncrement(delta);
+                offerH2CtrlItem(new TxItem(encodeSingleH2Frame(0x8, 0, 0, inc), 0, TX_PRIO_CTRL, false));
             }
 
             private static byte[] encodeSingleH2Frame(int type, int flags, int streamId, byte[] payload) {
@@ -3294,14 +3495,14 @@ private static volatile String udpRelay;
                     while (open) {
                         batch.reset();
                         TxItem h2Ctrl;
-                        while (open && batch.size() < 32_768 && (h2Ctrl = h2CtrlQueue.poll()) != null) {
+                        while (open && batch.size() < 32_768 && (h2Ctrl = pollH2CtrlItem()) != null) {
                             batch.write(h2Ctrl.wireOrCapsule);
                         }
                         while (open && batch.size() < 32_768) {
                             byte[] coalesced = pollNextCoalescedDataFrameLocked(dataPayload);
                             if (coalesced == null) break;
                             batch.write(coalesced);
-                            while (open && batch.size() < 32_768 && (h2Ctrl = h2CtrlQueue.poll()) != null) {
+                            while (open && batch.size() < 32_768 && (h2Ctrl = pollH2CtrlItem()) != null) {
                                 batch.write(h2Ctrl.wireOrCapsule);
                             }
                         }
@@ -3422,7 +3623,7 @@ private static volatile String udpRelay;
             }
 
             private TxItem pollNextWritableItemLocked() {
-                TxItem h2Ctrl = h2CtrlQueue.poll();
+                TxItem h2Ctrl = pollH2CtrlItem();
                 if (h2Ctrl != null) return h2Ctrl;
                 synchronized (txWakeLock) {
                     TxItem ctrlPeek = ctrlQueue.peek();
@@ -3505,7 +3706,7 @@ private static volatile String udpRelay;
                 }
                 long pStart = pingSentAtMs;
                 if (pStart > 0L) {
-                    if (now >= pStart && (now - pStart) > H2_PING_ACK_TIMEOUT_MS) {
+                    if (now >= pStart && (now - pStart) > effectivePingAckTimeoutMs()) {
                         forceCloseOnStall("h2-ping-ack-timeout-" + (now - pStart) + "ms");
                         return true;
                     }
@@ -3513,6 +3714,7 @@ private static volatile String udpRelay;
                 }
                 long lastRx = lastRxFrameAtMs;
                 if (now >= lastRx && (now - lastRx) >= H2_PING_INTERVAL_MS) {
+                    pingAckTimeoutOverrideMs = 0L;
                     pingSentAtMs = now;
                     enqueueControlFrame(0x6, 0x0, 0, PING_PAYLOAD);
                 }
@@ -3586,7 +3788,12 @@ private static volatile String udpRelay;
                         lastRxFrameAtMs = nowMs();
                         switch (f.type) {
                             case 0x0: // DATA
-                                if (f.streamId != 1) break;
+                                if (f.streamId != 1) {
+                                    if (f.payload != null && f.payload.length > 0) {
+                                        enqueueConnWindowCredit(f.payload.length);
+                                    }
+                                    break;
+                                }
                                 if (!handleInboundDataFrame(f.flags, f.payload)) {
                                     return;
                                 }
@@ -3602,7 +3809,9 @@ private static volatile String udpRelay;
                                 break;
                             case 0x6: // PING
                                 if ((f.flags & 0x1) != 0) {
-                                    pingSentAtMs = 0L;
+                                    if (handleInboundPingAckAt(nowMs())) {
+                                        return;
+                                    }
                                 } else if (f.payload.length == 8) {
                                     enqueueControlFrame(0x6, 0x1, 0, f.payload);
                                 }
@@ -3809,6 +4018,14 @@ private static volatile String udpRelay;
 
             void close() {
                 open = false;
+                pingAckTimeoutOverrideMs = 0L;
+                h2CtrlQueue.clear();
+                h2CtrlQueueSize.set(0);
+                ctrlQueue.clear();
+                ctrlQueueSize.set(0);
+                mainDcQueue.clear();
+                mainDcQueueSize.set(0);
+                txQueue.clear();
                 synchronized (txWakeLock) {
                     txWakeLock.notifyAll();
                 }
@@ -3887,6 +4104,7 @@ private static volatile String udpRelay;
             final long key;
 
             private final Object lock = new Object();
+            private final long createdAtMs = nowMs();
             private long synSeq;
             private long synSentAtMs;
             private int synRetries;
@@ -3948,6 +4166,13 @@ private static volatile String udpRelay;
 
             boolean isClosed() {
                 synchronized (lock) { return closed; }
+            }
+
+            boolean isOrphanHandshakeAt(long now) {
+                synchronized (lock) {
+                    return !closed && !synAcked && now >= createdAtMs
+                            && (now - createdAtMs) >= H2_ORPHAN_UNESTABLISHED_FLOW_TTL_MS;
+                }
             }
 
             int rxRingCapacityForTest() {
@@ -4027,10 +4252,15 @@ private static volatile String udpRelay;
             }
 
             private void updateRttSampleLocked(long sampleMs) {
-                long clamped = Math.max(1L, Math.min(10_000L, sampleMs));
+                long clamped = Math.max(1L, Math.min(MAX_RTO_MS, sampleMs));
                 if (srttMs < 0.0) {
                     srttMs = clamped;
                     rttvarMs = clamped / 2.0;
+                } else if ((srttMs > 200.0 || rttvarMs > 120.0) && clamped < (rtoMs * 0.25)) {
+                    // CG43: Fast downward RTT/variance recovery after transient LTE fades
+                    // (avoid inflating rttvar on large downward improvements so RTO recovers swiftly).
+                    srttMs = 0.5 * srttMs + 0.5 * clamped;
+                    rttvarMs = Math.max(clamped * 0.5, 0.5 * rttvarMs);
                 } else {
                     double err = Math.abs(srttMs - clamped);
                     rttvarMs = 0.75 * rttvarMs + 0.25 * err;
@@ -4107,6 +4337,9 @@ private static volatile String udpRelay;
                 if (rxCount == 0) {
                     rxHead = 0;
                     rxTail = 0;
+                    if (rxRing.length > RX_BUF_INITIAL_CAPACITY) {
+                        rxRing = null;
+                    }
                 }
                 return toRead;
             }
@@ -4276,7 +4509,14 @@ private static volatile String udpRelay;
                         closed = true;
                         rxEof = true;
                         txUnacked.clear();
+                        rxPending.clear();
+                        rxPendingBytes = 0;
+                        rxRing = null;
+                        rxHead = 0;
+                        rxTail = 0;
+                        rxCount = 0;
                         lock.notifyAll();
+                        if (owner != null) owner.tcpFlows.remove(key, this);
                         return;
                     }
                     head.retries++;
@@ -4287,7 +4527,15 @@ private static volatile String udpRelay;
                     } catch (Throwable ignored) {
                         closed = true;
                         rxEof = true;
+                        txUnacked.clear();
+                        rxPending.clear();
+                        rxPendingBytes = 0;
+                        rxRing = null;
+                        rxHead = 0;
+                        rxTail = 0;
+                        rxCount = 0;
                         lock.notifyAll();
+                        if (owner != null) owner.tcpFlows.remove(key, this);
                     }
                 }
             }
@@ -4314,7 +4562,14 @@ private static volatile String udpRelay;
                         rxEof = true;
                         closed = true;
                         txUnacked.clear();
+                        rxPending.clear();
+                        rxPendingBytes = 0;
+                        rxRing = null;
+                        rxHead = 0;
+                        rxTail = 0;
+                        rxCount = 0;
                         lock.notifyAll();
+                        if (owner != null) owner.tcpFlows.remove(key, this);
                         return;
                     }
 

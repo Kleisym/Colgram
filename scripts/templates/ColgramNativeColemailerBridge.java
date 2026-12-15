@@ -1,9 +1,13 @@
 package org.telegram.messenger;
 
 import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -12,11 +16,14 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.colgram.core.ColgramAutoReplyPolicy;
+import org.colgram.core.ColgramBootReceiver;
 import org.colgram.core.ColgramBotChatIdPolicy;
 import org.colgram.core.ColgramColemailerEngine;
 import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramCrashGuard;
+import org.colgram.core.ColgramDpiBypass;
 import org.colgram.core.ColgramFileSafetyPolicy;
+import org.colgram.core.ColgramForegroundService;
 import org.colgram.core.ColgramGhostMode;
 import org.colgram.core.ColgramHookHandler;
 import org.colgram.core.ColgramHttp;
@@ -79,8 +86,23 @@ public final class ColgramNativeColemailerBridge {
     private static final int MAX_MENTION_BATCH_PER_DIALOG = 128;
     private static final long ZERO_DISPATCH_SPIN_GUARD_MS = 2_000L;
     private static final long THERMAL_TICK_FLOOR_MS = 10_000L;
+    private static final int BROADCAST_ALARM_REQUEST_CODE = 771043;
+    private static final String BROADCAST_WAKELOCK_TAG = "colgram:broadcast_dispatch";
+    private static final long ACCOUNT_MASK_RETRY_DELAY_MS = 2_500L;
+    private static final int ACCOUNT_MASK_MAX_RETRIES = 5;
+    private static final long ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS = 15_000L;
+    private static final long QUEUED_DISPATCH_WAKELOCK_BUFFER_MS = 20_000L;
+    private static final long ALARM_DISPATCH_WAKELOCK_MS = 15_000L;
+    private static final long MAX_BOUNDED_WAKELOCK_MS = 30 * 60_000L;
+    private static final long NOTIF_PROGRESS_THROTTLE_MS = 1_500L;
 
     private static final Runnable scheduledTickRunnable = ColgramNativeColemailerBridge::runDueBroadcastsOnUi;
+    private static final Runnable accountMaskRetryRunnable = () -> rescheduleScheduler(false);
+    private static final AtomicInteger accountMaskRetryCount = new AtomicInteger(0);
+    private static final Object dispatchWakeLockLock = new Object();
+    private static PowerManager.WakeLock dispatchWakeLock = null;
+    private static long dispatchWakeLockExpiresAtMs = 0L;
+    private static volatile long lastNotifProgressUpdateMs = 0L;
 
     private static ScheduledThreadPoolExecutor createIdleExpiringScheduler(String threadName) {
         ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
@@ -230,7 +252,6 @@ public final class ColgramNativeColemailerBridge {
             new java.util.concurrent.CopyOnWriteArraySet<>();
     private static final Object schedulerAlarmLock = new Object();
     private static volatile long nextScheduledRunAtMs = 0L;
-    private static AlarmManager.OnAlarmListener scheduledAlarmListener = null;
     public static final String MAILER_MEDIA_DIR_NAME = "colgram_mailer_media";
 
     private static final Map<String, Long> recentIncomingDedupe = new LinkedHashMap<String, Long>(256, 0.75f, true) {
@@ -402,6 +423,8 @@ public final class ColgramNativeColemailerBridge {
 
     public static void stopScheduler() {
         AndroidUtilities.cancelRunOnUIThread(scheduledTickRunnable);
+        AndroidUtilities.cancelRunOnUIThread(accountMaskRetryRunnable);
+        accountMaskRetryCount.set(0);
         cancelScheduledDozeAlarm();
         nextScheduledRunAtMs = 0L;
         broadcastEpoch.incrementAndGet();
@@ -411,7 +434,9 @@ public final class ColgramNativeColemailerBridge {
         inFlightBroadcastKeys.clear();
         queuedBroadcastCount.set(0);
         ColgramColemailerEngine.getInstance().clearAllInFlightLeases();
+        releaseDispatchWakeLock(true);
         stopActiveRun();
+        syncBackgroundBroadcastState(false);
     }
 
     public static int getQueuedBroadcastCount() {
@@ -510,12 +535,159 @@ public final class ColgramNativeColemailerBridge {
         notifyBroadcastStateChanged();
     }
 
+    private static PowerManager.WakeLock acquireScopedBroadcastWakeLock(Context ctx, long holdMs) {
+        if (ctx == null) return null;
+        long boundedMs = Math.max(1_000L, Math.min(holdMs, MAX_BOUNDED_WAKELOCK_MS));
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return null;
+            PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, BROADCAST_WAKELOCK_TAG);
+            wl.setReferenceCounted(false);
+            wl.acquire(boundedMs);
+            return wl;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static PowerManager.WakeLock refreshScopedBroadcastWakeLock(PowerManager.WakeLock existing, long holdMs) {
+        long boundedMs = Math.max(1_000L, Math.min(holdMs, MAX_BOUNDED_WAKELOCK_MS));
+        if (existing != null) {
+            try {
+                existing.acquire(boundedMs);
+                return existing;
+            } catch (Throwable ignored) {
+                releaseWakeLockSafe(existing);
+            }
+        }
+        return acquireScopedBroadcastWakeLock(ApplicationLoader.applicationContext, boundedMs);
+    }
+
+    private static void releaseWakeLockSafe(PowerManager.WakeLock wl) {
+        if (wl == null) return;
+        try {
+            if (wl.isHeld()) {
+                wl.release();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void acquireOrExtendDispatchWakeLock(long holdMs) {
+        long boundedMs = Math.max(1_000L, Math.min(holdMs, MAX_BOUNDED_WAKELOCK_MS));
+        long now = SystemClock.elapsedRealtime();
+        long targetExpire = now + boundedMs;
+        synchronized (dispatchWakeLockLock) {
+            if (dispatchWakeLock != null && dispatchWakeLock.isHeld() && targetExpire <= dispatchWakeLockExpiresAtMs) {
+                return;
+            }
+            dispatchWakeLock = refreshScopedBroadcastWakeLock(dispatchWakeLock, boundedMs);
+            dispatchWakeLockExpiresAtMs = dispatchWakeLock != null ? targetExpire : 0L;
+        }
+    }
+
+    private static void releaseDispatchWakeLock(boolean force) {
+        synchronized (dispatchWakeLockLock) {
+            if (!force && (!inFlightBroadcastKeys.isEmpty() || queuedBroadcastCount.get() > 0)) {
+                return;
+            }
+            if (dispatchWakeLock != null) {
+                releaseWakeLockSafe(dispatchWakeLock);
+                dispatchWakeLock = null;
+            }
+            dispatchWakeLockExpiresAtMs = 0L;
+        }
+    }
+
+    private static void syncBackgroundBroadcastState(boolean allowStartForeground) {
+        boolean liveActive = activeRunRunning && !activeRunPaused;
+        ColgramColemailerEngine.setLiveRunActive(liveActive);
+        ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+        boolean scheduledActive = ColgramConfig.isBroadcasterEnabled() && engine.hasActiveCampaigns();
+        boolean bgActive = liveActive || scheduledActive;
+        Context app = ApplicationLoader.applicationContext;
+        if (bgActive) {
+            String title;
+            String detail;
+            if (liveActive) {
+                String campTitle = TextUtils.isEmpty(activeRunCampaign)
+                        || ColgramColemailerEngine.DEFAULT_CAMPAIGN_NAME.equals(activeRunCampaign)
+                        ? "Рассылка Colgram"
+                        : ("Рассылка: " + activeRunCampaign);
+                title = campTitle;
+                String cur = TextUtils.isEmpty(activeRunCurrentTitle) ? "" : (" · " + activeRunCurrentTitle);
+                detail = "Отправлено " + activeRunProcessed + "/" + activeRunTotal + cur;
+            } else {
+                int activeCount = engine.getActiveCampaignCount(-1);
+                title = "Фоновая рассылка Colgram";
+                detail = activeCount > 1
+                        ? ("Активных кампаний: " + activeCount + " · 24/7")
+                        : "Ожидание по расписанию · 24/7";
+            }
+            lastNotifProgressUpdateMs = SystemClock.elapsedRealtime();
+            ColgramForegroundService.updateBroadcastNotification(app, true, title, detail);
+            if (app != null) {
+                if (allowStartForeground && !ColgramForegroundService.isServiceRunning()) {
+                    ColgramForegroundService.start(app);
+                }
+                ColgramForegroundService.scheduleDozeKeepalive(app);
+            }
+        } else {
+            ColgramForegroundService.updateBroadcastNotification(app, false, null, null);
+            if (app != null && !ColgramConfig.isAlwaysBackgroundEnabled()) {
+                ColgramForegroundService.cancelDozeKeepalive(app);
+            }
+        }
+    }
+
+    private static void updateActiveRunNotificationThrottled(boolean force) {
+        if (!activeRunRunning || activeRunPaused) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!force && (now - lastNotifProgressUpdateMs) < NOTIF_PROGRESS_THROTTLE_MS) {
+            return;
+        }
+        syncBackgroundBroadcastState(false);
+    }
+
+    /** Cleanly pauses active manual run and all scheduled campaigns from the FGS notification without re-enabling auto-resume. */
+    public static void pauseOrStopFromNotification() {
+        try {
+            ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
+            engine.pauseAllActiveCampaignNames(-1);
+            if (activeRunRunning && !activeRunPaused) {
+                pauseActiveRun();
+            }
+            AndroidUtilities.cancelRunOnUIThread(scheduledTickRunnable);
+            AndroidUtilities.cancelRunOnUIThread(accountMaskRetryRunnable);
+            accountMaskRetryCount.set(0);
+            cancelScheduledDozeAlarm();
+            nextScheduledRunAtMs = 0L;
+            broadcastEpoch.incrementAndGet();
+            synchronized (broadcastExecutor) {
+                nextBroadcastReadyAtMs = 0L;
+            }
+            inFlightBroadcastKeys.clear();
+            engine.clearAllInFlightLeases();
+            releaseDispatchWakeLock(true);
+            ColgramColemailerEngine.setLiveRunActive(false);
+            Context app = ApplicationLoader.applicationContext;
+            ColgramForegroundService.updateBroadcastNotification(app, false, null, null);
+            if (app != null && !ColgramConfig.isAlwaysBackgroundEnabled()) {
+                ColgramForegroundService.cancelDozeKeepalive(app);
+            }
+            notifyRunStateTransition();
+        } catch (Throwable tr) {
+            FileLog.e(tr);
+            ColgramCrashGuard.recordNonFatal("colemailer_notif_pause", tr);
+        }
+    }
+
     public static boolean pauseActiveRun() {
         synchronized (activeRunLock) {
             if (!activeRunRunning || activeRunPaused) return false;
             activeRunPaused = true;
             activeRunLock.notifyAll();
         }
+        syncBackgroundBroadcastState(false);
         notifyRunStateTransition();
         return true;
     }
@@ -540,6 +712,7 @@ public final class ColgramNativeColemailerBridge {
                 toResume = null;
             }
         }
+        syncBackgroundBroadcastState(true);
         if (toResume != null) {
             submitActiveRunWorker(toResume);
         }
@@ -564,6 +737,7 @@ public final class ColgramNativeColemailerBridge {
             final int rem = remainingUnclaimed;
             queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - rem));
         }
+        syncBackgroundBroadcastState(false);
         notifyRunStateTransition();
     }
 
@@ -607,26 +781,34 @@ public final class ColgramNativeColemailerBridge {
         rescheduleScheduler(false);
     }
 
+    private static PendingIntent buildBroadcastTickPendingIntent(Context ctx, int baseFlags) {
+        if (ctx == null) return null;
+        Intent intent = new Intent(ctx, ColgramBootReceiver.class);
+        intent.setAction(ColgramBootReceiver.ACTION_BROADCAST_TICK);
+        int flags = baseFlags;
+        if (Build.VERSION.SDK_INT >= 23) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getBroadcast(ctx, BROADCAST_ALARM_REQUEST_CODE, intent, flags);
+    }
+
     private static void cancelScheduledDozeAlarm() {
-        if (Build.VERSION.SDK_INT < 24) return;
         synchronized (schedulerAlarmLock) {
-            if (scheduledAlarmListener != null) {
-                try {
-                    Context ctx = ApplicationLoader.applicationContext;
-                    if (ctx != null) {
-                        AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-                        if (am != null) {
-                            am.cancel(scheduledAlarmListener);
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                scheduledAlarmListener = null;
-            }
+            try {
+                Context ctx = ApplicationLoader.applicationContext;
+                if (ctx == null) return;
+                AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+                if (am == null) return;
+                PendingIntent pi = buildBroadcastTickPendingIntent(ctx, PendingIntent.FLAG_NO_CREATE);
+                if (pi != null) {
+                    am.cancel(pi);
+                    pi.cancel();
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
     private static void scheduleDozeResilientAlarm(long triggerAtWallMs) {
-        if (Build.VERSION.SDK_INT < 24) return;
         synchronized (schedulerAlarmLock) {
             cancelScheduledDozeAlarm();
             try {
@@ -634,42 +816,109 @@ public final class ColgramNativeColemailerBridge {
                 if (ctx == null) return;
                 AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
                 if (am == null) return;
-                final AlarmManager.OnAlarmListener listener = () -> {
-                    synchronized (schedulerAlarmLock) {
-                        scheduledAlarmListener = null;
+                PendingIntent pi = buildBroadcastTickPendingIntent(ctx, PendingIntent.FLAG_UPDATE_CURRENT);
+                if (pi == null) return;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    if (am.canScheduleExactAlarms()) {
+                        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                    } else {
+                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
                     }
+                } else if (Build.VERSION.SDK_INT >= 23) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                } else {
+                    am.set(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                }
+            } catch (SecurityException se) {
+                try {
+                    Context ctx = ApplicationLoader.applicationContext;
+                    AlarmManager am = ctx != null ? (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE) : null;
+                    PendingIntent pi = ctx != null ? buildBroadcastTickPendingIntent(ctx, PendingIntent.FLAG_UPDATE_CURRENT) : null;
+                    if (am != null && pi != null) {
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                        } else {
+                            am.set(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Entry point invoked by ColgramBootReceiver on ACTION_BROADCAST_TICK Doze alarm wakeup. */
+    public static void onDozeBroadcastAlarm(Context ctx, BroadcastReceiver.PendingResult pending) {
+        final Context app = ctx != null
+                ? (ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx)
+                : ApplicationLoader.applicationContext;
+        final PowerManager.WakeLock wakeLock = acquireScopedBroadcastWakeLock(app, ALARM_DISPATCH_WAKELOCK_MS);
+        final java.util.concurrent.atomic.AtomicBoolean completed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable completeOnce = () -> {
+            if (!completed.compareAndSet(false, true)) return;
+            releaseWakeLockSafe(wakeLock);
+            if (pending != null) {
+                try {
+                    pending.finish();
+                } catch (Throwable ignored) {}
+            }
+        };
+        try {
+            if (app != null) {
+                ColgramConfig.init(app);
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                try {
                     AndroidUtilities.cancelRunOnUIThread(scheduledTickRunnable);
                     runDueBroadcastsOnUi();
-                };
-                scheduledAlarmListener = listener;
-                am.set(AlarmManager.RTC_WAKEUP, triggerAtWallMs, TAG, listener, null);
-            } catch (Throwable ignored) {
-                scheduledAlarmListener = null;
-            }
+                } finally {
+                    completeOnce.run();
+                }
+            });
+        } catch (Throwable tr) {
+            FileLog.e(tr);
+            ColgramCrashGuard.recordNonFatal("colemailer_doze_alarm", tr);
+            completeOnce.run();
         }
     }
 
     private static void rescheduleScheduler(boolean zeroDispatchGuard) {
         AndroidUtilities.cancelRunOnUIThread(scheduledTickRunnable);
+        AndroidUtilities.cancelRunOnUIThread(accountMaskRetryRunnable);
         cancelScheduledDozeAlarm();
         if (!ColgramConfig.isBroadcasterEnabled()) {
+            accountMaskRetryCount.set(0);
             nextScheduledRunAtMs = 0L;
+            syncBackgroundBroadcastState(false);
             return;
         }
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         if (!engine.hasActiveCampaigns()) {
+            accountMaskRetryCount.set(0);
             nextScheduledRunAtMs = 0L;
+            syncBackgroundBroadcastState(false);
             return;
         }
         int activeMask = buildActivatedAccountMask(engine);
         if (activeMask == 0) {
-            nextScheduledRunAtMs = 0L;
+            int attempt = accountMaskRetryCount.incrementAndGet();
+            if (attempt <= ACCOUNT_MASK_MAX_RETRIES) {
+                nextScheduledRunAtMs = System.currentTimeMillis() + ACCOUNT_MASK_RETRY_DELAY_MS;
+                AndroidUtilities.runOnUIThread(accountMaskRetryRunnable, ACCOUNT_MASK_RETRY_DELAY_MS);
+                scheduleDozeResilientAlarm(nextScheduledRunAtMs);
+                syncBackgroundBroadcastState(true);
+            } else {
+                accountMaskRetryCount.set(0);
+                nextScheduledRunAtMs = 0L;
+                syncBackgroundBroadcastState(false);
+            }
             return;
         }
+        accountMaskRetryCount.set(0);
         long nowMs = System.currentTimeMillis();
         long delayMs = engine.getNextDueCampaignDelayMs(-1, nowMs, activeMask);
         if (delayMs < 0L) {
             nextScheduledRunAtMs = 0L;
+            syncBackgroundBroadcastState(false);
             return;
         }
         long safeDelay = Math.max(0L, delayMs);
@@ -683,9 +932,10 @@ public final class ColgramNativeColemailerBridge {
         } catch (Throwable ignored) {}
         nextScheduledRunAtMs = nowMs + safeDelay;
         AndroidUtilities.runOnUIThread(scheduledTickRunnable, safeDelay);
-        if (safeDelay >= 5_000L) {
+        if (safeDelay > 0L) {
             scheduleDozeResilientAlarm(nextScheduledRunAtMs);
         }
+        syncBackgroundBroadcastState(true);
     }
 
     public static void onFloodWait(int account, long dialogId, String errorText) {
@@ -1298,6 +1548,8 @@ public final class ColgramNativeColemailerBridge {
 
     private static void runDueBroadcastsOnUi() {
         boolean dispatchedAny = false;
+        long maxQueuedDelayMs = -1L;
+        long[] delayOut = new long[1];
         try {
             if (!ColgramConfig.isBroadcasterEnabled()) {
                 return;
@@ -1334,12 +1586,19 @@ public final class ColgramNativeColemailerBridge {
                         engine.recordDeliveryFailureBackoff(targetAccount, ev.chatId, 60L, nowMs);
                         continue;
                     }
-                    if (enqueueBroadcastDispatch(targetAccount, ev.campaign, contentCamp, ev.chatId, false)) {
+                    delayOut[0] = 0L;
+                    if (enqueueBroadcastDispatch(targetAccount, ev.campaign, contentCamp, ev.chatId, false, delayOut)) {
                         dispatchedAny = true;
+                        if (delayOut[0] > maxQueuedDelayMs) {
+                            maxQueuedDelayMs = delayOut[0];
+                        }
                     } else {
                         engine.recordDeliveryFailureBackoff(targetAccount, ev.chatId, 30L, nowMs);
                     }
                 }
+            }
+            if (dispatchedAny && maxQueuedDelayMs >= 0L) {
+                acquireOrExtendDispatchWakeLock(maxQueuedDelayMs + QUEUED_DISPATCH_WAKELOCK_BUFFER_MS);
             }
         } catch (Throwable tr) {
             FileLog.e(tr);
@@ -1418,6 +1677,7 @@ public final class ColgramNativeColemailerBridge {
             queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - rem));
         }
         queuedBroadcastCount.addAndGet(targets.size());
+        syncBackgroundBroadcastState(true);
         notifyRunStateTransition();
         submitActiveRunWorker(runState);
         return targets.size();
@@ -1428,6 +1688,7 @@ public final class ColgramNativeColemailerBridge {
             ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
             boolean releasedOnPause = false;
             boolean finishedAll = false;
+            PowerManager.WakeLock stepWakeLock = null;
             try {
                 while (true) {
                     final int idx;
@@ -1450,6 +1711,7 @@ public final class ColgramNativeColemailerBridge {
                         target = state.targets.get(idx);
                         activeRunCurrentTitle = target.title;
                     }
+                    stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS + 15_000L);
                     notifyRunProgress();
 
                     camp = engine.getCampaign(state.campaignName);
@@ -1471,6 +1733,7 @@ public final class ColgramNativeColemailerBridge {
                                 ColgramColemailerEngine.DELIVERY_SKIPPED, "защищённый диалог");
                         queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
                         notifyRunProgress();
+                        updateActiveRunNotificationThrottled(false);
                         continue;
                     }
                     long nowMs = System.currentTimeMillis();
@@ -1489,6 +1752,7 @@ public final class ColgramNativeColemailerBridge {
                                 ColgramColemailerEngine.DELIVERY_FLOOD_WAIT, "ожидание " + remSec + "с");
                         queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
                         notifyRunProgress();
+                        updateActiveRunNotificationThrottled(false);
                         continue;
                     }
 
@@ -1525,8 +1789,10 @@ public final class ColgramNativeColemailerBridge {
                     }
                     queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
                     notifyRunProgress();
+                    updateActiveRunNotificationThrottled(false);
 
                     if (sleepMs > 0L) {
+                        stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, sleepMs + ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS);
                         if (!sleepInterruptible(sleepMs, state.epoch, state.bEpoch)) {
                             synchronized (activeRunLock) {
                                 if (activeRunPaused && activeRunEpoch == state.epoch
@@ -1540,6 +1806,7 @@ public final class ColgramNativeColemailerBridge {
                     }
                 }
             } finally {
+                releaseWakeLockSafe(stepWakeLock);
                 if (!releasedOnPause) {
                     final int remaining;
                     final boolean isCurrentEpoch;
@@ -1564,6 +1831,7 @@ public final class ColgramNativeColemailerBridge {
                         queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - remaining));
                     }
                     if (isCurrentEpoch) {
+                        syncBackgroundBroadcastState(false);
                         if (finishedAll) {
                             engine.notifyBroadcastEvent(
                                     "Рассылка «" + state.campaignName + "» завершена: отправлено " + finalSent
@@ -1606,6 +1874,15 @@ public final class ColgramNativeColemailerBridge {
                                                     ColgramColemailerEngine.BroadcastCampaign contentCampaign,
                                                     long dialogId,
                                                     boolean manualTrigger) {
+        return enqueueBroadcastDispatch(account, baseCampaign, contentCampaign, dialogId, manualTrigger, null);
+    }
+
+    private static boolean enqueueBroadcastDispatch(int account,
+                                                    ColgramColemailerEngine.BroadcastCampaign baseCampaign,
+                                                    ColgramColemailerEngine.BroadcastCampaign contentCampaign,
+                                                    long dialogId,
+                                                    boolean manualTrigger,
+                                                    long[] outDelayMs) {
         if (baseCampaign == null || contentCampaign == null || isBlockedTargetDialog(account, dialogId)) return false;
         final String flightKey = account + ":" + baseCampaign.name + ":" + dialogId;
         if (!inFlightBroadcastKeys.add(flightKey)) {
@@ -1623,10 +1900,14 @@ public final class ColgramNativeColemailerBridge {
             scheduleAt = earliest;
         }
         long delayMs = Math.max(0L, scheduleAt - nowMs);
+        if (outDelayMs != null && outDelayMs.length > 0) {
+            outDelayMs[0] = delayMs;
+        }
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         // Reserve in-flight lease BEFORE returning so rescheduleScheduler() never busy-spins at 0ms!
         engine.reserveBroadcastInFlight(baseCampaign, dialogId, nowMs, delayMs + 15_000L);
         queuedBroadcastCount.incrementAndGet();
+        acquireOrExtendDispatchWakeLock(delayMs + QUEUED_DISPATCH_WAKELOCK_BUFFER_MS);
         try {
             broadcastExecutor.schedule(() -> {
                 boolean handedToUi = false;
@@ -1642,6 +1923,7 @@ public final class ColgramNativeColemailerBridge {
                         inFlightBroadcastKeys.remove(flightKey);
                         engine.releaseBroadcastInFlight(baseCampaign.name, dialogId);
                         queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
+                        releaseDispatchWakeLock(false);
                     }
                 }
             }, delayMs, TimeUnit.MILLISECONDS);
@@ -1650,6 +1932,7 @@ public final class ColgramNativeColemailerBridge {
             inFlightBroadcastKeys.remove(flightKey);
             engine.releaseBroadcastInFlight(baseCampaign.name, dialogId);
             queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
+            releaseDispatchWakeLock(false);
             return false;
         }
     }
@@ -1849,6 +2132,24 @@ public final class ColgramNativeColemailerBridge {
         return out;
     }
 
+    private static void ensureDpiBypassReadyOnBg() {
+        try {
+            if (ColgramHookHandler.canAutoRestartDpiBypass() && !ColgramDpiBypass.isBound()) {
+                ColgramDpiBypass.restartIfDeadAndWait(1500L);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void ensureAccountConnectionReadyForBroadcast(int account) {
+        try {
+            ConnectionsManager cm = ConnectionsManager.getInstance(account);
+            if (cm != null && (cm.getPauseTime() != 0 || cm.colgramIsRawDisconnected())) {
+                cm.resumeNetworkMaybe();
+                cm.checkConnection();
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static boolean dispatchCampaignToChatSync(int account,
                                                       ColgramColemailerEngine.BroadcastCampaign baseCampaign,
                                                       ColgramColemailerEngine.BroadcastCampaign contentCampaign,
@@ -1859,6 +2160,7 @@ public final class ColgramNativeColemailerBridge {
         if (baseCampaign.ownerAccount >= 0 && baseCampaign.ownerAccount != account) return false;
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         if (engine.isFloodBackedOff(account, dialogId, System.currentTimeMillis())) return false;
+        ensureDpiBypassReadyOnBg();
         ColgramColemailerEngine.RenderedTemplate rendered =
                 renderPersonalizedTemplate(account, contentCampaign, dialogId, chatTitle, username);
         List<List<ColgramColemailerEngine.ButtonSpec>> btns = contentCampaign.getButtonsSnapshot();
@@ -1898,6 +2200,7 @@ public final class ColgramNativeColemailerBridge {
         if (baseCampaign.ownerAccount >= 0 && baseCampaign.ownerAccount != account) return false;
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         if (engine.isFloodBackedOff(account, dialogId, System.currentTimeMillis())) return false;
+        ensureDpiBypassReadyOnBg();
         ColgramColemailerEngine.RenderedTemplate rendered =
                 renderPersonalizedTemplate(account, contentCampaign, dialogId, chatTitle, username);
         List<List<ColgramColemailerEngine.ButtonSpec>> btns = contentCampaign.getButtonsSnapshot();
@@ -1915,6 +2218,7 @@ public final class ColgramNativeColemailerBridge {
                 inFlightBroadcastKeys.remove(flightKey);
                 engine.releaseBroadcastInFlight(baseCampaign.name, dialogId);
                 queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
+                releaseDispatchWakeLock(false);
             }
         });
         return true;
@@ -2012,6 +2316,7 @@ public final class ColgramNativeColemailerBridge {
                                           String chatTitle) {
         if (baseCampaign == null || contentCampaign == null || isBlockedTargetDialog(account, dialogId)) return false;
         if (baseCampaign.ownerAccount >= 0 && baseCampaign.ownerAccount != account) return false;
+        ensureAccountConnectionReadyForBroadcast(account);
         ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
         try {
             String baseText = rendered != null ? rendered.text : "";

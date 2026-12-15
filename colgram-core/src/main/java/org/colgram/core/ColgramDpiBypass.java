@@ -820,9 +820,15 @@ public class ColgramDpiBypass {
     /** CG42: Lightweight 1Hz active-session silent-write dead-peer watchdog (zero idle battery). */
     static final long SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;
     static final long SILENT_WRITE_MIN_TX_BYTES = 48L;
-    static final long SILENT_WRITE_MAIN_DC_DIRECT_MS = 3_500L;
-    static final long SILENT_WRITE_MAIN_DC_L3_MS = 5_000L;
+    static final long SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_500L;
+    static final long SILENT_WRITE_MAIN_DC_L3_MS = 3_500L;
+    static final long SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 4_500L;
+    static final long SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 5_500L;
     static final long SILENT_WRITE_MEDIA_DC_MS = 6_000L;
+    static final long STRICT_L3_DIRECT_REPROMOTE_INTERVAL_MS = 180_000L;
+    static final long L3_RAW_SILENT_STREAK_DECAY_MS = 120_000L;
+    static final long HOST_STRATEGY_STALE_UNCONFIRMED_TTL_MS = 30L * 60_000L;
+    static final long L3_RELAY_FAIL_WINDOW_TTL_MS = 60_000L;
     static final int L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS = 2_200;
     static final int L3_MASQUE_LOOPBACK_FIRST_READ_TIMEOUT_MS = 4_000;
     static volatile Runnable silentWriteReplenishHookForTest;
@@ -841,6 +847,10 @@ public class ColgramDpiBypass {
     static long silentWriteThresholdMs(boolean mainDc, boolean viaL3Relay) {
         if (!mainDc) return SILENT_WRITE_MEDIA_DC_MS;
         return viaL3Relay ? SILENT_WRITE_MAIN_DC_L3_MS : SILENT_WRITE_MAIN_DC_DIRECT_MS;
+    }
+
+    static long silentWriteUnestablishedMainDcThresholdMs(boolean viaL3Relay) {
+        return viaL3Relay ? SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS : SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS;
     }
 
     static void setTcpStallProbeForTest(java.util.function.Predicate<java.io.Closeable> probe) {
@@ -1268,14 +1278,16 @@ public class ColgramDpiBypass {
         boolean reapedMainL3 = false;
         for (ActiveSession s : ACTIVE_SESSIONS) {
             if (s == null || !s.telegram || s.systemWide) continue;
-            if (!s.hasReceivedUpstreamRx) continue;
+            if (!s.hasReceivedUpstreamRx && !s.mainDc) continue;
             if (s.client == null || s.client.isClosed()) continue;
             long unansweredSince = s.firstUnansweredTxAtMs;
             if (unansweredSince <= 0L) continue;
             if (s.hasExplicitTxSizes && s.txBytesSinceReply < SILENT_WRITE_MIN_TX_BYTES) continue;
-            if (s.lastRxAtMs >= unansweredSince) continue;
+            if (s.hasReceivedUpstreamRx && s.lastRxAtMs >= unansweredSince) continue;
             if (nowMs < unansweredSince) continue;
-            long thresholdMs = silentWriteThresholdMs(s.mainDc, s.viaL3Relay);
+            long thresholdMs = s.hasReceivedUpstreamRx
+                    ? silentWriteThresholdMs(s.mainDc, s.viaL3Relay)
+                    : silentWriteUnestablishedMainDcThresholdMs(s.viaL3Relay);
             long elapsedMs = nowMs - unansweredSince;
             if (elapsedMs < thresholdMs) continue;
             // Protect active large media uploads that are continuously pushing TX bytes.
@@ -1309,6 +1321,9 @@ public class ColgramDpiBypass {
     }
 
     private static void triggerAsyncHotPoolReplenishAfterSilentWriteReap(final boolean viaL3Relay) {
+        if (viaL3Relay && !isOverlayVpnActive()) {
+            ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);
+        }
         Runnable hook = silentWriteReplenishHookForTest;
         if (hook != null) {
             try { hook.run(); } catch (Throwable ignored) {}
@@ -1644,6 +1659,10 @@ public class ColgramDpiBypass {
     }
     private static final java.util.concurrent.atomic.AtomicInteger l3RawMtprotoSilentStreak =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    private static volatile long lastL3RawMtprotoSilentAtMs = 0L;
+    private static volatile long lastStrictL3RepromoteProbeAtMs = 0L;
+    private static final java.util.concurrent.atomic.AtomicBoolean strictL3RepromoteInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final java.util.concurrent.atomic.AtomicBoolean l3ProbeInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final java.util.Map<String, Long> l3RelayPenaltyUntil =
@@ -1702,9 +1721,9 @@ public class ColgramDpiBypass {
     private static final java.util.Map<Socket, Boolean> l3PreconnectedPoolSockets =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
-    // CG39 RC2 + CG41 P0-2A: Track consecutive Main-DC (+2/+4) loopback WARP MASQUE H2 dial failures
+    // CG39 RC2 + CG41 P0-2A + CG43: Track consecutive Main-DC (+2/+4) loopback WARP MASQUE H2 dial failures
     // to trigger carrier recycle ONLY when Main-DC has had no recent RX within 6s.
-    static final int LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD = 3;
+    static final int LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD = 2;
     static final long LOOPBACK_BRIDGE_FAIL_WINDOW_MS = 10_000L;
     static final long LOOPBACK_BRIDGE_MAIN_DC_RX_GUARD_MS = 6_000L;
     private static final Object LOOPBACK_BRIDGE_FAIL_LOCK = new Object();
@@ -2064,6 +2083,8 @@ public class ColgramDpiBypass {
         pinnedTelegramL3Relay = null;
         lastDirectLayer1SuccessEpoch = currentNetworkEpoch();
         l3RawMtprotoSilentStreak.set(0);
+        lastL3RawMtprotoSilentAtMs = 0L;
+        lastStrictL3RepromoteProbeAtMs = 0L;
         l3RelayPenaltyUntil.clear();
         persistCellularStrictL3Hint(false);
         ColgramSessionHygiene.recordEgressMode(
@@ -4854,6 +4875,156 @@ public class ColgramDpiBypass {
         return connectWithBackoff(host, port, generation, deferFailureUpstream, null);
     }
 
+    /**
+     * CG43 Long-Uptime Degradation Hygiene: scrubs expired penalty/backoff/endpoint maps,
+     * decays sticky strategy/raw-MTProto failure counters that slowly demote fast routes
+     * over hours of uptime, cleans dead orphan sessions, and periodically probes direct
+     * Layer-1 WSS re-promotion when stuck in strict-L3 mode (non-destructive, zero flap).
+     */
+    public static int performPeriodicUptimeHygiene() {
+        return performPeriodicUptimeHygieneAt(safeElapsedRealtime(), true);
+    }
+
+    static int performPeriodicUptimeHygieneAt(long nowMs, boolean allowDirectRepromoteProbe) {
+        int cleaned = 0;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s != null && (s.client == null || s.client.isClosed())) {
+                if (s.closeNow() || ACTIVE_SESSIONS.remove(s)) {
+                    cleaned++;
+                }
+            }
+        }
+        for (java.util.Map.Entry<String, Long> e : silentEndpoints.entrySet()) {
+            Long until = e.getValue();
+            if (until == null || nowMs >= until) {
+                if (silentEndpoints.remove(e.getKey(), until)) {
+                    silentEndpointCounts.remove(e.getKey());
+                    cleaned++;
+                }
+            }
+        }
+        for (String key : silentEndpointCounts.keySet()) {
+            if (!silentEndpoints.containsKey(key)) {
+                if (silentEndpointCounts.remove(key) != null) cleaned++;
+            }
+        }
+        for (java.util.Map.Entry<String, Long> e : l3RelayPenaltyUntil.entrySet()) {
+            Long until = e.getValue();
+            if (until == null || nowMs >= until) {
+                if (l3RelayPenaltyUntil.remove(e.getKey(), until)) cleaned++;
+            }
+        }
+        for (java.util.Map.Entry<String, Long> e : l3RelayFailWindowStartMs.entrySet()) {
+            Long started = e.getValue();
+            if (started == null || nowMs < started || (nowMs - started) >= L3_RELAY_FAIL_WINDOW_TTL_MS) {
+                if (l3RelayFailWindowStartMs.remove(e.getKey(), started)) cleaned++;
+            }
+        }
+        for (java.util.Map.Entry<String, Long> e : nonWssEndpoints.entrySet()) {
+            Long until = e.getValue();
+            if (until == null || nowMs >= until) {
+                if (nonWssEndpoints.remove(e.getKey(), until)) cleaned++;
+            }
+        }
+        for (java.util.Map.Entry<String, SilentNonWssState> e : silentNonWssEndpoints.entrySet()) {
+            SilentNonWssState st = e.getValue();
+            boolean expired = (st == null);
+            if (st != null) {
+                synchronized (st) {
+                    expired = st.trippedUntilMs <= nowMs
+                            && (st.windowStartMs == 0L || nowMs < st.windowStartMs
+                                    || (nowMs - st.windowStartMs) > SILENT_NON_WSS_WINDOW_MS);
+                }
+            }
+            if (expired && silentNonWssEndpoints.remove(e.getKey(), st)) {
+                cleaned++;
+            }
+        }
+        for (java.util.Map.Entry<String, SniHintEntry> e : ipToSniHint.entrySet()) {
+            SniHintEntry hint = e.getValue();
+            if (hint == null || nowMs >= hint.expiresAtMs) {
+                if (ipToSniHint.remove(e.getKey(), hint)) cleaned++;
+            }
+        }
+        for (java.util.Map.Entry<String, Long> e : bgDialNextAllowedAt.entrySet()) {
+            Long until = e.getValue();
+            if (until == null || nowMs >= until) {
+                if (bgDialNextAllowedAt.remove(e.getKey(), until)) {
+                    bgDialFailStreak.remove(e.getKey());
+                    cleaned++;
+                }
+            }
+        }
+        for (java.util.Map.Entry<String, HostStrategyState> e : hostStrategies.entrySet()) {
+            HostStrategyState st = e.getValue();
+            if (st == null || (!st.confirmed && st.updatedAtMs > 0L && nowMs >= st.updatedAtMs
+                    && (nowMs - st.updatedAtMs) > HOST_STRATEGY_STALE_UNCONFIRMED_TTL_MS)) {
+                if (hostStrategies.remove(e.getKey(), st)) cleaned++;
+            }
+        }
+        long lastSilentRaw = lastL3RawMtprotoSilentAtMs;
+        if (l3RawMtprotoSilentStreak.get() > 0
+                && (lastSilentRaw <= 0L || nowMs < lastSilentRaw
+                        || (nowMs - lastSilentRaw) >= L3_RAW_SILENT_STREAK_DECAY_MS)) {
+            l3RawMtprotoSilentStreak.set(0);
+            lastL3RawMtprotoSilentAtMs = 0L;
+            cleaned++;
+        }
+        synchronized (ColgramDpiBypass.class) {
+            for (int i = 0; i < strategyFails.length; i++) {
+                if (strategyFails[i] > 0) {
+                    strategyFails[i] = strategyFails[i] / 2;
+                    cleaned++;
+                }
+            }
+        }
+        if (allowDirectRepromoteProbe && shouldScheduleStrictL3DirectRepromoteAt(nowMs)) {
+            scheduleStrictL3DirectRepromoteProbeAsync(nowMs);
+        }
+        return cleaned;
+    }
+
+    static boolean shouldScheduleStrictL3DirectRepromoteAt(long nowMs) {
+        if (!strictL3WhitelistDetected || isOverlayVpnActive() || stoppedExplicitly) return false;
+        long last = Math.max(lastStrictL3RepromoteProbeAtMs, strictL3LastDirectProbeAtMs);
+        return last <= 0L || nowMs < last || (nowMs - last) >= STRICT_L3_DIRECT_REPROMOTE_INTERVAL_MS;
+    }
+
+    private static void scheduleStrictL3DirectRepromoteProbeAsync(long nowMs) {
+        if (!ColgramUiBridge.isForegroundOrLaunching()) return;
+        if (ColgramProxyManager.isNetworkOffline()) return;
+        if (!strictL3RepromoteInFlight.compareAndSet(false, true)) return;
+        lastStrictL3RepromoteProbeAtMs = nowMs;
+        if (!executeL3Probe(() -> {
+            try {
+                if (strictL3WhitelistDetected && !isOverlayVpnActive() && !stoppedExplicitly) {
+                    probeDirectWssEdgeSync();
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                strictL3RepromoteInFlight.set(false);
+            }
+        })) {
+            strictL3RepromoteInFlight.set(false);
+        }
+    }
+
+    static void setLastL3RawMtprotoSilentAtForTest(long ts) {
+        lastL3RawMtprotoSilentAtMs = ts;
+    }
+
+    static void setLastStrictL3RepromoteProbeAtForTest(long ts) {
+        lastStrictL3RepromoteProbeAtMs = ts;
+    }
+
+    static int l3RelayFailWindowCountForTest() {
+        return l3RelayFailWindowStartMs.size();
+    }
+
+    static void putL3RelayFailWindowForTest(String key, long startedMs) {
+        l3RelayFailWindowStartMs.put(key, startedMs);
+    }
+
     /** Clears per-DC backoff/cooldowns without resetting working WS preferences, DNS cache, or L3 relay penalties. */
     public static void clearTransientCooldowns() {
         connectFailures.clear();
@@ -4886,6 +5057,8 @@ public class ColgramDpiBypass {
         silentNonWssEndpoints.clear();
         resetLoopbackBridgeFailStreak();
         l3RawMtprotoSilentStreak.set(0);
+        lastL3RawMtprotoSilentAtMs = 0L;
+        lastStrictL3RepromoteProbeAtMs = 0L;
         lastTunCheckAt = 0L;
         lastDirectLayer1SuccessEpoch = -1L;
         resetL3WhitelistCache();
@@ -5055,6 +5228,8 @@ public class ColgramDpiBypass {
         silentNonWssEndpoints.clear();
         resetLoopbackBridgeFailStreak();
         l3RawMtprotoSilentStreak.set(0);
+        lastL3RawMtprotoSilentAtMs = 0L;
+        lastStrictL3RepromoteProbeAtMs = 0L;
         lastTunCheckAt = 0L;
         hostStrategies.clear();
         clearSniHostStrategies();
@@ -6839,7 +7014,10 @@ public class ColgramDpiBypass {
                     if (deferredSuccessRelay != null && targetHost != null && targetPort > 0) {
                         recordL3RelaySuccess(deferredSuccessRelay, targetHost, targetPort);
                     }
-                    if (telegramTarget) l3RawMtprotoSilentStreak.set(0);
+                    if (telegramTarget) {
+                        l3RawMtprotoSilentStreak.set(0);
+                        lastL3RawMtprotoSilentAtMs = 0L;
+                    }
                     if (relayHost != null && relayPort > 0) {
                         ColgramProxyChain.recordRelaySuccess(relayHost, relayPort);
                         l3RelayFailWindowStartMs.remove(normalizeRelayKey(relayHost, relayPort));
@@ -6879,6 +7057,7 @@ public class ColgramDpiBypass {
                         recordSilentNonWssEndpointFailure(targetHost, targetPort);
                     } else if (telegramTarget && !fromPreconnectPool) {
                         l3RawMtprotoSilentStreak.incrementAndGet();
+                        lastL3RawMtprotoSilentAtMs = safeElapsedRealtime();
                         boolean mainDcRecycleTarget = tracked.mainDc && isMainDcRecycleTarget(targetHost, false);
                         penalizeL3Relay(relayLabel, mainDcRecycleTarget);
                     }
@@ -7392,10 +7571,31 @@ public class ColgramDpiBypass {
         String scoped = scopedHostKey(hostKey, cell);
         HostStrategyState state = hostStrategies.get(scoped);
         if (state == null) {
-            if (hostStrategies.size() >= MAX_HOST_STRATEGIES) hostStrategies.clear();
+            if (hostStrategies.size() >= MAX_HOST_STRATEGIES) {
+                long now = safeElapsedRealtime();
+                hostStrategies.entrySet().removeIf(e -> {
+                    HostStrategyState st = e.getValue();
+                    return st == null || (!st.confirmed && st.updatedAtMs > 0L
+                            && (now - st.updatedAtMs) > HOST_STRATEGY_STALE_UNCONFIRMED_TTL_MS);
+                });
+                if (hostStrategies.size() >= MAX_HOST_STRATEGIES) {
+                    hostStrategies.entrySet().removeIf(e -> e.getValue() == null || !e.getValue().confirmed);
+                }
+                if (hostStrategies.size() >= MAX_HOST_STRATEGIES) {
+                    int drop = hostStrategies.size() / 2;
+                    java.util.Iterator<java.util.Map.Entry<String, HostStrategyState>> it =
+                            hostStrategies.entrySet().iterator();
+                    while (drop > 0 && it.hasNext()) {
+                        it.next();
+                        it.remove();
+                        drop--;
+                    }
+                }
+            }
             state = hostStrategies.computeIfAbsent(scoped, k -> new HostStrategyState(strategy));
         }
         synchronized (state) {
+            state.updatedAtMs = safeElapsedRealtime();
             if (carried) {
                 state.strategy = strategy;
                 state.consecutiveFails = 0;

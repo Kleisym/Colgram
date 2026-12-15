@@ -287,6 +287,13 @@ public class ColgramBootJobService extends JobService {
                             screenInteractive,
                             recentRx);
                     if (canSkipInBackground) {
+                        if (ColgramColemailerEngine.isBackgroundBroadcastActive()) {
+                            if (!ColgramForegroundService.isServiceRunning()
+                                    && canStartForegroundServiceFromJob(app)) {
+                                ColgramForegroundService.start(app);
+                            }
+                            kickBroadcastSchedulerIfActive(app);
+                        }
                         return;
                     }
                     if (!telegramConnected && alwaysBg && !throttled) {
@@ -347,7 +354,9 @@ public class ColgramBootJobService extends JobService {
                     ColgramDpiBypass.restartIfDeadAndWait(1500L);
                 }
                 ColgramBotSync.ensureAllAccountsSynced(app, "boot-job");
-                if (ColgramConfig.isAlwaysBackgroundEnabled()) {
+                kickBroadcastSchedulerIfActive(app);
+                if (ColgramConfig.isAlwaysBackgroundEnabled()
+                        || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
                     ColgramForegroundService.scheduleDozeKeepalive(app);
                 }
                 scheduleDefenderHeal(app);
@@ -382,6 +391,21 @@ public class ColgramBootJobService extends JobService {
             return false;
         }
         return !screenInteractive || hasRecentRx || telegramConnected || localHealthy;
+    }
+
+    private static void kickBroadcastSchedulerIfActive(Context app) {
+        try {
+            if (app != null) {
+                ColgramConfig.init(app);
+            }
+            if (ColgramConfig.isBroadcasterEnabled()
+                    && ColgramColemailerEngine.getInstance().hasActiveCampaigns()) {
+                Class<?> bridge = Class.forName("org.telegram.messenger.ColgramNativeColemailerBridge");
+                bridge.getMethod("startScheduler").invoke(null);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "broadcast scheduler kick failed: " + t.getMessage());
+        }
     }
 
     private static void maybeRunBackgroundDefenderHeal(Context app, String trigger) {
