@@ -538,9 +538,9 @@ public final class ColgramWarpTunnel {
 
     static int resolveAdaptiveKeepaliveSec(Context ctx) {
         boolean screenOn = ctx == null || ColgramPowerGuard.isScreenInteractive(ctx);
-        boolean throttleBg = ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx);
+        boolean throttleNet = ctx != null && ColgramOptimizer.shouldThrottleBackgroundNetwork(ctx);
         boolean active = hasActiveCallOrRecentTransfer(ctx);
-        return computeAdaptiveKeepaliveSec(screenOn, throttleBg, active);
+        return computeAdaptiveKeepaliveSec(screenOn, throttleNet, active);
     }
 
     private static String wireguardQuickConfig() throws Exception {

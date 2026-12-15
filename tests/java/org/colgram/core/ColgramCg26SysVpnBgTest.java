@@ -404,9 +404,9 @@ public final class ColgramCg26SysVpnBgTest {
 
     private static void testCgnatKeepalivesAndBackgroundPolicies() {
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE),
-                new int[]{45, 10, 4, 35_000}), "Cellular ACTIVE keepalive is (45, 10, 4, 35_000)");
+                new int[]{24, 6, 3, 25_000}), "Cellular ACTIVE keepalive is (24, 6, 3, 25_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
-                new int[]{75, 15, 3, 35_000}), "Cellular ECO keepalive is (75, 15, 3, 35_000)");
+                new int[]{27, 8, 3, 28_000}), "Cellular ECO keepalive is (27, 8, 3, 28_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE),
                 new int[]{120, 20, 3, 45_000}), "Cellular DOZE keepalive is (120, 20, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ECO),

@@ -94,16 +94,16 @@ public final class ColgramCg44BypassSpeedColdTest {
         ColgramDpiBypass.isOverlayVpnActive();
         ColgramDpiBypass.primeOverlayVpnHint(false);
 
-        checkEq(500L, ColgramDpiBypass.SILENT_WRITE_WATCHDOG_PERIOD_MS,
-                "Active silent-write ticker period must be 500ms");
-        checkEq(1_200L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS,
-                "Direct Main-DC pre-reap probe threshold must be 1_200L");
-        checkEq(1_500L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_PROBE_MS,
-                "L3 Main-DC pre-reap probe threshold must be 1_500L");
-        checkEq(2_200L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_MS,
-                "Direct Main-DC silent-write reap must be 2_200L");
-        checkEq(2_800L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_MS,
-                "L3 Main-DC silent-write reap must be 2_800L");
+        checkEq(1_000L, ColgramDpiBypass.SILENT_WRITE_WATCHDOG_PERIOD_MS,
+                "Active silent-write ticker period must be 1_000ms");
+        checkEq(2_500L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS,
+                "Direct Main-DC pre-reap probe threshold must be 2_500L");
+        checkEq(3_000L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_PROBE_MS,
+                "L3 Main-DC pre-reap probe threshold must be 3_000L");
+        checkEq(9_000L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_MS,
+                "Direct Main-DC un-stalled silent-write reap ceiling must be 9_000L");
+        checkEq(10_500L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_MS,
+                "L3 Main-DC un-stalled silent-write reap ceiling must be 10_500L");
 
         // 1. 0Hz idle watchdog: registering idle sessions or sending <48B ACKs must NOT start ticker.
         Socket[] livePair = openLoopbackPair();
@@ -132,12 +132,12 @@ public final class ColgramCg44BypassSpeedColdTest {
                     liveProbeLatch.countDown();
                 }
             });
-            long backdatedTxMs = ColgramDpiBypass.safeElapsedRealtime() - 1_250L;
+            long backdatedTxMs = ColgramDpiBypass.safeElapsedRealtime() - 2_550L;
             liveSess.onClientTx(backdatedTxMs, 180);
             check(ColgramDpiBypass.isSilentWriteWatchdogRunningForTest(),
                     "Watchdog MUST start when Main-DC has unanswered TX >= 48B");
-            check(liveProbeLatch.await(1_800L, TimeUnit.MILLISECONDS),
-                    "500ms active ticker must run and fire sub-threshold probe promptly");
+            check(liveProbeLatch.await(2_500L, TimeUnit.MILLISECONDS),
+                    "1Hz active ticker must run and fire sub-threshold probe promptly");
             checkEq(1, liveProbeCount.get(), "Sub-threshold probe must fire ONCE on live tick");
             check(!liveUp.closed, "Sub-threshold probe must be non-destructive (keep socket open)");
 
@@ -188,40 +188,40 @@ public final class ColgramCg44BypassSpeedColdTest {
             sL3.onClientTx(t0 + 100L, 160);
 
             boolean[] reapedMain = new boolean[1];
-            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 1_199L, reapedMain),
-                    "Nothing reaped at 1_199ms");
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_499L, reapedMain),
+                    "Nothing reaped at 2_499ms");
             check(directProbes.get() == 0 && l3Probes.get() == 0 && wakeProbeCalls.get() == 0,
-                    "No probes before 1_200ms");
+                    "No probes before 2_500ms");
 
-            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 1_200L, reapedMain),
-                    "Direct Main-DC stays open at 1_200ms");
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_500L, reapedMain),
+                    "Direct Main-DC stays open at 2_500ms");
             check(directProbes.get() == 1 && l3Probes.get() == 0 && !dUp.closed,
-                    "Direct Main-DC fires non-destructive prewarm ONCE at 1_200ms");
+                    "Direct Main-DC fires non-destructive prewarm ONCE at 2_500ms");
 
-            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 1_500L, reapedMain),
-                    "L3 Main-DC stays open at 1_500ms");
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 3_000L, reapedMain),
+                    "L3 Main-DC stays open at 3_000ms");
             check(directProbes.get() == 1 && l3Probes.get() == 1
                             && wakeProbeCalls.get() == 1 && wakeProbeMs.get() == 1_500L && !l3Up.closed,
-                    "L3 Main-DC fires non-destructive 1_500L wake probe ONCE at 1_500ms without extra direct probe");
+                    "L3 Main-DC fires non-destructive 1_500L wake probe ONCE at 3_000ms without extra direct probe");
 
-            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_199L, reapedMain),
-                    "Nothing reaped at 2_199ms");
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 8_999L, reapedMain),
+                    "Nothing reaped at 8_999ms");
             check(directProbes.get() == 1 && l3Probes.get() == 1 && wakeProbeCalls.get() == 1,
                     "Sub-threshold probes must NOT repeat on subsequent ticks for the same stalled TX");
 
-            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_200L, reapedMain),
-                    "Direct Main-DC reaps at 2_200ms");
+            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 9_000L, reapedMain),
+                    "Direct Main-DC reaps at 9_000ms");
             check(reapedMain[0] && dUp.closed && !l3Up.closed && replenishCount.get() == 1,
                     "Direct Main-DC reap closes direct socket and triggers replenish");
 
-            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_799L, reapedMain),
-                    "L3 Main-DC stays open at 2_799ms");
-            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_800L, reapedMain),
-                    "L3 Main-DC reaps at 2_800ms");
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 10_499L, reapedMain),
+                    "L3 Main-DC stays open at 10_499ms");
+            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 10_500L, reapedMain),
+                    "L3 Main-DC reaps at 10_500ms");
             check(reapedMain[0] && l3Up.closed && replenishCount.get() == 2,
                     "L3 Main-DC reap closes L3 socket and triggers replenish");
 
-            // Slow LTE reply at 1.4s clears probe marker so a later stalled TX can probe again once.
+            // Slow LTE reply at 2.7s clears probe marker so a later stalled TX can probe again once.
             Socket[] recoverPair = openLoopbackPair();
             NoOpCloseable recoverUp = new NoOpCloseable();
             try {
@@ -229,12 +229,12 @@ public final class ColgramCg44BypassSpeedColdTest {
                         ColgramDpiBypass.registerActiveSessionAt(recoverPair[1], recoverUp, true, true, t0);
                 sRec.onUpstreamRx(t0 + 50L);
                 sRec.onClientTx(t0 + 100L, 128);
-                ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 1_300L, reapedMain);
-                checkEq(2, directProbes.get(), "First slow TX triggers 1 direct probe at 1.3s");
-                sRec.onUpstreamRx(t0 + 100L + 1_400L);
-                check(!recoverUp.closed, "Slow LTE reply before 2.2s keeps session alive");
-                sRec.onClientTx(t0 + 10_000L, 128);
-                ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 10_000L + 1_200L, reapedMain);
+                ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_600L, reapedMain);
+                checkEq(2, directProbes.get(), "First slow TX triggers 1 direct probe at 2.6s");
+                sRec.onUpstreamRx(t0 + 100L + 2_700L);
+                check(!recoverUp.closed, "Slow LTE reply before 9.0s keeps session alive");
+                sRec.onClientTx(t0 + 20_000L, 128);
+                ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 20_000L + 2_500L, reapedMain);
                 checkEq(3, directProbes.get(), "New stalled TX after RX recovery probes once again");
             } finally {
                 try { recoverPair[0].close(); } catch (Throwable ignored) {}
@@ -259,8 +259,12 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "BRIDGE_TIMER_IDLE_SWEEP_MS must be 1_000L");
         checkEq(15_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_INTERVAL_MS,
                 "Active H2_PING_INTERVAL_MS must remain 15s");
-        checkEq(75_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
-                "Idle/background H2_IDLE_PING_INTERVAL_MS must stretch to 75s");
+        checkEq(25_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS,
+                "Interactive throttled H2 PING must stay <= 25s");
+        checkEq(28_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
+                "Idle/background cellular H2_IDLE_PING_INTERVAL_MS must stay <= 28s for RU LTE CGNAT");
+        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "Deep screen-off thermal/Doze H2 PING relaxes to 45s");
 
         // 1. 0-spin H2Carrier.txLoop waits indefinitely in Thread.State.WAITING (no 250ms spin!)
         PipedOutputStream rxFeedPipe = new PipedOutputStream();
@@ -332,19 +336,22 @@ public final class ColgramCg44BypassSpeedColdTest {
             bridge.close();
         }
 
-        // 3. Adaptive H2 PING (15s active/interactive -> 75s idle+screen-off/throttled)
+        // 3. Adaptive H2 PING (15s active -> <=25s interactive throttled -> <=28s background cellular -> 45s deep Doze)
         checkEq(15_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, true),
                 "Active flows must keep 15s H2 PING even when backgrounded/throttled");
         checkEq(15_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, false),
                 "Screen-interactive cool state keeps 15s H2 PING");
-        checkEq(75_000L,
+        checkEq(28_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, false),
-                "Idle 0-flow screen-off must stretch H2 PING to 75s");
-        checkEq(75_000L,
+                "Idle 0-flow screen-off keeps <=28s CGNAT-safe H2 PING");
+        checkEq(25_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, true),
-                "Idle 0-flow throttled background work must stretch H2 PING to 75s");
+                "Idle 0-flow screen-ON throttled keeps <=25s H2 PING (never 75s!)");
+        checkEq(45_000L,
+                ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, true),
+                "Deep screen-off thermal/Doze relaxes H2 PING to 45s");
 
         // 4. Main-DC IPv4 fallback edges route to TX_PRIO_MAIN_DC even if marked CDN dynamically
         String[] fallbackEdges = {
@@ -483,15 +490,17 @@ public final class ColgramCg44BypassSpeedColdTest {
         checkEq(2, ColgramTelegramWsBridge.hotPoolCapFor(4, true, true),
                 "MODE_OFF allows cellular Media-DC4 hot cap 2");
 
-        // 2. ProxyManager adaptive watchdog period (8s active -> 20s idle/warm/throttled)
+        // 2. ProxyManager adaptive watchdog period (8s active -> 12s idle/throttled, never 20s stall!)
         checkEq(8L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, false),
                 "Connected + active RX + cool keeps 8s watchdog");
         checkEq(8L, ColgramProxyManager.computeWatchdogPeriodSec(false, false, true),
                 "Disconnected/Updating keeps 8s watchdog for fast recovery");
-        checkEq(20L, ColgramProxyManager.computeWatchdogPeriodSec(true, false, false),
-                "Connected + idle (>15s no RX) stretches watchdog to 20s");
-        checkEq(20L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, true),
-                "Connected + warm/throttled stretches watchdog to 20s");
+        checkEq(12L, ColgramProxyManager.computeWatchdogPeriodSec(true, false, false),
+                "Connected + idle (>15s no RX) with live Main-DC stretches watchdog to 12s");
+        checkEq(12L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, true),
+                "Connected + power-throttled with live Main-DC stretches watchdog to 12s");
+        checkEq(8L, ColgramProxyManager.computeWatchdogPeriodSec(true, false, false, false),
+                "Connected without live Main-DC keeps 8s fast watchdog");
         checkEq(30L, ColgramProxyManager.computeLocalWatchPeriodSec(true, true),
                 "Base foreground local watch period preserved at 30s");
         checkEq(60L, ColgramProxyManager.computeLocalWatchPeriodSec(false, true),

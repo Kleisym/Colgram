@@ -58,7 +58,7 @@ class TestCg43BgResumeContracts(unittest.TestCase):
         mt = (CORE_DIR / "ColgramWarpMasqueTunnel.java").read_text(encoding="utf-8")
         for sym in (
             "H2_CARRIER_TCP_USER_TIMEOUT_MS = 18_000;",
-            "H2_PING_ACK_TIMEOUT_MS = 4_500L;",
+            "H2_PING_ACK_TIMEOUT_MS = 9_000L;",
             "H2_WAKE_PROBE_STALE_RX_MS = 5_000L;",
             "H2_WAKE_PROBE_ALWAYS_FAST_MS = 2_500L;",
             "H2_INTERACTIVE_HS_PING_DEADLINE_MS = 1_500L;",
@@ -136,10 +136,14 @@ class TestCg43BgResumeContracts(unittest.TestCase):
     def test_04_dpi_bypass_zero_rx_reap_thresholds_and_uptime_hygiene(self) -> None:
         dpi = (CORE_DIR / "ColgramDpiBypass.java").read_text(encoding="utf-8")
         for sym in (
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_200L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 2_800L;",
-            "SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 4_500L;",
-            "SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 5_500L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 9_000L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 10_500L;",
+            "SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 7_500L;",
+            "SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 9_000L;",
+            "SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;",
+            "SILENT_WRITE_STALLED_MAIN_DC_L3_MS = 3_500L;",
+            "SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_DIRECT_MS = 4_500L;",
+            "SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_L3_MS = 5_500L;",
             "LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD = 2;",
             "public static int reapSilentWriteDeadSessions()",
             "public static int performPeriodicUptimeHygiene()",
@@ -150,7 +154,8 @@ class TestCg43BgResumeContracts(unittest.TestCase):
 
         reap_fn = _extract_method(dpi, "static int reapSilentWriteDeadSessionsAt(long nowMs, boolean[] outReapedMainDc)")
         self.assertIn("if (!s.hasReceivedUpstreamRx && !s.mainDc) continue;", reap_fn)
-        self.assertIn("silentWriteUnestablishedMainDcThresholdMs(s.viaL3Relay)", reap_fn)
+        self.assertIn("silentWriteThresholdMs(", reap_fn)
+        self.assertIn("s.mainDc, s.viaL3Relay, s.hasReceivedUpstreamRx, kernelStalled)", reap_fn)
         self.assertIn("if (s.hasReceivedUpstreamRx && s.lastRxAtMs >= unansweredSince) continue;", reap_fn)
 
         repl_fn = _extract_method(

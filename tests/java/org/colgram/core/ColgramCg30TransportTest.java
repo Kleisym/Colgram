@@ -323,9 +323,9 @@ public final class ColgramCg30TransportTest {
         int[] active = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
         int[] eco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
         int[] doze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
-        check(active[0] == 45 && active[1] == 10 && active[2] == 4 && active[3] == 35_000,
-                "Cellular ACTIVE keepalive must be 45/10/4/35000, got " + Arrays.toString(active));
-        check(eco[0] == 75 && eco[3] == 35_000, "Cellular ECO keepalive must be 75s / 35000ms");
+        check(active[0] == 24 && active[1] == 6 && active[2] == 3 && active[3] == 25_000,
+                "Cellular ACTIVE keepalive must be 24/6/3/25000, got " + Arrays.toString(active));
+        check(eco[0] == 27 && eco[3] == 28_000, "Cellular ECO keepalive must be 27s / 28000ms");
         check(doze[0] == 120 && doze[3] == 45_000, "Cellular DOZE keepalive must be 120s / 45000ms");
 
         // 8. Right-sized thread pools (CG33: dialRacePool=96, sysWide=512; CG41 P0-1: handshakePool=64 == HANDSHAKE_SLOTS)

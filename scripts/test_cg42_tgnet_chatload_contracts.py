@@ -203,7 +203,9 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             around_idx = ca.index("// colgram-cg42-cache-around-empty-fallback")
             around_win = ca[around_idx - 350 : around_idx + 1800]
             self.assertIn("isCache && load_type == MessagesController.LOAD_AROUND_MESSAGE", around_win)
-            self.assertIn("messages.isEmpty() && waitingForLoad.isEmpty()", around_win)
+            self.assertIn("messages.isEmpty() && !waitingForLoad.contains(0)", around_win)
+            self.assertNotIn("messages.isEmpty() && waitingForLoad.isEmpty()", around_win)
+            self.assertIn("// colgram-cg45-around-transient-retry", around_win)
             self.assertIn("firstLoading = true;", around_win)
             self.assertIn("waitingForLoad.add(lastLoadIndex);", around_win)
             self.assertIn("loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, colgramAroundTargetId, 0, false, 0, classGuid, colgramFallbackLoadType", around_win)

@@ -58,10 +58,12 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
         for sym in (
             "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 48L;",
             "MIN_ESTABLISHED_PENDING_REAP_MS = 8_000L;",
-            "SILENT_WRITE_WATCHDOG_PERIOD_MS = 500L;",
+            "SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;",
             "SILENT_WRITE_MIN_TX_BYTES = 48L;",
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_200L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 2_800L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 9_000L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 10_500L;",
+            "SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;",
+            "SILENT_WRITE_STALLED_MAIN_DC_L3_MS = 3_500L;",
             "SILENT_WRITE_MEDIA_DC_MS = 6_000L;",
             "L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS = 2_200;",
             "L3_MASQUE_LOOPBACK_FIRST_READ_TIMEOUT_MS = 4_000;",
@@ -84,7 +86,8 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
 
         wd_reap = _extract_method(dpi, "static int reapSilentWriteDeadSessionsAt(long nowMs, boolean[] outReapedMainDc)")
         self.assertIn("s.firstUnansweredTxAtMs", wd_reap)
-        self.assertIn("silentWriteThresholdMs(s.mainDc, s.viaL3Relay)", wd_reap)
+        self.assertIn("silentWriteThresholdMs(", wd_reap)
+        self.assertIn("s.mainDc, s.viaL3Relay, s.hasReceivedUpstreamRx, kernelStalled)", wd_reap)
         self.assertIn("s.closeNow()", wd_reap)
         self.assertIn("triggerAsyncHotPoolReplenishAfterSilentWriteReap(", wd_reap)
 
@@ -118,7 +121,7 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
             "MAX_TCP_RTO_RETRIES = 8;",
             "H2_CARRIER_TCP_USER_TIMEOUT_MS = 18_000;",
             "H2_SEND_WINDOW_STALL_TIMEOUT_MS = 12_000L;",
-            "H2_PING_ACK_TIMEOUT_MS = 4_500L;",
+            "H2_PING_ACK_TIMEOUT_MS = 9_000L;",
             "H2_EDGE_CONNECT_CAP_MS = 2_500;",
             "H2_EDGE_RACE_STAGGER_MS = {0L, 150L, 300L, 450L};",
             "ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, H2_CARRIER_TCP_USER_TIMEOUT_MS)",

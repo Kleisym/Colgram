@@ -817,15 +817,19 @@ public class ColgramDpiBypass {
     static final long MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;
     /** CG37: Targeted Main-DC wedged-Updating silent-RX threshold (TCP RST only the wedged socket). */
     static final long UPDATING_WEDGED_MAIN_DC_SILENT_RX_MS = 8_000L;
-    /** CG44: 0Hz when idle; 500ms ticker ONLY while an active session has unanswered TX. */
-    static final long SILENT_WRITE_WATCHDOG_PERIOD_MS = 500L;
+    /** CG45: 0Hz when idle; 1Hz ticker ONLY while an active session has unanswered TX >= 48B. */
+    static final long SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;
     static final long SILENT_WRITE_MIN_TX_BYTES = 48L;
-    static final long SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS = 1_200L;
-    static final long SILENT_WRITE_MAIN_DC_L3_PROBE_MS = 1_500L;
-    static final long SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_200L;
-    static final long SILENT_WRITE_MAIN_DC_L3_MS = 2_800L;
-    static final long SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 4_500L;
-    static final long SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 5_500L;
+    static final long SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS = 2_500L;
+    static final long SILENT_WRITE_MAIN_DC_L3_PROBE_MS = 3_000L;
+    static final long SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;
+    static final long SILENT_WRITE_STALLED_MAIN_DC_L3_MS = 3_500L;
+    static final long SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_DIRECT_MS = 4_500L;
+    static final long SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_L3_MS = 5_500L;
+    static final long SILENT_WRITE_MAIN_DC_DIRECT_MS = 9_000L;
+    static final long SILENT_WRITE_MAIN_DC_L3_MS = 10_500L;
+    static final long SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 7_500L;
+    static final long SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 9_000L;
     static final long SILENT_WRITE_MEDIA_DC_MS = 6_000L;
     static final long STRICT_L3_DIRECT_REPROMOTE_INTERVAL_MS = 180_000L;
     static final long L3_RAW_SILENT_STREAK_DECAY_MS = 120_000L;
@@ -858,6 +862,27 @@ public class ColgramDpiBypass {
     static long silentWriteThresholdMs(boolean mainDc, boolean viaL3Relay) {
         if (!mainDc) return SILENT_WRITE_MEDIA_DC_MS;
         return viaL3Relay ? SILENT_WRITE_MAIN_DC_L3_MS : SILENT_WRITE_MAIN_DC_DIRECT_MS;
+    }
+
+    static long silentWriteThresholdMs(boolean mainDc, boolean viaL3Relay,
+                                       boolean established, boolean kernelStalled) {
+        if (!mainDc) return SILENT_WRITE_MEDIA_DC_MS;
+        if (established) {
+            if (kernelStalled) {
+                return viaL3Relay
+                        ? SILENT_WRITE_STALLED_MAIN_DC_L3_MS
+                        : SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS;
+            }
+            return viaL3Relay ? SILENT_WRITE_MAIN_DC_L3_MS : SILENT_WRITE_MAIN_DC_DIRECT_MS;
+        }
+        if (kernelStalled) {
+            return viaL3Relay
+                    ? SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_L3_MS
+                    : SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_DIRECT_MS;
+        }
+        return viaL3Relay
+                ? SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS
+                : SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS;
     }
 
     static long silentWriteUnestablishedMainDcThresholdMs(boolean viaL3Relay) {
@@ -1301,12 +1326,13 @@ public class ColgramDpiBypass {
     }
 
     /**
-     * CG44 Active Per-Session Silent-Write Dead-Peer Watchdog:
-     * 0Hz when idle (0 unanswered TX); ticks every 500ms only while unanswered TX is in-flight,
-     * fires a non-destructive Main-DC prewarm/probe once at 1.2s (direct) / 1.5s (L3), and
-     * immediately TCP-RSTs ({@code SO_LINGER=0} via {@link ActiveSession#closeNow()}) dead peers at
-     * {@code >= 2.2s} (direct Main-DC), {@code >= 2.8s} (L3/MASQUE Main-DC), or {@code >= 6.0s}
-     * (Media-DC).
+     * CG45 Active Per-Session Silent-Write Dead-Peer Watchdog:
+     * 0Hz when idle (0 unanswered TX); ticks at 1Hz only while unanswered TX is in-flight,
+     * fires a non-destructive Main-DC prewarm/probe once at 2.5s (direct) / 3.0s (L3),
+     * gates fast Main-DC silent-write reaps (2.5s direct / 3.5s L3) strictly on kernel-confirmed
+     * upstream TCP stall ({@link #isSessionUpstreamTcpStalled(ActiveSession)} and {@code !writingUpstream}),
+     * and raises un-stalled hard ceilings to 9.0s (direct) / 10.5s (L3) / 7.5s-9.0s (unestablished)
+     * so healthy slow LTE RPCs and 19s {@code TL_ping_delay_disconnect} never suffer false TCP-RSTs.
      */
     public static int reapSilentWriteDeadSessions() {
         return reapSilentWriteDeadSessions(null);
@@ -1335,9 +1361,9 @@ public class ColgramDpiBypass {
             if (s.hasExplicitTxSizes && s.txBytesSinceReply < SILENT_WRITE_MIN_TX_BYTES) continue;
             if (s.hasReceivedUpstreamRx && s.lastRxAtMs >= unansweredSince) continue;
             if (nowMs < unansweredSince) continue;
-            long thresholdMs = s.hasReceivedUpstreamRx
-                    ? silentWriteThresholdMs(s.mainDc, s.viaL3Relay)
-                    : silentWriteUnestablishedMainDcThresholdMs(s.viaL3Relay);
+            boolean kernelStalled = !s.writingUpstream && isSessionUpstreamTcpStalled(s);
+            long thresholdMs = silentWriteThresholdMs(
+                    s.mainDc, s.viaL3Relay, s.hasReceivedUpstreamRx, kernelStalled);
             long elapsedMs = nowMs - unansweredSince;
             if (elapsedMs < thresholdMs) {
                 if (s.mainDc) {
@@ -1347,6 +1373,9 @@ public class ColgramDpiBypass {
                         triggerSubThresholdMainDcPrewarm(s.viaL3Relay);
                     }
                 }
+                continue;
+            }
+            if (s.writingUpstream && (nowMs - s.lastTxAtMs) < thresholdMs) {
                 continue;
             }
             // Protect active large media uploads that are continuously pushing TX bytes.
@@ -5204,14 +5233,14 @@ public class ColgramDpiBypass {
         return KEEPALIVE_MODE_ECO;
     }
 
-    static final int ACTIVE_KEEPALIVE_IDLE_SEC = 45;
-    static final int ACTIVE_KEEPALIVE_INTVL_SEC = 10;
-    static final int ACTIVE_KEEPALIVE_CNT = 4;
-    static final int ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;
-    static final int ECO_KEEPALIVE_IDLE_SEC = 75;
-    static final int ECO_KEEPALIVE_INTVL_SEC = 15;
+    static final int ACTIVE_KEEPALIVE_IDLE_SEC = 24;
+    static final int ACTIVE_KEEPALIVE_INTVL_SEC = 6;
+    static final int ACTIVE_KEEPALIVE_CNT = 3;
+    static final int ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;
+    static final int ECO_KEEPALIVE_IDLE_SEC = 27;
+    static final int ECO_KEEPALIVE_INTVL_SEC = 8;
     static final int ECO_KEEPALIVE_CNT = 3;
-    static final int ECO_KEEPALIVE_USER_TIMEOUT_MS = 35_000;
+    static final int ECO_KEEPALIVE_USER_TIMEOUT_MS = 28_000;
     static final int DOZE_KEEPALIVE_IDLE_SEC = 120;
     static final int DOZE_KEEPALIVE_INTVL_SEC = 20;
     static final int DOZE_KEEPALIVE_CNT = 3;
@@ -6986,16 +7015,28 @@ public class ColgramDpiBypass {
                         tracked.updateMainDcFromObfuscated2RawDc(rawDc);
                         inspectedObf2Header = true;
                     }
-                    writeFirstPayloadForL3Relay(dout, initialPayload, initialLen, encryptedLoopbackRelay, telegramTarget);
                     tracked.onClientTx(safeElapsedRealtime(), initialLen);
+                    tracked.writingUpstream = true;
+                    try {
+                        writeFirstPayloadForL3Relay(dout, initialPayload, initialLen, encryptedLoopbackRelay, telegramTarget);
+                    } finally {
+                        tracked.writingUpstream = false;
+                        tracked.onClientTx(safeElapsedRealtime(), 0);
+                    }
                     clientSentPayload.set(true);
                     clientPayloadLatch.countDown();
                     if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(initialLen);
                 } else if (!telegramTarget) {
                     byte[] first = ColgramInitialPacketReader.readInitialPacket(client, 2048, 8192, 60, 180);
                     if (first.length > 0) {
-                        writeFirstPayloadForL3Relay(dout, first, first.length, encryptedLoopbackRelay, false);
                         tracked.onClientTx(safeElapsedRealtime(), first.length);
+                        tracked.writingUpstream = true;
+                        try {
+                            writeFirstPayloadForL3Relay(dout, first, first.length, encryptedLoopbackRelay, false);
+                        } finally {
+                            tracked.writingUpstream = false;
+                            tracked.onClientTx(safeElapsedRealtime(), 0);
+                        }
                         clientSentPayload.set(true);
                         clientPayloadLatch.countDown();
                         if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(first.length);
@@ -7010,8 +7051,14 @@ public class ColgramDpiBypass {
                             tracked.updateMainDcFromObfuscated2RawDc(rawDc);
                             inspectedObf2Header = true;
                         }
-                        writeFirstPayloadForL3Relay(dout, first, first.length, encryptedLoopbackRelay, true);
                         tracked.onClientTx(safeElapsedRealtime(), first.length);
+                        tracked.writingUpstream = true;
+                        try {
+                            writeFirstPayloadForL3Relay(dout, first, first.length, encryptedLoopbackRelay, true);
+                        } finally {
+                            tracked.writingUpstream = false;
+                            tracked.onClientTx(safeElapsedRealtime(), 0);
+                        }
                         clientSentPayload.set(true);
                         clientPayloadLatch.countDown();
                         if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(first.length);
@@ -7034,9 +7081,15 @@ public class ColgramDpiBypass {
                                 inspectedObf2Header = true;
                             }
                         }
-                        dout.write(buf, 0, n);
-                        flushIfDrained(cin, dout);
                         tracked.onClientTx(safeElapsedRealtime(), n);
+                        tracked.writingUpstream = true;
+                        try {
+                            dout.write(buf, 0, n);
+                            flushIfDrained(cin, dout);
+                        } finally {
+                            tracked.writingUpstream = false;
+                            tracked.onClientTx(safeElapsedRealtime(), 0);
+                        }
                         if (clientSentPayload.compareAndSet(false, true)) {
                             clientPayloadLatch.countDown();
                         }

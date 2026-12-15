@@ -1064,7 +1064,7 @@ class Cg18FixLocksTest(unittest.TestCase):
         for sym in (
             "L3_PIN_MONITOR",
             "compareRelaysByStability",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
             "SYSTEM_WIDE_SESSIONS",
             "MAX_SYSTEM_WIDE_SESSIONS = 384",
             "systemWideWorkerPool",
@@ -1232,8 +1232,8 @@ class Cg19FixLocksTest(unittest.TestCase):
             "onClientTx(long",
             "txBytesSinceReply",
             "flushSystemDpiDnsCache(",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
-            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 28_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -1944,7 +1944,7 @@ class Cg25FixLocksTest(unittest.TestCase):
             "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 48L;",
             "CONNECT_FAILURE_BASE_DELAY_MS = 400L;",
             "CONNECT_FAILURE_MAX_DELAY_MS = 4000L;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
             "private static boolean ownsListener(ServerSocket listener, long generation)",
         ):
             self.assertIn(sym, dpi, sym)
@@ -2172,8 +2172,8 @@ class Cg26FixLocksTest(unittest.TestCase):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
             "keepaliveParamsForMode(",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
-            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 28_000;",
             "DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
         ):
@@ -2274,7 +2274,7 @@ class Cg27FixLocksTest(unittest.TestCase):
             "reapStalledTcpSessions(",
             "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
             "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
             "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
             "clearConnectionFailureBackoff(boolean wipePersistedHints, boolean runWsWarmup)",
         ):
@@ -2686,7 +2686,9 @@ class Cg28FixLocksTest(unittest.TestCase):
 
             mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
             self.assertIn("long colgramHotCap =", mc)
-            self.assertIn("!ApplicationLoader.mainInterfacePaused && shortPollChannels.size() != 0", mc)
+            self.assertIn("// colgram-cg45-responsive-short-poll", mc)
+            self.assertIn("if (colgramPollActive && shortPollChannels.size() != 0)", mc)
+            self.assertIn("!ApplicationLoader.mainInterfacePaused", mc)
             self.assertIn("!ApplicationLoader.mainInterfacePaused && pollsToCheckSize > 0", mc)
 
             nc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java")
@@ -2712,8 +2714,8 @@ class Cg29FixLocksTest(unittest.TestCase):
 
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 45;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
             "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
             "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
             "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;",
@@ -2863,8 +2865,8 @@ class Cg30FixLocksTest(unittest.TestCase):
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 512;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 45;",
-            "ECO_KEEPALIVE_IDLE_SEC = 75;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
+            "ECO_KEEPALIVE_IDLE_SEC = 27;",
             "DOZE_KEEPALIVE_IDLE_SEC = 120;",
             "resolveHandoffHeaderDc(",
             "selectRawMtprotoReplayLanes(",

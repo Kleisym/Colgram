@@ -212,17 +212,26 @@ public final class ColgramCg42ZeroLagBypassTest {
             check(sTiny.firstUnansweredTxAtMs == 0L,
                     "Tiny 24B transport ack (<48B) must NOT arm firstUnansweredTxAtMs");
 
+            // Un-stalled healthy Main-DC must survive 2.2s/2.8s/8.9s so slow LTE RPCs & 19s ping never RST!
             boolean[] reapedMain = new boolean[1];
-            // Before 2.2s -> 0 reaped (CG44 tightened from 2.5s -> 2.2s)
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_199L, reapedMain) == 0,
-                    "Direct Main-DC must stay open at 2,199ms");
-            check(!reapedMain[0] && replenishCount.get() == 0, "No replenish before reap");
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_200L, reapedMain) == 0,
+                    "Un-stalled direct Main-DC must stay open past 2,200ms");
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 5_999L, reapedMain) == 0,
+                    "Direct/L3/Media must stay open at 5,999ms");
+            check(!reapedMain[0] && replenishCount.get() == 0, "No replenish before Main-DC reap");
 
-            // At 2.2s -> ONLY direct Main-DC 180B sendMessage reaped + hot-pool replenish triggered!
+            // At 6.0s -> ONLY Media-DC reaped (reapedMain=false); Main-DC direct & L3 stay open!
+            int rMedia = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 6_000L, reapedMain);
+            check(rMedia == 1 && !reapedMain[0] && upMedia.closed && !upDirect.closed && !upL3.closed,
+                    "Media-DC half-open request MUST be reaped at 6,000ms while healthy Main-DC stays open");
+
+            // Before 9.0s -> direct Main-DC still open; at 9.0s -> ONLY direct Main-DC reaped + replenish!
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 8_999L, reapedMain) == 0,
+                    "Un-stalled direct Main-DC must stay open at 8,999ms");
             long rstStartNs = System.nanoTime();
-            int rDirect = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_200L, reapedMain);
+            int rDirect = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 9_000L, reapedMain);
             check(rDirect == 1 && reapedMain[0],
-                    "180B half-open direct Main-DC MUST be reaped at 2,200ms, got " + rDirect);
+                    "180B half-open un-stalled direct Main-DC MUST reap at 9,000ms ceiling, got " + rDirect);
             check(upDirect.closed && mainDirectPair[1].isClosed(), "Direct Main-DC socket must be closed");
             check(replenishCount.get() == 1, "Reaping dead Main-DC MUST trigger async hot-pool replenish");
             // Client peer wakes up immediately (<200ms) via TCP RST / EOF
@@ -236,21 +245,13 @@ public final class ColgramCg42ZeroLagBypassTest {
             long rstMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - rstStartNs);
             check(peerWoke && rstMs < 200L, "TCP-RST must wake local client peer in <200ms, took " + rstMs + "ms");
 
-            // At 2.799s -> L3 Main-DC still open (CG44 tightened from 3.5s -> 2.8s)
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_799L, reapedMain) == 0,
-                    "L3 Main-DC must stay open at 2,799ms");
-            // At 2.8s -> L3 Main-DC reaped!
-            int rL3 = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_800L, reapedMain);
+            // At 10.499s -> L3 Main-DC still open; at 10.5s -> L3 Main-DC reaped!
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 10_499L, reapedMain) == 0,
+                    "Un-stalled L3 Main-DC must stay open at 10,499ms");
+            int rL3 = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 10_500L, reapedMain);
             check(rL3 == 1 && reapedMain[0] && upL3.closed,
-                    "L3/MASQUE Main-DC 180B sendMessage MUST be reaped at 2,800ms");
+                    "L3/MASQUE Main-DC 180B sendMessage MUST reap at 10,500ms ceiling");
             check(replenishCount.get() == 2, "Reaping dead L3 Main-DC MUST trigger replenish");
-
-            // At 5.999s -> Media-DC still open; at 6.0s -> Media-DC reaped (reapedMain=false)
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 5_999L, reapedMain) == 0,
-                    "Media-DC must stay open at 5,999ms");
-            int rMedia = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 6_000L, reapedMain);
-            check(rMedia == 1 && !reapedMain[0] && upMedia.closed,
-                    "Media-DC half-open request MUST be reaped at 6,000ms");
 
             // Idle Main-DC (0 TX) and tiny-ack Main-DC (24B < 48B) MUST NEVER be reaped even at +120s!
             check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 120_000L, reapedMain) == 0,
@@ -557,8 +558,8 @@ public final class ColgramCg42ZeroLagBypassTest {
         // 1. Raised LTE carrier timeouts
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_CARRIER_TCP_USER_TIMEOUT_MS == 18_000,
                 "H2Carrier TCP_USER_TIMEOUT must be 18_000ms");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_ACK_TIMEOUT_MS == 4_500L,
-                "H2_PING_ACK_TIMEOUT_MS must be 4_500ms");
+        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_ACK_TIMEOUT_MS == 9_000L,
+                "H2_PING_ACK_TIMEOUT_MS must be 9_000ms");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_SEND_WINDOW_STALL_TIMEOUT_MS == 12_000L,
                 "H2_SEND_WINDOW_STALL_TIMEOUT_MS must be 12_000ms");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MAX_TCP_RTO_RETRIES == 8,

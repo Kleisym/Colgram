@@ -1911,8 +1911,12 @@ private static volatile String udpRelay;
         static final long H2_WRITE_STALL_TIMEOUT_MS = 6_000L;
         static final long H2_SEND_WINDOW_STALL_TIMEOUT_MS = 12_000L;
         static final long H2_PING_INTERVAL_MS = 15_000L;
-        static final long H2_IDLE_PING_INTERVAL_MS = 75_000L;
-        static final long H2_PING_ACK_TIMEOUT_MS = 4_500L;
+        static final long H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS = 25_000L;
+        static final long H2_IDLE_PING_INTERVAL_MS = 28_000L;
+        static final long H2_DEEP_DOZE_PING_INTERVAL_MS = 45_000L;
+        static final long H2_PING_ACK_TIMEOUT_MS = 9_000L;
+        static final long H2_PING_RECENT_RX_GRACE_MS = 8_000L;
+        static final int H2_PING_MISS_STREAK_LIMIT = 2;
         static final long H2_WAKE_PROBE_STALE_RX_MS = 5_000L;
         static final long H2_WAKE_PROBE_ALWAYS_FAST_MS = 2_500L;
         static final long H2_INTERACTIVE_HS_PING_DEADLINE_MS = 1_500L;
@@ -2220,19 +2224,37 @@ private static volatile String udpRelay;
             return isInteractiveDestination(dstIpv4, dstPort);
         }
 
-        static long computeH2PingIntervalMs(boolean flowsEmpty, boolean screenInteractive, boolean throttleBgWork) {
-            if (flowsEmpty && (!screenInteractive || throttleBgWork)) {
-                return H2_IDLE_PING_INTERVAL_MS;
+        static long computeH2PingIntervalMs(boolean flowsEmpty, boolean screenInteractive,
+                                            boolean throttleNetwork, boolean deepScreenOffThermalOrDoze) {
+            if (!flowsEmpty) {
+                return H2_PING_INTERVAL_MS;
             }
-            return H2_PING_INTERVAL_MS;
+            if (screenInteractive) {
+                return throttleNetwork ? H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS : H2_PING_INTERVAL_MS;
+            }
+            if (deepScreenOffThermalOrDoze) {
+                return H2_DEEP_DOZE_PING_INTERVAL_MS;
+            }
+            return H2_IDLE_PING_INTERVAL_MS;
+        }
+
+        static long computeH2PingIntervalMs(boolean flowsEmpty, boolean screenInteractive, boolean throttleBgWork) {
+            return computeH2PingIntervalMs(flowsEmpty, screenInteractive, throttleBgWork, false);
         }
 
         long effectiveH2PingIntervalMs() {
             Context ctx = appContext != null ? appContext : resolveAppContext(null);
+            boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(ctx);
+            boolean throttleNet = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
+            boolean deepDozeOrThermal = ctx != null && !screenInteractive
+                    && (ColgramPowerGuard.isDeviceIdle(ctx)
+                        || ColgramPowerGuard.isThermalThrottled(ctx)
+                        || ColgramPowerGuard.isPowerSaveMode(ctx));
             return computeH2PingIntervalMs(
                     tcpFlows.isEmpty(),
-                    ColgramPowerGuard.isScreenInteractive(ctx),
-                    ColgramOptimizer.shouldThrottleBackgroundWork(ctx));
+                    screenInteractive,
+                    throttleNet,
+                    deepDozeOrThermal);
         }
 
         private boolean needsFastTimerTickLocked() {
@@ -2835,8 +2857,10 @@ private static volatile String udpRelay;
                         long now = nowMs();
                         long pStart = c.pingSentAtMs();
                         long lastRx = c.lastRxFrameAtMs();
+                        boolean recentRx = c.hasRecentCarrierRxAt(now);
                         boolean pingOverdue = pStart > 0L && now >= pStart
-                                && (now - pStart) >= H2_INTERACTIVE_HS_PING_DEADLINE_MS;
+                                && (now - pStart) >= H2_INTERACTIVE_HS_PING_DEADLINE_MS
+                                && !recentRx;
                         boolean rxVeryStale = lastRx > 0L && now >= lastRx
                                 && (now - lastRx) > H2_INTERACTIVE_HS_RX_STALE_MS;
                         if (pingOverdue || rxVeryStale) {
@@ -3170,6 +3194,7 @@ private static volatile String udpRelay;
             private volatile long pingAckTimeoutOverrideMs = 0L;
             private volatile long lastPingRttMs = -1L;
             private final AtomicInteger consecutiveSlowPings = new AtomicInteger(0);
+            private final AtomicInteger consecutiveMissedPingAcks = new AtomicInteger(0);
             private volatile long peerInitialStreamWindow = H2_DEFAULT_WINDOW_BYTES;
             private volatile long peerConnSendWindow = H2_DEFAULT_WINDOW_BYTES;
             private volatile long peerStreamSendWindow = H2_DEFAULT_WINDOW_BYTES;
@@ -3232,6 +3257,13 @@ private static volatile String udpRelay;
             long lastPingRttMsForTest() { return lastPingRttMs; }
 
             int consecutiveSlowPingsForTest() { return consecutiveSlowPings.get(); }
+
+            int consecutiveMissedPingAcksForTest() { return consecutiveMissedPingAcks.get(); }
+
+            boolean hasRecentCarrierRxAt(long now) {
+                long lastRx = lastRxFrameAtMs;
+                return lastRx > 0L && now >= lastRx && (now - lastRx) < H2_PING_RECENT_RX_GRACE_MS;
+            }
 
             boolean armWakePingDeadlineForTest(long fastAckTimeoutMs, long now) {
                 return armWakePingDeadline(fastAckTimeoutMs, now);
@@ -3298,6 +3330,13 @@ private static volatile String udpRelay;
                 long clamped = Math.max(1_000L, Math.min(H2_PING_ACK_TIMEOUT_MS, fastAckTimeoutMs));
                 long pStart = pingSentAtMs;
                 if (pStart > 0L) {
+                    if (hasRecentCarrierRxAt(now)) {
+                        if (now >= pStart && (now - pStart) <= clamped) {
+                            long prev = pingAckTimeoutOverrideMs;
+                            pingAckTimeoutOverrideMs = prev > 0L ? Math.min(prev, clamped) : clamped;
+                        }
+                        return true;
+                    }
                     long prev = pingAckTimeoutOverrideMs;
                     long tightened = prev > 0L ? Math.min(prev, clamped) : clamped;
                     pingAckTimeoutOverrideMs = tightened;
@@ -3321,6 +3360,7 @@ private static volatile String udpRelay;
                 long sentAt = pingSentAtMs;
                 pingSentAtMs = 0L;
                 pingAckTimeoutOverrideMs = 0L;
+                consecutiveMissedPingAcks.set(0);
                 lastRxFrameAtMs = now;
                 if (sentAt > 0L && now >= sentAt) {
                     long rtt = now - sentAt;
@@ -3355,7 +3395,10 @@ private static volatile String udpRelay;
                 }
                 long pStart = pingSentAtMs;
                 if (pStart > 0L && now >= pStart && (now - pStart) > effectivePingAckTimeoutMs()) {
-                    return true;
+                    if (!hasRecentCarrierRxAt(now)
+                            || consecutiveMissedPingAcks.get() >= (H2_PING_MISS_STREAK_LIMIT - 1)) {
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -3888,6 +3931,14 @@ private static volatile String udpRelay;
                 long pStart = pingSentAtMs;
                 if (pStart > 0L) {
                     if (now >= pStart && (now - pStart) > effectivePingAckTimeoutMs()) {
+                        if (hasRecentCarrierRxAt(now)
+                                && consecutiveMissedPingAcks.incrementAndGet() < H2_PING_MISS_STREAK_LIMIT) {
+                            pingAckTimeoutOverrideMs = 0L;
+                            pingSentAtMs = now;
+                            enqueueControlFrame(0x6, 0x0, 0, PING_PAYLOAD);
+                            return false;
+                        }
+                        consecutiveMissedPingAcks.set(0);
                         forceCloseOnStall("h2-ping-ack-timeout-" + (now - pStart) + "ms");
                         return true;
                     }
@@ -4206,6 +4257,7 @@ private static volatile String udpRelay;
             void close() {
                 open = false;
                 pingAckTimeoutOverrideMs = 0L;
+                consecutiveMissedPingAcks.set(0);
                 h2CtrlQueue.clear();
                 h2CtrlQueueSize.set(0);
                 ctrlQueue.clear();

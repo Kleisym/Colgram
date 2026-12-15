@@ -20600,6 +20600,14 @@ def main():
     inject_cg28_group_call_routes(target_repo)
     from cg28_privacy_protocol_patches import apply as inject_cg28_privacy_protocol_patches
     inject_cg28_privacy_protocol_patches(target_repo, patch_file, _patch_file_eol)
+    _cg28_short_poll_miss = "MessagesController.updateTimerProc skip shortPollChannels while mainInterfacePaused"
+    if _cg28_short_poll_miss in PATCH_MISSES:
+        _mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
+        if os.path.exists(_mc_file):
+            with open(_mc_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "// colgram-cg45-responsive-short-poll" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg28_short_poll_miss]
+                    print(f" [=] Already patched (CG45 responsive shortPollChannels): {_cg28_short_poll_miss}")
     from cg28_local_profile_patches import apply as inject_cg28_local_profile_patches
     inject_cg28_local_profile_patches(target_repo, patch_file, _patch_file_eol)
     from cg28_fake_chat_patches import apply as inject_cg28_fake_chat_patches

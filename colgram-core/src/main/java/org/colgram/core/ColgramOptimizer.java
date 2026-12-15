@@ -135,15 +135,39 @@ public final class ColgramOptimizer {
         return shouldUseLowPowerUiMotion(ctx) ? 33L : 16L;
     }
 
-    static boolean shouldKeepBackgroundNetwork(boolean throttleBgWork, boolean alwaysBackgroundEnabled,
+    static boolean shouldKeepBackgroundNetwork(boolean throttleBgNetwork, boolean alwaysBackgroundEnabled,
                                                boolean hasBots, boolean activeBroadcast) {
-        return activeBroadcast || (!throttleBgWork && (alwaysBackgroundEnabled || hasBots));
+        return activeBroadcast || (!throttleBgNetwork && (alwaysBackgroundEnabled || hasBots));
+    }
+
+    static boolean shouldThrottleBackgroundNetwork(int mode, boolean powerSaveMode,
+                                                   boolean thermalThrottled, boolean deviceIdle,
+                                                   boolean screenInteractive) {
+        if (mode == ECO_OFF || screenInteractive) {
+            return false;
+        }
+        return powerSaveMode || thermalThrottled || deviceIdle;
+    }
+
+    /**
+     * True ONLY when background MTProto/bypass network should pause or throttle:
+     * true thermal emergency (>= 40.0 C / THERMAL_STATUS_MODERATE+), OS Power Saver, or deep
+     * screen-off Doze. Mild warm thermal (38.0-39.9 C) NEVER pauses background network, and
+     * screen-ON interactive wake NEVER blocks immediate network resume.
+     */
+    public static boolean shouldThrottleBackgroundNetwork(Context ctx) {
+        return shouldThrottleBackgroundNetwork(
+                getEcoMode(ctx),
+                ColgramPowerGuard.isPowerSaveMode(ctx),
+                ColgramPowerGuard.isThermalThrottled(ctx),
+                ColgramPowerGuard.isDeviceIdle(ctx),
+                ColgramPowerGuard.isScreenInteractive(ctx));
     }
 
     /** Whether background network sockets/services should stay active right now. */
     public static boolean shouldKeepBackgroundNetwork(Context ctx, boolean hasBots, boolean activeBroadcast) {
         return shouldKeepBackgroundNetwork(
-                shouldThrottleBackgroundWork(ctx),
+                shouldThrottleBackgroundNetwork(ctx),
                 ColgramConfig.isAlwaysBackgroundEnabled(),
                 hasBots,
                 activeBroadcast);

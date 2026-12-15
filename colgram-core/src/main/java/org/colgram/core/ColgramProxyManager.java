@@ -2029,7 +2029,8 @@ public class ColgramProxyManager {
         long baseSec = computeLocalWatchPeriodSec(foreground, screenInteractive);
         int factor = Math.max(1, ColgramPowerGuard.intervalFactor(ctx));
         if (foreground) {
-            if ((ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx)) || factor >= 6) {
+            if (ctx != null && (ColgramOptimizer.shouldThrottleBackgroundNetwork(ctx)
+                    || ColgramPowerGuard.shouldThrottle(ctx))) {
                 return baseSec * 2L;
             }
             return baseSec;
@@ -2065,7 +2066,7 @@ public class ColgramProxyManager {
                 // offload blocking I/O onto executor so scheduler threads never stall.
                 final boolean inFg = ColgramUiBridge.isAppInForeground();
                 final boolean throttled = ColgramPowerGuard.shouldThrottle(appContext)
-                        || (appContext != null && ColgramOptimizer.shouldThrottleBackgroundWork(appContext));
+                        || (appContext != null && ColgramOptimizer.shouldThrottleBackgroundNetwork(appContext));
                 if (!inFg && ColgramDpiBypass.isBound() && throttled) {
                     return;
                 }
@@ -2215,10 +2216,18 @@ public class ColgramProxyManager {
 
     private static volatile boolean watchdogActive = false;
     static final long WATCHDOG_ACTIVE_PERIOD_SEC = 8L;
-    static final long WATCHDOG_IDLE_THROTTLED_PERIOD_SEC = 20L;
+    static final long WATCHDOG_IDLE_THROTTLED_PERIOD_SEC = 12L;
 
-    static long computeWatchdogPeriodSec(boolean connected, boolean hasRecentRx, boolean throttleBgWork) {
-        if (connected && (!hasRecentRx || throttleBgWork)) {
+    static long computeWatchdogPeriodSec(boolean connected, boolean hasRecentRx, boolean throttleNetWork) {
+        return computeWatchdogPeriodSec(connected, hasRecentRx, true, throttleNetWork);
+    }
+
+    static long computeWatchdogPeriodSec(boolean connected, boolean hasRecentRx,
+                                         boolean liveMainDc, boolean throttleNetWork) {
+        if (!connected || !liveMainDc) {
+            return WATCHDOG_ACTIVE_PERIOD_SEC;
+        }
+        if (!hasRecentRx || throttleNetWork) {
             return WATCHDOG_IDLE_THROTTLED_PERIOD_SEC;
         }
         return WATCHDOG_ACTIVE_PERIOD_SEC;
@@ -2229,9 +2238,13 @@ public class ColgramProxyManager {
         boolean connected = tgnetConnectionState() == TG_STATE_CONNECTED;
         boolean recentRx = ColgramDpiBypass.hasRecentRxWithin(15_000L)
                 || ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L);
-        boolean throttleBg = ctx != null && (ColgramOptimizer.shouldThrottleBackgroundWork(ctx)
-                || ColgramPowerGuard.isWarmOrHotThermal(ctx));
-        return computeWatchdogPeriodSec(connected, recentRx, throttleBg);
+        boolean liveMainDc = ColgramDpiBypass.hasLiveEstablishedMainDcSession()
+                && !ColgramDpiBypass.hasPendingSilentWriteSession()
+                && (!ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
+                    || ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy());
+        boolean throttleNet = ctx != null && (ColgramPowerGuard.shouldThrottle(ctx)
+                || ColgramOptimizer.shouldThrottleBackgroundNetwork(ctx));
+        return computeWatchdogPeriodSec(connected, recentRx, liveMainDc, throttleNet);
     }
 
     private static void runWatchdogTickAndReschedule() {

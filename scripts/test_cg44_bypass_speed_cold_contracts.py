@@ -69,11 +69,13 @@ class Cg44BypassSpeedColdContractsTest(unittest.TestCase):
     def test_02_dpi_bypass_0hz_idle_500ms_ticker_prereap_probe_and_rst(self) -> None:
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "SILENT_WRITE_WATCHDOG_PERIOD_MS = 500L;",
-            "SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS = 1_200L;",
-            "SILENT_WRITE_MAIN_DC_L3_PROBE_MS = 1_500L;",
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 2_200L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 2_800L;",
+            "SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS = 2_500L;",
+            "SILENT_WRITE_MAIN_DC_L3_PROBE_MS = 3_000L;",
+            "SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;",
+            "SILENT_WRITE_STALLED_MAIN_DC_L3_MS = 3_500L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 9_000L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 10_500L;",
             "static boolean hasPendingSilentWriteSession()",
             "static void scheduleSilentWriteWatchdogIfNeeded()",
             "public static int reapSilentWriteDeadSessions()",
@@ -117,7 +119,7 @@ class Cg44BypassSpeedColdContractsTest(unittest.TestCase):
             "BRIDGE_TIMER_TICK_MS = 25L;",
             "BRIDGE_TIMER_IDLE_SWEEP_MS = 1_000L;",
             "H2_PING_INTERVAL_MS = 15_000L;",
-            "H2_IDLE_PING_INTERVAL_MS = 75_000L;",
+            "H2_IDLE_PING_INTERVAL_MS = 28_000L;",
             "static long computeH2PingIntervalMs(",
             "static boolean isInteractiveDestination(byte[] dstIpv4, int dstPort, boolean mainDcHint)",
         ):
@@ -177,13 +179,13 @@ class Cg44BypassSpeedColdContractsTest(unittest.TestCase):
         pm = _read(CORE / "ColgramProxyManager.java")
         for sym in (
             "WATCHDOG_ACTIVE_PERIOD_SEC = 8L;",
-            "WATCHDOG_IDLE_THROTTLED_PERIOD_SEC = 20L;",
+            "WATCHDOG_IDLE_THROTTLED_PERIOD_SEC = 12L;",
             "static long computeWatchdogPeriodSec(",
             "static long computeLocalWatchEffectivePeriodSec(",
         ):
             self.assertIn(sym, pm, f"Missing CG44 ColgramProxyManager symbol: {sym}")
         self.assertIn("ColgramPowerGuard.intervalFactor(ctx)", pm)
-        self.assertIn("ColgramOptimizer.shouldThrottleBackgroundWork(", pm)
+        self.assertIn("ColgramOptimizer.shouldThrottleBackgroundNetwork(", pm)
 
 
 if __name__ == "__main__":

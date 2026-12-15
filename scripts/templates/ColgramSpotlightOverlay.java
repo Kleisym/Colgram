@@ -179,6 +179,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
     private final Paint kolitiStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path scrimPath = new Path();
     private final Path arrowPath = new Path();
+    private final Path arrowStrokePath = new Path();
     private final Path kolitiCapPath = new Path();
     private final Path kolitiTasselPath = new Path();
 
@@ -189,6 +190,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
     private final RectF haloRect = new RectF();
     private final RectF kolitiTmpRect = new RectF();
     private final RectF nextRectScratch = new RectF();
+    private final float[] pointerTargetScratch = new float[2];
     private final int[] tmpLocA = new int[2];
     private final int[] tmpLocB = new int[2];
     private final int[] tmpLocC = new int[2];
@@ -214,10 +216,6 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
 
     private final LinearLayout cardContainer;
     private final TextView stepPillView;
-    private final LinearLayout progressDotsRow;
-    private final View[] progressDots;
-    private final TextView speakerLabelView;
-    private final TextView hintChipView;
     private final TextView titleView;
     private final TextView descView;
     private final TextView tipView;
@@ -365,62 +363,40 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         arrowPaint.setColor(palette.cardElevated);
 
         arrowStrokePaint.setStyle(Paint.Style.STROKE);
-        arrowStrokePaint.setStrokeWidth(Math.max(1.2f, dp(1.2f)));
-        arrowStrokePaint.setColor(ColgramUiKit.withAlpha(palette.accentPrimary, palette.dark ? 0x77 : 0x55));
+        arrowStrokePaint.setStrokeWidth(Math.max(0.85f, dp(0.85f)));
+        arrowStrokePaint.setColor(palette.borderSubtle);
 
         kolitiFillPaint.setStyle(Paint.Style.FILL);
         kolitiStrokePaint.setStyle(Paint.Style.STROKE);
         kolitiStrokePaint.setStrokeCap(Paint.Cap.ROUND);
         kolitiStrokePaint.setStrokeJoin(Paint.Join.ROUND);
 
-        // Rich live speech card guided by REAL Professor Koliti
+        // Clean Telegram-style floating speech card guided by REAL Professor Koliti
         cardContainer = new LinearLayout(activity);
         cardContainer.setOrientation(LinearLayout.VERTICAL);
-        cardContainer.setPadding(dp(15), dp(13), dp(15), dp(13));
+        cardContainer.setPadding(dp(16), dp(13), dp(16), dp(14));
         cardContainer.setBackground(ColgramUiKit.makeRoundedBg(
                 palette.cardElevated,
-                18f,
-                ColgramUiKit.withAlpha(palette.accentPrimary, palette.dark ? 0x77 : 0x55),
-                1.2f
+                16f,
+                palette.borderSubtle,
+                0.85f
         ));
         if (Build.VERSION.SDK_INT >= 21) {
-            cardContainer.setElevation(dp(12));
+            cardContainer.setElevation(dp(10));
         }
 
         LinearLayout topRow = new LinearLayout(activity);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
-        cardContainer.addView(topRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 7));
+        cardContainer.addView(topRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 6));
 
-        stepPillView = ColgramUiKit.makePillChip(
-                activity,
-                "Шаг 1 из " + steps.size(),
-                ColgramUiKit.withAlpha(palette.accentPrimary, palette.dark ? 0x30 : 0x1A),
-                palette.accentPrimary,
-                ColgramUiKit.withAlpha(palette.accentPrimary, 0x55)
-        );
-        topRow.addView(stepPillView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 7, 0));
-
-        progressDotsRow = new LinearLayout(activity);
-        progressDotsRow.setOrientation(LinearLayout.HORIZONTAL);
-        progressDotsRow.setGravity(Gravity.CENTER_VERTICAL);
-        int dotCount = Math.min(8, Math.max(1, steps.size()));
-        progressDots = new View[dotCount];
-        for (int i = 0; i < dotCount; i++) {
-            View dot = new View(activity);
-            progressDots[i] = dot;
-            progressDotsRow.addView(dot, LayoutHelper.createLinear(6, 6, i == 0 ? 0 : 4, 0, 0, 0));
-        }
-        topRow.addView(progressDotsRow, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 8, 0));
-
-        speakerLabelView = new TextView(activity);
-        speakerLabelView.setText("Колити показывает");
-        speakerLabelView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.2f);
-        speakerLabelView.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
-        speakerLabelView.setTextColor(palette.textSecondary);
-        speakerLabelView.setSingleLine(true);
-        speakerLabelView.setEllipsize(TextUtils.TruncateAt.END);
-        topRow.addView(speakerLabelView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 4, 0));
+        stepPillView = new TextView(activity);
+        stepPillView.setText("Шаг 1 из " + steps.size());
+        stepPillView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        stepPillView.setTypeface(AndroidUtilities.bold());
+        stepPillView.setTextColor(palette.accentPrimary);
+        stepPillView.setSingleLine(true);
+        topRow.addView(stepPillView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
 
         ImageView closeBtn = new ImageView(activity);
         closeBtn.setImageResource(R.drawable.msg_close);
@@ -436,18 +412,6 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         closeBtn.setOnClickListener(v -> dismiss());
         topRow.addView(closeBtn, LayoutHelper.createLinear(28, 28, Gravity.CENTER_VERTICAL));
 
-        hintChipView = new TextView(activity);
-        hintChipView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
-        hintChipView.setTypeface(AndroidUtilities.bold());
-        hintChipView.setTextColor(palette.accentPrimary);
-        hintChipView.setSingleLine(true);
-        hintChipView.setEllipsize(TextUtils.TruncateAt.END);
-        hintChipView.setPadding(dp(9), dp(4), dp(9), dp(4));
-        hintChipView.setBackground(ColgramUiKit.makeRoundedBg(
-                ColgramUiKit.withAlpha(palette.accentPrimary, palette.dark ? 0x24 : 0x14),
-                999f, 0, 0f));
-        cardContainer.addView(hintChipView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 6));
-
         titleView = new TextView(activity);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f);
         titleView.setTypeface(AndroidUtilities.bold());
@@ -460,17 +424,12 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         descView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
         descView.setTextColor(palette.textSecondary);
         descView.setLineSpacing(dp(2.2f), 1.0f);
-        cardContainer.addView(descView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 8));
+        cardContainer.addView(descView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
         tipView = new TextView(activity);
         tipView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
-        tipView.setTypeface(AndroidUtilities.getTypeface("fonts/rmedium.ttf"));
-        tipView.setTextColor(palette.accentPrimary);
+        tipView.setTextColor(palette.textSecondary);
         tipView.setLineSpacing(dp(1.5f), 1.0f);
-        tipView.setPadding(dp(10), dp(6), dp(10), dp(6));
-        tipView.setBackground(ColgramUiKit.makeRoundedBg(
-                ColgramUiKit.withAlpha(palette.accentPrimary, palette.dark ? 0x1E : 0x12),
-                10f, 0, 0f));
         tipView.setVisibility(GONE);
         cardContainer.addView(tipView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
 
@@ -707,59 +666,30 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
 
         stepPillView.setText("Шаг " + (currentStepIndex + 1) + " из " + steps.size());
         stepPillView.setTextColor(readableAccent);
-        stepPillView.setBackground(ColgramUiKit.makeRoundedBg(
-                ColgramUiKit.withAlpha(accent, palette.dark ? 0x30 : 0x1A),
-                999f,
-                ColgramUiKit.withAlpha(accent, 0x55),
-                0.8f));
-
-        // Update compact progress dots
-        int dotCount = progressDots.length;
-        int activeDot = steps.size() <= dotCount
-                ? currentStepIndex
-                : Math.min(dotCount - 1, (currentStepIndex * dotCount) / Math.max(1, steps.size()));
-        for (int i = 0; i < dotCount; i++) {
-            boolean isActive = i == activeDot;
-            boolean isPassed = i < activeDot;
-            LinearLayout.LayoutParams dlp = (LinearLayout.LayoutParams) progressDots[i].getLayoutParams();
-            dlp.width = dp(isActive ? 14 : 6);
-            dlp.height = dp(6);
-            progressDots[i].setLayoutParams(dlp);
-            progressDots[i].setBackground(ColgramUiKit.makeRoundedBg(
-                    isActive ? accent : (isPassed ? ColgramUiKit.withAlpha(accent, 0x77) : palette.borderSubtle),
-                    999f, 0, 0f));
-        }
-
-        hintChipView.setText(step.hintBadge);
-        hintChipView.setTextColor(readableAccent);
-        hintChipView.setBackground(ColgramUiKit.makeRoundedBg(
-                ColgramUiKit.withAlpha(accent, palette.dark ? 0x26 : 0x14),
-                999f, 0, 0f));
-        hintChipView.setVisibility(TextUtils.isEmpty(step.hintBadge) ? GONE : VISIBLE);
 
         titleView.setText(step.title);
-        String bodyText = !TextUtils.isEmpty(step.kolitiSpeech) ? step.kolitiSpeech : step.description;
+        String bodyText = !TextUtils.isEmpty(step.description) ? step.description : step.kolitiSpeech;
         descView.setText(bodyText);
 
         if (!TextUtils.isEmpty(step.tip)) {
             String cleanTip = step.tip.startsWith("Совет:") ? step.tip.substring("Совет:".length()).trim() : step.tip;
-            tipView.setText("Совет: " + cleanTip);
-            tipView.setTextColor(readableAccent);
-            tipView.setBackground(ColgramUiKit.makeRoundedBg(
-                    ColgramUiKit.withAlpha(accent, palette.dark ? 0x1E : 0x12),
-                    10f, 0, 0f));
-            tipView.setVisibility(VISIBLE);
+            if (!TextUtils.isEmpty(cleanTip)) {
+                tipView.setText(cleanTip);
+                tipView.setVisibility(VISIBLE);
+            } else {
+                tipView.setVisibility(GONE);
+            }
         } else {
             tipView.setVisibility(GONE);
         }
 
         cardContainer.setBackground(ColgramUiKit.makeRoundedBg(
                 palette.cardElevated,
-                18f,
-                ColgramUiKit.withAlpha(accent, palette.dark ? 0x77 : 0x55),
-                1.2f
+                16f,
+                palette.borderSubtle,
+                0.85f
         ));
-        arrowStrokePaint.setColor(ColgramUiKit.withAlpha(accent, palette.dark ? 0x77 : 0x55));
+        arrowStrokePaint.setColor(palette.borderSubtle);
 
         prevBtn.setVisibility(currentStepIndex > 0 ? VISIBLE : GONE);
         skipBtn.setVisibility(currentStepIndex == 0 && !isLast ? VISIBLE : GONE);
@@ -1386,9 +1316,9 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         canvas.drawPath(scrimPath, scrimPaint);
 
         if (liveTarget) {
-            // Outer pulsing attention halo
-            float expand = dp(3) + (pulsePhase * dp(8)) + (attentionBump * dp(4));
-            int haloAlpha = Math.round((1f - pulsePhase) * 145f + attentionBump * 80f);
+            // Subtle attention halo around target cutout
+            float expand = dp(2.5f) + (pulsePhase * dp(6)) + (attentionBump * dp(3.5f));
+            int haloAlpha = Math.round((1f - pulsePhase) * 95f + attentionBump * 65f);
             haloPaint.setColor(ColgramUiKit.withAlpha(activeAccent, Math.min(255, Math.max(0, haloAlpha))));
             haloRect.set(
                     currentCutoutRect.left - expand,
@@ -1398,7 +1328,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             );
             canvas.drawRoundRect(haloRect, radius + expand * 0.45f, radius + expand * 0.45f, haloPaint);
 
-            // Crisp glowing cutout border
+            // Crisp cutout border
             borderPaint.setColor(activeAccent);
             canvas.drawRoundRect(currentCutoutRect, radius, radius, borderPaint);
         }
@@ -1406,11 +1336,16 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         // Speech tail bridging floating speech card cleanly to REAL Professor Koliti
         drawPointerArrow(canvas);
 
-        // Render REAL Professor Koliti + mortarboard cap + swinging tassel + animated pointer stick LIVE on screen!
+        // Render REAL Professor Koliti + mortarboard cap + swinging tassel + tapered wooden pointer stopping at target edge
         if (kolitiCx > 0f && kolitiCy > 0f) {
-            float kolitiR = dp(KOLITI_RADIUS_DP) * (1f + attentionBump * 0.10f);
-            float targetX = liveTarget ? currentCutoutRect.centerX() : (w * 0.5f);
-            float targetY = liveTarget ? currentCutoutRect.centerY() : (cardContainer.getTop() + dp(12));
+            float kolitiR = dp(KOLITI_RADIUS_DP) * (1f + attentionBump * 0.08f);
+            float targetX = w * 0.5f;
+            float targetY = cardContainer.getTop() + dp(12);
+            if (liveTarget) {
+                resolveCutoutEdgeTarget(kolitiCx, kolitiCy, currentCutoutRect, dp(2.5f), pointerTargetScratch);
+                targetX = pointerTargetScratch[0];
+                targetY = pointerTargetScratch[1];
+            }
             ColgramGuideStageView.drawRealProfessorKoliti(
                     canvas,
                     getContext(),
@@ -1434,6 +1369,47 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         }
     }
 
+    private static void resolveCutoutEdgeTarget(float originX, float originY, RectF rect, float outPad, float[] outXY) {
+        float cx = rect.centerX();
+        float cy = rect.centerY();
+        float eL = rect.left - outPad;
+        float eT = rect.top - outPad;
+        float eR = rect.right + outPad;
+        float eB = rect.bottom + outPad;
+        if (originX >= eL && originX <= eR && originY >= eT && originY <= eB) {
+            outXY[0] = cx;
+            outXY[1] = cy;
+            return;
+        }
+        float dx = cx - originX;
+        float dy = cy - originY;
+        float tMin = 0f;
+        float tMax = 1f;
+        if (Math.abs(dx) > 1e-4f) {
+            float tx1 = (eL - originX) / dx;
+            float tx2 = (eR - originX) / dx;
+            tMin = Math.max(tMin, Math.min(tx1, tx2));
+            tMax = Math.min(tMax, Math.max(tx1, tx2));
+        } else if (originX < eL || originX > eR) {
+            tMin = 1f;
+        }
+        if (Math.abs(dy) > 1e-4f) {
+            float ty1 = (eT - originY) / dy;
+            float ty2 = (eB - originY) / dy;
+            tMin = Math.max(tMin, Math.min(ty1, ty2));
+            tMax = Math.min(tMax, Math.max(ty1, ty2));
+        } else if (originY < eT || originY > eB) {
+            tMin = 1f;
+        }
+        if (tMin > 0f && tMin <= tMax && tMin < 1f) {
+            outXY[0] = originX + dx * tMin;
+            outXY[1] = originY + dy * tMin;
+        } else {
+            outXY[0] = Math.max(eL, Math.min(eR, originX));
+            outXY[1] = Math.max(eT, Math.min(eB, originY));
+        }
+    }
+
     private void drawPointerArrow(Canvas canvas) {
         if (cardContainer.getWidth() <= 0 || cardContainer.getHeight() <= 0) return;
         float minAx = cardContainer.getLeft() + dp(26);
@@ -1441,26 +1417,35 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         if (maxAx <= minAx) return;
         float anchorX = kolitiCx > 0f ? kolitiCx : (hasTarget ? currentCutoutRect.centerX() : (cardContainer.getLeft() + cardContainer.getWidth() * 0.5f));
         float ax = Math.max(minAx, Math.min(maxAx, anchorX));
-        float halfBase = dp(10);
-        float arrowH = dp(11);
+        float halfBase = dp(9);
+        float arrowH = dp(10);
 
         arrowPath.rewind();
+        arrowStrokePath.rewind();
         if (!kolitiAboveCard) {
             float baseY = cardContainer.getBottom() - dp(1);
             arrowPath.moveTo(ax - halfBase, baseY);
             arrowPath.lineTo(ax + halfBase, baseY);
             arrowPath.lineTo(ax, baseY + arrowH);
             arrowPath.close();
+
+            arrowStrokePath.moveTo(ax - halfBase, baseY + dp(0.6f));
+            arrowStrokePath.lineTo(ax, baseY + arrowH);
+            arrowStrokePath.lineTo(ax + halfBase, baseY + dp(0.6f));
         } else {
             float baseY = cardContainer.getTop() + dp(1);
             arrowPath.moveTo(ax - halfBase, baseY);
             arrowPath.lineTo(ax + halfBase, baseY);
             arrowPath.lineTo(ax, baseY - arrowH);
             arrowPath.close();
+
+            arrowStrokePath.moveTo(ax - halfBase, baseY - dp(0.6f));
+            arrowStrokePath.lineTo(ax, baseY - arrowH);
+            arrowStrokePath.lineTo(ax + halfBase, baseY - dp(0.6f));
         }
         arrowPaint.setColor(palette.cardElevated);
         canvas.drawPath(arrowPath, arrowPaint);
-        canvas.drawPath(arrowPath, arrowStrokePaint);
+        canvas.drawPath(arrowStrokePath, arrowStrokePaint);
     }
 
     private static int dp(float value) {

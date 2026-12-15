@@ -811,8 +811,7 @@ public class ColgramForegroundService extends Service {
         boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
         if (ColgramUiBridge.isAppInForeground()
                 || (!ColgramConfig.isAlwaysBackgroundEnabled() && !broadcastActive)
-                || (!broadcastActive && (ColgramPowerGuard.shouldThrottle(this)
-                        || ColgramPowerGuard.isWarmOrHotThermal(this)))) {
+                || (!broadcastActive && ColgramPowerGuard.shouldThrottle(this))) {
             return;
         }
         long now = android.os.SystemClock.elapsedRealtime();
@@ -1112,7 +1111,6 @@ public class ColgramForegroundService extends Service {
         boolean hasBots = hasConfiguredBotTokens(app);
         boolean urgentBg = hasBots || broadcastActive;
         if (!urgentBg && (ColgramPowerGuard.shouldThrottle(app)
-                || ColgramPowerGuard.isWarmOrHotThermal(app)
                 || ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA)) {
             cancelDozeKeepalive(app);
             return;
@@ -1183,7 +1181,6 @@ public class ColgramForegroundService extends Service {
         final long screenOffDur = (!screenOn && screenOffSinceMs > 0L && nowElapsed >= screenOffSinceMs)
                 ? (nowElapsed - screenOffSinceMs) : 0L;
         final boolean powerThrottled = ColgramPowerGuard.shouldThrottle(app)
-                || ColgramPowerGuard.isWarmOrHotThermal(app)
                 || ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA;
         scheduleDozeKeepalive(app);
         if (shouldSkipDozeWakeForPower(hasBots, broadcastActive, powerThrottled, screenOn, screenOffDur)) {

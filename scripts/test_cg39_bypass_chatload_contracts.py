@@ -136,9 +136,10 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             self.assertNotIn("colgramConnState", defer_window)
             self.assertIn("colgramDeferEmptyView = true;", defer_window)
 
-            # 9s timer block invariants (CG40): max 2 retries / 25s shimmer cap, overlay & recent-RX
-            # guarded reapWedgedUpdatingMainDcSessions(6_000L) + checkConnection() on Utilities.globalQueue
-            # BEFORE colgramScheduleEmptyChatHistoryReload(true, true).
+            # 9s timer block invariants (CG40+CG45): max 2 retries / 25s shimmer cap, overlay & recent-RX
+            # guarded probeLocalBridgeLivenessOnWakeAsync(1_500L) + checkConnection() on Utilities.globalQueue
+            # BEFORE colgramScheduleEmptyChatHistoryReload(true, true), without global Main-DC socket reaping.
+            self.assertIn("// colgram-cg45-ninesec-no-global-reap", ca_text)
             t9_idx = ca_text.index("// colgram-cg40-no-premature-empty-9s-v4")
             t9_window = ca_text[t9_idx : t9_idx + 5200]
             self.assertIn("colgramEmptyLoadRetryCount < 2", t9_window)
@@ -148,11 +149,14 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             self.assertIn("ChatObject.isChannel(currentChat)", t9_window)
             self.assertIn("Utilities.globalQueue.postRunnable(", t9_window)
             self.assertIn("ColgramDpiBypass.isOverlayVpnActive()", t9_window)
+            self.assertIn("ColgramDpiBypass.hasRecentMainDcRxWithin(4_000L)", t9_window)
             self.assertIn("ColgramDpiBypass.hasRecentMainDcRxWithin(6_000L)", t9_window)
-            self.assertIn("ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(6_000L)", t9_window)
+            self.assertIn("ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L)", t9_window)
+            self.assertNotIn("reapWedgedUpdatingMainDcSessions(", t9_window)
+            self.assertNotIn("reapSilentWriteDeadSessions(", t9_window)
             self.assertIn("getConnectionsManager().checkConnection()", t9_window)
             self.assertLess(
-                t9_window.index("reapWedgedUpdatingMainDcSessions(6_000L)"),
+                t9_window.index("probeLocalBridgeLivenessOnWakeAsync(1_500L)"),
                 t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)"),
             )
             self.assertLess(
@@ -203,9 +207,12 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
                 )
 
             # Also verify fresh pre-CG24 anchor (after bypass_bg_patches, before cg24_sync_auth_patches)
-            pre_cg24_cm = cm_text.replace(
-                inst_fn,
-                (
+            safe_cb_fn = _extract_method(cm_text, "    private static boolean colgramIsSafeInstantCallbackRequest(")
+            exec_start = cm_text.index("    // colgram-cg44-instant-callback-executor")
+            safe_cb_end = cm_text.index(safe_cb_fn) + len(safe_cb_fn)
+            pre_cg24_cm = (
+                cm_text[:exec_start]
+                + (
                     "    private static boolean colgramIsInstantSendRequest(TLObject object) {\n"
                     "        return object instanceof TLRPC.TL_messages_sendMessage\n"
                     "                || object instanceof TLRPC.TL_messages_forwardMessages\n"
@@ -218,7 +225,8 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
                     "                || object instanceof TLRPC.TL_messages_toggleTodoCompleted\n"
                     "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer;\n"
                     "    }"
-                ),
+                )
+                + cm_text[safe_cb_end:]
             )
             (tmp_root / rel_cm).write_text(pre_cg24_cm, encoding="utf-8")
             self.assertTrue(cg36_chatload_patches._patch_connections_manager(str(tmp_root)))
@@ -231,6 +239,8 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             self.assertIn("// colgram-cg42-fifo-read-rpcs", repatched_fn)
             self.assertIn("// colgram-cg44-instant-media-chat-rpcs", repatched_fn)
             self.assertIn("|| object instanceof TLRPC.TL_channels_getFullChannel;\n    }", cm_repatched)
+            self.assertIn("// colgram-cg45-safe-instant-callback-helper", cm_repatched)
+            self.assertIn("colgramIsSafeInstantCallbackRequest(", cm_repatched)
 
             # Syntax check on all 3 patched temp copies
             check_script = SCRIPTS_DIR / "colgram-check.py"

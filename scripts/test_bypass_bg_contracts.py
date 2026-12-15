@@ -104,7 +104,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("persistWssTransportPreferred(", dpi)
         self.assertIn("speculativeWsByRawSocket", dpi)
         self.assertIn("public static boolean hasLiveEstablishedMainDcSession()", dpi)
-        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 35_000;", dpi)
+        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;", dpi)
         self.assertIn("wsSession.forcePatchDc = ((call == null || call.systemWide) && !wsEdgeHost && signedDc != 0);", dpi)
 
         close_all = extract_method(dpi, "public static int closeAllActiveSessions()")

@@ -121,8 +121,8 @@ public final class ColgramCg43WakeBypassTest {
     }
 
     private static void test1WakePingDeadCarrierFastRecycleAndHealthyZeroTeardown() throws Exception {
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_ACK_TIMEOUT_MS == 4_500L,
-                "H2_PING_ACK_TIMEOUT_MS must be tightened to 4_500L");
+        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_ACK_TIMEOUT_MS == 9_000L,
+                "H2_PING_ACK_TIMEOUT_MS must be >= 9_000L for LTE media burst tolerance");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_CARRIER_TCP_USER_TIMEOUT_MS == 18_000,
                 "H2_CARRIER_TCP_USER_TIMEOUT_MS must remain 18_000 for CG39/CG42 parity");
 
@@ -132,17 +132,17 @@ public final class ColgramCg43WakeBypassTest {
         try {
             ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(200L);
             ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(2_000L);
-            ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(9_000L);
+            ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(15_000L);
             check(clampedSeen.size() == 3
                             && clampedSeen.get(0) == 1_000L
                             && clampedSeen.get(1) == 2_000L
-                            && clampedSeen.get(2) == 4_500L,
-                    "probeLocalBridgeLivenessOnWakeAsync must clamp to [1_000..4_500], got " + clampedSeen);
+                            && clampedSeen.get(2) == 9_000L,
+                    "probeLocalBridgeLivenessOnWakeAsync must clamp to [1_000..9_000], got " + clampedSeen);
         } finally {
             ColgramWarpMasqueTunnel.setWakeProbeHookForTest(null);
         }
 
-        // 2. Dead carrier armed with 2_000ms wake ping -> enqueues H2 PING and force-closes at 2_001ms (<2.2s)!
+        // 2. Dead carrier armed with 2_000ms wake ping -> enqueues H2 PING and force-closes past 2_000ms once RX stops (>=8s quiet)
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge bridge =
                 new ColgramWarpMasqueTunnel.LocalMasqueH2Bridge(null);
         try {
@@ -164,10 +164,12 @@ public final class ColgramCg43WakeBypassTest {
             byte[] pingWire = deadCarrier.pollNextCoalescedWireFrameForTest();
             check(pingWire != null && pingWire.length == 17 && (pingWire[3] & 0xff) == 0x6 && (pingWire[4] & 0xff) == 0x0,
                     "Wake probe must emit RFC 7540 H2 PING frame (type=0x6, flags=0x0)");
+            // Age RX past H2_PING_RECENT_RX_GRACE_MS (8_000ms) so this models a genuinely silent/dead carrier
+            deadCarrier.setLastRxFrameAtMsForTest(t0 - 6_500L);
             check(!deadCarrier.checkWatchdogAt(t0 + 2_000L) && deadCarrier.isOpen(),
                     "Carrier stays open at exact 2_000ms boundary");
             check(deadCarrier.checkWatchdogAt(t0 + 2_001L) && !deadCarrier.isOpen(),
-                    "Dead carrier MUST force-close right past 2_000ms fast wake deadline!");
+                    "Dead stalled-RX carrier MUST force-close right past 2_000ms fast wake deadline!");
             check(bridge.interactiveCarrierForTest() == null,
                     "Force-closed dead carrier must detach from bridge immediately");
 
@@ -234,14 +236,18 @@ public final class ColgramCg43WakeBypassTest {
     private static void test3ZeroRxAndTightenedSilentWriteReapAndFailThreshold() throws Exception {
         ColgramDpiBypass.closeAllActiveSessions();
         ColgramDpiBypass.primeOverlayVpnHint(false);
-        check(ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_MS == 2_200L,
-                "SILENT_WRITE_MAIN_DC_DIRECT_MS must be 2_200L");
-        check(ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_MS == 2_800L,
-                "SILENT_WRITE_MAIN_DC_L3_MS must be 2_800L");
-        check(ColgramDpiBypass.SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS == 4_500L,
-                "SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS must be 4_500L");
-        check(ColgramDpiBypass.SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS == 5_500L,
-                "SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS must be 5_500L");
+        check(ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_MS == 9_000L,
+                "SILENT_WRITE_MAIN_DC_DIRECT_MS un-stalled ceiling must be 9_000L");
+        check(ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_MS == 10_500L,
+                "SILENT_WRITE_MAIN_DC_L3_MS un-stalled ceiling must be 10_500L");
+        check(ColgramDpiBypass.SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS == 7_500L,
+                "SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS un-stalled ceiling must be 7_500L");
+        check(ColgramDpiBypass.SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS == 9_000L,
+                "SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS un-stalled ceiling must be 9_000L");
+        check(ColgramDpiBypass.SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS == 2_500L,
+                "SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS kernel-stalled threshold must be 2_500L");
+        check(ColgramDpiBypass.SILENT_WRITE_STALLED_MAIN_DC_L3_MS == 3_500L,
+                "SILENT_WRITE_STALLED_MAIN_DC_L3_MS kernel-stalled threshold must be 3_500L");
         check(ColgramDpiBypass.LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD == 2,
                 "LOOPBACK_BRIDGE_FAIL_RECYCLE_THRESHOLD must be lowered to 2");
 
@@ -313,52 +319,56 @@ public final class ColgramCg43WakeBypassTest {
             sUpload.onUpstreamRx(t0 + 50L);
             sUpload.onClientTx(t0 + 100L, 16_384);
 
+            ColgramDpiBypass.setTcpStallProbeForTest(null);
             boolean[] reapedMain = new boolean[1];
-            // 1,199ms -> 0 reaped, no sub-threshold wake probe yet
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 1_199L, reapedMain) == 0,
-                    "Nothing reaped at 1,199ms");
-            check(wakeProbeCalls.get() == 0, "No L3 wake probe before 1,500ms");
-            // 2,199ms -> 0 reaped, L3 sessions trigger non-destructive 1_500L wake probe once pre-reap
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_199L, reapedMain) == 0,
-                    "Nothing reaped at 2,199ms");
+            // 2,499ms -> 0 reaped, no sub-threshold wake probe yet (L3 probe at 3_000L)
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_499L, reapedMain) == 0,
+                    "Nothing reaped at 2,499ms");
+            check(wakeProbeCalls.get() == 0, "No L3 wake probe before 3,000ms");
+            // 3,000ms -> 0 reaped (healthy RPC survives!), L3 sessions trigger non-destructive 1_500L wake probe once
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 3_000L, reapedMain) == 0,
+                    "Healthy un-stalled Main-DC MUST NOT reap at 3,000ms");
             int preReapProbes = wakeProbeCalls.get();
             check(preReapProbes == 2 && wakeProbeArg.get() == 1_500L,
-                    "L3 Main-DC silent writes >= 1_500ms must trigger non-destructive 1_500L wake probe pre-reap, got "
+                    "L3 Main-DC silent writes >= 3_000ms must trigger non-destructive 1_500L wake probe pre-reap, got "
                             + preReapProbes);
-            // 2,200ms -> established direct Main-DC reaped (NOT L3 yet, no extra direct wake probe)
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_200L, reapedMain) == 1
-                            && reapedMain[0] && upEstDirect.closed && !upEstL3.closed,
-                    "Established direct Main-DC must reap at 2_200ms");
+            // Keep upload pushing cleanly while stepping through un-stalled ceilings
+            sUpload.onClientTx(t0 + 100L + 6_000L, 8_192);
+            // 7,499ms -> unestablished 0-RX direct Main-DC still open; 7,500ms -> reaped!
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 7_499L, reapedMain) == 0,
+                    "0-RX direct Main-DC must stay open at 7,499ms");
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 7_500L, reapedMain) == 1
+                            && reapedMain[0] && upZeroDirect.closed && !upEstDirect.closed && !upZeroL3.closed,
+                    "0-RX direct Main-DC must reap at 7,500ms");
             check(wakeProbeCalls.get() == preReapProbes, "Direct Main-DC reap must NOT fire L3 wake probe");
 
-            // 2,799ms -> L3 still open; 2,800ms -> L3 Main-DC reaped + 1_500ms MASQUE wake probe!
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_799L, reapedMain) == 0,
-                    "Established L3 Main-DC must stay open at 2,799ms");
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 2_800L, reapedMain) == 1
-                            && reapedMain[0] && upEstL3.closed,
-                    "Established L3 Main-DC must reap at 2_800ms");
+            // 8,999ms -> established direct & 0-RX L3 still open; 9,000ms -> both reap + 1_500ms wake probe!
+            sUpload.onClientTx(t0 + 100L + 8_000L, 8_192);
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 8_999L, reapedMain) == 0,
+                    "Established direct and 0-RX L3 Main-DC must stay open at 8,999ms");
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 9_000L, reapedMain) == 2
+                            && reapedMain[0] && upEstDirect.closed && upZeroL3.closed && !upEstL3.closed,
+                    "Established direct and 0-RX L3 Main-DC must reap at 9,000ms");
             check(wakeProbeCalls.get() == preReapProbes + 1 && wakeProbeArg.get() == 1_500L,
                     "L3 Main-DC reap MUST call probeLocalBridgeLivenessOnWakeAsync(1_500L)");
 
-            // 4,499ms -> unestablished 0-RX direct Main-DC still open; 4,500ms -> reaped!
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 4_499L, reapedMain) == 0,
-                    "0-RX direct Main-DC must stay open at 4,499ms");
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 4_500L, reapedMain) == 1
-                            && reapedMain[0] && upZeroDirect.closed && !upZeroL3.closed,
-                    "0-RX direct Main-DC must reap at 4_500ms");
-
-            // 5,499ms -> unestablished 0-RX L3 Main-DC still open; 5,500ms -> reaped + 1_500ms wake probe!
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 5_499L, reapedMain) == 0,
-                    "0-RX L3 Main-DC must stay open at 5,499ms");
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 5_500L, reapedMain) == 1
-                            && reapedMain[0] && upZeroL3.closed,
-                    "0-RX L3 Main-DC must reap at 5_500ms");
+            // 10,499ms -> established L3 still open; 10,500ms -> reaped + 1_500ms wake probe!
+            sUpload.onClientTx(t0 + 100L + 9_500L, 8_192);
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 10_499L, reapedMain) == 0,
+                    "Established L3 Main-DC must stay open at 10,499ms");
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 10_500L, reapedMain) == 1
+                            && reapedMain[0] && upEstL3.closed,
+                    "Established L3 Main-DC must reap at 10,500ms");
             check(wakeProbeCalls.get() == preReapProbes + 2 && wakeProbeArg.get() == 1_500L,
-                    "0-RX L3 Main-DC reap MUST also trigger 1_500ms wake probe");
+                    "Established L3 Main-DC reap MUST also trigger 1_500ms wake probe");
 
-            // Keep upload pushing at 5,900ms -> at 7,000ms upload, 0-RX media, and 0-TX idle all stay open!
-            sUpload.onClientTx(t0 + 100L + 5_900L, 8_192);
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 7_000L, reapedMain) == 0,
+
+
+
+
+            // Keep upload pushing at 10,900ms -> at 12,000ms upload, 0-RX media, and 0-TX idle all stay open!
+            sUpload.onClientTx(t0 + 100L + 10_900L, 8_192);
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 12_000L, reapedMain) == 0,
                     "Active >=8KB media upload, 0-RX media, and 0-TX idle sockets MUST NEVER be reaped");
             check(!upZeroMedia.closed && !upZeroTx.closed && !upUpload.closed,
                     "Protected sessions must stay 100% open");

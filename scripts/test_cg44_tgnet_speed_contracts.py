@@ -159,11 +159,15 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             # 1. ConnectionsManager.java: instant send/chat-open RPCs, dedicated callback executor, smart setAppPaused
             cm = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
             self.assertIn("// colgram-cg44-instant-callback-executor", cm)
+            self.assertIn("// colgram-cg45-safe-instant-callback-helper", cm)
             self.assertIn("colgramInstantCallbackExecutor =", cm)
             inst_fn = _extract_method(cm, "private static boolean colgramIsInstantSendRequest(TLObject object)")
             self.assertIn("// colgram-cg42-fifo-read-rpcs", inst_fn)
             self.assertIn("// colgram-cg43-instant-send-media", inst_fn)
             self.assertIn("// colgram-cg44-instant-media-chat-rpcs", inst_fn)
+            safe_cb_fn = _extract_method(cm, "private static boolean colgramIsSafeInstantCallbackRequest(TLObject object)")
+            self.assertIn("TLRPC.TL_messages_sendMessage", safe_cb_fn)
+            self.assertNotIn("TLRPC.TL_messages_getHistory", safe_cb_fn)
             for required_rpc in (
                 "TLRPC.TL_messages_sendMessage",
                 "TLRPC.TL_messages_sendMedia",
@@ -208,7 +212,9 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             # 2. MessagesController.java: parallel cold open, synced query maps, non-blocking read max, TrafficSaver prefetch gate
             mc = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
             self.assertIn("// colgram-cg44-parallel-peer-dialogs", mc)
+            self.assertIn("// colgram-cg45-parallel-peer-dialogs-v2", mc)
             self.assertIn("colgramPeerDialogRef", mc)
+            self.assertIn("// colgram-cg44-sync-query-time-write", mc)
             self.assertIn("synchronized (lastServerQueryTime)", mc)
             self.assertIn("// colgram-cg44-async-read-max", mc)
             self.assertIn("dialogs_dict.get(dialogId)", mc)
@@ -303,6 +309,8 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             self.assertIn("int size = 512 * 1024;", sock_cpp)
             self.assertIn("// colgram-cg44-eof-close", sock_cpp)
             self.assertIn("// colgram-cg44-drain-send-loop", sock_cpp)
+            self.assertIn("// colgram-cg45-tls-partial-write-safe", sock_cpp)
+            self.assertIn("ColgramPendingTlsRecord", sock_cpp)
             self.assertIn("errno == EAGAIN || errno == EWOULDBLOCK", sock_cpp)
 
             # 8. Real javac --syntax gate on all patched Java files inside isolated temp dir
@@ -456,6 +464,25 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             )
             _w(
                 "TMessagesProj/jni/tgnet/ConnectionSocket.cpp",
+                '#include "TLSHello.h"\n'
+                "#include <random>\n"
+                "ConnectionSocket::~ConnectionSocket() {\n"
+                "    if (tlsBuffer != nullptr) {\n"
+                "        tlsBuffer->reuse();\n"
+                "        tlsBuffer = nullptr;\n"
+                "    }\n"
+                "}\n\n"
+                "void ConnectionSocket::openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType) {\n"
+                "    openConnectionInternal(ipv6);\n"
+                "}\n"
+                "void ConnectionSocket::closeSocket(int32_t reason, int32_t errorCode) {\n"
+                "    tlsState = 0;\n"
+                "    onConnectedSent = false;\n"
+                "}\n"
+                "void ConnectionSocket::adjustWriteOp() {\n"
+                "    if (proxyAuthState == 0 && (outgoingByteStream->hasData() || !onConnectedSent) || proxyAuthState == 1 || proxyAuthState == 3 || proxyAuthState == 5 || proxyAuthState == 10) {\n"
+                "    }\n"
+                "}\n"
                 "void ConnectionSocket::openConnectionInternal(bool ipv6) {\n"
                 "#ifdef DEBUG_VERSION\n"
                 "    int size = 4 * 1024 * 1024;\n"
@@ -638,7 +665,7 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
                     return [
                         m for m in ap.PATCH_MISSES
                         if any(k in m for k in ("DialogsActivity", "SendMessagesHelper", "MessagesStorage", "Connection.cpp", "ConnectionSocket.cpp", "ConnectionsManager.java"))
-                        and ("setAppPaused" in m or "CG44" in m or m == "DialogsActivity.java perf #1" or "colgramIsInstantSendRequest" in m)
+                        and ("setAppPaused" in m or "CG44" in m or "CG45" in m or m == "DialogsActivity.java perf #1" or "colgramIsInstantSendRequest" in m)
                     ]
 
                 misses_1 = _run_flavor()

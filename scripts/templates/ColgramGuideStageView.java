@@ -414,23 +414,14 @@ public final class ColgramGuideStageView extends View {
         canvas.translate((w - STAGE_W * scale) * 0.5f, (h - STAGE_H * scale) * 0.5f);
         canvas.scale(scale, scale);
 
-        // Soft backdrop card with subtle ambient orbs
+        // Subtle calm backdrop card (clean Telegram surface, no noisy dot grid or neon orbs)
         rect.set(0f, 0f, STAGE_W, STAGE_H);
         canvas.drawRoundRect(rect, 16f, 16f, stageBgPaint);
 
         int accent = sceneAccent(pal, sceneId);
-        fillPaint.setColor(withAlpha(accent, pal.dark ? 0x1A : 0x10));
-        canvas.drawCircle(56f, 36f, 54f, fillPaint);
-        fillPaint.setColor(withAlpha(pal.semanticCyan, pal.dark ? 0x14 : 0x0C));
-        canvas.drawCircle(STAGE_W - 44f, STAGE_H - 28f, 60f, fillPaint);
-
-        // Subtle grid dots on backdrop
-        fillPaint.setColor(withAlpha(pal.textSecondary, pal.dark ? 0x1C : 0x14));
-        for (int gx = 18; gx < 310; gx += 28) {
-            for (int gy = 18; gy < 190; gy += 28) {
-                canvas.drawCircle(gx, gy, 1.1f, fillPaint);
-            }
-        }
+        strokePaint.setColor(pal.borderSubtle);
+        strokePaint.setStrokeWidth(0.9f);
+        canvas.drawRoundRect(rect, 16f, 16f, strokePaint);
 
         float t = clamp01(phase);
         boolean animateSpeech = (cycleAnimator != null) && !paused;
@@ -1238,7 +1229,7 @@ public final class ColgramGuideStageView extends View {
         textPaint.setColor(pal.textSecondary);
         textPaint.setTextSize(8f);
         textPaint.setTextAlign(Paint.Align.LEFT);
-        c.drawText("В 19:00 у входа!", 48f, 169f, textPaint);
+        c.drawText("В 19:00 у входа.", 48f, 169f, textPaint);
 
         if (t < 0.62f) {
             float fx = lerp(196f, 134f, swipeOut);
@@ -1919,7 +1910,7 @@ public final class ColgramGuideStageView extends View {
         c.drawText("Выделено: цвет акцента темы", 78f, 74f, boldPaint);
         textPaint.setColor(pal.textSecondary);
         textPaint.setTextSize(7.2f);
-        c.drawText("Никакого лишнего зелёного кружка!", 78f, 87f, textPaint);
+        c.drawText("Цвет совпадает с темой", 78f, 87f, textPaint);
 
         for (int i = 0; i < 4; i++) {
             float sx = 86f + i * 48f;
@@ -1940,7 +1931,7 @@ public final class ColgramGuideStageView extends View {
 
     private void drawBatteryOptimize(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
         float on = smoothstep(0.20f, 0.42f, t);
-        drawPhoneFrame(c, pal, "Батарея и охлаждение", accent, "0% ЛАГОВ");
+        drawPhoneFrame(c, pal, "Батарея и охлаждение", accent, "ЭКОНОМИЯ");
 
         drawToggleRow(c, pal, 50f, "Чистый режим (без эффектов)", "Убирает лишние анимации и нагрев", on, accent);
         drawToggleRow(c, pal, 86f, "Авто-сон фоновых служб", "0% разряда при выключенном экране", smoothstep(0.46f, 0.66f, t), pal.semanticCyan);
@@ -2101,7 +2092,7 @@ public final class ColgramGuideStageView extends View {
 
     private void drawPremiumAdBlockSpeed(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {
         float speed = smoothstep(0.15f, 0.85f, t);
-        drawPhoneFrame(c, pal, "Скорость и Анти-реклама", accent, "TURBO");
+        drawPhoneFrame(c, pal, "Скорость и Анти-реклама", accent, "4 ПОТОКА");
         drawToggleRow(c, pal, 48f, "Ускорение загрузок", "Параллельные потоки для фото и видео", smoothstep(0.15f, 0.35f, t), pal.semanticEmerald);
         drawToggleRow(c, pal, 82f, "Скрыть баннеры Premium", "Никаких навязчивых предложений покупки", smoothstep(0.35f, 0.55f, t), accent);
 
@@ -2437,25 +2428,25 @@ public final class ColgramGuideStageView extends View {
     }
 
     private static String defaultSpeechForScene(int id) {
-        if (id >= 100 && id < 200) return "Колити: настройте папки, шаблон и ставьте паузу в 1 тап!";
-        if (id >= 200 && id < 300) return "Колити: обход DPI работает сразу, а VPN — для всех приложений.";
-        if (id >= 300 && id < 400) return "Колити: локальный чат выглядит 1:1 как настоящий Telegram.";
-        if (id >= 400 && id < 500) return "Колити: включайте невидимку и сохраняйте удалённые посты.";
-        if (id >= 500 && id < 600) return "Колити: соберите локальный профиль с подарками и значками.";
-        if (id >= 600 && id < 700) return "Колити: подключайте встроенные модули или свой .py плагин.";
-        if (id >= 700 && id < 800) return "Колити: листайте ленту «Для Вас» и «Добавлены» с переводом.";
-        if (id >= 800 && id < 900) return "Колити: уберите спам-пинги, рекламу и лишние реакции.";
-        if (id >= 900 && id < 1000) return "Колити: берегите батарею, трафик и делайте бэкап в 1 клик.";
-        if (id >= 1000 && id < 1100) return "Колити: локальный Telegram Premium уже открыт для вас!";
-        if (id >= 1100 && id < 1200) return "Колити: качайте свежие релизы в 4 потока с проверкой SHA-256.";
-        return "Колити: настройте цвета, нижнюю панель и плавные эффекты под себя!";
+        if (id >= 100 && id < 200) return "Настройте папки, шаблон и паузу в один клик.";
+        if (id >= 200 && id < 300) return "Обход DPI работает сразу, а VPN — для всех приложений.";
+        if (id >= 300 && id < 400) return "Локальный чат выглядит один в один как Telegram.";
+        if (id >= 400 && id < 500) return "Включите невидимку и сохраняйте удалённые сообщения.";
+        if (id >= 500 && id < 600) return "Соберите локальный профиль с подарками и значками.";
+        if (id >= 600 && id < 700) return "Подключайте встроенные модули или свой .py плагин.";
+        if (id >= 700 && id < 800) return "Лента «Для Вас» и «Добавлены» с переводом постов.";
+        if (id >= 800 && id < 900) return "Скройте спам-упоминания, рекламу и лишние реакции.";
+        if (id >= 900 && id < 1000) return "Контроль кэша, расхода батареи и резервная копия.";
+        if (id >= 1000 && id < 1100) return "Локальные возможности Premium в одном разделе.";
+        if (id >= 1100 && id < 1200) return "Загрузка сборок в 4 потока с проверкой SHA-256.";
+        return "Настройте цвета, нижнюю панель и плавность меню.";
     }
 
     /**
      * Shared REAL Professor Koliti renderer used by BOTH ColgramGuideStageView AND ColgramSpotlightOverlay.
-     * Draws the authentic R.drawable.koliti_avatar bitmap (circular clipped, warm golden-cola halo,
+     * Draws the authentic R.drawable.koliti_avatar bitmap (circular clipped, subtle halo,
      * cherry/gold rim) with an animated mortarboard graduation cap, swinging golden tassel, and
-     * wooden-gold teacher pointer stick pointing right at (targetX, targetY).
+     * a realistic tapered mahogany-handle / brass-ferrule / honey-beech teacher pointer stick.
      *
      * Strictly zero allocations per frame (all Paint/RectF/Path arguments are pre-allocated by caller).
      */
@@ -2481,25 +2472,25 @@ public final class ColgramGuideStageView extends View {
     ) {
         if (c == null || radius <= 1f) return;
         float r = radius;
-        float bob = (float) Math.sin(phase * Math.PI * 4.0) * (r * 0.085f);
+        float bob = (float) Math.sin(phase * Math.PI * 4.0) * (r * 0.065f);
         float drawCy = cy + bob;
-        float talkPulse = talking ? (1f + 0.03f * Math.abs((float) Math.sin(phase * Math.PI * 10.0))) : 1f;
+        float talkPulse = talking ? (1f + 0.024f * Math.abs((float) Math.sin(phase * Math.PI * 10.0))) : 1f;
         float headR = r * talkPulse;
-        float rockDeg = (float) Math.sin(phase * Math.PI * 2.0) * 3.0f;
+        float rockDeg = (float) Math.sin(phase * Math.PI * 2.0) * 2.4f;
         boolean dark = pal == null || pal.dark;
 
-        // 1. Warm golden-cola + accent breathing halo behind REAL Koliti
+        // 1. Subtle calm halo behind REAL Koliti (no neon glow)
         float breath = 0.5f + 0.5f * (float) Math.sin(phase * Math.PI * 4.0);
         fillPaint.setStyle(Paint.Style.FILL);
-        fillPaint.setColor(withAlpha(0xFFFFA000, dark ? 0x36 : 0x24));
-        c.drawCircle(cx, drawCy, headR * (1.22f + 0.06f * breath), fillPaint);
+        fillPaint.setColor(withAlpha(0xFFFFA000, dark ? 0x1E : 0x14));
+        c.drawCircle(cx, drawCy, headR * (1.16f + 0.03f * breath), fillPaint);
 
         strokePaint.setStyle(Paint.Style.STROKE);
         strokePaint.setStrokeCap(Paint.Cap.ROUND);
         strokePaint.setStrokeJoin(Paint.Join.ROUND);
-        strokePaint.setColor(withAlpha(accent, dark ? 0xAA : 0x82));
-        strokePaint.setStrokeWidth(Math.max(1.2f, r * 0.075f));
-        c.drawCircle(cx, drawCy, headR * (1.13f + 0.04f * breath), strokePaint);
+        strokePaint.setColor(withAlpha(accent, dark ? 0x5C : 0x42));
+        strokePaint.setStrokeWidth(Math.max(1.0f, r * 0.05f));
+        c.drawCircle(cx, drawCy, headR * (1.10f + 0.025f * breath), strokePaint);
 
         // 2. Circular clipped REAL R.drawable.koliti_avatar + mortarboard cap (gentle head rock)
         int headSave = c.save();
@@ -2603,60 +2594,182 @@ public final class ColgramGuideStageView extends View {
 
         c.restoreToCount(headSave);
 
-        // 4. Dynamic Wooden-Gold Teacher Pointer Stick (указка) + Target Beacon & Tap-Ripple
+        // 4. Realistic Tapered Wooden Teacher Pointer (Mahogany Handle -> Brass Ferrule -> Beech Shaft -> Ebony Tip)
         if (hasTarget) {
-            float dx = targetX - cx;
-            float dy = targetY - drawCy;
+            float sideSign = targetX >= cx ? 1f : -1f;
+            float handYBias = targetY >= drawCy ? 0.36f : 0.26f;
+            float wristSway = (float) Math.sin(phase * Math.PI * 4.0 + 0.4f) * (r * 0.035f);
+            float handX = cx + sideSign * (headR * 0.84f);
+            float handY = drawCy + (headR * handYBias) + wristSway;
+
+            float dx = targetX - handX;
+            float dy = targetY - handY;
             float dist = (float) Math.hypot(dx, dy);
-            if (dist > headR * 0.75f) {
+            if (dist > headR * 0.55f) {
                 float ux = dx / dist;
                 float uy = dy / dist;
-                float handX = cx + ux * (headR * 0.95f);
-                float handY = drawCy + uy * (headR * 0.95f) + (float) Math.sin(phase * Math.PI * 4.0 + 0.4f) * (r * 0.07f);
-                float reach = 0.90f + 0.10f * (0.5f + 0.5f * (float) Math.sin(phase * Math.PI * 4.0));
-                float tipX = lerp(handX, targetX, reach);
-                float tipY = lerp(handY, targetY, reach);
+                // Perpendicular unit vector oriented toward the sunlit upper side
+                float nx = -uy;
+                float ny = ux;
+                if (ny > 0f) {
+                    nx = -nx;
+                    ny = -ny;
+                }
 
-                // Pointer stick soft drop shadow
-                float shaftW = Math.max(2.0f, r * 0.115f);
-                strokePaint.setColor(0x48000000);
-                strokePaint.setStrokeWidth(shaftW + Math.max(1.0f, r * 0.045f));
-                c.drawLine(handX, handY + Math.max(1.2f, r * 0.06f), tipX, tipY + Math.max(1.2f, r * 0.06f), strokePaint);
+                float tapSwing = 0.5f + 0.5f * (float) Math.sin(phase * Math.PI * 4.0);
+                float stopGap = Math.min(dist * 0.14f, Math.max(1.8f, r * 0.085f))
+                        + (1f - tapSwing) * Math.max(1.5f, r * 0.075f);
+                float stickLen = Math.max(r * 0.48f, dist - stopGap);
+                float tipX = handX + ux * stickLen;
+                float tipY = handY + uy * stickLen;
 
-                // Wooden-gold shaft
-                strokePaint.setColor(0xFFE8B968);
-                strokePaint.setStrokeWidth(shaftW);
-                c.drawLine(handX, handY, tipX, tipY, strokePaint);
+                // Segment station distances from handX,handY along (ux, uy)
+                float buttBack = Math.min(r * 0.34f, stickLen * 0.24f);
+                float gripFront = Math.min(r * 0.22f, stickLen * 0.17f);
+                float ferruleLen = Math.min(r * 0.14f, stickLen * 0.11f);
+                float tipCapLen = Math.min(r * 0.11f, stickLen * 0.09f);
 
-                // Crisp top highlight along pointer stick
-                strokePaint.setColor(0x99FFF3C4);
-                strokePaint.setStrokeWidth(Math.max(0.8f, shaftW * 0.36f));
-                c.drawLine(handX, handY - Math.max(0.4f, r * 0.02f), tipX, tipY - Math.max(0.4f, r * 0.02f), strokePaint);
+                float sButt = -buttBack;
+                float sGripMid = -buttBack * 0.30f;
+                float sHandleEnd = gripFront;
+                float sFerruleEnd = sHandleEnd + ferruleLen;
+                float sTipNeck = Math.max(sFerruleEnd + r * 0.10f, stickLen - tipCapLen);
 
-                // Koliti's warm golden-amber paw gripping the pointer on the target-facing rim
-                float pawR = Math.max(3.6f, r * 0.21f);
-                fillPaint.setColor(0xFFFFB800);
-                c.drawCircle(handX, handY, pawR, fillPaint);
-                strokePaint.setColor(0xFF8A3A00);
-                strokePaint.setStrokeWidth(Math.max(1.0f, r * 0.05f));
-                c.drawCircle(handX, handY, pawR, strokePaint);
-                fillPaint.setColor(0x88FFF6D6);
-                c.drawCircle(handX - pawR * 0.28f, handY - pawR * 0.28f, pawR * 0.32f, fillPaint);
+                // Tapered half-widths for ergonomic turned handle, collar, shaft, and slender tip
+                float wButt = Math.max(1.5f, r * 0.070f);
+                float wGrip = Math.max(1.9f, r * 0.088f);
+                float wHandleEnd = Math.max(1.5f, r * 0.070f);
+                float wFerrule = Math.max(1.6f, r * 0.076f);
+                float wShaftStart = Math.max(1.25f, r * 0.060f);
+                float wShaftEnd = Math.max(0.45f, r * 0.022f);
+                float tipCapR = Math.max(0.95f, r * 0.048f);
 
-                // Glowing golden/accent target beacon dot + expanding tap-ripple ring
+                // Soft directional drop shadow underneath entire tapered pointer
+                float shX = Math.max(0.9f, r * 0.045f);
+                float shY = Math.max(1.5f, r * 0.075f);
+                capPath.reset();
+                capPath.moveTo(handX + ux * sButt + nx * wButt + shX, handY + uy * sButt + ny * wButt + shY);
+                capPath.lineTo(handX + ux * sGripMid + nx * wGrip + shX, handY + uy * sGripMid + ny * wGrip + shY);
+                capPath.lineTo(handX + ux * sHandleEnd + nx * wFerrule + shX, handY + uy * sHandleEnd + ny * wFerrule + shY);
+                capPath.lineTo(handX + ux * sFerruleEnd + nx * wShaftStart + shX, handY + uy * sFerruleEnd + ny * wShaftStart + shY);
+                capPath.lineTo(tipX + nx * wShaftEnd + shX, tipY + ny * wShaftEnd + shY);
+                capPath.lineTo(tipX - nx * wShaftEnd + shX, tipY - ny * wShaftEnd + shY);
+                capPath.lineTo(handX + ux * sFerruleEnd - nx * wShaftStart + shX, handY + uy * sFerruleEnd - ny * wShaftStart + shY);
+                capPath.lineTo(handX + ux * sHandleEnd - nx * wFerrule + shX, handY + uy * sHandleEnd - ny * wFerrule + shY);
+                capPath.lineTo(handX + ux * sGripMid - nx * wGrip + shX, handY + uy * sGripMid - ny * wGrip + shY);
+                capPath.lineTo(handX + ux * sButt - nx * wButt + shX, handY + uy * sButt - ny * wButt + shY);
+                capPath.close();
+                fillPaint.setColor(0x36000000);
+                c.drawPath(capPath, fillPaint);
+
+                // A. Turned Dark-Walnut / Mahogany Ergonomic Grip Handle
+                float buttX = handX + ux * sButt;
+                float buttY = handY + uy * sButt;
+                capPath.reset();
+                capPath.moveTo(buttX + nx * wButt, buttY + ny * wButt);
+                capPath.lineTo(handX + ux * sGripMid + nx * wGrip, handY + uy * sGripMid + ny * wGrip);
+                capPath.lineTo(handX + ux * sHandleEnd + nx * wHandleEnd, handY + uy * sHandleEnd + ny * wHandleEnd);
+                capPath.lineTo(handX + ux * sHandleEnd - nx * wHandleEnd, handY + uy * sHandleEnd - ny * wHandleEnd);
+                capPath.lineTo(handX + ux * sGripMid - nx * wGrip, handY + uy * sGripMid - ny * wGrip);
+                capPath.lineTo(buttX - nx * wButt, buttY - ny * wButt);
+                capPath.close();
+                fillPaint.setColor(0xFF5C2B14);
+                c.drawPath(capPath, fillPaint);
+                fillPaint.setColor(0xFF471E0C);
+                c.drawCircle(buttX, buttY, wButt * 1.02f, fillPaint);
+                strokePaint.setColor(0x88995632);
+                strokePaint.setStrokeWidth(Math.max(0.75f, wGrip * 0.42f));
+                c.drawLine(
+                        buttX + nx * (wButt * 0.35f), buttY + ny * (wButt * 0.35f),
+                        handX + ux * sHandleEnd + nx * (wHandleEnd * 0.35f), handY + uy * sHandleEnd + ny * (wHandleEnd * 0.35f),
+                        strokePaint);
+
+                // B. Long Slender Tapered Honey-Beech / Birch Shaft (Path polygon)
+                float fEndX = handX + ux * sFerruleEnd;
+                float fEndY = handY + uy * sFerruleEnd;
+                float neckX = handX + ux * sTipNeck;
+                float neckY = handY + uy * sTipNeck;
+                capPath.reset();
+                capPath.moveTo(fEndX + nx * wShaftStart, fEndY + ny * wShaftStart);
+                capPath.lineTo(neckX + nx * wShaftEnd, neckY + ny * wShaftEnd);
+                capPath.lineTo(neckX - nx * wShaftEnd, neckY - ny * wShaftEnd);
+                capPath.lineTo(fEndX - nx * wShaftStart, fEndY - ny * wShaftStart);
+                capPath.close();
+                fillPaint.setColor(0xFFE0AC62);
+                c.drawPath(capPath, fillPaint);
+
+                // Subtle darker lower-edge shading for cylindrical wooden depth
+                strokePaint.setColor(0xAA9E6728);
+                strokePaint.setStrokeWidth(Math.max(0.7f, wShaftStart * 0.48f));
+                c.drawLine(
+                        fEndX - nx * (wShaftStart * 0.48f), fEndY - ny * (wShaftStart * 0.48f),
+                        neckX - nx * (wShaftEnd * 0.45f), neckY - ny * (wShaftEnd * 0.45f),
+                        strokePaint);
+
+                // Delicate wood-grain highlight along upper sunlit edge
+                strokePaint.setColor(0xB8FFF1CC);
+                strokePaint.setStrokeWidth(Math.max(0.65f, wShaftStart * 0.38f));
+                c.drawLine(
+                        fEndX + nx * (wShaftStart * 0.46f), fEndY + ny * (wShaftStart * 0.46f),
+                        neckX + nx * (wShaftEnd * 0.42f), neckY + ny * (wShaftEnd * 0.42f),
+                        strokePaint);
+
+                // C. Antique Brass Ferrule Collar Ring between grip & wooden shaft
+                float hEndX = handX + ux * sHandleEnd;
+                float hEndY = handY + uy * sHandleEnd;
+                capPath.reset();
+                capPath.moveTo(hEndX + nx * wFerrule, hEndY + ny * wFerrule);
+                capPath.lineTo(fEndX + nx * wFerrule, fEndY + ny * wFerrule);
+                capPath.lineTo(fEndX - nx * wFerrule, fEndY - ny * wFerrule);
+                capPath.lineTo(hEndX - nx * wFerrule, hEndY - ny * wFerrule);
+                capPath.close();
+                fillPaint.setColor(0xFFD4A238);
+                c.drawPath(capPath, fillPaint);
+                strokePaint.setColor(0xCCF7DF8E);
+                strokePaint.setStrokeWidth(Math.max(0.7f, wFerrule * 0.42f));
+                c.drawLine(
+                        hEndX + nx * (wFerrule * 0.42f), hEndY + ny * (wFerrule * 0.42f),
+                        fEndX + nx * (wFerrule * 0.42f), fEndY + ny * (wFerrule * 0.42f),
+                        strokePaint);
+                strokePaint.setColor(0xFF8C6214);
+                strokePaint.setStrokeWidth(Math.max(0.6f, r * 0.025f));
+                c.drawPath(capPath, strokePaint);
+
+                // D. Neat Small Dark-Graphite / Ebony Rounded Cap Tip (<= 2.5dp)
+                capPath.reset();
+                capPath.moveTo(neckX + nx * wShaftEnd, neckY + ny * wShaftEnd);
+                capPath.lineTo(tipX + nx * (tipCapR * 0.85f), tipY + ny * (tipCapR * 0.85f));
+                capPath.lineTo(tipX - nx * (tipCapR * 0.85f), tipY - ny * (tipCapR * 0.85f));
+                capPath.lineTo(neckX - nx * wShaftEnd, neckY - ny * wShaftEnd);
+                capPath.close();
+                fillPaint.setColor(0xFF231F24);
+                c.drawPath(capPath, fillPaint);
+                c.drawCircle(tipX, tipY, tipCapR, fillPaint);
+                fillPaint.setColor(0x668C8694);
+                c.drawCircle(tipX + nx * (tipCapR * 0.28f), tipY + ny * (tipCapR * 0.28f), tipCapR * 0.34f, fillPaint);
+
+                // E. Natural Small Subtle Grip Cuff Clasping the Mahogany Handle
+                float angleDeg = (float) Math.toDegrees(Math.atan2(uy, ux));
+                float gripRx = Math.max(1.9f, r * 0.095f);
+                float gripRy = Math.max(2.3f, r * 0.118f);
+                int gripSave = c.save();
+                c.rotate(angleDeg, handX, handY);
+                tmpRect.set(handX - gripRx, handY - gripRy, handX + gripRx, handY + gripRy);
+                fillPaint.setColor(0xFFF0BE76);
+                c.drawRoundRect(tmpRect, gripRx, gripRx, fillPaint);
+                strokePaint.setColor(0xFF8C5318);
+                strokePaint.setStrokeWidth(Math.max(0.75f, r * 0.036f));
+                c.drawRoundRect(tmpRect, gripRx, gripRx, strokePaint);
+                fillPaint.setColor(0x66FFF4DC);
+                c.drawCircle(handX - gripRx * 0.22f, handY - gripRy * 0.28f, gripRx * 0.36f, fillPaint);
+                c.restoreToCount(gripSave);
+
+                // F. At most ONE subtle soft tap ring at tip (never obscuring target text!)
                 float ringPhase = (phase * 2f) % 1f;
-                float beaconBase = Math.max(3.0f, r * 0.15f);
-                float haloR = beaconBase * 1.4f + ringPhase * Math.max(9.5f, r * 0.44f);
-                strokePaint.setColor(withAlpha(accent, Math.round((1f - ringPhase) * 200f)));
-                strokePaint.setStrokeWidth(Math.max(1.4f, r * 0.07f));
+                float haloR = tipCapR * 1.6f + ringPhase * Math.max(4.5f, r * 0.24f);
+                strokePaint.setColor(withAlpha(accent, Math.round((1f - ringPhase) * 125f)));
+                strokePaint.setStrokeWidth(Math.max(0.9f, r * 0.042f));
                 c.drawCircle(tipX, tipY, haloR, strokePaint);
-
-                fillPaint.setColor(0xFFF5B72F);
-                c.drawCircle(tipX, tipY, beaconBase * 1.25f, fillPaint);
-                fillPaint.setColor(accent);
-                c.drawCircle(tipX, tipY, beaconBase * 0.92f, fillPaint);
-                fillPaint.setColor(0xFFFFFFFF);
-                c.drawCircle(tipX, tipY, beaconBase * 0.42f, fillPaint);
             }
         }
     }
@@ -2707,11 +2820,6 @@ public final class ColgramGuideStageView extends View {
         fillPaint.setColor(pal.cardSurface);
         c.drawPath(kolitiPath, fillPaint);
 
-        // Compact "Колити" speaker pill on left side of speech bubble
-        drawBadgePill(c, bx + 7f, by + 14f, 44f, 18f,
-                withAlpha(accent, pal.dark ? 0x30 : 0x1A), withAlpha(accent, 0x60),
-                "Колити", accent, 7.2f);
-
         String full = resolveActiveSpeechText();
         int fullLen = full == null ? 0 : full.length();
         if (fullLen == 0) return;
@@ -2720,12 +2828,12 @@ public final class ColgramGuideStageView extends View {
             visibleLen = (visibleLen + 1 <= fullLen) ? (visibleLen + 1) : (visibleLen - 1);
         }
 
-        // Clean 2-line wrap inside the speech bubble (8.4sp crisp text, cached across frames for zero GC churn)
+        // Clean 2-line wrap inside the speech bubble (8.5sp crisp text, cached across frames for zero GC churn)
         textPaint.setColor(pal.textPrimary);
-        textPaint.setTextSize(8.4f);
+        textPaint.setTextSize(8.5f);
         textPaint.setTextAlign(Paint.Align.LEFT);
-        float textX = bx + 58f;
-        float maxW = bw - 66f;
+        float textX = bx + 12f;
+        float maxW = bw - 24f;
         if (visibleLen != cachedSpeechVisibleLen || !full.equals(cachedSpeechSource)) {
             cachedSpeechSource = full;
             cachedSpeechVisibleLen = visibleLen;

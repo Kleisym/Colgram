@@ -409,9 +409,9 @@ public final class ColgramCg39BypassHardeningTest {
         check(!pingCarrier.checkWatchdogAt(base + 15_500L), "At 15.5s idle, enqueue PING without closing yet");
         check(pingCarrier.pingSentAtMs() == base + 15_500L && pingCarrier.queuedTxCount() >= 1,
                 "Watchdog must enqueue H2 PING at >= 15s idle");
-        check(!pingCarrier.checkWatchdogAt(base + 15_500L + 4_000L), "No timeout before 4.5s PING ACK window");
-        check(pingCarrier.checkWatchdogAt(base + 15_500L + 4_600L),
-                "Missing H2 PING ACK for > 4.5s MUST force-close carrier");
+        check(!pingCarrier.checkWatchdogAt(base + 15_500L + 8_500L), "No timeout before 9.0s PING ACK window");
+        check(pingCarrier.checkWatchdogAt(base + 15_500L + 9_100L),
+                "Missing H2 PING ACK for > 9.0s MUST force-close carrier");
         check(!pingCarrier.isOpen(), "Carrier must be closed after H2 PING ACK timeout");
     }
 

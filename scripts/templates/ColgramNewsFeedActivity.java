@@ -129,6 +129,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -489,6 +490,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private boolean hasMainTabs;
     private volatile boolean destroyed;
     private volatile boolean newsVisible;
+    private boolean mediaLoadsCancelledOnPause;
+    private final Set<BackupImageView> trackedMediaImageViews =
+            Collections.newSetFromMap(new WeakHashMap<>());
     private volatile boolean dirtyOnResume;
     private long lastResumeRefreshMs;
     private long lastNetworkRefreshMs;
@@ -914,7 +918,48 @@ public class ColgramNewsFeedActivity extends BaseFragment
         super.onFragmentDestroy();
     }
 
+    private BackupImageView registerNewsImageView(BackupImageView iv) {
+        if (iv != null) {
+            if (iv.getImageReceiver() != null) {
+                iv.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_LOW);
+            }
+            trackedMediaImageViews.add(iv);
+        }
+        return iv;
+    }
+
+    private void cancelNewsMediaLoads() {
+        mediaLoadsCancelledOnPause = true;
+        for (BackupImageView iv : trackedMediaImageViews) {
+            if (iv != null && iv.getImageReceiver() != null) {
+                iv.getImageReceiver().cancelLoadImage();
+            }
+        }
+        cancelVisibleTreeImages(listView);
+        cancelVisibleTreeImages(channelStripView);
+    }
+
+    private static void cancelVisibleTreeImages(@Nullable ViewGroup group) {
+        if (group == null) {
+            return;
+        }
+        for (int i = 0, count = group.getChildCount(); i < count; i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof BackupImageView) {
+                BackupImageView biv = (BackupImageView) child;
+                if (biv.getImageReceiver() != null) {
+                    biv.getImageReceiver().cancelLoadImage();
+                }
+            } else if (child instanceof ViewGroup) {
+                cancelVisibleTreeImages((ViewGroup) child);
+            }
+        }
+    }
+
     private void cancelAllActiveRequests() {
+        try {
+            ConnectionsManager.getInstance(currentAccount).cancelRequestsForGuid(classGuid);
+        } catch (Throwable ignored) {}
         synchronized (activeReqIds) {
             for (Integer reqId : activeReqIds) {
                 if (reqId != null && reqId != 0) {
@@ -2100,10 +2145,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
         lastTapMs = now;
 
-        /* Cancel all active background News RPCs immediately so ChatActivity gets uncontested Main-DC bandwidth */
+        /* Cancel all active background News RPCs and media loads immediately so ChatActivity gets uncontested Main-DC & FileLoader bandwidth */
         batchGeneration.incrementAndGet();
         clearBatchWatchdog();
         cancelAllActiveRequests();
+        cancelNewsMediaLoads();
         refreshingNetwork = false;
         loadingOlderPage = false;
         loadingRecommendations = false;
@@ -2821,6 +2867,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         batchGeneration.incrementAndGet();
         clearBatchWatchdog();
         cancelAllActiveRequests();
+        cancelNewsMediaLoads();
         refreshingNetwork = false;
         loadingOlderPage = false;
         loadingRecommendations = false;
@@ -2833,6 +2880,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
     public void onResume() {
         super.onResume();
         newsVisible = true;
+        boolean needMediaRebind = mediaLoadsCancelledOnPause;
+        mediaLoadsCancelledOnPause = false;
         Context ctx = resolveSafeContext();
         long epochNow = ColgramNewsConfig.getCacheEpoch();
         boolean epochChanged = epochNow != observedCacheEpoch;
@@ -2863,7 +2912,15 @@ public class ColgramNewsFeedActivity extends BaseFragment
             dirtyOnResume = false;
             lastResumeRefreshMs = now;
             loadFromCacheAndMaybeRefresh(true);
-        } else if (autoTranslateEnabled) {
+        } else if (needMediaRebind) {
+            if (channelStripAdapter != null) {
+                channelStripAdapter.notifyDataSetChanged();
+            }
+            if (adapter != null) {
+                adapter.notifyDataSetChanged();
+            }
+        }
+        if (autoTranslateEnabled && !(allPosts.isEmpty() || ((dirtyOnResume || epochChanged || stale) && debounced))) {
             translateVisibleForeignPostsIfNeeded();
         }
         if (activeTab == ColgramNewsConfig.TAB_FOR_YOU
@@ -6425,7 +6482,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             rowBg.setCornerRadius(dp(12));
             setBackground(rowBg);
 
-            avatarView = new BackupImageView(context);
+            avatarView = registerNewsImageView(new BackupImageView(context));
             avatarView.setRoundRadius(dp(15));
             addView(avatarView, LayoutHelper.createLinear(30, 30, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
@@ -6734,6 +6791,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
     private static void bindChannelAvatar(BackupImageView avatarView, AvatarDrawable avatarDrawable,
                                           @Nullable TLRPC.Chat chat, long chatId, String channelTitle) {
+        if (avatarView.getImageReceiver() != null) {
+            avatarView.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_LOW);
+        }
         if (chat != null) {
             avatarDrawable.setInfo(chat);
             ImageLocation loc = ImageLocation.getForChat(chat, ImageLocation.TYPE_SMALL);
@@ -6770,6 +6830,9 @@ public class ColgramNewsFeedActivity extends BaseFragment
             BackupImageView iv, MediaItem item, String filter, Drawable fallbackBg, boolean useCompactThumb) {
         if (iv == null || item == null) {
             return;
+        }
+        if (iv.getImageReceiver() != null) {
+            iv.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_LOW);
         }
         /* Strictly reuse off-UI pre-decoded BitmapDrawable — ZERO UI-thread bitmap decode during scroll! */
         Drawable thumb = item.cachedStrippedThumb != null ? item.cachedStrippedThumb : fallbackBg;
@@ -7002,7 +7065,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             allIconView.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             addView(allIconView, LayoutHelper.createLinear(18, 18, Gravity.CENTER_VERTICAL, 4, 0, 6, 0));
 
-            avatarView = new BackupImageView(context);
+            avatarView = registerNewsImageView(new BackupImageView(context));
             avatarView.setRoundRadius(dp(11));
             addView(avatarView, LayoutHelper.createLinear(22, 22, Gravity.CENTER_VERTICAL, 0, 0, 7, 0));
 
@@ -7384,7 +7447,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 bg.setCornerRadius(dp(14));
                 setBackground(bg);
 
-                av = new BackupImageView(context);
+                av = registerNewsImageView(new BackupImageView(context));
                 av.setRoundRadius(dp(20));
                 addView(av, LayoutHelper.createLinear(40, 40, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 6));
 
@@ -7498,7 +7561,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             leftCol.addView(headerLine, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-            avatarView = new BackupImageView(context);
+            avatarView = registerNewsImageView(new BackupImageView(context));
             avatarView.setRoundRadius(dp(11));
             headerLine.addView(avatarView, LayoutHelper.createLinear(
                     22, 22, Gravity.CENTER_VERTICAL, 0, 0, 7, 0));
@@ -7546,7 +7609,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             /* Right 68x68dp (10dp radius) media thumbnail matching Telegram Premium News 1:1 */
             rightThumbWrap = new FrameLayout(context);
             rightThumbWrap.setVisibility(View.GONE);
-            rightThumbView = new BackupImageView(context);
+            rightThumbView = registerNewsImageView(new BackupImageView(context));
             rightThumbView.setRoundRadius(dp(10));
             thumbPlaceholderBg.setCornerRadius(dp(10));
             rightThumbWrap.addView(rightThumbView, LayoutHelper.createFrame(
@@ -7878,7 +7941,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             cardBox.addView(headerRow, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-            avatarView = new BackupImageView(context);
+            avatarView = registerNewsImageView(new BackupImageView(context));
             avatarView.setRoundRadius(dp(19));
             headerRow.addView(avatarView, LayoutHelper.createLinear(38, 38, 0, 0, 11, 0));
 
@@ -7924,7 +7987,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             singleMediaContainer = new FrameLayout(context);
             singleMediaContainer.setPadding(dp(12), 0, dp(12), dp(8));
             singleMediaContainer.setVisibility(View.GONE);
-            singleMediaView = new BackupImageView(context);
+            singleMediaView = registerNewsImageView(new BackupImageView(context));
             singleMediaView.setRoundRadius(dp(12));
             singleMediaView.setOnClickListener(v -> openPostMediaViewer(boundPost, 0));
             singleMediaContainer.addView(singleMediaView, LayoutHelper.createFrame(
@@ -7971,7 +8034,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             for (int i = 0; i < MAX_COLLAGE_ITEMS; i++) {
                 final int mediaIdx = i;
                 FrameLayout cell = new FrameLayout(context);
-                BackupImageView tile = new BackupImageView(context);
+                BackupImageView tile = registerNewsImageView(new BackupImageView(context));
                 tile.setRoundRadius(dp(10));
                 cell.addView(tile, LayoutHelper.createFrame(
                         LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));

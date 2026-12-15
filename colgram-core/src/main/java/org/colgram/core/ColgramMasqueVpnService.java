@@ -112,8 +112,8 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     private long nextHeartbeatDelayMs() {
         boolean screenOn = ColgramPowerGuard.isScreenInteractive(ColgramMasqueVpnService.this);
-        boolean throttled = ColgramPowerGuard.shouldThrottle(ColgramMasqueVpnService.this)
-                || ColgramOptimizer.shouldThrottleBackgroundWork(ColgramMasqueVpnService.this);
+        boolean throttled = ColgramPowerGuard.shouldThrottleNetwork(ColgramMasqueVpnService.this)
+                || ColgramOptimizer.shouldThrottleBackgroundNetwork(ColgramMasqueVpnService.this);
         return computeHeartbeatIntervalMs(screenOn, throttled, lastHeartbeatZeroTrafficDelta);
     }
 

@@ -236,6 +236,26 @@ public final class ColgramPowerGuard {
         return batteryPercent <= THROTTLE_BELOW_PERCENT;
     }
 
+    static boolean evaluateShouldThrottleNetwork(boolean powerSave, boolean thermalThrottled,
+                                                 boolean deviceIdle, boolean screenInteractive) {
+        if (screenInteractive) return false;
+        return powerSave || thermalThrottled || deviceIdle;
+    }
+
+    /**
+     * True when background network should pause/throttle: ONLY on OS Power Saver, thermal emergency
+     * (>= 40.0 C / THERMAL_STATUS_MODERATE+), or deep screen-off Doze. Never throttles on warm
+     * thermal (38.0-39.9 C), and NEVER blocks immediate network resume on screen-ON interactive wake.
+     */
+    public static boolean shouldThrottleNetwork(Context context) {
+        if (context == null) return false;
+        return evaluateShouldThrottleNetwork(
+                isPowerSaveMode(context),
+                isThermalThrottled(context),
+                isDeviceIdle(context),
+                isScreenInteractive(context));
+    }
+
     /** True when background loops should throttle (Power Saver, hot thermal, Doze, or <=20% on battery). */
     public static boolean shouldThrottle(Context context) {
         if (context == null) return false;

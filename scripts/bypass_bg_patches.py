@@ -7939,57 +7939,94 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             eol_patch_fn,
             sock_cpp,
             [
-                """                uint32_t remaining = buffer->remaining();
-                if (remaining) {
-                    ssize_t sentLength;
-                    if (tlsState != 0) {
-                        if (remaining > 2878) {
-                            remaining = 2878;
-                        }
-                        size_t headersSize = 0;
-                        if (tlsState == 1) {
-                            static std::string header1 = std::string("\\x14\\x03\\x03\\x00\\x01\\x01", 6);
-                            std::memcpy(tempBuffer->bytes, header1.data(), header1.size());
-                            headersSize += header1.size();
-                            tlsState = 2;
-                        }
-                        static std::string header2 = std::string("\\x17\\x03\\x03", 3);
-                        std::memcpy(tempBuffer->bytes + headersSize, header2.data(), header2.size());
-                        headersSize += header2.size();
-
-                        tempBuffer->bytes[headersSize] = static_cast<uint8_t>((remaining >> 8) & 0xff);
-                        tempBuffer->bytes[headersSize + 1] = static_cast<uint8_t>(remaining & 0xff);
-                        headersSize += 2;
-
-                        std::memcpy(tempBuffer->bytes + headersSize, buffer->bytes(), remaining);
-
-                        if ((sentLength = send(socketFd, tempBuffer->bytes, headersSize + remaining, 0)) < headersSize) {
-                            if (LOGS_ENABLED) DEBUG_E("connection(%p) send failed", this);
-                            closeSocket(1, -1);
-                            return;
-                        } else {
-                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
-                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
-                            }
-                            outgoingByteStream->discard((uint32_t) (sentLength - headersSize));
-                            adjustWriteOp();
-                        }
-                    } else {
-                        if ((sentLength = send(socketFd, buffer->bytes(), remaining, 0)) < 0) {
-                            if (LOGS_ENABLED) DEBUG_D("connection(%p) send failed", this);
-                            closeSocket(1, -1);
-                            return;
-                        } else {
-                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
-                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
-                            }
-                            outgoingByteStream->discard((uint32_t) sentLength);
-                            adjustWriteOp();
-                        }
-                    }
-                }""",
+                """#include "TLSHello.h"
+#include <random>""",
             ],
-            """                // colgram-cg44-drain-send-loop
+            """#include "TLSHello.h"
+#include <random>
+// colgram-cg45-tls-partial-write-helpers
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+struct ColgramPendingTlsRecord {
+    std::vector<uint8_t> bytes;
+    size_t offset = 0;
+};
+
+std::mutex colgramPendingTlsMutex;
+std::unordered_map<const ConnectionSocket *, ColgramPendingTlsRecord> colgramPendingTlsMap;
+
+inline bool colgramHasPendingTlsRecord(const ConnectionSocket *sock) {
+    std::lock_guard<std::mutex> lock(colgramPendingTlsMutex);
+    auto it = colgramPendingTlsMap.find(sock);
+    return it != colgramPendingTlsMap.end() && it->second.offset < it->second.bytes.size();
+}
+
+inline void colgramClearPendingTlsRecord(const ConnectionSocket *sock) {
+    std::lock_guard<std::mutex> lock(colgramPendingTlsMutex);
+    colgramPendingTlsMap.erase(sock);
+}
+}""",
+            "ConnectionSocket.cpp add per-socket partial fake-TLS record tracker helpers (CG45)",
+            superseded_marker="// colgram-cg45-tls-partial-write-helpers",
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            sock_cpp,
+            [
+                """    if (tlsBuffer != nullptr) {
+        tlsBuffer->reuse();
+        tlsBuffer = nullptr;
+    }
+}
+
+void ConnectionSocket::openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType) {""",
+            ],
+            """    if (tlsBuffer != nullptr) {
+        tlsBuffer->reuse();
+        tlsBuffer = nullptr;
+    }
+    // colgram-cg45-tls-dtor-clear
+    colgramClearPendingTlsRecord(this);
+}
+
+void ConnectionSocket::openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType) {
+    colgramClearPendingTlsRecord(this);""",
+            "ConnectionSocket.cpp clear pending fake-TLS record state on destructor and openConnection (CG45)",
+            superseded_marker="// colgram-cg45-tls-dtor-clear",
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            sock_cpp,
+            [
+                """    tlsState = 0;
+    onConnectedSent = false;""",
+            ],
+            """    tlsState = 0;
+    // colgram-cg45-tls-close-clear
+    colgramClearPendingTlsRecord(this);
+    onConnectedSent = false;""",
+            "ConnectionSocket.cpp clear pending fake-TLS record state in closeSocket (CG45)",
+            superseded_marker="// colgram-cg45-tls-close-clear",
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            sock_cpp,
+            [
+                """    if (proxyAuthState == 0 && (outgoingByteStream->hasData() || !onConnectedSent) || proxyAuthState == 1 || proxyAuthState == 3 || proxyAuthState == 5 || proxyAuthState == 10) {""",
+            ],
+            """    // colgram-cg45-tls-adjust-write-op
+    if (proxyAuthState == 0 && (outgoingByteStream->hasData() || colgramHasPendingTlsRecord(this) || !onConnectedSent) || proxyAuthState == 1 || proxyAuthState == 3 || proxyAuthState == 5 || proxyAuthState == 10) {""",
+            "ConnectionSocket.cpp keep EPOLLOUT armed while partial fake-TLS record tail remains unsent (CG45)",
+            superseded_marker="// colgram-cg45-tls-adjust-write-op",
+        )
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            sock_cpp,
+            [
+                """                // colgram-cg44-drain-send-loop
                 uint32_t remaining = buffer->remaining();
                 if (remaining) {
                     ssize_t sentLength;
@@ -8062,8 +8099,186 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         adjustWriteOp();
                     }
                 }""",
-            "ConnectionSocket.cpp drain TLS and plain EPOLLOUT send buffer until remaining == 0 or EAGAIN (CG44)",
-            superseded_marker="// colgram-cg44-drain-send-loop",
+                """                uint32_t remaining = buffer->remaining();
+                if (remaining) {
+                    ssize_t sentLength;
+                    if (tlsState != 0) {
+                        if (remaining > 2878) {
+                            remaining = 2878;
+                        }
+                        size_t headersSize = 0;
+                        if (tlsState == 1) {
+                            static std::string header1 = std::string("\\x14\\x03\\x03\\x00\\x01\\x01", 6);
+                            std::memcpy(tempBuffer->bytes, header1.data(), header1.size());
+                            headersSize += header1.size();
+                            tlsState = 2;
+                        }
+                        static std::string header2 = std::string("\\x17\\x03\\x03", 3);
+                        std::memcpy(tempBuffer->bytes + headersSize, header2.data(), header2.size());
+                        headersSize += header2.size();
+
+                        tempBuffer->bytes[headersSize] = static_cast<uint8_t>((remaining >> 8) & 0xff);
+                        tempBuffer->bytes[headersSize + 1] = static_cast<uint8_t>(remaining & 0xff);
+                        headersSize += 2;
+
+                        std::memcpy(tempBuffer->bytes + headersSize, buffer->bytes(), remaining);
+
+                        if ((sentLength = send(socketFd, tempBuffer->bytes, headersSize + remaining, 0)) < headersSize) {
+                            if (LOGS_ENABLED) DEBUG_E("connection(%p) send failed", this);
+                            closeSocket(1, -1);
+                            return;
+                        } else {
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            outgoingByteStream->discard((uint32_t) (sentLength - headersSize));
+                            adjustWriteOp();
+                        }
+                    } else {
+                        if ((sentLength = send(socketFd, buffer->bytes(), remaining, 0)) < 0) {
+                            if (LOGS_ENABLED) DEBUG_D("connection(%p) send failed", this);
+                            closeSocket(1, -1);
+                            return;
+                        } else {
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            outgoingByteStream->discard((uint32_t) sentLength);
+                            adjustWriteOp();
+                        }
+                    }
+                }""",
+            ],
+            """                // colgram-cg44-drain-send-loop
+                // colgram-cg45-tls-partial-write-safe
+                bool colgramTlsPendingReady = true;
+                if (tlsState != 0) {
+                    ColgramPendingTlsRecord pendingRec;
+                    bool hasPending = false;
+                    {
+                        std::lock_guard<std::mutex> lock(colgramPendingTlsMutex);
+                        auto it = colgramPendingTlsMap.find(this);
+                        if (it != colgramPendingTlsMap.end()) {
+                            pendingRec = std::move(it->second);
+                            colgramPendingTlsMap.erase(it);
+                            hasPending = pendingRec.offset < pendingRec.bytes.size();
+                        }
+                    }
+                    if (hasPending) {
+                        while (pendingRec.offset < pendingRec.bytes.size()) {
+                            ssize_t tailSent = send(socketFd, pendingRec.bytes.data() + pendingRec.offset, pendingRec.bytes.size() - pendingRec.offset, 0);
+                            if (tailSent < 0) {
+                                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                    colgramTlsPendingReady = false;
+                                    break;
+                                }
+                                if (LOGS_ENABLED) DEBUG_E("connection(%p) pending tls send failed", this);
+                                closeSocket(1, -1);
+                                return;
+                            }
+                            if (tailSent == 0) {
+                                colgramTlsPendingReady = false;
+                                break;
+                            }
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) tailSent, currentNetworkType, instanceNum);
+                            }
+                            pendingRec.offset += (size_t) tailSent;
+                        }
+                        if (!colgramTlsPendingReady && pendingRec.offset < pendingRec.bytes.size()) {
+                            std::lock_guard<std::mutex> lock(colgramPendingTlsMutex);
+                            colgramPendingTlsMap[this] = std::move(pendingRec);
+                        }
+                        if (!colgramTlsPendingReady) {
+                            adjustWriteOp();
+                        }
+                    }
+                }
+                uint32_t remaining = colgramTlsPendingReady ? buffer->remaining() : 0;
+                if (remaining) {
+                    ssize_t sentLength;
+                    if (tlsState != 0) {
+                        uint32_t totalSentPayload = 0;
+                        while (remaining > 0) {
+                            uint32_t chunk = remaining > 2878 ? 2878 : remaining;
+                            size_t headersSize = 0;
+                            uint8_t prevTlsState = tlsState;
+                            if (tlsState == 1) {
+                                static std::string header1 = std::string("\\x14\\x03\\x03\\x00\\x01\\x01", 6);
+                                std::memcpy(tempBuffer->bytes, header1.data(), header1.size());
+                                headersSize += header1.size();
+                                tlsState = 2;
+                            }
+                            static std::string header2 = std::string("\\x17\\x03\\x03", 3);
+                            std::memcpy(tempBuffer->bytes + headersSize, header2.data(), header2.size());
+                            headersSize += header2.size();
+
+                            tempBuffer->bytes[headersSize] = static_cast<uint8_t>((chunk >> 8) & 0xff);
+                            tempBuffer->bytes[headersSize + 1] = static_cast<uint8_t>(chunk & 0xff);
+                            headersSize += 2;
+
+                            std::memcpy(tempBuffer->bytes + headersSize, buffer->bytes() + totalSentPayload, chunk);
+
+                            size_t recordTotal = headersSize + chunk;
+                            sentLength = send(socketFd, tempBuffer->bytes, recordTotal, 0);
+                            if (sentLength < 0) {
+                                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                    tlsState = prevTlsState;
+                                    break;
+                                }
+                                if (LOGS_ENABLED) DEBUG_E("connection(%p) send failed", this);
+                                closeSocket(1, -1);
+                                return;
+                            }
+                            if (sentLength == 0) {
+                                tlsState = prevTlsState;
+                                break;
+                            }
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            outgoingByteStream->discard(chunk);
+                            totalSentPayload += chunk;
+                            remaining -= chunk;
+                            if ((size_t) sentLength < recordTotal) {
+                                ColgramPendingTlsRecord partialRec;
+                                partialRec.bytes.assign(tempBuffer->bytes + sentLength, tempBuffer->bytes + recordTotal);
+                                partialRec.offset = 0;
+                                {
+                                    std::lock_guard<std::mutex> lock(colgramPendingTlsMutex);
+                                    colgramPendingTlsMap[this] = std::move(partialRec);
+                                }
+                                break;
+                            }
+                        }
+                        adjustWriteOp();
+                    } else {
+                        uint32_t totalSent = 0;
+                        while (remaining > 0) {
+                            sentLength = send(socketFd, buffer->bytes() + totalSent, remaining, 0);
+                            if (sentLength < 0) {
+                                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                    break;
+                                }
+                                if (LOGS_ENABLED) DEBUG_D("connection(%p) send failed", this);
+                                closeSocket(1, -1);
+                                return;
+                            }
+                            if (sentLength == 0) {
+                                break;
+                            }
+                            if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
+                                ConnectionsManager::getInstance(instanceNum).delegate->onBytesSent((int32_t) sentLength, currentNetworkType, instanceNum);
+                            }
+                            outgoingByteStream->discard((uint32_t) sentLength);
+                            totalSent += (uint32_t) sentLength;
+                            remaining -= (uint32_t) sentLength;
+                        }
+                        adjustWriteOp();
+                    }
+                }""",
+            "ConnectionSocket.cpp track partial fake-TLS record tail across EPOLLOUT and drain plain send buffer safely (CG44+CG45)",
+            superseded_marker="// colgram-cg45-tls-partial-write-safe",
         )
 
 
