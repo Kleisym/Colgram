@@ -20644,6 +20644,8 @@ def main():
     inject_cg30_perf_battery_patches(target_repo, _patch_file_eol)
     from cg30_account_notifications_patches import apply_cg30_account_notifications_patches as inject_cg30_account_notifications_patches
     inject_cg30_account_notifications_patches(target_repo, _patch_file_eol)
+    from cg36_chatload_patches import apply_post_cg30 as inject_cg46_post_cg30_patches
+    inject_cg46_post_cg30_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg30_anti_reactions_patches import apply_cg30_anti_reactions_patches as inject_cg30_anti_reactions_patches
     inject_cg30_anti_reactions_patches(target_repo, _patch_file_eol)
     from cg30_presence_antiping_patches import apply_cg30_presence_antiping_patches as inject_cg30_presence_antiping_patches

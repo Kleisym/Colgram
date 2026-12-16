@@ -7616,6 +7616,13 @@ def apply_post_cg29(repo_path: str, eol_patch_fn=None) -> bool:
     return changed
 
 
+def apply_post_cg30(repo_path: str, eol_patch_fn=None) -> bool:
+    """Apply CG46 NotificationsController instant-alert fast-path after cg30_account_notifications_patches."""
+    changed = False
+    changed |= _patch_cg46_notifications_controller(repo_path, eol_patch_fn=eol_patch_fn)
+    return changed
+
+
 def apply(repo_path: str, eol_patch_fn=None) -> bool:
     """Apply CG36..CG46 chat history load, incoming pipeline, MessagesStorage & tgnet FIFO patches idempotently."""
     changed = False
@@ -7628,6 +7635,5 @@ def apply(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_cg46_chat_activity(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_connections_manager(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_cg46_connections_manager(repo_path, eol_patch_fn=eol_patch_fn)
-    changed |= _patch_cg46_notifications_controller(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_cg46_notification_center(repo_path, eol_patch_fn=eol_patch_fn)
     return changed

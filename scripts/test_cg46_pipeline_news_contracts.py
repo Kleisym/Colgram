@@ -328,6 +328,53 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
             self.assertFalse(changed_again, "cg36_chatload_patches.apply must be no-op on already-patched tree")
             changed_post = cg36.apply_post_cg29(str(tmp))
             self.assertFalse(changed_post, "cg36_chatload_patches.apply_post_cg29 must be no-op on already-patched tree")
+            changed_post30 = cg36.apply_post_cg30(str(tmp))
+            self.assertFalse(changed_post30, "cg36_chatload_patches.apply_post_cg30 must be no-op on already-patched tree")
+
+    def test_08_fresh_upstream_notifications_controller_post_cg30_convergence(self):
+        import subprocess
+        import cg30_account_notifications_patches as cg30
+        import cg36_chatload_patches as cg36
+
+        if not (TG_SRC / ".git").is_dir():
+            self.skipTest("Telegram-Src git checkout not present")
+        rel_nc = "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java"
+        pristine_nc = subprocess.check_output(["git", "-C", str(TG_SRC), "show", f"HEAD:{rel_nc}"])
+
+        with tempfile.TemporaryDirectory(prefix="cg46_nc_pristine_") as td:
+            tmp = Path(td)
+            dst = tmp / rel_nc
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(pristine_nc)
+
+            # Minimal CG30 subset check: apply CG30 on NotificationsController, then CG46 apply_post_cg30
+            misses: list[str] = []
+
+            def _eol_patch(filepath: str, target: str, replacement: str, desc: str = "") -> bool:
+                p = Path(filepath)
+                raw = p.read_text(encoding="utf-8", errors="ignore")
+                eol = "\r\n" if "\r\n" in raw else "\n"
+                norm = raw.replace("\r\n", "\n")
+                t_norm = target.replace("\r\n", "\n")
+                r_norm = replacement.replace("\r\n", "\n")
+                if r_norm in norm:
+                    return True
+                if t_norm in norm:
+                    p.write_text(norm.replace(t_norm, r_norm, 1).replace("\n", eol), encoding="utf-8", newline="")
+                    return True
+                misses.append(desc or filepath)
+                return False
+
+            # Apply only NotificationsController patches from CG30, then CG46 post-CG30
+            cg30.apply_cg30_account_notifications_patches(str(tmp), _eol_patch)
+            self.assertEqual(misses, [], f"CG30 misses on NotificationsController: {misses}")
+            self.assertTrue(cg36.apply_post_cg30(str(tmp), eol_patch_fn=_eol_patch))
+            self.assertEqual(misses, [], f"CG46 post-CG30 misses: {misses}")
+            snap1 = dst.read_bytes()
+            self.assertIn(b"// colgram-cg46-instant-notification-bypass", snap1)
+            self.assertIn(b"} else if (!notifyCheck || ApplicationLoader.isScreenOn || !ApplicationLoader.mainInterfacePaused", snap1)
+            self.assertFalse(cg36.apply_post_cg30(str(tmp), eol_patch_fn=_eol_patch))
+            self.assertEqual(dst.read_bytes(), snap1)
 
 
 if __name__ == "__main__":
