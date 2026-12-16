@@ -654,11 +654,11 @@ public final class ColgramBypassStabilityRegressionTest {
 
             java.lang.reflect.Field dc135CdField = ColgramTelegramWsBridge.class.getDeclaredField("DC135_DEAD_COOLDOWN_MS");
             dc135CdField.setAccessible(true);
-            check(dc135CdField.getLong(null) == 2_000L, "DC135_DEAD_COOLDOWN_MS must be 2_000L");
+            check(dc135CdField.getLong(null) == 0L, "CG46: DC135_DEAD_COOLDOWN_MS must be 0L (zero 4s blackout)");
 
             java.lang.reflect.Field dc135MaxField = ColgramTelegramWsBridge.class.getDeclaredField("DC135_MAX_BACKOFF_MS");
             dc135MaxField.setAccessible(true);
-            check(dc135MaxField.getLong(null) == 4_000L, "DC135_MAX_BACKOFF_MS must be 4_000L");
+            check(dc135MaxField.getLong(null) == 0L, "CG46: DC135_MAX_BACKOFF_MS must be 0L (zero DC135 blackout)");
 
             java.lang.reflect.Field dc135WifiField = ColgramTelegramWsBridge.class.getDeclaredField("DC135_WIFI_CONNECT_TIMEOUT_MS");
             dc135WifiField.setAccessible(true);

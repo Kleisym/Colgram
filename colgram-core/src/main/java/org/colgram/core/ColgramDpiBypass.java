@@ -293,6 +293,12 @@ public class ColgramDpiBypass {
             new java.util.concurrent.atomic.AtomicLong(0L);
     private static final java.util.concurrent.atomic.AtomicLong lastMainDcRxTimestampMs =
             new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicLong lastMainDcOrPushRxTimestampMs =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static volatile Runnable mainDcHealthCallback;
+    private static final java.util.concurrent.atomic.AtomicLong lastMainDcProactiveHealthCallbackAtMs =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final long IDLE_MAIN_DC_MIN_RESCHEDULE_MS = 2_000L;
 
     static int maxWorkerPoolThreadsForTest() {
         return MAX_WORKER_POOL_THREADS;
@@ -335,9 +341,10 @@ public class ColgramDpiBypass {
     static final int DIAL_GROUPS_TOTAL = 28;
     static final int DIAL_GROUPS_TELEGRAM_RESERVED = 12;
     /** Cap concurrent bulk media/News dials so Main-DC messaging always has instant slots (<100ms). */
-    static final int BULK_MEDIA_DIAL_CAP = 12;
-    /** CG36: Extended cold-dial burst pool (hot prewarmed Media-DC hits bypass this semaphore at 0ms). */
+    static final int BULK_MEDIA_DIAL_CAP = 24;
+    /** CG46: Extended cold-dial burst pool (hot prewarmed Media-DC hits bypass this semaphore at 0ms). */
     static final int BULK_MEDIA_DIAL_BURST_CAP = BULK_MEDIA_DIAL_CAP * 2;
+    static final int AMBIGUOUS_HOST_PEEK_TIMEOUT_MS = 40;
     private static final java.util.concurrent.Semaphore BULK_MEDIA_DIAL_SLOTS =
             new java.util.concurrent.Semaphore(BULK_MEDIA_DIAL_BURST_CAP, true);
 
@@ -820,6 +827,9 @@ public class ColgramDpiBypass {
     /** CG45: 0Hz when idle; 1Hz ticker ONLY while an active session has unanswered TX >= 48B. */
     static final long SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;
     static final long SILENT_WRITE_MIN_TX_BYTES = 48L;
+    /** CG46: Sub-57s /apiws & CGNAT idle Main-DC/Push keepalive threshold (fires at 42s idle). */
+    static final long IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS = 42_000L;
+    static final long MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS = 10_000L;
     static final long SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS = 2_500L;
     static final long SILENT_WRITE_MAIN_DC_L3_PROBE_MS = 3_000L;
     static final long SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;
@@ -995,11 +1005,17 @@ public class ColgramDpiBypass {
         void updateMainDcFromObfuscated2RawDc(int rawDcId) {
             if (ColgramTelegramWsBridge.Obfuscated2FrameSplitter.normalizeDcId(rawDcId) > 0) {
                 this.mainDc = !ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(rawDcId);
+                if (this.mainDc && manageWatchdog && telegram && !systemWide) {
+                    scheduleIdleMainDcWatchdogIfNeeded();
+                }
             }
         }
 
         void onClientTx(long nowMs) {
             this.lastTxAtMs = nowMs;
+            if (upstream instanceof ColgramTelegramWsBridge.WsSession) {
+                ((ColgramTelegramWsBridge.WsSession) upstream).lastTxAtMs = nowMs;
+            }
             if (pendingReplySinceMs == 0L) {
                 pendingReplySinceMs = nowMs;
             }
@@ -1025,6 +1041,9 @@ public class ColgramDpiBypass {
                 firstUnansweredTxAtMs = nowMs;
             }
             this.lastTxAtMs = nowMs;
+            if (upstream instanceof ColgramTelegramWsBridge.WsSession) {
+                ((ColgramTelegramWsBridge.WsSession) upstream).lastTxAtMs = nowMs;
+            }
             if (pendingReplySinceMs == 0L
                     && (!hasReceivedUpstreamRx
                         || this.txBytesSinceReply >= MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES)) {
@@ -1036,9 +1055,25 @@ public class ColgramDpiBypass {
             }
         }
 
+        void onUpstreamControlRx(long nowMs) {
+            lastRxAtMs = nowMs;
+            if (upstream instanceof ColgramTelegramWsBridge.WsSession) {
+                ((ColgramTelegramWsBridge.WsSession) upstream).recordUpstreamActivityAt(nowMs);
+            }
+            if (!systemWide) {
+                lastRxTimestampMs.set(nowMs);
+                if (mainDc) {
+                    lastMainDcOrPushRxTimestampMs.set(nowMs);
+                }
+            }
+        }
+
         void onUpstreamRx(long nowMs) {
             hasReceivedUpstreamRx = true;
             lastRxAtMs = nowMs;
+            if (upstream instanceof ColgramTelegramWsBridge.WsSession) {
+                ((ColgramTelegramWsBridge.WsSession) upstream).recordUpstreamActivityAt(nowMs);
+            }
             pendingReplySinceMs = 0L;
             firstUnansweredTxAtMs = 0L;
             silentProbeFiredForTxAtMs = 0L;
@@ -1047,6 +1082,7 @@ public class ColgramDpiBypass {
                 lastRxTimestampMs.set(nowMs);
                 if (mainDc) {
                     lastMainDcRxTimestampMs.set(nowMs);
+                    lastMainDcOrPushRxTimestampMs.set(nowMs);
                 }
                 if (manageWatchdog && telegram && isSilentWriteWatchdogRunningForTest()) {
                     maybeStopSilentWriteWatchdogIfIdle();
@@ -1059,6 +1095,7 @@ public class ColgramDpiBypass {
             (systemWide ? SYSTEM_WIDE_SESSIONS : ACTIVE_SESSIONS).remove(this);
             if (!systemWide) {
                 maybeStopSilentWriteWatchdogIfIdle();
+                maybeStopIdleMainDcWatchdogIfEmpty();
             }
             closeQuietly(upstream);
             abortClientSocketFast(client);
@@ -1103,6 +1140,9 @@ public class ColgramDpiBypass {
         session.manageWatchdog = true;
         if (!systemWide && telegram) {
             scheduleSilentWriteWatchdogIfNeeded();
+            if (mainDc) {
+                scheduleIdleMainDcWatchdogIfNeeded();
+            }
         }
         return session;
     }
@@ -1233,6 +1273,9 @@ public class ColgramDpiBypass {
             (session.systemWide ? SYSTEM_WIDE_SESSIONS : ACTIVE_SESSIONS).remove(session);
             if (!session.systemWide) {
                 maybeStopSilentWriteWatchdogIfIdle();
+                if (session.mainDc) {
+                    maybeStopIdleMainDcWatchdogIfEmpty();
+                }
             }
         }
     }
@@ -1323,6 +1366,191 @@ public class ColgramDpiBypass {
                 maybeStopSilentWriteWatchdogIfIdle();
             }
         } catch (Throwable ignored) {}
+    }
+
+    private static final Object IDLE_MAIN_DC_WATCHDOG_LOCK = new Object();
+    private static volatile java.util.concurrent.ScheduledThreadPoolExecutor idleMainDcScheduler;
+    private static volatile java.util.concurrent.ScheduledFuture<?> idleMainDcWatchdogTask;
+
+    static boolean hasLiveMainDcSession() {
+        if (ACTIVE_SESSIONS.isEmpty()) return false;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s == null || !s.telegram || s.systemWide || !s.mainDc) continue;
+            if (s.client != null && s.client.isClosed()) continue;
+            return true;
+        }
+        return false;
+    }
+
+    static boolean isInteractiveOrAlwaysBackgroundActive() {
+        return ColgramConfig.isAlwaysBackgroundEnabled()
+                || isScreenInteractiveForKeepalive()
+                || ColgramUiBridge.isAppInForeground();
+    }
+
+    private static long sessionLatestActivityMs(ActiveSession s) {
+        long latest = Math.max(s.createdAtMs, Math.max(s.lastTxAtMs, s.lastRxAtMs));
+        if (s.upstream instanceof ColgramTelegramWsBridge.WsSession) {
+            ColgramTelegramWsBridge.WsSession ws = (ColgramTelegramWsBridge.WsSession) s.upstream;
+            latest = Math.max(latest, Math.max(ws.createdAtMs, Math.max(ws.lastTxAtMs, ws.lastRxAtMs)));
+        }
+        return latest;
+    }
+
+    private static long computeNextIdleMainDcCheckDelayMs(long nowMs) {
+        long minRemaining = Long.MAX_VALUE;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s == null || !s.telegram || s.systemWide || !s.mainDc) continue;
+            if (s.client != null && s.client.isClosed()) continue;
+            long latest = sessionLatestActivityMs(s);
+            long elapsed = (latest > 0L && nowMs >= latest) ? (nowMs - latest) : 0L;
+            long remaining = IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS - elapsed;
+            if (remaining < minRemaining) {
+                minRemaining = remaining;
+            }
+        }
+        if (minRemaining == Long.MAX_VALUE) {
+            return IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS;
+        }
+        if (minRemaining <= 0L) {
+            return MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS;
+        }
+        return Math.max(IDLE_MAIN_DC_MIN_RESCHEDULE_MS, minRemaining);
+    }
+
+    static void scheduleIdleMainDcWatchdogIfNeeded() {
+        if (!hasLiveMainDcSession()) {
+            maybeStopIdleMainDcWatchdogIfEmpty();
+            return;
+        }
+        synchronized (IDLE_MAIN_DC_WATCHDOG_LOCK) {
+            if (!hasLiveMainDcSession()) {
+                maybeStopIdleMainDcWatchdogIfEmpty();
+                return;
+            }
+            java.util.concurrent.ScheduledFuture<?> existing = idleMainDcWatchdogTask;
+            if (existing != null && !existing.isCancelled() && !existing.isDone()) {
+                return;
+            }
+            scheduleIdleMainDcOneShotLocked(computeNextIdleMainDcCheckDelayMs(safeElapsedRealtime()));
+        }
+    }
+
+    private static void scheduleIdleMainDcOneShotLocked(long delayMs) {
+        java.util.concurrent.ScheduledThreadPoolExecutor sched = idleMainDcScheduler;
+        if (sched == null || sched.isShutdown()) {
+            sched = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = new Thread(r, "colgram-idle-maindc-wd");
+                t.setDaemon(true);
+                t.setUncaughtExceptionHandler((th, ex) ->
+                        safeLogW("Idle Main-DC watchdog uncaught: " + ex));
+                return t;
+            });
+            sched.setKeepAliveTime(5L, java.util.concurrent.TimeUnit.SECONDS);
+            sched.allowCoreThreadTimeOut(true);
+            sched.setRemoveOnCancelPolicy(true);
+            idleMainDcScheduler = sched;
+        }
+        idleMainDcWatchdogTask = sched.schedule(
+                ColgramDpiBypass::runIdleMainDcWatchdogTick,
+                Math.max(IDLE_MAIN_DC_MIN_RESCHEDULE_MS, delayMs),
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    private static void maybeStopIdleMainDcWatchdogIfEmpty() {
+        if (hasLiveMainDcSession()) return;
+        synchronized (IDLE_MAIN_DC_WATCHDOG_LOCK) {
+            if (hasLiveMainDcSession()) return;
+            java.util.concurrent.ScheduledFuture<?> task = idleMainDcWatchdogTask;
+            idleMainDcWatchdogTask = null;
+            if (task != null) {
+                task.cancel(false);
+            }
+        }
+    }
+
+    static boolean isIdleMainDcWatchdogRunningForTest() {
+        java.util.concurrent.ScheduledFuture<?> task = idleMainDcWatchdogTask;
+        return task != null && !task.isCancelled() && !task.isDone();
+    }
+
+    private static void runIdleMainDcWatchdogTick() {
+        try {
+            if (!hasLiveMainDcSession()) {
+                maybeStopIdleMainDcWatchdogIfEmpty();
+                return;
+            }
+            checkIdleMainDcKeepaliveIfNeeded();
+            if (!hasLiveMainDcSession()) {
+                maybeStopIdleMainDcWatchdogIfEmpty();
+                return;
+            }
+            synchronized (IDLE_MAIN_DC_WATCHDOG_LOCK) {
+                if (!hasLiveMainDcSession()) {
+                    idleMainDcWatchdogTask = null;
+                    return;
+                }
+                scheduleIdleMainDcOneShotLocked(computeNextIdleMainDcCheckDelayMs(safeElapsedRealtime()));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static boolean checkIdleMainDcKeepaliveIfNeeded() {
+        return checkIdleMainDcKeepaliveAt(safeElapsedRealtime(), isInteractiveOrAlwaysBackgroundActive());
+    }
+
+    static boolean checkIdleMainDcKeepaliveAt(long nowMs, boolean interactiveOrAlwaysBg) {
+        if (isOverlayVpnActive() || !interactiveOrAlwaysBg) return false;
+        boolean needProactiveKeepalive = false;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s == null || !s.telegram || s.systemWide || !s.mainDc) continue;
+            if (s.client != null && s.client.isClosed()) continue;
+            if (s.upstream instanceof ColgramTelegramWsBridge.WsSession
+                    && ((ColgramTelegramWsBridge.WsSession) s.upstream).isClosed()) {
+                return notifyMainDcHealthCallback(true, nowMs);
+            }
+            long latestActivityMs = sessionLatestActivityMs(s);
+            if (latestActivityMs <= 0L || nowMs < latestActivityMs) continue;
+            if ((nowMs - latestActivityMs) >= IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS) {
+                needProactiveKeepalive = true;
+            }
+        }
+        if (needProactiveKeepalive) {
+            return notifyMainDcHealthCallback(false, nowMs);
+        }
+        return false;
+    }
+
+    static boolean notifyMainDcHealthCallback(boolean immediate, long nowMs) {
+        Runnable cb = mainDcHealthCallback;
+        if (cb == null) return false;
+        if (!immediate) {
+            synchronized (IDLE_MAIN_DC_WATCHDOG_LOCK) {
+                long prev = lastMainDcProactiveHealthCallbackAtMs.get();
+                if (prev > 0L && nowMs >= prev
+                        && (nowMs - prev) < MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS) {
+                    return false;
+                }
+                lastMainDcProactiveHealthCallbackAtMs.set(nowMs);
+            }
+        }
+        try {
+            cb.run();
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    static boolean onMainDcUpstreamClosedUnexpectedly(ActiveSession tracked, boolean clientClosedFirst) {
+        if (tracked == null || !tracked.telegram || tracked.systemWide || !tracked.mainDc) {
+            return false;
+        }
+        if (clientClosedFirst || tracked.closed.get()) {
+            return false;
+        }
+        if (tracked.client != null && tracked.client.isClosed()) {
+            return false;
+        }
+        return notifyMainDcHealthCallback(true, safeElapsedRealtime());
     }
 
     /**
@@ -1637,6 +1865,8 @@ public class ColgramDpiBypass {
         uiActiveNotifiedForRun.set(false);
         lastRxTimestampMs.set(0L);
         lastMainDcRxTimestampMs.set(0L);
+        lastMainDcOrPushRxTimestampMs.set(0L);
+        lastMainDcProactiveHealthCallbackAtMs.set(0L);
         int closed = ColgramTelegramWsBridge.drainPrewarmedPool();
         for (ActiveSession s : ACTIVE_SESSIONS) {
             if (s != null && s.closeNow()) {
@@ -1644,6 +1874,7 @@ public class ColgramDpiBypass {
             }
         }
         maybeStopSilentWriteWatchdogIfIdle();
+        maybeStopIdleMainDcWatchdogIfEmpty();
         for (Socket dial : new java.util.ArrayList<>(ACTIVE_DIAL_SOCKETS)) {
             if (dial != null && ACTIVE_DIAL_SOCKETS.remove(dial)) {
                 closeQuietly(dial);
@@ -3791,13 +4022,95 @@ public class ColgramDpiBypass {
                     && ColgramTelegramDcAddresses.isAmbiguousMediaCandidateHost(destHost)) {
                 final long peekStartEpoch = currentNetworkEpoch();
                 final boolean peekViaL3 = strictL3AmbiguousEligible;
+                final int predictedSignedDc = ColgramTelegramDcAddresses.signedDcIdFor(destHost);
+                final boolean predictedMedia = predictedSignedDc < 0;
+                final int predictedNormDc = Math.abs(predictedSignedDc);
+                final boolean peekUseProtVpn = (call == null) || sysWideCall;
+                final ColgramDohResolver.SocketProtector peekProt = activeProtVpn != null ? activeProtVpn::protect : null;
+                final ColgramNativeDesync.FdProtector peekFdProt = activeProtVpn != null ? activeProtVpn::protect : null;
+                final boolean predictedHot = !peekViaL3 && predictedNormDc > 0
+                        && ColgramTelegramWsBridge.hasPrewarmed(
+                                predictedNormDc, predictedMedia, sysWideCall, peekUseProtVpn);
+                java.util.concurrent.CompletableFuture<ColgramTelegramWsBridge.WsSession> parallelWsFuture = null;
+                if (!peekViaL3 && !predictedHot && predictedSignedDc != 0) {
+                    final java.util.concurrent.CompletableFuture<ColgramTelegramWsBridge.WsSession> f =
+                            new java.util.concurrent.CompletableFuture<>();
+                    if (executeDialRace(() -> {
+                        ColgramTelegramWsBridge.WsSession dialed = null;
+                        try {
+                            dialed = ColgramTelegramWsBridge.dialSignedDc(
+                                    predictedSignedDc, peekProt, peekFdProt, peekUseProtVpn);
+                        } catch (Throwable ignored) {}
+                        if (!f.complete(dialed)) {
+                            closeQuietly(dialed);
+                        }
+                    })) {
+                        parallelWsFuture = f;
+                    }
+                }
                 out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
                 out.flush();
                 client.setSoTimeout(0);
-                byte[] peek = ColgramInitialPacketReader.readInitialPacket(client, 64, 4096, 500, 200);
-                if (peek.length == 0) {
-                    closeQuietly(client);
-                    return;
+                byte[] peek = ColgramInitialPacketReader.readInitialPacket(
+                        client, 64, 4096, AMBIGUOUS_HOST_PEEK_TIMEOUT_MS, 200);
+                if (peek.length < 64 && !ColgramTlsMimic.looksLikeClientHello(peek)) {
+                    ColgramTelegramWsBridge.WsSession slowWs = null;
+                    if (!peekViaL3 && predictedNormDc > 0
+                            && ColgramTelegramWsBridge.hasPrewarmed(
+                                    predictedNormDc, predictedMedia, sysWideCall, peekUseProtVpn)) {
+                        discardSpeculativeWsFuture(parallelWsFuture);
+                        parallelWsFuture = null;
+                        slowWs = ColgramTelegramWsBridge.dialSignedDc(
+                                predictedSignedDc, peekProt, peekFdProt, peekUseProtVpn);
+                    } else if (parallelWsFuture != null && !peekViaL3) {
+                        try {
+                            slowWs = parallelWsFuture.get(
+                                    ColgramTelegramWsBridge.maxDialWallMs(),
+                                    java.util.concurrent.TimeUnit.MILLISECONDS);
+                        } catch (Throwable ignored) {}
+                        if (slowWs == null || slowWs.isClosed()) {
+                            closeQuietly(slowWs);
+                            slowWs = (predictedSignedDc != 0)
+                                    ? ColgramTelegramWsBridge.dialSignedDc(
+                                            predictedSignedDc, peekProt, peekFdProt, peekUseProtVpn)
+                                    : ColgramTelegramWsBridge.dialProtected(
+                                            destHost, destPort, peekProt, peekFdProt, isMedia, peekUseProtVpn);
+                        }
+                    } else {
+                        discardSpeculativeWsFuture(parallelWsFuture);
+                        parallelWsFuture = null;
+                        if (peekViaL3) {
+                            slowWs = dialWssViaL3RelayCascade(destHost, destPort, isMedia, peekProt);
+                        } else if (predictedSignedDc != 0) {
+                            slowWs = ColgramTelegramWsBridge.dialSignedDc(
+                                    predictedSignedDc, peekProt, peekFdProt, peekUseProtVpn);
+                        } else {
+                            slowWs = ColgramTelegramWsBridge.dialProtected(
+                                    destHost, destPort, peekProt, peekFdProt, isMedia, peekUseProtVpn);
+                        }
+                    }
+                    if (slowWs != null) {
+                        boolean forcePatch = ((call == null || call.systemWide) && !wsEdgeHost && predictedSignedDc != 0);
+                        slowWs.forcePatchDc = forcePatch;
+                        slowWs.requestedDestHost = destHost;
+                        slowWs.requestedDestPort = destPort;
+                        slowWs.requestedProxyHop = false;
+                        slowWs.requestedStartEpoch = peekStartEpoch;
+                        if (!peekViaL3 && peekStartEpoch == currentNetworkEpoch()) {
+                            onDirectLayer1Success();
+                            int wsBucket = dcBucketForSignedDc(slowWs.rawDcId != 0 ? slowWs.rawDcId : slowWs.dcId);
+                            if (wsBucket == 0) wsBucket = dcBucket;
+                            dcWsPreferred.set(wsBucket, 1);
+                            dcBackoffUntil.set(wsBucket, 0L);
+                        }
+                        if (call == null) {
+                            publishUpstream(generation, UPSTREAM_SOCKET);
+                            relayedConnections.incrementAndGet();
+                        }
+                        pipeOverWebSocketWithPrefetch(client, slowWs, call, generation, peekViaL3, peek);
+                        handedOff = true;
+                        return;
+                    }
                 }
                 if (peek.length >= 64 && !ColgramTlsMimic.looksLikeClientHello(peek)) {
                     int clientRawDc = ColgramTelegramWsBridge.extractRawDcFromObfuscated2(peek, peek.length);
@@ -3806,26 +4119,46 @@ public class ColgramDpiBypass {
                     int effectiveNormDc = Math.abs(effectiveSignedDc);
                     boolean canHotEffective = !peekViaL3 && effectiveNormDc > 0
                             && ColgramTelegramWsBridge.hasPrewarmed(
-                                    effectiveNormDc, effectiveMedia, sysWideCall, (call == null) || sysWideCall);
-                    if (effectiveMedia && !canHotEffective && !peekViaL3) {
-                        if (!BULK_MEDIA_DIAL_SLOTS.tryAcquire(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                            abortClientSocketFast(client);
-                            return;
+                                    effectiveNormDc, effectiveMedia, sysWideCall, peekUseProtVpn);
+                    ColgramTelegramWsBridge.WsSession peekWs = null;
+                    if (!peekViaL3 && !canHotEffective && parallelWsFuture != null
+                            && effectiveSignedDc == predictedSignedDc) {
+                        try {
+                            peekWs = parallelWsFuture.get(
+                                    ColgramTelegramWsBridge.maxDialWallMs(),
+                                    java.util.concurrent.TimeUnit.MILLISECONDS);
+                        } catch (Throwable ignored) {}
+                        if (peekWs != null && peekWs.isClosed()) {
+                            closeQuietly(peekWs);
+                            peekWs = null;
                         }
-                        bulkMediaSlotHeld = true;
+                    } else if (parallelWsFuture != null) {
+                        discardSpeculativeWsFuture(parallelWsFuture);
+                        parallelWsFuture = null;
                     }
-                    ColgramDohResolver.SocketProtector peekProt = activeProtVpn != null ? activeProtVpn::protect : null;
-                    ColgramNativeDesync.FdProtector peekFdProt = activeProtVpn != null ? activeProtVpn::protect : null;
-                    ColgramTelegramWsBridge.WsSession peekWs;
-                    try {
-                        peekWs = peekViaL3
-                                ? dialWssViaL3RelayCascade(destHost, destPort, effectiveMedia, peekProt)
-                                : ColgramTelegramWsBridge.dialSignedDc(
-                                        effectiveSignedDc, peekProt, peekFdProt, (call == null) || sysWideCall);
-                    } finally {
-                        if (bulkMediaSlotHeld) {
-                            BULK_MEDIA_DIAL_SLOTS.release();
-                            bulkMediaSlotHeld = false;
+                    if (peekWs == null) {
+                        if (effectiveMedia && !canHotEffective && !peekViaL3) {
+                            bulkMediaSlotHeld = BULK_MEDIA_DIAL_SLOTS.tryAcquire(
+                                    8_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            if (!isSessionListenerAlive(call, generation) || client.isClosed()) {
+                                if (bulkMediaSlotHeld) {
+                                    BULK_MEDIA_DIAL_SLOTS.release();
+                                    bulkMediaSlotHeld = false;
+                                }
+                                closeQuietly(client);
+                                return;
+                            }
+                        }
+                        try {
+                            peekWs = peekViaL3
+                                    ? dialWssViaL3RelayCascade(destHost, destPort, effectiveMedia, peekProt)
+                                    : ColgramTelegramWsBridge.dialSignedDc(
+                                            effectiveSignedDc, peekProt, peekFdProt, peekUseProtVpn);
+                        } finally {
+                            if (bulkMediaSlotHeld) {
+                                BULK_MEDIA_DIAL_SLOTS.release();
+                                bulkMediaSlotHeld = false;
+                            }
                         }
                     }
                     if (peekWs != null) {
@@ -3851,7 +4184,7 @@ public class ColgramDpiBypass {
                                 if (!peekViaL3 && wasPrewarm && isSessionListenerAlive(call, generation) && !client.isClosed()) {
                                     ColgramTelegramWsBridge.evictPrewarmedBucket(effectiveSignedDc);
                                     peekWs = ColgramTelegramWsBridge.dialFreshForDc(
-                                            effectiveSignedDc, peekProt, peekFdProt, (call == null) || sysWideCall);
+                                            effectiveSignedDc, peekProt, peekFdProt, peekUseProtVpn);
                                     if (peekWs != null) {
                                         peekWs.forcePatchDc = forcePatch;
                                         byte[] retryInit = java.util.Arrays.copyOf(peek, peek.length);
@@ -3894,6 +4227,7 @@ public class ColgramDpiBypass {
                         triggerL3WhitelistProbeAsync();
                     }
                 }
+                discardSpeculativeWsFuture(parallelWsFuture);
                 if (bulkMediaSlotHeld) {
                     BULK_MEDIA_DIAL_SLOTS.release();
                     bulkMediaSlotHeld = false;
@@ -3919,13 +4253,12 @@ public class ColgramDpiBypass {
                             normSignedDc, true, sysWideCall, (call == null) || sysWideCall);
                 }
                 if (hotPrewarmMediaHit == null) {
-                    if (!BULK_MEDIA_DIAL_SLOTS.tryAcquire(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                        out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
-                        out.flush();
+                    if (BULK_MEDIA_DIAL_SLOTS.tryAcquire(8_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        bulkMediaSlotHeld = true;
+                    } else if (!isSessionListenerAlive(call, generation) || client.isClosed()) {
                         closeQuietly(client);
                         return;
                     }
-                    bulkMediaSlotHeld = true;
                 }
             }
             if (sysWideCall && !isTelegramTarget) {
@@ -5221,12 +5554,25 @@ public class ColgramDpiBypass {
         boolean interactive = isScreenInteractiveForKeepalive();
         boolean throttled = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
         boolean doze = ctx != null && ColgramPowerGuard.isDeviceIdle(ctx);
-        return computeCellularKeepaliveMode(interactive, fgOrSysWide, throttled, doze);
+        boolean alwaysBgOrMainDc = ColgramConfig.isAlwaysBackgroundEnabled() || hasLiveMainDcSession();
+        return computeCellularKeepaliveMode(interactive, fgOrSysWide, throttled, doze, alwaysBgOrMainDc);
     }
 
     static int computeCellularKeepaliveMode(boolean screenInteractive, boolean foregroundOrSystemWide,
                                             boolean shouldThrottle, boolean deviceIdle) {
         if (deviceIdle) return KEEPALIVE_MODE_DOZE;
+        if (screenInteractive && foregroundOrSystemWide && !shouldThrottle) {
+            return KEEPALIVE_MODE_ACTIVE;
+        }
+        return KEEPALIVE_MODE_ECO;
+    }
+
+    static int computeCellularKeepaliveMode(boolean screenInteractive, boolean foregroundOrSystemWide,
+                                            boolean shouldThrottle, boolean deviceIdle,
+                                            boolean alwaysBgOrMainDcActive) {
+        if (deviceIdle && !alwaysBgOrMainDcActive && !foregroundOrSystemWide) {
+            return KEEPALIVE_MODE_DOZE;
+        }
         if (screenInteractive && foregroundOrSystemWide && !shouldThrottle) {
             return KEEPALIVE_MODE_ACTIVE;
         }
@@ -5291,11 +5637,14 @@ public class ColgramDpiBypass {
         android.content.Context ctx = appContext;
         boolean doze = ctx != null && ColgramPowerGuard.isDeviceIdle(ctx);
         boolean throttled = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
-        int tgMode = computeCellularKeepaliveMode(activeInteractive, appForeground, throttled, doze);
-        int sysMode = computeCellularKeepaliveMode(activeInteractive, true, throttled, doze);
+        boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+        int tgMode = computeCellularKeepaliveMode(
+                activeInteractive, appForeground, throttled, doze, alwaysBg || hasLiveMainDcSession());
+        int mainDcMode = computeCellularKeepaliveMode(activeInteractive, appForeground, throttled, doze, true);
+        int sysMode = computeCellularKeepaliveMode(activeInteractive, true, throttled, doze, true);
         int retuned = 0;
         for (ActiveSession s : ACTIVE_SESSIONS) {
-            if (s != null && retuneSessionKeepalive(s, tgMode)) {
+            if (s != null && retuneSessionKeepalive(s, s.mainDc ? mainDcMode : tgMode)) {
                 retuned++;
             }
         }
@@ -5310,8 +5659,9 @@ public class ColgramDpiBypass {
     private static boolean retuneSessionKeepalive(ActiveSession s, int mode) {
         Socket sock = extractUpstreamSocket(s.upstream);
         if (sock == null || sock.isClosed()) return false;
+        int effectiveMode = (s.mainDc && mode == KEEPALIVE_MODE_DOZE) ? KEEPALIVE_MODE_ECO : mode;
         try {
-            int[] p = keepaliveParamsForMode(cellularNetwork, mode);
+            int[] p = keepaliveParamsForMode(cellularNetwork, effectiveMode);
             return ColgramNativeDesync.applySocketKeepalive(sock, p[0], p[1], p[2], p[3]);
         } catch (Throwable ignored) {
             return false;
@@ -7186,6 +7536,7 @@ public class ColgramDpiBypass {
                 if (relayHost != null && relayPort > 0) {
                     ColgramProxyChain.recordRelayStreamDelta(relayHost, relayPort, -1);
                 }
+                onMainDcUpstreamClosedUnexpectedly(tracked, clientClosedFirst.get());
                 unregisterActiveSession(tracked);
                 if (!firstReplySeen.get() && !clientClosedFirst.get()
                         && startEpoch == currentNetworkEpoch()) {
@@ -7891,6 +8242,14 @@ public class ColgramDpiBypass {
         return last > 0L && windowMs > 0L && (safeElapsedRealtime() - last) <= windowMs;
     }
 
+    public static void setMainDcHealthCallback(Runnable callback) {
+        mainDcHealthCallback = callback;
+    }
+
+    static Runnable getMainDcHealthCallbackForTest() {
+        return mainDcHealthCallback;
+    }
+
     public static boolean hasRecentMainDcRxWithin(long windowMs) {
         return hasRecentMainDcRxWithinAt(safeElapsedRealtime(), windowMs);
     }
@@ -7900,8 +8259,26 @@ public class ColgramDpiBypass {
         return last > 0L && windowMs > 0L && nowMs >= last && (nowMs - last) <= windowMs;
     }
 
+    public static boolean hasRecentMainDcOrPushRxWithin(long windowMs) {
+        return hasRecentMainDcOrPushRxWithinAt(safeElapsedRealtime(), windowMs);
+    }
+
+    static boolean hasRecentMainDcOrPushRxWithinAt(long nowMs, long windowMs) {
+        if (windowMs <= 0L) return false;
+        long last = Math.max(lastMainDcRxTimestampMs.get(), lastMainDcOrPushRxTimestampMs.get());
+        return last > 0L && nowMs >= last && (nowMs - last) <= windowMs;
+    }
+
     static void recordMainDcRxForTest(long nowMs) {
         lastMainDcRxTimestampMs.set(Math.max(0L, nowMs));
+    }
+
+    static void recordMainDcOrPushRxForTest(long nowMs) {
+        lastMainDcOrPushRxTimestampMs.set(Math.max(0L, nowMs));
+    }
+
+    static void resetMainDcHealthCallbackStateForTest() {
+        lastMainDcProactiveHealthCallbackAtMs.set(0L);
     }
 
     private static void recordMainDcRx(long bytes, long nowMs) {
@@ -7910,6 +8287,7 @@ public class ColgramDpiBypass {
         }
         if (nowMs > 0L) {
             lastMainDcRxTimestampMs.set(nowMs);
+            lastMainDcOrPushRxTimestampMs.set(nowMs);
         }
     }
 
@@ -7933,6 +8311,8 @@ public class ColgramDpiBypass {
         completedRelays.set(0);
         lastRxTimestampMs.set(0L);
         lastMainDcRxTimestampMs.set(0L);
+        lastMainDcOrPushRxTimestampMs.set(0L);
+        lastMainDcProactiveHealthCallbackAtMs.set(0L);
     }
 
     public static void resetRawFailureState() {
@@ -8832,6 +9212,8 @@ public class ColgramDpiBypass {
                 !ColgramTelegramWsBridge.Obfuscated2FrameSplitter.isMediaDcId(
                         session.rawDcId != 0 ? session.rawDcId : session.dcId));
         final boolean isSysWide = (call != null && call.systemWide);
+        final java.util.concurrent.atomic.AtomicBoolean clientClosedFirst =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         final ActiveSession tracked = registerActiveSession(client, session, true, mainDc, isSysWide);
         tracked.viaL3Relay = viaL3Relay;
         tracked.onClientTx(safeElapsedRealtime(), 0);
@@ -8841,7 +9223,17 @@ public class ColgramDpiBypass {
                 InputStream cin = client.getInputStream();
                 buffer = borrowHighSpeedRelayBuffer();
                 int len;
-                while ((len = cin.read(buffer)) != -1) {
+                while (true) {
+                    try {
+                        len = cin.read(buffer);
+                    } catch (java.io.IOException readErr) {
+                        clientClosedFirst.set(true);
+                        throw readErr;
+                    }
+                    if (len == -1) {
+                        clientClosedFirst.set(true);
+                        break;
+                    }
                     tracked.onClientTx(safeElapsedRealtime(), len);
                     tracked.writingUpstream = true;
                     try {
@@ -8853,6 +9245,9 @@ public class ColgramDpiBypass {
                     if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(len);
                 }
             } catch (Throwable ignored) {
+                if (!clientClosedFirst.get() && client.isClosed()) {
+                    clientClosedFirst.set(true);
+                }
             } finally {
                 recycleHighSpeedRelayBuffer(buffer);
                 unregisterActiveSession(tracked);
@@ -8894,9 +9289,10 @@ public class ColgramDpiBypass {
                                     + " sni=" + session.sniHost + " bytes=" + count + " (sysdpi-peek)");
                         }
                     }
-                });
+                }, () -> tracked.onUpstreamControlRx(safeElapsedRealtime()));
             } catch (Throwable ignored) {
             } finally {
+                onMainDcUpstreamClosedUnexpectedly(tracked, clientClosedFirst.get());
                 unregisterActiveSession(tracked);
                 abortClientSocketFast(client);
                 closeQuietly(session);
@@ -8996,6 +9392,12 @@ public class ColgramDpiBypass {
     private static void pipeOverWebSocket(final Socket client, final ColgramTelegramWsBridge.WsSession session,
                                           final CallListener call, final long generation,
                                           final boolean viaL3Relay) {
+        pipeOverWebSocketWithPrefetch(client, session, call, generation, viaL3Relay, null);
+    }
+
+    private static void pipeOverWebSocketWithPrefetch(final Socket client, final ColgramTelegramWsBridge.WsSession session,
+                                                      final CallListener call, final long generation,
+                                                      final boolean viaL3Relay, final byte[] prefetchedInit) {
         tuneSocketBuffers(client);
         final int strategy = pickStrategy();
         final java.util.concurrent.atomic.AtomicLong fromTarget =
@@ -9059,6 +9461,11 @@ public class ColgramDpiBypass {
                 InputStream cin = client.getInputStream();
                 byte[] initBuf = new byte[4096];
                 int initLen = 0;
+                if (prefetchedInit != null && prefetchedInit.length > 0) {
+                    int copyLen = Math.min(prefetchedInit.length, initBuf.length);
+                    System.arraycopy(prefetchedInit, 0, initBuf, 0, copyLen);
+                    initLen = copyLen;
+                }
                 while (initLen < 64) {
                     int n;
                     try {
@@ -9380,7 +9787,7 @@ public class ColgramDpiBypass {
                                 addFromTargetBytes(count);
                                 if (tracked.mainDc) recordMainDcRx(count, rxNow);
                             }
-                        });
+                        }, () -> tracked.onUpstreamControlRx(safeElapsedRealtime()));
                         waitWhileFailoverOrInitPending(failoverMonitor, failoverInProgress, initPhasePending,
                                 totalS2C == 0L && !clientClosedFirst.get(), 6000L);
                         ColgramTelegramWsBridge.WsSession swapped = activeSessionRef.get();
@@ -9510,11 +9917,14 @@ public class ColgramDpiBypass {
                 if (wsRelayHost != null && wsRelayPort > 0) {
                     ColgramProxyChain.recordRelayStreamDelta(wsRelayHost, wsRelayPort, -1);
                 }
-                unregisterActiveSession(tracked);
                 boolean shouldCloseClient;
                 synchronized (handedOffFallback) {
                     shouldCloseClient = !handedOffFallback.get();
                 }
+                if (shouldCloseClient) {
+                    onMainDcUpstreamClosedUnexpectedly(tracked, clientClosedFirst.get());
+                }
+                unregisterActiveSession(tracked);
                 if (shouldCloseClient) {
                     if (!clientClosedFirst.get()) {
                         // Upstream WSS died first: send instant TCP RST to tgnet (<1ms) so tgnet
@@ -10241,6 +10651,8 @@ public class ColgramDpiBypass {
         final java.util.concurrent.atomic.AtomicLong lastRxAt =
                 new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
         final boolean isSysWide = (call != null && call.systemWide);
+        final java.util.concurrent.atomic.AtomicBoolean clientClosedFirst =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         final ActiveSession tracked = registerActiveSession(client, upstream, mainDc, mainDc, isSysWide);
 
         if (!executeWorker(() -> {
@@ -10251,7 +10663,17 @@ public class ColgramDpiBypass {
                 OutputStream dout = upstream.getOutputStream();
                 buf = borrowRelayBuffer();
                 int n;
-                while ((n = cin.read(buf)) != -1) {
+                while (true) {
+                    try {
+                        n = cin.read(buf);
+                    } catch (java.io.IOException readErr) {
+                        clientClosedFirst.set(true);
+                        throw readErr;
+                    }
+                    if (n == -1) {
+                        clientClosedFirst.set(true);
+                        break;
+                    }
                     dout.write(buf, 0, n);
                     flushIfDrained(cin, dout);
                     tracked.onClientTx(safeElapsedRealtime(), n);
@@ -10259,6 +10681,9 @@ public class ColgramDpiBypass {
                 }
                 cleanEof = true;
             } catch (Throwable err) {
+                if (!clientClosedFirst.get() && client.isClosed()) {
+                    clientClosedFirst.set(true);
+                }
                 closeQuietly(upstream);
                 closeQuietly(client);
             } finally {
@@ -10300,6 +10725,7 @@ public class ColgramDpiBypass {
         } catch (Throwable ignored) {
         } finally {
             recycleHighSpeedRelayBuffer(buf);
+            onMainDcUpstreamClosedUnexpectedly(tracked, clientClosedFirst.get());
             unregisterActiveSession(tracked);
             t2cDone.set(true);
             t2cLatch.countDown();
@@ -10809,6 +11235,11 @@ public class ColgramDpiBypass {
                     if (pendingLateInitial) {
                         pendingLateInitial = false;
                     }
+                    ActiveSession lateTracked = trackedRef.get();
+                    if (isLateInitialChunk && telegram && !looksTls && len >= 64 && lateTracked != null) {
+                        int lateRawDc = ColgramTelegramWsBridge.extractRawDcFromObfuscated2(buffer, len);
+                        lateTracked.updateMainDcFromObfuscated2RawDc(lateRawDc);
+                    }
                     boolean appendedToReplay = false;
                     ColgramTelegramWsBridge.WsSession activeWs;
                     Socket activeRaw;
@@ -11093,6 +11524,7 @@ public class ColgramDpiBypass {
                     cout.write(buffer, 0, len);
                     flushIfDrained(din, cout);
                 }
+                onMainDcUpstreamClosedUnexpectedly(trackedRef.get(), clientSideClosed.get());
             } else if (!clientSideClosed.get() && !client.isClosed()) {
                 if (telegram && call == null) publishUpstream(generation, UPSTREAM_SILENT);
                 safeLogW("upstream stayed silent (EOF) on " + dest.getRemoteSocketAddress());
@@ -11106,6 +11538,9 @@ public class ColgramDpiBypass {
                 recordSilentEndpoint(dest, telegram, overlayActive, wsCapable, startEpoch);
             }
         } catch (Throwable failed) {
+            if (firstReplySeen.get()) {
+                onMainDcUpstreamClosedUnexpectedly(trackedRef.get(), clientSideClosed.get());
+            }
             if (fromTarget.get() == 0L && !clientSideClosed.get() && !client.isClosed()) {
                 if (telegram && call == null) publishUpstream(generation, UPSTREAM_SILENT);
                 recordSilentEndpoint(dest, telegram, overlayActive, wsCapable, startEpoch);
@@ -11309,12 +11744,17 @@ public class ColgramDpiBypass {
                                     cout.write(buffer, 0, n);
                                     flushIfDrained(rawIn, cout);
                                 }
+                                onMainDcUpstreamClosedUnexpectedly(rawTracked, clientSideClosed.get());
                             }
                         } else {
                             closeQuietly(rawWinnerSock);
                             rawWinnerSock = null;
                         }
-                    } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {
+                        if (rawReplayWon) {
+                            onMainDcUpstreamClosedUnexpectedly(trackedRef.get(), clientSideClosed.get());
+                        }
+                    }
                 }
                 boolean wsPublished = false;
                 if (!rawReplayWon && canDialWsHandoff) {
@@ -11417,10 +11857,14 @@ public class ColgramDpiBypass {
                                         addFromTargetBytes(count);
                                         if (wsMainDc) recordMainDcRx(count, wsRxNow);
                                     }
-                                });
+                                }, () -> wsTracked.onUpstreamControlRx(safeElapsedRealtime()));
+                                onMainDcUpstreamClosedUnexpectedly(wsTracked, clientSideClosed.get());
                             }
                         }
                     } catch (Throwable ignored) {
+                        if (wsPublished) {
+                            onMainDcUpstreamClosedUnexpectedly(trackedRef.get(), clientSideClosed.get());
+                        }
                     }
                 }
                 // Layer 1 direct + WSS both failed -> automatic in-session Layer-2 L3-relay cascade (never non-Telegram system-wide)!
@@ -11473,6 +11917,9 @@ public class ColgramDpiBypass {
                                     cout.write(buffer, 0, n);
                                     flushIfDrained(l3In, cout);
                                 }
+                                if (l3Carried) {
+                                    onMainDcUpstreamClosedUnexpectedly(l3Tracked, clientSideClosed.get());
+                                }
                                 if (!l3Carried && !l3FromPreconnectPool) {
                                     boolean mainDcRecycleTarget = mainDc && isMainDcRecycleTarget(destHost, isMedia);
                                     penalizeL3Relay(l3Label, mainDcRecycleTarget);
@@ -11480,6 +11927,9 @@ public class ColgramDpiBypass {
                             }
                         }
                     } catch (Throwable ignored) {
+                        if (l3Carried) {
+                            onMainDcUpstreamClosedUnexpectedly(trackedRef.get(), clientSideClosed.get());
+                        }
                     }
                 }
             }

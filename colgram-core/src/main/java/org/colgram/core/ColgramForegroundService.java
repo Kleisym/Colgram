@@ -698,8 +698,16 @@ public class ColgramForegroundService extends Service {
         }
     }
 
+    static final long PUSH_RX_FRESHNESS_WAKE_MS = 28_000L;
+    static final long ALWAYS_BG_KEEPALIVE_PULSE_MS = 40_000L;
+
     static boolean shouldSkipRedundantAccountKick(int connectionState, int connectedStateConst) {
         return connectionState == connectedStateConst;
+    }
+
+    static boolean shouldSkipRedundantAccountKick(int connectionState, int connectedStateConst,
+                                                  boolean hasRecentMainDcOrPushRx) {
+        return connectionState == connectedStateConst && hasRecentMainDcOrPushRx;
     }
 
     static void kickActiveHumanAccounts(boolean triggerCheckConnection, boolean triggerGetDifference) {
@@ -737,6 +745,7 @@ public class ColgramForegroundService extends Service {
                         if (cachedUserBotField.getBoolean(user)) continue;
                     } catch (Throwable ignored) {}
                 }
+                boolean recentPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
                 Object cm = ColgramProxyManager.peekConnectionsManagerInstance(a);
                 boolean alreadyConnected = false;
                 if (cm != null && cachedCmGetConnectionState != null) {
@@ -744,7 +753,7 @@ public class ColgramForegroundService extends Service {
                         Object st = cachedCmGetConnectionState.invoke(cm);
                         if (st instanceof Integer) {
                             alreadyConnected = shouldSkipRedundantAccountKick(
-                                    (Integer) st, cachedConnectionStateConnected);
+                                    (Integer) st, cachedConnectionStateConnected, recentPushRx);
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -823,17 +832,23 @@ public class ColgramForegroundService extends Service {
         } else {
             screenOffSinceMs = 0L;
         }
-        // Eco cadence: 5m interactive background, 15m screen-off (30m under Smart/Ultra throttle).
+        // Eco cadence: 5m interactive background, 15m screen-off; capped <44s when Always-Background active.
+        boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+        boolean throttleBg = ColgramOptimizer.shouldThrottleBackgroundWork(this);
+        boolean recentPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
         long minIntervalMs = screenOn ? 300_000L : DOZE_KEEPALIVE_INTERVAL_MS;
-        if (!screenOn && !broadcastActive && !hasAnyBotTokens()
-                && ColgramOptimizer.shouldThrottleBackgroundWork(this)) {
+        if (!screenOn && !broadcastActive && !hasAnyBotTokens() && throttleBg) {
             minIntervalMs = DOZE_KEEPALIVE_INTERVAL_MS * 2L;
+        }
+        if ((alwaysBg && !throttleBg) || broadcastActive) {
+            minIntervalMs = Math.min(minIntervalMs, ALWAYS_BG_KEEPALIVE_PULSE_MS);
         }
         if (lastHumanSyncAtMs != 0L && now - lastHumanSyncAtMs < minIntervalMs) {
             return;
         }
         lastHumanSyncAtMs = now;
-        kickActiveHumanAccounts(false, false);
+        ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
+        kickActiveHumanAccounts(!recentPushRx, false);
     }
 
     @Override
@@ -893,11 +908,26 @@ public class ColgramForegroundService extends Service {
         return screenInteractive ? BG_SCREEN_ON_HEARTBEAT_MS : SCREEN_OFF_HEARTBEAT_MS;
     }
 
+    static long computeBackgroundHeartbeatMs(boolean foreground, boolean screenInteractive,
+                                             boolean alwaysBackgroundEnabled) {
+        if (foreground) return HEARTBEAT_MS;
+        if (alwaysBackgroundEnabled) return ALWAYS_BG_KEEPALIVE_PULSE_MS;
+        return screenInteractive ? BG_SCREEN_ON_HEARTBEAT_MS : SCREEN_OFF_HEARTBEAT_MS;
+    }
+
     static boolean shouldSkipIdleBackgroundHeartbeatWork(boolean foreground,
                                                          boolean hasBots,
                                                          boolean telegramConnected,
                                                          boolean localDpiBound) {
         return !foreground && !hasBots && telegramConnected && localDpiBound;
+    }
+
+    static boolean shouldSkipIdleBackgroundHeartbeatWork(boolean foreground,
+                                                         boolean hasBots,
+                                                         boolean telegramConnected,
+                                                         boolean localDpiBound,
+                                                         boolean recentMainDcOrPushRx) {
+        return !foreground && !hasBots && telegramConnected && localDpiBound && recentMainDcOrPushRx;
     }
 
     static long computeAdaptiveHeartbeatDelayMs(long baseMs, int intervalFactor,
@@ -937,25 +967,41 @@ public class ColgramForegroundService extends Service {
                         return;
                     }
                     final boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+                    final boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+                    final boolean recentPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
                     if (broadcastActive
                             || !shouldSkipIdleBackgroundHeartbeatWork(
                                     fg, hasAnyBotTokens(),
                                     ColgramProxyManager.isTelegramConnected(),
-                                    ColgramDpiBypass.isBound())) {
+                                    ColgramDpiBypass.isBound(),
+                                    recentPushRx)) {
                         ensurePollers();
+                    }
+                    if (!fg && alwaysBg) {
+                        ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
+                        if (!recentPushRx) {
+                            ensureHumanAccountBackgroundSync();
+                        }
                     }
                     synchronized (heartbeatLock) {
                         Handler curHandler = handler;
                         if (curHandler != null && heartbeat == this) {
+                            boolean warmOrHotThermal = ColgramPowerGuard.isWarmOrHotThermal(ColgramForegroundService.this);
+                            boolean throttleBgWork = ColgramOptimizer.shouldThrottleBackgroundWork(ColgramForegroundService.this);
                             long baseMs = computeBackgroundHeartbeatMs(
-                                    fg, ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this));
+                                    fg,
+                                    ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this),
+                                    alwaysBg);
                             long delay = computeAdaptiveHeartbeatDelayMs(
                                     baseMs,
                                     ColgramPowerGuard.intervalFactor(ColgramForegroundService.this),
                                     fg,
                                     broadcastActive,
-                                    ColgramPowerGuard.isWarmOrHotThermal(ColgramForegroundService.this),
-                                    ColgramOptimizer.shouldThrottleBackgroundWork(ColgramForegroundService.this));
+                                    warmOrHotThermal,
+                                    throttleBgWork);
+                            if (!fg && alwaysBg && !warmOrHotThermal && !throttleBgWork) {
+                                delay = Math.min(delay, ALWAYS_BG_KEEPALIVE_PULSE_MS);
+                            }
                             curHandler.postDelayed(this, delay);
                         }
                     }
@@ -1188,13 +1234,17 @@ public class ColgramForegroundService extends Service {
         }
         boolean[] preReapedMain = new boolean[1];
         int preReapedStalled = ColgramDpiBypass.reapStalledTcpSessions(preReapedMain);
-        if (!urgentBg && preReapedStalled == 0 && ColgramProxyManager.isTelegramConnected() && ColgramDpiBypass.isBound()) {
+        boolean recentMainDcOrPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
+        if (!urgentBg && preReapedStalled == 0 && ColgramProxyManager.isTelegramConnected()
+                && ColgramDpiBypass.isBound() && recentMainDcOrPushRx) {
             return;
         }
         if (!dozePulseInFlight.compareAndSet(false, true)) return;
         final android.content.BroadcastReceiver.PendingResult claimedPending = PENDING_DOZE_RESULT.get();
         PENDING_DOZE_RESULT.remove();
-        final boolean needWakeRecovery = urgentBg || preReapedStalled > 0 || !ColgramProxyManager.isTelegramConnected();
+        final boolean pushRxStale = !recentMainDcOrPushRx;
+        final boolean needWakeRecovery = urgentBg || preReapedStalled > 0 || !ColgramProxyManager.isTelegramConnected()
+                || pushRxStale;
         PowerManager.WakeLock wl = null;
         if (needWakeRecovery && (broadcastActive || !ColgramPowerGuard.shouldThrottle(app))) {
             try {
@@ -1221,9 +1271,10 @@ public class ColgramForegroundService extends Service {
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.restartIfDeadAndWait(2000L);
                 }
-                boolean reconnecting = disconnected || reaped > 0;
+                boolean reconnecting = disconnected || reaped > 0 || pushRxStale;
+                ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
                 if (urgentBg || reconnecting) {
-                    kickActiveHumanAccounts(false, false);
+                    kickActiveHumanAccounts(pushRxStale && !hasBots, false);
                 }
                 if (broadcastActive) {
                     kickBroadcastSchedulerIfActive();

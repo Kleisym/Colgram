@@ -167,7 +167,8 @@ class TestCg40VpnAndChatloadContracts(unittest.TestCase):
             self.assertIn("if (colgramDeferForConnect || colgramCanKickRetry)", t9_window)
             self.assertNotIn("|| colgramKnownNonEmpty)", t9_window.split("if (colgramDeferForConnect", 1)[1][:120])
             self.assertIn("!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()", t9_window)
-            self.assertIn("!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(6_000L)", t9_window)
+            self.assertIn("org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L)", t9_window)
+            self.assertIn("boolean colgramNoRecentMainDcRx6s = !colgramHasRecentMainRx6s;", t9_window)
             self.assertIn("colgramExitShimmerCap();", t9_window)
 
             # 4. ChatActivity:22504 showProgressView(false) guarded by !colgramDeferEmptyView (hoisted cleanly, no duplicate declaration)

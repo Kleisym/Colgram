@@ -2110,11 +2110,59 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
     }
 
+    private final java.util.HashSet<String> persistedNewsMessageKeys = new java.util.HashSet<>();
+
+    private void persistChannelBatchToStorage(MessagesController mc, long dialogId, @Nullable TLRPC.messages_Messages res) {
+        // colgram-cg46-news-persist-batch
+        if (mc == null || res == null || res.messages == null || res.messages.isEmpty() || dialogId == 0L) {
+            return;
+        }
+        TLRPC.TL_messages_messages persistRes = new TLRPC.TL_messages_messages();
+        synchronized (persistedNewsMessageKeys) {
+            if (persistedNewsMessageKeys.size() > 8192) {
+                persistedNewsMessageKeys.clear();
+            }
+            for (int i = 0, n = res.messages.size(); i < n; i++) {
+                TLRPC.Message m = res.messages.get(i);
+                if (m == null || m.id <= 0 || m instanceof TLRPC.TL_messageEmpty) {
+                    continue;
+                }
+                if (persistedNewsMessageKeys.add(dialogId + ":" + m.id)) {
+                    persistRes.messages.add(m);
+                }
+            }
+        }
+        if (persistRes.messages.isEmpty()) {
+            return;
+        }
+        if (res.users != null) {
+            persistRes.users.addAll(res.users);
+        }
+        if (res.chats != null) {
+            for (int i = 0, n = res.chats.size(); i < n; i++) {
+                TLRPC.Chat c = res.chats.get(i);
+                if (isSafeFullChat(c)) {
+                    persistRes.chats.add(c);
+                }
+            }
+        }
+        long channelId = -dialogId;
+        TLRPC.Chat memChat = mc.getChat(channelId);
+        if (isSafeFullChat(memChat) && !persistRes.chats.contains(memChat)) {
+            persistRes.chats.add(memChat);
+        }
+        MessagesStorage.getInstance(currentAccount).putMessages(persistRes, dialogId, -1, 0, false, 0, 0);
+    }
+
     private void launchChannelChatActivity(long chatId, int msgId) {
-        launchChannelChatActivity(chatId, msgId, null);
+        launchChannelChatActivity(chatId, msgId, null, null);
     }
 
     private void launchChannelChatActivity(long chatId, int msgId, @Nullable MessageObject msgObj) {
+        launchChannelChatActivity(chatId, msgId, msgObj, null);
+    }
+
+    private void launchChannelChatActivity(long chatId, int msgId, @Nullable MessageObject msgObj, @Nullable FeedPost post) {
         if (destroyed || isFinishing() || chatId <= 0L) {
             return;
         }
@@ -2124,8 +2172,28 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (msgId > 0) {
             args.putInt("message_id", msgId);
         }
+        args.putBoolean("colgram_from_news_feed", true);
         MessagesController mc = MessagesController.getInstance(currentAccount);
-        if (!mc.checkCanOpenChat(args, this, msgObj)) {
+        TLRPC.Chat memChat = mc.getChat(chatId);
+        TLRPC.Chat dispChat = resolveChatForDisplay(chatId);
+        String uname = post != null ? post.channelUsername : null;
+        if (TextUtils.isEmpty(uname) && dispChat != null && !TextUtils.isEmpty(dispChat.username)) {
+            uname = dispChat.username;
+        }
+        if (!TextUtils.isEmpty(uname)) {
+            String cleanUname = uname.startsWith("@") ? uname.substring(1).trim() : uname.trim();
+            if (!TextUtils.isEmpty(cleanUname)) {
+                args.putString("colgram_channel_username", cleanUname);
+            }
+        }
+        String title = post != null ? post.channelTitle : null;
+        if (TextUtils.isEmpty(title) && dispChat != null && !TextUtils.isEmpty(dispChat.title)) {
+            title = dispChat.title;
+        }
+        if (!TextUtils.isEmpty(title)) {
+            args.putString("colgram_channel_title", title);
+        }
+        if (isSafeFullChat(memChat) && !mc.checkCanOpenChat(args, this, msgObj)) {
             return;
         }
         if (msgObj != null) {
@@ -2136,6 +2204,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     }
 
     private void openChannelPost(FeedPost post) {
+        // colgram-cg46-news-instant-open
         if (post == null || destroyed || isFinishing() || post.chatId <= 0L) {
             return;
         }
@@ -2159,61 +2228,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
         TLRPC.Chat chat = resolveChatForOpen(post);
         if (isSafeFullChat(chat)) {
             ensureChatPersistedForOpen(chat);
-            launchChannelChatActivity(post.chatId, post.msgId, post.primaryMessageObject);
-            return;
         }
-
-        final int safeResolveFlags = ConnectionsManager.RequestFlagFailOnServerErrors
-                | ConnectionsManager.RequestFlagDoNotWaitFloodWait;
-
-        /* Fallback 1: resolve public channel username live so non-min chat + access_hash is guaranteed */
-        if (!TextUtils.isEmpty(post.channelUsername) && !isSharedFloodWaitActive()) {
-            final String cleanUsername = post.channelUsername.startsWith("@")
-                    ? post.channelUsername.substring(1) : post.channelUsername;
-            TLRPC.TL_contacts_resolveUsername req = new TLRPC.TL_contacts_resolveUsername();
-            req.username = cleanUsername;
-            final int[] reqIdHolder = new int[1];
-            int reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {
-                activeReqIds.remove(reqIdHolder[0]);
-                if (error != null && !TextUtils.isEmpty(error.text)) {
-                    int floodSec = ColgramNewsConfig.parseFloodWaitSeconds(error.text);
-                    if (floodSec > 0) {
-                        recordSharedFloodWait(floodSec);
-                    }
-                }
-                AndroidUtilities.runOnUIThread(() -> {
-                    if (destroyed || isFinishing()) {
-                        return;
-                    }
-                    if (error == null && response instanceof TLRPC.TL_contacts_resolvedPeer) {
-                        TLRPC.TL_contacts_resolvedPeer res = (TLRPC.TL_contacts_resolvedPeer) response;
-                        stripUnsafeChatsInPlace(res.chats);
-                        if (res.chats != null && !res.chats.isEmpty()) {
-                            MessagesController mc = MessagesController.getInstance(currentAccount);
-                            mc.putChats(res.chats, false);
-                            if (res.users != null && !res.users.isEmpty()) {
-                                mc.putUsers(res.users, false);
-                            }
-                            MessagesStorage.getInstance(currentAccount).putUsersAndChats(res.users, res.chats, true, true);
-                            for (int i = 0; i < res.chats.size(); i++) {
-                                cacheChat(res.chats.get(i));
-                            }
-                            long resolvedId = res.chats.get(0).id > 0L ? res.chats.get(0).id : post.chatId;
-                            launchChannelChatActivity(resolvedId, post.msgId, post.primaryMessageObject);
-                            return;
-                        }
-                    }
-                    openChannelPostViaGetChannelsOrStorage(post, safeResolveFlags);
-                });
-            }, safeResolveFlags);
-            reqIdHolder[0] = reqId;
-            if (reqId != 0) {
-                activeReqIds.add(reqId);
-            }
-            return;
-        }
-
-        openChannelPostViaGetChannelsOrStorage(post, safeResolveFlags);
+        launchChannelChatActivity(post.chatId, post.msgId, post.primaryMessageObject, post);
     }
 
     private void openChannelPostViaGetChannelsOrStorage(FeedPost post, int rpcFlags) {
@@ -4119,6 +4135,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                                 fetchedRecs.add(fp);
                             }
                         }
+                        persistChannelBatchToStorage(mc, ch.dialogId, res);
                     }
                 } else if (error != null && !TextUtils.isEmpty(error.text)) {
                     int floodSec = ColgramNewsConfig.parseFloodWaitSeconds(error.text);
@@ -4762,6 +4779,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                                     fetched.add(fp);
                                 }
                             }
+                            persistChannelBatchToStorage(mc, ch.dialogId, res);
                             if (isPagination && (minReturnedId <= 1 || res.messages.size() < limitPerChannel)) {
                                 AndroidUtilities.runOnUIThread(() -> exhaustedDialogs.add(ch.dialogId));
                             }

@@ -67,7 +67,13 @@ class Cg37DirectBypassContractsTest(unittest.TestCase):
         self.assertIn("ColgramNetworkWinnerCache.getActiveWinner()", dial_fresh)
 
         # 5. SoTimeout(0) on BOTH ssl and rawSocket
-        pump = _extract_method(ws, "public static long pumpUpstreamFrames(")
+        pump_deleg = _extract_method(ws, "public static long pumpUpstreamFrames(")
+        self.assertIn("return pumpUpstreamFrames(session, clientOut, onReply, null);", pump_deleg)
+        pump = _extract_method(
+            ws,
+            "public static long pumpUpstreamFrames(WsSession session, OutputStream clientOut,\n"
+            "                                          OnBytes onReply, Runnable onControlActivity)",
+        )
         self.assertIn("session.socket.setSoTimeout(0);", pump)
         self.assertIn("session.rawSocket.setSoTimeout(0);", pump)
         handshake = _extract_method(ws, "private static HandshakeResult tryHandshake(")

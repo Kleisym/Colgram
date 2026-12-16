@@ -250,7 +250,7 @@ class Cg45TgnetNewsContractsTest(unittest.TestCase):
             # 3. Finding U3 + #1505 A1/A2/B2 in ChatActivity.java
             ca = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
             on_create = _extract_method(ca, "public boolean onFragmentCreate()")
-            self.assertIn("// colgram-cg45-no-ui-latch-chat", on_create)
+            self.assertIn("// colgram-cg46-safe-channel-resolve", on_create)
             self.assertIn("// colgram-cg45-unblock-unjoined-channel-load", on_create)
             self.assertIn("getMessagesController().dialogs_dict.get(-chatId);", on_create)
             self.assertNotIn("waitingForGetDifference = true;", on_create)

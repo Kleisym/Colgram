@@ -95,11 +95,18 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         self.assertIn("CountDownLatch", wl)
 
         # Hot WS pipes use batched feed*ToSession and drop hot-loop WS_C2S_CHUNK debug logging
-        ws_pipe = extract_method(
+        ws_pipe_deleg = extract_method(
             dpi,
             "private static void pipeOverWebSocket(final Socket client, final ColgramTelegramWsBridge.WsSession session,\n"
             "                                          final CallListener call, final long generation,\n"
             "                                          final boolean viaL3Relay)",
+        )
+        self.assertIn("pipeOverWebSocketWithPrefetch(client, session, call, generation, viaL3Relay, null);", ws_pipe_deleg)
+        ws_pipe = extract_method(
+            dpi,
+            "private static void pipeOverWebSocketWithPrefetch(final Socket client, final ColgramTelegramWsBridge.WsSession session,\n"
+            "                                                      final CallListener call, final long generation,\n"
+            "                                                      final boolean viaL3Relay, final byte[] prefetchedInit)",
         )
         ws_after_init = extract_method(
             dpi,
@@ -129,7 +136,14 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         self.assertIn("public synchronized void feedToSession(", ws)
         unmask = extract_method(ws, "private static void unmask(")
         self.assertIn("int limit4 = len - 3;", unmask)
-        self.assertIn("BufferedInputStream", extract_method(ws, "public static long pumpUpstreamFrames("))
+        self.assertIn(
+            "BufferedInputStream",
+            extract_method(
+                ws,
+                "public static long pumpUpstreamFrames(WsSession session, OutputStream clientOut,\n"
+                "                                          OnBytes onReply, Runnable onControlActivity)",
+            ),
+        )
 
     def test_tcp_front_remap_native_desync_and_doh_concurrency_contracts(self):
         front = read_text(CORE / "ColgramLocalTcpFront.java")
@@ -252,25 +266,25 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
         fpq = read_text(MSG / "FileLoaderPriorityQueue.java")
         self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
         self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
+        self.assertIn(": (type == TYPE_LARGE ? 4 : 8));", fpq)
         self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
     def test_image_loader_parallel_decode_and_http_concurrency(self):
         il = read_text(MSG / "ImageLoader.java")
-        self.assertIn('new DispatchQueuePriority("cacheOutQueue", 2)', il)
-        self.assertIn('new DispatchQueuePriority("cacheThumbOutQueue", 1)', il)
-        self.assertIn('new DispatchQueuePriority("colgramLottieOutQueue", 1)', il)
+        self.assertIn('new DispatchQueuePriority("cacheOutQueue", 3)', il)
+        self.assertIn('new DispatchQueuePriority("cacheThumbOutQueue", 2)', il)
+        self.assertIn('new DispatchQueuePriority("colgramLottieOutQueue", 2)', il)
         self.assertIn("colgramLottiePrecacheLock", il)
         self.assertIn("cacheThumbOutQueue.postRunnable(task, task.cacheImage.priority)", il)
         self.assertIn("cacheThumbOutQueue.postRunnable(img.cacheTask, img.priority)", il)
         self.assertIn("ThreadLocal<byte[]> header = new ThreadLocal<>()", il)
         self.assertIn("ThreadLocal<byte[]> headerThumb = new ThreadLocal<>()", il)
         self.assertIn("public synchronized SparseArray<File> createMediaPaths()", il)
-        self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;", il)
+        self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 10 : 6;", il)
         self.assertIn("currentHttpTasksCount < colgramHttpTaskCap", il)
-        self.assertIn("int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;", il)
+        self.assertIn("int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 6;", il)
         self.assertIn("currentArtworkTasksCount < colgramArtworkTaskCap", il)
-        self.assertIn("int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 4 : 2;", il)
+        self.assertIn("int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;", il)
         self.assertIn("currentHttpFileLoadTasksCount < colgramHttpFileTaskCap", il)
         self.assertIn("new byte[1024 * 64]", il)
         self.assertNotIn("new byte[1024 * 32]", il)
@@ -472,13 +486,13 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
 
         mc = read_text(MSG / "MessagesController.java")
         self.assertIn("connectionsManager.isPushConnectionEnabled() || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()", mc)
-        self.assertIn("updatesStartWaitTime) <= 1500", mc)
-        self.assertIn("updatesStartWaitTimePts) <= 1500", mc)
-        self.assertIn("updatesStartWaitTimeSeq) <= 1500", mc)
-        self.assertIn("updatesStartWaitTimeQts) <= 1500", mc)
-        self.assertIn("updatesStartWaitTime) >= 1500", mc)
-        self.assertIn("getUpdatesStartTime(a)) >= 1500", mc)
-        self.assertIn("getUpdatesStartTime(type)) <= 1500", mc)
+        self.assertIn("updatesStartWaitTime) <= 250", mc)
+        self.assertIn("updatesStartWaitTimePts) <= 250", mc)
+        self.assertIn("updatesStartWaitTimeSeq) <= 250", mc)
+        self.assertIn("updatesStartWaitTimeQts) <= 250", mc)
+        self.assertIn("updatesStartWaitTime) >= 250", mc)
+        self.assertIn("getUpdatesStartTime(a)) >= 250", mc)
+        self.assertIn("getUpdatesStartTime(type)) <= 250", mc)
         self.assertNotIn("updatesStartWaitTime) <= 500", mc)
         self.assertNotIn("updatesStartWaitTimePts) <= 500", mc)
         self.assertNotIn("updatesStartWaitTimeSeq) <= 500", mc)

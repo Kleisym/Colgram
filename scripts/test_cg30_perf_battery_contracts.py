@@ -241,7 +241,8 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
 
         flo = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java")
         self.assertIn("boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", flo)
-        self.assertIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", flo)
+        self.assertNotIn("isSmallOrThumbOrAvatar ? 2 : 3", flo)
+        self.assertIn("maxDownloadRequests = 6;", flo)
         self.assertIn("downloadChunkSizeBig = 1024 * 128;", flo)
         self.assertIn("maxDownloadRequests = 8;", flo)
         self.assertIn("req.cdn_supported = colgramIsCdnAllowed();", flo)
@@ -258,15 +259,15 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         fpq = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
         self.assertIn("(ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
         self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
+        self.assertIn(": (type == TYPE_LARGE ? 4 : 8));", fpq)
 
         il = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
-        self.assertIn('new DispatchQueuePriority("cacheOutQueue", 2)', il)
-        self.assertIn('new DispatchQueuePriority("cacheThumbOutQueue", 1)', il)
-        self.assertIn('new DispatchQueuePriority("colgramLottieOutQueue", 1)', il)
-        self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;", il)
-        self.assertIn("int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;", il)
-        self.assertIn("int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 4 : 2;", il)
+        self.assertIn('new DispatchQueuePriority("cacheOutQueue", 3)', il)
+        self.assertIn('new DispatchQueuePriority("cacheThumbOutQueue", 2)', il)
+        self.assertIn('new DispatchQueuePriority("colgramLottieOutQueue", 2)', il)
+        self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 10 : 6;", il)
+        self.assertIn("int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 6;", il)
+        self.assertIn("int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;", il)
 
         ae = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedEmojiDrawable.java")
         proc_db = ae.split("private void processDatabaseResult(", 1)[1].split("private void loadFromServer(", 1)[0]

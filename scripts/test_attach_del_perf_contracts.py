@@ -380,7 +380,10 @@ class TrackBContractsTest(unittest.TestCase):
             self.assertIn('database.executeFast("PRAGMA mmap_size = 67108864")', ms_text)
             self.assertIn('database.executeFast("PRAGMA cache_size = -16384")', ms_text)
             self.assertIn('database.executeFast("PRAGMA busy_timeout = 5000")', ms_text)
-            self.assertEqual(ms_text.count('database.executeFast("PRAGMA secure_delete = ON")'), 2)
+            if "// colgram-cg46-fast-sqlite-wal" in ms_text:
+                self.assertEqual(ms_text.count('database.executeFast("PRAGMA secure_delete = OFF")'), 2)
+            else:
+                self.assertEqual(ms_text.count('database.executeFast("PRAGMA secure_delete = ON")'), 2)
 
             dqp_text = patched_text("TMessagesProj/src/main/java/org/telegram/DispatchQueuePriority.java")
             self.assertIn("THREAD_PRIORITY_BACKGROUND", dqp_text)

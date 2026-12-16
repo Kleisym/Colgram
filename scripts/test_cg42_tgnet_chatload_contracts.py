@@ -226,7 +226,7 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             )
 
             t9_idx = ca.index("// colgram-cg42-ninesec-no-global-nuke")
-            t9_win = ca[t9_idx : t9_idx + 4800]
+            t9_win = ca[t9_idx : t9_idx + 7200]
             kick_branch = t9_win.split("if (colgramDeferForConnect || colgramCanKickRetry)", 1)[1]
             before_can_kick = kick_branch.split("if (colgramCanKickRetry)", 1)[0]
             self.assertNotIn(
@@ -235,7 +235,7 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
                 "colgramNineSecRunnable MUST NOT set colgramRetryHistoryOnConnect=true before colgramCanKickRetry/checkConnection",
             )
             self.assertIn(
-                "!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(4_000L)",
+                "!org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(4_000L)",
                 t9_win,
             )
             self.assertIn("if (colgramNeedGlobalKick)", t9_win)
@@ -307,13 +307,13 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
                 "getUpdatesStartTime(type)) <= 500",
             ):
                 self.assertNotIn(old_500, mc, f"Stale 500ms update-queue gap timer still present: {old_500}")
-            self.assertEqual(mc.count("updatesStartWaitTime) <= 1500"), 3)
-            self.assertEqual(mc.count("updatesStartWaitTimePts) <= 1500"), 3)
-            self.assertEqual(mc.count("updatesStartWaitTimeSeq) <= 1500"), 2)
-            self.assertEqual(mc.count("updatesStartWaitTimeQts) <= 1500"), 1)
-            self.assertEqual(mc.count("updatesStartWaitTime) >= 1500"), 1)
-            self.assertEqual(mc.count("getUpdatesStartTime(a)) >= 1500"), 1)
-            self.assertEqual(mc.count("getUpdatesStartTime(type)) <= 1500"), 1)
+            self.assertEqual(mc.count("updatesStartWaitTime) <= 250"), 3)
+            self.assertEqual(mc.count("updatesStartWaitTimePts) <= 250"), 3)
+            self.assertEqual(mc.count("updatesStartWaitTimeSeq) <= 250"), 2)
+            self.assertEqual(mc.count("updatesStartWaitTimeQts) <= 250"), 1)
+            self.assertEqual(mc.count("updatesStartWaitTime) >= 250"), 1)
+            self.assertEqual(mc.count("getUpdatesStartTime(a)) >= 250"), 1)
+            self.assertEqual(mc.count("getUpdatesStartTime(type)) <= 250"), 1)
 
             # --- 5. SendMessagesHelper.java invariants ---
             sm = _read_norm(work / REL_FILES["sm"])
@@ -344,11 +344,11 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             flo = _read_norm(work / REL_FILES["flo"])
             upd_fn = _extract_method(flo, "private void updateParams()")
             self.assertIn("// colgram-cg42-keep-cellular-download-cap", upd_fn)
-            self.assertIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", upd_fn)
+            self.assertNotIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", upd_fn)
             self.assertIn("colgramNetType != StatsController.TYPE_MOBILE", upd_fn)
             self.assertIn("!ApplicationLoader.isConnectionSlow()", upd_fn)
             self.assertIn("!org.colgram.core.ColgramDpiBypass.isCellularNetwork()", upd_fn)
-            self.assertNotIn("maxDownloadRequests = 6;", upd_fn)
+            self.assertIn("maxDownloadRequests = 6;", upd_fn)
             self.assertEqual(
                 upd_fn.count("downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;"),
                 1,
@@ -519,7 +519,7 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             self.assertEqual(ap.PATCH_MISSES, [])
             self.assertEqual(flo_path.read_bytes(), flo_p1)
             self.assertIn("// colgram-cg42-keep-cellular-download-cap", _read_norm(flo_path))
-            self.assertNotIn("maxDownloadRequests = 6;", _read_norm(flo_path))
+            self.assertIn("maxDownloadRequests = 6;", _read_norm(flo_path))
 
 
 if __name__ == "__main__":

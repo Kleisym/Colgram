@@ -253,8 +253,7 @@ class TestCg36NewsAndChatLoadContracts(unittest.TestCase):
             "ensureChatPersistedForOpen(",
             "mc.putChat(chat, false);",
             "MessagesStorage.getInstance(currentAccount).putUsersAndChats(",
-            "TLRPC.TL_contacts_resolveUsername",
-            "TLRPC.TL_contacts_resolvedPeer",
+            'args.putString("colgram_channel_username"',
             "openChannelPostFromStorageFallback(",
             "msg.dialog_id = ch.dialogId;",
             "saveCurrentScrollPosition()",
@@ -264,6 +263,12 @@ class TestCg36NewsAndChatLoadContracts(unittest.TestCase):
 
         on_destroy = _extract_method(src, "public void onFragmentDestroy()")
         self.assertIn("cancelRemoteSearch();", on_destroy)
+
+        chat_act_file = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java"
+        if chat_act_file.is_file():
+            ca_src = chat_act_file.read_text(encoding="utf-8", errors="ignore")
+            self.assertIn("TLRPC.TL_contacts_resolveUsername", ca_src)
+            self.assertIn("TLRPC.TL_contacts_resolvedPeer", ca_src)
 
     @unittest.skipUnless((TG_SRC / "TMessagesProj").is_dir(), "Telegram-Src required for symbol verification")
     def test_05_telegram_src_exact_symbol_and_field_verification(self):

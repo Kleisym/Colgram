@@ -14649,6 +14649,7 @@ _SUPERSEDED_PERF_MARKERS = {
         "ColgramOptimizer.scheduleAfterStartup(",
         "// colgram-cg44-ota-cellular-thermal-defer",
     ),
+    "ImageLoader.java perf #30": "colgramLottieOutQueue",
 }
 
 _SUPERSEDED_NETWORK_MARKERS = {
@@ -16259,6 +16260,14 @@ def inject_turbo_messaging_patches(repo_path):
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         if _has_superseded_marker(full_path, label, _SUPERSEDED_TURBO_MARKERS):
             continue
+        if label.startswith("MessagesController.java turbo #") and label != "MessagesController.java turbo #1":
+            replacement = replacement.replace("<= 1500", "<= 250").replace(">= 1500", ">= 250")
+            target_1500 = target.replace("<= 500", "<= 1500").replace(">= 500", ">= 1500")
+            if target_1500 != target and os.path.exists(full_path):
+                with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
+                    _mc_raw = f.read()
+                if replacement not in _mc_raw and target_1500 in _mc_raw.replace("\r\n", "\n"):
+                    target = target_1500
         if label == "ConnectionsManager.java turbo #6" and os.path.exists(full_path):
             with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                 cm_text = f.read()
@@ -16294,15 +16303,15 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
             new_override = (
                 "        // colgram-cg42-keep-cellular-download-cap\n"
                 "        if (boost && !forceSmallChunk && !colgramWifi && priority >= FileLoader.PRIORITY_HIGH\n"
-                "                && !isSmallOrThumbOrAvatar && !isPreloadVideoOperation\n"
+                "                && !isPreloadVideoOperation\n"
                 "                && colgramNetType != StatsController.TYPE_MOBILE\n"
                 "                && !ApplicationLoader.isConnectionSlow()\n"
                 "                && !org.colgram.core.ColgramDpiBypass.isCellularNetwork()) {\n"
                 "            downloadChunkSize = 1024 * 128;\n"
                 "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
-                "            maxDownloadRequests = 4;\n"
-                "            maxDownloadRequestsBig = 4;\n"
-                "            maxDownloadRequestsAnimation = 4;\n"
+                "            maxDownloadRequests = 6;\n"
+                "            maxDownloadRequestsBig = 6;\n"
+                "            maxDownloadRequestsAnimation = 6;\n"
                 "        }"
             )
             if old_override in flo_norm:
@@ -20553,6 +20562,19 @@ def main():
     if os.path.isfile(os.path.join(os.path.dirname(__file__), "spam_storage_patches.py")):
         from spam_storage_patches import apply as inject_spam_storage_patches
         inject_spam_storage_patches(target_repo, patch_file, _patch_file_eol)
+        _cg46_spam_prefilter_superseded = (
+            ("MessagesController.java CG27 pre-filter spam mentions before processNewMessages (channel diff)", "// colgram-cg46-nonblocking-channel-diff-push"),
+            ("MessagesController.java CG27 pre-filter spam mentions before processNewMessages (updates diff)", "// colgram-cg46-nonblocking-diff-dispatch"),
+            ("MessagesController.java CG27 pre-filter spam mentions before processNewMessages (processUpdateArray)", "// colgram-cg46-nonblocking-update-array-push"),
+        )
+        _mc_spam_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
+        if os.path.exists(_mc_spam_file):
+            with open(_mc_spam_file, "r", encoding="utf-8", errors="ignore") as _f:
+                _mc_spam_text = _f.read()
+            for _miss_label, _cg46_marker in _cg46_spam_prefilter_superseded:
+                if _miss_label in PATCH_MISSES and _cg46_marker in _mc_spam_text:
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _miss_label]
+                    print(f" [=] Already patched (CG46 non-blocking push dispatch): {_miss_label}")
     from ui_premium_patches import apply as inject_ui_premium_patches
     inject_ui_premium_patches(target_repo, patch_file, _patch_file_eol, koliti_enabled)
     from read_symbiosis_patches import apply as inject_read_symbiosis_patches

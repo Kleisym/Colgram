@@ -357,7 +357,7 @@ public final class ColgramCg35NetThermalTest {
             ColgramDpiBypass.closeAllActiveSessions();
         }
 
-        check(ColgramDpiBypass.BULK_MEDIA_DIAL_CAP == 12, "BULK_MEDIA_DIAL_CAP must bound media bursts to 12");
+        check(ColgramDpiBypass.BULK_MEDIA_DIAL_CAP == 24, "BULK_MEDIA_DIAL_CAP must bound media bursts cleanly to 24 (burst 48)");
         check(ColgramDpiBypass.TCP_IO_BUFFER_BYTES == 262_144, "Socket buffers must be tuned to 256 KB");
 
         // Pooled 16KB first-reply buffer reuse

@@ -446,33 +446,28 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "isDataSaverModeEnabled is false in MODE_SMART");
         check(!ColgramTrafficSaver.isStrictDataSaverActive(),
                 "isStrictDataSaverActive is false in MODE_SMART");
-        checkEq(0, ColgramTelegramWsBridge.hotMediaCellularCap(null),
-                "Cellular speculative media cap must be 0 under MODE_SMART");
-        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(2, true, true),
-                "Cellular Media-DC2 hot cap must be 0 under MODE_SMART");
-        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(4, true, true),
-                "Cellular Media-DC4 hot cap must be 0 under MODE_SMART");
-        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(2, false, true),
-                "Cellular primary Main-DC2 hot cap must remain 1 under MODE_SMART");
-        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(4, false, true),
-                "Cellular speculative secondary Main-DC4 hot cap must be 0 when primary is DC2");
+        checkEq(1, ColgramTelegramWsBridge.hotMediaCellularCap(null),
+                "Cellular primary media cap must be 1 under MODE_SMART (CG46)");
+        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(2, true, true),
+                "Cellular Media-DC2 hot cap must be 1 under MODE_SMART (CG46)");
+        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(4, true, true),
+                "Cellular Media-DC4 hot cap must be 1 under MODE_SMART (CG46)");
+        for (int dc : new int[]{1, 2, 3, 4, 5}) {
+            checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true),
+                    "Cellular Main-DC" + dc + " hot cap must be 1 under MODE_SMART (CG46 all 5 DCs)");
+        }
 
         ColgramTelegramWsBridge.setCellularNetwork(true);
-        checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false),
-                "Cellular general prewarm keeps 1 slot for primary Main-DC2 under MODE_SMART");
-        checkEq(0, ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false),
-                "Cellular general prewarm drops speculative DC4 under MODE_SMART");
-        checkEq(0, ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true),
-                "Cellular general prewarm drops speculative Media-DC2 under MODE_SMART");
+        for (int dc : new int[]{1, 2, 3, 4, 5}) {
+            checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false),
+                    "Cellular general prewarm keeps 1 slot for DC" + dc + " under MODE_SMART");
+        }
+        checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true),
+                "Cellular general prewarm keeps 1 slot for primary Media-DC2 under MODE_SMART");
+        checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true),
+                "Cellular general prewarm keeps 1 slot for primary Media-DC4 under MODE_SMART");
 
-        // Primary Main-DC tracking adapts when user account is on DC4
-        ColgramTelegramWsBridge.setPrimaryMainDcIdForTest(4);
-        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(4, false, true),
-                "Cellular primary Main-DC4 hot cap switches to 1 when primaryMainDcId=4");
-        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(2, false, true),
-                "Cellular non-primary Main-DC2 hot cap drops to 0 when primaryMainDcId=4");
-
-        // Strict Data Saver (MODE_ULTRA or ShieldConfig.setDataSaverModeEnabled(true)) disables Main-DC prewarm too
+        // Strict Data Saver (MODE_ULTRA or ShieldConfig.setDataSaverModeEnabled(true)) disables all cellular/Wi-Fi prewarm
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
         check(ColgramTrafficSaver.isStrictDataSaverActive(),
                 "MODE_ULTRA activates strict data saver");
@@ -480,6 +475,8 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "Strict MODE_ULTRA disables cellular Main-DC prewarm");
         checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(2, false, false),
                 "Strict MODE_ULTRA disables Wi-Fi Main-DC prewarm");
+        checkEq(0, ColgramTelegramWsBridge.hotMediaCellularCap(null),
+                "Strict MODE_ULTRA drops cellular media cap to 0");
 
         // MODE_OFF restores full cellular media prewarm fallback (HOT_MEDIA_CELLULAR_CAP = 2)
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);

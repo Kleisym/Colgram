@@ -2325,6 +2325,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                     getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);
                                 });""",
         "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (channel diff)",
+        superseded_marker="// colgram-cg46-nonblocking-channel-diff-push",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2343,6 +2344,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                     }
                                     getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);""",
         "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (updates diff)",
+        superseded_marker="// colgram-cg46-nonblocking-diff-dispatch",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2391,6 +2393,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessagesFinal, true, false, null)));
         }""",
         "MessagesController.java CG27 pre-filter spam mentions before processNewMessages (processUpdateArray)",
+        superseded_marker="// colgram-cg46-nonblocking-update-array-push",
     )
 
     # 13. CG27 Silent Anti-Ping guard on NotificationsController mute-override `if (messageObject.messageOwner.mentioned)`

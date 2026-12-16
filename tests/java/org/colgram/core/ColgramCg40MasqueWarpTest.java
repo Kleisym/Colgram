@@ -381,18 +381,19 @@ public final class ColgramCg40MasqueWarpTest {
                     "Media-DC / CDN / non-Main IP must route to Bulk carrier: " + ip);
         }
 
-        // 2. CG41 Single-Identity Priority-Scheduled H2Carrier verification:
-        //    Main-DC (+2, +4, ambiguous .92, +5) AND Media-DC/CDN share ONE cf-connect-ip carrier
-        //    (eliminating Cloudflare 172.16.0.2 collision), while Main-DC interactive packets
-        //    strictly preempt saturated bulk Media-DC packets in TX scheduling!
+        // 2. CG46 Dual Isolated H2Carriers verification:
+        //    Main-DC (+2, +4, ambiguous .92, +5) runs strictly on interactiveCarrier,
+        //    while Media-DC/CDN flows run strictly on isolated bulkCarrier (zero HOL starvation!).
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge bridge =
                 new ColgramWarpMasqueTunnel.LocalMasqueH2Bridge(null);
-        try (MockH2EchoCarrier single = new MockH2EchoCarrier(bridge, "single-prio")) {
-            bridge.setCarrierForTest(single.carrier);
+        try (MockH2EchoCarrier interactive = new MockH2EchoCarrier(bridge, "dual-prio");
+             MockH2EchoCarrier bulk = new MockH2EchoCarrier(bridge, "dual-bulk")) {
+            bridge.setCarrierForTest(interactive.carrier);
+            bridge.setBulkCarrierForTest(bulk.carrier);
             bridge.startAcceptAndTimersForTest();
             int port = bridge.localPort();
 
-            // Main-DC (+2, +4, ambiguous .92, +5) -> Single carrier
+            // Main-DC (+2, +4, ambiguous .92, +5) -> interactiveCarrier ONLY
             for (String mainIp : new String[]{"149.154.167.51", "149.154.167.91", "149.154.167.92", "91.108.56.130"}) {
                 try (Socket s = new Socket("127.0.0.1", port)) {
                     s.setSoTimeout(3_000);
@@ -405,10 +406,11 @@ public final class ColgramCg40MasqueWarpTest {
                             "Main-DC echo mismatch for " + mainIp);
                 }
             }
-            check(single.synCount.get() == 4,
-                    "All 4 Main-DC flows must use single carrier, got " + single.synCount.get());
+            check(interactive.synCount.get() == 4 && bulk.synCount.get() == 0,
+                    "All 4 Main-DC flows must use interactiveCarrier only, got int="
+                            + interactive.synCount.get() + " bulk=" + bulk.synCount.get());
 
-            // Media-DC (-2, -5) and CDN -> same single carrier (zero duplicate cf-connect-ip collision!)
+            // Media-DC (-2, -5) and CDN -> isolated bulkCarrier ONLY (zero Main-DC HOL blocking!)
             for (String mediaIp : new String[]{"149.154.167.222", "91.108.56.131", "93.184.216.34"}) {
                 try (Socket s = new Socket("127.0.0.1", port)) {
                     s.setSoTimeout(3_000);
@@ -421,11 +423,12 @@ public final class ColgramCg40MasqueWarpTest {
                             "Media/CDN echo mismatch for " + mediaIp);
                 }
             }
-            check(single.synCount.get() == 7,
-                    "All 7 flows (4 Main-DC + 3 Media/CDN) must traverse single carrier, got " + single.synCount.get());
-            check(bridge.selectCarrierForDestination(true, 1_000L) == single.carrier
-                            && bridge.selectCarrierForDestination(false, 1_000L) == single.carrier,
-                    "selectCarrierForDestination must return the single identity carrier for both interactive and bulk");
+            check(interactive.synCount.get() == 4 && bulk.synCount.get() == 3,
+                    "Media/CDN flows must traverse isolated bulkCarrier only, got int="
+                            + interactive.synCount.get() + " bulk=" + bulk.synCount.get());
+            check(bridge.selectCarrierForDestination(true, 1_000L) == interactive.carrier
+                            && bridge.selectCarrierForDestination(false, 1_000L) == bulk.carrier,
+                    "selectCarrierForDestination must isolate interactive vs bulk carriers");
         } finally {
             bridge.close();
         }

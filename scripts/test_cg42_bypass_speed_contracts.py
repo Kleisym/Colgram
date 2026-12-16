@@ -146,7 +146,7 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
         self.assertIn("BULK_CARRIER_WINDOW_CAP_THRESHOLD_BYTES", win_fn)
         self.assertIn("BULK_SMALL_CARRIER_TX_WINDOW_BYTES", win_fn)
 
-        ensure_fn = _extract_method(masque, "private H2Carrier ensureCarrier(long timeoutMs)")
+        ensure_fn = _extract_method(masque, "private H2Carrier ensureCarrierInternal(boolean bulk, long timeoutMs)")
         self.assertIn("raceEdgeIpsParallel(", ensure_fn)
 
     def test_04_proxy_manager_zero_reconnect_and_tier2_quarantine(self):

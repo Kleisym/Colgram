@@ -257,8 +257,10 @@ public final class ColgramMediaDcAndProxyTest {
                 "prewarmMaxFor DC2 media session must be 2");
         check(ColgramTelegramWsBridge.prewarmMaxFor(2, false) == 1,
                 "prewarmMaxFor DC2 control session must be 1");
-        check(ColgramTelegramWsBridge.prewarmMaxFor(1, false) == 0,
-                "non-DC2 prewarm budget must be 0 to prevent background connection fanout");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(1, false) == 1,
+                "CG46: all 5 Main DCs allow 1 prewarm slot to eliminate cold DC1/DC3/DC4/DC5 stalls");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(1, true) == 0,
+                "untouched secondary DC1 media prewarm budget must be 0");
         List<ColgramTelegramWsBridge.EdgeEndpoint> ipv4OnlyCandidates =
                 ColgramTelegramWsBridge.buildCandidateEndpoints(
                         2, null, Collections.emptyMap(), Collections.emptySet(), true, false);

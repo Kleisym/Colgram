@@ -171,7 +171,7 @@ class Cg43ChatTgnetContractsTest(unittest.TestCase):
             t9_win = ca[t9_idx : t9_idx + 9500]
             self.assertIn("AndroidUtilities.runOnUIThread(colgramNineSecRunnable, 5_000L);", t9_win)
             self.assertIn("if (colgramShimmerElapsedMs < 9_000L)", t9_win)
-            self.assertIn("!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(4_000L)", t9_win)
+            self.assertIn("!org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(4_000L)", t9_win)
             self.assertIn("colgramConnState == ConnectionsManager.ConnectionStateUpdating", t9_win)
             self.assertIn("// colgram-cg45-ninesec-no-global-reap", t9_win)
             self.assertNotIn("reapSilentWriteDeadSessions(", t9_win)
@@ -225,7 +225,7 @@ class Cg43ChatTgnetContractsTest(unittest.TestCase):
 
             paused_fn = _extract_method(cm, "public void setAppPaused(final boolean value, final boolean byScreenState)")
             self.assertIn("// colgram-cg42-setapppaused-safe-push", paused_fn)
-            self.assertIn("// colgram-cg43-broadcast-keepalive", paused_fn)
+            self.assertIn("// colgram-cg46-screenon-alwaysbg-keepalive", paused_fn)
             self.assertIn("isBackgroundBroadcastActive()", paused_fn)
             self.assertIn("colgramKeepGenericAlive", paused_fn)
             self.assertIn("ColgramOptimizer.shouldKeepBackgroundNetwork(", paused_fn)
@@ -452,7 +452,7 @@ class Cg43ChatTgnetContractsTest(unittest.TestCase):
             cm_p1 = cm_path.read_bytes()
             cpp_p1 = cpp_path.read_bytes()
             self.assertIn("// colgram-cg42-setapppaused-safe-push", _read_norm(cm_path))
-            self.assertIn("// colgram-cg43-broadcast-keepalive", _read_norm(cm_path))
+            self.assertIn("// colgram-cg46-screenon-alwaysbg-keepalive", _read_norm(cm_path))
             self.assertIn("isBackgroundBroadcastActive()", _read_norm(cm_path))
             self.assertIn("// colgram-cg43-wake-ping-main-dc", _read_norm(cpp_path))
 

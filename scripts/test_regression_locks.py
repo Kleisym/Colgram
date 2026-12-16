@@ -194,7 +194,7 @@ class Cg12FixLocksTest(unittest.TestCase):
 
         dpi = _read(CORE / "ColgramDpiBypass.java")
         self.assertIn("volatile boolean writingUpstream", dpi)
-        pipe_ws = _extract_method(dpi, "                                          final boolean viaL3Relay) {")
+        pipe_ws = _extract_method(dpi, "                                                      final boolean viaL3Relay, final byte[] prefetchedInit) {")
         self.assertLess(pipe_ws.index("tracked.onClientTx("), pipe_ws.index("splitter.feedToSession("))
         self.assertLess(pipe_ws.index("tracked.writingUpstream = true"), pipe_ws.index("splitter.feedToSession("))
 
@@ -1951,7 +1951,7 @@ class Cg25FixLocksTest(unittest.TestCase):
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
         for sym in (
-            "PREWARM_TARGET_DCS = {2, -2, 4, -4, -5};",
+            "PREWARM_TARGET_DCS = {1, 2, 3, 4, 5, -2, -4, -5};",
             "DNS_REFRESH_POOL",
             "buildSecondaryDcRaceModes(",
             "buildColdRaceModes(",
@@ -2282,7 +2282,7 @@ class Cg27FixLocksTest(unittest.TestCase):
 
         wss = _read(CORE / "ColgramTelegramWsBridge.java")
         for sym in (
-            "PREWARM_TARGET_DCS = {2, -2, 4, -4, -5};",
+            "PREWARM_TARGET_DCS = {1, 2, 3, 4, 5, -2, -4, -5};",
             "PREWARM_MEDIA_MAX_PER_BUCKET = 2;",
             "applyAdaptiveWsKeepalive(",
             "applyAdaptiveWsKeepaliveToSocket(",
@@ -2877,7 +2877,7 @@ class Cg30FixLocksTest(unittest.TestCase):
         for sym in (
             "CELLULAR_PREWARM_TTL_MS = 90_000L;",
             "CELLULAR_PREWARM_REFRESH_MS = 120_000L;",
-            "CELLULAR_PREWARM_TARGET_DCS = {2, -2};",
+            "CELLULAR_PREWARM_TARGET_DCS = {1, 2, 3, 4, 5, -2, -4};",
             "CELLULAR_PRIMARY_EDGE_HOSTS",
             "isSocketTcpStalled(",
         ):
@@ -2954,7 +2954,7 @@ class Cg30FixLocksTest(unittest.TestCase):
             fpq = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
             self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
             il = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
-            self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;", il)
+            self.assertIn("int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 10 : 6;", il)
             theme = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java")
             self.assertIn("setIndeterminateAnimation(false)", theme)
 

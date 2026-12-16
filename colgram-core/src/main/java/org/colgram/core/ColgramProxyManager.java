@@ -2237,7 +2237,7 @@ public class ColgramProxyManager {
         Context ctx = appContext;
         boolean connected = tgnetConnectionState() == TG_STATE_CONNECTED;
         boolean recentRx = ColgramDpiBypass.hasRecentRxWithin(15_000L)
-                || ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L);
+                || ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L);
         boolean liveMainDc = ColgramDpiBypass.hasLiveEstablishedMainDcSession()
                 && !ColgramDpiBypass.hasPendingSilentWriteSession()
                 && (!ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
@@ -2795,6 +2795,7 @@ public class ColgramProxyManager {
                             tgnetSoftResume("reaped silent-write main-dc");
                         }
                         if ((tick % (throttled ? 4 : 2)) == 1) {
+                            ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
                             boolean[] reapedMain = new boolean[1];
                             if (ColgramDpiBypass.reapStalledTcpSessions(reapedMain) > 0 && reapedMain[0]) {
                                 tgnetSoftResume("reaped stalled main-dc");
@@ -8152,6 +8153,7 @@ public static void reportProxyFailure() {
     private static volatile long lastBackgroundedAtMs = 0L;
     static final long CONNECTED_QUIET_WAKE_VERIFY_DELAY_MS = 3_500L;
     static final long CONNECTED_QUIET_WAKE_AWAY_MS = 15_000L;
+    static final long WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS = 28_000L;
 
     static boolean shouldScheduleConnectedQuietWakeVerify(
             int tgState, long awayMs, boolean fromScreenOn, boolean hasRecentMainDcRx15s) {
@@ -8160,16 +8162,21 @@ public static void reportProxyFailure() {
                 && !hasRecentMainDcRx15s;
     }
 
+    static boolean shouldRecoverStaleConnectedOnWake(int tgState, boolean hasRecentMainDcOrPushRx28s) {
+        return tgState == TG_STATE_CONNECTED && !hasRecentMainDcOrPushRx28s;
+    }
+
     private static final Runnable postWakeVerifyRunner = () -> {
         if (!ColgramUiBridge.isAppInForeground() || appContext == null) return;
         if (isWarpActivelyOwningRoute() || hasSystemVpn(appContext)) return;
         int state = tgnetConnectionState();
         if (state == TG_STATE_WAITING_FOR_NETWORK || state < 0) return;
         if (state == TG_STATE_CONNECTED) {
-            if (ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) return;
+            if (ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS)) return;
             executor.execute(() -> {
-                if (tgnetConnectionState() != TG_STATE_CONNECTED
-                        || ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) {
+                int curState = tgnetConnectionState();
+                if (curState != TG_STATE_CONNECTED
+                        || ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS)) {
                     return;
                 }
                 if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
@@ -8182,25 +8189,33 @@ public static void reportProxyFailure() {
                 boolean[] reapedStalled = new boolean[1];
                 int r1 = ColgramDpiBypass.reapSilentWriteDeadSessions(reapedSilent);
                 int r2 = ColgramDpiBypass.reapStalledTcpSessions(reapedStalled);
-                if (reapedSilent[0] || reapedStalled[0]) {
+                boolean staleRx = shouldRecoverStaleConnectedOnWake(
+                        tgnetConnectionState(),
+                        ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS));
+                if (reapedSilent[0] || reapedStalled[0] || staleRx) {
                     if (!ColgramConfig.isWarpEnabled()
                             && !ColgramDpiBypass.isOverlayVpnActive()
                             && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
                         ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(180L);
                     }
-                    tgnetSoftResume("post-wake connected-quiet-rx reaped=" + (r1 + r2));
+                    ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
+                    ColgramDpiBypass.notifyMainDcHealthCallback(true, safeClockMs());
+                    tgnetCheckConnection();
+                    triggerMessagesControllerDifferenceRecovery();
+                    tgnetSoftResume("post-wake connected-quiet-rx reaped=" + (r1 + r2)
+                            + " staleRx=" + staleRx);
                 }
             });
             return;
         }
         boolean healthyRx = (state == TG_STATE_UPDATING)
-                ? ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)
+                ? ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L)
                 : ColgramDpiBypass.hasRecentRxWithin(25_000L);
         if (healthyRx) return;
         executor.execute(() -> {
             int curState = tgnetConnectionState();
             if (curState == TG_STATE_CONNECTED || curState == TG_STATE_WAITING_FOR_NETWORK || curState < 0) return;
-            if (curState == TG_STATE_UPDATING && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) return;
+            if (curState == TG_STATE_UPDATING && ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L)) return;
             if (curState == TG_STATE_UPDATING) {
                 ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(WEDGED_UPDATING_MAIN_DC_SILENT_MS);
             }
@@ -8294,14 +8309,31 @@ public static void reportProxyFailure() {
             }
             checkAndFailoverActiveProxyFast("screen-on");
             int state = tgnetConnectionState();
-            if (reapedMainDc[0] || (state != TG_STATE_CONNECTED && state != TG_STATE_UPDATING)) {
+            boolean staleConnectedPushRx = shouldRecoverStaleConnectedOnWake(
+                    state,
+                    ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS));
+            if (reapedMainDc[0] || staleConnectedPushRx || (state != TG_STATE_CONNECTED && state != TG_STATE_UPDATING)) {
                 ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
                 if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) {
                     ColgramDpiBypass.resetL3WhitelistCache();
                 }
-                tgnetSoftResume("screen turned on state=" + state + " reapedMain=" + reapedMainDc[0]);
+                if (staleConnectedPushRx) {
+                    if (!ColgramConfig.isWarpEnabled()
+                            && !ColgramDpiBypass.isOverlayVpnActive()
+                            && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                        ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(
+                                ColgramDpiBypass.isCellularNetwork() ? 200L : 140L);
+                    }
+                    ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
+                    ColgramDpiBypass.notifyMainDcHealthCallback(true, safeClockMs());
+                    tgnetCheckConnection();
+                    triggerMessagesControllerDifferenceRecovery();
+                }
+                tgnetSoftResume("screen turned on state=" + state
+                        + " reapedMain=" + reapedMainDc[0]
+                        + " stalePushRx=" + staleConnectedPushRx);
             } else if (shouldScheduleConnectedQuietWakeVerify(
-                    preState, 0L, true, ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L))) {
+                    preState, 0L, true, ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L))) {
                 if (!ColgramConfig.isWarpEnabled()
                         && !ColgramDpiBypass.isOverlayVpnActive()
                         && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
@@ -8369,8 +8401,11 @@ public static void reportProxyFailure() {
                 boolean updatingHealthy = !reapedMainDc[0]
                         && (state == TG_STATE_UPDATING
                         && awayMs < 30_000L
-                        && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L));
-                if (reapedMainDc[0] || (state != TG_STATE_CONNECTED && !updatingHealthy)) {
+                        && ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L));
+                boolean staleConnectedPushRx = shouldRecoverStaleConnectedOnWake(
+                        state,
+                        ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS));
+                if (reapedMainDc[0] || staleConnectedPushRx || (state != TG_STATE_CONNECTED && !updatingHealthy)) {
                     ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();
                     if (shouldResetL3CacheOnForeground(
                             ColgramDpiBypass.isStrictL3WhitelistDetected(),
@@ -8383,10 +8418,17 @@ public static void reportProxyFailure() {
                         ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(
                                 ColgramDpiBypass.isCellularNetwork() ? 240L : 170L);
                     }
+                    if (staleConnectedPushRx) {
+                        ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
+                        ColgramDpiBypass.notifyMainDcHealthCallback(true, safeClockMs());
+                        tgnetCheckConnection();
+                        triggerMessagesControllerDifferenceRecovery();
+                    }
                     tgnetSoftResume("app foregrounded awayMs=" + awayMs + " state=" + state
-                            + " reapedMain=" + reapedMainDc[0]);
+                            + " reapedMain=" + reapedMainDc[0]
+                            + " stalePushRx=" + staleConnectedPushRx);
                 } else if (shouldScheduleConnectedQuietWakeVerify(
-                        preState, awayMs, false, ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L))) {
+                        preState, awayMs, false, ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L))) {
                     if (!ColgramConfig.isWarpEnabled()
                             && !ColgramDpiBypass.isOverlayVpnActive()
                             && !ColgramDpiBypass.isStrictL3WhitelistDetected()) {
@@ -8398,11 +8440,11 @@ public static void reportProxyFailure() {
             int curState = tgnetConnectionState();
             boolean curUpdatingHealthy = (curState == TG_STATE_UPDATING
                     && awayMs < 30_000L
-                    && ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L));
+                    && ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L));
             if (curState != TG_STATE_CONNECTED && !curUpdatingHealthy) {
                 mainHandler.postDelayed(postWakeVerifyRunner, 6_500L);
             } else if (shouldScheduleConnectedQuietWakeVerify(
-                    curState, awayMs, false, ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L))) {
+                    curState, awayMs, false, ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(15_000L))) {
                 mainHandler.postDelayed(postWakeVerifyRunner, CONNECTED_QUIET_WAKE_VERIFY_DELAY_MS);
             }
             if (!isBackgroundCatalogSuppressedForDirectBypass()

@@ -280,8 +280,8 @@ public final class ColgramCg27SpeedBypassTest {
     }
 
     private static void testMediaDcPrewarmIncludesDc5AndTopUp() {
-        check(Arrays.equals(ColgramTelegramWsBridge.PREWARM_TARGET_DCS, new int[]{2, -2, 4, -4, -5}),
-                "PREWARM_TARGET_DCS must include -5: {2, -2, 4, -4, -5}");
+        check(Arrays.equals(ColgramTelegramWsBridge.PREWARM_TARGET_DCS, new int[]{1, 2, 3, 4, 5, -2, -4, -5}),
+                "PREWARM_TARGET_DCS must cover {1, 2, 3, 4, 5, -2, -4, -5}");
         check(ColgramTelegramWsBridge.PREWARM_MEDIA_MAX_PER_BUCKET == 2,
                 "PREWARM_MEDIA_MAX_PER_BUCKET must be 2");
 
@@ -297,30 +297,35 @@ public final class ColgramCg27SpeedBypassTest {
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 2,
                     "Wi-Fi media DC -4 cap must be 2");
 
-            // Active foreground cellular caps (CG30 lean {2, -2} x 1/bucket; CG44 MODE_SMART drops cellular media=0)
+            // Active foreground cellular caps: CG46 keeps 1 lightweight slot across all 5 DCs + -2/-4 media
             ColgramDpiBypass.setCellularNetwork(true);
             ColgramTelegramWsBridge.setCellularNetwork(true);
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0,
-                    "MODE_SMART cellular media DC -2 cap must be 0");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
+                    "MODE_SMART cellular media DC -2 cap must be 1 (CG46 primary media prewarm)");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1,
+                    "MODE_SMART cellular media DC -4 cap must be 1 (CG46 primary media prewarm)");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
                     "MODE_OFF cellular media DC -2 cap must be 1");
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0,
-                    "Cellular media DC -5 cap must be 0 under CG30 lean {2,-2} cap");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1,
-                    "Cellular generic DC 2 cap must remain 1");
+                    "Untouched cellular media DC -5 cap stays 0");
+            for (int dc : new int[]{1, 2, 3, 4, 5}) {
+                check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1,
+                        "Cellular generic DC " + dc + " cap must be 1 across all 5 DCs");
+            }
 
-            // Background cellular keeps lean {2, -2} cap (DC -5 stays 0, MODE_OFF DC -2 stays 1, MODE_SMART DC -2 stays 0)
+            // Background cellular keeps lean caps; MODE_ULTRA / DataSaver drops all to 0
             ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.FALSE);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0,
-                    "Background cellular media DC -5 cap must remain 0");
+                    "Untouched background cellular media DC -5 cap stays 0");
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
-                    "MODE_OFF background cellular media DC -2 cap must remain 1");
-            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
+                    "MODE_OFF background cellular media DC -2 cap remains 1");
+            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0,
-                    "MODE_SMART background cellular media DC -2 cap must be 0");
+                    "MODE_ULTRA cellular media DC -2 cap must be 0");
             ColgramTrafficSaver.resetForTest();
+            ColgramShieldConfig.setDataSaverModeEnabled(false);
             ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.TRUE);
 
             // DataSaver gate

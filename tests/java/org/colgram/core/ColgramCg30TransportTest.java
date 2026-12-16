@@ -374,7 +374,7 @@ public final class ColgramCg30TransportTest {
             check(!ColgramTelegramWsBridge.isPrewarmUsable(sess),
                     "Closed rawSocket must be rejected even when outer socket is still open");
 
-            // 2. Cellular prewarm TTL=90s, Refresh=120s, 2 buckets ({2,-2}), max 1/bucket
+            // 2. Cellular prewarm TTL=90s, Refresh=120s, CG46 all-5 DCs + -2/-4 media, max 1/bucket
             Field ttlF = ColgramTelegramWsBridge.class.getDeclaredField("CELLULAR_PREWARM_TTL_MS");
             ttlF.setAccessible(true);
             check(ttlF.getLong(null) == 90_000L, "CELLULAR_PREWARM_TTL_MS must be 90_000L");
@@ -382,18 +382,24 @@ public final class ColgramCg30TransportTest {
             refF.setAccessible(true);
             check(refF.getLong(null) == 120_000L, "CELLULAR_PREWARM_REFRESH_MS must be 120_000L");
 
-            check(Arrays.equals(ColgramTelegramWsBridge.activePrewarmTargetDcs(true), new int[]{2, -2}),
-                    "Cellular prewarm targets must be {2, -2}");
+            check(Arrays.equals(ColgramTelegramWsBridge.activePrewarmTargetDcs(true), new int[]{1, 2, 3, 4, 5, -2, -4}),
+                    "Cellular prewarm targets must be {1, 2, 3, 4, 5, -2, -4}");
             ColgramTelegramWsBridge.setCellularNetwork(true);
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1, "Cell DC2 control cap == 1");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0, "MODE_SMART Cell DC2 media cap == 0");
+            for (int dc = 1; dc <= 5; dc++) {
+                check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1, "Cell DC" + dc + " control cap == 1");
+            }
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1, "MODE_SMART Cell DC2 media cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1, "MODE_SMART Cell DC4 media cap == 1");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1, "MODE_OFF Cell DC2 media cap == 1");
+            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0, "MODE_ULTRA Cell DC2 media cap == 0");
             ColgramTrafficSaver.resetForTest();
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 0, "Cell DC4 control cap == 0");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0, "Cell DC4 media cap == 0");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0, "Cell DC5 media cap == 0");
+            ColgramShieldConfig.setDataSaverModeEnabled(false);
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 1, "Cell DC4 control cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1, "Cell DC4 media cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0, "Cell DC5 media cap == 0 unless touched");
 
             // Verify 80s-old cellular prewarm is NOT expired (< 90s TTL) and does NOT refresh (< 120s)
             ColgramTelegramWsBridge.setPrewarmEnabledForTest(true);

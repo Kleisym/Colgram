@@ -1856,8 +1856,6 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "    private int colgramEmptyLoadRetryCount;\n"
                 "    private Runnable colgramEmptyRetryRunnable;\n"
                 "    private int initialMessagesSize;",
-            ],
-            (
                 "    // colgram-cg36-chatload-recovery-fields\n"
                 "    // colgram-cg40-chatload-recovery-fields-v3\n"
                 "    // colgram-cg41-ninesec-runnable-field\n"
@@ -1870,11 +1868,32 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "    private Runnable colgramEmptyRetryRunnable;\n"
                 "    private Runnable colgramShimmerCapRunnable;\n"
                 "    private Runnable colgramNineSecRunnable;\n"
+                "    private int initialMessagesSize;",
+            ],
+            (
+                "    // colgram-cg36-chatload-recovery-fields\n"
+                "    // colgram-cg40-chatload-recovery-fields-v3\n"
+                "    // colgram-cg41-ninesec-runnable-field\n"
+                "    // colgram-cg42-cache-around-field\n"
+                "    // colgram-cg46-channel-resolve-fields\n"
+                "    private boolean colgramRetryHistoryOnConnect;\n"
+                "    private boolean colgramAroundFallbackTried;\n"
+                "    private boolean colgramCacheAroundServerDispatched;\n"
+                "    private volatile boolean colgramAwaitingChannelAccessHash;\n"
+                "    private boolean colgramRetryChannelResolveOnConnect;\n"
+                "    private boolean colgramChannelResolveInFlight;\n"
+                "    private String colgramPendingChannelUsername;\n"
+                "    private int colgramEmptyLoadRetryCount;\n"
+                "    private int colgramHealthyRxDeferCount;\n"
+                "    private long colgramShimmerStartElapsedMs;\n"
+                "    private Runnable colgramEmptyRetryRunnable;\n"
+                "    private Runnable colgramShimmerCapRunnable;\n"
+                "    private Runnable colgramNineSecRunnable;\n"
                 "    private int initialMessagesSize;"
             ),
-            "ChatActivity add CG40/CG41/CG42 recovery & cache-around fallback fields",
+            "ChatActivity add CG40/CG41/CG42/CG46 recovery & safe channel resolve fields",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg42-cache-around-field",
+            marker="// colgram-cg46-channel-resolve-fields",
         )
         changed |= _patch_eol_variants(
             path,
@@ -2478,6 +2497,85 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                firstLoadMessages();\n"
             "            }\n"
             "        }",
+            (
+                "        boolean colgramPendingAuxLoads = false;\n"
+                "        if (isThreadChat() && !isTopic) {\n"
+                "            if (highlightMessageId == startLoadFromMessageId) {\n"
+                "                needSelectFromMessageId = true;\n"
+                "            }\n"
+                "        } else {\n"
+                "            getMessagesController().setLastCreatedDialogId(dialog_id, chatMode == MODE_SCHEDULED, true);\n"
+                "            if (chatMode == 0 || chatMode == MODE_SAVED) {\n"
+                "                colgramPendingAuxLoads = true;\n"
+                "\n"
+                "                if (startLoadFromMessageId == 0) {\n"
+                "                    SharedPreferences sharedPreferences = MessagesController.getNotificationsSettings(currentAccount);\n"
+                "                    int messageId = sharedPreferences.getInt(\"diditem\" + NotificationsController.getSharedPrefKey(dialog_id, getTopicId()), 0);\n"
+                "                    if (messageId != 0) {\n"
+                "                        wasManualScroll = true;\n"
+                "                        loadingFromOldPosition = true;\n"
+                "                        startLoadFromMessageOffset = sharedPreferences.getInt(\"diditemo\" + NotificationsController.getSharedPrefKey(dialog_id, getTopicId()), 0);\n"
+                "                        startLoadFromMessageId = messageId;\n"
+                "                    }\n"
+                "                } else {\n"
+                "                    showScrollToMessageError = true;\n"
+                "                    needSelectFromMessageId = true;\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "\n"
+                "        final int colgramInitStartLoadMsgId = startLoadFromMessageId;\n"
+                "        loadInfo = false;\n"
+                "        if (currentChat != null) {\n"
+                "            chatInfo = getMessagesController().getChatFull(currentChat.id);\n"
+                "            groupCall = getMessagesController().getGroupCall(currentChat.id, true);\n"
+                "            if (ChatObject.isChannel(currentChat) && !getMessagesController().isChannelAdminsLoaded(currentChat.id) && !ChatObject.isMonoForum(currentChat)) {\n"
+                "                getMessagesController().loadChannelAdmins(currentChat.id, true);\n"
+                "            }\n"
+                "            fillInviterId(false);\n"
+                "            if (chatMode != MODE_PINNED) {\n"
+                "                getMessagesStorage().loadChatInfo(currentChat.id, ChatObject.isChannel(currentChat), null, true, false, startLoadFromMessageId);\n"
+                "            }\n"
+                "            if (chatMode == 0 && chatInfo != null && ChatObject.isChannel(currentChat) && chatInfo.migrated_from_chat_id != 0 && !isThreadChat()) {\n"
+                "                mergeDialogId = -chatInfo.migrated_from_chat_id;\n"
+                "                maxMessageId[1] = chatInfo.migrated_from_max_id;\n"
+                "            }\n"
+                "            loadInfo = chatInfo == null;\n"
+                "            checkGroupCallJoin(false);\n"
+                "            gotChatInfo();\n"
+                "        } else if (currentUser != null) {\n"
+                "            // colgram-cg43-history-first-user-chat\n"
+                "            userInfo = getMessagesController().getUserFull(currentUser.id);\n"
+                "            loadInfo = userInfo == null;\n"
+                "        }\n"
+                "\n"
+                "        if (forceHistoryEmpty) {\n"
+                "            endReached[0] = endReached[1] = true;\n"
+                "            forwardEndReached[0] = forwardEndReached[1] = true;\n"
+                "            firstLoading = false;\n"
+                "            loading = false;\n"
+                "            checkDispatchHideSkeletons(false);\n"
+                "        }\n"
+                "        if (chatMode != MODE_PINNED && !forceHistoryEmpty) {\n"
+                "            if (SharedConfig.deviceIsHigh()) {\n"
+                "                initialMessagesSize = (isThreadChat() && !isTopic) ? 30 : 25;\n"
+                "            } else {\n"
+                "                initialMessagesSize = (isThreadChat() && !isTopic) ? 20 : 15;\n"
+                "            }\n"
+                "            if (!waitingForGetDifference) {\n"
+                "                firstLoadMessages();\n"
+                "            }\n"
+                "        }\n"
+                "        if (colgramPendingAuxLoads) {\n"
+                "            if (currentEncryptedChat == null) {\n"
+                "                getMediaDataController().loadBotKeyboard(MessagesStorage.TopicKey.of(dialog_id, getTopicId()));\n"
+                "            }\n"
+                "            getMessagesController().loadPeerSettings(currentUser, currentChat);\n"
+                "        }\n"
+                "        if (currentChat == null && currentUser != null && chatMode != MODE_PINNED) {\n"
+                "            getMessagesController().loadUserInfo(currentUser, true, classGuid, colgramInitStartLoadMsgId);\n"
+                "        }"
+            ),
         ],
         (
             "        boolean colgramPendingAuxLoads = false;\n"
@@ -2507,15 +2605,15 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "        }\n"
             "\n"
             "        final int colgramInitStartLoadMsgId = startLoadFromMessageId;\n"
+            "        // colgram-cg46-defer-aux-rpcs\n"
+            "        boolean colgramDeferAdmins = false;\n"
             "        loadInfo = false;\n"
             "        if (currentChat != null) {\n"
-            "            chatInfo = getMessagesController().getChatFull(currentChat.id);\n"
-            "            groupCall = getMessagesController().getGroupCall(currentChat.id, true);\n"
-            "            if (ChatObject.isChannel(currentChat) && !getMessagesController().isChannelAdminsLoaded(currentChat.id) && !ChatObject.isMonoForum(currentChat)) {\n"
-            "                getMessagesController().loadChannelAdmins(currentChat.id, true);\n"
-            "            }\n"
+            "            chatInfo = colgramAwaitingChannelAccessHash ? null : getMessagesController().getChatFull(currentChat.id);\n"
+            "            groupCall = colgramAwaitingChannelAccessHash ? null : getMessagesController().getGroupCall(currentChat.id, true);\n"
+            "            colgramDeferAdmins = !colgramAwaitingChannelAccessHash && ChatObject.isChannel(currentChat) && !getMessagesController().isChannelAdminsLoaded(currentChat.id) && !ChatObject.isMonoForum(currentChat);\n"
             "            fillInviterId(false);\n"
-            "            if (chatMode != MODE_PINNED) {\n"
+            "            if (chatMode != MODE_PINNED && !colgramAwaitingChannelAccessHash) {\n"
             "                getMessagesStorage().loadChatInfo(currentChat.id, ChatObject.isChannel(currentChat), null, true, false, startLoadFromMessageId);\n"
             "            }\n"
             "            if (chatMode == 0 && chatInfo != null && ChatObject.isChannel(currentChat) && chatInfo.migrated_from_chat_id != 0 && !isThreadChat()) {\n"
@@ -2548,19 +2646,34 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                firstLoadMessages();\n"
             "            }\n"
             "        }\n"
-            "        if (colgramPendingAuxLoads) {\n"
-            "            if (currentEncryptedChat == null) {\n"
-            "                getMediaDataController().loadBotKeyboard(MessagesStorage.TopicKey.of(dialog_id, getTopicId()));\n"
-            "            }\n"
-            "            getMessagesController().loadPeerSettings(currentUser, currentChat);\n"
+            "        if (colgramPendingAuxLoads || colgramDeferAdmins) {\n"
+            "            // colgram-cg46-defer-aux-rpcs-post\n"
+            "            final boolean colgramShouldDeferAdmins = colgramDeferAdmins;\n"
+            "            final boolean colgramShouldAux = colgramPendingAuxLoads;\n"
+            "            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                if (finishing || getParentActivity() == null) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (colgramShouldDeferAdmins && currentChat != null && !colgramAwaitingChannelAccessHash) {\n"
+            "                    getMessagesController().loadChannelAdmins(currentChat.id, true);\n"
+            "                }\n"
+            "                if (colgramShouldAux) {\n"
+            "                    if (currentEncryptedChat == null) {\n"
+            "                        getMediaDataController().loadBotKeyboard(MessagesStorage.TopicKey.of(dialog_id, getTopicId()));\n"
+            "                    }\n"
+            "                    if (!colgramAwaitingChannelAccessHash) {\n"
+            "                        getMessagesController().loadPeerSettings(currentUser, currentChat);\n"
+            "                    }\n"
+            "                }\n"
+            "            }, 150L);\n"
             "        }\n"
             "        if (currentChat == null && currentUser != null && chatMode != MODE_PINNED) {\n"
             "            getMessagesController().loadUserInfo(currentUser, true, classGuid, colgramInitStartLoadMsgId);\n"
             "        }"
         ),
-        "ChatActivity.onFragmentCreate hydrate userInfo synchronously and queue firstLoadMessages before auxiliary user loads (CG43)",
+        "ChatActivity.onFragmentCreate hydrate userInfo synchronously and defer auxiliary loads 150ms after firstLoadMessages (CG43+CG46)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg43-history-first-user-chat",
+        marker="// colgram-cg46-defer-aux-rpcs-post",
     )
 
     # 1b2. CG45: Stop blocking firstLoadMessages() behind waitingForGetDifference = true for unjoined channels,
@@ -2608,77 +2721,137 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                }\n"
                 "            }"
             ),
+            (
+                "        if (chatId != 0) {\n"
+                "            boolean colgramDeferredChatPoll = false;\n"
+                "            currentChat = getMessagesController().getChat(chatId);\n"
+                "            if (currentChat == null) {\n"
+                "                // colgram-cg45-no-ui-latch-chat\n"
+                "                final MessagesStorage messagesStorage = getMessagesStorage();\n"
+                "                final TLRPC.Dialog colgramChatDlg = getMessagesController().dialogs_dict.get(-chatId);\n"
+                "                if (colgramChatDlg != null) {\n"
+                "                    final TLRPC.Chat colgramFallbackChat;\n"
+                "                    if (colgramChatDlg.peer instanceof TLRPC.TL_peerChannel) {\n"
+                "                        TLRPC.TL_channel colgramCh = new TLRPC.TL_channel();\n"
+                "                        colgramCh.broadcast = true;\n"
+                "                        colgramFallbackChat = colgramCh;\n"
+                "                    } else {\n"
+                "                        colgramFallbackChat = new TLRPC.TL_chat();\n"
+                "                    }\n"
+                "                    colgramFallbackChat.id = chatId;\n"
+                "                    colgramFallbackChat.title = \"\";\n"
+                "                    currentChat = colgramFallbackChat;\n"
+                "                    getMessagesController().putChat(colgramFallbackChat, true);\n"
+                "                    colgramDeferredChatPoll = true;\n"
+                "                    messagesStorage.getStorageQueue().postRunnable(() -> {\n"
+                "                        final TLRPC.Chat dbChat = messagesStorage.getChat(chatId);\n"
+                "                        if (dbChat != null) {\n"
+                "                            getMessagesController().putChat(dbChat, false);\n"
+                "                            AndroidUtilities.runOnUIThread(() -> {\n"
+                "                                if (finishing || currentChat != colgramFallbackChat) {\n"
+                "                                    return;\n"
+                "                                }\n"
+                "                                currentChat = dbChat;\n"
+                "                                if (ChatObject.isMonoForum(dbChat)) {\n"
+                "                                    chatMode = MODE_SUGGESTIONS;\n"
+                "                                    isSubscriberSuggestions = !ChatObject.canManageMonoForum(currentAccount, dbChat);\n"
+                "                                }\n"
+                "                                if (chatMode != MODE_PINNED) {\n"
+                "                                    getMessagesStorage().loadChatInfo(dbChat.id, ChatObject.isChannel(dbChat), null, true, false, startLoadFromMessageId);\n"
+                "                                }\n"
+                "                                if (ChatObject.isChannel(dbChat)) {\n"
+                "                                    if (!getMessagesController().isChannelAdminsLoaded(dbChat.id) && !ChatObject.isMonoForum(dbChat)) {\n"
+                "                                        getMessagesController().loadChannelAdmins(dbChat.id, true);\n"
+                "                                    }\n"
+                "                                    getMessagesController().startShortPoll(dbChat, classGuid, false);\n"
+                "                                }\n"
+                "                                checkGroupCallJoin(false);\n"
+                "                                gotChatInfo();\n"
+                "                                if (fragmentView != null) {\n"
+                "                                    updateTitle(false);\n"
+                "                                    updateBottomOverlay();\n"
+                "                                }\n"
+                "                                getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME | MessagesController.UPDATE_MASK_AVATAR | MessagesController.UPDATE_MASK_CHAT_MEMBERS | MessagesController.UPDATE_MASK_CHAT);\n"
+                "                            });\n"
+                "                        }\n"
+                "                    });\n"
+                "                } else {\n"
+                "                    final CountDownLatch countDownLatch = new CountDownLatch(1);\n"
+                "                    messagesStorage.getStorageQueue().postRunnable(() -> {\n"
+                "                        currentChat = messagesStorage.getChat(chatId);\n"
+                "                        countDownLatch.countDown();\n"
+                "                    });\n"
+                "                    try {\n"
+                "                        countDownLatch.await();\n"
+                "                    } catch (Exception e) {\n"
+                "                        FileLog.e(e);\n"
+                "                    }\n"
+                "                    if (currentChat != null) {\n"
+                "                        getMessagesController().putChat(currentChat, true);\n"
+                "                    } else {\n"
+                "                        return false;\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "            if (ChatObject.isMonoForum(currentChat)) {\n"
+                "                chatMode = MODE_SUGGESTIONS;\n"
+                "                isSubscriberSuggestions = !ChatObject.canManageMonoForum(currentAccount, currentChat);\n"
+                "            }\n"
+                "            dialog_id = -chatId;\n"
+                "            if (ChatObject.isChannel(currentChat) && !colgramDeferredChatPoll) {\n"
+                "                // colgram-cg45-unblock-unjoined-channel-load\n"
+                "                getMessagesController().startShortPoll(currentChat, classGuid, false);\n"
+                "            }"
+            ),
         ],
         (
             "        if (chatId != 0) {\n"
             "            boolean colgramDeferredChatPoll = false;\n"
             "            currentChat = getMessagesController().getChat(chatId);\n"
-            "            if (currentChat == null) {\n"
-            "                // colgram-cg45-no-ui-latch-chat\n"
-            "                final MessagesStorage messagesStorage = getMessagesStorage();\n"
-            "                final TLRPC.Dialog colgramChatDlg = getMessagesController().dialogs_dict.get(-chatId);\n"
-            "                if (colgramChatDlg != null) {\n"
-            "                    final TLRPC.Chat colgramFallbackChat;\n"
-            "                    if (colgramChatDlg.peer instanceof TLRPC.TL_peerChannel) {\n"
+            "            colgramPendingChannelUsername = arguments.getString(\"colgram_channel_username\");\n"
+            "            if (currentChat == null || currentChat.min || (ChatObject.isChannel(currentChat) && currentChat.access_hash == 0)) {\n"
+            "                // colgram-cg46-safe-channel-resolve\n"
+            "                final TLRPC.Chat colgramDisplayStub;\n"
+            "                if (currentChat != null) {\n"
+            "                    colgramDisplayStub = currentChat;\n"
+            "                } else {\n"
+            "                    final TLRPC.Dialog colgramChatDlg = getMessagesController().dialogs_dict.get(-chatId);\n"
+            "                    final TLRPC.Chat colgramTemp;\n"
+            "                    if (colgramChatDlg == null || colgramChatDlg.peer instanceof TLRPC.TL_peerChannel) {\n"
             "                        TLRPC.TL_channel colgramCh = new TLRPC.TL_channel();\n"
             "                        colgramCh.broadcast = true;\n"
-            "                        colgramFallbackChat = colgramCh;\n"
+            "                        colgramTemp = colgramCh;\n"
             "                    } else {\n"
-            "                        colgramFallbackChat = new TLRPC.TL_chat();\n"
+            "                        colgramTemp = new TLRPC.TL_chat();\n"
             "                    }\n"
-            "                    colgramFallbackChat.id = chatId;\n"
-            "                    colgramFallbackChat.title = \"\";\n"
-            "                    currentChat = colgramFallbackChat;\n"
-            "                    getMessagesController().putChat(colgramFallbackChat, true);\n"
-            "                    colgramDeferredChatPoll = true;\n"
+            "                    colgramTemp.id = chatId;\n"
+            "                    colgramTemp.title = arguments.getString(\"colgram_channel_title\", \"\");\n"
+            "                    if (!android.text.TextUtils.isEmpty(colgramPendingChannelUsername)) {\n"
+            "                        colgramTemp.username = colgramPendingChannelUsername;\n"
+            "                    }\n"
+            "                    colgramDisplayStub = colgramTemp;\n"
+            "                }\n"
+            "                currentChat = colgramDisplayStub;\n"
+            "                dialog_id = -chatId;\n"
+            "                colgramDeferredChatPoll = true;\n"
+            "                if (currentChat instanceof TLRPC.TL_channel || colgramDisplayStub.broadcast || colgramDisplayStub.megagroup) {\n"
+            "                    colgramAwaitingChannelAccessHash = true;\n"
+            "                    colgramStartSafeChannelAccessResolve(chatId);\n"
+            "                } else {\n"
+            "                    final MessagesStorage messagesStorage = getMessagesStorage();\n"
             "                    messagesStorage.getStorageQueue().postRunnable(() -> {\n"
             "                        final TLRPC.Chat dbChat = messagesStorage.getChat(chatId);\n"
-            "                        if (dbChat != null) {\n"
-            "                            getMessagesController().putChat(dbChat, false);\n"
-            "                            AndroidUtilities.runOnUIThread(() -> {\n"
-            "                                if (finishing || currentChat != colgramFallbackChat) {\n"
-            "                                    return;\n"
-            "                                }\n"
-            "                                currentChat = dbChat;\n"
-            "                                if (ChatObject.isMonoForum(dbChat)) {\n"
-            "                                    chatMode = MODE_SUGGESTIONS;\n"
-            "                                    isSubscriberSuggestions = !ChatObject.canManageMonoForum(currentAccount, dbChat);\n"
-            "                                }\n"
-            "                                if (chatMode != MODE_PINNED) {\n"
-            "                                    getMessagesStorage().loadChatInfo(dbChat.id, ChatObject.isChannel(dbChat), null, true, false, startLoadFromMessageId);\n"
-            "                                }\n"
-            "                                if (ChatObject.isChannel(dbChat)) {\n"
-            "                                    if (!getMessagesController().isChannelAdminsLoaded(dbChat.id) && !ChatObject.isMonoForum(dbChat)) {\n"
-            "                                        getMessagesController().loadChannelAdmins(dbChat.id, true);\n"
-            "                                    }\n"
-            "                                    getMessagesController().startShortPoll(dbChat, classGuid, false);\n"
-            "                                }\n"
-            "                                checkGroupCallJoin(false);\n"
-            "                                gotChatInfo();\n"
-            "                                if (fragmentView != null) {\n"
-            "                                    updateTitle(false);\n"
-            "                                    updateBottomOverlay();\n"
-            "                                }\n"
-            "                                getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME | MessagesController.UPDATE_MASK_AVATAR | MessagesController.UPDATE_MASK_CHAT_MEMBERS | MessagesController.UPDATE_MASK_CHAT);\n"
-            "                            });\n"
-            "                        }\n"
+            "                        AndroidUtilities.runOnUIThread(() -> {\n"
+            "                            if (finishing) {\n"
+            "                                return;\n"
+            "                            }\n"
+            "                            if (dbChat != null) {\n"
+            "                                colgramFinishSafeChannelAccessResolve(dbChat);\n"
+            "                            } else {\n"
+            "                                colgramStartSafeChannelAccessResolve(chatId);\n"
+            "                            }\n"
+            "                        });\n"
             "                    });\n"
-            "                } else {\n"
-            "                    final CountDownLatch countDownLatch = new CountDownLatch(1);\n"
-            "                    messagesStorage.getStorageQueue().postRunnable(() -> {\n"
-            "                        currentChat = messagesStorage.getChat(chatId);\n"
-            "                        countDownLatch.countDown();\n"
-            "                    });\n"
-            "                    try {\n"
-            "                        countDownLatch.await();\n"
-            "                    } catch (Exception e) {\n"
-            "                        FileLog.e(e);\n"
-            "                    }\n"
-            "                    if (currentChat != null) {\n"
-            "                        getMessagesController().putChat(currentChat, true);\n"
-            "                    } else {\n"
-            "                        return false;\n"
-            "                    }\n"
             "                }\n"
             "            }\n"
             "            if (ChatObject.isMonoForum(currentChat)) {\n"
@@ -2686,14 +2859,14 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                isSubscriberSuggestions = !ChatObject.canManageMonoForum(currentAccount, currentChat);\n"
             "            }\n"
             "            dialog_id = -chatId;\n"
-            "            if (ChatObject.isChannel(currentChat) && !colgramDeferredChatPoll) {\n"
+            "            if (ChatObject.isChannel(currentChat) && !colgramDeferredChatPoll && !colgramAwaitingChannelAccessHash) {\n"
             "                // colgram-cg45-unblock-unjoined-channel-load\n"
             "                getMessagesController().startShortPoll(currentChat, classGuid, false);\n"
             "            }"
         ),
-        "ChatActivity.onFragmentCreate hydrate uncached dialog chat async without UI latch and unblock unjoined channel load (CG45)",
+        "ChatActivity.onFragmentCreate never put synthetic access_hash==0 chat; resolve non-zero access_hash async before server getHistory (CG46)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg45-unblock-unjoined-channel-load",
+        marker="// colgram-cg46-safe-channel-resolve",
     )
 
     # 1c. CG44: Avoid blocking the UI thread with synchronous CountDownLatch.await() on userId != 0
@@ -3346,7 +3519,6 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "        };\n"
                 "        AndroidUtilities.runOnUIThread(colgramNineSecRunnable, 5_000L);"
             ),
-        ],
         (
             "        // colgram-cg41-tracked-9s-runnable\n"
             "        // colgram-cg42-ninesec-no-global-nuke\n"
@@ -3463,10 +3635,153 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "            }\n"
             "        };\n"
             "        AndroidUtilities.runOnUIThread(colgramNineSecRunnable, 5_000L);"
+            ),
+        ],
+        (
+            "        // colgram-cg41-tracked-9s-runnable\n"
+            "        // colgram-cg42-ninesec-no-global-nuke\n"
+            "        // colgram-cg43-ninesec-5s-zombie-probe\n"
+            "        // colgram-cg45-ninesec-no-global-reap\n"
+            "        // colgram-cg46-ninesec-healthy-rx-guard\n"
+            "        if (colgramNineSecRunnable != null) {\n"
+            "            AndroidUtilities.cancelRunOnUIThread(colgramNineSecRunnable);\n"
+            "        }\n"
+            "        if (colgramEmptyLoadRetryCount == 0 || colgramShimmerStartElapsedMs == 0L) {\n"
+            "            colgramShimmerStartElapsedMs = android.os.SystemClock.elapsedRealtime();\n"
+            "        }\n"
+            "        colgramNineSecRunnable = () -> {\n"
+            "            colgramNineSecRunnable = null;\n"
+            "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
+            "                // colgram-cg36-no-premature-empty-9s\n"
+            "                // colgram-cg36-no-premature-empty-9s-v2\n"
+            "                // colgram-cg40-no-premature-empty-9s-v4\n"
+            "                resumeDelayedFragmentAnimation();\n"
+            "                long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+            "                if (colgramShimmerStartElapsedMs == 0L || colgramNowMs < colgramShimmerStartElapsedMs) {\n"
+            "                    colgramShimmerStartElapsedMs = Math.max(0L, colgramNowMs - 5_000L);\n"
+            "                }\n"
+            "                long colgramShimmerElapsedMs = Math.max(0L, colgramNowMs - colgramShimmerStartElapsedMs);\n"
+            "                boolean colgramWithinCap = colgramShimmerElapsedMs < 25_000L;\n"
+            "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
+            "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
+            "                int colgramConnState = ConnectionsManager.getInstance(currentAccount).getConnectionState();\n"
+            "                boolean colgramCanRetry = !forceHistoryEmpty && !colgramBotLocal\n"
+            "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED);\n"
+            "                TLRPC.Dialog colgramDialog = getMessagesController().dialogs_dict.get(dialog_id);\n"
+            "                boolean colgramKnownNonEmpty = (colgramDialog != null && colgramDialog.top_message > 0)\n"
+            "                        || (currentChat != null && ChatObject.isChannel(currentChat));\n"
+            "                boolean colgramHasRecentMainRx6s = false;\n"
+            "                try {\n"
+            "                    colgramHasRecentMainRx6s = org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L);\n"
+            "                } catch (Throwable ignored) {}\n"
+            "                boolean colgramNoRecentMainDcRx6s = !colgramHasRecentMainRx6s;\n"
+            "                if ((colgramAwaitingChannelAccessHash || !waitingForLoad.isEmpty())\n"
+            "                        && colgramConnState == ConnectionsManager.ConnectionStateConnected\n"
+            "                        && colgramHasRecentMainRx6s\n"
+            "                        && colgramWithinCap\n"
+            "                        && colgramHealthyRxDeferCount < 2) {\n"
+            "                    colgramHealthyRxDeferCount++;\n"
+            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+            "                    colgramNineSecRunnable = () -> {\n"
+            "                        colgramNineSecRunnable = null;\n"
+            "                        if (!finishing && firstLoading && messages.isEmpty()) {\n"
+            "                            if (colgramAwaitingChannelAccessHash) {\n"
+            "                                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+            "                                return;\n"
+            "                            }\n"
+            "                            if (colgramCanRetry) {\n"
+            "                                colgramRetryHistoryOnConnect = true;\n"
+            "                            }\n"
+            "                            colgramExitShimmerCap();\n"
+            "                        }\n"
+            "                    };\n"
+            "                    AndroidUtilities.runOnUIThread(colgramNineSecRunnable, 5_000L);\n"
+            "                    return;\n"
+            "                }\n"
+            "                boolean colgramStalledUpdating = colgramConnState == ConnectionsManager.ConnectionStateUpdating\n"
+            "                        && colgramNoRecentMainDcRx6s;\n"
+            "                boolean colgramWaitingConnect = colgramConnState != ConnectionsManager.ConnectionStateConnected\n"
+            "                        && !colgramStalledUpdating;\n"
+            "                boolean colgramCanKickRetry = !colgramAwaitingChannelAccessHash && colgramCanRetry\n"
+            "                        && colgramWithinCap\n"
+            "                        && (colgramConnState == ConnectionsManager.ConnectionStateConnected || colgramStalledUpdating)\n"
+            "                        && (!waitingForLoad.isEmpty() || colgramKnownNonEmpty)\n"
+            "                        && colgramEmptyLoadRetryCount < 2;\n"
+            "                boolean colgramDeferForConnect = colgramCanRetry && colgramWithinCap && colgramWaitingConnect;\n"
+            "                if (colgramDeferForConnect || colgramCanKickRetry) {\n"
+            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+            "                    if (colgramCanKickRetry) {\n"
+            "                        colgramEmptyLoadRetryCount++;\n"
+            "                        final long colgramRetryDialogId = dialog_id;\n"
+            "                        Utilities.globalQueue.postRunnable(() -> {\n"
+            "                            boolean colgramNeedGlobalKick = false;\n"
+            "                            try {\n"
+            "                                int colgramLiveState = getConnectionsManager().getConnectionState();\n"
+            "                                colgramNeedGlobalKick = !org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(4_000L)\n"
+            "                                        || (colgramLiveState == ConnectionsManager.ConnectionStateUpdating\n"
+            "                                                && !org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L));\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                            if (colgramNeedGlobalKick) {\n"
+            "                                try {\n"
+            "                                    if (org.colgram.core.ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {\n"
+            "                                        org.colgram.core.ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);\n"
+            "                                    }\n"
+            "                                } catch (Throwable ignored) {}\n"
+            "                                try {\n"
+            "                                    if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+            "                                        getConnectionsManager().checkConnection();\n"
+            "                                    }\n"
+            "                                } catch (Throwable ignored) {}\n"
+            "                            }\n"
+            "                            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                if (!finishing && !forceHistoryEmpty && messages.isEmpty()\n"
+            "                                        && dialog_id == colgramRetryDialogId\n"
+            "                                        && getParentActivity() != null && fragmentView != null) {\n"
+            "                                    colgramScheduleEmptyChatHistoryReload(true, true);\n"
+            "                                }\n"
+            "                            });\n"
+            "                        });\n"
+            "                    } else if (colgramDeferForConnect) {\n"
+            "                        colgramRetryHistoryOnConnect = true;\n"
+            "                        if (colgramShimmerCapRunnable == null) {\n"
+            "                            long colgramRemainCapMs = Math.max(1_000L, 25_000L - colgramShimmerElapsedMs);\n"
+            "                            colgramShimmerCapRunnable = () -> {\n"
+            "                                colgramShimmerCapRunnable = null;\n"
+            "                                if (!finishing && firstLoading && messages.isEmpty()) {\n"
+            "                                    colgramRetryHistoryOnConnect = true;\n"
+            "                                    colgramExitShimmerCap();\n"
+            "                                }\n"
+            "                            };\n"
+            "                            AndroidUtilities.runOnUIThread(colgramShimmerCapRunnable, colgramRemainCapMs);\n"
+            "                        }\n"
+            "                    }\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (colgramShimmerElapsedMs < 9_000L) {\n"
+            "                    long colgramRemainNineSecMs = Math.max(500L, 9_000L - colgramShimmerElapsedMs);\n"
+            "                    colgramNineSecRunnable = () -> {\n"
+            "                        colgramNineSecRunnable = null;\n"
+            "                        if (!finishing && firstLoading && messages.isEmpty()) {\n"
+            "                            if (colgramCanRetry) {\n"
+            "                                colgramRetryHistoryOnConnect = true;\n"
+            "                            }\n"
+            "                            colgramExitShimmerCap();\n"
+            "                        }\n"
+            "                    };\n"
+            "                    AndroidUtilities.runOnUIThread(colgramNineSecRunnable, colgramRemainNineSecMs);\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (colgramCanRetry) {\n"
+            "                    colgramRetryHistoryOnConnect = true;\n"
+            "                }\n"
+            "                colgramExitShimmerCap();\n"
+            "            }\n"
+            "        };\n"
+            "        AndroidUtilities.runOnUIThread(colgramNineSecRunnable, 5_000L);"
         ),
-        "ChatActivity 5s empty-retry timer without global Main-DC socket reaping (CG40+CG41+CG42+CG43+CG45)",
+        "ChatActivity 5s check protects healthy in-flight Main-DC getHistory requests (CG46)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg45-ninesec-no-global-reap",
+        marker="// colgram-cg46-ninesec-healthy-rx-guard",
     )
 
     # 3. Clean up retry runnable in onFragmentDestroy
@@ -3824,17 +4139,20 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                // colgram-cg36-messagesdidload-empty-guard\n"
                 "                // colgram-cg40-reset-shimmer-ts\n"
                 "                // colgram-cg42-reset-cache-around-flag\n"
+                "                // colgram-cg46-around-empty-fallback\n"
                 "                if (!messages.isEmpty()) {\n"
                 "                    colgramRetryHistoryOnConnect = false;\n"
                 "                    colgramEmptyLoadRetryCount = 0;\n"
+                "                    colgramHealthyRxDeferCount = 0;\n"
                 "                    colgramShimmerStartElapsedMs = 0L;\n"
                 "                    colgramCacheAroundServerDispatched = false;\n"
                 "                    colgramCancelEmptyRetry();\n"
-                "                } else if (!isCache && load_type == MessagesController.LOAD_AROUND_MESSAGE\n"
+                "                } else if (!isCache && (load_type == MessagesController.LOAD_AROUND_MESSAGE || loaded_max_id != 0)\n"
                 "                        && startLoadFromMessageId != 0 && !colgramAroundFallbackTried\n"
                 "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
                 "                    colgramAroundFallbackTried = true;\n"
                 "                    startLoadFromMessageId = 0;\n"
+                "                    needSelectFromMessageId = false;\n"
                 "                    showScrollToMessageError = false;\n"
                 "                    endReached[0] = endReached[1] = false;\n"
                 "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
@@ -4059,7 +4377,45 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "                // colgram-cg36-transient-load-retry\n"
                 "                // colgram-cg40-transient-load-retry-v2\n"
                 "                // colgram-cg41-transient-load-clear-thread\n"
+                "                // colgram-cg46-failed-around-and-hash-recovery\n"
                 "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
+                "                if (colgramFailErr != null && \"CHANNEL_HASH_MISSING\".equals(colgramFailErr.text) && dialog_id < 0 && !forceHistoryEmpty) {\n"
+                "                    waitingForLoad.clear();\n"
+                "                    loading = true;\n"
+                "                    firstLoading = true;\n"
+                "                    colgramAwaitingChannelAccessHash = true;\n"
+                "                    if (chatListView != null) {\n"
+                "                        chatListView.setEmptyView(null);\n"
+                "                    }\n"
+                "                    if (emptyViewContainer != null) {\n"
+                "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+                "                    }\n"
+                "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "                    return;\n"
+                "                }\n"
+                "                if (colgramFailErr != null && startLoadFromMessageId != 0 && !colgramAroundFallbackTried\n"
+                "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                        && (\"MSG_ID_INVALID\".equals(colgramFailErr.text) || \"MESSAGE_ID_INVALID\".equals(colgramFailErr.text))) {\n"
+                "                    colgramAroundFallbackTried = true;\n"
+                "                    startLoadFromMessageId = 0;\n"
+                "                    needSelectFromMessageId = false;\n"
+                "                    showScrollToMessageError = false;\n"
+                "                    waitingForLoad.clear();\n"
+                "                    loading = true;\n"
+                "                    firstLoading = true;\n"
+                "                    endReached[0] = endReached[1] = false;\n"
+                "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
+                "                    if (chatListView != null) {\n"
+                "                        chatListView.setEmptyView(null);\n"
+                "                    }\n"
+                "                    if (emptyViewContainer != null) {\n"
+                "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+                "                    }\n"
+                "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    firstLoadMessages();\n"
+                "                    return;\n"
+                "                }\n"
                 "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();\n"
                 "                boolean colgramBotLocal = colgramMe != null && colgramMe.bot;\n"
                 "                if (!colgramIsPermanentHistoryError(colgramFailErr)\n"
@@ -4171,6 +4527,13 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
             "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
             "            // colgram-cg36-retry-on-connect\n"
+            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+            "                    && !finishing && !forceHistoryEmpty\n"
+            "                    && colgramAwaitingChannelAccessHash && colgramRetryChannelResolveOnConnect\n"
+            "                    && dialog_id < 0) {\n"
+            "                colgramRetryChannelResolveOnConnect = false;\n"
+            "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+            "            }\n"
             "            if (state == ConnectionsManager.ConnectionStateConnected\n"
             "                    && !finishing && !forceHistoryEmpty\n"
             "                    && messages.isEmpty()\n"
@@ -5023,6 +5386,74 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "            }\n"
             "        }"
         ),
+        (
+            "        // colgram-cg44-raw-bg-pause\n"
+            "        if (appResumeCount == 0 && !value && byScreenState) {\n"
+            "            android.content.Context colgramWakeCtx = ApplicationLoader.applicationContext;\n"
+            "            boolean colgramBroadcastWake = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
+            "            boolean colgramWakeHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
+            "                    || (colgramWakeCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramWakeCtx, currentAccount) != null);\n"
+            "            boolean colgramAlwaysBgWake = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                    colgramWakeCtx, colgramWakeHasBots, colgramBroadcastWake);\n"
+            "            if (colgramAlwaysBgWake) {\n"
+            "                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
+            "                    try {\n"
+            "                        native_setPushConnectionEnabled(currentAccount, true);\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                }\n"
+            "                native_resumeNetwork(currentAccount, false);\n"
+            "                checkConnection();\n"
+            "            } else if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
+            "                try {\n"
+            "                    native_setPushConnectionEnabled(currentAccount, true);\n"
+            "                } catch (Throwable ignored) {}\n"
+            "            }\n"
+            "            return;\n"
+            "        }\n"
+            "        if (appResumeCount == 0) {\n"
+            "            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
+            "                try {\n"
+            "                    native_setPushConnectionEnabled(currentAccount, true);\n"
+            "                } catch (Throwable ignored) {}\n"
+            "            }\n"
+            "            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;\n"
+            "            boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
+            "            boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
+            "                    || (colgramPauseCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount) != null);\n"
+            "            // colgram-cg46-screenon-alwaysbg-keepalive\n"
+            "            boolean colgramScreenOnAlwaysBg = ApplicationLoader.isScreenOn\n"
+            "                    && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+            "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx);\n"
+            "            boolean colgramKeepGenericAlive = colgramScreenOnAlwaysBg\n"
+            "                    || (org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+            "                        && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn)));\n"
+            "            if (!colgramKeepGenericAlive) {\n"
+            "                if (lastPauseTime == 0) {\n"
+            "                    lastPauseTime = System.currentTimeMillis();\n"
+            "                }\n"
+            "                native_pauseNetwork(currentAccount);\n"
+            "            }\n"
+            "        } else {\n"
+            "            if (appPaused) {\n"
+            "                return;\n"
+            "            }\n"
+            "            if (BuildVars.LOGS_ENABLED) {\n"
+            "                FileLog.d(\"reset app pause time\");\n"
+            "            }\n"
+            "            if (lastPauseTime != 0 && System.currentTimeMillis() - lastPauseTime > 5000) {\n"
+            "                getContactsController().checkContacts();\n"
+            "            }\n"
+            "            lastPauseTime = 0;\n"
+            "            native_resumeNetwork(currentAccount, false);\n"
+            "            checkConnection();\n"
+            "            if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
+            "                try {\n"
+            "                    native_setPushConnectionEnabled(currentAccount, true);\n"
+            "                } catch (Throwable ignored) {}\n"
+            "            }\n"
+            "        }"
+        ),
         ],
         (
             "        // colgram-cg42-setapppaused-safe-push\n"
@@ -5060,10 +5491,14 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "            boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
             "            boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
             "                    || (colgramPauseCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount) != null);\n"
-            "            // colgram-cg43-broadcast-keepalive\n"
-            "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
-            "                    colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
-            "                    && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn));\n"
+            "            // colgram-cg46-screenon-alwaysbg-keepalive\n"
+            "            boolean colgramScreenOnAlwaysBg = ApplicationLoader.isScreenOn\n"
+            "                    && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+            "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx);\n"
+            "            boolean colgramKeepGenericAlive = colgramScreenOnAlwaysBg\n"
+            "                    || (org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+            "                        && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn)));\n"
             "            if (!colgramKeepGenericAlive) {\n"
             "                if (lastPauseTime == 0) {\n"
             "                    lastPauseTime = System.currentTimeMillis();\n"
@@ -5612,17 +6047,1587 @@ def _patch_media_data_controller(repo_path: str, eol_patch_fn=None) -> bool:
     )
 
 
+def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
+    """CG46: Instant internal push wakeup + Main-DC health callback wiring on ConnectionsManager."""
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"
+    )
+    if not os.path.exists(path):
+        return False
+    changed = False
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "    public static void onInternalPushReceived(final int currentAccount) {\n"
+                "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
+                "        KeepAliveJob.startJob();\n"
+                "    }"
+            ),
+        ],
+        (
+            "    private static final java.util.concurrent.atomic.AtomicBoolean colgramMainDcHealthHooked = new java.util.concurrent.atomic.AtomicBoolean(false);\n\n"
+            "    private static void colgramEnsureMainDcHealthCallback() {\n"
+            "        // colgram-cg46-main-dc-health-callback\n"
+            "        if (!colgramMainDcHealthHooked.compareAndSet(false, true)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        try {\n"
+            "            org.colgram.core.ColgramDpiBypass.setMainDcHealthCallback(() -> {\n"
+            "                if (ColgramGuestProxyService.inProbeProcess()) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                for (int acc = 0; acc < org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT; acc++) {\n"
+            "                    final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(acc);\n"
+            "                    if (uc == null || !uc.isClientActivated()) {\n"
+            "                        continue;\n"
+            "                    }\n"
+            "                    final int targetAcc = acc;\n"
+            "                    final ConnectionsManager cm = getInstance(targetAcc);\n"
+            "                    cm.resumeNetworkMaybe();\n"
+            "                    if (cm.getConnectionState() != ConnectionStateConnected) {\n"
+            "                        cm.checkConnection();\n"
+            "                    }\n"
+            "                    final TLRPC.User me = uc.getCurrentUser();\n"
+            "                    final TLObject keepaliveProbe = (me != null && me.bot)\n"
+            "                            ? new TLRPC.TL_help_getNearestDc()\n"
+            "                            : new TLRPC.TL_updates_getState();\n"
+            "                    cm.sendRequest(\n"
+            "                            keepaliveProbe,\n"
+            "                            (response, error) -> {\n"
+            "                                if (error != null && \"CONNECTION_TIMEOUT\".equals(error.text)) {\n"
+            "                                    cm.checkConnection();\n"
+            "                                }\n"
+            "                            },\n"
+            "                            null,\n"
+            "                            null,\n"
+            "                            RequestFlagFailOnServerErrors | RequestFlagDoNotWaitFloodWait,\n"
+            "                            DEFAULT_DATACENTER_ID,\n"
+            "                            ConnectionTypeGeneric,\n"
+            "                            true);\n"
+            "                    org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {\n"
+            "                        if (org.telegram.messenger.UserConfig.getInstance(targetAcc).isClientActivated()) {\n"
+            "                            org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(targetAcc);\n"
+            "                            mc.getDifference();\n"
+            "                            mc.colgramKickActiveShortPollChannels();\n"
+            "                        }\n"
+            "                    });\n"
+            "                }\n"
+            "            });\n"
+            "        } catch (Throwable ignored) {\n"
+            "            colgramMainDcHealthHooked.set(false);\n"
+            "        }\n"
+            "    }\n\n"
+            "    public static void onInternalPushReceived(final int currentAccount) {\n"
+            "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
+            "        // colgram-cg46-instant-internal-push-wakeup\n"
+            "        KeepAliveJob.startJob();\n"
+            "        if (org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+            "            final ConnectionsManager cm = getInstance(currentAccount);\n"
+            "            cm.resumeNetworkMaybe();\n"
+            "            cm.checkConnection();\n"
+            "            org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {\n"
+            "                if (org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+            "                    org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(currentAccount);\n"
+            "                    mc.getDifference();\n"
+            "                    mc.colgramKickActiveShortPollChannels();\n"
+            "                }\n"
+            "            });\n"
+            "        }\n"
+            "    }"
+        ),
+        "ConnectionsManager instant internal push wakeup + Main-DC health callback helper (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-instant-internal-push-wakeup",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, effectivePush, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), perfClass);",
+        ],
+        (
+            "        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, effectivePush, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), perfClass);\n"
+            "        colgramEnsureMainDcHealthCallback();"
+        ),
+        "ConnectionsManager wire Main-DC health callback during init() (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="        colgramEnsureMainDcHealthCallback();",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            // colgram-cg43-broadcast-keepalive\n"
+                "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+                "                    colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+                "                    && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn));"
+            ),
+        ],
+        (
+            "            // colgram-cg46-screenon-alwaysbg-keepalive\n"
+            "            boolean colgramScreenOnAlwaysBg = ApplicationLoader.isScreenOn\n"
+            "                    && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+            "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx);\n"
+            "            boolean colgramKeepGenericAlive = colgramScreenOnAlwaysBg\n"
+            "                    || (org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+            "                        && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn)));"
+        ),
+        "ConnectionsManager setAppPaused never pause network when screen ON and Always-Background enabled (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-screenon-alwaysbg-keepalive",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "    public void resumeNetworkMaybe() {\n"
+            "        native_resumeNetwork(currentAccount, true);\n"
+            "    }",
+        ],
+        (
+            "    public void resumeNetworkMaybe() {\n"
+            "        colgramEnsureMainDcHealthCallback();\n"
+            "        native_resumeNetwork(currentAccount, true);\n"
+            "    }"
+        ),
+        "ConnectionsManager ensure Main-DC health callback on resumeNetworkMaybe() (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="        colgramEnsureMainDcHealthCallback();\n        native_resumeNetwork(currentAccount, true);",
+    )
+    return changed
+
+
+def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
+    """CG46: 250ms reactive hole check, non-dropping unknown channel msg, <=12s active poll, non-blocking pushes, getHistory flags & checkCanOpenChat error dismiss."""
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
+    )
+    if not os.path.exists(path):
+        return False
+    changed = False
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "    public void getDifference() {",
+        ],
+        (
+            "    private final boolean[] colgramHoleCheckScheduled = new boolean[3];\n"
+            "    private final LongSparseArray<Boolean> colgramChannelHoleCheckScheduled = new LongSparseArray<>();\n\n"
+            "    private void colgramScheduleHoleDiffCheck(final int type) {\n"
+            "        // colgram-cg46-reactive-hole-diff-250ms\n"
+            "        if (type < 0 || type >= colgramHoleCheckScheduled.length || colgramHoleCheckScheduled[type]) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramHoleCheckScheduled[type] = true;\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            colgramHoleCheckScheduled[type] = false;\n"
+            "            processUpdatesQueue(type, 0);\n"
+            "        }, 260L);\n"
+            "    }\n\n"
+            "    private void colgramScheduleChannelHoleDiffCheck(final long channelId) {\n"
+            "        if (channelId == 0 || colgramChannelHoleCheckScheduled.get(channelId, false)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramChannelHoleCheckScheduled.put(channelId, true);\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            colgramChannelHoleCheckScheduled.delete(channelId);\n"
+            "            if (updatesQueueChannels.get(channelId) != null) {\n"
+            "                processChannelsUpdatesQueue(channelId, 0);\n"
+            "            }\n"
+            "        }, 260L);\n"
+            "    }\n\n"
+            "    public void colgramKickActiveShortPollChannels() {\n"
+            "        // colgram-cg46-kick-active-short-poll\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            if (needShortPollChannels.size() == 0) {\n"
+            "                return;\n"
+            "            }\n"
+            "            for (int a = 0; a < needShortPollChannels.size(); a++) {\n"
+            "                long channelId = needShortPollChannels.keyAt(a);\n"
+            "                if (channelId != 0 && !gettingDifferenceChannels.get(channelId, false)) {\n"
+            "                    shortPollChannels.delete(channelId);\n"
+            "                    getChannelDifference(channelId);\n"
+            "                }\n"
+            "            }\n"
+            "        });\n"
+            "    }\n\n"
+            "    public void getDifference() {"
+        ),
+        "MessagesController reactive 250ms hole diff schedulers + active short-poll kick (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-reactive-hole-diff-250ms",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                if (updatesStartWaitTime == 0) {\n"
+                "                    updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n"
+                "                }"
+            ),
+        ],
+        (
+            "                if (updatesStartWaitTime == 0) {\n"
+            "                    updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n"
+            "                    colgramScheduleChannelHoleDiffCheck(channelId);\n"
+            "                }"
+        ),
+        "MessagesController reactive channel hole check in processNewChannelDifferenceParams (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n                    colgramScheduleChannelHoleDiffCheck(channelId);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                                    if (updatesStartWaitTime == 0) {\n"
+                "                                        updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n"
+                "                                    }"
+            ),
+        ],
+        (
+            "                                    if (updatesStartWaitTime == 0) {\n"
+            "                                        updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n"
+            "                                        colgramScheduleChannelHoleDiffCheck(channelId);\n"
+            "                                    }"
+        ),
+        "MessagesController reactive channel hole check in processUpdates (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="updatesStartWaitTimeChannels.put(channelId, System.currentTimeMillis());\n                                        colgramScheduleChannelHoleDiffCheck(channelId);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                    if (updatesStartWaitTimePts == 0) {\n"
+                "                        updatesStartWaitTimePts = System.currentTimeMillis();\n"
+                "                    }\n"
+                "                    UserActionUpdatesPts updates = new UserActionUpdatesPts();"
+            ),
+        ],
+        (
+            "                    if (updatesStartWaitTimePts == 0) {\n"
+            "                        updatesStartWaitTimePts = System.currentTimeMillis();\n"
+            "                        colgramScheduleHoleDiffCheck(0);\n"
+            "                    }\n"
+            "                    UserActionUpdatesPts updates = new UserActionUpdatesPts();"
+        ),
+        "MessagesController reactive pts hole check in processNewDifferenceParams (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="                    if (updatesStartWaitTimePts == 0) {\n                        updatesStartWaitTimePts = System.currentTimeMillis();\n                        colgramScheduleHoleDiffCheck(0);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                        if (updatesStartWaitTimePts == 0) {\n"
+                "                            updatesStartWaitTimePts = System.currentTimeMillis();\n"
+                "                        }\n"
+                "                        if (BuildVars.LOGS_ENABLED) {\n"
+                "                            FileLog.d(\"add to queue\");\n"
+                "                        }\n"
+                "                        updatesQueuePts.add(updates);"
+            ),
+        ],
+        (
+            "                        if (updatesStartWaitTimePts == 0) {\n"
+            "                            updatesStartWaitTimePts = System.currentTimeMillis();\n"
+            "                            colgramScheduleHoleDiffCheck(0);\n"
+            "                        }\n"
+            "                        if (BuildVars.LOGS_ENABLED) {\n"
+            "                            FileLog.d(\"add to queue\");\n"
+            "                        }\n"
+            "                        updatesQueuePts.add(updates);"
+        ),
+        "MessagesController reactive pts hole check #1 in processUpdates (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="                        if (updatesStartWaitTimePts == 0) {\n                            updatesStartWaitTimePts = System.currentTimeMillis();\n                            colgramScheduleHoleDiffCheck(0);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                                if (updatesStartWaitTimePts == 0) {\n"
+                "                                    updatesStartWaitTimePts = System.currentTimeMillis();\n"
+                "                                }\n"
+                "                                if (BuildVars.LOGS_ENABLED) {\n"
+                "                                    FileLog.d(\"add to queue\");\n"
+                "                                }\n"
+                "                                updatesQueuePts.add(updatesNew);"
+            ),
+        ],
+        (
+            "                                if (updatesStartWaitTimePts == 0) {\n"
+            "                                    updatesStartWaitTimePts = System.currentTimeMillis();\n"
+            "                                    colgramScheduleHoleDiffCheck(0);\n"
+            "                                }\n"
+            "                                if (BuildVars.LOGS_ENABLED) {\n"
+            "                                    FileLog.d(\"add to queue\");\n"
+            "                                }\n"
+            "                                updatesQueuePts.add(updatesNew);"
+        ),
+        "MessagesController reactive pts hole check #2 in processUpdates (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="                                if (updatesStartWaitTimePts == 0) {\n                                    updatesStartWaitTimePts = System.currentTimeMillis();\n                                    colgramScheduleHoleDiffCheck(0);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                                if (updatesStartWaitTimeQts == 0) {\n"
+                "                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n"
+                "                                }"
+            ),
+        ],
+        (
+            "                                if (updatesStartWaitTimeQts == 0) {\n"
+            "                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n"
+            "                                    colgramScheduleHoleDiffCheck(1);\n"
+            "                                }"
+        ),
+        "MessagesController reactive qts hole check in processUpdates (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="                                if (updatesStartWaitTimeQts == 0) {\n                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n                                    colgramScheduleHoleDiffCheck(1);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                    if (updatesStartWaitTimeSeq == 0) {\n"
+                "                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
+                "                    }\n"
+                "                    UserActionUpdatesSeq updates = new UserActionUpdatesSeq();"
+            ),
+        ],
+        (
+            "                    if (updatesStartWaitTimeSeq == 0) {\n"
+            "                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
+            "                        colgramScheduleHoleDiffCheck(2);\n"
+            "                    }\n"
+            "                    UserActionUpdatesSeq updates = new UserActionUpdatesSeq();"
+        ),
+        "MessagesController reactive seq hole check in processNewDifferenceParams (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="                    if (updatesStartWaitTimeSeq == 0) {\n                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n                        colgramScheduleHoleDiffCheck(2);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                        if (updatesStartWaitTimeSeq == 0) {\n"
+                "                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
+                "                        }\n"
+                "                        if (BuildVars.LOGS_ENABLED) {\n"
+                "                            FileLog.d(\"add TL_updates/Combined to queue\");\n"
+                "                        }"
+            ),
+        ],
+        (
+            "                        if (updatesStartWaitTimeSeq == 0) {\n"
+            "                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
+            "                            colgramScheduleHoleDiffCheck(2);\n"
+            "                        }\n"
+            "                        if (BuildVars.LOGS_ENABLED) {\n"
+            "                            FileLog.d(\"add TL_updates/Combined to queue\");\n"
+            "                        }"
+        ),
+        "MessagesController reactive seq hole check in processUpdates (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="                        if (updatesStartWaitTimeSeq == 0) {\n                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n                            colgramScheduleHoleDiffCheck(2);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                    } else if (getUpdateType(update) == 2) {\n"
+                "                        long channelId = getUpdateChannelId(update);\n"
+                "                        boolean skipUpdate = false;\n"
+                "                        int channelPts = channelsPts.get(channelId);\n"
+                "                        if (channelPts == 0) {\n"
+                "                            channelPts = getMessagesStorage().getChannelPtsSync(channelId);\n"
+                "                            if (channelPts == 0) {\n"
+                "                                for (int c = 0; c < updates.chats.size(); c++) {\n"
+                "                                    TLRPC.Chat chat = updates.chats.get(c);\n"
+                "                                    if (chat.id == channelId) {\n"
+                "                                        loadUnknownChannel(chat, 0);\n"
+                "                                        skipUpdate = true;\n"
+                "                                        break;\n"
+                "                                    }\n"
+                "                                }\n"
+                "                            } else {\n"
+                "                                channelsPts.put(channelId, channelPts);\n"
+                "                            }\n"
+                "                        }"
+            ),
+        ],
+        (
+            "                    } else if (getUpdateType(update) == 2) {\n"
+            "                        long channelId = getUpdateChannelId(update);\n"
+            "                        boolean skipUpdate = false;\n"
+            "                        int channelPts = channelsPts.get(channelId);\n"
+            "                        if (channelPts == 0) {\n"
+            "                            channelPts = getMessagesStorage().getChannelPtsSync(channelId);\n"
+            "                            if (channelPts == 0) {\n"
+            "                                for (int c = 0; c < updates.chats.size(); c++) {\n"
+            "                                    TLRPC.Chat chat = updates.chats.get(c);\n"
+            "                                    if (chat.id == channelId) {\n"
+            "                                        loadUnknownChannel(chat, 0);\n"
+            "                                        // colgram-cg46-no-drop-unknown-channel-live-msg\n"
+            "                                        TLRPC.Message colgramLiveMsg = null;\n"
+            "                                        if (update instanceof TL_update.TL_updateNewChannelMessage) {\n"
+            "                                            colgramLiveMsg = ((TL_update.TL_updateNewChannelMessage) update).message;\n"
+            "                                        } else if (update instanceof TL_update.TL_updateEditChannelMessage) {\n"
+            "                                            colgramLiveMsg = ((TL_update.TL_updateEditChannelMessage) update).message;\n"
+            "                                        }\n"
+            "                                        int colgramUpdPts = getUpdatePts(update);\n"
+            "                                        int colgramUpdPtsCount = getUpdatePtsCount(update);\n"
+            "                                        if (colgramLiveMsg != null && colgramUpdPts > 0 && colgramUpdPts >= colgramUpdPtsCount && !chat.min && chat.access_hash != 0) {\n"
+            "                                            int colgramSeedPts = Math.max(0, colgramUpdPts - colgramUpdPtsCount);\n"
+            "                                            if (colgramSeedPts > 0) {\n"
+            "                                                channelPts = colgramSeedPts;\n"
+            "                                                channelsPts.put(channelId, channelPts);\n"
+            "                                            }\n"
+            "                                            getChannelDifference(channelId, 1, 0, getInputChannel(chat));\n"
+            "                                            skipUpdate = false;\n"
+            "                                        } else {\n"
+            "                                            skipUpdate = true;\n"
+            "                                        }\n"
+            "                                        break;\n"
+            "                                    }\n"
+            "                                }\n"
+            "                            } else {\n"
+            "                                channelsPts.put(channelId, channelPts);\n"
+            "                            }\n"
+            "                        }"
+        ),
+        "MessagesController stop silently dropping live unknown-channel message on channelPts==0 (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-no-drop-unknown-channel-live-msg",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                if (shortPollChannels.indexOfKey(chat.id) < 0) {\n"
+                "                    if (needPollConsumer != null) {\n"
+                "                        AndroidUtilities.runOnUIThread(() -> {\n"
+                "                            needPollConsumer.accept(true);\n"
+                "                        });\n"
+                "                    }\n"
+                "                    getChannelDifference(chat.id, 3, 0, null);\n"
+                "                } else {\n"
+                "                    if (needPollConsumer != null) {\n"
+                "                        AndroidUtilities.runOnUIThread(() -> {\n"
+                "                            needPollConsumer.accept(false);\n"
+                "                        });\n"
+                "                    }\n"
+                "                }"
+            ),
+        ],
+        (
+            "                // colgram-cg46-short-poll-fast-clamp\n"
+            "                TLRPC.InputChannel colgramPollIn = !chat.min && chat.access_hash != 0 ? getInputChannel(chat) : null;\n"
+            "                if (shortPollChannels.indexOfKey(chat.id) < 0) {\n"
+            "                    if (needPollConsumer != null) {\n"
+            "                        AndroidUtilities.runOnUIThread(() -> {\n"
+            "                            needPollConsumer.accept(true);\n"
+            "                        });\n"
+            "                    }\n"
+            "                    getChannelDifference(chat.id, 3, 0, colgramPollIn);\n"
+            "                } else {\n"
+            "                    int colgramNowSec = (int) (System.currentTimeMillis() / 1000);\n"
+            "                    int colgramDeadSec = shortPollChannels.get(chat.id);\n"
+            "                    if (colgramDeadSec - colgramNowSec > 12) {\n"
+            "                        shortPollChannels.put(chat.id, colgramNowSec + 12);\n"
+            "                        if (!gettingDifferenceChannels.get(chat.id, false) && dialogs_dict.get(-chat.id) != null) {\n"
+            "                            getChannelDifference(chat.id, 3, 0, colgramPollIn);\n"
+            "                        }\n"
+            "                    }\n"
+            "                    if (needPollConsumer != null) {\n"
+            "                        AndroidUtilities.runOnUIThread(() -> {\n"
+            "                            needPollConsumer.accept(false);\n"
+            "                        });\n"
+            "                    }\n"
+            "                }"
+        ),
+        "MessagesController fast shortPollChannels startShortPoll clamp & dialog bypass (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-short-poll-fast-clamp",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                        if ((res.flags & 2) != 0) {\n"
+                "                            shortPollChannels.put(channelId, (int) (System.currentTimeMillis() / 1000) + res.timeout);\n"
+                "                        }"
+            ),
+        ],
+        (
+            "                        // colgram-cg46-short-poll-12s-cap\n"
+            "                        if ((res.flags & 2) != 0) {\n"
+            "                            int colgramTimeout = res.timeout;\n"
+            "                            if (needShortPollChannels.indexOfKey(channelId) >= 0) {\n"
+            "                                boolean colgramChannelFg = !ApplicationLoader.mainInterfacePaused\n"
+            "                                        || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching()\n"
+            "                                        || (ApplicationLoader.isScreenOn && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled());\n"
+            "                                if (colgramChannelFg && colgramTimeout > 12) {\n"
+            "                                    colgramTimeout = 12;\n"
+            "                                }\n"
+            "                            }\n"
+            "                            shortPollChannels.put(channelId, (int) (System.currentTimeMillis() / 1000) + colgramTimeout);\n"
+            "                        }"
+        ),
+        "MessagesController cap active open-channel shortPollChannels interval to <= 12s (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-short-poll-12s-cap",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            } else if (error != null) {\n"
+                "                AndroidUtilities.runOnUIThread(() -> {\n"
+                "                    checkChannelError(error.text, channelId);\n"
+                "                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onReceivedChannelDifference, channelId);\n"
+                "                });\n"
+                "                gettingDifferenceChannels.delete(channelId);"
+            ),
+        ],
+        (
+            "            } else if (error != null) {\n"
+            "                // colgram-cg46-channel-diff-flood-safe\n"
+            "                if (error.text != null && error.text.startsWith(\"FLOOD_WAIT_\")) {\n"
+            "                    int colgramFloodSec = Utilities.parseInt(error.text);\n"
+            "                    if (colgramFloodSec > 0) {\n"
+            "                        shortPollChannels.put(channelId, (int) (System.currentTimeMillis() / 1000) + Math.min(300, Math.max(12, colgramFloodSec)));\n"
+            "                    }\n"
+            "                }\n"
+            "                AndroidUtilities.runOnUIThread(() -> {\n"
+            "                    checkChannelError(error.text, channelId);\n"
+            "                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onReceivedChannelDifference, channelId);\n"
+            "                });\n"
+            "                gettingDifferenceChannels.delete(channelId);"
+        ),
+        "MessagesController FloodWait-safe shortPollChannels backoff on getChannelDifference error (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-channel-diff-flood-safe",
+    )
+    # Atomic top+bottom update in getChannelDifference so empty msgUpdates bypasses storageQueue
+    _mc_raw, _mc_eol = _read_norm(path)
+    if "// colgram-cg46-skip-empty-msgupd-storage-hop" not in _mc_raw:
+        old_gch_top = (
+            "                getMessagesStorage().getStorageQueue().postRunnable(() -> {\n"
+            "                    if (!msgUpdates.isEmpty()) {\n"
+            "                        SparseArray<long[]> corrected = new SparseArray<>();\n"
+            "                        for (TL_update.TL_updateMessageID update : msgUpdates) {\n"
+            "                            long[] ids = getMessagesStorage().updateMessageStateAndId(update.random_id, -channelId, null, update.id, 0, false, -1, 0);\n"
+            "                            if (ids != null) {\n"
+            "                                corrected.put(update.id, ids);\n"
+            "                            }\n"
+            "                        }\n\n"
+            "                        if (corrected.size() != 0) {\n"
+            "                            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                for (int a = 0; a < corrected.size(); a++) {\n"
+            "                                    int newId = corrected.keyAt(a);\n"
+            "                                    long[] ids = corrected.valueAt(a);\n"
+            "                                    getSendMessagesHelper().processSentMessage((int) ids[1]);\n"
+            "                                    getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer, (int) ids[1], newId, null, ids[0], 0L, -1, false);\n"
+            "                                    getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer2, (int) ids[1], newId, null, ids[0], 0L, -1, false);\n"
+            "                                }\n"
+            "                            });\n"
+            "                        }\n"
+            "                    }\n\n"
+            "                    Utilities.stageQueue.postRunnable(() -> {"
+        )
+        new_gch_top = (
+            "                // colgram-cg46-skip-empty-msgupd-storage-hop\n"
+            "                final Runnable colgramChannelDiffStage = () -> Utilities.stageQueue.postRunnable(() -> {"
+        )
+        old_gch_bot = (
+            "                    });\n"
+            "                });\n"
+            "            } else if (error != null) {"
+        )
+        new_gch_bot = (
+            "                });\n"
+            "                if (msgUpdates.isEmpty()) {\n"
+            "                    colgramChannelDiffStage.run();\n"
+            "                } else {\n"
+            "                    getMessagesStorage().getStorageQueue().postRunnable(() -> {\n"
+            "                        SparseArray<long[]> corrected = new SparseArray<>();\n"
+            "                        for (TL_update.TL_updateMessageID update : msgUpdates) {\n"
+            "                            long[] ids = getMessagesStorage().updateMessageStateAndId(update.random_id, -channelId, null, update.id, 0, false, -1, 0);\n"
+            "                            if (ids != null) {\n"
+            "                                corrected.put(update.id, ids);\n"
+            "                            }\n"
+            "                        }\n\n"
+            "                        if (corrected.size() != 0) {\n"
+            "                            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                for (int a = 0; a < corrected.size(); a++) {\n"
+            "                                    int newId = corrected.keyAt(a);\n"
+            "                                    long[] ids = corrected.valueAt(a);\n"
+            "                                    getSendMessagesHelper().processSentMessage((int) ids[1]);\n"
+            "                                    getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer, (int) ids[1], newId, null, ids[0], 0L, -1, false);\n"
+            "                                    getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer2, (int) ids[1], newId, null, ids[0], 0L, -1, false);\n"
+            "                                }\n"
+            "                            });\n"
+            "                        }\n"
+            "                        colgramChannelDiffStage.run();\n"
+            "                    });\n"
+            "                }\n"
+            "            // colgram-cg46-channel-diff-flood-safe-tail\n"
+            "            } else if (error != null) {"
+        )
+        if old_gch_top in _mc_raw and old_gch_bot in _mc_raw:
+            _mc_next = _mc_raw.replace(old_gch_top, new_gch_top, 1).replace(old_gch_bot, new_gch_bot, 1)
+            changed |= _write_if_changed(path, _mc_raw, _mc_next, _mc_eol)
+            print(" [+] Patched MessagesController.java getChannelDifference bypass empty storageQueue hop (CG46)")
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                                getMessagesStorage().getStorageQueue().postRunnable(() -> {\n"
+                "                                    if (!pushMessages.isEmpty()) {\n"
+                "                                        ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessages);\n"
+                "                                        AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, true, false, null));\n"
+                "                                    }\n"
+                "                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);\n"
+                "                                });"
+            ),
+        ],
+        (
+            "                                // colgram-cg46-nonblocking-channel-diff-push\n"
+            "                                if (!pushMessages.isEmpty()) {\n"
+            "                                    ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessages);\n"
+            "                                    AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, true, false, null));\n"
+            "                                }\n"
+            "                                getMessagesStorage().getStorageQueue().postRunnable(() -> {\n"
+            "                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);\n"
+            "                                });"
+        ),
+        "MessagesController non-blocking push dispatch in getChannelDifference (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-nonblocking-channel-diff-push",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                                getMessagesStorage().getStorageQueue().postRunnable(() -> {\n"
+                "                                    if (!pushMessages.isEmpty()) {\n"
+                "                                        ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessages);\n"
+                "                                        AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, !(res instanceof TLRPC.TL_updates_differenceSlice), false, null));\n"
+                "                                    }\n"
+                "                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);\n\n"
+                "                                    for (int a = 0; a < messages.size(); a++) {\n"
+                "                                        long dialogId = messages.keyAt(a);\n"
+                "                                        ArrayList<MessageObject> arr = messages.valueAt(a);\n"
+                "                                        getMediaDataController().loadReplyMessagesForMessages(arr, dialogId, 0, 0, () -> {\n"
+                "                                            AndroidUtilities.runOnUIThread(() -> {\n"
+                "                                                updateInterfaceWithMessages(dialogId, arr, 0);\n"
+                "                                                getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);\n"
+                "                                            });\n"
+                "                                        }, 0, null);\n"
+                "                                    }\n"
+                "                                });"
+            ),
+        ],
+        (
+            "                                // colgram-cg46-nonblocking-diff-dispatch\n"
+            "                                if (!pushMessages.isEmpty()) {\n"
+            "                                    ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessages);\n"
+            "                                    AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessages, !(res instanceof TLRPC.TL_updates_differenceSlice), false, null));\n"
+            "                                }\n"
+            "                                AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                    for (int a = 0; a < messages.size(); a++) {\n"
+            "                                        long dialogId = messages.keyAt(a);\n"
+            "                                        ArrayList<MessageObject> arr = messages.valueAt(a);\n"
+            "                                        updateInterfaceWithMessages(dialogId, arr, 0);\n"
+            "                                    }\n"
+            "                                    getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);\n"
+            "                                });\n"
+            "                                getMessagesStorage().getStorageQueue().postRunnable(() -> {\n"
+            "                                    getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);\n\n"
+            "                                    for (int a = 0; a < messages.size(); a++) {\n"
+            "                                        long dialogId = messages.keyAt(a);\n"
+            "                                        ArrayList<MessageObject> arr = messages.valueAt(a);\n"
+            "                                        boolean colgramHasReplies = false;\n"
+            "                                        for (int ri = 0, rn = arr.size(); ri < rn; ri++) {\n"
+            "                                            if (arr.get(ri).messageOwner != null && arr.get(ri).messageOwner.reply_to != null) {\n"
+            "                                                colgramHasReplies = true;\n"
+            "                                                break;\n"
+            "                                            }\n"
+            "                                        }\n"
+            "                                        if (colgramHasReplies) {\n"
+            "                                            getMediaDataController().loadReplyMessagesForMessages(arr, dialogId, 0, 0, () -> {\n"
+            "                                                AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                                    updateInterfaceWithMessages(dialogId, arr, 0);\n"
+            "                                                    getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);\n"
+            "                                                });\n"
+            "                                            }, 0, null);\n"
+            "                                        }\n"
+            "                                    }\n"
+            "                                });"
+        ),
+        "MessagesController instant UI + push dispatch in getDifference without blocking on storageQueue (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-nonblocking-diff-dispatch",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "        if (pushMessages != null) {\n"
+                "            ArrayList<MessageObject> pushMessagesFinal = pushMessages;\n"
+                "            ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessagesFinal);\n"
+                "            getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessagesFinal, true, false, null)));\n"
+                "        }"
+            ),
+        ],
+        (
+            "        // colgram-cg46-nonblocking-update-array-push\n"
+            "        if (pushMessages != null) {\n"
+            "            ArrayList<MessageObject> pushMessagesFinal = pushMessages;\n"
+            "            ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, pushMessagesFinal);\n"
+            "            AndroidUtilities.runOnUIThread(() -> getNotificationsController().processNewMessages(pushMessagesFinal, true, false, null));\n"
+            "        }"
+        ),
+        "MessagesController dispatch live pushMessages directly without storageQueue hop (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-nonblocking-update-array-push",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            LongSparseArray<ArrayList<MessageObject>> editingMessagesFinal = editingMessages;\n"
+                "            getMessagesStorage().getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {\n"
+                "                getNotificationsController().processEditedMessages(editingMessagesFinal);\n"
+                "                getTopicsController().processEditedMessages(editingMessagesFinal);\n"
+                "            }));"
+            ),
+        ],
+        (
+            "            // colgram-cg46-nonblocking-edit-push\n"
+            "            LongSparseArray<ArrayList<MessageObject>> editingMessagesFinal = editingMessages;\n"
+            "            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                getNotificationsController().processEditedMessages(editingMessagesFinal);\n"
+            "                getTopicsController().processEditedMessages(editingMessagesFinal);\n"
+            "            });"
+        ),
+        "MessagesController dispatch edited messages directly without storageQueue hop (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-nonblocking-edit-push",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                    // colgram-cg36-peer-dialogs-bind-and-clear\n"
+                "                    int colgramPeerDialogsReqId = getConnectionsManager().sendRequest(peerReq, (response, error) -> {\n"
+                "                        if (response != null) {\n"
+                "                            TLRPC.TL_messages_peerDialogs res = (TLRPC.TL_messages_peerDialogs) response;\n"
+                "                            if (!res.dialogs.isEmpty()) {\n"
+                "                                TLRPC.Dialog dialog = res.dialogs.get(0);\n"
+                "                                colgramPeerDialogRef.set(dialog);\n"
+                "                                dialogs_read_inbox_max.put(dialogId, dialog.read_inbox_max_id);\n"
+                "                                dialogs_read_outbox_max.put(dialogId, dialog.read_outbox_max_id);\n\n"
+                "                                if (dialog.top_message != 0) {\n"
+                "                                    TLRPC.TL_messages_dialogs dialogs = new TLRPC.TL_messages_dialogs();\n"
+                "                                    dialogs.chats = res.chats;\n"
+                "                                    dialogs.users = res.users;\n"
+                "                                    dialogs.dialogs = res.dialogs;\n"
+                "                                    dialogs.messages = res.messages;\n"
+                "                                    getMessagesStorage().putDialogs(dialogs, 2);\n"
+                "                                }\n\n"
+                "                                if (colgramHistoryFinished.get() && (!colgramHistorySucceeded.get() || (load_type == LOAD_FROM_UNREAD && max_id == 0 && dialog.top_message > 0 && dialog.top_message > colgramHistoryTopMsgId.get()))) {\n"
+                "                                    Utilities.stageQueue.postRunnable(() -> loadMessagesInternal(dialogId, mergeDialogId, loadInfo, count, max_id, offset_date, false, minDate, classGuid, load_type, dialog.top_message, 0, threadMessageId, loadIndex, first_unread, dialog.unread_count, last_date, queryFromServer, dialog.unread_mentions_count, false, processMessages, isTopic, null, 0L));\n"
+                "                                }\n"
+                "                            } else if (colgramHistoryFinished.get() && !colgramHistorySucceeded.get()) {\n"
+                "                                Utilities.stageQueue.postRunnable(() -> loadMessagesInternal(dialogId, mergeDialogId, loadInfo, count, max_id, offset_date, false, minDate, classGuid, load_type, 0, 0, threadMessageId, loadIndex, first_unread, unread_count, last_date, queryFromServer, mentionsCount, false, processMessages, isTopic, null, 0L));\n"
+                "                            }\n"
+                "                        } else if (colgramHistoryFinished.get() && !colgramHistorySucceeded.get()) {\n"
+                "                            // colgram-cg41-peer-dialogs-clear-thread\n"
+                "                            colgramClearServerQueryCooldown(dialogId, threadMessageId);\n"
+                "                            if (colgramFailureEmitted.compareAndSet(false, true)) {\n"
+                "                                AndroidUtilities.runOnUIThread(() -> {\n"
+                "                                    getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, peerReq, error);\n"
+                "                                });\n"
+                "                            }\n"
+                "                        }\n"
+                "                    });\n"
+                "                    getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);\n"
+                "                }"
+            ),
+        ],
+        (
+            "                    // colgram-cg36-peer-dialogs-bind-and-clear\n"
+            "                    // colgram-cg46-peer-dialogs-failfast-flags\n"
+            "                    if (inputPeer instanceof TLRPC.TL_inputPeerChannel && ((TLRPC.TL_inputPeerChannel) inputPeer).access_hash == 0 && dialogId < 0) {\n"
+            "                        TLRPC.Chat colgramDbPeerCh = getMessagesStorage().getChatSync(-dialogId);\n"
+            "                        if (colgramDbPeerCh != null && !colgramDbPeerCh.min && colgramDbPeerCh.access_hash != 0) {\n"
+            "                            putChat(colgramDbPeerCh, true);\n"
+            "                            ((TLRPC.TL_inputPeerChannel) inputPeer).access_hash = colgramDbPeerCh.access_hash;\n"
+            "                        }\n"
+            "                    }\n"
+            "                    if (!(inputPeer instanceof TLRPC.TL_inputPeerChannel && ((TLRPC.TL_inputPeerChannel) inputPeer).access_hash == 0)) {\n"
+            "                        int colgramPeerDialogsReqId = getConnectionsManager().sendRequest(peerReq, (response, error) -> {\n"
+            "                            if (response != null) {\n"
+            "                                TLRPC.TL_messages_peerDialogs res = (TLRPC.TL_messages_peerDialogs) response;\n"
+            "                                if (!res.dialogs.isEmpty()) {\n"
+            "                                    TLRPC.Dialog dialog = res.dialogs.get(0);\n"
+            "                                    colgramPeerDialogRef.set(dialog);\n"
+            "                                    dialogs_read_inbox_max.put(dialogId, dialog.read_inbox_max_id);\n"
+            "                                    dialogs_read_outbox_max.put(dialogId, dialog.read_outbox_max_id);\n\n"
+            "                                    if (dialog.top_message != 0) {\n"
+            "                                        TLRPC.TL_messages_dialogs dialogs = new TLRPC.TL_messages_dialogs();\n"
+            "                                        dialogs.chats = res.chats;\n"
+            "                                        dialogs.users = res.users;\n"
+            "                                        dialogs.dialogs = res.dialogs;\n"
+            "                                        dialogs.messages = res.messages;\n"
+            "                                        getMessagesStorage().putDialogs(dialogs, 2);\n"
+            "                                    }\n\n"
+            "                                    if (colgramHistoryFinished.get() && (!colgramHistorySucceeded.get() || (load_type == LOAD_FROM_UNREAD && max_id == 0 && dialog.top_message > 0 && dialog.top_message > colgramHistoryTopMsgId.get()))) {\n"
+            "                                        Utilities.stageQueue.postRunnable(() -> loadMessagesInternal(dialogId, mergeDialogId, loadInfo, count, max_id, offset_date, false, minDate, classGuid, load_type, dialog.top_message, 0, threadMessageId, loadIndex, first_unread, dialog.unread_count, last_date, queryFromServer, dialog.unread_mentions_count, false, processMessages, isTopic, null, 0L));\n"
+            "                                    }\n"
+            "                                } else if (colgramHistoryFinished.get() && !colgramHistorySucceeded.get()) {\n"
+            "                                    Utilities.stageQueue.postRunnable(() -> loadMessagesInternal(dialogId, mergeDialogId, loadInfo, count, max_id, offset_date, false, minDate, classGuid, load_type, 0, 0, threadMessageId, loadIndex, first_unread, unread_count, last_date, queryFromServer, mentionsCount, false, processMessages, isTopic, null, 0L));\n"
+            "                                }\n"
+            "                            } else if (colgramHistoryFinished.get() && !colgramHistorySucceeded.get()) {\n"
+            "                                // colgram-cg41-peer-dialogs-clear-thread\n"
+            "                                colgramClearServerQueryCooldown(dialogId, threadMessageId);\n"
+            "                                if (colgramFailureEmitted.compareAndSet(false, true)) {\n"
+            "                                    AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                        getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, peerReq, error);\n"
+            "                                    });\n"
+            "                                }\n"
+            "                            }\n"
+            "                        }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+            "                        getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);\n"
+            "                    }\n"
+            "                }"
+        ),
+        "MessagesController add fail-fast flags and zero-access_hash guard to getPeerDialogs (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-peer-dialogs-failfast-flags",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                TLRPC.TL_messages_getHistory req = new TLRPC.TL_messages_getHistory();\n"
+                "                req.peer = getInputPeer(dialogId);"
+            ),
+        ],
+        (
+            "                // colgram-cg46-gethistory-no-zero-accesshash\n"
+            "                TLRPC.TL_messages_getHistory req = new TLRPC.TL_messages_getHistory();\n"
+            "                req.peer = getInputPeer(dialogId);\n"
+            "                if (req.peer instanceof TLRPC.TL_inputPeerChannel && ((TLRPC.TL_inputPeerChannel) req.peer).access_hash == 0 && dialogId < 0) {\n"
+            "                    TLRPC.Chat colgramDbHistCh = getMessagesStorage().getChatSync(-dialogId);\n"
+            "                    if (colgramDbHistCh != null && !colgramDbHistCh.min && colgramDbHistCh.access_hash != 0) {\n"
+            "                        putChat(colgramDbHistCh, true);\n"
+            "                        req.peer = getInputPeer(dialogId);\n"
+            "                    }\n"
+            "                    if (req.peer instanceof TLRPC.TL_inputPeerChannel && ((TLRPC.TL_inputPeerChannel) req.peer).access_hash == 0) {\n"
+            "                        colgramClearServerQueryCooldown(dialogId, threadMessageId);\n"
+            "                        TLRPC.TL_error colgramHashErr = new TLRPC.TL_error();\n"
+            "                        colgramHashErr.code = 400;\n"
+            "                        colgramHashErr.text = \"CHANNEL_HASH_MISSING\";\n"
+            "                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, colgramHashErr));\n"
+            "                        return;\n"
+            "                    }\n"
+            "                }"
+        ),
+        "MessagesController never send TL_messages_getHistory with access_hash==0 (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-gethistory-no-zero-accesshash",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "//                req.hash = hash;\n"
+                "                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+                "                    if (response != null) {"
+            ),
+        ],
+        (
+            "//                req.hash = hash;\n"
+            "                // colgram-cg46-gethistory-failfast-flags\n"
+            "                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+            "                    if (response != null) {"
+        ),
+        None,
+    )
+    # Attach RequestFlagFailOnServerErrors | RequestFlagDoNotWaitFloodWait to TL_messages_getHistory callback cleanly
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                        if (!colgramParallelPeerDialogs || colgramFailureEmitted.compareAndSet(false, true)) {\n"
+                "                            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));\n"
+                "                        }\n"
+                "                    }\n"
+                "                });\n"
+                "                getConnectionsManager().bindRequestToGuid(reqId, classGuid);"
+            ),
+        ],
+        (
+            "                        if (!colgramParallelPeerDialogs || colgramFailureEmitted.compareAndSet(false, true)) {\n"
+            "                            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));\n"
+            "                        }\n"
+            "                    }\n"
+            "                }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+            "                getConnectionsManager().bindRequestToGuid(reqId, classGuid);"
+        ),
+        "MessagesController pass RequestFlagFailOnServerErrors | RequestFlagDoNotWaitFloodWait on TL_messages_getHistory (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="}, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n                getConnectionsManager().bindRequestToGuid(reqId, classGuid);",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+                "                    if (response != null) {\n"
+                "                        AndroidUtilities.runOnUIThread(() -> {\n"
+                "                            try {\n"
+                "                                if (progressDialog != null) {\n"
+                "                                    progressDialog.dismiss();\n"
+                "                                }\n"
+                "                                if (progress != null) {\n"
+                "                                    progress.end();\n"
+                "                                }\n"
+                "                            } catch (Exception e) {\n"
+                "                                FileLog.e(e);\n"
+                "                            }\n"
+                "                            TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;\n"
+                "                            putUsers(res.users, false);\n"
+                "                            putChats(res.chats, false);\n"
+                "                            getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);\n"
+                "                            fragment.presentFragment(new ChatActivity(bundle), true);\n"
+                "                        });\n"
+                "                    }\n"
+                "                });"
+            ),
+        ],
+        (
+            "                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {\n"
+            "                    // colgram-cg46-check-can-open-chat-error-dismiss\n"
+            "                    try {\n"
+            "                        if (progressDialog != null) {\n"
+            "                            progressDialog.dismiss();\n"
+            "                        }\n"
+            "                        if (progress != null) {\n"
+            "                            progress.end();\n"
+            "                        }\n"
+            "                    } catch (Exception e) {\n"
+            "                        FileLog.e(e);\n"
+            "                    }\n"
+            "                    fragment.setVisibleDialog(null);\n"
+            "                    if (response != null) {\n"
+            "                        TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;\n"
+            "                        putUsers(res.users, false);\n"
+            "                        putChats(res.chats, false);\n"
+            "                        getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);\n"
+            "                        fragment.presentFragment(new ChatActivity(bundle), true);\n"
+            "                    } else if (fragment.getParentActivity() != null) {\n"
+            "                        try {\n"
+            "                            Bundle colgramFallbackArgs = new Bundle(bundle);\n"
+            "                            colgramFallbackArgs.remove(\"message_id\");\n"
+            "                            fragment.presentFragment(new ChatActivity(colgramFallbackArgs), false);\n"
+            "                        } catch (Exception e) {\n"
+            "                            FileLog.e(e);\n"
+            "                        }\n"
+            "                    }\n"
+            "                }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);"
+        ),
+        "MessagesController checkCanOpenChat dismiss spinner cleanly on error/null response (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-check-can-open-chat-error-dismiss",
+    )
+    return changed
+
+
+def _patch_cg46_notifications_controller(repo_path: str, eol_patch_fn=None) -> bool:
+    """CG46: Bypass +1s/+3s notification delay when screen is ON or app active."""
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "NotificationsController.java"
+    )
+    if not os.path.exists(path):
+        return False
+    changed = False
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "    private void scheduleNotificationDelay(boolean onlineReason) {\n"
+                "        if (!isAccountNotificationAllowed()) {\n"
+                "            delayedPushMessages.clear();\n"
+                "            hideNotificationsInternal();\n"
+                "            return;\n"
+                "        }"
+            ),
+        ],
+        (
+            "    private void scheduleNotificationDelay(boolean onlineReason) {\n"
+            "        if (!isAccountNotificationAllowed()) {\n"
+            "            delayedPushMessages.clear();\n"
+            "            hideNotificationsInternal();\n"
+            "            return;\n"
+            "        }\n"
+            "        // colgram-cg46-instant-notification-bypass\n"
+            "        if (ApplicationLoader.isScreenOn || !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching()) {\n"
+            "            delayedPushMessages.clear();\n"
+            "            showOrUpdateNotification(notifyCheck);\n"
+            "            return;\n"
+            "        }"
+        ),
+        "NotificationsController bypass 1s/3s scheduleNotificationDelay when screen ON or app active (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-instant-notification-bypass",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                } else if (!notifyCheck) {\n"
+                "                    delayedPushMessages.clear();\n"
+                "                    showOrUpdateNotification(notifyCheck);\n"
+                "                } else {\n"
+                "                    scheduleNotificationDelay(lastOnlineFromOtherDevice > getConnectionsManager().getCurrentTime());\n"
+                "                }"
+            ),
+        ],
+        (
+            "                } else if (!notifyCheck || ApplicationLoader.isScreenOn || !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching()) {\n"
+            "                    delayedPushMessages.clear();\n"
+            "                    showOrUpdateNotification(notifyCheck);\n"
+            "                } else {\n"
+            "                    scheduleNotificationDelay(lastOnlineFromOtherDevice > getConnectionsManager().getCurrentTime());\n"
+            "                }"
+        ),
+        "NotificationsController direct showOrUpdateNotification fast-path on processNewMessages when active (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="} else if (!notifyCheck || ApplicationLoader.isScreenOn || !ApplicationLoader.mainInterfacePaused",
+    )
+    return changed
+
+
+def _patch_cg46_notification_center(repo_path: str, eol_patch_fn=None) -> bool:
+    """CG46: Allow live incoming messages and chat metadata updates during transition animations."""
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "NotificationCenter.java"
+    )
+    if not os.path.exists(path):
+        return False
+    return _patch_eol_variants(
+        path,
+        [
+            "        boolean allowDuringAnimation = id == startAllHeavyOperations || id == stopAllHeavyOperations || id == didReplacedPhotoInMemCache || id == closeChats || id == invalidateMotionBackground || id == needCheckSystemBarColors || id == messageReceivedByServer2;",
+        ],
+        (
+            "        // colgram-cg46-allow-transition-notifs\n"
+            "        boolean allowDuringAnimation = id == startAllHeavyOperations || id == stopAllHeavyOperations || id == didReplacedPhotoInMemCache || id == closeChats || id == invalidateMotionBackground || id == needCheckSystemBarColors || id == messageReceivedByServer2 || id == didReceiveNewMessages || id == messagesDidLoad || id == updateInterfaces || id == chatInfoDidLoad || id == userInfoDidLoad || id == pinnedInfoDidLoad;"
+        ),
+        "NotificationCenter allow didReceiveNewMessages/messagesDidLoad/updateInterfaces/chatInfo/userInfo/pinnedInfo during animation (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-allow-transition-notifs",
+    )
+
+
+def _patch_cg46_messages_storage(repo_path: str, eol_patch_fn=None) -> bool:
+    """CG46: Fast-skip colgramPreFilterSpamMentions on non-mention/post/outgoing messages."""
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesStorage.java"
+    )
+    if not os.path.exists(path):
+        return False
+    return _patch_eol_variants(
+        path,
+        [
+            (
+                "            for (int a = 0, n = messages.size(); a < n; a++) {\n"
+                "                TLRPC.Message m = messages.get(a);\n"
+                "                if (m == null) {\n"
+                "                    continue;\n"
+                "                }\n"
+                "                MessageObject.getDialogId(m);\n"
+                "                ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, m);\n"
+                "            }"
+            ),
+        ],
+        (
+            "            // colgram-cg46-fast-spam-prefilter\n"
+            "            for (int a = 0, n = messages.size(); a < n; a++) {\n"
+            "                TLRPC.Message m = messages.get(a);\n"
+            "                if (m == null || m.out || m.post) {\n"
+            "                    continue;\n"
+            "                }\n"
+            "                MessageObject.getDialogId(m);\n"
+            "                if (m.dialog_id >= 0L && !m.mentioned) {\n"
+            "                    continue;\n"
+            "                }\n"
+            "                ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, m);\n"
+            "            }"
+        ),
+        "MessagesStorage fast-skip outgoing, channel post & unmentioned DM spam checks on storageQueue (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-fast-spam-prefilter",
+    )
+
+
+def _patch_cg46_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
+    """CG46: ChatActivity transition allow-list, async channel hash resolution, healthy-RX 5s guard, aux RPC defer."""
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java"
+    )
+    if not os.path.exists(path):
+        return False
+    changed = False
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            int[] alowedNotifications = new int[]{NotificationCenter.messagesDidLoad, NotificationCenter.chatInfoDidLoad, NotificationCenter.groupCallUpdated, NotificationCenter.dialogsNeedReload, NotificationCenter.scheduledMessagesUpdated,\n"
+                "                    NotificationCenter.closeChats, NotificationCenter.botKeyboardDidLoad, NotificationCenter.userInfoDidLoad, NotificationCenter.pinnedInfoDidLoad, NotificationCenter.needDeleteDialog/*, NotificationCenter.botInfoDidLoad*/};"
+            ),
+        ],
+        (
+            "            // colgram-cg46-chat-allowed-notifs-init\n"
+            "            int[] alowedNotifications = new int[]{NotificationCenter.didReceiveNewMessages, NotificationCenter.messagesDidLoad, NotificationCenter.updateInterfaces, NotificationCenter.chatInfoDidLoad, NotificationCenter.groupCallUpdated, NotificationCenter.dialogsNeedReload, NotificationCenter.scheduledMessagesUpdated,\n"
+            "                    NotificationCenter.closeChats, NotificationCenter.botKeyboardDidLoad, NotificationCenter.userInfoDidLoad, NotificationCenter.pinnedInfoDidLoad, NotificationCenter.needDeleteDialog/*, NotificationCenter.botInfoDidLoad*/};"
+        ),
+        "ChatActivity include didReceiveNewMessages and updateInterfaces in open transition allowed notifications (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-chat-allowed-notifs-init",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            if (transitionAnimationIndex == 0) {\n"
+                "                alowedNotifications = new int[]{\n"
+                "                        NotificationCenter.dialogsNeedReload, NotificationCenter.closeChats,\n"
+                "                        NotificationCenter.botKeyboardDidLoad, NotificationCenter.needDeleteDialog,\n"
+                "                        NotificationCenter.messagesDidLoad\n"
+                "                };\n"
+                "            } else {\n"
+                "                alowedNotifications = new int[]{\n"
+                "                        NotificationCenter.dialogsNeedReload, NotificationCenter.closeChats,\n"
+                "                        NotificationCenter.botKeyboardDidLoad, NotificationCenter.needDeleteDialog\n"
+                "                };\n"
+                "            }"
+            ),
+        ],
+        (
+            "            // colgram-cg46-chat-transition-notifs\n"
+            "            if (transitionAnimationIndex == 0) {\n"
+            "                alowedNotifications = new int[]{\n"
+            "                        NotificationCenter.dialogsNeedReload, NotificationCenter.closeChats,\n"
+            "                        NotificationCenter.botKeyboardDidLoad, NotificationCenter.needDeleteDialog,\n"
+            "                        NotificationCenter.didReceiveNewMessages, NotificationCenter.messagesDidLoad,\n"
+            "                        NotificationCenter.updateInterfaces, NotificationCenter.chatInfoDidLoad,\n"
+            "                        NotificationCenter.userInfoDidLoad, NotificationCenter.pinnedInfoDidLoad\n"
+            "                };\n"
+            "            } else {\n"
+            "                alowedNotifications = new int[]{\n"
+            "                        NotificationCenter.dialogsNeedReload, NotificationCenter.closeChats,\n"
+            "                        NotificationCenter.botKeyboardDidLoad, NotificationCenter.needDeleteDialog,\n"
+            "                        NotificationCenter.didReceiveNewMessages, NotificationCenter.messagesDidLoad,\n"
+            "                        NotificationCenter.updateInterfaces, NotificationCenter.chatInfoDidLoad,\n"
+            "                        NotificationCenter.userInfoDidLoad, NotificationCenter.pinnedInfoDidLoad\n"
+            "                };\n"
+            "            }"
+        ),
+        "ChatActivity allow all core live message/info notifications on fragment resume transition (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-chat-transition-notifs",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            if ((chatMode == 0 || chatMode == MODE_SAVED && getSavedDialogId() == getUserConfig().getClientUserId()) && (!isThreadChat() || isTopic)) {\n"
+                "                waitingForLoad.add(lastLoadIndex);\n"
+                "                getMessagesController().loadMessages(dialog_id, mergeDialogId, false, 1, 0, 0, true, 0, classGuid, 2, 0, MODE_SCHEDULED, chatMode == MODE_SAVED ? 0 : threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
+                "            }"
+            ),
+        ],
+        (
+            "            // colgram-cg46-defer-mode-scheduled\n"
+            "            if ((chatMode == 0 || chatMode == MODE_SAVED && getSavedDialogId() == getUserConfig().getClientUserId()) && (!isThreadChat() || isTopic) && !colgramAwaitingChannelAccessHash) {\n"
+            "                AndroidUtilities.runOnUIThread(() -> {\n"
+            "                    if (finishing || getParentActivity() == null || colgramAwaitingChannelAccessHash) {\n"
+            "                        return;\n"
+            "                    }\n"
+            "                    waitingForLoad.add(lastLoadIndex);\n"
+            "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, false, 1, 0, 0, true, 0, classGuid, 2, 0, MODE_SCHEDULED, chatMode == MODE_SAVED ? 0 : threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
+            "                }, 150L);\n"
+            "            }"
+        ),
+        "ChatActivity defer MODE_SCHEDULED probe by 150ms after primary getHistory (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-defer-mode-scheduled",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                if (!messages.isEmpty()) {\n"
+                "                    colgramRetryHistoryOnConnect = false;\n"
+                "                    colgramEmptyLoadRetryCount = 0;\n"
+                "                    colgramShimmerStartElapsedMs = 0L;\n"
+                "                    colgramCacheAroundServerDispatched = false;\n"
+                "                    colgramCancelEmptyRetry();\n"
+                "                } else if (!isCache && load_type == MessagesController.LOAD_AROUND_MESSAGE\n"
+                "                        && startLoadFromMessageId != 0 && !colgramAroundFallbackTried\n"
+                "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
+                "                    colgramAroundFallbackTried = true;\n"
+                "                    startLoadFromMessageId = 0;\n"
+                "                    showScrollToMessageError = false;\n"
+                "                    endReached[0] = endReached[1] = false;\n"
+                "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
+                "                    loading = true;\n"
+                "                    firstLoading = true;\n"
+                "                    colgramDeferEmptyView = true;\n"
+                "                    waitingForLoad.add(lastLoadIndex);\n"
+                "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);\n"
+                "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, 0, 0, false, 0, classGuid, 2, 0, chatMode, threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
+                "                    return;\n"
+                "                }"
+            ),
+        ],
+        (
+            "                // colgram-cg46-around-empty-fallback\n"
+            "                if (!messages.isEmpty()) {\n"
+            "                    colgramRetryHistoryOnConnect = false;\n"
+            "                    colgramEmptyLoadRetryCount = 0;\n"
+            "                    colgramHealthyRxDeferCount = 0;\n"
+            "                    colgramShimmerStartElapsedMs = 0L;\n"
+            "                    colgramCacheAroundServerDispatched = false;\n"
+            "                    colgramCancelEmptyRetry();\n"
+            "                } else if (!isCache && (load_type == MessagesController.LOAD_AROUND_MESSAGE || loaded_max_id != 0)\n"
+            "                        && startLoadFromMessageId != 0 && !colgramAroundFallbackTried\n"
+            "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)) {\n"
+            "                    colgramAroundFallbackTried = true;\n"
+            "                    startLoadFromMessageId = 0;\n"
+            "                    needSelectFromMessageId = false;\n"
+            "                    showScrollToMessageError = false;\n"
+            "                    endReached[0] = endReached[1] = false;\n"
+            "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
+            "                    loading = true;\n"
+            "                    firstLoading = true;\n"
+            "                    colgramDeferEmptyView = true;\n"
+            "                    waitingForLoad.add(lastLoadIndex);\n"
+            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+            "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);\n"
+            "                    getMessagesController().loadMessages(dialog_id, mergeDialogId, loadInfo, initialMessagesSize, 0, 0, false, 0, classGuid, 2, 0, chatMode, threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);\n"
+            "                    return;\n"
+            "                }"
+        ),
+        "ChatActivity fall back cleanly from missed News around-message load without premature empty view (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-around-empty-fallback",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                // colgram-cg36-transient-load-retry\n"
+                "                // colgram-cg40-transient-load-retry-v2\n"
+                "                // colgram-cg41-transient-load-clear-thread\n"
+                "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
+                "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();"
+            ),
+        ],
+        (
+            "                // colgram-cg36-transient-load-retry\n"
+            "                // colgram-cg40-transient-load-retry-v2\n"
+            "                // colgram-cg41-transient-load-clear-thread\n"
+            "                // colgram-cg46-failed-around-and-hash-recovery\n"
+            "                TLRPC.TL_error colgramFailErr = (args.length > 2 && args[2] instanceof TLRPC.TL_error) ? (TLRPC.TL_error) args[2] : null;\n"
+            "                if (colgramFailErr != null && \"CHANNEL_HASH_MISSING\".equals(colgramFailErr.text) && dialog_id < 0 && !forceHistoryEmpty) {\n"
+            "                    waitingForLoad.clear();\n"
+            "                    loading = true;\n"
+            "                    firstLoading = true;\n"
+            "                    colgramAwaitingChannelAccessHash = true;\n"
+            "                    if (chatListView != null) {\n"
+            "                        chatListView.setEmptyView(null);\n"
+            "                    }\n"
+            "                    if (emptyViewContainer != null) {\n"
+            "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+            "                    }\n"
+            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+            "                    colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (colgramFailErr != null && startLoadFromMessageId != 0 && !colgramAroundFallbackTried\n"
+            "                        && currentEncryptedChat == null && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+            "                        && (\"MSG_ID_INVALID\".equals(colgramFailErr.text) || \"MESSAGE_ID_INVALID\".equals(colgramFailErr.text))) {\n"
+            "                    colgramAroundFallbackTried = true;\n"
+            "                    startLoadFromMessageId = 0;\n"
+            "                    needSelectFromMessageId = false;\n"
+            "                    showScrollToMessageError = false;\n"
+            "                    waitingForLoad.clear();\n"
+            "                    loading = true;\n"
+            "                    firstLoading = true;\n"
+            "                    endReached[0] = endReached[1] = false;\n"
+            "                    forwardEndReached[0] = forwardEndReached[1] = false;\n"
+            "                    if (chatListView != null) {\n"
+            "                        chatListView.setEmptyView(null);\n"
+            "                    }\n"
+            "                    if (emptyViewContainer != null) {\n"
+            "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+            "                    }\n"
+            "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+            "                    getMessagesController().colgramClearServerQueryCooldown(dialog_id, threadMessageId);\n"
+            "                    firstLoadMessages();\n"
+            "                    return;\n"
+            "                }\n"
+            "                TLRPC.User colgramMe = getUserConfig().getCurrentUser();"
+        ),
+        "ChatActivity recover CHANNEL_HASH_MISSING and MSG_ID_INVALID cleanly in loadingMessagesFailed (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-failed-around-and-hash-recovery",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "    public void firstLoadMessages() {"
+            ),
+        ],
+        (
+            "    private void colgramStartSafeChannelAccessResolve(final long chatId) {\n"
+            "        // colgram-cg46-safe-channel-resolve-helper\n"
+            "        if (finishing || chatId == 0 || colgramChannelResolveInFlight) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramChannelResolveInFlight = true;\n"
+            "        getMessagesStorage().getStorageQueue().postRunnable(() -> {\n"
+            "            final TLRPC.Chat dbChat = getMessagesStorage().getChatSync(chatId);\n"
+            "            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                if (finishing) {\n"
+            "                    colgramChannelResolveInFlight = false;\n"
+            "                    return;\n"
+            "                }\n"
+            "                if (dbChat != null && !dbChat.min && (!ChatObject.isChannel(dbChat) || dbChat.access_hash != 0)) {\n"
+            "                    colgramChannelResolveInFlight = false;\n"
+            "                    colgramFinishSafeChannelAccessResolve(dbChat);\n"
+            "                    return;\n"
+            "                }\n"
+            "                colgramResolveChannelAccessHashFromNetwork(chatId, dbChat);\n"
+            "            });\n"
+            "        });\n"
+            "    }\n\n"
+            "    private void colgramResolveChannelAccessHashFromNetwork(final long chatId, final TLRPC.Chat dbChat) {\n"
+            "        if (finishing || chatId == 0) {\n"
+            "            colgramChannelResolveInFlight = false;\n"
+            "            return;\n"
+            "        }\n"
+            "        final String uname = !android.text.TextUtils.isEmpty(colgramPendingChannelUsername)\n"
+            "                ? colgramPendingChannelUsername\n"
+            "                : (dbChat != null && !android.text.TextUtils.isEmpty(dbChat.username) ? dbChat.username : null);\n"
+            "        if (!android.text.TextUtils.isEmpty(uname)) {\n"
+            "            TLRPC.TL_contacts_resolveUsername req = new TLRPC.TL_contacts_resolveUsername();\n"
+            "            req.username = uname.startsWith(\"@\") ? uname.substring(1) : uname;\n"
+            "            int reqId = getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {\n"
+            "                colgramChannelResolveInFlight = false;\n"
+            "                if (finishing) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                TLRPC.Chat resolved = null;\n"
+            "                if (response instanceof TLRPC.TL_contacts_resolvedPeer) {\n"
+            "                    TLRPC.TL_contacts_resolvedPeer res = (TLRPC.TL_contacts_resolvedPeer) response;\n"
+            "                    getMessagesController().putUsers(res.users, false);\n"
+            "                    getMessagesController().putChats(res.chats, false);\n"
+            "                    getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);\n"
+            "                    if (res.chats != null) {\n"
+            "                        for (int a = 0; a < res.chats.size(); a++) {\n"
+            "                            TLRPC.Chat c = res.chats.get(a);\n"
+            "                            if (c != null && c.id == chatId && !c.min && c.access_hash != 0) {\n"
+            "                                resolved = c;\n"
+            "                                break;\n"
+            "                            }\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "                if (resolved == null) {\n"
+            "                    TLRPC.Chat memChat = getMessagesController().getChat(chatId);\n"
+            "                    if (memChat != null && !memChat.min && memChat.access_hash != 0) {\n"
+            "                        resolved = memChat;\n"
+            "                    }\n"
+            "                }\n"
+            "                if (resolved != null) {\n"
+            "                    colgramFinishSafeChannelAccessResolve(resolved);\n"
+            "                } else if (error != null && (\"USERNAME_NOT_OCCUPIED\".equals(error.text) || \"USERNAME_INVALID\".equals(error.text) || \"CHANNEL_PRIVATE\".equals(error.text))) {\n"
+            "                    colgramAwaitingChannelAccessHash = false;\n"
+            "                    colgramRetryChannelResolveOnConnect = false;\n"
+            "                    colgramExitShimmerCap();\n"
+            "                } else {\n"
+            "                    colgramRetryChannelResolveOnConnect = true;\n"
+            "                }\n"
+            "            }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+            "            getConnectionsManager().bindRequestToGuid(reqId, classGuid);\n"
+            "            return;\n"
+            "        }\n"
+            "        TLRPC.Chat existing = dbChat != null ? dbChat : getMessagesController().getChat(chatId);\n"
+            "        if (existing != null && existing.access_hash != 0) {\n"
+            "            TLRPC.TL_channels_getChannels chReq = new TLRPC.TL_channels_getChannels();\n"
+            "            TLRPC.TL_inputChannel inCh = new TLRPC.TL_inputChannel();\n"
+            "            inCh.channel_id = chatId;\n"
+            "            inCh.access_hash = existing.access_hash;\n"
+            "            chReq.id.add(inCh);\n"
+            "            int chReqId = getConnectionsManager().sendRequest(chReq, (response, error) -> AndroidUtilities.runOnUIThread(() -> {\n"
+            "                colgramChannelResolveInFlight = false;\n"
+            "                if (finishing) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                TLRPC.Chat resolved = null;\n"
+            "                if (response instanceof TLRPC.messages_Chats) {\n"
+            "                    TLRPC.messages_Chats res = (TLRPC.messages_Chats) response;\n"
+            "                    getMessagesController().putChats(res.chats, false);\n"
+            "                    getMessagesStorage().putUsersAndChats(null, res.chats, true, true);\n"
+            "                    for (int a = 0; a < res.chats.size(); a++) {\n"
+            "                        TLRPC.Chat c = res.chats.get(a);\n"
+            "                        if (c != null && c.id == chatId && !c.min && c.access_hash != 0) {\n"
+            "                            resolved = c;\n"
+            "                            break;\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "                if (resolved != null) {\n"
+            "                    colgramFinishSafeChannelAccessResolve(resolved);\n"
+            "                } else if (error != null && (\"CHANNEL_INVALID\".equals(error.text) || \"CHANNEL_PRIVATE\".equals(error.text))) {\n"
+            "                    colgramAwaitingChannelAccessHash = false;\n"
+            "                    colgramRetryChannelResolveOnConnect = false;\n"
+            "                    colgramExitShimmerCap();\n"
+            "                } else {\n"
+            "                    colgramRetryChannelResolveOnConnect = true;\n"
+            "                }\n"
+            "            }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+            "            getConnectionsManager().bindRequestToGuid(chReqId, classGuid);\n"
+            "            return;\n"
+            "        }\n"
+            "        if (existing != null && existing.fromMessageDialogId != 0 && existing.fromMessageId != 0) {\n"
+            "            TLRPC.TL_messages_getPeerDialogs pdReq = new TLRPC.TL_messages_getPeerDialogs();\n"
+            "            TLRPC.TL_inputDialogPeer idp = new TLRPC.TL_inputDialogPeer();\n"
+            "            TLRPC.TL_inputPeerChannelFromMessage pfMsg = new TLRPC.TL_inputPeerChannelFromMessage();\n"
+            "            pfMsg.channel_id = chatId;\n"
+            "            pfMsg.peer = getMessagesController().getInputPeer(existing.fromMessageDialogId);\n"
+            "            pfMsg.msg_id = existing.fromMessageId;\n"
+            "            idp.peer = pfMsg;\n"
+            "            pdReq.peers.add(idp);\n"
+            "            int pdReqId = getConnectionsManager().sendRequest(pdReq, (response, error) -> AndroidUtilities.runOnUIThread(() -> {\n"
+            "                colgramChannelResolveInFlight = false;\n"
+            "                if (finishing) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                TLRPC.Chat resolved = null;\n"
+            "                if (response instanceof TLRPC.TL_messages_peerDialogs) {\n"
+            "                    TLRPC.TL_messages_peerDialogs res = (TLRPC.TL_messages_peerDialogs) response;\n"
+            "                    getMessagesController().putUsers(res.users, false);\n"
+            "                    getMessagesController().putChats(res.chats, false);\n"
+            "                    getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);\n"
+            "                    for (int a = 0; a < res.chats.size(); a++) {\n"
+            "                        TLRPC.Chat c = res.chats.get(a);\n"
+            "                        if (c != null && c.id == chatId && !c.min && c.access_hash != 0) {\n"
+            "                            resolved = c;\n"
+            "                            break;\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "                if (resolved != null) {\n"
+            "                    colgramFinishSafeChannelAccessResolve(resolved);\n"
+            "                } else {\n"
+            "                    colgramAwaitingChannelAccessHash = false;\n"
+            "                    colgramExitShimmerCap();\n"
+            "                }\n"
+            "            }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+            "            getConnectionsManager().bindRequestToGuid(pdReqId, classGuid);\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramChannelResolveInFlight = false;\n"
+            "        colgramAwaitingChannelAccessHash = false;\n"
+            "        colgramExitShimmerCap();\n"
+            "    }\n\n"
+            "    private void colgramFinishSafeChannelAccessResolve(final TLRPC.Chat resolved) {\n"
+            "        if (finishing || resolved == null || (ChatObject.isChannel(resolved) && resolved.access_hash == 0)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramAwaitingChannelAccessHash = false;\n"
+            "        colgramRetryChannelResolveOnConnect = false;\n"
+            "        currentChat = resolved;\n"
+            "        getMessagesController().putChat(resolved, true);\n"
+            "        if (ChatObject.isChannel(resolved)) {\n"
+            "            getMessagesController().startShortPoll(resolved, classGuid, false);\n"
+            "        }\n"
+            "        getMessagesStorage().loadChatInfo(resolved.id, ChatObject.isChannel(resolved), null, true, false, startLoadFromMessageId);\n"
+            "        getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME | MessagesController.UPDATE_MASK_AVATAR | MessagesController.UPDATE_MASK_CHAT_MEMBERS | MessagesController.UPDATE_MASK_CHAT);\n"
+            "        if (messages.isEmpty() && !forceHistoryEmpty) {\n"
+            "            firstMessagesLoaded = false;\n"
+            "            loading = true;\n"
+            "            firstLoading = true;\n"
+            "            first = true;\n"
+            "            firstLoadMessages();\n"
+            "        }\n"
+            "    }\n\n"
+            "    public void firstLoadMessages() {\n"
+            "        colgramHealthyRxDeferCount = 0;\n"
+            "        if (colgramAwaitingChannelAccessHash) {\n"
+            "            return;\n"
+            "        }"
+        ),
+        "ChatActivity add safe async channel access_hash resolver & guard firstLoadMessages against access_hash==0 (CG46)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg46-safe-channel-resolve-helper",
+    )
+    return changed
+
+
+def _patch_cg46_post_cg29(repo_path: str, eol_patch_fn=None) -> bool:
+    """CG46 post-CG29/attach-del: replace PRAGMA secure_delete = ON with OFF in MessagesStorage."""
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesStorage.java"
+    )
+    if not os.path.exists(path):
+        return False
+    raw, eol = _read_norm(path)
+    target = 'database.executeFast("PRAGMA secure_delete = ON").stepThis().dispose();'
+    if target not in raw:
+        return False
+    replacement = 'database.executeFast("PRAGMA secure_delete = OFF").stepThis().dispose(); // colgram-cg46-fast-sqlite-wal'
+    updated = raw.replace(target, replacement)
+    wrote = _write_if_changed(path, raw, updated, eol)
+    if wrote:
+        print(" [+] Replaced PRAGMA secure_delete = ON -> OFF in MessagesStorage.java (CG46)")
+    return wrote
+
+
 def apply_post_cg29(repo_path: str, eol_patch_fn=None) -> bool:
-    """Apply MessagesController watchdog upgrades that run right after cg29_fixes_patches (CG41+CG43)."""
-    return _patch_messages_controller_post_cg29(repo_path, eol_patch_fn=eol_patch_fn)
+    """Apply MessagesController watchdog + MessagesStorage fast WAL upgrades after cg29_fixes_patches (CG41+CG43+CG46)."""
+    changed = False
+    changed |= _patch_messages_controller_post_cg29(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_cg46_post_cg29(repo_path, eol_patch_fn=eol_patch_fn)
+    return changed
 
 
 def apply(repo_path: str, eol_patch_fn=None) -> bool:
-    """Apply CG36+CG39+CG40+CG41+CG42+CG43+CG44 chat history load, RC-1 MessagesStorage & tgnet FIFO patches idempotently."""
+    """Apply CG36..CG46 chat history load, incoming pipeline, MessagesStorage & tgnet FIFO patches idempotently."""
     changed = False
     changed |= _patch_messages_storage(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_cg46_messages_storage(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_messages_controller(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_cg46_messages_controller(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_media_data_controller(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_chat_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_cg46_chat_activity(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_connections_manager(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_cg46_connections_manager(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_cg46_notifications_controller(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_cg46_notification_center(repo_path, eol_patch_fn=eol_patch_fn)
     return changed

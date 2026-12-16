@@ -148,22 +148,25 @@ public final class ColgramCg25SpeedBypassTest {
                         && dc135FromReal[1] == ColgramTelegramWsBridge.FRAG_SPOOF_SNI_TLSREC
                         && dc135FromReal[2] == ColgramTelegramWsBridge.FRAG_NO_SNI_TLSREC,
                 "DC1/3/5 from Real-SNI must race [Real-SNI, Spoof-SNI, No-SNI]");
-        check(dc135DelaysReal[0] == 0L && dc135DelaysReal[1] == 120L,
-                "DC1/3/5 parallel race must stagger at 0ms / 120ms");
+        check(dc135DelaysReal[0] == 0L && dc135DelaysReal[1] == 45L,
+                "CG46: DC1/3/5 parallel race must stagger fast at 0ms / 45ms");
 
-        // DC1/DC3/DC5 when Spoof-SNI is already network-proven -> [Spoof-SNI, Real-SNI] at [0ms, 120ms]
+        // DC1/DC3/DC5 when Spoof-SNI is already network-proven -> [Spoof-SNI, Real-SNI, No-SNI] at [0ms, 45ms, 100ms]
         int[] dc135FromSpoof = ColgramTelegramWsBridge.buildSecondaryDcRaceModes(
                 ColgramTelegramWsBridge.FRAG_SPOOF_SNI_TLSREC, true);
-        check(dc135FromSpoof.length == 2
+        check(dc135FromSpoof.length == 3
                         && dc135FromSpoof[0] == ColgramTelegramWsBridge.FRAG_SPOOF_SNI_TLSREC
-                        && dc135FromSpoof[1] == ColgramTelegramWsBridge.FRAG_TLS_RECORD_SNI,
-                "DC1/3/5 with Spoof-SNI preferred must lead with Spoof-SNI at 0ms");
+                        && dc135FromSpoof[1] == ColgramTelegramWsBridge.FRAG_TLS_RECORD_SNI
+                        && dc135FromSpoof[2] == ColgramTelegramWsBridge.FRAG_NO_SNI_TLSREC,
+                "CG46: DC1/3/5 with Spoof-SNI preferred must lead with Spoof-SNI and fallback across 3 modes");
     }
 
     private static void testWave1ExpandedPrewarmAndTouchedSecondaryDcs() {
         ColgramTelegramWsBridge.resetNetworkState(false);
-        check(Arrays.equals(ColgramTelegramWsBridge.PREWARM_TARGET_DCS, new int[]{2, -2, 4, -4, -5}),
-                "PREWARM_TARGET_DCS must cover {2, -2, 4, -4, -5}");
+        check(Arrays.equals(ColgramTelegramWsBridge.PREWARM_TARGET_DCS, new int[]{1, 2, 3, 4, 5, -2, -4, -5}),
+                "PREWARM_TARGET_DCS must cover {1, 2, 3, 4, 5, -2, -4, -5}");
+        check(Arrays.equals(ColgramTelegramWsBridge.CELLULAR_PREWARM_TARGET_DCS, new int[]{1, 2, 3, 4, 5, -2, -4}),
+                "CELLULAR_PREWARM_TARGET_DCS must cover {1, 2, 3, 4, 5, -2, -4}");
 
         ColgramTelegramWsBridge.setCellularNetwork(false);
         for (int dc : new int[]{2, 4}) {
@@ -179,38 +182,44 @@ public final class ColgramCg25SpeedBypassTest {
         ColgramTelegramWsBridge.setCellularNetwork(true);
         ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.TRUE);
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
-        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1,
-                "Cellular control effectivePrewarmCapFor(2,false) == 1");
-        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0,
-                "MODE_SMART cellular media effectivePrewarmCapFor(2,true) == 0");
+        for (int dc : new int[]{1, 2, 3, 4, 5}) {
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1,
+                    "Cellular control effectivePrewarmCapFor(" + dc + ",false) == 1 across all 5 DCs");
+        }
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
+                "Cellular MODE_SMART primary media effectivePrewarmCapFor(2,true) == 1");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1,
+                "Cellular MODE_SMART primary media effectivePrewarmCapFor(4,true) == 1");
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
-                "MODE_OFF cellular foreground media effectivePrewarmCapFor(2,true) == 1 (CG30 lean {2,-2} x 1 cap)");
+                "MODE_OFF cellular foreground media effectivePrewarmCapFor(2,true) == 1");
         ColgramTrafficSaver.resetForTest();
-        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 0,
-                "Cellular DC4 control effectivePrewarmCapFor(4,false) == 0 (CG30 lean {2,-2} cap)");
-        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0,
-                "Cellular DC4 media effectivePrewarmCapFor(4,true) == 0 (CG30 lean {2,-2} cap)");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 1,
+                "Cellular DC4 control effectivePrewarmCapFor(4,false) == 1 across all 5 DCs");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1,
+                "Cellular DC4 media effectivePrewarmCapFor(4,true) == 1");
         ColgramTelegramWsBridge.setForegroundOverrideForTest(null);
         ColgramTelegramWsBridge.setCellularNetwork(false);
 
-        // DC1/DC3: 0 until touched, 1 once touched; DC5 media is always prewarmed (-5 in PREWARM_TARGET_DCS)
+        // DC1/DC3/DC5: Main control 1 across all 5 DCs; secondary media 0 until touched; DC5 media cap 2
         check(ColgramTelegramWsBridge.prewarmMaxFor(5, true) == 2,
                 "DC5 media is always prewarmed with cap 2");
-        check(ColgramTelegramWsBridge.prewarmMaxFor(5, false) == 0,
-                "Generic bucket of DC5 stays 0 until touched");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(5, false) == 1,
+                "CG46: Control bucket of DC5 is prewarmed (1)");
         for (int secDc : new int[]{1, 3}) {
             check(ColgramTelegramWsBridge.prewarmMaxFor(secDc, true) == 0,
                     "Untouched DC" + secDc + " media starts at 0");
             ColgramTelegramWsBridge.markSecondaryDcTouched(secDc, true);
             check(ColgramTelegramWsBridge.prewarmMaxFor(secDc, true) == 1,
                     "Touched DC" + secDc + " media allows 1 on-demand standby socket");
-            check(ColgramTelegramWsBridge.prewarmMaxFor(secDc, false) == 0,
-                    "Generic bucket of DC" + secDc + " stays 0 until touched");
+            check(ColgramTelegramWsBridge.prewarmMaxFor(secDc, false) == 1,
+                    "CG46: Control bucket of DC" + secDc + " is prewarmed (1)");
         }
         ColgramTelegramWsBridge.resetNetworkState(false);
         check(ColgramTelegramWsBridge.prewarmMaxFor(1, true) == 0,
-                "resetNetworkState must clear touched secondary buckets");
+                "resetNetworkState must clear touched secondary media buckets");
+        check(ColgramTelegramWsBridge.prewarmMaxFor(1, false) == 1,
+                "CG46: Control bucket of DC1 stays prewarmed after resetNetworkState");
     }
 
     private static void testWave1UniqueEdgeRacePlanAndDohIpv4FastPath() throws Exception {

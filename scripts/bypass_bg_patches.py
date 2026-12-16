@@ -2970,7 +2970,6 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 8;
             maxDownloadRequestsBig = 8;
             maxDownloadRequestsAnimation = 8;""",
-        ],
         """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
@@ -2996,7 +2995,33 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsBig = 4;
                 maxDownloadRequestsAnimation = 4;
             }""",
-        "FileLoadOperation.java transport-tiered chunks and pipelined request depth (Wi-Fi 8/8/8+512KB, cellular 2/3/4+32/64/128KB)",
+        ],
+        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        if (boost && !forceSmallChunk) {
+            if (colgramWifi) {
+                downloadChunkSize = isSmallOrThumbOrAvatar
+                        ? (totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64)
+                        : 1024 * 128;
+                downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;
+                maxDownloadRequests = 8;
+                maxDownloadRequestsBig = 8;
+                maxDownloadRequestsAnimation = 8;
+            } else {
+                downloadChunkSize = isSmallOrThumbOrAvatar
+                        ? (totalBytesCount > 64 * 1024 ? 1024 * 64 : 1024 * 32)
+                        : 1024 * 64;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = 6;
+                maxDownloadRequestsBig = 6;
+                maxDownloadRequestsAnimation = 6;
+            }""",
+        "FileLoadOperation.java transport-tiered chunks and pipelined request depth (Wi-Fi 8/8/8+512KB, cellular 6/6/6+32/64/128KB)",
     )
     eol_patch_fn(
         file_load_op,
@@ -3282,13 +3307,18 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "            max = Math.max(max, type == TYPE_LARGE ? 3 : 6);",
             "            max = Math.max(max, type == TYPE_LARGE ? 3 : 12);",
             "            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);",
+            """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
+                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
+            max = Math.max(max, colgramWifiQueue
+                    ? (type == TYPE_LARGE ? 4 : 8)
+                    : (type == TYPE_LARGE ? 2 : 4));""",
         ],
         """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
                     && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
             max = Math.max(max, colgramWifiQueue
                     ? (type == TYPE_LARGE ? 4 : 8)
-                    : (type == TYPE_LARGE ? 2 : 4));""",
-        "FileLoaderPriorityQueue.java transport-tiered concurrency (cellular 2/4, Wi-Fi 4/8)",
+                    : (type == TYPE_LARGE ? 4 : 8));""",
+        "FileLoaderPriorityQueue.java transport-tiered concurrency (cellular 4/8, Wi-Fi 4/8)",
     )
 
     # 10. ImageLoader.java: cacheOutQueue/cacheThumbOutQueue threads (3/2) + dedicated Lottie queue.
@@ -3309,6 +3339,87 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         image_loader,
         [
+            """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
+    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
+    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
+    private static final Object[] colgramLottiePrecacheLocks = colgramCreatePrecacheLocks(8);
+
+    private static Object[] colgramCreatePrecacheLocks(int count) {
+        Object[] locks = new Object[count];
+        for (int i = 0; i < count; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private static Object colgramLottiePrecacheLockFor(File file) {
+        if (file == null) return colgramLottiePrecacheLocks[0];
+        int h = file.getAbsolutePath().hashCode();
+        return colgramLottiePrecacheLocks[(h & 0x7fffffff) % colgramLottiePrecacheLocks.length];
+    }
+
+    private static RLottieDrawable colgramCreateRLottieDrawable(
+            File file, boolean compressed, int w, int h,
+            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
+            int fitzModifier, boolean isSingleChannel) {
+        String json = compressed ? decompressGzip(file) : null;
+        if (cacheOptions != null) {
+            final Object colgramLottiePrecacheLock = colgramLottiePrecacheLockFor(file);
+            synchronized (colgramLottiePrecacheLock) {
+                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
+            }
+        }
+        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
+    }""",
+            """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 2);
+    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 1);
+    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
+    private static final Object[] colgramLottiePrecacheLocks = colgramCreatePrecacheLocks(8);
+
+    private static Object[] colgramCreatePrecacheLocks(int count) {
+        Object[] locks = new Object[count];
+        for (int i = 0; i < count; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private static Object colgramLottiePrecacheLockFor(File file) {
+        if (file == null) return colgramLottiePrecacheLocks[0];
+        int h = file.getAbsolutePath().hashCode();
+        return colgramLottiePrecacheLocks[(h & 0x7fffffff) % colgramLottiePrecacheLocks.length];
+    }
+
+    private static RLottieDrawable colgramCreateRLottieDrawable(
+            File file, boolean compressed, int w, int h,
+            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
+            int fitzModifier, boolean isSingleChannel) {
+        String json = compressed ? decompressGzip(file) : null;
+        if (cacheOptions != null) {
+            final Object colgramLottiePrecacheLock = colgramLottiePrecacheLockFor(file);
+            synchronized (colgramLottiePrecacheLock) {
+                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
+            }
+        }
+        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
+    }""",
+            """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
+    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
+    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
+    private static final Object colgramLottiePrecacheLock = new Object();
+
+    private static RLottieDrawable colgramCreateRLottieDrawable(
+            File file, boolean compressed, int w, int h,
+            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
+            int fitzModifier, boolean isSingleChannel) {
+        String json = compressed ? decompressGzip(file) : null;
+        if (cacheOptions != null) {
+            synchronized (colgramLottiePrecacheLock) {
+                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
+            }
+        }
+        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
+    }""",
             """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 2);
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 1);
     private static final Object colgramLottiePrecacheLock = new Object();
@@ -3345,7 +3456,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);""",
             """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 2);
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 1);""",
-            """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
+        ],
+        """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
     private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 2);
     private static final Object[] colgramLottiePrecacheLocks = colgramCreatePrecacheLocks(8);
@@ -3377,57 +3489,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
         return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
     }""",
-            """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
-    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
-    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
-    private static final Object colgramLottiePrecacheLock = new Object();
-
-    private static RLottieDrawable colgramCreateRLottieDrawable(
-            File file, boolean compressed, int w, int h,
-            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
-            int fitzModifier, boolean isSingleChannel) {
-        String json = compressed ? decompressGzip(file) : null;
-        if (cacheOptions != null) {
-            synchronized (colgramLottiePrecacheLock) {
-                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
-            }
-        }
-        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
-    }""",
-        ],
-        """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 2);
-    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 1);
-    private DispatchQueuePriority colgramLottieOutQueue = new DispatchQueuePriority("colgramLottieOutQueue", 1);
-    private static final Object[] colgramLottiePrecacheLocks = colgramCreatePrecacheLocks(8);
-
-    private static Object[] colgramCreatePrecacheLocks(int count) {
-        Object[] locks = new Object[count];
-        for (int i = 0; i < count; i++) {
-            locks[i] = new Object();
-        }
-        return locks;
-    }
-
-    private static Object colgramLottiePrecacheLockFor(File file) {
-        if (file == null) return colgramLottiePrecacheLocks[0];
-        int h = file.getAbsolutePath().hashCode();
-        return colgramLottiePrecacheLocks[(h & 0x7fffffff) % colgramLottiePrecacheLocks.length];
-    }
-
-    private static RLottieDrawable colgramCreateRLottieDrawable(
-            File file, boolean compressed, int w, int h,
-            BitmapsCache.CacheOptions cacheOptions, boolean limitFps,
-            int fitzModifier, boolean isSingleChannel) {
-        String json = compressed ? decompressGzip(file) : null;
-        if (cacheOptions != null) {
-            final Object colgramLottiePrecacheLock = colgramLottiePrecacheLockFor(file);
-            synchronized (colgramLottiePrecacheLock) {
-                return new RLottieDrawable(file, json, w, h, cacheOptions, limitFps, null, fitzModifier, isSingleChannel);
-            }
-        }
-        return new RLottieDrawable(file, json, w, h, null, limitFps, null, fitzModifier, isSingleChannel);
-    }""",
-        "ImageLoader.java cap decode threads (2/1/1 = 4 total) with striped per-path Lottie precache locks",
+        "ImageLoader.java boost decode threads (3/2/2) with striped per-path Lottie precache locks",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -3435,10 +3497,12 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             "        while (currentHttpTasksCount < 12 && !httpTasks.isEmpty()) {",
             "        while (currentHttpTasksCount < 4 && !httpTasks.isEmpty()) {",
+            "        int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;\n"
+            "        while (currentHttpTasksCount < colgramHttpTaskCap && !httpTasks.isEmpty()) {",
         ],
-        "        int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 4;\n"
+        "        int colgramHttpTaskCap = ApplicationLoader.isConnectedToWiFi() ? 10 : 6;\n"
         "        while (currentHttpTasksCount < colgramHttpTaskCap && !httpTasks.isEmpty()) {",
-        "ImageLoader.java cap HTTP image tasks to 4 on cellular / 8 on Wi-Fi",
+        "ImageLoader.java cap HTTP image tasks to 6 on cellular / 10 on Wi-Fi",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -3446,10 +3510,12 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             "        while (currentArtworkTasksCount < 12 && !artworkTasks.isEmpty()) {",
             "        while (currentArtworkTasksCount < 4 && !artworkTasks.isEmpty()) {",
+            "        int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;\n"
+            "        while (currentArtworkTasksCount < colgramArtworkTaskCap && !artworkTasks.isEmpty()) {",
         ],
-        "        int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;\n"
+        "        int colgramArtworkTaskCap = ApplicationLoader.isConnectedToWiFi() ? 8 : 6;\n"
         "        while (currentArtworkTasksCount < colgramArtworkTaskCap && !artworkTasks.isEmpty()) {",
-        "ImageLoader.java cap HTTP artwork tasks to 4 on cellular / 6 on Wi-Fi",
+        "ImageLoader.java cap HTTP artwork tasks to 6 on cellular / 8 on Wi-Fi",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -3457,10 +3523,12 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             "            while (currentHttpFileLoadTasksCount < 6 && !httpFileLoadTasks.isEmpty()) {",
             "            while (currentHttpFileLoadTasksCount < 2 && !httpFileLoadTasks.isEmpty()) {",
+            "            int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 4 : 2;\n"
+            "            while (currentHttpFileLoadTasksCount < colgramHttpFileTaskCap && !httpFileLoadTasks.isEmpty()) {",
         ],
-        "            int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 4 : 2;\n"
+        "            int colgramHttpFileTaskCap = ApplicationLoader.isConnectedToWiFi() ? 6 : 4;\n"
         "            while (currentHttpFileLoadTasksCount < colgramHttpFileTaskCap && !httpFileLoadTasks.isEmpty()) {",
-        "ImageLoader.java cap HTTP file load tasks to 2 on cellular / 4 on Wi-Fi",
+        "ImageLoader.java cap HTTP file load tasks to 4 on cellular / 6 on Wi-Fi",
     )
     eol_patch_fn(
         image_loader,
@@ -4563,7 +4631,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     chat_act = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java"
     )
-    _patch_eol_variants(
+    _safe_patch_eol_variants(
         eol_patch_fn,
         chat_act,
         [
@@ -4584,6 +4652,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 getMessagesController().loadMessages(dialog_id, mergeDialogId, false, 1, 0, 0, true, 0, classGuid, 2, 0, MODE_SCHEDULED, chatMode == MODE_SAVED ? 0 : threadMessageId, replyMaxReadId, lastLoadIndex++, isTopic);
             }""",
         "ChatActivity.java restore immediate MODE_SCHEDULED loadMessages probe",
+        superseded_marker="// colgram-cg46-defer-mode-scheduled",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -7135,10 +7204,14 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();
             boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)
                     || (colgramPauseCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount) != null);
-            // colgram-cg43-broadcast-keepalive
-            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(
-                    colgramPauseCtx, colgramHasBots, colgramBroadcastActive)
-                    && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn));
+            // colgram-cg46-screenon-alwaysbg-keepalive
+            boolean colgramScreenOnAlwaysBg = ApplicationLoader.isScreenOn
+                    && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()
+                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx);
+            boolean colgramKeepGenericAlive = colgramScreenOnAlwaysBg
+                    || (org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(
+                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)
+                        && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn)));
             if (!colgramKeepGenericAlive) {{
                 if (lastPauseTime == 0) {{
                     lastPauseTime = System.currentTimeMillis();

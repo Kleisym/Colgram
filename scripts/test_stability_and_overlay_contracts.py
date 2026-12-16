@@ -133,7 +133,13 @@ class StabilityAndOverlayContractsTest(unittest.TestCase):
 
     def test_ws_bridge_pump_disables_idle_client_ping(self):
         src = read_text("colgram-core/src/main/java/org/colgram/core/ColgramTelegramWsBridge.java")
-        pump_body = extract_method(src, "public static long pumpUpstreamFrames(")
+        pump_deleg = extract_method(src, "public static long pumpUpstreamFrames(")
+        self.assertIn("return pumpUpstreamFrames(session, clientOut, onReply, null);", pump_deleg)
+        pump_body = extract_method(
+            src,
+            "public static long pumpUpstreamFrames(WsSession session, OutputStream clientOut,\n"
+            "                                          OnBytes onReply, Runnable onControlActivity)",
+        )
         self.assertIn("session.socket.setSoTimeout(0)", pump_body)
         self.assertNotIn("sendPing()", pump_body)
         self.assertNotIn("WS_IDLE_PING_TIMEOUT_MS", src)
@@ -149,11 +155,18 @@ class StabilityAndOverlayContractsTest(unittest.TestCase):
 
     def test_dpi_bypass_pipe_ws_guards_deprioritize_on_clean_client_close(self):
         src = read_text("colgram-core/src/main/java/org/colgram/core/ColgramDpiBypass.java")
-        pipe_ws = extract_method(
+        pipe_deleg = extract_method(
             src,
             "private static void pipeOverWebSocket(final Socket client, final ColgramTelegramWsBridge.WsSession session,\n"
             "                                          final CallListener call, final long generation,\n"
             "                                          final boolean viaL3Relay)",
+        )
+        self.assertIn("pipeOverWebSocketWithPrefetch(client, session, call, generation, viaL3Relay, null);", pipe_deleg)
+        pipe_ws = extract_method(
+            src,
+            "private static void pipeOverWebSocketWithPrefetch(final Socket client, final ColgramTelegramWsBridge.WsSession session,\n"
+            "                                                      final CallListener call, final long generation,\n"
+            "                                                      final boolean viaL3Relay, final byte[] prefetchedInit)",
         )
         self.assertIn("clientSentInit", pipe_ws)
         self.assertIn("clientClosedFirst", pipe_ws)

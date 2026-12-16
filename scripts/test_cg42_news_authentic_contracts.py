@@ -164,7 +164,8 @@ class TestCg42NewsAuthenticContracts(unittest.TestCase):
 
         open_fn = _extract_method(src, "private void openChannelPost(FeedPost post)")
         self.assertIn("cancelAllActiveRequests();", open_fn)
-        self.assertIn("RequestFlagDoNotWaitFloodWait", open_fn)
+        self.assertIn("// colgram-cg46-news-instant-open", open_fn)
+        self.assertIn("launchChannelChatActivity(post.chatId, post.msgId, post.primaryMessageObject, post);", open_fn)
 
         fallback_fn = _extract_method(src, "private void openChannelPostFromStorageFallback(FeedPost post)")
         self.assertIn("putChat(found, true);", fallback_fn)

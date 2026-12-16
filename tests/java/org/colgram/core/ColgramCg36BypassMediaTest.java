@@ -136,19 +136,25 @@ public final class ColgramCg36BypassMediaTest {
                             && ColgramTelegramWsBridge.hotPoolCapFor(4, false, false) == 2,
                     "Wi-Fi Main-DC hot pool must cover DC2 & DC4 with cap 2");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
-            check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 0
-                            && ColgramTelegramWsBridge.hotPoolCapFor(4, true, true) == 0,
-                    "MODE_SMART Cellular Media-DC hot pool cap must be 0");
-            check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, true) == 1
-                            && ColgramTelegramWsBridge.hotPoolCapFor(4, false, true) == 0,
-                    "MODE_SMART Cellular Main-DC hot pool must keep primary DC2=1 and secondary DC4=0");
+            check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 1
+                            && ColgramTelegramWsBridge.hotPoolCapFor(4, true, true) == 1,
+                    "MODE_SMART Cellular Media-DC hot pool cap must be 1 for primary media (-2/-4)");
+            for (int dc : new int[]{1, 2, 3, 4, 5}) {
+                check(ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true) == 1,
+                        "MODE_SMART Cellular Main-DC hot pool must keep lightweight 1 slot across DC" + dc);
+            }
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
             check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 2
                             && ColgramTelegramWsBridge.hotPoolCapFor(4, true, true) == 2,
                     "MODE_OFF Cellular Media-DC hot pool must cover BOTH DC2 & DC4 with cap 2");
             check(ColgramTelegramWsBridge.hotPoolCapFor(4, false, true) == 1,
                     "MODE_OFF Cellular Main-DC hot pool must also cover DC4 with cap 1");
+            ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
+            check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 0
+                            && ColgramTelegramWsBridge.hotPoolCapFor(2, false, true) == 0,
+                    "Strict MODE_ULTRA Cellular hot pool must drop to 0");
             ColgramTrafficSaver.resetForTest();
+            ColgramShieldConfig.setDataSaverModeEnabled(false);
 
             ColgramTelegramWsBridge.setCellularNetwork(false);
             long now = System.currentTimeMillis();
@@ -252,11 +258,11 @@ public final class ColgramCg36BypassMediaTest {
     }
 
     private static void testBulkMediaDialSlotsZeroLeaksAndFastClientRst() throws Exception {
-        check(ColgramDpiBypass.BULK_MEDIA_DIAL_BURST_CAP == 24,
-                "BULK_MEDIA_DIAL_BURST_CAP must support 24 parallel cold media bursts");
+        check(ColgramDpiBypass.BULK_MEDIA_DIAL_BURST_CAP == 48,
+                "BULK_MEDIA_DIAL_BURST_CAP must support 48 parallel cold media bursts");
         int initialPermits = ColgramDpiBypass.availableBulkMediaDialSlotsForTest();
-        check(initialPermits == 24,
-                "BULK_MEDIA_DIAL_SLOTS must start with all 24 permits available, got " + initialPermits);
+        check(initialPermits == 48,
+                "BULK_MEDIA_DIAL_SLOTS must start with all 48 permits available, got " + initialPermits);
 
         // Stress-test 32 concurrent media-DC SOCKS5 requests while network offline (instant fast-fail)
         // to prove ZERO BULK_MEDIA_DIAL_SLOTS permit leaks under burst load!
@@ -309,7 +315,7 @@ public final class ColgramCg36BypassMediaTest {
             }
             // Wait briefly for handler finally blocks to release any acquired slots
             Thread.sleep(60L);
-            check(ColgramDpiBypass.availableBulkMediaDialSlotsForTest() == 24,
+            check(ColgramDpiBypass.availableBulkMediaDialSlotsForTest() == 48,
                     "Zero BULK_MEDIA_DIAL_SLOTS permit leaks after 32 concurrent media bursts, got "
                             + ColgramDpiBypass.availableBulkMediaDialSlotsForTest());
         } finally {

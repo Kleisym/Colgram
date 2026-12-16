@@ -160,9 +160,10 @@ class Cg40MasqueWarpContractsTest(unittest.TestCase):
         ):
             self.assertIn(sym, mt, f"Missing CG40/CG41 LocalMasqueH2Bridge symbol: {sym}")
 
-        # CG41 P0-2B: Must NOT open two simultaneous cf-connect-ip carriers for one 172.16.0.2 identity
-        self.assertNotIn("private volatile H2Carrier bulkCarrier", mt)
-        self.assertNotIn("scheduleBulkCarrierWarmup(", mt)
+        # CG46: Dual isolated H2 carriers — priority Main-DC (interactiveCarrier) + isolated bulkCarrier
+        self.assertIn("private volatile H2Carrier interactiveCarrier;", mt)
+        self.assertIn("private volatile H2Carrier bulkCarrier;", mt)
+        self.assertIn("private volatile MasqueIdentity bulkIdentity;", mt)
 
         # Zero-copy capsuleBuf must NOT do O(N^2) Arrays.copyOfRange(buf, total, buf.length)
         drain_idx = mt.index("private void drainCapsules()")
