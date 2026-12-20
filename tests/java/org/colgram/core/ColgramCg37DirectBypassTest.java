@@ -478,9 +478,9 @@ public final class ColgramCg37DirectBypassTest {
             NoOpCloseable upMedia = new NoOpCloseable();
 
             ColgramDpiBypass.ActiveSession sWedged =
-                    ColgramDpiBypass.registerActiveSessionAt(wedgedSrv, upWedged, true, true, now - 10_000L);
-            sWedged.onUpstreamRx(now - 9_000L); // Established Main-DC wedged silent for 9s (>8s)
-            sWedged.onClientTx(now - 8_500L); // Unreplied TX waiting > 8s
+                    ColgramDpiBypass.registerActiveSessionAt(wedgedSrv, upWedged, true, true, now - 30_000L);
+            sWedged.onUpstreamRx(now - 26_000L); // CG50: Non-stalled established Main-DC wedged silent >= 25s
+            sWedged.onClientTx(now - 25_500L); // Unreplied TX waiting >= 25s
 
             ColgramDpiBypass.ActiveSession sHealthy =
                     ColgramDpiBypass.registerActiveSessionAt(healthySrv, upHealthy, true, true, now - 10_000L);

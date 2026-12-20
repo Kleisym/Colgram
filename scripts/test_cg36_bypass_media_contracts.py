@@ -88,7 +88,7 @@ class Cg36BypassMediaContractsTest(unittest.TestCase):
         self.assertIn("DIAL_SLOTS_PER_MEDIA_BUCKET = 24;", ws)
 
         # 4. System-Wide VPN self-excluded prewarm compatibility (never destroy prewarm pool!)
-        self.assertIn("return dialProtected(destHost, destPort, null, null, preferMediaEdge, true);", ws)
+        self.assertIn("return dialProtected(destHost, destPort, null, null, preferMediaEdge, true, 0L);", ws)
         self.assertIn("boolean allowUnprot = selfExcludedSoftFallback || (protector == null && fdProtector == null);", ws)
 
         # 5. 512 KB WSS socket buffers & 64 KB streams

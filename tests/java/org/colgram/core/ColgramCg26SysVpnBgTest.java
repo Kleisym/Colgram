@@ -404,13 +404,13 @@ public final class ColgramCg26SysVpnBgTest {
 
     private static void testCgnatKeepalivesAndBackgroundPolicies() {
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE),
-                new int[]{24, 6, 3, 25_000}), "Cellular ACTIVE keepalive is (24, 6, 3, 25_000)");
+                new int[]{24, 6, 3, 45_000}), "Cellular ACTIVE keepalive is (24, 6, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
-                new int[]{90, 15, 3, 40_000}), "Cellular ECO keepalive is (90, 15, 3, 40_000)");
+                new int[]{90, 15, 3, 45_000}), "Cellular ECO keepalive is (90, 15, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE),
                 new int[]{120, 20, 3, 45_000}), "Cellular DOZE keepalive is (120, 20, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
-                new int[]{28, 5, 4, 30_000}), "Wi-Fi keepalive is (28, 5, 4, 30_000)");
+                new int[]{28, 5, 4, 45_000}), "Wi-Fi keepalive is (28, 5, 4, 45_000)");
 
         check(ColgramForegroundService.shouldKeepBackgroundAlive(true, false),
                 "Human account with alwaysBackground=true keeps FGS background alive");

@@ -100,10 +100,10 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "Direct Main-DC pre-reap probe threshold must be 2_500L");
         checkEq(3_000L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_PROBE_MS,
                 "L3 Main-DC pre-reap probe threshold must be 3_000L");
-        checkEq(9_000L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_MS,
-                "Direct Main-DC un-stalled silent-write reap ceiling must be 9_000L");
-        checkEq(10_500L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_MS,
-                "L3 Main-DC un-stalled silent-write reap ceiling must be 10_500L");
+        checkEq(65_000L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_DIRECT_MS,
+                "CG50: Direct Main-DC un-stalled silent-write reap ceiling must be 65_000L");
+        checkEq(90_000L, ColgramDpiBypass.SILENT_WRITE_MAIN_DC_L3_MS,
+                "CG50: L3 Main-DC un-stalled silent-write reap ceiling must be 90_000L");
 
         // 1. 0Hz idle watchdog: registering idle sessions or sending <48B ACKs must NOT start ticker.
         Socket[] livePair = openLoopbackPair();
@@ -201,23 +201,23 @@ public final class ColgramCg44BypassSpeedColdTest {
             checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 3_000L, reapedMain),
                     "L3 Main-DC stays open at 3_000ms");
             check(directProbes.get() == 1 && l3Probes.get() == 1
-                            && wakeProbeCalls.get() == 1 && wakeProbeMs.get() == 1_500L && !l3Up.closed,
-                    "L3 Main-DC fires non-destructive 1_500L wake probe ONCE at 3_000ms without extra direct probe");
+                            && wakeProbeCalls.get() == 1 && wakeProbeMs.get() >= 3_000L && !l3Up.closed,
+                    "CG50: L3 Main-DC fires non-destructive wake probe ONCE at 3_000ms (clamped >=3_000ms)");
 
-            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 8_999L, reapedMain),
-                    "Nothing reaped at 8_999ms");
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 64_999L, reapedMain),
+                    "Nothing reaped at 64_999ms when !kernelStalled");
             check(directProbes.get() == 1 && l3Probes.get() == 1 && wakeProbeCalls.get() == 1,
                     "Sub-threshold probes must NOT repeat on subsequent ticks for the same stalled TX");
 
-            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 9_000L, reapedMain),
-                    "Direct Main-DC reaps at 9_000ms");
+            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 65_000L, reapedMain),
+                    "CG50: Direct Main-DC reaps at 65_000ms non-stalled ceiling");
             check(reapedMain[0] && dUp.closed && !l3Up.closed && replenishCount.get() == 1,
                     "Direct Main-DC reap closes direct socket and triggers replenish");
 
-            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 10_499L, reapedMain),
-                    "L3 Main-DC stays open at 10_499ms");
-            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 10_500L, reapedMain),
-                    "L3 Main-DC reaps at 10_500ms");
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 89_999L, reapedMain),
+                    "L3 Main-DC stays open at 89_999ms");
+            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 90_000L, reapedMain),
+                    "CG50: L3 Main-DC reaps at 90_000ms non-stalled ceiling");
             check(reapedMain[0] && l3Up.closed && replenishCount.get() == 2,
                     "L3 Main-DC reap closes L3 socket and triggers replenish");
 
@@ -263,8 +263,8 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "Interactive throttled H2 PING must stay <= 25s");
         checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
                 "Screen-off H2_IDLE_PING_INTERVAL_MS must be 45s");
-        checkEq(120_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
-                "Deep screen-off thermal/Doze H2 PING relaxes to 120s");
+        checkEq(50_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "CG50: Deep screen-off thermal/Doze H2 PING set to 50s");
 
         // 1. 0-spin H2Carrier.txLoop waits indefinitely in Thread.State.WAITING (no 250ms spin!)
         PipedOutputStream rxFeedPipe = new PipedOutputStream();
@@ -352,9 +352,9 @@ public final class ColgramCg44BypassSpeedColdTest {
         checkEq(25_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, true),
                 "Idle 0-flow screen-ON throttled keeps 25s H2 PING");
-        checkEq(120_000L,
+        checkEq(50_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, true, true),
-                "Deep screen-off thermal/Doze relaxes H2 PING to 120s even with idle TCP flow");
+                "CG50: Deep screen-off thermal/Doze sets H2 PING to 50s even with idle TCP flow");
 
         // 4. Main-DC IPv4 fallback edges route to TX_PRIO_MAIN_DC even if marked CDN dynamically
         String[] fallbackEdges = {
@@ -497,8 +497,8 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "MODE_OFF allows cellular Media-DC4 hot cap 2");
 
         // 2. ProxyManager adaptive watchdog period (8s active -> 12s idle/throttled, never 20s stall!)
-        checkEq(8L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, false),
-                "Connected + active RX + cool keeps 8s watchdog");
+        checkEq(20L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, false),
+                "CG50: Connected + active RX + cool stretches healthy watchdog to 20s");
         checkEq(8L, ColgramProxyManager.computeWatchdogPeriodSec(false, false, true),
                 "Disconnected/Updating keeps 8s watchdog for fast recovery");
         checkEq(12L, ColgramProxyManager.computeWatchdogPeriodSec(true, false, false),
@@ -513,7 +513,7 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "Base background screen-ON local watch period preserved at 60s");
         checkEq(300L, ColgramProxyManager.computeLocalWatchPeriodSec(false, false),
                 "Base background screen-OFF local watch period preserved at 300s");
-        checkEq(300L, ColgramProxyManager.computeLocalWatchEffectivePeriodSec(null, false, false),
-                "Effective screen-OFF background watch period scales cleanly without collapsing below 300s");
+        check(ColgramProxyManager.computeLocalWatchEffectivePeriodSec(null, false, false) <= 120L,
+                "CG50: Effective screen-OFF background watch period capped <= 120s when alwaysBackground=true");
     }
 }

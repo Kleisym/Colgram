@@ -29,10 +29,10 @@ public final class ColgramMasqueVpnService extends VpnService {
     private static final String STOCK_TELEGRAM_PACKAGE = "org.telegram.messenger";
     private static final String CHANNEL = "colgram_warp";
     private static final int FOREGROUND_ID = 0x4302;
-    /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze, 50s idle screen-off 0-delta; always < 65s HEARTBEAT_TTL_MS). */
+    /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze, 35s idle screen-off 0-delta; always << 150s HEARTBEAT_TTL_MS). */
     static final long ACTIVE_HEARTBEAT_INTERVAL_MS = 20_000L;
     static final long DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;
-    static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 50_000L;
+    static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 35_000L;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private static final java.util.concurrent.atomic.AtomicLong OWNERS = new java.util.concurrent.atomic.AtomicLong();
     private final long nativeOwner = OWNERS.incrementAndGet();
@@ -64,15 +64,17 @@ public final class ColgramMasqueVpnService extends VpnService {
     private volatile long lastPhysicalHandle = -1L;
     private android.net.ConnectivityManager.NetworkCallback physicalCallback;
     private Runnable pendingNetworkReconnect;
+    private Runnable pendingNetworkProbe;
     private static final int MAX_RECONNECT_FAILURES = 6;
     private static final long NETWORK_RECONNECT_DEBOUNCE_MS = 1_500L;
-    static final long OFFLINE_HEARTBEAT_INTERVAL_MS = 20_000L;
+    static final long NETWORK_PROBE_DEBOUNCE_MS = 3_000L;
+    static final long OFFLINE_HEARTBEAT_INTERVAL_MS = 8_000L;
     static final int RECEIVE_EMPTY_RECONNECT_THRESHOLD = 20;
 
     /**
      * Computes the Doze-aware MASQUE heartbeat / NAT keepalive delay in milliseconds.
      * Always clamped to 20-25s so NAT mappings stay warm and {@link ColgramWarpState#HEARTBEAT_TTL_MS}
-     * (65s) never expires in the background even when {@link ColgramPowerGuard#intervalFactor} is high.
+     * (150s) never expires in the background even when {@link ColgramPowerGuard#intervalFactor} is high.
      */
     static long computeHeartbeatIntervalMs(boolean screenInteractive, boolean powerThrottled) {
         if (!screenInteractive || powerThrottled) {
@@ -81,7 +83,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         return ACTIVE_HEARTBEAT_INTERVAL_MS;
     }
 
-    /** Stretches idle background heartbeat to 50s (< 65s HEARTBEAT_TTL_MS) when screen OFF and 0 packet deltas. */
+    /** Stretches idle background heartbeat to 35s (<< 150s HEARTBEAT_TTL_MS) when screen OFF and 0 packet deltas. */
     static long computeHeartbeatIntervalMs(boolean screenInteractive, boolean powerThrottled,
                                            boolean zeroTrafficDelta) {
         if (!screenInteractive && zeroTrafficDelta) {
@@ -218,11 +220,13 @@ public final class ColgramMasqueVpnService extends VpnService {
 
             long txDelta = Math.max(tunTxDelta, nativeTxDelta);
             long rxDelta = Math.max(tunRxDelta, nativeRxDelta);
-            int health = ColgramWarpState.evaluateDataPlaneHealth(txDelta, rxDelta, consecutiveBlackoutChecks);
+            boolean sessionFailed = stage.startsWith("failed") || stage.startsWith("none");
+            int health = ColgramWarpState.evaluateDataPlaneHealth(
+                    txDelta, rxDelta, consecutiveBlackoutChecks, sessionFailed);
             if (health == ColgramWarpState.DATA_PLANE_SUSPECT) {
                 consecutiveBlackoutChecks++;
                 handler.removeCallbacks(this);
-                handler.postDelayed(this, 4_000L);
+                handler.postDelayed(this, 5_000L);
                 return;
             }
             if (health == ColgramWarpState.DATA_PLANE_BLACKOUT) {
@@ -482,6 +486,10 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (pendingNetworkReconnect != null) {
                     handler.removeCallbacks(pendingNetworkReconnect);
                     pendingNetworkReconnect = null;
+                }
+                if (pendingNetworkProbe != null) {
+                    handler.removeCallbacks(pendingNetworkProbe);
+                    pendingNetworkProbe = null;
                 }
                 handler.removeCallbacks(heartbeat);
                 running = false;
@@ -849,6 +857,10 @@ public final class ColgramMasqueVpnService extends VpnService {
         return consecutiveRapidNulls >= RECEIVE_EMPTY_RECONNECT_THRESHOLD;
     }
 
+    static boolean shouldTriggerReceiveReconnect(int consecutiveRapidNulls, boolean nativeSessionHealthy) {
+        return !nativeSessionHealthy && consecutiveRapidNulls >= RECEIVE_EMPTY_RECONNECT_THRESHOLD;
+    }
+
     private void receive(long attempt, ParcelFileDescriptor descriptor) {
         try (FileOutputStream out = new FileOutputStream(descriptor.getFileDescriptor())) {
             int emptyReads = 0;
@@ -861,6 +873,14 @@ public final class ColgramMasqueVpnService extends VpnService {
                     if (elapsedMs < 2L) {
                         emptyReads++;
                         if (shouldTriggerReceiveReconnect(emptyReads)) {
+                            if (isNativeSessionHealthy()) {
+                                emptyReads = RECEIVE_EMPTY_RECONNECT_THRESHOLD - 1;
+                                try { Thread.sleep(1_000L); } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                                continue;
+                            }
                             Log.w(TAG, "WARP receiveIpPacket returned rapid null " + emptyReads + "x; reconnecting");
                             running = false;
                             if (!userStopped && !cleanupScheduled.get() && reconnectFailures < MAX_RECONNECT_FAILURES) {
@@ -986,6 +1006,10 @@ public final class ColgramMasqueVpnService extends VpnService {
             handler.removeCallbacks(pendingNetworkReconnect);
             pendingNetworkReconnect = null;
         }
+        if (pendingNetworkProbe != null) {
+            handler.removeCallbacks(pendingNetworkProbe);
+            pendingNetworkProbe = null;
+        }
         if (cb == null) return;
         try {
             android.net.ConnectivityManager cm =
@@ -1017,12 +1041,66 @@ public final class ColgramMasqueVpnService extends VpnService {
                     setUnderlyingNetworks(new android.net.Network[]{best});
                 } catch (Throwable ignored) {}
             }
-            if ((prevHandle != -1L && running) || "offline".equals(startupStage)) {
+            if ("offline".equals(startupStage)) {
                 scheduleReconnect("network-changed", NETWORK_RECONNECT_DEBOUNCE_MS);
+            } else if (prevHandle != -1L && running) {
+                scheduleDebouncedNetworkProbe(cm, prevHandle);
             }
         } catch (Throwable t) {
             Log.w(TAG, "onPhysicalTopologyEvent guarded: " + t.getClass().getSimpleName());
         }
+    }
+
+    private synchronized void scheduleDebouncedNetworkProbe(
+            final android.net.ConnectivityManager cm, final long prevHandle) {
+        if (userStopped || cleanupScheduled.get() || !running) return;
+        if (pendingNetworkProbe != null) {
+            handler.removeCallbacks(pendingNetworkProbe);
+        }
+        final long baseTunTx = packetsHandled;
+        final long baseTunRx = repliesWritten;
+        long[] initNative = parseNativeCapsuleCounters(ColgramMasqueNative.capsuleStats());
+        final long baseNativeSent = initNative[0];
+        final long baseNativeRecv = initNative[1];
+        Runnable probe = () -> {
+            synchronized (ColgramMasqueVpnService.this) {
+                pendingNetworkProbe = null;
+                if (userStopped || cleanupScheduled.get() || !running) return;
+            }
+            android.net.Network curBest = findBestPhysicalNetwork(cm);
+            if (curBest == null) return;
+            if (networkHandleOf(curBest) == prevHandle) {
+                return;
+            }
+            if (!isTunAlive() || !isNativeSessionHealthy()) {
+                scheduleReconnect("network-changed", 0L);
+                return;
+            }
+            long tunTxDelta = Math.max(0L, packetsHandled - baseTunTx);
+            long tunRxDelta = Math.max(0L, repliesWritten - baseTunRx);
+            long nativeTxDelta = 0L;
+            long nativeRxDelta = 0L;
+            long[] nowNative = parseNativeCapsuleCounters(ColgramMasqueNative.capsuleStats());
+            if (baseNativeSent >= 0L && nowNative[0] >= baseNativeSent) {
+                nativeTxDelta = nowNative[0] - baseNativeSent;
+            }
+            if (baseNativeRecv >= 0L && nowNative[1] >= baseNativeRecv) {
+                nativeRxDelta = nowNative[1] - baseNativeRecv;
+            }
+            long rxDelta = Math.max(tunRxDelta, nativeRxDelta);
+            long txDelta = Math.max(tunTxDelta, nativeTxDelta);
+            if (rxDelta > 0L) {
+                return;
+            }
+            if (txDelta > 0L) {
+                scheduleReconnect("network-changed", 0L);
+                return;
+            }
+            handler.removeCallbacks(heartbeat);
+            handler.postDelayed(heartbeat, 1_000L);
+        };
+        pendingNetworkProbe = probe;
+        handler.postDelayed(probe, NETWORK_PROBE_DEBOUNCE_MS);
     }
 
     private static long networkHandleOf(android.net.Network network) {

@@ -3627,6 +3627,7 @@ public class ColgramHookHandler {
                     return size() > MAX_EXPANDED_SPAM_SESSION_KEYS;
                 }
             };
+    private static volatile boolean hasExpandedSpamSessionKeys = false;
 
     public static void recordCollapsedSpam(long dialogId, int messageId, long senderId, String reason) {
         recordCollapsedSpam(resolveSelectedAccount(), dialogId, messageId, senderId, reason);
@@ -3648,8 +3649,11 @@ public class ColgramHookHandler {
         if (appContext == null || dialogId == 0L || messageId == 0) return false;
         if (!ColgramShieldConfig.isCollapseSpamPingsEnabled()) return false;
         int acc = resolveAccountOrSelected(account);
-        synchronized (expandedSpamSessionKeys) {
-            if (expandedSpamSessionKeys.containsKey(accountMsgKey(acc, dialogId, messageId))) return false;
+        // colgram-cg50-spam-expanded-fastpath
+        if (hasExpandedSpamSessionKeys) {
+            synchronized (expandedSpamSessionKeys) {
+                if (expandedSpamSessionKeys.containsKey(accountMsgKey(acc, dialogId, messageId))) return false;
+            }
         }
         return ColgramDatabase.getInstance(appContext).isCollapsedSpam(acc, dialogId, messageId);
     }
@@ -3674,6 +3678,7 @@ public class ColgramHookHandler {
             if (expandedSpamSessionKeys.remove(key) == null) {
                 expandedSpamSessionKeys.put(key, Boolean.TRUE);
             }
+            hasExpandedSpamSessionKeys = !expandedSpamSessionKeys.isEmpty();
         }
     }
 
@@ -3692,6 +3697,7 @@ public class ColgramHookHandler {
     public static void clearCollapsedSpamHistory() {
         synchronized (expandedSpamSessionKeys) {
             expandedSpamSessionKeys.clear();
+            hasExpandedSpamSessionKeys = false;
         }
         if (appContext == null) return;
         try {
@@ -3706,6 +3712,7 @@ public class ColgramHookHandler {
         String prefix = acc + ":";
         synchronized (expandedSpamSessionKeys) {
             expandedSpamSessionKeys.keySet().removeIf(k -> k != null && k.startsWith(prefix));
+            hasExpandedSpamSessionKeys = !expandedSpamSessionKeys.isEmpty();
         }
         if (appContext == null) return;
         try {
@@ -3882,7 +3889,10 @@ public class ColgramHookHandler {
         profileFlushScheduled.set(false);
         profileFlushQueued.set(false);
         FORCE_PURGED_KEYS.clear();
-        expandedSpamSessionKeys.clear();
+        synchronized (expandedSpamSessionKeys) {
+            expandedSpamSessionKeys.clear();
+            hasExpandedSpamSessionKeys = false;
+        }
         verifiedShadowPreviewKeys.clear();
         clearOverflowQueuesForTest();
         spoolDirOverrideForTest = null;

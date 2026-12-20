@@ -323,14 +323,14 @@ public final class ColgramCg30TransportTest {
         int[] active = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
         int[] eco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
         int[] doze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
-        check(active[0] == 24 && active[1] == 6 && active[2] == 3 && active[3] == 25_000,
-                "Cellular ACTIVE keepalive must be 24/6/3/25000, got " + Arrays.toString(active));
-        check(eco[0] == 90 && eco[3] == 40_000, "Cellular ECO keepalive must be 90s / 40000ms");
+        check(active[0] == 24 && active[1] == 6 && active[2] == 3 && active[3] == 45_000,
+                "Cellular ACTIVE keepalive must be 24/6/3/45000, got " + Arrays.toString(active));
+        check(eco[0] == 90 && eco[3] == 45_000, "Cellular ECO keepalive must be 90s / 45000ms");
         check(doze[0] == 120 && doze[3] == 45_000, "Cellular DOZE keepalive must be 120s / 45000ms");
 
-        // 8. Right-sized thread pools (CG47 tightened: worker=24, handshake=24 == HANDSHAKE_SLOTS, dialRace=32, sysWide=128)
+        // 8. Right-sized thread pools (CG50: worker=24, handshake=32 == HANDSHAKE_SLOTS w/ 8 Main-DC reserved, dialRace=32, sysWide=128)
         check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 24, "workerPool cap must be 24");
-        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 24, "handshakePool cap must be 24");
+        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 32, "handshakePool cap must be 32");
         check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 32, "dialRacePool cap must be 32");
         check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 128, "systemWideWorkerPool cap must be 128");
     }

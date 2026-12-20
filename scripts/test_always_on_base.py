@@ -44,7 +44,8 @@ class AlwaysOnBaseTest(unittest.TestCase):
   local=watchdog.split('if (applied != null && applied.isLocalDpi())',1)[1].split('boolean endpointProvenDead',1)[0]
   self.assertIn('requestFreshDcAddresses("local base stalled")',local)
   self.assertNotIn('switchToNextProxy(',local)
-  self.assertIn('hasSystemVpn(ctx)',local)
+  self.assertIn('sysVpn',local)
+  self.assertIn('boolean sysVpn = hasSystemVpn(ctx);',watchdog)
   self.assertNotIn('!ColgramConfig.isBuiltinProxyEnabled()',watchdog.split('if (applied != null && applied.isLocalDpi())',1)[0])
   self.assertNotIn('!ColgramConfig.isBuiltinProxyEnabled()',local.split('localBaseUnconnectedTicks = 0;\n        if',1)[0])
  def test_fixture_flushes_catalog_restore_before_instrumentation_exits(self):

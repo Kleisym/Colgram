@@ -165,7 +165,7 @@ class Cg35WarpBgStabilityContractsTest(unittest.TestCase):
         self.assertIn("if (isRunning && isBound()) return;", start_imm)
 
         pm = _read(CORE / "ColgramProxyManager.java")
-        self.assertIn("FAST_WAKE_PROXY_PROBE_TIMEOUT_MS = 220;", pm)
+        self.assertIn("FAST_WAKE_PROXY_PROBE_TIMEOUT_MS = 1_200;", pm)
         self.assertIn("isLoopbackFrontAlive(", pm)
         self.assertIn("isActiveRemoteProxyReachableFast(", pm)
         self.assertIn("selectFastFailoverTarget(", pm)

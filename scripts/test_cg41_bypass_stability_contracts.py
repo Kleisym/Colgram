@@ -158,8 +158,8 @@ class TestCg41BypassStabilityContracts(unittest.TestCase):
 
     def test_06_dpi_bypass_and_ws_bridge_global_poisoner_fixes(self):
         dpi = (CORE_DIR / "ColgramDpiBypass.java").read_text(encoding="utf-8")
-        # P0-1 & CG46: HANDSHAKE_SLOTS == MAX_HANDSHAKE_POOL_THREADS (24), UEH on acceptThread, 40ms fast peek + parallel dial, offload fallbackNonWssAfterBadHeader
-        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 24;", dpi)
+        # P0-1 & CG50: MAX_HANDSHAKE_POOL_THREADS = 32 (8 reserved for Main-DC/Push), UEH on acceptThread, 40ms fast peek + parallel dial, offload fallbackNonWssAfterBadHeader
+        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 32;", dpi)
         self.assertIn("new java.util.concurrent.Semaphore(MAX_HANDSHAKE_POOL_THREADS)", dpi)
         self.assertIn("acceptThread.setUncaughtExceptionHandler(", dpi)
         self.assertIn("AMBIGUOUS_HOST_PEEK_TIMEOUT_MS = 40;", dpi)
@@ -183,7 +183,7 @@ class TestCg41BypassStabilityContracts(unittest.TestCase):
         # P1-1: reapWedgedUpdatingMainDcSessionsAt requires pendingReplySinceMs > 0 and allows stalled writingUpstream reap
         reap_fn = _extract_method(dpi, "static int reapWedgedUpdatingMainDcSessionsAt(long nowMs, long maxSilentRxMs)")
         self.assertIn("if (s.pendingReplySinceMs <= 0L) continue;", reap_fn)
-        self.assertIn("if (pendingMs < thresholdMs) continue;", reap_fn)
+        self.assertIn("if (pendingMs < effectiveThresholdMs) continue;", reap_fn)
         self.assertNotIn("if (s.writingUpstream) continue;", reap_fn)
 
         # Remaining #15 fixes

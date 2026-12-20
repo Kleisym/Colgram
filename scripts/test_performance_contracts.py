@@ -49,7 +49,7 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         self.assertIn("private static boolean ownsListener(ServerSocket listener, long generation)", dpi)
         for const_pattern in (
             r"MAX_WORKER_POOL_THREADS\s*=\s*24\b",
-            r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*24\b",
+            r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*32\b",
             r"MAX_DIAL_RACE_THREADS\s*=\s*32\b",
             r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*128\b",
             r"MAX_L3_PROBE_THREADS\s*=\s*8\b",
@@ -85,7 +85,12 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         self.assertIn("paceMs = Math.max(REJECT_RETRY_DELAY_MS, eco ? 600L : 250L);", dpi)
 
         # Probe socket handoff directly into dialWithConnectedSocket instead of discarding TCP socket
-        l3_race = extract_method(dpi, "private static L3RaceResult raceLayer2WithFastDirectProbe(")
+        l3_race = extract_method(dpi, "private static L3RaceResult raceLayer2WithFastDirectProbe(final String destHost, final int destPort,\n"
+                                      "                                                              final boolean wsCapableDest,\n"
+                                      "                                                              final boolean isMedia,\n"
+                                      "                                                              final ColgramDohResolver.SocketProtector protector,\n"
+                                      "                                                              final boolean directOnly,\n"
+                                      "                                                              final long wallDeadlineMs)")
         self.assertIn("ColgramTelegramWsBridge.dialWithConnectedSocket(probe, destHost, isMedia)", l3_race)
         self.assertIn("tuneSocketBuffers(probe);", l3_race)
 

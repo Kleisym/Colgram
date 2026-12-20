@@ -1469,7 +1469,8 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
     changed = False
     mc_cur_norm = _read_norm(path)[0]
 
-    # 6. CG41+CG47: Eliminate 5-minute getDifference blackout and use exponential stall backoff (3s->6s->15s->30s->60s)
+    # 6. CG41+CG47+CG50: Eliminate 5-minute getDifference blackout, use exponential stall backoff (3s->6s->15s->30s->60s),
+    #    and require 3 consecutive stalls before pausing bot getDifference for 5m (401 still trips immediately).
     if "if (colgramIsBot || colgramStalls >= 3)" in mc_cur_norm or "// colgram-cg41-no-5m-diff-stall-blackout" in mc_cur_norm:
         changed |= _patch_eol_variants(
             path,
@@ -1494,8 +1495,6 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "                    long colgramStallBackoffMs = colgramStalls <= 2 ? 600L : Math.min(15_000L, 3_000L * (colgramStalls - 1));\n"
                 "                    Utilities.stageQueue.postRunnable(this::getDifference, colgramStallBackoffMs);\n"
                 "                }",
-            ],
-            (
                 "                // colgram-cg41-no-5m-diff-stall-blackout\n"
                 "                // colgram-cg47-getdiff-exp-backoff\n"
                 "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
@@ -1507,11 +1506,26 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "                } else {\n"
                 "                    long colgramStallBackoffMs = colgramStalls <= 1 ? 3_000L : (colgramStalls == 2 ? 6_000L : (colgramStalls == 3 ? 15_000L : (colgramStalls == 4 ? 30_000L : 60_000L)));\n"
                 "                    Utilities.stageQueue.postRunnable(this::getDifference, colgramStallBackoffMs);\n"
+                "                }",
+            ],
+            (
+                "                // colgram-cg41-no-5m-diff-stall-blackout\n"
+                "                // colgram-cg47-getdiff-exp-backoff\n"
+                "                // colgram-cg50-bot-diff-3-stalls\n"
+                "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
+                "                boolean colgramIsBot = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;\n"
+                "                if (colgramIsBot && colgramStalls >= 3) {\n"
+                "                    colgramDiffAuthRevokedAtMs = colgramWatchNow;\n"
+                "                    FileLog.w(\"colgram: pausing bot getDifference retries for 5m after \" + colgramStalls\n"
+                "                            + \" stalls (slot=\" + currentAccount + \")\");\n"
+                "                } else {\n"
+                "                    long colgramStallBackoffMs = colgramStalls <= 1 ? 3_000L : (colgramStalls == 2 ? 6_000L : (colgramStalls == 3 ? 15_000L : (colgramStalls == 4 ? 30_000L : 60_000L)));\n"
+                "                    Utilities.stageQueue.postRunnable(this::getDifference, colgramStallBackoffMs);\n"
                 "                }"
             ),
-            "MessagesController exponential getDifference stall backoff 3s->6s->15s->30s->60s (CG41+CG47)",
+            "MessagesController exponential getDifference stall backoff 3s->6s->15s->30s->60s & require 3 stalls before 5m bot blackout (CG41+CG47+CG50)",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg47-getdiff-exp-backoff",
+            marker="// colgram-cg50-bot-diff-3-stalls",
         )
 
     # 7. CG41: Serialize resetDialogs RPC callbacks onto Utilities.stageQueue so watchdog never races resetDialogsPinned/resetDialogsAll
@@ -5985,16 +5999,25 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "            boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
             "            boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
             "                    || (colgramPauseCtx != null && !android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount)));\n"
-            "            // colgram-cg47-pause-generic-in-bg\n"
-            "            boolean colgramKeepGenericAlive = colgramBroadcastActive\n"
-            "                    || (colgramHasBots\n"
-            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
-            "                                colgramPauseCtx, true, false));\n"
+            "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
+            "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
+            "            boolean colgramAlwaysBgKeep = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+            "                    && (colgramPauseCtx == null\n"
+            "                        || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx));\n"
+            "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+            "                    || colgramAlwaysBgKeep\n"
+            "                    || (!byScreenState && ApplicationLoader.isScreenOn\n"
+            "                        && (colgramPauseCtx == null\n"
+            "                            || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx)));\n"
             "            if (!colgramKeepGenericAlive) {\n"
             "                if (lastPauseTime == 0) {\n"
             "                    lastPauseTime = System.currentTimeMillis();\n"
             "                }\n"
             "                native_pauseNetwork(currentAccount);\n"
+            "            } else if (lastPauseTime != 0) {\n"
+            "                lastPauseTime = 0;\n"
+            "                native_resumeNetwork(currentAccount, false);\n"
             "            }\n"
             "        } else {\n"
             "            if (appPaused) {\n"
@@ -6657,7 +6680,8 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
         ],
         (
             "    private static final java.util.concurrent.atomic.AtomicBoolean colgramMainDcHealthHooked = new java.util.concurrent.atomic.AtomicBoolean(false);\n"
-            "    private static final java.util.concurrent.atomic.AtomicLongArray colgramLastInternalPushMs = new java.util.concurrent.atomic.AtomicLongArray(org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT);\n\n"
+            "    private static final java.util.concurrent.atomic.AtomicLongArray colgramLastInternalPushMs = new java.util.concurrent.atomic.AtomicLongArray(org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT);\n"
+            "    private static final java.util.concurrent.atomic.AtomicLongArray colgramLastIdlePingMs = new java.util.concurrent.atomic.AtomicLongArray(org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT);\n\n"
             "    private static void colgramEnsureMainDcHealthCallback() {\n"
             "        // colgram-cg46-main-dc-health-callback\n"
             "        // colgram-cg46-scoped-push-health-v2\n"
@@ -6670,15 +6694,10 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "                    return;\n"
             "                }\n"
             "                boolean colgramFoundStalled = false;\n"
-            "                int colgramFallbackAcc = -1;\n"
-            "                int colgramSelectedAcc = org.telegram.messenger.UserConfig.selectedAccount;\n"
             "                for (int acc = 0; acc < org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT; acc++) {\n"
             "                    final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(acc);\n"
             "                    if (uc == null || !uc.isClientActivated()) {\n"
             "                        continue;\n"
-            "                    }\n"
-            "                    if (colgramFallbackAcc < 0 || acc == colgramSelectedAcc) {\n"
-            "                        colgramFallbackAcc = acc;\n"
             "                    }\n"
             "                    final ConnectionsManager cm = getInstance(acc);\n"
             "                    if (cm.getConnectionState() != ConnectionStateConnected) {\n"
@@ -6686,10 +6705,17 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "                        colgramProbeSingleAccountHealth(acc, uc, cm, false);\n"
             "                    }\n"
             "                }\n"
-            "                if (!colgramFoundStalled && colgramFallbackAcc >= 0) {\n"
-            "                    final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(colgramFallbackAcc);\n"
-            "                    if (uc != null && uc.isClientActivated()) {\n"
-            "                        colgramProbeSingleAccountHealth(colgramFallbackAcc, uc, getInstance(colgramFallbackAcc), true);\n"
+            "                if (!colgramFoundStalled) {\n"
+            "                    // colgram-cg50-multi-idle-keepalive\n"
+            "                    for (int acc = 0; acc < org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT; acc++) {\n"
+            "                        final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(acc);\n"
+            "                        if (uc == null || !uc.isClientActivated()) {\n"
+            "                            continue;\n"
+            "                        }\n"
+            "                        final ConnectionsManager cm = getInstance(acc);\n"
+            "                        if (cm.getConnectionState() == ConnectionStateConnected) {\n"
+            "                            colgramProbeSingleAccountHealth(acc, uc, cm, true);\n"
+            "                        }\n"
             "                    }\n"
             "                }\n"
             "            });\n"
@@ -6699,7 +6725,21 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "    }\n\n"
             "    private static void colgramProbeSingleAccountHealth(final int targetAcc, final org.telegram.messenger.UserConfig uc, final ConnectionsManager cm, final boolean idleKeepalive) {\n"
             "        // colgram-cg47-idle-keepalive-no-getdiff\n"
+            "        // colgram-cg50-idle-keepalive-ping\n"
             "        if (idleKeepalive && cm.getConnectionState() == ConnectionStateConnected) {\n"
+            "            if (targetAcc >= 0 && targetAcc < colgramLastIdlePingMs.length()) {\n"
+            "                long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+            "                long colgramPrevMs = colgramLastIdlePingMs.get(targetAcc);\n"
+            "                if (colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 30_000L) {\n"
+            "                    if (colgramLastIdlePingMs.compareAndSet(targetAcc, colgramPrevMs, colgramNowMs)) {\n"
+            "                        // Triggers native TL_ping_delay_disconnect on ConnectionTypeGeneric\n"
+            "                        // (colgram-cg43-wake-ping-main-dc) without getDifference() spam or\n"
+            "                        // leaking a Java TL_ping in runningRequests (TL_pong is consumed natively).\n"
+            "                        cm.lastPauseTime = 0;\n"
+            "                        native_resumeNetwork(targetAcc, false);\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
             "            return;\n"
             "        }\n"
             "        cm.resumeNetworkMaybe();\n"
@@ -6861,6 +6901,113 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_eol_variants(
         path,
         [
+            "    private static final java.util.concurrent.atomic.AtomicLongArray colgramLastInternalPushMs = new java.util.concurrent.atomic.AtomicLongArray(org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT);",
+        ],
+        (
+            "    private static final java.util.concurrent.atomic.AtomicLongArray colgramLastInternalPushMs = new java.util.concurrent.atomic.AtomicLongArray(org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT);\n"
+            "    private static final java.util.concurrent.atomic.AtomicLongArray colgramLastIdlePingMs = new java.util.concurrent.atomic.AtomicLongArray(org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT);"
+        ),
+        "ConnectionsManager add per-account idle keepalive ping rate-limit array (CG50)",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramLastIdlePingMs",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                boolean colgramFoundStalled = false;\n"
+                "                int colgramFallbackAcc = -1;\n"
+                "                int colgramSelectedAcc = org.telegram.messenger.UserConfig.selectedAccount;\n"
+                "                for (int acc = 0; acc < org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT; acc++) {\n"
+                "                    final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(acc);\n"
+                "                    if (uc == null || !uc.isClientActivated()) {\n"
+                "                        continue;\n"
+                "                    }\n"
+                "                    if (colgramFallbackAcc < 0 || acc == colgramSelectedAcc) {\n"
+                "                        colgramFallbackAcc = acc;\n"
+                "                    }\n"
+                "                    final ConnectionsManager cm = getInstance(acc);\n"
+                "                    if (cm.getConnectionState() != ConnectionStateConnected) {\n"
+                "                        colgramFoundStalled = true;\n"
+                "                        colgramProbeSingleAccountHealth(acc, uc, cm, false);\n"
+                "                    }\n"
+                "                }\n"
+                "                if (!colgramFoundStalled && colgramFallbackAcc >= 0) {\n"
+                "                    final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(colgramFallbackAcc);\n"
+                "                    if (uc != null && uc.isClientActivated()) {\n"
+                "                        colgramProbeSingleAccountHealth(colgramFallbackAcc, uc, getInstance(colgramFallbackAcc), true);\n"
+                "                    }\n"
+                "                }"
+            ),
+        ],
+        (
+            "                boolean colgramFoundStalled = false;\n"
+            "                for (int acc = 0; acc < org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT; acc++) {\n"
+            "                    final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(acc);\n"
+            "                    if (uc == null || !uc.isClientActivated()) {\n"
+            "                        continue;\n"
+            "                    }\n"
+            "                    final ConnectionsManager cm = getInstance(acc);\n"
+            "                    if (cm.getConnectionState() != ConnectionStateConnected) {\n"
+            "                        colgramFoundStalled = true;\n"
+            "                        colgramProbeSingleAccountHealth(acc, uc, cm, false);\n"
+            "                    }\n"
+            "                }\n"
+            "                if (!colgramFoundStalled) {\n"
+            "                    // colgram-cg50-multi-idle-keepalive\n"
+            "                    for (int acc = 0; acc < org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT; acc++) {\n"
+            "                        final org.telegram.messenger.UserConfig uc = org.telegram.messenger.UserConfig.getInstance(acc);\n"
+            "                        if (uc == null || !uc.isClientActivated()) {\n"
+            "                            continue;\n"
+            "                        }\n"
+            "                        final ConnectionsManager cm = getInstance(acc);\n"
+            "                        if (cm.getConnectionState() == ConnectionStateConnected) {\n"
+            "                            colgramProbeSingleAccountHealth(acc, uc, cm, true);\n"
+            "                        }\n"
+            "                    }\n"
+            "                }"
+        ),
+        "ConnectionsManager send idle keepalive ping across all connected activated accounts (CG50)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg50-multi-idle-keepalive",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "        // colgram-cg47-idle-keepalive-no-getdiff\n"
+                "        if (idleKeepalive && cm.getConnectionState() == ConnectionStateConnected) {\n"
+                "            return;\n"
+                "        }"
+            ),
+        ],
+        (
+            "        // colgram-cg47-idle-keepalive-no-getdiff\n"
+            "        // colgram-cg50-idle-keepalive-ping\n"
+            "        if (idleKeepalive && cm.getConnectionState() == ConnectionStateConnected) {\n"
+            "            if (targetAcc >= 0 && targetAcc < colgramLastIdlePingMs.length()) {\n"
+            "                long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+            "                long colgramPrevMs = colgramLastIdlePingMs.get(targetAcc);\n"
+            "                if (colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 30_000L) {\n"
+            "                    if (colgramLastIdlePingMs.compareAndSet(targetAcc, colgramPrevMs, colgramNowMs)) {\n"
+            "                        // Triggers native TL_ping_delay_disconnect on ConnectionTypeGeneric\n"
+            "                        // (colgram-cg43-wake-ping-main-dc) without getDifference() spam or\n"
+            "                        // leaking a Java TL_ping in runningRequests (TL_pong is consumed natively).\n"
+            "                        cm.lastPauseTime = 0;\n"
+            "                        native_resumeNetwork(targetAcc, false);\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "            return;\n"
+            "        }"
+        ),
+        "ConnectionsManager send rate-limited (>=30s) native MTProto keepalive ping when idleKeepalive && connected (CG50)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg50-idle-keepalive-ping",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
             "        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, effectivePush, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), perfClass);",
         ],
         (
@@ -6892,15 +7039,64 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             ),
         ],
         (
-            "            // colgram-cg47-pause-generic-in-bg\n"
-            "            boolean colgramKeepGenericAlive = colgramBroadcastActive\n"
-            "                    || (colgramHasBots\n"
-            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
-            "                                colgramPauseCtx, true, false));"
+            "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
+            "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
+            "            boolean colgramAlwaysBgKeep = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+            "                    && (colgramPauseCtx == null\n"
+            "                        || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx));\n"
+            "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+            "                    || colgramAlwaysBgKeep\n"
+            "                    || (!byScreenState && ApplicationLoader.isScreenOn\n"
+            "                        && (colgramPauseCtx == null\n"
+            "                            || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx)));"
         ),
-        "ConnectionsManager setAppPaused pause generic tgnet when backgrounded without active broadcast/bots (CG47)",
+        "ConnectionsManager setAppPaused honor always-background and screen-on transient pauses (CG50)",
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg47-pause-generic-in-bg",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            // colgram-cg47-pause-generic-in-bg\n"
+                "            boolean colgramKeepGenericAlive = colgramBroadcastActive\n"
+                "                    || (colgramHasBots\n"
+                "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+                "                                colgramPauseCtx, true, false));\n"
+                "            if (!colgramKeepGenericAlive) {\n"
+                "                if (lastPauseTime == 0) {\n"
+                "                    lastPauseTime = System.currentTimeMillis();\n"
+                "                }\n"
+                "                native_pauseNetwork(currentAccount);\n"
+                "            }"
+            ),
+        ],
+        (
+            "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
+            "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
+            "            boolean colgramAlwaysBgKeep = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+            "                    && (colgramPauseCtx == null\n"
+            "                        || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx));\n"
+            "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+            "                    || colgramAlwaysBgKeep\n"
+            "                    || (!byScreenState && ApplicationLoader.isScreenOn\n"
+            "                        && (colgramPauseCtx == null\n"
+            "                            || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx)));\n"
+            "            if (!colgramKeepGenericAlive) {\n"
+            "                if (lastPauseTime == 0) {\n"
+            "                    lastPauseTime = System.currentTimeMillis();\n"
+            "                }\n"
+            "                native_pauseNetwork(currentAccount);\n"
+            "            } else if (lastPauseTime != 0) {\n"
+            "                lastPauseTime = 0;\n"
+            "                native_resumeNetwork(currentAccount, false);\n"
+            "            }"
+        ),
+        "ConnectionsManager upgrade CG47 pause-generic-in-bg to CG50 always-background + screen-on transient keepalive",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg50-alwaysbg-keep-generic-alive",
     )
     changed |= _patch_eol_variants(
         path,
@@ -6908,16 +7104,36 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "    public void resumeNetworkMaybe() {\n"
             "        native_resumeNetwork(currentAccount, true);\n"
             "    }",
-        ],
-        (
             "    public void resumeNetworkMaybe() {\n"
             "        colgramEnsureMainDcHealthCallback();\n"
             "        native_resumeNetwork(currentAccount, true);\n"
+            "    }",
+        ],
+        (
+            "    private volatile long colgramLastFullResumeMs = 0L;\n\n"
+            "    public void resumeNetworkMaybe() {\n"
+            "        colgramEnsureMainDcHealthCallback();\n"
+            "        // colgram-cg50-resume-full-when-alwaysbg\n"
+            "        android.content.Context colgramCtx = ApplicationLoader.applicationContext;\n"
+            "        boolean colgramAlwaysBg = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+            "                && (colgramCtx == null\n"
+            "                    || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramCtx));\n"
+            "        boolean colgramFullResume = false;\n"
+            "        if (colgramAlwaysBg) {\n"
+            "            long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+            "            long colgramPrevMs = colgramLastFullResumeMs;\n"
+            "            if (lastPauseTime != 0 || colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 10_000L) {\n"
+            "                colgramLastFullResumeMs = colgramNowMs;\n"
+            "                lastPauseTime = 0;\n"
+            "                colgramFullResume = true;\n"
+            "            }\n"
+            "        }\n"
+            "        native_resumeNetwork(currentAccount, !colgramFullResume);\n"
             "    }"
         ),
-        "ConnectionsManager ensure Main-DC health callback on resumeNetworkMaybe() (CG46)",
+        "ConnectionsManager ensure Main-DC health callback & full resumeNetwork(false) under always-bg (CG46+CG50)",
         eol_patch_fn=eol_patch_fn,
-        marker="        colgramEnsureMainDcHealthCallback();\n        native_resumeNetwork(currentAccount, true);",
+        marker="// colgram-cg50-resume-full-when-alwaysbg",
     )
     return changed
 

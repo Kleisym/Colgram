@@ -237,9 +237,9 @@ public final class ColgramCg41GlobalPoisonTest {
     }
 
     private static void testPoisoner1HandshakeAndPools() {
-        // P0-1: HANDSHAKE_SLOTS == MAX_HANDSHAKE_POOL_THREADS (24/24)
-        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 24,
-                "MAX_HANDSHAKE_POOL_THREADS must be 24, got " + ColgramDpiBypass.maxHandshakePoolThreadsForTest());
+        // CG50 P0-3: HANDSHAKE_SLOTS == MAX_HANDSHAKE_POOL_THREADS (32/32 w/ 8 reserved for Main-DC)
+        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 32,
+                "MAX_HANDSHAKE_POOL_THREADS must be 32, got " + ColgramDpiBypass.maxHandshakePoolThreadsForTest());
         check(ColgramDpiBypass.handshakeSlotsCapForTest() == ColgramDpiBypass.maxHandshakePoolThreadsForTest(),
                 "HANDSHAKE_SLOTS must equal MAX_HANDSHAKE_POOL_THREADS so accepted sockets aren't RST-stormed");
 
@@ -272,6 +272,8 @@ public final class ColgramCg41GlobalPoisonTest {
 
         AtomicInteger recycles = new AtomicInteger(0);
         ColgramWarpMasqueTunnel.setLocalBridgePortForTest(44111);
+        ColgramWarpMasqueTunnel.setLocalBridgeHealthyForTest(Boolean.FALSE);
+        ColgramWarpMasqueTunnel.resetUnhealthyRecycleCooldownForTest();
         ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(r -> recycles.incrementAndGet());
         try {
             ColgramDpiBypass.resetCarriageCounters();
@@ -293,7 +295,7 @@ public final class ColgramCg41GlobalPoisonTest {
             }
             check(recycles.get() == 0, "Recent Main-DC RX must block carrier recycle");
 
-            // Once Main-DC RX is stale (> 6s ago), 2 Main-DC failures within 10s DO recycle carrier! (CG43: threshold 3 -> 2)
+            // Once Main-DC RX is stale (> 6s ago) and bridge is unhealthy, 2 Main-DC failures within 10s DO recycle carrier! (CG43/CG50)
             long staleNow = now + 10_000L;
             check(!ColgramDpiBypass.recordLoopbackBridgeDialFailureAt(staleNow, true), "1st fail");
             check(ColgramDpiBypass.recordLoopbackBridgeDialFailureAt(staleNow + 500L, true),
@@ -301,7 +303,9 @@ public final class ColgramCg41GlobalPoisonTest {
             check(recycles.get() == 1, "Expected exactly 1 carrier recycle, got " + recycles.get());
         } finally {
             ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(null);
+            ColgramWarpMasqueTunnel.setLocalBridgeHealthyForTest(null);
             ColgramWarpMasqueTunnel.setLocalBridgePortForTest(0);
+            ColgramWarpMasqueTunnel.resetUnhealthyRecycleCooldownForTest();
             ColgramDpiBypass.resetLoopbackBridgeFailStreak();
             ColgramDpiBypass.resetCarriageCounters();
         }
@@ -380,9 +384,9 @@ public final class ColgramCg41GlobalPoisonTest {
             sFreshTx.onClientTx(now - 2_000L); // Sent RPC only 2s ago (< 6s threshold)!
 
             ColgramDpiBypass.ActiveSession sWedged =
-                    ColgramDpiBypass.registerActiveSessionAt(wedgedPair[1], upWedged, true, true, now - 20_000L);
-            sWedged.onUpstreamRx(now - 12_000L);
-            sWedged.onClientTx(now - 7_000L); // Unreplied TX for 7s (>= 6s threshold)!
+                    ColgramDpiBypass.registerActiveSessionAt(wedgedPair[1], upWedged, true, true, now - 30_000L);
+            sWedged.onUpstreamRx(now - 26_000L);
+            sWedged.onClientTx(now - 25_500L); // CG50: Unreplied TX >= 25s non-stalled ceiling!
 
             ColgramDpiBypass.ActiveSession sWedgedWrite =
                     ColgramDpiBypass.registerActiveSessionAt(wedgedWritePair[1], upWedgedWrite, true, true, now - 20_000L);

@@ -63,7 +63,7 @@ public final class ColgramCg47DrainFixTest {
 
     private static void test1MasqueBackoffNoPrematureResetAndPause() throws Exception {
         long[] expectedSteps = {
-                1_000L, 2_000L, 5_000L, 12_000L, 30_000L, 60_000L, 120_000L, 300_000L
+                1_000L, 2_000L, 5_000L, 12_000L, 20_000L, 30_000L, 45_000L, 60_000L
         };
         for (int i = 0; i < expectedSteps.length; i++) {
             int streak = i + 1;
@@ -74,13 +74,13 @@ public final class ColgramCg47DrainFixTest {
         checkEq(1_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeCarrierReconnectBackoffMs(0),
                 "MASQUE backoff at streak=0 must NEVER be 0ms");
-        checkEq(300_000L,
+        checkEq(60_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeCarrierReconnectBackoffMs(99),
-                "MASQUE backoff caps at 300s");
+                "CG50: MASQUE backoff caps at 60s");
         long jitterLow = ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeCarrierReconnectDelayWithJitterMs(5, 0.0);
         long jitterHigh = ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeCarrierReconnectDelayWithJitterMs(5, 1.0);
-        check(jitterLow == 30_000L && jitterHigh > jitterLow && jitterHigh <= 37_500L,
-                "MASQUE jitter stays within [base, base + min(15s, 25%)]");
+        check(jitterLow == 20_000L && jitterHigh > jitterLow && jitterHigh <= 25_000L,
+                "CG50: MASQUE jitter stays within [base, base + min(15s, 25%)]");
 
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.shouldPauseAutoCarrierReconnect(
                 0, true, true, false, true, true),
@@ -193,11 +193,11 @@ public final class ColgramCg47DrainFixTest {
             streakField.setInt(null, prev);
         }
 
-        checkEq(60_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 0), "empty backoff 0 -> 60s");
-        checkEq(180_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 1), "empty backoff 1 -> 180s");
-        checkEq(600_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 2), "empty backoff 2 -> 600s");
-        checkEq(1_800_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 3), "empty backoff 3 -> 1800s");
-        checkEq(1_800_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 9), "empty backoff caps at 1800s");
+        checkEq(30_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 0), "CG50: empty backoff 0 -> 30s");
+        checkEq(60_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 1), "CG50: empty backoff 1 -> 60s");
+        checkEq(180_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 2), "CG50: empty backoff 2 -> 180s");
+        checkEq(300_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 3), "CG50: empty backoff 3 -> 300s");
+        checkEq(300_000L, ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 9), "CG50: empty backoff caps at 300s");
 
         // 8-arg shouldAllowL3RelayRefresh blocks offline, Doze, and screen-off without active bots/broadcasts.
         check(!ColgramProxyManager.shouldAllowL3RelayRefresh(true, true, true, false, true, false, true, true),
@@ -255,8 +255,8 @@ public final class ColgramCg47DrainFixTest {
     }
 
     private static void test5MasqueVpnOfflineHeartbeatAndReceiveEscalation() {
-        checkEq(20_000L, ColgramMasqueVpnService.OFFLINE_HEARTBEAT_INTERVAL_MS,
-                "Offline heartbeat stretched to 20s");
+        checkEq(8_000L, ColgramMasqueVpnService.OFFLINE_HEARTBEAT_INTERVAL_MS,
+                "CG50: Offline heartbeat lowered to 8s for faster recovery");
         checkEq(50L, ColgramMasqueVpnService.computeReceiveEmptyBackoffMs(12),
                 "Sustained null backoff <=12 stays 50ms");
         checkEq(250L, ColgramMasqueVpnService.computeReceiveEmptyBackoffMs(16),

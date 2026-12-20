@@ -14649,7 +14649,11 @@ _SUPERSEDED_PERF_MARKERS = {
     "ImageLoader.java perf #16": "int colgramHttpTaskCap =",
     "ImageLoader.java perf #17": "int colgramArtworkTaskCap =",
     "ImageLoader.java perf #18": "int colgramHttpFileTaskCap =",
-    "DialogsActivity.java perf #1": "org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())",
+    "DialogsActivity.java perf #1": (
+        "org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())",
+        "// colgram-cg50-blur-state-hash",
+    ),
+    "DialogsActivity.java perf #1b": "// colgram-cg50-blur-state-hash",
     "ApplicationLoader.java perf #1 (defer BootJobService and Updater)": (
         "ColgramOptimizer.scheduleAfterStartup(",
         "// colgram-cg44-ota-cellular-thermal-defer",
@@ -22890,6 +22894,184 @@ def ensure_buildvars_proguard_keep(repo_path):
         print(" [+] Added BuildVars.BUILD_VERSION_STRING R8 keep rule to TMessagesProj/proguard-rules.pro")
 
 
+def inject_cg50_fg_perf_patches(repo_path):
+    """CG50: cut idle GPU blur, per-frame Binder IPC, and duplicate scroll-time deleted lookups."""
+    def _rewrite_cg50(rel_path, transform, label):
+        full = os.path.join(repo_path, *rel_path.split("/"))
+        if not os.path.isfile(full):
+            return
+        with open(full, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            orig = f.read()
+        eol = "\r\n" if "\r\n" in orig else "\n"
+        norm = orig.replace("\r\n", "\n")
+        updated = transform(norm)
+        if updated != norm:
+            write_text_if_changed(full, updated.replace("\n", eol))
+            print(f" [+] {label}")
+
+    # 1. DialogsActivity.java: hash blur state so idle frames skip blur3_InvalidateBlur(),
+    #    mark dirty on RecyclerView scroll, and use 5s cached motion frame interval.
+    def _patch_dialogs_cg50(c):
+        if "// colgram-cg50-blur-state-hash" not in c:
+            old_dispatch = (
+                "        private boolean colgramBlurredLastFrame;\n"
+                "        private long colgramLastBlurInvalidateMs;\n\n"
+                "        @Override\n"
+                "        protected void dispatchDraw(Canvas canvas) {\n"
+                "            Theme.colgramSyncDrawableTintsIfNeeded();\n"
+                "            if (Build.VERSION.SDK_INT >= 31 && scrollableViewNoiseSuppressor != null) {\n"
+                "                boolean blurActive = SharedConfig.chatBlurEnabled()\n"
+                "                        && BlurredBackgroundProviderImpl.checkBlurEnabled(currentAccount, resourceProvider);\n"
+                "                boolean stateChanged = blurActive != colgramBlurredLastFrame;\n"
+                "                if (stateChanged || blurActive) {\n"
+                "                    colgramBlurredLastFrame = blurActive;\n"
+                "                    long nowMs = android.os.SystemClock.uptimeMillis();\n"
+                "                    // colgram-cg44-blur-adaptive-interval\n"
+                "                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())) {\n"
+                "                        colgramLastBlurInvalidateMs = nowMs;\n"
+                "                        blur3_InvalidateBlur();\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+            )
+            new_dispatch = (
+                "        private boolean colgramBlurredLastFrame;\n"
+                "        private long colgramLastBlurInvalidateMs;\n"
+                "        private long colgramLastBlurStateHash;\n"
+                "        private boolean colgramBlurDirty = true;\n\n"
+                "        @Override\n"
+                "        protected void dispatchDraw(Canvas canvas) {\n"
+                "            Theme.colgramSyncDrawableTintsIfNeeded();\n"
+                "            if (Build.VERSION.SDK_INT >= 31 && scrollableViewNoiseSuppressor != null) {\n"
+                "                boolean blurActive = SharedConfig.chatBlurEnabled()\n"
+                "                        && BlurredBackgroundProviderImpl.checkBlurEnabled(currentAccount, resourceProvider);\n"
+                "                boolean blurToggleChanged = blurActive != colgramBlurredLastFrame;\n"
+                "                if (blurToggleChanged && !blurActive) {\n"
+                "                    colgramBlurredLastFrame = false;\n"
+                "                    colgramLastBlurStateHash = 0L;\n"
+                "                    colgramBlurDirty = false;\n"
+                "                    colgramLastBlurInvalidateMs = android.os.SystemClock.uptimeMillis();\n"
+                "                    blur3_InvalidateBlur();\n"
+                "                } else if (blurActive) {\n"
+                "                    // colgram-cg50-blur-state-hash\n"
+                "                    long stateHash = 17L;\n"
+                "                    stateHash = 31L * stateHash + getMeasuredWidth();\n"
+                "                    stateHash = 31L * stateHash + getMeasuredHeight();\n"
+                "                    stateHash = 31L * stateHash + Float.floatToIntBits(scrollYOffset);\n"
+                "                    stateHash = 31L * stateHash + Float.floatToIntBits(animatorSearchVisible.getFloatValue());\n"
+                "                    stateHash = 31L * stateHash + (hasStories ? 1L : 0L);\n"
+                "                    stateHash = 31L * stateHash + (filterTabsView != null && filterTabsView.getVisibility() == View.VISIBLE ? filterTabsView.getMeasuredHeight() : 0);\n"
+                "                    stateHash = 31L * stateHash + (topPanelLayout != null && topPanelLayout.getVisibility() == View.VISIBLE ? topPanelLayout.getSumHeightOfAllVisibleChild() : 0);\n"
+                "                    stateHash = 31L * stateHash + (hasMainTabs ? 1L : 0L);\n"
+                "                    stateHash = 31L * stateHash + (blurActive ? 1L : 0L);\n"
+                "                    boolean stateChanged = blurToggleChanged || colgramBlurDirty || stateHash != colgramLastBlurStateHash;\n"
+                "                    if (stateChanged) {\n"
+                "                        long nowMs = android.os.SystemClock.uptimeMillis();\n"
+                "                        // colgram-cg44-blur-adaptive-interval\n"
+                "                        if (blurToggleChanged || nowMs - colgramLastBlurInvalidateMs >= org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(getParentActivity())) {\n"
+                "                            colgramBlurredLastFrame = true;\n"
+                "                            colgramLastBlurStateHash = stateHash;\n"
+                "                            colgramBlurDirty = false;\n"
+                "                            colgramLastBlurInvalidateMs = nowMs;\n"
+                "                            blur3_InvalidateBlur();\n"
+                "                        }\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+            )
+            if old_dispatch in c:
+                c = c.replace(old_dispatch, new_dispatch, 1)
+                old_inv = (
+                    "            super.invalidateBlur();\n"
+                    "            colgramLastBlurInvalidateMs = 0L;\n"
+                    "            blur3_InvalidateBlur();\n"
+                )
+                new_inv = (
+                    "            super.invalidateBlur();\n"
+                    "            colgramLastBlurInvalidateMs = 0L;\n"
+                    "            colgramLastBlurStateHash = 0L;\n"
+                    "            colgramBlurDirty = true;\n"
+                    "            blur3_InvalidateBlur();\n"
+                )
+                if old_inv in c:
+                    c = c.replace(old_inv, new_inv, 1)
+                old_scroll = (
+                    "                    if (dy != 0) {\n"
+                    "                        if (scrollableViewNoiseSuppressor != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {\n"
+                    "                            scrollableViewNoiseSuppressor.onScrolled(dx, dy);\n"
+                    "                        }\n"
+                    "                    }\n"
+                )
+                new_scroll = (
+                    "                    if (dy != 0) {\n"
+                    "                        if (contentView != null) {\n"
+                    "                            contentView.colgramBlurDirty = true;\n"
+                    "                        }\n"
+                    "                        if (scrollableViewNoiseSuppressor != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {\n"
+                    "                            scrollableViewNoiseSuppressor.onScrolled(dx, dy);\n"
+                    "                        }\n"
+                    "                    }\n"
+                )
+                if old_scroll in c:
+                    c = c.replace(old_scroll, new_scroll, 1)
+        return c
+
+    _rewrite_cg50(
+        "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java",
+        _patch_dialogs_cg50,
+        "DialogsActivity.java blur state hash + cached motion interval (CG50)",
+    )
+
+    # 2. LiteMode.java: use 5s volatile-cached snapshotMotionState() instead of uncached Binder IPC.
+    def _patch_litemode_cg50(c):
+        if "// colgram-cg44-litemode-adaptive" in c and "// colgram-cg50-litemode-snapshot" not in c:
+            old_lite = "            if (colgramLiteCtx != null && org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(colgramLiteCtx)) {\n"
+            new_lite = (
+                "            // colgram-cg50-litemode-snapshot\n"
+                "            if (colgramLiteCtx != null && !org.colgram.core.ColgramOptimizer.snapshotMotionState(colgramLiteCtx)) {\n"
+            )
+            if old_lite in c:
+                c = c.replace(old_lite, new_lite, 1)
+        return c
+
+    _rewrite_cg50(
+        "TMessagesProj/src/main/java/org/telegram/messenger/LiteMode.java",
+        _patch_litemode_cg50,
+        "LiteMode.java 5s cached snapshotMotionState (CG50)",
+    )
+
+    # 3. ChatMessageCell.java: reuse colgramNowDeletedCheck in setMessageObject instead of querying twice.
+    def _patch_chat_cell_cg50(c):
+        if "// colgram-cg50-reuse-deleted-check" not in c:
+            for old_del in (
+                (
+                    "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId);\n"
+                ),
+                (
+                    "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(deleteDialogId, deleteMessageId);\n"
+                ),
+            ):
+                if old_del in c:
+                    c = c.replace(
+                        old_del,
+                        (
+                            "        // colgram-cg50-reuse-deleted-check\n"
+                            "        boolean antiDeleteMarked = colgramNowDeletedCheck;\n"
+                        ),
+                        1,
+                    )
+                    break
+        return c
+
+    _rewrite_cg50(
+        "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java",
+        _patch_chat_cell_cg50,
+        "ChatMessageCell.java reuse colgramNowDeletedCheck (CG50)",
+    )
+
+
 def resolve_koliti_enabled(argv=None, environ=None):
     """Resolve whether Koliti AI edition is enabled via CLI (--no-koliti/--koliti) or COLGRAM_KOLITI env."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -23132,6 +23314,15 @@ def main():
     inject_cg47_ghost_hardening_patches(target_repo)
     inject_cg47_seal_net_news_patches(target_repo)
     inject_cg48_startup_freeze_patches(target_repo)
+    inject_cg50_fg_perf_patches(target_repo)
+    _cg50_cmc_del_miss = "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (check #2) (CG34)"
+    if _cg50_cmc_del_miss in PATCH_MISSES:
+        _cmc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells", "ChatMessageCell.java")
+        if os.path.exists(_cmc_file):
+            with open(_cmc_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "// colgram-cg50-reuse-deleted-check" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg50_cmc_del_miss]
+                    print(f" [=] Already patched (CG50 reuse colgramNowDeletedCheck): {_cg50_cmc_del_miss}")
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

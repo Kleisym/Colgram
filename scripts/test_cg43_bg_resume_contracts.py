@@ -61,7 +61,7 @@ class TestCg43BgResumeContracts(unittest.TestCase):
             "H2_PING_ACK_TIMEOUT_MS = 9_000L;",
             "H2_WAKE_PROBE_STALE_RX_MS = 5_000L;",
             "H2_WAKE_PROBE_ALWAYS_FAST_MS = 2_500L;",
-            "H2_INTERACTIVE_HS_PING_DEADLINE_MS = 1_500L;",
+            "H2_INTERACTIVE_HS_PING_DEADLINE_MS = 3_500L;",
             "H2_INTERACTIVE_HS_RX_STALE_MS = 10_000L;",
             "H2_DEGRADED_PING_RTT_MS = 2_500L;",
             "H2_DEGRADED_PING_STREAK_LIMIT = 3;",
@@ -81,7 +81,7 @@ class TestCg43BgResumeContracts(unittest.TestCase):
         )
         self.assertIn("if (interactive)", open_fn)
         self.assertIn("H2_INTERACTIVE_HS_PING_DEADLINE_MS", open_fn)
-        self.assertIn("H2_INTERACTIVE_HS_RX_STALE_MS", open_fn)
+        self.assertIn("boolean recentRx = c.hasRecentCarrierRxAt(now);", open_fn)
         self.assertIn("recycleCarrier(", open_fn)
         self.assertIn("c.armWakePingDeadline(", open_fn)
 
@@ -136,8 +136,8 @@ class TestCg43BgResumeContracts(unittest.TestCase):
     def test_04_dpi_bypass_zero_rx_reap_thresholds_and_uptime_hygiene(self) -> None:
         dpi = (CORE_DIR / "ColgramDpiBypass.java").read_text(encoding="utf-8")
         for sym in (
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 9_000L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 10_500L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 65_000L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 90_000L;",
             "SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 7_500L;",
             "SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 9_000L;",
             "SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;",

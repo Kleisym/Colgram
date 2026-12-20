@@ -86,8 +86,9 @@ class Cg37DirectBypassContractsTest(unittest.TestCase):
         )
         self.assertIn("session.socket.setSoTimeout(0);", pump)
         self.assertIn("session.rawSocket.setSoTimeout(0);", pump)
-        handshake = _extract_method(ws, "private static HandshakeResult tryHandshake(")
-        self.assertIn("tcp.socket.setSoTimeout(0);", handshake)
+        handshake = _extract_method(ws, "private static HandshakeResult tryHandshake(DialedTcp tcp, int normDc, boolean media, int fragMode,\n"
+                                        "                                                boolean forPrewarm, int maxReadTimeoutMs)")
+        self.assertIn("try { tcp.socket.setSoTimeout(0); } catch (Throwable ignored) {}", handshake)
 
         # 6. Exact 24-bit Abridged extended length mask in Obfuscated2FrameSplitter
         self.assertIn("int words = (hInt >>> 8) & 0xffffff;", ws)
@@ -113,7 +114,7 @@ class Cg37DirectBypassContractsTest(unittest.TestCase):
         dpi = _read(CORE / "ColgramDpiBypass.java")
 
         # 1. Targeted Main-DC wedged-Updating (>8s 0 RX) TCP-RST reaper
-        self.assertIn("static final long UPDATING_WEDGED_MAIN_DC_SILENT_RX_MS = 8_000L;", dpi)
+        self.assertIn("static final long UPDATING_WEDGED_MAIN_DC_SILENT_RX_MS = 25_000L;", dpi)
         reap_wedged = _extract_method(dpi, "static int reapWedgedUpdatingMainDcSessionsAt(long nowMs, long maxSilentRxMs)")
         self.assertIn("!s.telegram || !s.mainDc || s.systemWide", reap_wedged)
         self.assertIn("s.closeNow()", reap_wedged)

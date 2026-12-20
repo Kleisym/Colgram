@@ -138,7 +138,8 @@ class Cg20ProxyVpnContractsTest(unittest.TestCase):
         l3_cascade = _extract_method(dpi, "static Socket connectViaL3RelayCascade(String targetHost, int targetPort, int timeoutMs,\n"
                                           "                                           ColgramDohResolver.SocketProtector protector,\n"
                                           "                                           java.util.List<ColgramProxyChain.Relay> relays,\n"
-                                          "                                           boolean isProxyHop)")
+                                          "                                           boolean isProxyHop,\n"
+                                          "                                           long wallDeadlineMs)")
         self.assertIn("if (isProxyHop) {", l3_cascade)
         self.assertIn("for (ColgramProxyChain.Relay relay : top)", l3_cascade)
 

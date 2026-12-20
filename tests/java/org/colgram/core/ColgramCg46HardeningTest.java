@@ -209,8 +209,8 @@ public final class ColgramCg46HardeningTest {
         checkEq(24, ColgramDpiBypass.maxWorkerPoolThreadsForTest(), "workerPool=24");
         checkEq(24, ColgramDpiBypass.overflowWorkerPoolCapacityForTest(), "overflowWorkerPool=24");
         checkEq(128, ColgramDpiBypass.maxSystemWideWorkerThreadsForTest(), "sysWideWorkerPool=128");
-        checkEq(24, ColgramDpiBypass.maxHandshakePoolThreadsForTest(), "handshakePool=24");
-        checkEq(24, ColgramDpiBypass.handshakeSlotsCapForTest(), "HANDSHAKE_SLOTS==24");
+        checkEq(32, ColgramDpiBypass.maxHandshakePoolThreadsForTest(), "CG50: handshakePool=32 (8 reserved Main-DC)");
+        checkEq(32, ColgramDpiBypass.handshakeSlotsCapForTest(), "CG50: HANDSHAKE_SLOTS==32");
         checkEq(32, ColgramDpiBypass.maxDialRaceThreadsForTest(), "dialRacePool=32");
         checkEq(8, ColgramDpiBypass.maxL3ProbeThreadsForTest(), "l3ProbePool=8");
         checkEq(24, ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP, "non-TG hs cap reserves 8 TG slots");
@@ -328,8 +328,8 @@ public final class ColgramCg46HardeningTest {
         check(Arrays.equals(new int[]{4, 1, 3, 5, -4, -5, -1, -3}, ColgramTelegramWsBridge.secondaryPrewarmOrder(false)),
                 "wifi secondary stagger covers 4,1,3,5,-4,-5,-1,-3");
         checkEq(7, ColgramTelegramWsBridge.CELLULAR_HOT_POOL_MAX_TOTAL, "cellular hot pool cap <= 7");
-        checkEq(48_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS, "idle refresh = 48s (< 57s /apiws)");
-        checkEq(48_000L, ColgramTelegramWsBridge.HOT_POOL_CELLULAR_REFRESH_MS, "cellular idle refresh = 48s");
+        checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS, "CG50: idle refresh = 24s (< 35s TTL)");
+        checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_CELLULAR_REFRESH_MS, "CG50: cellular idle refresh = 24s");
         check(ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS < 57_000L, "idle TTL < 57s /apiws cutoff");
 
         AtomicBoolean cancelled = new AtomicBoolean(true);

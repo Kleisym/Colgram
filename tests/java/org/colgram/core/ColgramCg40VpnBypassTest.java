@@ -180,9 +180,9 @@ public final class ColgramCg40VpnBypassTest {
             long now = 1_500_000L;
             NoOpCloseable up = new NoOpCloseable();
             ColgramDpiBypass.ActiveSession s =
-                    ColgramDpiBypass.registerActiveSessionAt(srv, up, true, true, now - 15_000L);
-            s.onUpstreamRx(now - 12_000L);
-            s.onClientTx(now - 9_000L);
+                    ColgramDpiBypass.registerActiveSessionAt(srv, up, true, true, now - 30_000L);
+            s.onUpstreamRx(now - 26_000L);
+            s.onClientTx(now - 25_500L);
 
             ColgramDpiBypass.primeOverlayVpnHint(true);
             check(ColgramDpiBypass.isOverlayVpnActive(), "primeOverlayVpnHint(true) makes isOverlayVpnActive() true");

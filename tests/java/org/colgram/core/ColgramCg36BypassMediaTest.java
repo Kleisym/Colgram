@@ -128,10 +128,10 @@ public final class ColgramCg36BypassMediaTest {
             check(ColgramTelegramWsBridge.isMediaPoolIsolatedFromMain(),
                     "Main-DC and Media-DC hot WSS pools & executors MUST be strictly isolated");
             check(ColgramTelegramWsBridge.HOT_POOL_TTL_MS == 35_000L
-                            && ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS == 54_000L
+                            && ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS == 35_000L
                             && ColgramTelegramWsBridge.HOT_POOL_REFRESH_MS == 24_000L
-                            && ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS == 48_000L,
-                    "Hot pool rotation must match active 24s/35s and idle 48s/54s cadence");
+                            && ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS == 24_000L,
+                    "CG50: Hot pool rotation must match 24s/35s pre-57s /apiws hygiene cadence");
             check(ColgramTelegramWsBridge.HOT_MEDIA_WIFI_CAP == 2,
                     "Wi-Fi Media-DC hot pool cap must be 2 to cut idle WSS churn");
             check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, false) == 1
@@ -218,17 +218,17 @@ public final class ColgramCg36BypassMediaTest {
                 check(mainHit == mainSess,
                         "Main-DC checkout must claim exact Main-DC hot socket even with wantProtected=true");
 
-                // Verify stale >54s idle hot-pool socket evicts cleanly (never handed out past nginx 57s idle drop!)
+                // Verify stale >35s idle hot-pool socket evicts cleanly (never handed out near nginx 57s idle drop!)
                 rxAtomic.set(0L);
                 ColgramTelegramWsBridge.WsSession staleSess = new ColgramTelegramWsBridge.WsSession(
                         2, -2, "149.154.167.220", "kws2-1.web.telegram.org",
                         new OpenDummySocket(), new OpenDummySocket(),
                         new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
                 check(ColgramTelegramWsBridge.offerHotMediaForTest(staleSess, now - 30_000L),
-                        "Fresh 30s DC2 Media socket accepted under idle 54s TTL");
-                int evicted = ColgramTelegramWsBridge.evictExpiredHotPoolsForTest(now + 30_000L);
+                        "Fresh 30s DC2 Media socket accepted under idle 35s TTL");
+                int evicted = ColgramTelegramWsBridge.evictExpiredHotPoolsForTest(now + 10_000L);
                 check(evicted == 1 && staleSess.isClosed(),
-                        "60s-old Wi-Fi idle hot-pool socket must be evicted (> 54s HOT_POOL_IDLE_TTL_MS)");
+                        "40s-old Wi-Fi idle hot-pool socket must be evicted (> 35s HOT_POOL_IDLE_TTL_MS)");
 
                 mHit1.close();
                 mHit2.close();

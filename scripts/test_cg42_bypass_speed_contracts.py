@@ -60,11 +60,11 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
             "MIN_ESTABLISHED_PENDING_REAP_MS = 8_000L;",
             "SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;",
             "SILENT_WRITE_MIN_TX_BYTES = 48L;",
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 9_000L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 10_500L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 65_000L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 90_000L;",
             "SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;",
             "SILENT_WRITE_STALLED_MAIN_DC_L3_MS = 3_500L;",
-            "SILENT_WRITE_MEDIA_DC_MS = 6_000L;",
+            "SILENT_WRITE_MEDIA_DC_MS = 65_000L;",
             "L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS = 2_200;",
             "L3_MASQUE_LOOPBACK_FIRST_READ_TIMEOUT_MS = 4_000;",
             "volatile long firstUnansweredTxAtMs;",
@@ -122,7 +122,7 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
             "H2_CARRIER_TCP_USER_TIMEOUT_MS = 18_000;",
             "H2_SEND_WINDOW_STALL_TIMEOUT_MS = 12_000L;",
             "H2_PING_ACK_TIMEOUT_MS = 9_000L;",
-            "H2_EDGE_CONNECT_CAP_MS = 2_500;",
+            "H2_EDGE_CONNECT_CAP_MS = 4_000;",
             "H2_EDGE_RACE_STAGGER_MS = {0L, 150L, 300L, 450L};",
             "ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, H2_CARRIER_TCP_USER_TIMEOUT_MS)",
             "public static boolean probeLocalBridgeLivenessAsync()",
@@ -133,7 +133,7 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
         self.assertIn("flushPendingAck()", drain_fn)
 
         tx_fn = _extract_method(masque, "private void txLoop()")
-        self.assertIn("pollNextCoalescedDataFrameLocked(", tx_fn)
+        self.assertIn("pollNextCoalescedDataFrameInto(", tx_fn)
 
         reserve_fn = _extract_method(masque, "private boolean canBulkConsumeWindowLocked(int dataLen)")
         self.assertIn("H2_HIGH_PRIO_WINDOW_RESERVE_BYTES", reserve_fn)

@@ -282,7 +282,7 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
 
             cmc = _read_norm(work / TARGET_RELS[4])
             self.assertIn("isMessageMarkedDeleted(currentAccount, messageObject.getDialogId(), messageObject.getId())", cmc)
-            self.assertIn("isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId)", cmc)
+            self.assertIn("boolean antiDeleteMarked = colgramNowDeletedCheck;", cmc)
             self.assertIn("isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())", cmc)
 
             ca = _read_norm(work / TARGET_RELS[5])
@@ -622,6 +622,14 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
             "    private View colgramBroadcastActiveBanner;\n"
             "    private Runnable colgramBroadcastStateObserver;\n"
         )
+        cg50_cmc_check2 = (
+            "        // colgram-cg50-reuse-deleted-check\n"
+            "        boolean antiDeleteMarked = colgramNowDeletedCheck;"
+        )
+        cg34_cmc_check2 = (
+            "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+            "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId);"
+        )
 
         with tempfile.TemporaryDirectory(prefix="cg34-msg-adblock-pre-") as tmp:
             work = Path(tmp)
@@ -637,6 +645,8 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
                     norm = norm.replace(cg35_chat_field_ext, "", 1)
                 if rel == TARGET_RELS[5] and cg37_chat_field_ext in norm:
                     norm = norm.replace(cg37_chat_field_ext, "", 1)
+                if rel == TARGET_RELS[4] and cg50_cmc_check2 in norm:
+                    norm = norm.replace(cg50_cmc_check2, cg34_cmc_check2, 1)
                 expected_bytes = (norm.replace("\n", "\r\n") if use_crlf else norm).encode("utf-8")
                 live_shas[rel] = hashlib.sha256(expected_bytes).hexdigest()
                 for patched_blk, pre_blk, marker in strip_pairs[rel]:

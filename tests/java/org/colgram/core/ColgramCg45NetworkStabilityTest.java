@@ -189,14 +189,16 @@ public final class ColgramCg45NetworkStabilityTest {
 
             // Reply arrives at 6.8s on healthy L3 -> resets unanswered TX and keeps socket alive forever!
             sHealthyL3.onUpstreamRx(t0 + 100L + 6_800L);
-            // Keep writingUpstream fresh on sWriting at 8.5s -> protects active write past 9.0s!
-            sWriting.onClientTx(t0 + 100L + 8_500L, 64);
+            // Keep writingUpstream fresh on sWriting at 64.5s -> protects active write past 65.0s!
+            sWriting.onClientTx(t0 + 100L + 64_500L, 64);
 
-            // At 9_000ms: un-stalled silent direct reaps; recovered healthyL3 & actively-writing sWriting stay open!
-            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 9_000L, reapedMain),
-                    "Un-stalled dead direct Main-DC reaps at 9_000ms hard ceiling");
+            // CG50 P0-1: At 9_000ms non-stalled healthyDirect MUST stay open; at 65_000ms hard ceiling it reaps!
+            checkEq(0, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 9_000L, reapedMain),
+                    "CG50: Non-stalled established direct Main-DC MUST survive 9_000ms");
+            checkEq(1, ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 100L + 65_000L, reapedMain),
+                    "CG50: Un-stalled dead direct Main-DC reaps at 65_000ms hard ceiling");
             check(upHealthyDirect.closed && !upHealthyL3.closed && !upWritingDirect.closed,
-                    "Recovered healthyL3 and active writingUpstream remain open at 9_000ms");
+                    "Recovered healthyL3 and active writingUpstream remain open at 65_000ms");
             check(replenishCalls.get() >= 3, "Reaps triggered async hot pool replenish");
         } finally {
             ColgramDpiBypass.closeAllActiveSessions();
@@ -274,8 +276,8 @@ public final class ColgramCg45NetworkStabilityTest {
                 "Interactive H2 keepalive must be <= 25_000L");
         checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
                 "Screen-off H2 keepalive must be 45_000L");
-        checkEq(120_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
-                "Deep screen-off thermal/Doze H2 keepalive must be 120_000L");
+        checkEq(50_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "CG50: Deep screen-off thermal/Doze H2 keepalive must be 50_000L");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_ACK_TIMEOUT_MS >= 9_000L,
                 "H2_PING_ACK_TIMEOUT_MS must be >= 9_000L");
         checkEq(8_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_RECENT_RX_GRACE_MS,
@@ -285,9 +287,9 @@ public final class ColgramCg45NetworkStabilityTest {
                 "Screen-ON throttled H2 PING stays <= 25s");
         checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, false),
                 "Screen-off non-Doze H2 PING is 45s");
-        checkEq(120_000L,
+        checkEq(50_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, true),
-                "Deep screen-off thermal/Doze relaxes H2 PING to 120s");
+                "CG50: Deep screen-off thermal/Doze sets H2 PING to 50s");
 
         // 2. Bufferbloat tolerance during media burst: recent RX < 8_000ms tolerates 1st missed ack!
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge bridge =
@@ -328,16 +330,17 @@ public final class ColgramCg45NetworkStabilityTest {
                     "Inbound PING ACK resets consecutiveMissedPingAcks to 0");
 
             // 3. Consecutive missed acks (2 straight misses even with recent RX) DOES tear down H2Carrier!
-            carrier.setLastRxFrameAtMsForTest(t0 + 50_000L);
-            carrier.armWakePingDeadlineForTest(2_000L, t0 + 50_000L); // ping #1 at +50s
+            carrier.setLastRxFrameAtMsForTest(t0 + 44_000L); // stale >=5s so wake ping #1 is emitted (CG50)
+            check(carrier.armWakePingDeadlineForTest(3_000L, t0 + 50_000L),
+                    "CG50: Stale carrier emits wake ping #1 with clamped 3_000ms timeout");
             carrier.setLastRxFrameAtMsForTest(t0 + 52_000L);
-            check(!carrier.checkWatchdogAt(t0 + 52_001L) && carrier.isOpen(),
+            check(!carrier.checkWatchdogAt(t0 + 53_001L) && carrier.isOpen(),
                     "Miss #1 with recent RX tolerates and re-arms full 9_000ms PING");
-            carrier.setLastRxFrameAtMsForTest(t0 + 60_000L); // still < 8s at +61_002ms
-            check(carrier.checkWatchdogAt(t0 + 61_002L) && !carrier.isOpen(),
+            carrier.setLastRxFrameAtMsForTest(t0 + 60_000L); // still < 8s at +62_002ms
+            check(carrier.checkWatchdogAt(t0 + 62_002L) && !carrier.isOpen(),
                     "Miss #2 (consecutive missed acks == 2) MUST tear down stuck H2Carrier");
 
-            // 4. Stalled RX (>= 8_000ms quiet) tears down immediately on 1st ping timeout!
+            // 4. Stalled RX (>= 8_000ms quiet) retries once on 1st ping miss, tears down on 2nd miss! (CG50)
             ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2Carrier stalledCarrier =
                     ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2Carrier.createForTest(
                             bridge, null, new ByteArrayInputStream(new byte[0]),
@@ -345,8 +348,11 @@ public final class ColgramCg45NetworkStabilityTest {
             bridge.setCarrierForTest(stalledCarrier);
             stalledCarrier.setLastRxFrameAtMsForTest(t0 + 100_000L);
             check(!stalledCarrier.checkWatchdogAt(t0 + 115_000L), "Ping fires at +115s");
-            check(stalledCarrier.checkWatchdogAt(t0 + 124_001L) && !stalledCarrier.isOpen(),
-                    "True stalled RX (>= 8s quiet) tears down immediately past 9_000ms ack timeout");
+            check(!stalledCarrier.checkWatchdogAt(t0 + 124_001L) && stalledCarrier.isOpen()
+                            && stalledCarrier.consecutiveMissedPingAcksForTest() == 1,
+                    "CG50: 1st stalled-RX ping timeout retries instead of closing immediately");
+            check(stalledCarrier.checkWatchdogAt(t0 + 133_002L) && !stalledCarrier.isOpen(),
+                    "CG50: 2nd consecutive stalled-RX ping timeout tears down carrier");
         } finally {
             bridge.close();
         }

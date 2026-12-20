@@ -3,7 +3,7 @@ package org.colgram.core;
 /** Generation-checked service verdicts, liveness guards, and UI control invariants. No Android dependencies, I/O or native loads. */
 public final class ColgramWarpState {
     public static final int STARTING = 0, UP = 1, FAILED = 2, STOPPED = 3, RECONNECTING = 4;
-    public static final long HEARTBEAT_TTL_MS = 65_000L;
+    public static final long HEARTBEAT_TTL_MS = 150_000L;
     /** Minimum outbound packet delta with 0 inbound replies required to count as a data-plane blackout strike. */
     public static final long BLACKOUT_MIN_TX_DELTA = 6L;
     /** Single-window outbound burst with 0 inbound replies that immediately confirms a data-plane blackout. */
@@ -111,8 +111,18 @@ public final class ColgramWarpState {
      * where outbound traffic advances while zero inbound replies arrive.
      */
     public static int evaluateDataPlaneHealth(long txDelta, long rxDelta, int priorStrikes) {
+        return evaluateDataPlaneHealth(txDelta, rxDelta, priorStrikes, true);
+    }
+
+    /**
+     * Session-aware blackout classifier: only allows single-window {@link #BLACKOUT_IMMEDIATE_TX_DELTA}
+     * fast-path when {@code sessionFailed} is true; otherwise requires {@link #BLACKOUT_STRIKE_LIMIT}
+     * consecutive blackout checks so transient LTE bursts never tear down a healthy TUN.
+     */
+    public static int evaluateDataPlaneHealth(long txDelta, long rxDelta, int priorStrikes,
+                                              boolean sessionFailed) {
         if (rxDelta > 0L) return DATA_PLANE_HEALTHY;
-        if (txDelta >= BLACKOUT_IMMEDIATE_TX_DELTA) return DATA_PLANE_BLACKOUT;
+        if (sessionFailed && txDelta >= BLACKOUT_IMMEDIATE_TX_DELTA) return DATA_PLANE_BLACKOUT;
         if (txDelta >= BLACKOUT_MIN_TX_DELTA) {
             int strikes = Math.max(0, priorStrikes) + 1;
             return strikes >= BLACKOUT_STRIKE_LIMIT ? DATA_PLANE_BLACKOUT : DATA_PLANE_SUSPECT;

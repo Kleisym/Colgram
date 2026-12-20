@@ -1334,22 +1334,24 @@ def _patch_chat_message_cell(repo_path: str, eol_patch_fn=None) -> None:
         marker="isMessageMarkedDeleted(currentAccount, messageObject.getDialogId(), messageObject.getId())",
     )
 
-    _patch_eol_variants(
-        path,
-        [
+    _cmc_norm, _ = _read_norm(path)
+    if "// colgram-cg50-reuse-deleted-check" not in _cmc_norm:
+        _patch_eol_variants(
+            path,
+            [
+                (
+                    "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(deleteDialogId, deleteMessageId);"
+                ),
+            ],
             (
                 "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
-                "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(deleteDialogId, deleteMessageId);"
+                "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId);"
             ),
-        ],
-        (
-            "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
-            "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId);"
-        ),
-        "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (check #2) (CG34)",
-        eol_patch_fn=eol_patch_fn,
-        marker="isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId)",
-    )
+            "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (check #2) (CG34)",
+            eol_patch_fn=eol_patch_fn,
+            marker="isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId)",
+        )
 
     _patch_eol_variants(
         path,

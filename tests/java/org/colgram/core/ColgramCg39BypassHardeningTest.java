@@ -410,9 +410,14 @@ public final class ColgramCg39BypassHardeningTest {
         check(pingCarrier.pingSentAtMs() == base + 15_500L && pingCarrier.queuedTxCount() >= 1,
                 "Watchdog must enqueue H2 PING at >= 15s idle");
         check(!pingCarrier.checkWatchdogAt(base + 15_500L + 8_500L), "No timeout before 9.0s PING ACK window");
-        check(pingCarrier.checkWatchdogAt(base + 15_500L + 9_100L),
-                "Missing H2 PING ACK for > 9.0s MUST force-close carrier");
-        check(!pingCarrier.isOpen(), "Carrier must be closed after H2 PING ACK timeout");
+        check(!pingCarrier.checkWatchdogAt(base + 15_500L + 9_100L) && pingCarrier.isOpen(),
+                "CG50: 1st missed idle H2 PING ACK retries instead of force-closing immediately");
+        check(pingCarrier.consecutiveMissedPingAcksForTest() == 1
+                        && pingCarrier.pingSentAtMs() == base + 15_500L + 9_100L,
+                "CG50: 1st missed idle PING re-arms retry PING");
+        check(pingCarrier.checkWatchdogAt(base + 15_500L + 9_100L + 9_100L),
+                "CG50: 2 consecutive missed H2 PING ACKs (>9.0s each) MUST force-close carrier");
+        check(!pingCarrier.isOpen(), "Carrier must be closed after 2 missed H2 PING ACKs");
     }
 
     private static void testDrainCapsules2ByteQuicVarintSafety() throws Exception {
@@ -662,10 +667,12 @@ public final class ColgramCg39BypassHardeningTest {
             ColgramDpiBypass.clearNonWssEndpointsForTest();
         }
 
-        // 3. markRelayFailed() on active loopback MASQUE port recycles after 3 fails within 10s
+        // 3. markRelayFailed() on active loopback MASQUE port recycles after 2 fails within 10s when unhealthy (CG50)
         AtomicReference<String> recycleReason = new AtomicReference<>(null);
         AtomicInteger recycleCount = new AtomicInteger(0);
         ColgramWarpMasqueTunnel.setLocalBridgePortForTest(43999);
+        ColgramWarpMasqueTunnel.setLocalBridgeHealthyForTest(Boolean.FALSE);
+        ColgramWarpMasqueTunnel.resetUnhealthyRecycleCooldownForTest();
         ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(r -> {
             recycleReason.set(r);
             recycleCount.incrementAndGet();
@@ -679,7 +686,9 @@ public final class ColgramCg39BypassHardeningTest {
                     "2nd loopback dial fail within 10s MUST trigger recycleLocalBridgeCarrier(\"dpi-fail-streak\")");
         } finally {
             ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(null);
+            ColgramWarpMasqueTunnel.setLocalBridgeHealthyForTest(null);
             ColgramWarpMasqueTunnel.setLocalBridgePortForTest(0);
+            ColgramWarpMasqueTunnel.resetUnhealthyRecycleCooldownForTest();
             ColgramDpiBypass.resetLoopbackBridgeFailStreak();
         }
     }
@@ -846,9 +855,14 @@ public final class ColgramCg39BypassHardeningTest {
 
             AtomicReference<String> stallRecycle = new AtomicReference<>(null);
             ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(stallRecycle::set);
+            // CG50: Healthy bridge is NOT torn down on local stall; only unhealthy (!healthy && !openAndUnwedged) recycles.
+            ColgramProxyManager.invokeRefreshBypassAfterLocalStallForTest();
+            check(stallRecycle.get() == null,
+                    "CG50: refreshBypassAfterLocalStall() must NOT recycle healthy local bridge");
+            ColgramWarpMasqueTunnel.setLocalBridgeHealthyForTest(Boolean.FALSE);
             ColgramProxyManager.invokeRefreshBypassAfterLocalStallForTest();
             check("local-stall".equals(stallRecycle.get()),
-                    "refreshBypassAfterLocalStall() under strictL3 must call recycleLocalBridgeCarrier(\"local-stall\")");
+                    "CG50: refreshBypassAfterLocalStall() under strictL3 must recycle unhealthy bridge (\"local-stall\")");
         } finally {
             ColgramWarpMasqueTunnel.setLocalBridgeRecycleHookForTest(null);
             ColgramWarpMasqueTunnel.setLocalBridgeHealthyForTest(null);

@@ -159,8 +159,8 @@ public final class ColgramCg38DirectWssTest {
         check(ColgramDpiBypass.L3_AWAIT_REARM_COOLDOWN_MS == 4_000L,
                 "awaitL3RelayReady re-arm cooldown must be 4_000ms (not permanent whole-epoch lockout)");
         check(ColgramDpiBypass.L3_ZERO_RELAY_PACE_FG_MS == 1_500L
-                        && ColgramDpiBypass.L3_ZERO_RELAY_PACE_BG_MS == 3_000L,
-                "Strict-L3 zero-relay reject pacing must be 1500ms fg / 3000ms bg");
+                        && ColgramDpiBypass.L3_ZERO_RELAY_PACE_BG_MS == 1_500L,
+                "CG50: Strict-L3 zero-relay reject pacing must be 1500ms fg / 1500ms bg");
 
         // 2. Single-flight 15s direct recovery probe rate-limit window
         ColgramDpiBypass.setStrictL3WhitelistForTest(true);
@@ -340,9 +340,9 @@ public final class ColgramCg38DirectWssTest {
                 check(tracked.mainDc,
                         "ActiveSession.mainDc MUST become true once +4 Obfuscated2 header is parsed");
 
-                // Simulate wedged "Обновление..." silent for 9s (>= 8s threshold) with unreplied TX
-                tracked.onUpstreamRx(now - 9_000L);
-                tracked.onClientTx(now - 8_500L);
+                // CG50: Non-stalled established Main-DC wedged silent >= 25s (UPDATING_WEDGED_MAIN_DC_SILENT_RX_MS)
+                tracked.onUpstreamRx(now - 26_000L);
+                tracked.onClientTx(now - 25_500L);
                 long t0 = System.nanoTime();
                 int reaped = ColgramDpiBypass.reapWedgedUpdatingMainDcSessionsAt(now, 8_000L);
                 check(reaped == 1,

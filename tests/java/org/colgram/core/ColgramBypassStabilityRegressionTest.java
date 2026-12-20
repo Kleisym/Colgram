@@ -634,7 +634,7 @@ public final class ColgramBypassStabilityRegressionTest {
             deprioField.setAccessible(true);
             java.util.Map<String, Long> deprioMap = (java.util.Map<String, Long>) deprioField.get(null);
 
-            long beforePrimary = System.currentTimeMillis();
+            long beforePrimary = ColgramDpiBypass.safeElapsedRealtime();
             ColgramTelegramWsBridge.WsSession primary = new ColgramTelegramWsBridge.WsSession(
                     2, "149.154.167.220", "kws2.web.telegram.org", null, null, null);
             ColgramTelegramWsBridge.deprioritizeEndpoint(primary);
@@ -644,13 +644,17 @@ public final class ColgramBypassStabilityRegressionTest {
             check(primaryTtl > 0L && primaryTtl <= 8_500L,
                     "primary .220 deprioritize TTL must be capped <= 8s, got=" + primaryTtl);
 
-            long beforeSecondary = System.currentTimeMillis();
+            long beforeSecondary = ColgramDpiBypass.safeElapsedRealtime();
             ColgramTelegramWsBridge.WsSession secondary = new ColgramTelegramWsBridge.WsSession(
                     2, "149.154.167.221", "kws2.web.telegram.org", null, null, null);
             ColgramTelegramWsBridge.deprioritizeEndpoint(secondary);
+            check(deprioMap.get("149.154.167.221|kws2.web.telegram.org") == null,
+                    "CG50: 1st failure on non-.220 endpoint must not deprioritize yet");
+            ColgramTelegramWsBridge.deprioritizeEndpoint(secondary);
             Long secondaryUntil = deprioMap.get("149.154.167.221|kws2.web.telegram.org");
-            check(secondaryUntil != null && (secondaryUntil - beforeSecondary) > 8_500L,
-                    "non-primary endpoint should retain longer deprioritize TTL");
+            check(secondaryUntil != null && (secondaryUntil - beforeSecondary) > 8_500L
+                            && (secondaryUntil - beforeSecondary) <= 10_500L,
+                    "CG50: non-primary endpoint deprioritizes on 2nd failure with 10s monotonic TTL");
 
             java.lang.reflect.Field dc135CdField = ColgramTelegramWsBridge.class.getDeclaredField("DC135_DEAD_COOLDOWN_MS");
             dc135CdField.setAccessible(true);

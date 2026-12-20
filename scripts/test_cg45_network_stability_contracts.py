@@ -38,8 +38,8 @@ class Cg45NetworkStabilityContractsTest(unittest.TestCase):
             "SILENT_WRITE_STALLED_MAIN_DC_L3_MS = 3_500L;",
             "SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_DIRECT_MS = 4_500L;",
             "SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_L3_MS = 5_500L;",
-            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 9_000L;",
-            "SILENT_WRITE_MAIN_DC_L3_MS = 10_500L;",
+            "SILENT_WRITE_MAIN_DC_DIRECT_MS = 65_000L;",
+            "SILENT_WRITE_MAIN_DC_L3_MS = 90_000L;",
             "SILENT_WRITE_UNESTABLISHED_MAIN_DC_DIRECT_MS = 7_500L;",
             "SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS = 9_000L;",
             "volatile boolean writingUpstream;",
@@ -64,11 +64,11 @@ class Cg45NetworkStabilityContractsTest(unittest.TestCase):
             "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
             "ACTIVE_KEEPALIVE_INTVL_SEC = 6;",
             "ACTIVE_KEEPALIVE_CNT = 3;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "ECO_KEEPALIVE_IDLE_SEC = 90;",
             "ECO_KEEPALIVE_INTVL_SEC = 15;",
             "ECO_KEEPALIVE_CNT = 3;",
-            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 40_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -86,7 +86,7 @@ class Cg45NetworkStabilityContractsTest(unittest.TestCase):
         for sym in (
             "H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS = 25_000L;",
             "H2_IDLE_PING_INTERVAL_MS = 45_000L;",
-            "H2_DEEP_DOZE_PING_INTERVAL_MS = 120_000L;",
+            "H2_DEEP_DOZE_PING_INTERVAL_MS = 50_000L;",
             "H2_PING_ACK_TIMEOUT_MS = 9_000L;",
             "H2_PING_RECENT_RX_GRACE_MS = 8_000L;",
             "H2_PING_MISS_STREAK_LIMIT = 2;",

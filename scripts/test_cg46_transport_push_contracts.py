@@ -162,7 +162,7 @@ class TestCg46TransportPushContracts(unittest.TestCase):
             "MAX_WORKER_POOL_THREADS = 24;",
             "MAX_OVERFLOW_WORKER_THREADS = 24;",
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
-            "MAX_HANDSHAKE_POOL_THREADS = 24;",
+            "MAX_HANDSHAKE_POOL_THREADS = 32;",
             "MAX_SYSTEM_WIDE_HANDSHAKE_THREADS = 32;",
             "MAX_DIAL_RACE_THREADS = 32;",
             "MAX_L3_PROBE_THREADS = 8;",
@@ -179,9 +179,9 @@ class TestCg46TransportPushContracts(unittest.TestCase):
 
         ws = (CORE_DIR / "ColgramTelegramWsBridge.java").read_text(encoding="utf-8")
         for sym in (
-            "HOT_POOL_IDLE_TTL_MS = 54_000L;",
-            "HOT_POOL_IDLE_REFRESH_MS = 48_000L;",
-            "HOT_POOL_CELLULAR_REFRESH_MS = 48_000L;",
+            "HOT_POOL_IDLE_TTL_MS = 35_000L;",
+            "HOT_POOL_IDLE_REFRESH_MS = 24_000L;",
+            "HOT_POOL_CELLULAR_REFRESH_MS = 24_000L;",
             "CELLULAR_HOT_POOL_MAX_TOTAL = 7;",
             "coldPrewarmTargetOrder(",
             "secondaryPrewarmOrder(",

@@ -87,7 +87,11 @@ class Cg16ColgramContractsTest(unittest.TestCase):
         self.assertNotIn("SOCKET_BUFFER_BYTES", dpi)
         probe_fn = _extract_method(dpi, "public static boolean probeStrictL3WhitelistStatus()")
         self.assertIn("RU_WHITELIST_FALLBACK_IPS", probe_fn)
-        race_fn = _extract_method(dpi, "private static ColdRaceResult raceColdRawAndWs(")
+        race_fn = _extract_method(dpi, "private static ColdRaceResult raceColdRawAndWs(final String destHost, final int destPort,\n"
+                                       "                                                   final long generation, final int dcBucket,\n"
+                                       "                                                   final boolean isMedia, final boolean skipBackoff,\n"
+                                       "                                                   final long wsHeadStartMs, final CallListener call,\n"
+                                       "                                                   final long wallDeadlineMs)")
         self.assertIn("triggerL3WhitelistProbeAsync();", race_fn)
         self.assertIn("1_350L", race_fn)
         self.assertIn("strictL3WhitelistDetected", race_fn)

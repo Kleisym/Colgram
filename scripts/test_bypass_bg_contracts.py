@@ -73,7 +73,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
     def test_dpi_bypass_pool_split_reverse_eviction_prewarm_and_buffers(self):
         dpi = read_text(CORE / "ColgramDpiBypass.java")
         self.assertIn("MAX_WORKER_POOL_THREADS = 24", dpi)
-        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 24", dpi)
+        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 32", dpi)
         self.assertIn("MAX_DIAL_RACE_THREADS = 32", dpi)
         self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 128", dpi)
         self.assertIn("MAX_L3_PROBE_THREADS = 8", dpi)
@@ -104,7 +104,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("persistWssTransportPreferred(", dpi)
         self.assertIn("speculativeWsByRawSocket", dpi)
         self.assertIn("public static boolean hasLiveEstablishedMainDcSession()", dpi)
-        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;", dpi)
+        self.assertIn("ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;", dpi)
         self.assertIn("wsSession.forcePatchDc = ((call == null || call.systemWide) && !wsEdgeHost && signedDc != 0);", dpi)
 
         close_all = extract_method(dpi, "public static int closeAllActiveSessions()")
@@ -178,7 +178,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("buildUniqueEdgeRacePlan(picked)", ws)
         self.assertIn("applyAdaptiveWsKeepalive(", ws)
         self.assertIn("applyAdaptiveWsKeepaliveToSocket(", ws)
-        self.assertIn("ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode)", ws)
+        self.assertIn("ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode, mainDc)", ws)
         self.assertIn("ns.setKeepalive(p[0], p[1], p[2], p[3]);", ws)
         self.assertIn("public static Obfuscated2FrameSplitter create(byte[] initBuf, int initLen, int dcId,\n"
                       "                                                      boolean forcePatchDc)", ws)
@@ -353,7 +353,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         trim = extract_method(fgs, "public void onTrimMemory(int level)")
         self.assertIn("ColgramBuildFlags.KOLITI_ENABLED", trim)
         doze = extract_method(fgs, "public static void handleDozeKeepalivePulse(Context context)")
-        self.assertIn("ColgramDpiBypass.reapStaleSessions(10_000L, 0L)", doze)
+        self.assertIn("ColgramDpiBypass.reapStaleSessions(30_000L, 0L)", doze)
         self.assertNotIn("kickActiveHumanAccounts(true, true)", doze)
         self.assertIn("DOZE_PULSE_HOLD_MS", doze)
 

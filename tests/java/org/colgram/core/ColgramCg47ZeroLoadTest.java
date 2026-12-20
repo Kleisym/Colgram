@@ -65,17 +65,17 @@ public final class ColgramCg47ZeroLoadTest {
     private static void test1MasqueIdleTimerAndPingIntervals() throws Exception {
         checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
                 "Screen-off H2 PING interval must be 45s");
-        checkEq(120_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
-                "Doze/thermal H2 PING interval must be 120s");
+        checkEq(50_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "CG50: Doze/thermal H2 PING interval must be 50s");
         checkEq(15_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, true, false, false),
                 "FG cool with flow keeps 15s H2 PING");
         checkEq(45_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, false, false),
                 "Screen-off with idle flow relaxes H2 PING to 45s");
-        checkEq(120_000L,
+        checkEq(50_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, true, true),
-                "Doze with idle flow relaxes H2 PING to 120s");
+                "CG50: Doze with idle flow sets H2 PING to 50s");
 
         byte[] primaryIp = new byte[]{(byte) 172, 16, 0, 2};
         ColgramWarpMasqueTunnel.MasqueIdentity primaryId =
@@ -164,7 +164,8 @@ public final class ColgramCg47ZeroLoadTest {
         checkEq(ColgramDpiBypass.KEEPALIVE_MODE_DOZE,
                 ColgramDpiBypass.computeCellularKeepaliveMode(false, false, false, true, true),
                 "Main-DC honors DOZE_KEEPALIVE (120s) during Doze instead of downgrading to ECO");
-        checkEq(120_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS, "screen-off idle Main-DC=120s");
+        checkEq(45_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS, "CG50: screen-off idle Main-DC=45s (alwaysBg)");
+        checkEq(120_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_ECO_THRESHOLD_MS, "screen-off eco idle Main-DC=120s");
         checkEq(300_000L, ColgramDpiBypass.IDLE_MAIN_DC_DOZE_THRESHOLD_MS, "Doze idle Main-DC=300s");
         checkEq(10_000L, ColgramDpiBypass.computeMainDcProactiveCooldownMs(0), "cooldown streak 0 = 10s");
         checkEq(20_000L, ColgramDpiBypass.computeMainDcProactiveCooldownMs(1), "cooldown streak 1 = 20s");
@@ -174,8 +175,12 @@ public final class ColgramCg47ZeroLoadTest {
 
         ColgramConfig.setAlwaysBackgroundEnabled(true);
         ColgramDpiBypass.setScreenInteractiveForKeepalive(false);
+        check(ColgramDpiBypass.isInteractiveOrAlwaysBackgroundActive(),
+                "CG50: alwaysBg MUST stay active when screen-off so pre-57s /apiws keepalive runs");
+        ColgramConfig.setAlwaysBackgroundEnabled(false);
         check(!ColgramDpiBypass.isInteractiveOrAlwaysBackgroundActive(),
-                "alwaysBg must NOT override screen-off in isInteractiveOrAlwaysBackgroundActive()");
+                "screen-off with alwaysBg=false disables idle keepalive");
+        ColgramConfig.setAlwaysBackgroundEnabled(true);
         ColgramDpiBypass.setScreenInteractiveForKeepalive(true);
         check(ColgramDpiBypass.isInteractiveOrAlwaysBackgroundActive(),
                 "alwaysBg remains active when screen is interactive");

@@ -289,7 +289,7 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             "SILENT_NON_WSS_FAIL_THRESHOLD = 3",
             "SILENT_NON_WSS_TRIP_TTL_MS = 120_000L",
             "isTelegramFakeTlsHandshake(telegramTarget, true, sniHost)",
-            "recycleLocalBridgeCarrier(\"dpi-fail-streak\")",
+            "recycleLocalBridgeCarrierRateLimited(\"dpi-fail-streak\")",
             "takeL3HotPrewarmed(signedDcId, relay.port)",
         ):
             self.assertIn(sym, dpi, f"Missing RC1/RC3/RC4 symbol in ColgramDpiBypass.java: {sym}")
@@ -306,7 +306,7 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
 
         pm = (CORE_DIR / "ColgramProxyManager.java").read_text(encoding="utf-8")
         self.assertIn("ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()", pm)
-        self.assertIn('ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall")', pm)
+        self.assertIn('ColgramWarpMasqueTunnel.recycleLocalBridgeCarrierRateLimited("local-stall")', pm)
 
         dc = (CORE_DIR / "ColgramTelegramDcAddresses.java").read_text(encoding="utf-8")
         self.assertNotIn('"194.221.250.50"', dc)

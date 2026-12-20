@@ -212,27 +212,23 @@ public final class ColgramCg42ZeroLagBypassTest {
             check(sTiny.firstUnansweredTxAtMs == 0L,
                     "Tiny 24B transport ack (<48B) must NOT arm firstUnansweredTxAtMs");
 
-            // Un-stalled healthy Main-DC must survive 2.2s/2.8s/8.9s so slow LTE RPCs & 19s ping never RST!
+            // CG50 P0-1: Un-stalled healthy established sessions survive 6s/9s/10.5s (msgs_ack >= 88B!);
+            // fast reaps require kernelStalled or hitting the 65s/90s non-stalled safety ceiling.
             boolean[] reapedMain = new boolean[1];
             check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 2_200L, reapedMain) == 0,
                     "Un-stalled direct Main-DC must stay open past 2,200ms");
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 5_999L, reapedMain) == 0,
-                    "Direct/L3/Media must stay open at 5,999ms");
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 10_500L, reapedMain) == 0,
+                    "Healthy established Direct/L3/Media must stay open at 10,500ms when !kernelStalled");
             check(!reapedMain[0] && replenishCount.get() == 0, "No replenish before Main-DC reap");
 
-            // At 6.0s -> ONLY Media-DC reaped (reapedMain=false); Main-DC direct & L3 stay open!
-            int rMedia = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 6_000L, reapedMain);
-            check(rMedia == 1 && !reapedMain[0] && upMedia.closed && !upDirect.closed && !upL3.closed,
-                    "Media-DC half-open request MUST be reaped at 6,000ms while healthy Main-DC stays open");
-
-            // Before 9.0s -> direct Main-DC still open; at 9.0s -> ONLY direct Main-DC reaped + replenish!
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 8_999L, reapedMain) == 0,
-                    "Un-stalled direct Main-DC must stay open at 8,999ms");
+            // At 65.0s -> Media-DC and direct Main-DC hit non-stalled safety ceiling (L3 Main-DC stays open until 90s!)
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 64_999L, reapedMain) == 0,
+                    "Un-stalled direct Main-DC & Media-DC must stay open at 64,999ms");
             long rstStartNs = System.nanoTime();
-            int rDirect = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 9_000L, reapedMain);
-            check(rDirect == 1 && reapedMain[0],
-                    "180B half-open un-stalled direct Main-DC MUST reap at 9,000ms ceiling, got " + rDirect);
-            check(upDirect.closed && mainDirectPair[1].isClosed(), "Direct Main-DC socket must be closed");
+            int rDirectAndMedia = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 65_000L, reapedMain);
+            check(rDirectAndMedia == 2 && reapedMain[0] && upMedia.closed && upDirect.closed && !upL3.closed,
+                    "Un-stalled direct Main-DC + Media-DC MUST reap at 65,000ms ceiling while L3 stays open, got " + rDirectAndMedia);
+            check(mainDirectPair[1].isClosed(), "Direct Main-DC socket must be closed");
             check(replenishCount.get() == 1, "Reaping dead Main-DC MUST trigger async hot-pool replenish");
             // Client peer wakes up immediately (<200ms) via TCP RST / EOF
             mainDirectPair[0].setSoTimeout(300);
@@ -245,12 +241,12 @@ public final class ColgramCg42ZeroLagBypassTest {
             long rstMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - rstStartNs);
             check(peerWoke && rstMs < 200L, "TCP-RST must wake local client peer in <200ms, took " + rstMs + "ms");
 
-            // At 10.499s -> L3 Main-DC still open; at 10.5s -> L3 Main-DC reaped!
-            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 10_499L, reapedMain) == 0,
-                    "Un-stalled L3 Main-DC must stay open at 10,499ms");
-            int rL3 = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 10_500L, reapedMain);
+            // At 89.999s -> L3 Main-DC still open; at 90.0s -> L3 Main-DC reaped!
+            check(ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 89_999L, reapedMain) == 0,
+                    "Un-stalled L3 Main-DC must stay open at 89,999ms");
+            int rL3 = ColgramDpiBypass.reapSilentWriteDeadSessionsAt(t0 + 500L + 90_000L, reapedMain);
             check(rL3 == 1 && reapedMain[0] && upL3.closed,
-                    "L3/MASQUE Main-DC 180B sendMessage MUST reap at 10,500ms ceiling");
+                    "L3/MASQUE Main-DC 180B sendMessage MUST reap at 90,000ms ceiling");
             check(replenishCount.get() == 2, "Reaping dead L3 Main-DC MUST trigger replenish");
 
             // Idle Main-DC (0 TX) and tiny-ack Main-DC (24B < 48B) MUST NEVER be reaped even at +120s!
@@ -263,13 +259,13 @@ public final class ColgramCg42ZeroLagBypassTest {
             check(!upIdle.closed && !idleMainPair[1].isClosed(), "Idle Main-DC must remain 100% open");
             check(!upTinyAck.closed && !tinyAckPair[1].isClosed(), "Tiny-ack Main-DC must remain 100% open");
 
-            // reapStaleSessionsAt with 180B TX reaps cleanly at 8s (NOT 45s!)
+            // CG50 P0-1: reapStaleSessionsAt protects non-stalled established 180B sessions until 65s ceiling!
             sTiny.onClientTx(t0 + 121_000L, 180); // now total >= 48B
-            check(ColgramDpiBypass.reapStaleSessionsAt(t0 + 121_000L + 7_999L, 8_000L, 0L) == 0,
-                    "180B established session must wait until 8,000ms in reapStaleSessionsAt");
-            check(ColgramDpiBypass.reapStaleSessionsAt(t0 + 121_000L + 8_000L, 8_000L, 0L) == 1
+            check(ColgramDpiBypass.reapStaleSessionsAt(t0 + 121_000L + 10_000L, 8_000L, 0L) == 0,
+                    "CG50: Non-stalled 180B established session must NOT reap at 10s in reapStaleSessionsAt");
+            check(ColgramDpiBypass.reapStaleSessionsAt(t0 + 121_000L + 65_000L, 8_000L, 0L) == 1
                             && upTinyAck.closed,
-                    "180B established session MUST reap at 8,000ms (no 45s floor / no 256B blind spot!)");
+                    "CG50: Non-stalled 180B established session reaps at 65,000ms ceiling");
 
             // Live 500ms watchdog stays 0Hz when idle (0 unanswered TX), starts on unanswered TX,
             // and stops immediately once answered or unregistered!

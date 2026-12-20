@@ -1047,12 +1047,13 @@ class Cg18FixLocksTest(unittest.TestCase):
     def test_workstream_a_local_stability_and_system_dpi_locks(self):
         pm = _read(CORE / "ColgramProxyManager.java")
         tick = _extract_method(pm, "private static void connectionWatchdogTick()")
-        self.assertIn("if (hasSystemVpn(ctx) || state < 0", tick)
+        self.assertIn("boolean sysVpn = hasSystemVpn(ctx);", tick)
+        self.assertIn("if (sysVpn || state < 0", tick)
         self.assertIn("if (liveForState)", tick)
         self.assertLess(tick.index("if (liveForState)"), tick.index("reapStaleSessions(45_000L, 0L)"))
         self.assertNotIn("reapStaleSessions(12_000L", tick)
         sched = _extract_method(pm, "private static void ensureLocalWatchSchedulerRunning()")
-        self.assertIn("if (!isTelegramConnected())", sched)
+        self.assertIn("if (!isAnyAccountTelegramConnected())", sched)
         self.assertIn("ColgramDpiBypass.reapStaleSessions(45_000L, 0L);", sched)
         stall = _extract_method(pm, "private static void refreshBypassAfterLocalStall()")
         self.assertIn("reapStaleSessions(25_000L, 120_000L);", stall)
@@ -1067,14 +1068,15 @@ class Cg18FixLocksTest(unittest.TestCase):
 
         fg = _read(CORE / "ColgramForegroundService.java")
         doze = _extract_method(fg, "static void handleDozeKeepalivePulse(")
-        self.assertIn("!ColgramProxyManager.isTelegramConnected()", doze)
-        self.assertIn("ColgramDpiBypass.reapStaleSessions(10_000L, 0L);", doze)
+        self.assertIn("isAnyAccountTelegramConnected()", doze)
+        self.assertIn("boolean disconnected = !tgConnectedNow;", doze)
+        self.assertIn("ColgramDpiBypass.reapStaleSessions(30_000L, 0L);", doze)
 
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
             "L3_PIN_MONITOR",
             "compareRelaysByStability",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "SYSTEM_WIDE_SESSIONS",
             "MAX_SYSTEM_WIDE_SESSIONS = 384",
             "systemWideWorkerPool",
@@ -1242,8 +1244,8 @@ class Cg19FixLocksTest(unittest.TestCase):
             "onClientTx(long",
             "txBytesSinceReply",
             "flushSystemDpiDnsCache(",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
-            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 40_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -1954,7 +1956,7 @@ class Cg25FixLocksTest(unittest.TestCase):
             "MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES = 48L;",
             "CONNECT_FAILURE_BASE_DELAY_MS = 400L;",
             "CONNECT_FAILURE_MAX_DELAY_MS = 4000L;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "private static boolean ownsListener(ServerSocket listener, long generation)",
         ):
             self.assertIn(sym, dpi, sym)
@@ -2182,10 +2184,10 @@ class Cg26FixLocksTest(unittest.TestCase):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
             "keepaliveParamsForMode(",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
-            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 40_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
-            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -2193,7 +2195,7 @@ class Cg26FixLocksTest(unittest.TestCase):
         for sym in (
             "applyAdaptiveWsKeepalive(",
             "applyAdaptiveWsKeepaliveToSocket(",
-            "ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode)",
+            "ColgramDpiBypass.keepaliveParamsForMode(cellularNetwork, mode, mainDc)",
             "ns.setKeepalive(p[0], p[1], p[2], p[3]);",
         ):
             self.assertIn(sym, wss, sym)
@@ -2284,8 +2286,8 @@ class Cg27FixLocksTest(unittest.TestCase):
             "reapStalledTcpSessions(",
             "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
             "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
-            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "clearConnectionFailureBackoff(boolean wipePersistedHints, boolean runWsWarmup)",
         ):
             self.assertIn(sym, dpi, sym)
@@ -2726,8 +2728,8 @@ class Cg29FixLocksTest(unittest.TestCase):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
             "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
-            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
-            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
+            "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
+            "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
             "LIVE_MAIN_DC_MAX_PENDING_TX_MS = 20_000L;",
             "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
@@ -2871,7 +2873,7 @@ class Cg30FixLocksTest(unittest.TestCase):
             "isSessionEffectivelyStalled(",
             "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
             "MAX_WORKER_POOL_THREADS = 24;",
-            "MAX_HANDSHAKE_POOL_THREADS = 24;",
+            "MAX_HANDSHAKE_POOL_THREADS = 32;",
             "MAX_DIAL_RACE_THREADS = 32;",
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",

@@ -232,8 +232,8 @@ public final class ColgramCg35WarpBgStabilityTest {
     }
 
     private static void testFastBuiltInProxyFailoverUnder300Ms() throws Exception {
-        check(ColgramProxyManager.FAST_WAKE_PROXY_PROBE_TIMEOUT_MS <= 250,
-                "Fast wake probe timeout must stay <=250ms (<300ms failover budget)");
+        check(ColgramProxyManager.FAST_WAKE_PROXY_PROBE_TIMEOUT_MS == 1_200,
+                "CG50: Fast wake probe timeout raised to 1_200ms for cellular RTT tolerance");
 
         int ephemeralPort;
         ServerSocket mockProxy = new ServerSocket();

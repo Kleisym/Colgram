@@ -278,7 +278,7 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
 
             lm = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/messenger/LiteMode.java")
             self.assertIn("// colgram-cg44-litemode-adaptive", lm)
-            self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(", lm)
+            self.assertIn("!org.colgram.core.ColgramOptimizer.snapshotMotionState(", lm)
             self.assertIn("ColgramTrafficSaver.isSmartOrUltraSaverActive(", lm)
             self.assertIn("ColgramPowerGuard.isPowerSaveMode(ApplicationLoader.applicationContext)", lm)
 
@@ -293,7 +293,7 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
 
             da = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
             self.assertIn("// colgram-cg44-blur-adaptive-interval", da)
-            self.assertIn("ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())", da)
+            self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(getParentActivity())", da)
             self.assertNotIn("nowMs - colgramLastBlurInvalidateMs >= 16L", da)
 
             # 7. C++ tgnet fixes

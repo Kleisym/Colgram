@@ -4,6 +4,8 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlarmManager;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
@@ -19,12 +21,17 @@ import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
+import android.text.Html;
 import android.text.InputType;
 import android.text.SpannableString;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.StrikethroughSpan;
+import android.text.style.StyleSpan;
+import android.text.style.URLSpan;
+import android.text.style.UnderlineSpan;
 import android.util.TypedValue;
 import android.view.ActionMode;
 import android.view.Gravity;
@@ -83,11 +90,17 @@ import org.telegram.ui.Components.Switch;
 import org.telegram.ui.Components.TextStyleSpan;
 import org.telegram.ui.Components.URLSpanReplacement;
 import org.telegram.ui.Components.URLSpanUserMention;
+import org.xml.sax.Attributes;
+import org.xml.sax.ContentHandler;
+import org.xml.sax.Locator;
+import org.xml.sax.SAXException;
+import org.xml.sax.XMLReader;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -1965,6 +1978,16 @@ public class ColgramBroadcastActivity extends BaseFragment {
         // Telegram-native EditTextCaption supporting Premium AnimatedEmojiSpan, QuoteSpan, TextStyleSpan, URLSpanReplacement
         final EditTextCaption editText = new EditTextCaption(act, resourceProvider) {
             @Override
+            public boolean onTextContextMenuItem(int id) {
+                if (id == android.R.id.paste) {
+                    if (handleTemplateRichPaste(this, lastSel, suppressWatchers, applyingPending, pendingInsert, updateToolbarRef[0])) {
+                        return true;
+                    }
+                }
+                return super.onTextContextMenuItem(id);
+            }
+
+            @Override
             protected void extendActionMode(ActionMode mode, Menu menu) {
                 ChatActivity.fillActionModeMenu(menu, null, true, true);
                 super.extendActionMode(mode, menu);
@@ -2462,7 +2485,8 @@ public class ColgramBroadcastActivity extends BaseFragment {
             String finalText = box[0] == null ? "" : box[0].toString();
             ColgramColemailerEngine.ParsedPost parsed = ColgramColemailerEngine.extractButtonsFromPost(finalText);
             List<ColgramColemailerEngine.TextEntity> converted =
-                    ColgramNativeColemailerBridge.fromTlMessageEntities(tl, parsed.body.length());
+                    mergeTemplateBlockquoteEntities(
+                            ColgramNativeColemailerBridge.fromTlMessageEntities(tl, parsed.body.length()));
             camp.text = parsed.body;
             camp.setEntities(converted);
             camp.buttons.clear();
@@ -2609,21 +2633,16 @@ public class ColgramBroadcastActivity extends BaseFragment {
         Emoji.replaceEmoji(ssb, fm, false, null);
 
         if (!blockquotes.isEmpty()) {
-            // Apply quotes back-to-front by descending offset so QuoteSpan.putQuoteToEditable's
-            // inserted '\n' boundaries never shift earlier entity offsets!
-            Collections.sort(blockquotes, (a, b) -> Integer.compare(b.offset, a.offset));
+            List<TemplateQuoteRange> quoteRanges = new ArrayList<>(blockquotes.size());
             for (int i = 0; i < blockquotes.size(); i++) {
                 ColgramColemailerEngine.TextEntity bq = blockquotes.get(i);
                 int s = Math.max(0, Math.min(bq.offset, ssb.length()));
                 int e = Math.max(s, Math.min(bq.offset + bq.length, ssb.length()));
                 if (e > s) {
-                    if (forEditable) {
-                        QuoteSpan.putQuoteToEditable(ssb, s, e, bq.collapsed);
-                    } else {
-                        QuoteSpan.putQuote(ssb, s, e, bq.collapsed);
-                    }
+                    quoteRanges.add(new TemplateQuoteRange(s, e, bq.collapsed));
                 }
             }
+            applyMergedTemplateQuotesDescending(ssb, quoteRanges, forEditable);
         }
 
         if (buttons != null && !buttons.isEmpty()) {
@@ -2741,6 +2760,633 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     ed.delete(hs, he);
                 }
             }
+        }
+    }
+
+    private static final class TemplateQuoteRange {
+        int start;
+        int end;
+        boolean collapsed;
+
+        TemplateQuoteRange(int start, int end, boolean collapsed) {
+            this.start = start;
+            this.end = end;
+            this.collapsed = collapsed;
+        }
+    }
+
+    private static final class TemplateOpenTag {
+        static final int KIND_NONE = 0;
+        static final int KIND_QUOTE = 1;
+        static final int KIND_CUSTOM_EMOJI = 2;
+        static final int KIND_SPOILER = 3;
+        static final int KIND_PRE = 4;
+        static final int KIND_CODE = 5;
+
+        final int kind;
+        final int start;
+        final boolean collapsed;
+        final String lang;
+        final long documentId;
+
+        TemplateOpenTag(int kind, int start, boolean collapsed, String lang, long documentId) {
+            this.kind = kind;
+            this.start = start;
+            this.collapsed = collapsed;
+            this.lang = lang;
+            this.documentId = documentId;
+        }
+    }
+
+    private static final class TemplateHtmlSpanHandler implements Html.TagHandler, ContentHandler {
+        private final ArrayList<TemplateQuoteRange> quotes = new ArrayList<>();
+        private final ArrayList<int[]> spoilers = new ArrayList<>();
+        private final ArrayList<TemplateOpenTag> pres = new ArrayList<>();
+        private final ArrayList<int[]> codes = new ArrayList<>();
+        private final ArrayList<TemplateOpenTag> customEmojis = new ArrayList<>();
+
+        private final ArrayDeque<Integer> tagKindStack = new ArrayDeque<>();
+        private final ArrayDeque<TemplateOpenTag> quoteStack = new ArrayDeque<>();
+        private final ArrayDeque<TemplateOpenTag> emojiStack = new ArrayDeque<>();
+        private final ArrayDeque<TemplateOpenTag> spoilerStack = new ArrayDeque<>();
+        private final ArrayDeque<TemplateOpenTag> preStack = new ArrayDeque<>();
+        private final ArrayDeque<TemplateOpenTag> codeStack = new ArrayDeque<>();
+
+        private ContentHandler wrapped;
+        private Editable output;
+
+        private static String attr(Attributes attrs, String name) {
+            if (attrs == null || name == null) return null;
+            for (int i = 0, n = attrs.getLength(); i < n; i++) {
+                String local = attrs.getLocalName(i);
+                String qName = attrs.getQName(i);
+                if (name.equalsIgnoreCase(local) || name.equalsIgnoreCase(qName)) {
+                    return attrs.getValue(i);
+                }
+            }
+            return null;
+        }
+
+        private static long parseLongSafe(String raw) {
+            if (TextUtils.isEmpty(raw)) return 0L;
+            try {
+                return Long.parseLong(raw.trim());
+            } catch (NumberFormatException ignored) {
+                return 0L;
+            }
+        }
+
+        @Override
+        public void handleTag(boolean opening, String tag, Editable out, XMLReader xmlReader) {
+            if (wrapped == null) {
+                output = out;
+                wrapped = xmlReader.getContentHandler();
+                xmlReader.setContentHandler(this);
+                tagKindStack.addLast(TemplateOpenTag.KIND_NONE);
+            }
+        }
+
+        @Override
+        public void startElement(String uri, String localName, String qName, Attributes attributes) throws SAXException {
+            String tag = !TextUtils.isEmpty(localName) ? localName : (qName == null ? "" : qName);
+            String lower = tag.toLowerCase(Locale.ROOT);
+            int len = output != null ? output.length() : 0;
+
+            if (lower.equals("animated-emoji") || lower.startsWith("animated-emoji") || lower.equals("tg-emoji")) {
+                String docRaw = attr(attributes, "data-document-id");
+                if (docRaw == null) docRaw = attr(attributes, "emoji-id");
+                if (docRaw == null) docRaw = attr(attributes, "document-id");
+                long docId = parseLongSafe(docRaw);
+                if (docId != 0L) {
+                    emojiStack.addLast(new TemplateOpenTag(TemplateOpenTag.KIND_CUSTOM_EMOJI, len, false, null, docId));
+                    tagKindStack.addLast(TemplateOpenTag.KIND_CUSTOM_EMOJI);
+                    return;
+                }
+            } else if (lower.equals("blockquote")) {
+                String cls = attr(attributes, "class");
+                boolean collapsed = attr(attributes, "collapsed") != null
+                        || attr(attributes, "data-collapsed") != null
+                        || (cls != null && cls.contains("telegram-collapsed-quote"));
+                quoteStack.addLast(new TemplateOpenTag(TemplateOpenTag.KIND_QUOTE, len, collapsed, null, 0L));
+                tagKindStack.addLast(TemplateOpenTag.KIND_QUOTE);
+                return;
+            } else if (lower.equals("details")) {
+                quoteStack.addLast(new TemplateOpenTag(TemplateOpenTag.KIND_QUOTE, len, true, null, 0L));
+                tagKindStack.addLast(TemplateOpenTag.KIND_QUOTE);
+                return;
+            } else if (lower.equals("spoiler") || lower.equals("tg-spoiler")) {
+                spoilerStack.addLast(new TemplateOpenTag(TemplateOpenTag.KIND_SPOILER, len, false, null, 0L));
+                tagKindStack.addLast(TemplateOpenTag.KIND_SPOILER);
+                return;
+            } else if (lower.equals("span")) {
+                String cls = attr(attributes, "class");
+                if (cls != null && cls.contains("tg-spoiler")) {
+                    spoilerStack.addLast(new TemplateOpenTag(TemplateOpenTag.KIND_SPOILER, len, false, null, 0L));
+                    tagKindStack.addLast(TemplateOpenTag.KIND_SPOILER);
+                    return;
+                }
+            } else if (lower.equals("pre")) {
+                String lang = attr(attributes, "language");
+                if (lang == null) lang = attr(attributes, "lang");
+                if (lang == null) lang = attr(attributes, "lng");
+                preStack.addLast(new TemplateOpenTag(TemplateOpenTag.KIND_PRE, len, false, lang, 0L));
+                tagKindStack.addLast(TemplateOpenTag.KIND_PRE);
+                return;
+            } else if (lower.equals("code")) {
+                codeStack.addLast(new TemplateOpenTag(TemplateOpenTag.KIND_CODE, len, false, null, 0L));
+                tagKindStack.addLast(TemplateOpenTag.KIND_CODE);
+                return;
+            }
+
+            tagKindStack.addLast(TemplateOpenTag.KIND_NONE);
+            wrapped.startElement(uri, localName, qName, attributes);
+        }
+
+        @Override
+        public void endElement(String uri, String localName, String qName) throws SAXException {
+            int kind = tagKindStack.isEmpty() ? TemplateOpenTag.KIND_NONE : tagKindStack.removeLast();
+            int len = output != null ? output.length() : 0;
+            if (kind == TemplateOpenTag.KIND_CUSTOM_EMOJI) {
+                if (!emojiStack.isEmpty()) {
+                    TemplateOpenTag open = emojiStack.removeLast();
+                    if (len > open.start) {
+                        customEmojis.add(open);
+                        customEmojiEnds.add(len);
+                    }
+                }
+                return;
+            } else if (kind == TemplateOpenTag.KIND_QUOTE) {
+                if (!quoteStack.isEmpty()) {
+                    TemplateOpenTag open = quoteStack.removeLast();
+                    if (len > open.start) {
+                        quotes.add(new TemplateQuoteRange(open.start, len, open.collapsed));
+                    }
+                }
+                return;
+            } else if (kind == TemplateOpenTag.KIND_SPOILER) {
+                if (!spoilerStack.isEmpty()) {
+                    TemplateOpenTag open = spoilerStack.removeLast();
+                    if (len > open.start) {
+                        spoilers.add(new int[]{open.start, len});
+                    }
+                }
+                return;
+            } else if (kind == TemplateOpenTag.KIND_PRE) {
+                if (!preStack.isEmpty()) {
+                    TemplateOpenTag open = preStack.removeLast();
+                    if (len > open.start) {
+                        pres.add(open);
+                        preEnds.add(len);
+                    }
+                }
+                return;
+            } else if (kind == TemplateOpenTag.KIND_CODE) {
+                if (!codeStack.isEmpty()) {
+                    TemplateOpenTag open = codeStack.removeLast();
+                    if (len > open.start) {
+                        codes.add(new int[]{open.start, len});
+                    }
+                }
+                return;
+            }
+            wrapped.endElement(uri, localName, qName);
+        }
+
+        private final ArrayList<Integer> customEmojiEnds = new ArrayList<>();
+        private final ArrayList<Integer> preEnds = new ArrayList<>();
+
+        @Override public void setDocumentLocator(Locator locator) { wrapped.setDocumentLocator(locator); }
+        @Override public void startDocument() throws SAXException { wrapped.startDocument(); }
+        @Override public void endDocument() throws SAXException { wrapped.endDocument(); }
+        @Override public void startPrefixMapping(String prefix, String uri) throws SAXException { wrapped.startPrefixMapping(prefix, uri); }
+        @Override public void endPrefixMapping(String prefix) throws SAXException { wrapped.endPrefixMapping(prefix); }
+        @Override public void characters(char[] ch, int start, int length) throws SAXException { wrapped.characters(ch, start, length); }
+        @Override public void ignorableWhitespace(char[] ch, int start, int length) throws SAXException { wrapped.ignorableWhitespace(ch, start, length); }
+        @Override public void processingInstruction(String target, String data) throws SAXException { wrapped.processingInstruction(target, data); }
+        @Override public void skippedEntity(String name) throws SAXException { wrapped.skippedEntity(name); }
+    }
+
+    private static List<TemplateQuoteRange> mergeTemplateQuoteRanges(
+            CharSequence text, List<TemplateQuoteRange> raw, boolean trimEdgeNewlines) {
+        if (raw == null || raw.isEmpty() || text == null || text.length() == 0) {
+            return Collections.emptyList();
+        }
+        int maxLen = text.length();
+        ArrayList<TemplateQuoteRange> cleaned = new ArrayList<>(raw.size());
+        for (int i = 0; i < raw.size(); i++) {
+            TemplateQuoteRange r = raw.get(i);
+            if (r == null) continue;
+            int s = Math.max(0, Math.min(r.start, maxLen));
+            int e = Math.max(s, Math.min(r.end, maxLen));
+            if (trimEdgeNewlines) {
+                while (s < e && text.charAt(s) == '\n') s++;
+                while (e > s && text.charAt(e - 1) == '\n') e--;
+            }
+            if (e > s) {
+                cleaned.add(new TemplateQuoteRange(s, e, r.collapsed));
+            }
+        }
+        if (cleaned.isEmpty()) return Collections.emptyList();
+        Collections.sort(cleaned, (a, b) -> {
+            int c = Integer.compare(a.start, b.start);
+            return c != 0 ? c : Integer.compare(b.end, a.end);
+        });
+        ArrayList<TemplateQuoteRange> merged = new ArrayList<>(cleaned.size());
+        TemplateQuoteRange cur = new TemplateQuoteRange(cleaned.get(0).start, cleaned.get(0).end, cleaned.get(0).collapsed);
+        for (int i = 1; i < cleaned.size(); i++) {
+            TemplateQuoteRange next = cleaned.get(i);
+            // Merge overlapping or directly-adjacent ranges (e.g., split mid-line blockquotes)
+            if (next.start <= cur.end) {
+                if (next.end > cur.end) cur.end = next.end;
+                cur.collapsed = cur.collapsed || next.collapsed;
+            } else {
+                merged.add(cur);
+                cur = new TemplateQuoteRange(next.start, next.end, next.collapsed);
+            }
+        }
+        merged.add(cur);
+        return merged;
+    }
+
+    private static void applyMergedTemplateQuotesDescending(
+            SpannableStringBuilder ssb, List<TemplateQuoteRange> raw, boolean forEditable) {
+        List<TemplateQuoteRange> merged = mergeTemplateQuoteRanges(ssb, raw, forEditable);
+        if (merged.isEmpty()) return;
+        // Apply strictly back-to-front so QuoteSpan.putQuoteToEditable's inserted '\n'
+        // boundaries can never shift earlier quote or AnimatedEmojiSpan offsets.
+        for (int i = merged.size() - 1; i >= 0; i--) {
+            TemplateQuoteRange r = merged.get(i);
+            int s = Math.max(0, Math.min(r.start, ssb.length()));
+            int e = Math.max(s, Math.min(r.end, ssb.length()));
+            if (e <= s) continue;
+            if (forEditable) {
+                QuoteSpan.putQuoteToEditable(ssb, s, e, r.collapsed);
+            } else {
+                QuoteSpan.putQuote(ssb, s, e, r.collapsed);
+            }
+        }
+    }
+
+    private static List<ColgramColemailerEngine.TextEntity> mergeTemplateBlockquoteEntities(
+            List<ColgramColemailerEngine.TextEntity> src) {
+        if (src == null || src.size() <= 1) return src;
+        ArrayList<TemplateQuoteRange> rawQuotes = null;
+        ArrayList<ColgramColemailerEngine.TextEntity> others = null;
+        for (int i = 0; i < src.size(); i++) {
+            ColgramColemailerEngine.TextEntity e = src.get(i);
+            if (e != null && "blockquote".equals(e.type) && e.offset >= 0 && e.length > 0) {
+                if (rawQuotes == null) rawQuotes = new ArrayList<>();
+                rawQuotes.add(new TemplateQuoteRange(e.offset, e.offset + e.length, e.collapsed));
+            } else if (e != null) {
+                if (others == null) others = new ArrayList<>(src.size());
+                others.add(e);
+            }
+        }
+        if (rawQuotes == null || rawQuotes.size() <= 1) return src;
+        Collections.sort(rawQuotes, (a, b) -> {
+            int c = Integer.compare(a.start, b.start);
+            return c != 0 ? c : Integer.compare(b.end, a.end);
+        });
+        ArrayList<ColgramColemailerEngine.TextEntity> out = others != null ? others : new ArrayList<>(rawQuotes.size());
+        TemplateQuoteRange cur = rawQuotes.get(0);
+        for (int i = 1; i < rawQuotes.size(); i++) {
+            TemplateQuoteRange next = rawQuotes.get(i);
+            if (next.start <= cur.end) {
+                if (next.end > cur.end) cur.end = next.end;
+                cur.collapsed = cur.collapsed || next.collapsed;
+            } else {
+                out.add(new ColgramColemailerEngine.TextEntity(
+                        "blockquote", cur.start, cur.end - cur.start, 0L, "", "", cur.collapsed, 0L));
+                cur = next;
+            }
+        }
+        out.add(new ColgramColemailerEngine.TextEntity(
+                "blockquote", cur.start, cur.end - cur.start, 0L, "", "", cur.collapsed, 0L));
+        return out;
+    }
+
+    private static boolean hasTemplateQuoteAtSelection(Editable ed, int start, int end) {
+        if (ed == null || ed.length() == 0) return false;
+        QuoteSpan.QuoteStyleSpan[] spans = ed.getSpans(start, end, QuoteSpan.QuoteStyleSpan.class);
+        if (spans != null) {
+            for (QuoteSpan.QuoteStyleSpan qs : spans) {
+                int ss = ed.getSpanStart(qs);
+                int se = ed.getSpanEnd(qs);
+                if (start == end ? (ss <= start && start <= se) : (ss < end && se > start)) {
+                    return true;
+                }
+            }
+        }
+        QuoteSpan[] qSpans = ed.getSpans(start, end, QuoteSpan.class);
+        if (qSpans != null) {
+            for (QuoteSpan qs : qSpans) {
+                int ss = ed.getSpanStart(qs);
+                int se = ed.getSpanEnd(qs);
+                if (start == end ? (ss <= start && start <= se) : (ss < end && se > start)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private SpannableStringBuilder parseTemplateHtmlForPaste(
+            String rawHtml, Paint.FontMetricsInt fm, boolean stripQuotes) {
+        if (TextUtils.isEmpty(rawHtml)) return null;
+        String normalizedHtml = rawHtml.replace("\r\n", "\n").replace('\r', '\n');
+        TemplateHtmlSpanHandler handler = new TemplateHtmlSpanHandler();
+        Spanned spanned;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            spanned = Html.fromHtml("<inject>" + normalizedHtml + "</inject>", Html.FROM_HTML_MODE_COMPACT, null, handler);
+        } else {
+            spanned = Html.fromHtml("<inject>" + normalizedHtml + "</inject>", null, handler);
+        }
+        if (spanned == null) return null;
+
+        SpannableStringBuilder ssb = new SpannableStringBuilder(spanned.toString());
+        int len = ssb.length();
+        if (len == 0) return ssb;
+
+        Object[] spans = spanned.getSpans(0, spanned.length(), Object.class);
+        ArrayList<TLRPC.MessageEntity> styleEntities = new ArrayList<>();
+        ArrayList<TemplateQuoteRange> quoteRanges = new ArrayList<>(handler.quotes);
+
+        if (spans != null) {
+            for (Object sp : spans) {
+                int s = Math.max(0, Math.min(spanned.getSpanStart(sp), len));
+                int e = Math.max(s, Math.min(spanned.getSpanEnd(sp), len));
+                if (e <= s) continue;
+                if (sp instanceof StyleSpan) {
+                    int st = ((StyleSpan) sp).getStyle();
+                    if ((st & Typeface.BOLD) != 0) {
+                        TLRPC.TL_messageEntityBold ent = new TLRPC.TL_messageEntityBold();
+                        ent.offset = s;
+                        ent.length = e - s;
+                        styleEntities.add(ent);
+                    }
+                    if ((st & Typeface.ITALIC) != 0) {
+                        TLRPC.TL_messageEntityItalic ent = new TLRPC.TL_messageEntityItalic();
+                        ent.offset = s;
+                        ent.length = e - s;
+                        styleEntities.add(ent);
+                    }
+                } else if (sp instanceof UnderlineSpan) {
+                    TLRPC.TL_messageEntityUnderline ent = new TLRPC.TL_messageEntityUnderline();
+                    ent.offset = s;
+                    ent.length = e - s;
+                    styleEntities.add(ent);
+                } else if (sp instanceof StrikethroughSpan) {
+                    TLRPC.TL_messageEntityStrike ent = new TLRPC.TL_messageEntityStrike();
+                    ent.offset = s;
+                    ent.length = e - s;
+                    styleEntities.add(ent);
+                } else if (sp instanceof android.text.style.QuoteSpan) {
+                    quoteRanges.add(new TemplateQuoteRange(s, e, false));
+                }
+            }
+        }
+        for (int[] sp : handler.spoilers) {
+            int s = Math.max(0, Math.min(sp[0], len));
+            int e = Math.max(s, Math.min(sp[1], len));
+            if (e > s) {
+                TLRPC.TL_messageEntitySpoiler ent = new TLRPC.TL_messageEntitySpoiler();
+                ent.offset = s;
+                ent.length = e - s;
+                styleEntities.add(ent);
+            }
+        }
+        if (!styleEntities.isEmpty()) {
+            MediaDataController.addTextStyleRuns(styleEntities, ssb, ssb);
+        }
+        for (int[] cd : handler.codes) {
+            int s = Math.max(0, Math.min(cd[0], len));
+            int e = Math.max(s, Math.min(cd[1], len));
+            if (e > s) {
+                applySimpleStyleSpan(ssb, s, e, TextStyleSpan.FLAG_STYLE_MONO);
+            }
+        }
+        for (int i = 0; i < handler.pres.size(); i++) {
+            TemplateOpenTag open = handler.pres.get(i);
+            int s = Math.max(0, Math.min(open.start, len));
+            int e = Math.max(s, Math.min(handler.preEnds.get(i), len));
+            if (e > s) {
+                if (!TextUtils.isEmpty(open.lang)) {
+                    TextStyleSpan.TextStyleRun preRun = new TextStyleSpan.TextStyleRun();
+                    preRun.flags = TextStyleSpan.FLAG_STYLE_MONO;
+                    preRun.lng = open.lang;
+                    ssb.setSpan(new CodeHighlighting.Span(false, 0, preRun, open.lang, ssb.subSequence(s, e).toString()),
+                            s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else {
+                    applySimpleStyleSpan(ssb, s, e, TextStyleSpan.FLAG_STYLE_MONO);
+                }
+            }
+        }
+        if (spans != null) {
+            for (Object sp : spans) {
+                if (!(sp instanceof URLSpan)) continue;
+                int s = Math.max(0, Math.min(spanned.getSpanStart(sp), len));
+                int e = Math.max(s, Math.min(spanned.getSpanEnd(sp), len));
+                if (e <= s) continue;
+                String url = ((URLSpan) sp).getURL();
+                if (TextUtils.isEmpty(url)) continue;
+                String label = ssb.subSequence(s, e).toString();
+                if (label.equals(url)) {
+                    ssb.setSpan(new URLSpan(url), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else {
+                    ssb.setSpan(new URLSpanReplacement(url), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+            }
+        }
+        for (int i = 0; i < handler.customEmojis.size(); i++) {
+            TemplateOpenTag open = handler.customEmojis.get(i);
+            int s = Math.max(0, Math.min(open.start, len));
+            int e = Math.max(s, Math.min(handler.customEmojiEnds.get(i), len));
+            if (e <= s || open.documentId == 0L) continue;
+            TLRPC.Document doc = null;
+            try {
+                doc = AnimatedEmojiDrawable.findDocument(currentAccount, open.documentId);
+            } catch (Throwable ignored) {}
+            AnimatedEmojiSpan emojiSpan = doc != null
+                    ? new AnimatedEmojiSpan(doc, fm)
+                    : new AnimatedEmojiSpan(open.documentId, fm);
+            emojiSpan.cacheType = AnimatedEmojiDrawable.getCacheTypeForEnterView();
+            ssb.setSpan(emojiSpan, s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+
+        Emoji.replaceEmoji(ssb, fm, false, null);
+        if (!stripQuotes && !quoteRanges.isEmpty()) {
+            applyMergedTemplateQuotesDescending(ssb, quoteRanges, true);
+        }
+        for (int i = ssb.length() - 1; i >= 0; i--) {
+            if (ssb.charAt(i) == '\r') {
+                if (i + 1 < ssb.length() && ssb.charAt(i + 1) == '\n') {
+                    ssb.delete(i, i + 1);
+                } else {
+                    ssb.replace(i, i + 1, "\n");
+                }
+            }
+        }
+        return ssb;
+    }
+
+    private SpannableStringBuilder sanitizeSpannedClipForTemplate(
+            CharSequence source, Paint.FontMetricsInt fm, boolean stripQuotes) {
+        if (!(source instanceof Spanned)) return null;
+        CharSequence stripped = QuoteSpan.stripNewlineHacks(source);
+        if (!(stripped instanceof Spanned)) return null;
+        Spanned sp = (Spanned) stripped;
+        Object[] all = sp.getSpans(0, sp.length(), Object.class);
+        if (all == null || all.length == 0) return null;
+        boolean hasRich = false;
+        for (Object obj : all) {
+            if (obj instanceof QuoteSpan || obj instanceof QuoteSpan.QuoteStyleSpan
+                    || obj instanceof AnimatedEmojiSpan || obj instanceof TextStyleSpan
+                    || obj instanceof URLSpanReplacement || obj instanceof CodeHighlighting.Span
+                    || obj instanceof URLSpanUserMention) {
+                hasRich = true;
+                break;
+            }
+        }
+        if (!hasRich) return null;
+
+        SpannableStringBuilder ssb = new SpannableStringBuilder(sp.toString());
+        int len = ssb.length();
+        ArrayList<TemplateQuoteRange> quoteRanges = new ArrayList<>();
+        for (Object obj : all) {
+            int s = Math.max(0, Math.min(sp.getSpanStart(obj), len));
+            int e = Math.max(s, Math.min(sp.getSpanEnd(obj), len));
+            if (e <= s) continue;
+            if (obj instanceof QuoteSpan) {
+                quoteRanges.add(new TemplateQuoteRange(s, e, ((QuoteSpan) obj).isCollapsing));
+            } else if (obj instanceof QuoteSpan.QuoteStyleSpan) {
+                QuoteSpan qs = ((QuoteSpan.QuoteStyleSpan) obj).span;
+                quoteRanges.add(new TemplateQuoteRange(s, e, qs != null && qs.isCollapsing));
+            } else if (obj instanceof AnimatedEmojiSpan) {
+                AnimatedEmojiSpan src = (AnimatedEmojiSpan) obj;
+                long docId = src.getDocumentId();
+                TLRPC.Document doc = src.document;
+                if (doc == null && docId != 0L) {
+                    try { doc = AnimatedEmojiDrawable.findDocument(currentAccount, docId); } catch (Throwable ignored) {}
+                }
+                if (doc != null || docId != 0L) {
+                    AnimatedEmojiSpan copy = doc != null
+                            ? new AnimatedEmojiSpan(doc, fm)
+                            : new AnimatedEmojiSpan(docId, fm);
+                    copy.cacheType = AnimatedEmojiDrawable.getCacheTypeForEnterView();
+                    ssb.setSpan(copy, s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+            } else if (obj instanceof TextStyleSpan) {
+                TextStyleSpan.TextStyleRun srcRun = ((TextStyleSpan) obj).getTextStyleRun();
+                if (srcRun != null) {
+                    ssb.setSpan(new TextStyleSpan(new TextStyleSpan.TextStyleRun(srcRun)), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+            } else if (obj instanceof URLSpanReplacement) {
+                URLSpanReplacement srcUrl = (URLSpanReplacement) obj;
+                ssb.setSpan(new URLSpanReplacement(srcUrl.getURL(), srcUrl.getTextStyleRun()), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            } else if (obj instanceof URLSpanUserMention) {
+                URLSpanUserMention srcM = (URLSpanUserMention) obj;
+                ssb.setSpan(new URLSpanUserMention(srcM.getURL(), 3), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            } else if (obj instanceof CodeHighlighting.Span) {
+                CodeHighlighting.Span srcCode = (CodeHighlighting.Span) obj;
+                ssb.setSpan(new CodeHighlighting.Span(false, 0, srcCode.style, srcCode.lng, ssb.subSequence(s, e).toString()),
+                        s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        Emoji.replaceEmoji(ssb, fm, false, null);
+        if (!stripQuotes && !quoteRanges.isEmpty()) {
+            applyMergedTemplateQuotesDescending(ssb, quoteRanges, true);
+        }
+        for (int i = ssb.length() - 1; i >= 0; i--) {
+            if (ssb.charAt(i) == '\r') {
+                if (i + 1 < ssb.length() && ssb.charAt(i + 1) == '\n') {
+                    ssb.delete(i, i + 1);
+                } else {
+                    ssb.replace(i, i + 1, "\n");
+                }
+            }
+        }
+        return ssb;
+    }
+
+    private boolean handleTemplateRichPaste(
+            EditTextCaption editText,
+            int[] lastSel,
+            boolean[] suppressWatchers,
+            boolean[] applyingPending,
+            int[] pendingInsert,
+            Runnable updateToolbar) {
+        if (editText == null || editText.getContext() == null) return false;
+        try {
+            ClipboardManager cm = (ClipboardManager) editText.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipData clipData = cm != null ? cm.getPrimaryClip() : null;
+            if (clipData == null || clipData.getItemCount() == 0) return false;
+            Editable existing = editText.getText();
+            if (existing == null) return false;
+
+            int[] sel = resolveTemplateSelection(editText, existing, lastSel);
+            int start = sel[0];
+            int end = sel[1];
+            boolean insideExistingQuote = hasTemplateQuoteAtSelection(existing, start, end);
+            Paint.FontMetricsInt fm = editText.getPaint() != null ? editText.getPaint().getFontMetricsInt() : null;
+
+            SpannableStringBuilder pasted = null;
+            ClipData.Item item = clipData.getItemAt(0);
+            if (item != null && clipData.getDescription() != null && clipData.getDescription().hasMimeType("text/html")) {
+                String html = item.getHtmlText();
+                if (!TextUtils.isEmpty(html)) {
+                    pasted = parseTemplateHtmlForPaste(html, fm, insideExistingQuote);
+                }
+            }
+            if (pasted == null && item != null) {
+                pasted = sanitizeSpannedClipForTemplate(item.getText(), fm, insideExistingQuote);
+            }
+            if (pasted == null) {
+                return false;
+            }
+
+            boolean pastedStartsWithQuote = false;
+            boolean pastedEndsWithQuote = false;
+            QuoteSpan[] pastedQuotes = pasted.getSpans(0, pasted.length(), QuoteSpan.class);
+            if (pastedQuotes != null) {
+                for (QuoteSpan pq : pastedQuotes) {
+                    if (pasted.getSpanStart(pq) == 0) pastedStartsWithQuote = true;
+                    if (pasted.getSpanEnd(pq) == pasted.length()) pastedEndsWithQuote = true;
+                }
+            }
+
+            SpannableStringBuilder result = new SpannableStringBuilder(existing);
+            if (start > 0 && start <= result.length() && result.charAt(start - 1) != '\n' && pastedStartsWithQuote) {
+                pasted.insert(0, "\n");
+            }
+            if (end < result.length() && result.charAt(end) != '\n' && pastedEndsWithQuote) {
+                pasted.append('\n');
+            }
+            result.replace(start, end, pasted);
+
+            suppressWatchers[0] = true;
+            applyingPending[0] = true;
+            pendingInsert[1] = 0;
+            try {
+                editText.setText(result);
+                int nextPos = Math.max(0, Math.min(start + pasted.length(),
+                        editText.getText() != null ? editText.getText().length() : 0));
+                editText.setSelection(nextPos, nextPos);
+                lastSel[0] = nextPos;
+                lastSel[1] = nextPos;
+            } finally {
+                applyingPending[0] = false;
+                suppressWatchers[0] = false;
+            }
+            editText.updateAnimatedEmoji(true);
+            editText.invalidateQuotes(true);
+            editText.invalidateEffects();
+            if (updateToolbar != null) {
+                updateToolbar.run();
+            }
+            return true;
+        } catch (Throwable err) {
+            FileLog.e(err);
+            return false;
         }
     }
 

@@ -44,7 +44,7 @@ class MuMuContractsTest(unittest.TestCase):
 
     def test_private_path_only_uses_public_relays_after_opt_in(self):
         text = source("ColgramDpiBypass.java")
-        condition = re.search(r"if\s*\(([^{};]+hasReachableRelays\(\))\)\s*\{", text)
+        condition = re.search(r"if\s*\(([^{};]+hasReachableRelays\(\)[^{};]*)\)\s*\{", text)
         self.assertIsNotNone(condition)
         self.assertIn("ColgramConfig.isAutoProxyEnabled()", condition[1])
 

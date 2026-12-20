@@ -115,7 +115,7 @@ class Cg35StockTgVpnContractsTest(unittest.TestCase):
             "static boolean isTelegramFakeTlsHandshake(",
             "static boolean shouldUseSoftProtectFallback(",
             "static boolean isCoreProductionMtprotoDcIp(",
-            "dialFreshForDc(targetDc, protector, fdProtector, shouldUseSoftProtectFallback(call))",
+            "dialFreshForDc(\n                        targetDc, protector, fdProtector, shouldUseSoftProtectFallback(call), redialDeadlineMs);",
             "isTelegramFakeTlsHandshake(telegram, looksTls, sniHost)",
             "dialBudget, 0, 0, sockProt, fdProt, shouldUseSoftProtectFallback(call))",
         ):

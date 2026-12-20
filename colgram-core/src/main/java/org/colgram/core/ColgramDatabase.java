@@ -1482,6 +1482,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public boolean isMessageDeleted(int account, long dialogId, int messageId) {
         if (!isValidMessageIdForDialog(dialogId, messageId)) return false;
         prepareCacheForLookup();
+        // colgram-cg50-db-empty-fastpath
+        if (deletedMessagesByDialog.isEmpty()) return false;
         Set<Integer> dialogSet = deletedMessagesByDialog.get(accountDialogKey(account, dialogId));
         return dialogSet != null && dialogSet.contains(messageId);
     }
@@ -1495,6 +1497,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (dialogId == 0) return new java.util.ArrayList<>();
         int acc = normAccount(account);
         if (deletedCachesLoaded) {
+            if (deletedMessagesByDialog.isEmpty()) return new java.util.ArrayList<>();
             Set<Integer> cached = deletedMessagesByDialog.get(accountDialogKey(acc, dialogId));
             return (cached == null || cached.isEmpty())
                     ? new java.util.ArrayList<>()
@@ -1568,7 +1571,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void clearDialogDeletedMemoryOnly(int account, long dialogId) {
-        if (dialogId == 0) return;
+        if (dialogId == 0 || deletedDialogsCache.isEmpty()) return;
         deletedDialogsCache.remove(accountDialogKey(normAccount(account), dialogId));
     }
 
@@ -1591,6 +1594,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public boolean isDialogDeleted(int account, long dialogId) {
         if (dialogId == 0) return false;
         prepareCacheForLookup();
+        // colgram-cg50-db-empty-fastpath
+        if (deletedDialogsCache.isEmpty()) return false;
         return deletedDialogsCache.contains(accountDialogKey(account, dialogId));
     }
 
@@ -2108,6 +2113,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public boolean isCollapsedSpam(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return false;
         prepareCacheForLookup();
+        // colgram-cg50-db-empty-fastpath
+        if (collapsedSpamByDialog.isEmpty()) return false;
         ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey(account, dialogId));
         return m != null && m.containsKey(messageId);
     }
@@ -2119,6 +2126,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public String getCollapsedSpamReason(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return null;
         prepareCacheForLookup();
+        if (collapsedSpamByDialog.isEmpty()) return null;
         ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey(account, dialogId));
         return m != null ? m.get(messageId) : null;
     }
@@ -2130,8 +2138,10 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void removeCollapsedSpam(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return;
         int acc = normAccount(account);
-        ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey(acc, dialogId));
-        if (m != null) m.remove(messageId);
+        if (!collapsedSpamByDialog.isEmpty()) {
+            ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey(acc, dialogId));
+            if (m != null) m.remove(messageId);
+        }
         try {
             getWritableDatabase().delete(TABLE_COLLAPSED_SPAM,
                     COL_ACCOUNT + "=? AND " + COL_SPAM_DIALOG_ID + "=? AND " + COL_SPAM_MSG_ID + "=?",

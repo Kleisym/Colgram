@@ -111,17 +111,17 @@ public final class ColgramCg30ProxyBgTest {
         check(!ColgramProxyManager.shouldExtendBackgroundGraceDrain(20_000L, 24_000L, false, 2, 0),
                 "Must NOT extend before deadline");
 
-        // 0-result cooldown escalates exponentially 60s -> 180s -> 600s -> 1800s cap
-        check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 0) == 60_000L,
-                "0-result streak=0 Wi-Fi scan backoff must be 60s");
-        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 0) == 60_000L,
-                "0-result streak=0 cellular scan backoff must be 60s");
-        check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 1) == 180_000L,
-                "0-result streak=1 backoff must be 180s");
-        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 2) == 600_000L,
-                "0-result streak=2 backoff must be 600s");
-        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 3) == 1_800_000L,
-                "0-result streak>=3 backoff must cap at 1800s");
+        // 0-result cooldown escalates exponentially 30s -> 60s -> 180s -> 300s cap (CG50)
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 0) == 30_000L,
+                "0-result streak=0 Wi-Fi scan backoff must be 30s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 0) == 30_000L,
+                "0-result streak=0 cellular scan backoff must be 30s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 1) == 60_000L,
+                "0-result streak=1 backoff must be 60s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 2) == 180_000L,
+                "0-result streak=2 backoff must be 180s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 3) == 300_000L,
+                "0-result streak>=3 backoff must cap at 300s");
         check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 3) == 10L * 60_000L,
                 "Non-empty Wi-Fi cooldown remains 10m");
         check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 3) == 20L * 60_000L,

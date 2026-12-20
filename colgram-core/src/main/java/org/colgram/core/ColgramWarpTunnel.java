@@ -248,10 +248,10 @@ public final class ColgramWarpTunnel {
     /** Verifies live tunnel health and refreshes MASQUE heartbeat when waking from Doze / returning to foreground. */
     public static void onForegroundOrWake(Context ctx) {
         if (masqueSession) {
-            ColgramWarpMasqueTunnel.verifyLiveState(ctx, true);
-            if (masqueSession && ColgramWarpMasqueTunnel.isUp()) {
-                ColgramWarpMasqueTunnel.refreshHeartbeatIfActive(ctx);
+            if (ctx != null && ColgramWarpMasqueTunnel.isStateUpRaw()) {
+                ColgramMasqueVpnService.ping(ctx);
             }
+            ColgramWarpMasqueTunnel.verifyLiveStateOnWake(ctx, false);
         } else {
             verifyLiveState(ctx);
         }

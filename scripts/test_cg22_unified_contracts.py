@@ -32,7 +32,7 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
             "private static volatile long l3AwaitCooldownUntilMs = 0L;",
             "static java.util.List<String> buildL3ProbeDcIps(boolean includeIpv6)",
             "private static boolean isSessionListenerAlive(CallListener call, long generation)",
-            "skipDcBackoffSleep, wsHeadStartMs, call);",
+            "skipDcBackoffSleep, wsHeadStartMs, call, clientDeadlineMs);",
             "static boolean isL3RelayEligibleForRequest(",
             "replayRawMtprotoMultiLane(",
             "ColgramNativeDesync.MODE_SPLIT_BYTE1",
