@@ -1744,7 +1744,7 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
                 "        // colgram-cg54-probe-front-off-ui\n"
                 "        final String targetHost = proxyInfo.settings.getAddress();\n"
                 "        final int targetPort = proxyInfo.settings.getPort();\n"
-                "        Utilities.globalQueue.postRunnable(() -> {\n"
+                "        org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {\n"
                 "            org.colgram.core.ColgramLocalTcpFront opened = null;\n"
                 "            try {\n"
                 "                opened = new org.colgram.core.ColgramLocalTcpFront(targetHost, targetPort, true);\n"
@@ -1802,6 +1802,26 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             ),
             "ProxyListActivity allocate ColgramLocalTcpFront off UI thread (CG54)",
             marker="// colgram-cg54-probe-front-off-ui",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        // colgram-cg54-probe-front-off-ui\n"
+                    "        final String targetHost = proxyInfo.settings.getAddress();\n"
+                    "        final int targetPort = proxyInfo.settings.getPort();\n"
+                    "        Utilities.globalQueue.postRunnable(() -> {\n"
+                ),
+            ],
+            (
+                "        // colgram-cg54-probe-front-off-ui\n"
+                "        final String targetHost = proxyInfo.settings.getAddress();\n"
+                "        final int targetPort = proxyInfo.settings.getPort();\n"
+                "        org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {\n"
+            ),
+            "ProxyListActivity qualify org.telegram.messenger.Utilities in probe-front-off-ui (CG54 hotfix)",
+            marker="org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {\n            org.colgram.core.ColgramLocalTcpFront opened = null;",
             eol_patch_fn=eol_patch_fn,
         )
     norm_now, _ = _read_norm(path)
