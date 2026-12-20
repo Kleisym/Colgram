@@ -76,6 +76,7 @@ public final class ColgramCg27SpeedBypassTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testNativeIsTcpStalledFallbackAndReapBypassingBlindSpot();
             testHasLiveEstablishedMainDcSessionTightening();

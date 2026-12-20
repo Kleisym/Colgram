@@ -57,6 +57,7 @@ public final class ColgramCg36BypassMediaTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         testZeroClientInitiated0x89PingOnLiveApiws();
         testSeparateHotMainAndMediaPoolsAndVpnCompatibility();
         testZeroWaitSpoofedSniWssPrimaryFastPathAndBuffers();

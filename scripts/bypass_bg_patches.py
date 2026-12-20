@@ -5972,6 +5972,52 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     break;
                 }""",
         "ProxyListActivity.java unify hero card with plain Russian status",
+        superseded_marker="// colgram-cg51-netpulse-v2-hero",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        proxy_act,
+        [
+            """                    } else if (sysWideUp) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = colgramSystemDpiStatus();
+                    } else if (l3CascadeActive) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = "Резервный канал обхода активен";
+                    } else if (l3Exhausted) {
+                        accent = ColgramMenuChrome.COLOR_CRIMSON;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        subtitle = "Оператор блокирует прямое подключение · включите WARP или VPN";
+                    } else if (l3StrictDetected) {
+                        accent = ColgramMenuChrome.COLOR_AMBER;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        subtitle = "Подбираем резервный маршрут подключения…";""",
+        ],
+        """                    } else if (sysWideUp) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = colgramSystemDpiStatus();
+                    } else if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {
+                        // colgram-cg51-netpulse-v2-hero
+                        boolean v2Up = org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive();
+                        accent = v2Up ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_AMBER;
+                        badgeIcon = v2Up ? R.drawable.outline_shield_check : R.drawable.outline_shield_plain_24;
+                        subtitle = org.colgram.core.ColgramDpiBypass.unifiedUserStatus();
+                    } else if (l3CascadeActive) {
+                        accent = ColgramMenuChrome.COLOR_EMERALD;
+                        badgeIcon = R.drawable.outline_shield_check;
+                        subtitle = "Резервный канал обхода активен";
+                    } else if (l3Exhausted) {
+                        accent = ColgramMenuChrome.COLOR_CRIMSON;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        subtitle = "Оператор блокирует прямое подключение · включите WARP или VPN";
+                    } else if (l3StrictDetected) {
+                        accent = ColgramMenuChrome.COLOR_AMBER;
+                        badgeIcon = R.drawable.outline_shield_plain_24;
+                        subtitle = "Подбираем резервный маршрут подключения…";""",
+        "ProxyListActivity.java hero card NetPulse-Mobile V2 status (CG51)",
     )
     _patch_eol_variants(
         eol_patch_fn,

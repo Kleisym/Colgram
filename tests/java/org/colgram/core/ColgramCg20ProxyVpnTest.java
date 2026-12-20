@@ -388,6 +388,7 @@ public final class ColgramCg20ProxyVpnTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         testDohSniOverridePreservesSocks5DomainAtyp3();
         testProxyHopDesyncIsBytePreservingAndNoTlsSplit();
         testEligibleForL3RelayCascadeOverloadsAndLoopbackGuard();

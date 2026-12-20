@@ -70,6 +70,7 @@ public final class ColgramCg38DirectWssTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testClearBackoffNeverPoisonsDirectEpoch();
             testStrictL3ZeroRelaysDoesNotLaunchRawSynStorm();
@@ -84,11 +85,13 @@ public final class ColgramCg38DirectWssTest {
             ColgramProxyManager.clearPoolsForTest();
             ColgramProxyManager.setNetworkOfflineForTest(false);
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 
     private static void testClearBackoffNeverPoisonsDirectEpoch() {
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramTelegramWsBridge.resetNetworkState(false);
 
         // First establish a genuine direct Layer-1 success on the current epoch
@@ -131,6 +134,7 @@ public final class ColgramCg38DirectWssTest {
 
     private static void testStrictL3ZeroRelaysDoesNotLaunchRawSynStorm() throws Exception {
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramProxyManager.clearPoolsForTest();
         ColgramProxyManager.setNetworkOfflineForTest(false);
         ColgramTelegramWsBridge.resetNetworkState(false);

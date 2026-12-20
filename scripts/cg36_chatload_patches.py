@@ -4212,6 +4212,69 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         marker="// colgram-cg46-shimmer-14s-cap",
     )
 
+    # 2b. CG51: Under NetPulse-Mobile V2, ChatActivity's 9s/5s stalled-load kick calls MasqueH2Engine.onWakePulse()
+    #     instead of legacy WARP bridge probing / checkConnection() / reapWedgedUpdatingMainDcSessions(6s).
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                            if (colgramNeedGlobalKick) {\n"
+                "                                try {\n"
+                "                                    if (org.colgram.core.ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {\n"
+                "                                        org.colgram.core.ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);\n"
+                "                                    }\n"
+                "                                } catch (Throwable ignored) {}\n"
+                "                                try {\n"
+                "                                    if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "                                        getConnectionsManager().checkConnection();\n"
+                "                                    }\n"
+                "                                } catch (Throwable ignored) {}\n"
+                "                            }"
+            ),
+            (
+                "                            if (colgramNeedGlobalKick) {\n"
+                "                                try {\n"
+                "                                    if (org.colgram.core.ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {\n"
+                "                                        org.colgram.core.ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);\n"
+                "                                    }\n"
+                "                                } catch (Throwable ignored) {}\n"
+                "                                try {\n"
+                "                                    if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "                                        if (!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(6_000L)) {\n"
+                "                                            org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(6_000L);\n"
+                "                                        }\n"
+                "                                        getConnectionsManager().checkConnection();\n"
+                "                                    }\n"
+                "                                } catch (Throwable ignored) {}\n"
+                "                            }"
+            ),
+        ],
+        (
+            "                            if (colgramNeedGlobalKick) {\n"
+            "                                // colgram-cg51-netpulse-v2-chat9s\n"
+            "                                if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
+            "                                    try {\n"
+            "                                        org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+            "                                    } catch (Throwable ignored) {}\n"
+            "                                } else {\n"
+            "                                    try {\n"
+            "                                        if (org.colgram.core.ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {\n"
+            "                                            org.colgram.core.ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);\n"
+            "                                        }\n"
+            "                                    } catch (Throwable ignored) {}\n"
+            "                                    try {\n"
+            "                                        if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+            "                                            getConnectionsManager().checkConnection();\n"
+            "                                        }\n"
+            "                                    } catch (Throwable ignored) {}\n"
+            "                                }\n"
+            "                            }"
+        ),
+        "ChatActivity 9s/5s stalled-load kick delegates to MasqueH2Engine.onWakePulse() under NetPulse-Mobile V2 (CG51)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg51-netpulse-v2-chat9s",
+    )
+
     # 3. Clean up retry runnable in onFragmentDestroy
     changed |= _patch_eol_variants(
         path,

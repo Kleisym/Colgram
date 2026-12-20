@@ -95,6 +95,7 @@ public final class ColgramCg15FailoverTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testDefaultInstallInternalL3RescueAndNoSplitDc();
             testMaxAnonymityBlocksInternalL3AndPromptsWarp();
@@ -108,11 +109,13 @@ public final class ColgramCg15FailoverTest {
             ColgramDpiBypass.onDirectLayer1Success();
             ColgramSessionHygiene.resetEgressForNetworkChange();
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 
     private static void testDefaultInstallInternalL3RescueAndNoSplitDc() {
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramDpiBypass.onDirectLayer1Success();
         ColgramSessionHygiene.resetEgressForNetworkChange(1_000L);
 
@@ -139,6 +142,7 @@ public final class ColgramCg15FailoverTest {
         backing.put("auto_proxy_enabled", Boolean.FALSE);
         try {
             ColgramConfig.migrateAndLoadForTest(createSimplePrefs(backing));
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
             check(ColgramConfig.isMaxAnonymityEnabled(), "maxAnonymity enabled from prefs");
             check(!ColgramDpiBypass.isInternalL3RelayRescueAllowed(),
                     "maxAnonymity must block automatic public L3 relay rescue when autoProxy is off");
@@ -158,11 +162,13 @@ public final class ColgramCg15FailoverTest {
         } finally {
             ColgramDpiBypass.onDirectLayer1Success();
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 
     private static void testBoundedUpstreamStatusAndExhaustionTransitions() throws Exception {
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramDpiBypass.onDirectLayer1Success();
         check("локальный транспорт не запущен".equals(ColgramDpiBypass.upstreamStatusForBound(false)),
                 "Unbound status preserved");
@@ -400,6 +406,7 @@ public final class ColgramCg15FailoverTest {
 
     private static void testDohStrictL3ComssYandexWaveExtraction() {
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         List<ColgramDohResolver.Endpoint> remaining = ColgramDohResolver.orderedCandidatesForHost("vk.com");
         int initialCount = remaining.size();
         List<ColgramDohResolver.Endpoint> wave0 = ColgramDohResolver.extractStrictL3RuWave(remaining);
@@ -414,11 +421,13 @@ public final class ColgramCg15FailoverTest {
         backing.put("max_anonymity_enabled", Boolean.TRUE);
         try {
             ColgramConfig.migrateAndLoadForTest(createSimplePrefs(backing));
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
             List<ColgramDohResolver.Endpoint> anonRemaining = ColgramDohResolver.orderedCandidatesForHost("vk.com");
             List<ColgramDohResolver.Endpoint> anonWave = ColgramDohResolver.extractStrictL3RuWave(anonRemaining);
             check(anonWave.isEmpty(), "Max-anonymity must exclude Comss & Yandex RU endpoints");
         } finally {
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 }

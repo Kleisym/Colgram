@@ -823,8 +823,15 @@ public class ColgramDpiBypass {
         return ACTIVE_DIAL_SOCKETS.size();
     }
 
+    private static boolean isNetPulseV2() {
+        return ColgramConfig.isNetPulseMobileV2Enabled();
+    }
+
     /** Track 3 telemetry contract: live count of active relayed sessions. */
     public static int getActiveSessionCount() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.getActiveSessionCount();
+        }
         return ACTIVE_SESSIONS.size();
     }
 
@@ -835,6 +842,9 @@ public class ColgramDpiBypass {
 
     /** Track 3 telemetry contract: concise live bypass mode label for Custom UI / Settings. */
     public static String getLiveModeLabel() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.getLiveModeLabel();
+        }
         if (!bound) {
             return "Standby";
         }
@@ -860,12 +870,24 @@ public class ColgramDpiBypass {
                 : (net + " • Java Split v6");
     }
 
+    /** Honest live status string for NetPulse-Mobile V2 hero subtitle / status views. */
+    public static String unifiedUserStatus() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.unifiedUserStatus();
+        }
+        return upstreamStatus();
+    }
+
     /** Plain-language unified status pill for user-facing hero cards and telemetry headers. */
     public static String unifiedUserStatus(boolean systemWideActive, boolean externalVpn,
                                            boolean warpActive, boolean userProxyActive) {
         if (warpActive) return "WARP";
         if (externalVpn) return "VPN";
         if (userProxyActive) return "ПРОКСИ";
+        if (isNetPulseV2()) {
+            if (systemWideActive) return "ВСЕ ПРИЛОЖЕНИЯ";
+            return org.colgram.core.net.MasqueH2Engine.isConnected() ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ";
+        }
         if (!bound) return "ПОДКЛЮЧЕНИЕ";
         if (systemWideActive) return "ВСЕ ПРИЛОЖЕНИЯ";
         if (isL3RelayCascadeActive()
@@ -1483,6 +1505,7 @@ public class ColgramDpiBypass {
     }
 
     static void scheduleSilentWriteWatchdogIfNeeded() {
+        if (isNetPulseV2()) return;
         long now = safeElapsedRealtime();
         long delayMs = computeNextSilentWriteCheckDelayMs(now);
         if (delayMs < 0L) {
@@ -1493,6 +1516,7 @@ public class ColgramDpiBypass {
     }
 
     private static void ensureSilentWriteWatchdogStarted(long nowMs, long delayMs) {
+        if (isNetPulseV2()) return;
         if (ACTIVE_SESSIONS.isEmpty()) return;
         long targetDeadlineMs = nowMs + delayMs;
         synchronized (SILENT_WRITE_WATCHDOG_LOCK) {
@@ -1643,6 +1667,7 @@ public class ColgramDpiBypass {
     }
 
     static void scheduleIdleMainDcWatchdogIfNeeded() {
+        if (isNetPulseV2()) return;
         if (!hasLiveMainDcSession()) {
             maybeStopIdleMainDcWatchdogIfEmpty();
             return;
@@ -1661,6 +1686,7 @@ public class ColgramDpiBypass {
     }
 
     private static void scheduleIdleMainDcOneShotLocked(long delayMs) {
+        if (isNetPulseV2()) return;
         java.util.concurrent.ScheduledThreadPoolExecutor sched = idleMainDcScheduler;
         if (sched == null || sched.isShutdown()) {
             sched = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
@@ -1720,6 +1746,10 @@ public class ColgramDpiBypass {
     }
 
     public static boolean checkIdleMainDcKeepaliveIfNeeded() {
+        if (isNetPulseV2()) {
+            org.colgram.core.net.MasqueH2Engine.onWakePulse();
+            return org.colgram.core.net.MasqueH2Engine.isConnected();
+        }
         return checkIdleMainDcKeepaliveAt(safeElapsedRealtime(), isInteractiveOrAlwaysBackgroundActive());
     }
 
@@ -1808,6 +1838,12 @@ public class ColgramDpiBypass {
     }
 
     public static int reapSilentWriteDeadSessions(boolean[] outReapedMainDc) {
+        if (isNetPulseV2()) {
+            if (outReapedMainDc != null && outReapedMainDc.length > 0) {
+                outReapedMainDc[0] = false;
+            }
+            return 0;
+        }
         return reapSilentWriteDeadSessionsAt(safeElapsedRealtime(), outReapedMainDc);
     }
 
@@ -1935,11 +1971,18 @@ public class ColgramDpiBypass {
      * Never sends client WebSocket PING frames (Telegram /apiws drops on client PING).
      */
     public static int reapStaleSessions(long maxPendingReplyMs, long maxIdleMs) {
+        if (isNetPulseV2()) return 0;
         return reapStaleSessionsAt(safeElapsedRealtime(), maxPendingReplyMs, maxIdleMs, null);
     }
 
     public static int reapStaleSessionsReportMainDc(long maxPendingReplyMs, long maxIdleMs,
                                                     boolean[] outReapedMainDc) {
+        if (isNetPulseV2()) {
+            if (outReapedMainDc != null && outReapedMainDc.length > 0) {
+                outReapedMainDc[0] = false;
+            }
+            return 0;
+        }
         return reapStaleSessionsAt(safeElapsedRealtime(), maxPendingReplyMs, maxIdleMs, outReapedMainDc);
     }
 
@@ -1953,6 +1996,12 @@ public class ColgramDpiBypass {
     }
 
     public static int reapStalledTcpSessions(boolean[] outReapedMainDc) {
+        if (isNetPulseV2()) {
+            if (outReapedMainDc != null && outReapedMainDc.length > 0) {
+                outReapedMainDc[0] = false;
+            }
+            return 0;
+        }
         return reapStalledTcpSessionsAt(safeElapsedRealtime(), outReapedMainDc);
     }
 
@@ -1988,6 +2037,7 @@ public class ColgramDpiBypass {
      * loopback listener completely untouched.
      */
     public static int reapWedgedUpdatingMainDcSessions(long maxSilentRxMs) {
+        if (isNetPulseV2()) return 0;
         return reapWedgedUpdatingMainDcSessionsAt(safeElapsedRealtime(), maxSilentRxMs);
     }
 
@@ -2035,6 +2085,9 @@ public class ColgramDpiBypass {
     }
 
     public static boolean hasLiveEstablishedMainDcSession() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.isConnected();
+        }
         return hasLiveEstablishedMainDcSessionAt(safeElapsedRealtime(), false);
     }
 
@@ -2118,6 +2171,7 @@ public class ColgramDpiBypass {
     }
 
     public static int closeAllActiveSessions() {
+        if (isNetPulseV2()) return 0;
         networkEpoch.incrementAndGet();
         uiActiveNotifiedForRun.set(false);
         lastRxTimestampMs.set(0L);
@@ -2385,6 +2439,9 @@ public class ColgramDpiBypass {
         if (context != null) {
             android.content.Context app = context.getApplicationContext();
             appContext = app != null ? app : context;
+            if (isNetPulseV2()) {
+                return;
+            }
             try {
                 ColgramTelegramDcAddresses.init(appContext);
             } catch (Throwable ignored) {}
@@ -2589,6 +2646,7 @@ public class ColgramDpiBypass {
 
     /** True when the last L3 diagnostic proved RU-whitelist TCP SYN works while ALL Telegram WSS edges are dropped. */
     public static boolean isStrictL3WhitelistDetected() {
+        if (isNetPulseV2()) return false;
         return strictL3WhitelistDetected;
     }
 
@@ -2614,6 +2672,7 @@ public class ColgramDpiBypass {
 
     /** True when strict L3 blocking is confirmed, no relay is active, and bridge search is exhausted or disallowed. */
     public static boolean isL3SearchExhausted() {
+        if (isNetPulseV2()) return false;
         return isL3SearchExhaustedAt(safeElapsedRealtime());
     }
 
@@ -2634,6 +2693,9 @@ public class ColgramDpiBypass {
 
     /** True when automatic Layer-2 L3-relay cascade is actively carrying traffic on an L3-blocked network. */
     public static boolean isL3RelayCascadeActive() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.isConnected();
+        }
         long last = lastL3RelaySuccessAt;
         return strictL3WhitelistDetected && last > 0L
                 && (safeElapsedRealtime() - last) <= L3_RELAY_ACTIVE_WINDOW_MS;
@@ -2649,6 +2711,7 @@ public class ColgramDpiBypass {
      * {@link #onDirectLayer1Success()}; never clears {@code strictL3WhitelistDetected} on SYN alone.
      */
     public static boolean probeDirectWssEdgeSync() {
+        if (isNetPulseV2()) return false;
         android.net.VpnService sysVpn = activeSystemDpiVpn;
         ColgramDohResolver.SocketProtector prot = sysVpn != null ? sysVpn::protect : null;
         ColgramNativeDesync.FdProtector fdProt = sysVpn != null ? sysVpn::protect : null;
@@ -2921,6 +2984,7 @@ public class ColgramDpiBypass {
      * concurrent sockets at <= 6 with zero cold DoH lookups and immediate losing-socket cancellation.
      */
     public static boolean probeStrictL3WhitelistStatus() {
+        if (isNetPulseV2()) return false;
         if (isOverlayVpnActive()) {
             resetL3WhitelistCache();
             return false;
@@ -3078,6 +3142,7 @@ public class ColgramDpiBypass {
     }
 
     static void triggerL3WhitelistProbeAsync() {
+        if (isNetPulseV2()) return;
         if (isOverlayVpnActive()) return;
         if (ColgramProxyManager.isNetworkOffline()) return;
         android.content.Context ctx = appContext;
@@ -3209,6 +3274,12 @@ public class ColgramDpiBypass {
     }
 
     public static synchronized void start() {
+        if (isNetPulseV2()) {
+            stoppedExplicitly = false;
+            org.colgram.core.net.MasqueH2Engine.setCustomEdgeEndpoint(ColgramConfig.getCustomMasqueEdge());
+            org.colgram.core.net.MasqueH2Engine.start(appContext);
+            return;
+        }
         if (isRunning || startScheduled) return;
         stoppedExplicitly = false;
         startScheduled = true;
@@ -3234,6 +3305,12 @@ public class ColgramDpiBypass {
 
     /** An explicit request promotes a pending delayed start instead of waiting eight seconds. */
     public static synchronized void startImmediately() {
+        if (isNetPulseV2()) {
+            stoppedExplicitly = false;
+            org.colgram.core.net.MasqueH2Engine.setCustomEdgeEndpoint(ColgramConfig.getCustomMasqueEdge());
+            org.colgram.core.net.MasqueH2Engine.start(appContext);
+            return;
+        }
         stoppedExplicitly = false;
         if (isRunning && isBound()) return;
         if (deferredStart != null) deferredStart.interrupt();
@@ -3376,6 +3453,13 @@ public class ColgramDpiBypass {
     }
 
     private static synchronized void stopInternal(boolean explicit) {
+        if (isNetPulseV2()) {
+            ++listenerGeneration;
+            stoppedExplicitly = explicit;
+            startScheduled = false;
+            org.colgram.core.net.MasqueH2Engine.stop();
+            return;
+        }
         ++listenerGeneration;
         stoppedExplicitly = explicit;
         isRunning = false;
@@ -3398,10 +3482,16 @@ public class ColgramDpiBypass {
 
     /** The port the listener is actually on, which is LOCAL_PORT unless that was busy. */
     public static int activePort() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.activePort();
+        }
         return activePort;
     }
 
     public static String upstreamStatus() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.unifiedUserStatus();
+        }
         return upstreamStatusForBound(bound);
     }
 
@@ -3472,6 +3562,15 @@ public class ColgramDpiBypass {
      * @return true if the listener is accepting once this returns
      */
     public static synchronized boolean restartIfDead() {
+        if (isNetPulseV2()) {
+            if (org.colgram.core.net.MasqueH2Engine.isBound()) {
+                return true;
+            }
+            stoppedExplicitly = false;
+            org.colgram.core.net.MasqueH2Engine.setCustomEdgeEndpoint(ColgramConfig.getCustomMasqueEdge());
+            org.colgram.core.net.MasqueH2Engine.start(appContext);
+            return org.colgram.core.net.MasqueH2Engine.isBound();
+        }
         if (isBound() && serverSocket != null && !serverSocket.isClosed()) {
             return true;
         }
@@ -3494,11 +3593,17 @@ public class ColgramDpiBypass {
     }
 
     public static boolean isRunning() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.isRunning();
+        }
         return isRunning;
     }
 
     /** True once the listener is bound and its underlying ServerSocket is open and accepting. */
     public static boolean isBound() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.isBound();
+        }
         if (!bound) return false;
         ServerSocket ss = serverSocket;
         return ss == null || !ss.isClosed();
@@ -3517,6 +3622,9 @@ public class ColgramDpiBypass {
      * @return true if the listener is accepting
      */
     public static boolean awaitReady(long timeoutMs) {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.isBound();
+        }
         if (bound && serverSocket != null && !serverSocket.isClosed()) {
             return true;
         }
@@ -4011,6 +4119,10 @@ public class ColgramDpiBypass {
     }
 
     private static void handleClient(Socket client, CallListener call, long generation) {
+        if (call == null && isNetPulseV2()) {
+            closeQuietly(client);
+            return;
+        }
         Socket targetSocket = null;
         ColgramTelegramWsBridge.WsSession wsSession = null;
         boolean handedOff = false;
@@ -5746,6 +5858,7 @@ public class ColgramDpiBypass {
      * Layer-1 WSS re-promotion when stuck in strict-L3 mode (non-destructive, zero flap).
      */
     public static int performPeriodicUptimeHygiene() {
+        if (isNetPulseV2()) return 0;
         return performPeriodicUptimeHygieneAt(safeElapsedRealtime(), true);
     }
 
@@ -5891,6 +6004,7 @@ public class ColgramDpiBypass {
 
     /** Clears per-DC backoff/cooldowns without resetting working WS preferences, DNS cache, or L3 relay penalties. */
     public static void clearTransientCooldowns() {
+        if (isNetPulseV2()) return;
         connectFailures.clear();
         bgDialFailStreak.clear();
         bgDialNextAllowedAt.clear();
@@ -5906,6 +6020,7 @@ public class ColgramDpiBypass {
     }
 
     public static void clearConnectionFailureBackoff(boolean wipePersistedHints, boolean runWsWarmup) {
+        if (isNetPulseV2()) return;
         networkEpoch.incrementAndGet();
         connectFailures.clear();
         bgDialFailStreak.clear();
@@ -6069,6 +6184,7 @@ public class ColgramDpiBypass {
     }
 
     public static int retuneLiveSocketsKeepalive(boolean activeInteractive, boolean appForeground) {
+        if (isNetPulseV2()) return 0;
         screenInteractiveForKeepalive = activeInteractive;
         android.content.Context ctx = appContext;
         boolean doze = ctx != null && ColgramPowerGuard.isDeviceIdle(ctx);
@@ -6111,6 +6227,10 @@ public class ColgramDpiBypass {
      * when foreground & not strict-L3.
      */
     public static void onTransportSwitch(boolean toCellular) {
+        if (isNetPulseV2()) {
+            cellularNetwork = toCellular;
+            return;
+        }
         loadPersistedHintsIfNeeded(resolveAppContext());
         connectFailures.clear();
         bgDialFailStreak.clear();
@@ -8148,6 +8268,10 @@ public class ColgramDpiBypass {
     private static volatile boolean cellularNetwork = false;
 
     public static void setCellularNetwork(boolean cellular) {
+        if (isNetPulseV2()) {
+            cellularNetwork = cellular;
+            return;
+        }
         boolean changed = (cellularNetwork != cellular);
         cellularNetwork = cellular;
         ColgramTelegramWsBridge.setCellularNetwork(cellular);
@@ -8771,18 +8895,30 @@ public class ColgramDpiBypass {
      * carries a conversation.
      */
     public static long bytesToTarget() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.bytesToTarget();
+        }
         return toTargetBytes.get();
     }
 
     public static long bytesFromTarget() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.bytesFromTarget();
+        }
         return fromTargetBytes.get();
     }
 
     public static long mainDcBytesFromTarget() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.bytesFromTarget();
+        }
         return mainDcFromTargetBytes.get();
     }
 
     public static boolean hasRecentRxWithin(long windowMs) {
+        if (isNetPulseV2()) {
+            return windowMs > 0L && org.colgram.core.net.MasqueH2Engine.isConnected();
+        }
         long last = lastRxTimestampMs.get();
         return last > 0L && windowMs > 0L && (safeElapsedRealtime() - last) <= windowMs;
     }
@@ -8796,6 +8932,9 @@ public class ColgramDpiBypass {
     }
 
     public static boolean hasRecentMainDcRxWithin(long windowMs) {
+        if (isNetPulseV2()) {
+            return windowMs > 0L && org.colgram.core.net.MasqueH2Engine.isConnected();
+        }
         return hasRecentMainDcRxWithinAt(safeElapsedRealtime(), windowMs);
     }
 
@@ -8805,6 +8944,9 @@ public class ColgramDpiBypass {
     }
 
     public static boolean hasRecentMainDcOrPushRxWithin(long windowMs) {
+        if (isNetPulseV2()) {
+            return windowMs > 0L && org.colgram.core.net.MasqueH2Engine.isConnected();
+        }
         return hasRecentMainDcOrPushRxWithinAt(safeElapsedRealtime(), windowMs);
     }
 
@@ -8851,6 +8993,9 @@ public class ColgramDpiBypass {
 
     /** Connections the front opened an upstream socket for. */
     public static long relayedConnections() {
+        if (isNetPulseV2()) {
+            return org.colgram.core.net.MasqueH2Engine.relayedConnections();
+        }
         return relayedConnections.get();
     }
 

@@ -61,6 +61,7 @@ public final class ColgramCg38L3WarpTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testWatchdogLocalStallNeverTogglesNetworkUnavailable();
             testL3RelayHarvestFeedsDeduplicatedAndBudgeted();
@@ -79,6 +80,7 @@ public final class ColgramCg38L3WarpTest {
             ColgramProxyManager.setNetworkOfflineForTest(false);
             ColgramProxyManager.resetReconnectCountersForTest(null);
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 
@@ -319,6 +321,7 @@ public final class ColgramCg38L3WarpTest {
 
         // End-to-end trigger + slot-0 priority + never persisted + Wi-Fi return teardown
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramProxyManager.clearPoolsForTest();
         ColgramProxyManager.setNetworkOfflineForTest(false);
         ColgramWarpMasqueTunnel.stopLocalSocksBridge();

@@ -1,0 +1,741 @@
+package org.colgram.core;
+
+import org.colgram.core.net.MasqueH2Carrier;
+import org.colgram.core.net.MasqueH2Engine;
+import org.colgram.core.net.MasqueTlsDialer;
+import org.colgram.core.net.MasqueUdpSession;
+
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * CG51 NetPulse-Mobile V2 verification suite:
+ *   1. ColgramConfig defaults (netPulseMobileV2Enabled == true).
+ *   2. NO_SNI mode ordering, edge ordering (.2/.3/.4/.5 before .1/.193.10 + IPv6 2606:4700:103::).
+ *   3. Honest unifiedUserStatus() (never emits legacy "резервный маршрут" / "Подбираем").
+ *   4. State transitions (STOPPED -> CONNECTING -> CONNECTED -> OFFLINE -> CONNECTED -> STOPPED).
+ *   5. Single-owner loopback SOCKS5 CONNECT (IPv4, DOMAIN via in-tunnel DNS, TG IPv6->IPv4 map)
+ *      and RFC 1928 UDP ASSOCIATE over a mock loopback MasqueH2Carrier.
+ *   6. 0ms cross-slot fallback (slot0 closed while slot1 open) and make-before-break replacement.
+ *   7. ColgramDpiBypass V2 delegation invariants.
+ */
+public final class ColgramNetPulseMobileV2Test {
+    private static int checks = 0;
+
+    private ColgramNetPulseMobileV2Test() {}
+
+    public static void main(String[] args) throws Exception {
+        try {
+            testConfigAndModeOrder();
+            testStateTransitionsAndHonestStatus();
+            testDpiBypassV2Delegation();
+            testLoopbackSocks5TcpDnsIpv6AndUdp();
+            testCrossSlotFallbackAndMakeBeforeBreak();
+        } finally {
+            MasqueH2Engine.resetStateForTest();
+            ColgramConfig.resetForTest();
+        }
+        System.out.println("ColgramNetPulseMobileV2Test: ALL " + checks + " CHECKS PASSED");
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+        checks++;
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        if (expected != actual) {
+            throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+        checks++;
+    }
+
+    private static void testConfigAndModeOrder() throws Exception {
+        ColgramConfig.resetForTest();
+        check(ColgramConfig.isNetPulseMobileV2Enabled(),
+                "ColgramConfig.isNetPulseMobileV2Enabled() must default to true");
+        checkEq(0, ColgramConfig.getCustomMasqueEdge().length(),
+                "ColgramConfig.getCustomMasqueEdge() must default to empty");
+
+        MasqueTlsDialer.TlsMode[] modes = MasqueTlsDialer.TlsMode.values();
+        check(modes.length == 4, "Expected 4 TlsModes");
+        check(modes[0] == MasqueTlsDialer.TlsMode.NO_SNI,
+                "NO_SNI must be index 0 in TlsMode enum");
+        check(modes[1] == MasqueTlsDialer.TlsMode.RECORD_SPLIT,
+                "RECORD_SPLIT must follow NO_SNI");
+        check(modes[2] == MasqueTlsDialer.TlsMode.PLAIN,
+                "PLAIN must be index 2");
+        check(modes[3] == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT,
+                "NATIVE_OOB_SPLIT must be index 3");
+
+        MasqueH2Engine.resetStateForTest();
+        Field lastModeF = MasqueH2Engine.class.getDeclaredField("lastWorkingTlsMode");
+        lastModeF.setAccessible(true);
+        check(lastModeF.get(MasqueH2Engine.getInstance()) == MasqueTlsDialer.TlsMode.NO_SNI,
+                "MasqueH2Engine.lastWorkingTlsMode must default to NO_SNI");
+
+        Method orderedModesM = MasqueH2Engine.class.getDeclaredMethod(
+                "orderedTlsModes", MasqueTlsDialer.TlsMode.class);
+        orderedModesM.setAccessible(true);
+        MasqueTlsDialer.TlsMode[] ordered =
+                (MasqueTlsDialer.TlsMode[]) orderedModesM.invoke(null, MasqueTlsDialer.TlsMode.NO_SNI);
+        check(ordered[0] == MasqueTlsDialer.TlsMode.NO_SNI
+                        && ordered[1] == MasqueTlsDialer.TlsMode.RECORD_SPLIT
+                        && ordered[2] == MasqueTlsDialer.TlsMode.PLAIN
+                        && ordered[3] == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT,
+                "orderedTlsModes(NO_SNI) must put NO_SNI first before RECORD_SPLIT/PLAIN/NATIVE_OOB_SPLIT");
+
+        String[] edges = MasqueTlsDialer.orderedEdges("", 0);
+        check(edges.length >= 9, "orderedEdges must include primary + fallback + IPv6 edges");
+        check("162.159.198.2".equals(edges[0]) && "162.159.198.3".equals(edges[1])
+                        && "162.159.198.4".equals(edges[2]) && "162.159.198.5".equals(edges[3]),
+                "orderedEdges must place .2/.3/.4/.5 first");
+        int idxDot1 = indexOf(edges, "162.159.198.1");
+        int idx193 = indexOf(edges, "162.159.193.10");
+        int idxV6 = indexOf(edges, "2606:4700:103::");
+        check(idxDot1 >= 4 && idx193 >= 4, ".1 and 193.10 must be after primary .2/.3/.4/.5");
+        check(idxV6 >= 7, "2606:4700:103:: must be included in orderedEdges");
+
+        String[] customEdges = MasqueTlsDialer.orderedEdges("[2606:4700:103::]", 1);
+        check("2606:4700:103::".equals(customEdges[0]),
+                "Custom IPv6 edge (bracketed) must be stripped and placed first");
+    }
+
+    private static void testStateTransitionsAndHonestStatus() throws Exception {
+        MasqueH2Engine.resetStateForTest();
+        check(MasqueH2Engine.getState() == MasqueH2Engine.State.STOPPED, "Initial state must be STOPPED");
+        assertHonestStatus(MasqueH2Engine.unifiedUserStatus(), "STOPPED");
+
+        // Mark offline before start so background dialer never attempts real network egress.
+        MasqueH2Engine.onNetworkChanged(false, false, false);
+        check(MasqueH2Engine.start(null, 0), "MasqueH2Engine.start must bind loopback port");
+        check(MasqueH2Engine.isRunning() && MasqueH2Engine.isBound(), "Engine must be running and bound");
+        check(MasqueH2Engine.activePort() > 0, "Bound port must be > 0");
+        check(MasqueH2Engine.getState() == MasqueH2Engine.State.OFFLINE,
+                "Offline start must transition to OFFLINE");
+        assertHonestStatus(MasqueH2Engine.unifiedUserStatus(), "OFFLINE");
+
+        // Injecting an open loopback carrier transitions straight to CONNECTED.
+        try (MockH2Tunnel tunnel = new MockH2Tunnel()) {
+            MasqueH2Carrier c = MasqueH2Carrier.openLoopbackForTest(
+                    tunnel.clientSocket, MasqueH2Engine.getPacketHandler());
+            MasqueH2Engine.injectCarrierForTest(0, c);
+            check(MasqueH2Engine.getState() == MasqueH2Engine.State.CONNECTED,
+                    "Open carrier must transition state to CONNECTED");
+            check(MasqueH2Engine.isConnected(), "isConnected() must be true");
+            String st = MasqueH2Engine.unifiedUserStatus();
+            assertHonestStatus(st, "CONNECTED");
+            check(st.contains("WARP MASQUE H2"), "CONNECTED status must contain WARP MASQUE H2");
+
+            // Drop back to OFFLINE while keeping engine bound.
+            MasqueH2Engine.onNetworkChanged(false, true, false);
+            check(MasqueH2Engine.getState() == MasqueH2Engine.State.OFFLINE,
+                    "onNetworkChanged(false) must transition to OFFLINE");
+            assertHonestStatus(MasqueH2Engine.unifiedUserStatus(), "OFFLINE");
+
+            // Closing carrier while offline leaves state OFFLINE.
+            c.close("test-drop");
+            waitFor(() -> !c.isOpen(), 1_000L);
+            check(MasqueH2Engine.getState() == MasqueH2Engine.State.OFFLINE,
+                    "Closed carrier while offline stays OFFLINE");
+
+            // Transition through UNREACHABLE and CONNECTING via state field check + stop.
+            setState(MasqueH2Engine.State.CONNECTING);
+            assertHonestStatus(MasqueH2Engine.unifiedUserStatus(), "CONNECTING");
+            setState(MasqueH2Engine.State.UNREACHABLE);
+            assertHonestStatus(MasqueH2Engine.unifiedUserStatus(), "UNREACHABLE");
+        } finally {
+            MasqueH2Engine.stop();
+        }
+        check(MasqueH2Engine.getState() == MasqueH2Engine.State.STOPPED, "stop() must transition to STOPPED");
+        check(!MasqueH2Engine.isBound() && MasqueH2Engine.activePort() == 0, "stop() must unbind port");
+    }
+
+    private static void testDpiBypassV2Delegation() throws Exception {
+        MasqueH2Engine.resetStateForTest();
+        ColgramConfig.resetForTest();
+        check(ColgramConfig.isNetPulseMobileV2Enabled(), "V2 must be enabled");
+        check(!ColgramDpiBypass.isStrictL3WhitelistDetected(),
+                "V2 must report isStrictL3WhitelistDetected() == false");
+        check(!ColgramDpiBypass.isL3SearchExhausted(),
+                "V2 must report isL3SearchExhausted() == false");
+        check(!ColgramDpiBypass.isL3RelayCascadeActive(),
+                "V2 isL3RelayCascadeActive() must be false when disconnected");
+
+        MasqueH2Engine.onNetworkChanged(false, false, false);
+        ColgramDpiBypass.startImmediately();
+        check(MasqueH2Engine.isRunning() && MasqueH2Engine.isBound(),
+                "ColgramDpiBypass.startImmediately() must delegate to MasqueH2Engine.start()");
+        check(ColgramDpiBypass.isRunning() && ColgramDpiBypass.isBound(),
+                "ColgramDpiBypass reports running+bound under V2");
+        checkEq(MasqueH2Engine.activePort(), ColgramDpiBypass.activePort(),
+                "ColgramDpiBypass.activePort() must equal MasqueH2Engine.activePort()");
+        check(ColgramDpiBypass.unifiedUserStatus().equals(MasqueH2Engine.unifiedUserStatus()),
+                "ColgramDpiBypass.unifiedUserStatus() must delegate to MasqueH2Engine");
+        assertHonestStatus(ColgramDpiBypass.unifiedUserStatus(false, false, true, false), "DELEGATED_4ARG");
+
+        try (MockH2Tunnel tunnel = new MockH2Tunnel()) {
+            MasqueH2Carrier c = MasqueH2Carrier.openLoopbackForTest(
+                    tunnel.clientSocket, MasqueH2Engine.getPacketHandler());
+            MasqueH2Engine.injectCarrierForTest(0, c);
+            check(ColgramDpiBypass.isL3RelayCascadeActive(),
+                    "V2 isL3RelayCascadeActive() must mirror MasqueH2Engine.isConnected()");
+            check(ColgramDpiBypass.unifiedUserStatus().contains("WARP MASQUE H2"),
+                    "V2 connected status propagated via ColgramDpiBypass");
+            check(!ColgramDpiBypass.isStrictL3WhitelistDetected(),
+                    "isStrictL3WhitelistDetected() remains false when connected");
+            check(!ColgramDpiBypass.isL3SearchExhausted(),
+                    "isL3SearchExhausted() remains false when connected");
+        } finally {
+            ColgramDpiBypass.stop();
+        }
+    }
+
+    private static void testLoopbackSocks5TcpDnsIpv6AndUdp() throws Exception {
+        MasqueH2Engine.resetStateForTest();
+        ColgramConfig.resetForTest();
+        MasqueH2Engine.onNetworkChanged(false, false, false);
+        check(MasqueH2Engine.start(null, 0), "Start engine on ephemeral loopback port");
+        int socksPort = MasqueH2Engine.activePort();
+
+        try (MockH2Tunnel tunnel = new MockH2Tunnel()) {
+            MasqueH2Carrier carrier = MasqueH2Carrier.openLoopbackForTest(
+                    tunnel.clientSocket, MasqueH2Engine.getPacketHandler());
+            MasqueH2Engine.injectCarrierForTest(0, carrier);
+
+            // 1. SOCKS5 CONNECT IPv4 (149.154.167.50:443 — Main-DC interactive).
+            socks5EchoRoundTrip(socksPort,
+                    new byte[]{1, (byte) 149, (byte) 154, (byte) 167, 50}, 443, "hello-ipv4-v2");
+            check(tunnel.lastTcpDstIp.equals("149.154.167.50"),
+                    "IPv4 CONNECT must dial 149.154.167.50");
+
+            // 2. SOCKS5 CONNECT DOMAIN via in-tunnel DNS (non-static host -> 1.1.1.1:53 query -> 149.154.167.91).
+            int dnsBefore = tunnel.dnsQueries.get();
+            byte[] domain = "echo.v2.test".getBytes(StandardCharsets.US_ASCII);
+            byte[] domainAddr = new byte[2 + domain.length];
+            domainAddr[0] = 3;
+            domainAddr[1] = (byte) domain.length;
+            System.arraycopy(domain, 0, domainAddr, 2, domain.length);
+            socks5EchoRoundTrip(socksPort, domainAddr, 443, "hello-dns-v2");
+            check(tunnel.dnsQueries.get() == dnsBefore + 1,
+                    "DOMAIN CONNECT must issue in-tunnel DNS A query");
+            check("149.154.167.91".equals(tunnel.lastTcpDstIp),
+                    "DOMAIN CONNECT must dial DNS-resolved IP 149.154.167.91");
+
+            // 3. SOCKS5 CONNECT IPv6 TG DC2 literal (2001:67c:4e8:f002::d -> 149.154.167.51).
+            byte[] tgV6 = InetAddress.getByName("2001:67c:4e8:f002::d").getAddress();
+            byte[] mapped = MasqueUdpSession.mapIpv6TelegramDcToIpv4(tgV6);
+            check(mapped != null && Arrays.equals(mapped, new byte[]{(byte) 149, (byte) 154, (byte) 167, 51}),
+                    "TG IPv6 DC2 must map to 149.154.167.51");
+            byte[] v6Addr = new byte[1 + 16];
+            v6Addr[0] = 4;
+            System.arraycopy(tgV6, 0, v6Addr, 1, 16);
+            socks5EchoRoundTrip(socksPort, v6Addr, 443, "hello-ipv6-tg");
+            check("149.154.167.51".equals(tunnel.lastTcpDstIp),
+                    "IPv6 TG DC2 CONNECT must carry IPv4 149.154.167.51 inside tunnel");
+
+            // 4. SOCKS5 UDP ASSOCIATE (RFC 1928 CMD=0x03).
+            try (Socket ctrl = new Socket("127.0.0.1", socksPort);
+                 DatagramSocket udpClient = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
+                ctrl.setSoTimeout(3_000);
+                udpClient.setSoTimeout(3_000);
+                OutputStream out = ctrl.getOutputStream();
+                InputStream in = ctrl.getInputStream();
+                out.write(new byte[]{5, 1, 0});
+                out.flush();
+                byte[] auth = readFully(in, 2);
+                check(auth[0] == 5 && auth[1] == 0, "UDP ASSOCIATE auth accepted");
+
+                int cp = udpClient.getLocalPort();
+                out.write(new byte[]{5, 3, 0, 1, 127, 0, 0, 1, (byte) (cp >>> 8), (byte) cp});
+                out.flush();
+                byte[] rep = readFully(in, 10);
+                check(rep[0] == 5 && rep[1] == 0 && rep[3] == 1, "UDP ASSOCIATE replied OK");
+                int relayPort = ((rep[8] & 0xFF) << 8) | (rep[9] & 0xFF);
+                check(relayPort > 0, "UDP relay port must be > 0");
+
+                byte[] payload = "udp-echo-v2".getBytes(StandardCharsets.US_ASCII);
+                byte[] dgram = new byte[10 + payload.length];
+                dgram[3] = 1; // IPv4
+                dgram[4] = 8; dgram[5] = 8; dgram[6] = 8; dgram[7] = 8;
+                dgram[8] = (byte) (3478 >>> 8);
+                dgram[9] = (byte) (3478 & 0xFF);
+                System.arraycopy(payload, 0, dgram, 10, payload.length);
+                udpClient.send(new DatagramPacket(dgram, dgram.length,
+                        InetAddress.getByName("127.0.0.1"), relayPort));
+
+                byte[] rxBuf = new byte[256];
+                DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
+                udpClient.receive(rx);
+                check(rx.getLength() == 10 + payload.length, "UDP echo length match");
+                String echoed = new String(rxBuf, 10, payload.length, StandardCharsets.US_ASCII);
+                check("udp-echo-v2".equals(echoed), "UDP ASSOCIATE echoed payload intact");
+                check(tunnel.udpEchoCount.get() >= 1, "Mock tunnel handled UDP datagram");
+            }
+
+            check(MasqueH2Engine.relayedConnections() >= 3L, "relayedConnections >= 3");
+            check(MasqueH2Engine.bytesToTarget() > 0L && MasqueH2Engine.bytesFromTarget() > 0L,
+                    "TX and RX byte counters incremented");
+        } finally {
+            MasqueH2Engine.stop();
+        }
+    }
+
+    private static void testCrossSlotFallbackAndMakeBeforeBreak() throws Exception {
+        MasqueH2Engine.resetStateForTest();
+        MasqueH2Engine.onNetworkChanged(false, false, false);
+        check(MasqueH2Engine.start(null, 0), "Start engine for slot tests");
+        int socksPort = MasqueH2Engine.activePort();
+
+        try (MockH2Tunnel t0 = new MockH2Tunnel();
+             MockH2Tunnel t1 = new MockH2Tunnel();
+             MockH2Tunnel t2 = new MockH2Tunnel()) {
+            MasqueH2Carrier c0 = MasqueH2Carrier.openLoopbackForTest(
+                    t0.clientSocket, MasqueH2Engine.getPacketHandler());
+            MasqueH2Carrier c1 = MasqueH2Carrier.openLoopbackForTest(
+                    t1.clientSocket, MasqueH2Engine.getPacketHandler());
+            MasqueH2Engine.injectCarrierForTest(0, c0);
+            MasqueH2Engine.injectCarrierForTest(1, c1);
+
+            // Close slot0: interactive traffic MUST fall back instantly (0ms) to open slot1.
+            c0.close("simulated-slot0-drop");
+            waitFor(() -> !c0.isOpen(), 1_000L);
+            check(MasqueH2Engine.isConnected(), "Engine stays CONNECTED via slot1 after slot0 drop");
+            check(MasqueH2Engine.getState() != MasqueH2Engine.State.UNREACHABLE
+                            && MasqueH2Engine.getState() != MasqueH2Engine.State.CONNECTING,
+                    "slot0 drop with live slot1 must never surface UNREACHABLE/CONNECTING");
+            socks5EchoRoundTrip(socksPort,
+                    new byte[]{1, (byte) 149, (byte) 154, (byte) 167, 50}, 443, "slot1-fallback");
+            check(t1.tcpDataFrames.get() > 0, "Interactive flow fell back directly to slot1");
+
+            // Make-before-break replacement on slot0: new carrier is installed BEFORE old is closed.
+            MasqueH2Carrier cOld = MasqueH2Carrier.openLoopbackForTest(
+                    t0.isClosed() ? t2.clientSocket : t0.clientSocket,
+                    MasqueH2Engine.getPacketHandler());
+            MasqueH2Engine.injectCarrierForTest(0, cOld);
+            check(cOld.isOpen() && MasqueH2Engine.isConnected(), "cOld active on slot0");
+
+            try (MockH2Tunnel tNew = new MockH2Tunnel()) {
+                MasqueH2Carrier cNew = MasqueH2Carrier.openLoopbackForTest(
+                        tNew.clientSocket, MasqueH2Engine.getPacketHandler());
+                MasqueH2Engine.injectCarrierForTest(0, cNew);
+                check(cNew.isOpen(), "New slot0 carrier must stay open after make-before-break");
+                check(!cOld.isOpen(), "Old slot0 carrier must be closed after new carrier takes over");
+                check(MasqueH2Engine.isConnected()
+                                && MasqueH2Engine.getState() != MasqueH2Engine.State.UNREACHABLE
+                                && MasqueH2Engine.getState() != MasqueH2Engine.State.CONNECTING,
+                        "Make-before-break must never surface UNREACHABLE/CONNECTING");
+                socks5EchoRoundTrip(socksPort,
+                        new byte[]{1, (byte) 149, (byte) 154, (byte) 167, 50}, 443, "after-handover");
+                check(tNew.tcpDataFrames.get() > 0, "Post-handover flow uses new slot0 carrier");
+            }
+        } finally {
+            MasqueH2Engine.stop();
+        }
+    }
+
+    private static void socks5EchoRoundTrip(int port, byte[] addrField, int dstPort, String msg)
+            throws IOException {
+        try (Socket s = new Socket("127.0.0.1", port)) {
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(4_000);
+            OutputStream out = s.getOutputStream();
+            InputStream in = s.getInputStream();
+
+            out.write(new byte[]{5, 1, 0});
+            out.flush();
+            byte[] auth = readFully(in, 2);
+            check(auth[0] == 5 && auth[1] == 0, "SOCKS5 greeting OK for " + msg);
+
+            ByteArrayOutputStream req = new ByteArrayOutputStream(32);
+            req.write(new byte[]{5, 1, 0});
+            req.write(addrField);
+            req.write((dstPort >>> 8) & 0xFF);
+            req.write(dstPort & 0xFF);
+            out.write(req.toByteArray());
+            out.flush();
+
+            byte[] rep = readFully(in, 10);
+            check(rep[0] == 5 && rep[1] == 0, "SOCKS5 CONNECT OK for " + msg + " rep=" + (rep[1] & 0xFF));
+
+            byte[] payload = msg.getBytes(StandardCharsets.US_ASCII);
+            out.write(payload);
+            out.flush();
+            byte[] echoed = readFully(in, payload.length);
+            check(msg.equals(new String(echoed, StandardCharsets.US_ASCII)),
+                    "SOCKS5 TCP echo matched for " + msg);
+        }
+    }
+
+    private static void assertHonestStatus(String status, String ctx) {
+        check(status != null && !status.trim().isEmpty(), ctx + " status must be non-empty");
+        check(!status.contains("\u0440\u0435\u0437\u0435\u0440\u0432\u043d\u044b\u0439 \u043c\u0430\u0440\u0448\u0440\u0443\u0442"),
+                ctx + " status must NEVER contain '\u0440\u0435\u0437\u0435\u0440\u0432\u043d\u044b\u0439 \u043c\u0430\u0440\u0448\u0440\u0443\u0442': " + status);
+        check(!status.contains("\u041f\u043e\u0434\u0431\u0438\u0440\u0430\u0435\u043c"),
+                ctx + " status must NEVER contain '\u041f\u043e\u0434\u0431\u0438\u0440\u0430\u0435\u043c': " + status);
+    }
+
+    private static void setState(MasqueH2Engine.State st) throws Exception {
+        Field f = MasqueH2Engine.class.getDeclaredField("state");
+        f.setAccessible(true);
+        f.set(MasqueH2Engine.getInstance(), st);
+    }
+
+    private static int indexOf(String[] arr, String target) {
+        for (int i = 0; i < arr.length; i++) {
+            if (target.equals(arr[i])) return i;
+        }
+        return -1;
+    }
+
+    private interface Cond { boolean get(); }
+
+    private static void waitFor(Cond c, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (!c.get() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10L);
+        }
+    }
+
+    private static byte[] readFully(InputStream in, int len) throws IOException {
+        byte[] buf = new byte[len];
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n < 0) throw new EOFException("eof");
+            off += n;
+        }
+        return buf;
+    }
+
+    /** Minimal loopback HTTP/2 cf-connect-ip server replying to TCP SYN/data/FIN, DNS A, and UDP echo. */
+    private static final class MockH2Tunnel implements AutoCloseable {
+        final ServerSocket serverSocket;
+        final Socket clientSocket;
+        final Thread serverThread;
+        final AtomicInteger dnsQueries = new AtomicInteger(0);
+        final AtomicInteger udpEchoCount = new AtomicInteger(0);
+        final AtomicInteger tcpDataFrames = new AtomicInteger(0);
+        volatile String lastTcpDstIp = "";
+        volatile boolean closed;
+        private long serverSeq = 1_000L;
+        private Socket accepted;
+
+        MockH2Tunnel() throws IOException {
+            this.serverSocket = new ServerSocket();
+            this.serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            this.clientSocket = new Socket();
+            this.clientSocket.setTcpNoDelay(true);
+            this.serverThread = new Thread(this::serve, "mock-h2-srv");
+            this.serverThread.setDaemon(true);
+            this.serverThread.start();
+            this.clientSocket.connect(
+                    new InetSocketAddress(InetAddress.getByName("127.0.0.1"), serverSocket.getLocalPort()),
+                    2_000);
+        }
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        private void serve() {
+            try (Socket s = serverSocket.accept()) {
+                this.accepted = s;
+                s.setTcpNoDelay(true);
+                InputStream in = s.getInputStream();
+                OutputStream out = s.getOutputStream();
+
+                // Read H2 preface (24B)
+                readFully(in, 24);
+                // Send peer SETTINGS + Stream 1 :status 200 (HPACK static index 8 -> 0x88)
+                writeFrame(out, 0x4, 0x0, 0, new byte[0]);
+                writeFrame(out, 0x1, 0x4, 1, new byte[]{(byte) 0x88});
+                out.flush();
+
+                byte[] hdr = new byte[9];
+                while (!closed) {
+                    int n = readHeaderOrEof(in, hdr);
+                    if (n < 0) break;
+                    int len = ((hdr[0] & 0xFF) << 16) | ((hdr[1] & 0xFF) << 8) | (hdr[2] & 0xFF);
+                    int type = hdr[3] & 0xFF;
+                    int flags = hdr[4] & 0xFF;
+                    int sid = ((hdr[5] & 0x7F) << 24) | ((hdr[6] & 0xFF) << 16)
+                            | ((hdr[7] & 0xFF) << 8) | (hdr[8] & 0xFF);
+                    byte[] payload = len > 0 ? readFully(in, len) : new byte[0];
+
+                    if (type == 0x6 && (flags & 0x01) == 0 && len == 8) {
+                        writeFrame(out, 0x6, 0x01, 0, payload);
+                        out.flush();
+                    } else if (type == 0x0 && sid == 1 && len > 0) {
+                        handleCapsules(out, payload);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                closed = true;
+            }
+        }
+
+        private void handleCapsules(OutputStream out, byte[] buf) throws IOException {
+            int pos = 0;
+            while (pos < buf.length) {
+                int[] capType = readVarint(buf, pos);
+                pos = capType[1];
+                int[] capLen = readVarint(buf, pos);
+                pos = capLen[1];
+                if (pos + capLen[0] > buf.length) break;
+                if (capType[0] == 0 && capLen[0] >= 20) {
+                    handleIpPacket(out, buf, pos, capLen[0]);
+                }
+                pos += capLen[0];
+            }
+        }
+
+        private void handleIpPacket(OutputStream out, byte[] pkt, int off, int len) throws IOException {
+            int ihl = (pkt[off] & 0x0F) * 4;
+            int proto = pkt[off + 9] & 0xFF;
+            byte[] srcIp = Arrays.copyOfRange(pkt, off + 12, off + 16);
+            byte[] dstIp = Arrays.copyOfRange(pkt, off + 16, off + 20);
+
+            if (proto == 17 && len >= ihl + 8) {
+                int srcPort = u16(pkt, off + ihl);
+                int dstPort = u16(pkt, off + ihl + 2);
+                byte[] udpPay = Arrays.copyOfRange(pkt, off + ihl + 8, off + len);
+                if (dstPort == 53 && udpPay.length >= 12) {
+                    dnsQueries.incrementAndGet();
+                    byte[] resp = buildDnsAResponse(udpPay, new byte[]{(byte) 149, (byte) 154, (byte) 167, 91});
+                    byte[] ip = buildIpv4Udp(dstIp, srcIp, dstPort, srcPort, resp);
+                    sendCapsule(out, ip);
+                } else {
+                    udpEchoCount.incrementAndGet();
+                    byte[] ip = buildIpv4Udp(dstIp, srcIp, dstPort, srcPort, udpPay);
+                    sendCapsule(out, ip);
+                }
+            } else if (proto == 6 && len >= ihl + 20) {
+                int tOff = off + ihl;
+                int srcPort = u16(pkt, tOff);
+                int dstPort = u16(pkt, tOff + 2);
+                long seq = u32(pkt, tOff + 4);
+                int dataOff = ((pkt[tOff + 12] >>> 4) & 0x0F) * 4;
+                int flags = pkt[tOff + 13] & 0xFF;
+                int payOff = tOff + dataOff;
+                int payLen = (off + len) - payOff;
+                lastTcpDstIp = (dstIp[0] & 0xFF) + "." + (dstIp[1] & 0xFF) + "."
+                        + (dstIp[2] & 0xFF) + "." + (dstIp[3] & 0xFF);
+
+                if ((flags & 0x02) != 0 && (flags & 0x10) == 0) {
+                    byte[] synAck = buildIpv4Tcp(dstIp, srcIp, dstPort, srcPort,
+                            serverSeq, (seq + 1L) & 0xFFFFFFFFL, 0x12, new byte[0]);
+                    serverSeq = (serverSeq + 1L) & 0xFFFFFFFFL;
+                    sendCapsule(out, synAck);
+                } else if (payLen > 0) {
+                    tcpDataFrames.incrementAndGet();
+                    byte[] data = Arrays.copyOfRange(pkt, payOff, payOff + payLen);
+                    byte[] echo = buildIpv4Tcp(dstIp, srcIp, dstPort, srcPort,
+                            serverSeq, (seq + payLen) & 0xFFFFFFFFL, 0x18, data);
+                    serverSeq = (serverSeq + payLen) & 0xFFFFFFFFL;
+                    sendCapsule(out, echo);
+                } else if ((flags & 0x01) != 0) {
+                    byte[] finAck = buildIpv4Tcp(dstIp, srcIp, dstPort, srcPort,
+                            serverSeq, (seq + 1L) & 0xFFFFFFFFL, 0x11, new byte[0]);
+                    serverSeq = (serverSeq + 1L) & 0xFFFFFFFFL;
+                    sendCapsule(out, finAck);
+                }
+            }
+        }
+
+        private void sendCapsule(OutputStream out, byte[] ipPkt) throws IOException {
+            ByteArrayOutputStream cap = new ByteArrayOutputStream(ipPkt.length + 4);
+            cap.write(0x00);
+            writeVarint(cap, ipPkt.length);
+            cap.write(ipPkt);
+            byte[] cb = cap.toByteArray();
+            synchronized (this) {
+                writeFrame(out, 0x0, 0x0, 1, cb);
+                out.flush();
+            }
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            try { clientSocket.close(); } catch (Throwable ignored) {}
+            try { if (accepted != null) accepted.close(); } catch (Throwable ignored) {}
+            try { serverSocket.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static int readHeaderOrEof(InputStream in, byte[] buf) throws IOException {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) return -1;
+            off += n;
+        }
+        return off;
+    }
+
+    private static void writeFrame(OutputStream out, int type, int flags, int sid, byte[] pay)
+            throws IOException {
+        byte[] h = new byte[9];
+        int len = pay.length;
+        h[0] = (byte) ((len >>> 16) & 0xFF);
+        h[1] = (byte) ((len >>> 8) & 0xFF);
+        h[2] = (byte) (len & 0xFF);
+        h[3] = (byte) type;
+        h[4] = (byte) flags;
+        h[5] = (byte) ((sid >>> 24) & 0x7F);
+        h[6] = (byte) ((sid >>> 16) & 0xFF);
+        h[7] = (byte) ((sid >>> 8) & 0xFF);
+        h[8] = (byte) (sid & 0xFF);
+        out.write(h);
+        if (len > 0) out.write(pay);
+    }
+
+    private static void writeVarint(OutputStream out, int v) throws IOException {
+        if (v < 64) {
+            out.write(v);
+        } else {
+            out.write(0x40 | ((v >>> 8) & 0x3F));
+            out.write(v & 0xFF);
+        }
+    }
+
+    private static int[] readVarint(byte[] b, int pos) {
+        int first = b[pos] & 0xFF;
+        int prefix = first >>> 6;
+        if (prefix == 0) return new int[]{first & 0x3F, pos + 1};
+        if (prefix == 1) return new int[]{((first & 0x3F) << 8) | (b[pos + 1] & 0xFF), pos + 2};
+        int val = ((first & 0x3F) << 24) | ((b[pos + 1] & 0xFF) << 16)
+                | ((b[pos + 2] & 0xFF) << 8) | (b[pos + 3] & 0xFF);
+        return new int[]{val, pos + 4};
+    }
+
+    private static byte[] buildDnsAResponse(byte[] query, byte[] ipv4) {
+        int qEnd = 12;
+        while (qEnd < query.length && query[qEnd] != 0) {
+            qEnd += 1 + (query[qEnd] & 0xFF);
+        }
+        qEnd = Math.min(query.length, qEnd + 5); // zero + QTYPE(2) + QCLASS(2)
+        ByteArrayOutputStream r = new ByteArrayOutputStream(qEnd + 16);
+        r.write(query[0]); r.write(query[1]); // TXID
+        r.write(0x81); r.write(0x80);         // QR=1, RD=1, RA=1
+        r.write(0x00); r.write(0x01);         // QDCOUNT=1
+        r.write(0x00); r.write(0x01);         // ANCOUNT=1
+        r.write(0x00); r.write(0x00);         // NSCOUNT=0
+        r.write(0x00); r.write(0x00);         // ARCOUNT=0
+        r.write(query, 12, qEnd - 12);        // Question
+        r.write(0xC0); r.write(0x0C);         // Name ptr -> offset 12
+        r.write(0x00); r.write(0x01);         // TYPE=A
+        r.write(0x00); r.write(0x01);         // CLASS=IN
+        r.write(0x00); r.write(0x00); r.write(0x01); r.write(0x2C); // TTL=300
+        r.write(0x00); r.write(0x04);         // RDLENGTH=4
+        r.write(ipv4, 0, 4);
+        return r.toByteArray();
+    }
+
+    private static byte[] buildIpv4Tcp(byte[] srcIp, byte[] dstIp, int srcPort, int dstPort,
+                                       long seq, long ack, int flags, byte[] pay) {
+        int tcpLen = 20 + pay.length;
+        int total = 20 + tcpLen;
+        byte[] pkt = new byte[total];
+        pkt[0] = 0x45;
+        pkt[2] = (byte) (total >>> 8); pkt[3] = (byte) total;
+        pkt[6] = 0x40; pkt[8] = 64; pkt[9] = 6;
+        System.arraycopy(srcIp, 0, pkt, 12, 4);
+        System.arraycopy(dstIp, 0, pkt, 16, 4);
+        int ipSum = csum(pkt, 0, 20);
+        pkt[10] = (byte) (ipSum >>> 8); pkt[11] = (byte) ipSum;
+
+        pkt[20] = (byte) (srcPort >>> 8); pkt[21] = (byte) srcPort;
+        pkt[22] = (byte) (dstPort >>> 8); pkt[23] = (byte) dstPort;
+        put32(pkt, 24, seq);
+        put32(pkt, 28, ack);
+        pkt[32] = 0x50; // dataOff = 5 (20B)
+        pkt[33] = (byte) flags;
+        pkt[34] = (byte) 0xFF; pkt[35] = (byte) 0xFF;
+        if (pay.length > 0) System.arraycopy(pay, 0, pkt, 40, pay.length);
+        int tSum = pseudoCsum(srcIp, dstIp, 6, pkt, 20, tcpLen);
+        pkt[36] = (byte) (tSum >>> 8); pkt[37] = (byte) tSum;
+        return pkt;
+    }
+
+    private static byte[] buildIpv4Udp(byte[] srcIp, byte[] dstIp, int srcPort, int dstPort, byte[] pay) {
+        int udpLen = 8 + pay.length;
+        int total = 20 + udpLen;
+        byte[] pkt = new byte[total];
+        pkt[0] = 0x45;
+        pkt[2] = (byte) (total >>> 8); pkt[3] = (byte) total;
+        pkt[6] = 0x40; pkt[8] = 64; pkt[9] = 17;
+        System.arraycopy(srcIp, 0, pkt, 12, 4);
+        System.arraycopy(dstIp, 0, pkt, 16, 4);
+        int ipSum = csum(pkt, 0, 20);
+        pkt[10] = (byte) (ipSum >>> 8); pkt[11] = (byte) ipSum;
+
+        pkt[20] = (byte) (srcPort >>> 8); pkt[21] = (byte) srcPort;
+        pkt[22] = (byte) (dstPort >>> 8); pkt[23] = (byte) dstPort;
+        pkt[24] = (byte) (udpLen >>> 8); pkt[25] = (byte) udpLen;
+        if (pay.length > 0) System.arraycopy(pay, 0, pkt, 28, pay.length);
+        int uSum = pseudoCsum(srcIp, dstIp, 17, pkt, 20, udpLen);
+        if (uSum == 0) uSum = 0xFFFF;
+        pkt[26] = (byte) (uSum >>> 8); pkt[27] = (byte) uSum;
+        return pkt;
+    }
+
+    private static int u16(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF);
+    }
+
+    private static long u32(byte[] b, int off) {
+        return ((long) (b[off] & 0xFF) << 24) | ((long) (b[off + 1] & 0xFF) << 16)
+                | ((long) (b[off + 2] & 0xFF) << 8) | (b[off + 3] & 0xFF);
+    }
+
+    private static void put32(byte[] b, int off, long v) {
+        b[off] = (byte) ((v >>> 24) & 0xFF);
+        b[off + 1] = (byte) ((v >>> 16) & 0xFF);
+        b[off + 2] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 3] = (byte) (v & 0xFF);
+    }
+
+    private static int csum(byte[] buf, int off, int len) {
+        long sum = 0L;
+        for (int i = 0; i + 1 < len; i += 2) {
+            sum += ((buf[off + i] & 0xFF) << 8) | (buf[off + i + 1] & 0xFF);
+        }
+        if ((len & 1) != 0) sum += (buf[off + len - 1] & 0xFF) << 8;
+        while ((sum >>> 16) != 0L) sum = (sum & 0xFFFFL) + (sum >>> 16);
+        return (int) (~sum & 0xFFFFL);
+    }
+
+    private static int pseudoCsum(byte[] src, byte[] dst, int proto, byte[] buf, int off, int len) {
+        long sum = ((src[0] & 0xFF) << 8) | (src[1] & 0xFF);
+        sum += ((src[2] & 0xFF) << 8) | (src[3] & 0xFF);
+        sum += ((dst[0] & 0xFF) << 8) | (dst[1] & 0xFF);
+        sum += ((dst[2] & 0xFF) << 8) | (dst[3] & 0xFF);
+        sum += proto & 0xFF;
+        sum += len & 0xFFFF;
+        for (int i = 0; i + 1 < len; i += 2) {
+            sum += ((buf[off + i] & 0xFF) << 8) | (buf[off + i + 1] & 0xFF);
+        }
+        if ((len & 1) != 0) sum += (buf[off + len - 1] & 0xFF) << 8;
+        while ((sum >>> 16) != 0L) sum = (sum & 0xFFFFL) + (sum >>> 16);
+        return (int) (~sum & 0xFFFFL);
+    }
+}

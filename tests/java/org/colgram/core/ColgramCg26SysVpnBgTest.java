@@ -40,6 +40,7 @@ public final class ColgramCg26SysVpnBgTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         testSystemDpiUdpDirectRule();
         testSoftProtectAndSelfDnsFallback();
         testPrewarmUnprotectedFallbackForSelfExcluded();

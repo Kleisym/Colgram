@@ -19,6 +19,7 @@ public final class ColgramCoreRegressionTest {
     }
 
     public static void main(String[] args) {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         // 1. Bot API chat_id resolution across private, modern basic groups (>1e9), small channels (<=1e9), and ambiguous hints
         checkArrays(new long[]{123456789L},
                 ColgramBotChatIdPolicy.resolveChatIds(123456789L, null),

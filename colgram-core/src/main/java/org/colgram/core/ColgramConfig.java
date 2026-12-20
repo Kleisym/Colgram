@@ -82,6 +82,8 @@ public class ColgramConfig {
     private static final String KEY_DOH_ENABLED = "doh_resolver_enabled";
     private static final String KEY_PROXY_BROWSER_ENABLED = "proxy_browser_enabled";
     private static final String KEY_SYSTEM_DPI_VPN_ENABLED = "system_dpi_vpn_enabled";
+    private static final String KEY_NETPULSE_MOBILE_V2 = "netpulse_mobile_v2_enabled";
+    private static final String KEY_CUSTOM_MASQUE_EDGE = "custom_masque_edge_host_port";
     private static final String KEY_UPDATE_REPO = "github_update_repo";
     private static final String KEY_AUTO_UPDATE_ENABLED = "auto_update_enabled";
 
@@ -169,6 +171,8 @@ public class ColgramConfig {
     private static volatile boolean dohEnabled = true;
     private static volatile boolean proxyBrowserEnabled = true;
     private static volatile boolean systemDpiVpnEnabled = false;
+    private static volatile boolean netPulseMobileV2Enabled = true;
+    private static volatile String customMasqueEdge = "";
     private static volatile String updateRepo = DEFAULT_UPDATE_REPO;
     private static volatile boolean autoUpdateEnabled = true;
     private static volatile boolean cyberThemeEnabled = false;
@@ -552,6 +556,8 @@ public class ColgramConfig {
             alwaysBackgroundEnabled = true;
             pinnedBackgroundNotificationEnabled = false;
             systemDpiVpnEnabled = false;
+            netPulseMobileV2Enabled = true;
+            customMasqueEdge = "";
             fakeChatEnabled = false;
         }
     }
@@ -591,6 +597,8 @@ public class ColgramConfig {
         dohEnabled = p.getBoolean(KEY_DOH_ENABLED, true);
         proxyBrowserEnabled = p.getBoolean(KEY_PROXY_BROWSER_ENABLED, true);
         systemDpiVpnEnabled = p.getBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, false);
+        netPulseMobileV2Enabled = p.getBoolean(KEY_NETPULSE_MOBILE_V2, true);
+        customMasqueEdge = p.getString(KEY_CUSTOM_MASQUE_EDGE, "");
         updateRepo = p.getString(KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO);
         autoUpdateEnabled = p.getBoolean(KEY_AUTO_UPDATE_ENABLED, true);
         cyberThemeEnabled = p.getBoolean(KEY_CYBER_THEME_ENABLED, false);
@@ -751,6 +759,8 @@ public class ColgramConfig {
             case KEY_DOH_ENABLED: dohEnabled = p.getBoolean(KEY_DOH_ENABLED, true); break;
             case KEY_PROXY_BROWSER_ENABLED: proxyBrowserEnabled = p.getBoolean(KEY_PROXY_BROWSER_ENABLED, true); break;
             case KEY_SYSTEM_DPI_VPN_ENABLED: systemDpiVpnEnabled = p.getBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, false); break;
+            case KEY_NETPULSE_MOBILE_V2: netPulseMobileV2Enabled = p.getBoolean(KEY_NETPULSE_MOBILE_V2, true); break;
+            case KEY_CUSTOM_MASQUE_EDGE: customMasqueEdge = p.getString(KEY_CUSTOM_MASQUE_EDGE, ""); break;
             case KEY_UPDATE_REPO: updateRepo = p.getString(KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO); break;
             case KEY_AUTO_UPDATE_ENABLED: autoUpdateEnabled = p.getBoolean(KEY_AUTO_UPDATE_ENABLED, true); break;
             case KEY_CYBER_THEME_ENABLED: cyberThemeEnabled = p.getBoolean(KEY_CYBER_THEME_ENABLED, false); break;
@@ -1406,6 +1416,30 @@ public class ColgramConfig {
         systemDpiVpnEnabled = enabled;
         if (prefs != null) {
             prefs.edit().putBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, enabled).apply();
+        }
+    }
+
+    public static boolean isNetPulseMobileV2Enabled() {
+        return netPulseMobileV2Enabled;
+    }
+
+    public static void setNetPulseMobileV2Enabled(boolean enabled) {
+        netPulseMobileV2Enabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_NETPULSE_MOBILE_V2, enabled).apply();
+        }
+    }
+
+    public static String getCustomMasqueEdge() {
+        String edge = customMasqueEdge;
+        return edge == null ? "" : edge;
+    }
+
+    public static void setCustomMasqueEdge(String hostPort) {
+        String clean = hostPort == null ? "" : hostPort.trim();
+        customMasqueEdge = clean;
+        if (prefs != null) {
+            prefs.edit().putString(KEY_CUSTOM_MASQUE_EDGE, clean).apply();
         }
     }
 

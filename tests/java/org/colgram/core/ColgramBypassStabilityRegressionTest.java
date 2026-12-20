@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ColgramBypassStabilityRegressionTest {
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         testBuildFlagAndNullContextSystemVpnGuard();
         testReversedOverflowEvictionProtectsFreshPendingSessions();
         testHasRecentRxWithinTracksAndResetsCleanly();

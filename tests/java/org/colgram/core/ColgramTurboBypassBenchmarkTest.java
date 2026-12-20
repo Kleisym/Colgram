@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ColgramTurboBypassBenchmarkTest {
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testPrewarmedWsPoolZeroRttAndEviction();
             testInstantBypassStartupAndReadyLockWake();

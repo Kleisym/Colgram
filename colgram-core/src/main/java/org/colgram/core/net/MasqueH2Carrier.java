@@ -1,0 +1,1512 @@
+package org.colgram.core.net;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.net.ssl.SSLSocket;
+
+/**
+ * Single-protocol Cloudflare WARP MASQUE HTTP/2 ({@code cf-connect-ip}, RFC 9484) carrier.
+ *
+ * <p>Faithful Java port of PC {@code WarpMasqueH2Client.H2Carrier}:
+ * <ul>
+ *   <li>Pipelined H2 preface + SETTINGS ({@code 8 MB} initial window, {@code MAX_FRAME_SIZE=16384},
+ *       {@code ENABLE_CONNECT_PROTOCOL=1}) + Stream 0 {@code WINDOW_UPDATE} + Stream 1 extended
+ *       {@code CONNECT cf-connect-ip}.</li>
+ *   <li>Zero-copy coalescing {@code txLoop} with strict 3+1 priority tiers
+ *       ({@link #TX_PRIO_H2_CTRL}, {@link #TX_PRIO_CTRL_UDP_DNS}, {@link #TX_PRIO_INTERACTIVE},
+ *       {@link #TX_PRIO_BULK}) and reserved high-priority H2 send-window headroom.</li>
+ *   <li>Blocking {@code rxLoop} ({@code soTimeout=0}) with partial-frame-safe reads, RFC 9297/9484
+ *       type {@code 0x00} QUIC varint capsule parsing FIRST, batch-end TX flush, and {@code 256 KB}
+ *       batched {@code WINDOW_UPDATE} credit replenishment.</li>
+ *   <li>PC-parity watchdog: {@code 8s} TX write stall, {@code 12s} H2 send-window stall, and
+ *       {@code 18s FG / 45s BG} idle H2 PING with {@code 8s x 2} timeout reset by ANY inbound H2
+ *       frame. Zero slow-PING kills and zero fail-streak self-poisoning.</li>
+ * </ul>
+ */
+public final class MasqueH2Carrier {
+
+    public static final int H2_INITIAL_WINDOW = 8_388_608;          // 8 MB
+    public static final int H2_RX_CREDIT_BATCH = 262_144;           // 256 KB
+    public static final long WRITE_STALL_MS = 8_000L;
+    public static final long SEND_WINDOW_STALL_MS = 12_000L;
+    public static final long PING_INTERVAL_FG_MS = 18_000L;
+    public static final long PING_INTERVAL_BG_MS = 45_000L;
+    public static final long PING_TIMEOUT_MS = 8_000L;
+    public static final int PING_MISS_LIMIT = 2;
+
+    public static final int TX_PRIO_H2_CTRL = 0;
+    public static final int TX_PRIO_CTRL_UDP_DNS = 1;
+    public static final int TX_PRIO_INTERACTIVE = 2;
+    public static final int TX_PRIO_BULK = 3;
+
+    private static final byte[] H2_PREFACE =
+            "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final int H2_DEFAULT_WINDOW = 65_535;
+    private static final int H2_MAX_FRAME_SIZE = 16_384;
+    private static final int H2_MAX_HEADER_LIST_SIZE = 10_485_760;
+    private static final int MAX_INBOUND_H2_FRAME_PAYLOAD = 1_048_576;
+    private static final int MAX_CAPSULE_BUF_BYTES = 524_288;
+    private static final int INITIAL_CAPSULE_BUF_BYTES = 32_768;
+    private static final long HIGH_PRIO_WINDOW_RESERVE = 8_192L;
+
+    private static final int H2_CTRL_QUEUE_CAP = 256;
+    private static final int CTRL_RING_CAP = 1024;
+    private static final int INTERACTIVE_RING_CAP = 1024;
+    private static final int BULK_RING_CAP = 512;
+    private static final int TX_BATCH_BUF_BYTES = 32_768;
+
+    private static final byte PING_MAGIC_0 = 0x4E; // 'N'
+    private static final byte PING_MAGIC_1 = 0x50; // 'P'
+
+    private static final long CLOCK_ORIGIN_MS = resolveSharedClockOriginMs();
+    private static final AtomicInteger THREAD_SEQ = new AtomicInteger(1);
+
+    /** Callback interface for inbound IPv4 packets and carrier closure. */
+    public interface PacketHandler {
+        void onInboundIpPacket(MasqueH2Carrier carrier, byte[] pkt, int offset, int length);
+        void onCarrierClosed(MasqueH2Carrier carrier, String reason);
+
+        /** Optional hook invoked once at the end of each inbound H2 DATA frame capsule batch. */
+        default void onInboundBatchEnd(MasqueH2Carrier carrier) {}
+    }
+
+    private final Socket rawSocket;
+    private final SSLSocket tlsSocket;
+    private final BufferedInputStream in;
+    private final OutputStream out;
+    private final String edgeIp;
+    private final int edgePort;
+    private final MasqueTlsDialer.TlsMode tlsMode;
+    private final PacketHandler handler;
+
+    private final AtomicBoolean open = new AtomicBoolean(true);
+    private final AtomicBoolean closedNotified = new AtomicBoolean(false);
+
+    // TX state guarded by txLock (held only for ring push/pop and window arithmetic, never across I/O)
+    private final Object txLock = new Object();
+    private final AtomicInteger pendingTxWindowUpdateDelta = new AtomicInteger(0);
+    private final AtomicInteger pendingTxConnOnlyWindowUpdateDelta = new AtomicInteger(0);
+    private final ArrayDeque<byte[]> h2CtrlQueue = new ArrayDeque<>(32);
+    private final PacketRing ctrlRing = new PacketRing(CTRL_RING_CAP);
+    private final PacketRing interactiveRing = new PacketRing(INTERACTIVE_RING_CAP);
+    private final PacketRing bulkRing = new PacketRing(BULK_RING_CAP);
+
+    private long peerInitialStreamWindow = H2_DEFAULT_WINDOW;
+    private volatile long peerConnSendWindow = H2_DEFAULT_WINDOW;
+    private long peerStreamSendWindow = H2_DEFAULT_WINDOW;
+    private volatile int peerMaxFrameSize = H2_MAX_FRAME_SIZE;
+    private volatile long peerWindowStalledSinceMs = 0L;
+
+    // Watchdog & liveness telemetry (monotonic ms aligned with MasqueTcpFlow)
+    private volatile long writeInFlightSinceMs = 0L;
+    private volatile long lastRxMs;
+    private volatile long pingSentAtMs = 0L;
+    private volatile long lastPingRttMs = -1L;
+    private final AtomicInteger consecutiveMissedPings = new AtomicInteger(0);
+
+    // RX-thread-owned buffers & state (single-threaded access)
+    private final byte[] rxHdrScratch = new byte[9];
+    private byte[] rxPayloadScratch = new byte[32_768];
+    private byte[] capsuleBuf = new byte[INITIAL_CAPSULE_BUF_BYTES];
+    private int capsuleOff = 0;
+    private int capsuleLen = 0;
+    private int pendingRxCredit = 0;
+    private boolean seenFramedCapsule = false;
+    private boolean rxInBatch = false;
+    private boolean rxBatchEnqueuedTx = false;
+
+    private volatile Thread txThread;
+    private volatile Thread rxThread;
+
+    private MasqueH2Carrier(Socket rawSocket,
+                            SSLSocket tlsSocket,
+                            InputStream rawIn,
+                            OutputStream rawOut,
+                            String edgeIp,
+                            int edgePort,
+                            MasqueTlsDialer.TlsMode tlsMode,
+                            PacketHandler handler) {
+        this.rawSocket = rawSocket;
+        this.tlsSocket = tlsSocket;
+        this.in = (rawIn instanceof BufferedInputStream)
+                ? (BufferedInputStream) rawIn
+                : new BufferedInputStream(rawIn, 65_536);
+        this.out = rawOut;
+        this.edgeIp = edgeIp != null ? edgeIp : "";
+        this.edgePort = edgePort;
+        this.tlsMode = tlsMode != null ? tlsMode : MasqueTlsDialer.TlsMode.PLAIN;
+        this.handler = handler;
+        this.lastRxMs = monotonicMs();
+    }
+
+    /**
+     * Opens a WARP MASQUE HTTP/2 {@code cf-connect-ip} carrier on an already-dialed TLS 1.3
+     * {@code h2} connection, completing SETTINGS + Stream 1 {@code CONNECT} within
+     * {@code deadlineNs} and spawning the coalescing TX and blocking RX threads.
+     */
+    public static MasqueH2Carrier open(MasqueTlsDialer.DialResult dialed,
+                                       PacketHandler handler,
+                                       long deadlineNs) throws IOException {
+        if (dialed == null || dialed.tlsSocket == null) {
+            throw new IOException("phase=h2-settings null DialResult");
+        }
+        boolean ok = false;
+        MasqueH2Carrier carrier = null;
+        try {
+            long effectiveDeadlineNs = normalizeDeadlineNs(deadlineNs, 5_000L);
+            carrier = new MasqueH2Carrier(
+                    dialed.rawSocket,
+                    dialed.tlsSocket,
+                    dialed.tlsSocket.getInputStream(),
+                    dialed.tlsSocket.getOutputStream(),
+                    dialed.edgeIp,
+                    dialed.edgePort,
+                    dialed.tlsMode,
+                    handler);
+            carrier.performH2ConnectHandshake(effectiveDeadlineNs);
+            try { dialed.tlsSocket.setSoTimeout(0); } catch (Throwable ignored) {}
+            if (dialed.rawSocket != null) {
+                try { dialed.rawSocket.setSoTimeout(0); } catch (Throwable ignored) {}
+            }
+            carrier.startIoThreads();
+            ok = true;
+            return carrier;
+        } finally {
+            if (!ok) {
+                if (carrier != null) {
+                    carrier.closeQuietlyNoCallback();
+                } else {
+                    try { dialed.tlsSocket.close(); } catch (Throwable ignored) {}
+                    if (dialed.rawSocket != null) {
+                        try { dialed.rawSocket.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens a loopback HTTP/2 {@code cf-connect-ip} carrier over a plain {@link Socket} (for
+     * pure-JVM loopback H2 tests with a mock H2 server).
+     */
+    public static MasqueH2Carrier openLoopbackForTest(Socket rawSocket, PacketHandler handler)
+            throws IOException {
+        return openLoopbackForTest(rawSocket, handler,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5L));
+    }
+
+    public static MasqueH2Carrier openLoopbackForTest(Socket rawSocket,
+                                                      PacketHandler handler,
+                                                      long deadlineNs) throws IOException {
+        if (rawSocket == null) {
+            throw new IOException("null loopback socket");
+        }
+        boolean ok = false;
+        MasqueH2Carrier carrier = null;
+        try {
+            long effectiveDeadlineNs = normalizeDeadlineNs(deadlineNs, 5_000L);
+            InetAddress remote = rawSocket.getInetAddress();
+            String ip = remote != null ? remote.getHostAddress() : "127.0.0.1";
+            carrier = new MasqueH2Carrier(
+                    rawSocket,
+                    null,
+                    rawSocket.getInputStream(),
+                    rawSocket.getOutputStream(),
+                    ip,
+                    rawSocket.getPort(),
+                    MasqueTlsDialer.TlsMode.PLAIN,
+                    handler);
+            carrier.performH2ConnectHandshake(effectiveDeadlineNs);
+            try { rawSocket.setSoTimeout(0); } catch (Throwable ignored) {}
+            carrier.startIoThreads();
+            ok = true;
+            return carrier;
+        } finally {
+            if (!ok) {
+                if (carrier != null) {
+                    carrier.closeQuietlyNoCallback();
+                } else {
+                    try { rawSocket.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens a test carrier directly over arbitrary {@link InputStream}/{@link OutputStream} pairs
+     * (optionally performing the HTTP/2 handshake first).
+     */
+    public static MasqueH2Carrier openStreamsForTest(InputStream in,
+                                                     OutputStream out,
+                                                     PacketHandler handler,
+                                                     boolean performHandshake,
+                                                     long deadlineNs) throws IOException {
+        if (in == null || out == null) {
+            throw new IOException("null stream");
+        }
+        MasqueH2Carrier carrier = new MasqueH2Carrier(
+                null, null, in, out, "127.0.0.1", 443, MasqueTlsDialer.TlsMode.PLAIN, handler);
+        if (performHandshake) {
+            carrier.performH2ConnectHandshake(normalizeDeadlineNs(deadlineNs, 5_000L));
+        }
+        carrier.startIoThreads();
+        return carrier;
+    }
+
+    /**
+     * Non-blocking bounded enqueue of an outbound IPv4 packet into one of the 3 IP priority tiers
+     * ({@link #TX_PRIO_CTRL_UDP_DNS}, {@link #TX_PRIO_INTERACTIVE}, {@link #TX_PRIO_BULK}).
+     * Copies the requested slice so callers may immediately reuse scratch buffers.
+     */
+    public boolean tryEnqueueIpPacket(byte[] pkt, int offset, int len, int priority) {
+        if (!open.get() || pkt == null || offset < 0 || len <= 0 || offset + len > pkt.length) {
+            return false;
+        }
+        if (len > 65_535) {
+            return false;
+        }
+        byte[] copy = Arrays.copyOfRange(pkt, offset, offset + len);
+        boolean deferSignal = (Thread.currentThread() == rxThread && rxInBatch);
+        synchronized (txLock) {
+            if (!open.get()) {
+                return false;
+            }
+            PacketRing ring;
+            if (priority <= TX_PRIO_CTRL_UDP_DNS) {
+                ring = ctrlRing;
+            } else if (priority == TX_PRIO_INTERACTIVE) {
+                ring = interactiveRing;
+            } else {
+                ring = bulkRing;
+            }
+            if (!ring.offer(copy)) {
+                return false;
+            }
+            if (deferSignal) {
+                rxBatchEnqueuedTx = true;
+            } else {
+                txLock.notify();
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Non-blocking H2 PING enqueue with a monotonic timestamp payload.
+     * Never performs slow-PING teardown or fail-streak gating.
+     */
+    public void sendPingNow() {
+        if (!open.get()) return;
+        long now = monotonicMs();
+        long existing = pingSentAtMs;
+        if (existing > 0L && now >= existing && (now - existing) < 1_000L) {
+            return;
+        }
+        sendPingAt(now);
+    }
+
+    /**
+     * Watchdog checked by the engine's single timer:
+     * <ul>
+     *   <li>{@link #WRITE_STALL_MS} (8s) TX write stall,</li>
+     *   <li>{@link #SEND_WINDOW_STALL_MS} (12s) peer H2 send-window stall,</li>
+     *   <li>{@link #PING_INTERVAL_FG_MS} (18s FG) / {@link #PING_INTERVAL_BG_MS} (45s BG) idle
+     *       H2 PING with {@link #PING_TIMEOUT_MS} (8s) x {@link #PING_MISS_LIMIT} (2) timeout
+     *       reset by ANY inbound H2 frame.</li>
+     * </ul>
+     */
+    public void checkWatchdog(long nowMs, boolean foreground, boolean hasActiveFlows) {
+        if (!open.get()) return;
+
+        long wStart = writeInFlightSinceMs;
+        if (wStart > 0L && nowMs >= wStart && (nowMs - wStart) >= WRITE_STALL_MS) {
+            close("h2-tx-write-stall-" + (nowMs - wStart) + "ms");
+            return;
+        }
+
+        long windowStalledMs = -1L;
+        synchronized (txLock) {
+            if (hasPendingDataLocked() && !hasWritableDataLocked()) {
+                long sStart = peerWindowStalledSinceMs;
+                if (sStart == 0L) {
+                    peerWindowStalledSinceMs = nowMs;
+                } else if (nowMs >= sStart && (nowMs - sStart) >= SEND_WINDOW_STALL_MS) {
+                    windowStalledMs = nowMs - sStart;
+                }
+            } else {
+                peerWindowStalledSinceMs = 0L;
+            }
+        }
+        if (windowStalledMs >= 0L) {
+            close("h2-send-window-stall-" + windowStalledMs + "ms");
+            return;
+        }
+
+        long pStart = pingSentAtMs;
+        if (pStart > 0L) {
+            if (nowMs >= pStart && (nowMs - pStart) >= PING_TIMEOUT_MS) {
+                int misses = consecutiveMissedPings.incrementAndGet();
+                if (misses >= PING_MISS_LIMIT) {
+                    consecutiveMissedPings.set(0);
+                    close("h2-ping-timeout-" + (nowMs - pStart) + "ms-misses-" + misses);
+                    return;
+                }
+                sendPingAt(nowMs);
+            }
+            return;
+        }
+
+        long pingIntervalMs = foreground ? PING_INTERVAL_FG_MS : PING_INTERVAL_BG_MS;
+        long lastRx = lastRxMs;
+        if (lastRx > 0L && nowMs >= lastRx && (nowMs - lastRx) >= pingIntervalMs) {
+            sendPingAt(nowMs);
+        }
+    }
+
+    public boolean isOpen() {
+        if (!open.get()) return false;
+        if (tlsSocket != null && tlsSocket.isClosed()) return false;
+        if (rawSocket != null && rawSocket.isClosed()) return false;
+        return true;
+    }
+
+    public long getLastRxMs() {
+        return lastRxMs;
+    }
+
+    public long getLastPingRttMs() {
+        return lastPingRttMs;
+    }
+
+    public String getEdgeIp() {
+        return edgeIp;
+    }
+
+    public int getEdgePort() {
+        return edgePort;
+    }
+
+    public MasqueTlsDialer.TlsMode getTlsMode() {
+        return tlsMode;
+    }
+
+    public long getPeerConnSendWindow() {
+        return peerConnSendWindow;
+    }
+
+    /**
+     * Idempotently closes this carrier, wakes/stops I/O threads, closes sockets, and invokes
+     * {@link PacketHandler#onCarrierClosed(MasqueH2Carrier, String)} exactly once off lock.
+     */
+    public void close(String reason) {
+        String why = (reason != null && !reason.isEmpty()) ? reason : "closed";
+        closeTransportInternal();
+        if (closedNotified.compareAndSet(false, true) && handler != null) {
+            try {
+                handler.onCarrierClosed(this, why);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void closeQuietlyNoCallback() {
+        closedNotified.set(true);
+        closeTransportInternal();
+    }
+
+    private void closeTransportInternal() {
+        open.set(false);
+        writeInFlightSinceMs = 0L;
+        peerWindowStalledSinceMs = 0L;
+        pingSentAtMs = 0L;
+        consecutiveMissedPings.set(0);
+        synchronized (txLock) {
+            h2CtrlQueue.clear();
+            ctrlRing.clear();
+            interactiveRing.clear();
+            bulkRing.clear();
+            txLock.notifyAll();
+        }
+        Thread writer = txThread;
+        if (writer != null && writer != Thread.currentThread()) {
+            writer.interrupt();
+        }
+        if (tlsSocket != null) {
+            try { tlsSocket.close(); } catch (Throwable ignored) {}
+        }
+        if (rawSocket != null) {
+            try { rawSocket.close(); } catch (Throwable ignored) {}
+        }
+        try { in.close(); } catch (Throwable ignored) {}
+        try { out.close(); } catch (Throwable ignored) {}
+    }
+
+    private void sendPingAt(long tsMs) {
+        if (!open.get()) return;
+        byte[] payload = encodePingPayload(tsMs);
+        pingSentAtMs = tsMs;
+        enqueueH2ControlFrame(0x6, 0x0, 0, payload, 0, 8);
+    }
+
+    private void signalTx() {
+        synchronized (txLock) {
+            txLock.notify();
+        }
+    }
+
+    private void enqueueH2ControlFrame(int type, int flags, int sid, byte[] payload, int off, int len) {
+        if (!open.get()) return;
+        byte[] frame = buildSingleH2Frame(type, flags, sid, payload, off, len);
+        synchronized (txLock) {
+            if (!open.get()) return;
+            if (h2CtrlQueue.size() < H2_CTRL_QUEUE_CAP) {
+                h2CtrlQueue.offer(frame);
+                txLock.notify();
+            }
+        }
+    }
+
+    private void enqueueWindowUpdate(int delta) {
+        if (delta <= 0 || !open.get()) return;
+        pendingTxWindowUpdateDelta.addAndGet(delta);
+        signalTx();
+    }
+
+    private void enqueueConnOnlyWindowUpdate(int delta) {
+        if (delta <= 0 || !open.get()) return;
+        pendingTxConnOnlyWindowUpdateDelta.addAndGet(delta);
+        signalTx();
+    }
+
+    private void startIoThreads() {
+        int id = THREAD_SEQ.getAndIncrement();
+        Thread tx = new Thread(this::txLoop, "masque-h2-tx-" + id);
+        tx.setDaemon(true);
+        tx.setUncaughtExceptionHandler((t, ex) -> close("tx-uncaught-" + ex.getClass().getSimpleName()));
+        this.txThread = tx;
+
+        Thread rx = new Thread(this::rxLoop, "masque-h2-rx-" + id);
+        rx.setDaemon(true);
+        rx.setUncaughtExceptionHandler((t, ex) -> close("rx-uncaught-" + ex.getClass().getSimpleName()));
+        this.rxThread = rx;
+
+        tx.start();
+        rx.start();
+    }
+
+    private void performH2ConnectHandshake(long deadlineNs) throws IOException {
+        applyHandshakeTimeout(deadlineNs, "h2-settings");
+        byte[] initFlight = buildClientInitialFlight();
+        out.write(initFlight, 0, initFlight.length);
+        out.flush();
+
+        boolean seenPeerSettings = false;
+        ByteArrayOutputStream pendingHeadersBlock = null;
+        int pendingHeadersFlags = 0;
+
+        while (true) {
+            applyHandshakeTimeout(deadlineNs, seenPeerSettings ? "connect-ip" : "h2-settings");
+            int frameLen = readNextH2Frame();
+            int type = rxHdrScratch[3] & 0xff;
+            int flags = rxHdrScratch[4] & 0xff;
+            int sid = ((rxHdrScratch[5] & 0x7f) << 24)
+                    | ((rxHdrScratch[6] & 0xff) << 16)
+                    | ((rxHdrScratch[7] & 0xff) << 8)
+                    | (rxHdrScratch[8] & 0xff);
+
+            if (pendingHeadersBlock != null) {
+                if (type != 0x9 || sid != 1) {
+                    throw new IOException("phase=connect-ip edge=" + edgeIp + ":" + edgePort
+                            + " mode=" + tlsMode + " expected CONTINUATION on stream 1, got type=" + type);
+                }
+                if (frameLen > 0) {
+                    pendingHeadersBlock.write(rxPayloadScratch, 0, frameLen);
+                }
+                if ((flags & 0x04) != 0) {
+                    int status = decodeHeadersBlockStatus(
+                            pendingHeadersFlags, pendingHeadersBlock.toByteArray());
+                    verifyConnectStatus(status);
+                    lastRxMs = monotonicMs();
+                    return;
+                }
+                continue;
+            }
+
+            if (type == 0x4) { // SETTINGS
+                if ((flags & 0x01) == 0) {
+                    seenPeerSettings = true;
+                    applyPeerSettings(rxPayloadScratch, frameLen);
+                    writeH2FrameDirect(0x4, 0x01, 0, null, 0, 0);
+                }
+            } else if (type == 0x8) { // WINDOW_UPDATE
+                if (frameLen >= 4) {
+                    int inc = readUint31Be(rxPayloadScratch, 0);
+                    applyPeerWindowUpdate(sid, inc);
+                }
+            } else if (type == 0x6) { // PING
+                if ((flags & 0x01) == 0 && frameLen == 8) {
+                    writeH2FrameDirect(0x6, 0x01, 0, rxPayloadScratch, 0, 8);
+                }
+            } else if (type == 0x1 && sid == 1) { // HEADERS on stream 1
+                if ((flags & 0x04) != 0) {
+                    int status = decodeHeadersBlockStatus(
+                            flags, Arrays.copyOf(rxPayloadScratch, frameLen));
+                    verifyConnectStatus(status);
+                    lastRxMs = monotonicMs();
+                    return;
+                }
+                pendingHeadersFlags = flags;
+                pendingHeadersBlock = new ByteArrayOutputStream(Math.max(64, frameLen));
+                if (frameLen > 0) {
+                    pendingHeadersBlock.write(rxPayloadScratch, 0, frameLen);
+                }
+            } else if (type == 0x3 && sid == 1) { // RST_STREAM
+                long errCode = (frameLen >= 4) ? readUint32Be(rxPayloadScratch, 0) : -1L;
+                throw new IOException("phase=connect-ip edge=" + edgeIp + ":" + edgePort
+                        + " mode=" + tlsMode + " MASQUE H2 RST_STREAM err=" + errCode);
+            } else if (type == 0x7) { // GOAWAY
+                long errCode = (frameLen >= 8) ? readUint32Be(rxPayloadScratch, 4) : -1L;
+                throw new IOException("phase=" + (seenPeerSettings ? "connect-ip" : "h2-settings")
+                        + " edge=" + edgeIp + ":" + edgePort + " mode=" + tlsMode
+                        + " MASQUE H2 GOAWAY err=" + errCode);
+            }
+        }
+    }
+
+    private void verifyConnectStatus(int status) throws IOException {
+        if (status != 200) {
+            throw new IOException("phase=connect-ip edge=" + edgeIp + ":" + edgePort
+                    + " mode=" + tlsMode + " MASQUE H2 CONNECT status=" + status);
+        }
+    }
+
+    private void applyHandshakeTimeout(long deadlineNs, String phase) throws IOException {
+        long remMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
+        if (remMs <= 0L) {
+            throw new IOException("phase=" + phase + " edge=" + edgeIp + ":" + edgePort
+                    + " mode=" + tlsMode + " H2 handshake timeout");
+        }
+        int soTimeout = (int) Math.min(Integer.MAX_VALUE, Math.max(50L, remMs));
+        if (tlsSocket != null) {
+            try { tlsSocket.setSoTimeout(soTimeout); } catch (Throwable ignored) {}
+        } else if (rawSocket != null) {
+            try { rawSocket.setSoTimeout(soTimeout); } catch (Throwable ignored) {}
+        }
+    }
+
+    private byte[] buildClientInitialFlight() {
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream(256);
+        try {
+            outBuf.write(H2_PREFACE);
+
+            // SETTINGS frame (30 bytes)
+            byte[] settings = new byte[30];
+            putH2Setting(settings, 0, 0x2, 0);                       // ENABLE_PUSH = 0
+            putH2Setting(settings, 6, 0x4, H2_INITIAL_WINDOW);       // INITIAL_WINDOW_SIZE = 8 MB
+            putH2Setting(settings, 12, 0x5, H2_MAX_FRAME_SIZE);      // MAX_FRAME_SIZE = 16 KB
+            putH2Setting(settings, 18, 0x6, H2_MAX_HEADER_LIST_SIZE);// MAX_HEADER_LIST_SIZE
+            putH2Setting(settings, 24, 0x8, 1);                      // ENABLE_CONNECT_PROTOCOL = 1
+            appendH2Frame(outBuf, 0x4, 0x0, 0, settings, 0, settings.length);
+
+            // RFC 7540 Section 6.9.2: raise connection receive window from 65,535 to 8 MB
+            byte[] connInc = new byte[4];
+            putUint32Be(connInc, 0, H2_INITIAL_WINDOW - H2_DEFAULT_WINDOW);
+            appendH2Frame(outBuf, 0x8, 0x0, 0, connInc, 0, 4);
+
+            // Stream 1 extended CONNECT cf-connect-ip (END_HEADERS=0x4, no END_STREAM)
+            ByteArrayOutputStream hdrs = new ByteArrayOutputStream(160);
+            writeHpackLiteral(hdrs, ":authority", "cloudflareaccess.com:443");
+            writeHpackLiteral(hdrs, ":method", "CONNECT");
+            writeHpackLiteral(hdrs, "cf-connect-proto", "cf-connect-ip");
+            writeHpackLiteral(hdrs, "pq-enabled", "false");
+            writeHpackLiteral(hdrs, "accept-encoding", "gzip");
+            byte[] hb = hdrs.toByteArray();
+            appendH2Frame(outBuf, 0x1, 0x4, 1, hb, 0, hb.length);
+        } catch (IOException ignored) {}
+        return outBuf.toByteArray();
+    }
+
+    private void writeH2FrameDirect(int type, int flags, int sid, byte[] payload, int off, int len)
+            throws IOException {
+        byte[] frame = buildSingleH2Frame(type, flags, sid, payload, off, len);
+        out.write(frame, 0, frame.length);
+        out.flush();
+    }
+
+    private void txLoop() {
+        String closeReason = "tx-loop-exit";
+        byte[] batchBuf = new byte[TX_BATCH_BUF_BYTES];
+        try {
+            while (open.get()) {
+                int batchPos = 0;
+
+                // Tier 0a: Coalesced Stream 0 + Stream 1 WINDOW_UPDATE credit (26 bytes)
+                int wuDelta = pendingTxWindowUpdateDelta.getAndSet(0);
+                if (wuDelta > 0) {
+                    writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 0);
+                    putUint32Be(batchBuf, batchPos + 9, wuDelta & 0x7fffffff);
+                    batchPos += 13;
+                    writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 1);
+                    putUint32Be(batchBuf, batchPos + 9, wuDelta & 0x7fffffff);
+                    batchPos += 13;
+                }
+
+                // Tier 0b: Connection-only WINDOW_UPDATE for non-stream-1 DATA frames (13 bytes)
+                int connOnlyDelta = pendingTxConnOnlyWindowUpdateDelta.getAndSet(0);
+                if (connOnlyDelta > 0) {
+                    writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 0);
+                    putUint32Be(batchBuf, batchPos + 9, connOnlyDelta & 0x7fffffff);
+                    batchPos += 13;
+                }
+
+                synchronized (txLock) {
+                    if (!open.get()) break;
+
+                    // Tier 0c: Queued H2 control frames (SETTINGS ACK, PING, PING ACK)
+                    while (!h2CtrlQueue.isEmpty()) {
+                        byte[] ctrl = h2CtrlQueue.peek();
+                        if (ctrl == null) break;
+                        if (batchPos > 0 && batchPos + ctrl.length > batchBuf.length) break;
+                        h2CtrlQueue.poll();
+                        if (ctrl.length <= batchBuf.length - batchPos) {
+                            System.arraycopy(ctrl, 0, batchBuf, batchPos, ctrl.length);
+                            batchPos += ctrl.length;
+                        }
+                    }
+
+                    // Tiers 1 -> 2 -> 3: Coalesce RFC 9484 DATAGRAM capsules into Stream 1 DATA frame(s)
+                    while (batchBuf.length - batchPos >= 32) {
+                        int added = packCoalescedDataFrameLocked(batchBuf, batchPos);
+                        if (added <= 0) break;
+                        batchPos += added;
+                        // Interleave any newly arrived H2 control frames
+                        while (!h2CtrlQueue.isEmpty()) {
+                            byte[] ctrl = h2CtrlQueue.peek();
+                            if (ctrl == null || batchPos + ctrl.length > batchBuf.length) break;
+                            h2CtrlQueue.poll();
+                            System.arraycopy(ctrl, 0, batchBuf, batchPos, ctrl.length);
+                            batchPos += ctrl.length;
+                        }
+                    }
+
+                    if (batchPos == 0) {
+                        if (!open.get()) break;
+                        if (pendingTxWindowUpdateDelta.get() > 0
+                                || pendingTxConnOnlyWindowUpdateDelta.get() > 0
+                                || !h2CtrlQueue.isEmpty()
+                                || hasWritableDataLocked()) {
+                            continue;
+                        }
+                        try {
+                            txLock.wait(250L);
+                        } catch (InterruptedException ie) {
+                            if (!open.get()) break;
+                        }
+                        continue;
+                    }
+                }
+
+                writeInFlightSinceMs = monotonicMs();
+                try {
+                    out.write(batchBuf, 0, batchPos);
+                    out.flush();
+                } finally {
+                    writeInFlightSinceMs = 0L;
+                }
+            }
+        } catch (Throwable ex) {
+            closeReason = "tx-error-" + ex.getClass().getSimpleName();
+        } finally {
+            writeInFlightSinceMs = 0L;
+            close(closeReason);
+        }
+    }
+
+    /**
+     * Packs as many highest-priority RFC 9484 type-0x00 IPv4 capsules as fit within one H2 DATA
+     * frame (<=16 KB), available peer connection/stream send windows, and remaining {@code dst}
+     * capacity. Caller must hold {@link #txLock}.
+     */
+    private int packCoalescedDataFrameLocked(byte[] dst, int startPos) {
+        int spaceForPayload = dst.length - startPos - 9;
+        if (spaceForPayload <= 0) return 0;
+
+        int maxAllowedFrame = Math.min(H2_MAX_FRAME_SIZE, peerMaxFrameSize);
+        int frameCap = Math.min(spaceForPayload, maxAllowedFrame);
+        long availWnd = Math.min(peerConnSendWindow, peerStreamSendWindow);
+        if (availWnd <= 0L) return 0;
+
+        int payloadStart = startPos + 9;
+        int outPos = payloadStart;
+        int packed = 0;
+
+        while (true) {
+            PacketRing chosen = null;
+            boolean isBulk = false;
+            byte[] next = ctrlRing.peek();
+            if (next != null) {
+                chosen = ctrlRing;
+            } else {
+                next = interactiveRing.peek();
+                if (next != null) {
+                    chosen = interactiveRing;
+                } else {
+                    next = bulkRing.peek();
+                    if (next != null) {
+                        chosen = bulkRing;
+                        isBulk = true;
+                    }
+                }
+            }
+            if (chosen == null) break;
+
+            int pktLen = next.length;
+            int capLen = 1 + quicVarintSize(pktLen) + pktLen;
+            if (capLen > maxAllowedFrame) {
+                // Drop inherently oversized (>16 KB) invalid IP packet without stalling queue.
+                chosen.poll();
+                continue;
+            }
+            if (packed + capLen > frameCap) break;
+
+            long wndAfter = availWnd - capLen;
+            if (wndAfter < 0L) break;
+            if (isBulk && wndAfter < HIGH_PRIO_WINDOW_RESERVE) break;
+
+            chosen.poll();
+            dst[outPos++] = 0x00; // RFC 9297/9484 DATAGRAM capsule type 0x00
+            outPos += encodeQuicVarint(pktLen, dst, outPos);
+            System.arraycopy(next, 0, dst, outPos, pktLen);
+            outPos += pktLen;
+            packed += capLen;
+            availWnd = wndAfter;
+        }
+
+        if (packed == 0) return 0;
+
+        peerConnSendWindow -= packed;
+        peerStreamSendWindow -= packed;
+        peerWindowStalledSinceMs = 0L;
+        writeH2FrameHeader(dst, startPos, packed, 0x0, 0x0, 1);
+        return 9 + packed;
+    }
+
+    private boolean hasPendingDataLocked() {
+        return !ctrlRing.isEmpty() || !interactiveRing.isEmpty() || !bulkRing.isEmpty();
+    }
+
+    private boolean hasWritableDataLocked() {
+        long avail = Math.min(peerConnSendWindow, peerStreamSendWindow);
+        byte[] ctrl = ctrlRing.peek();
+        if (ctrl != null) {
+            return avail >= (1L + quicVarintSize(ctrl.length) + ctrl.length);
+        }
+        byte[] inter = interactiveRing.peek();
+        if (inter != null) {
+            return avail >= (1L + quicVarintSize(inter.length) + inter.length);
+        }
+        byte[] bulk = bulkRing.peek();
+        if (bulk != null) {
+            long need = 1L + quicVarintSize(bulk.length) + bulk.length;
+            return (avail - need) >= HIGH_PRIO_WINDOW_RESERVE;
+        }
+        return false;
+    }
+
+    private void rxLoop() {
+        String closeReason = "rx-eof";
+        try {
+            while (open.get()) {
+                int frameLen = readNextH2Frame();
+                int type = rxHdrScratch[3] & 0xff;
+                int flags = rxHdrScratch[4] & 0xff;
+                int sid = ((rxHdrScratch[5] & 0x7f) << 24)
+                        | ((rxHdrScratch[6] & 0xff) << 16)
+                        | ((rxHdrScratch[7] & 0xff) << 8)
+                        | (rxHdrScratch[8] & 0xff);
+
+                long now = monotonicMs();
+                lastRxMs = now;
+                if (type == 0x6 && (flags & 0x01) != 0) {
+                    long sentAt = pingSentAtMs;
+                    pingSentAtMs = 0L;
+                    consecutiveMissedPings.set(0);
+                    long decodedTs = decodePingPayloadTs(rxPayloadScratch, frameLen);
+                    if (decodedTs > 0L && now >= decodedTs) {
+                        lastPingRttMs = now - decodedTs;
+                    } else if (sentAt > 0L && now >= sentAt) {
+                        lastPingRttMs = now - sentAt;
+                    }
+                    continue;
+                } else {
+                    // ANY inbound H2 frame proves the carrier is alive and resets PING timeout!
+                    pingSentAtMs = 0L;
+                    consecutiveMissedPings.set(0);
+                }
+
+                switch (type) {
+                    case 0x0: // DATA
+                        if (sid != 1) {
+                            if (frameLen > 0) {
+                                enqueueConnOnlyWindowUpdate(frameLen);
+                            }
+                            break;
+                        }
+                        if (!handleInboundDataFrame(flags, rxPayloadScratch, frameLen)) {
+                            closeReason = "h2-bad-padding";
+                            return;
+                        }
+                        if ((flags & 0x01) != 0) {
+                            closeReason = "h2-end-stream";
+                            return;
+                        }
+                        break;
+                    case 0x4: // SETTINGS
+                        if ((flags & 0x01) == 0) {
+                            applyPeerSettings(rxPayloadScratch, frameLen);
+                            enqueueH2ControlFrame(0x4, 0x01, 0, null, 0, 0);
+                        }
+                        break;
+                    case 0x6: // PING (non-ACK)
+                        if (frameLen == 8) {
+                            enqueueH2ControlFrame(0x6, 0x01, 0, rxPayloadScratch, 0, 8);
+                        }
+                        break;
+                    case 0x8: // WINDOW_UPDATE
+                        if (frameLen >= 4) {
+                            int inc = readUint31Be(rxPayloadScratch, 0);
+                            applyPeerWindowUpdate(sid, inc);
+                        }
+                        break;
+                    case 0x3: // RST_STREAM
+                        if (sid == 1) {
+                            long err = (frameLen >= 4) ? readUint32Be(rxPayloadScratch, 0) : -1L;
+                            closeReason = "h2-rst-stream-" + err;
+                            return;
+                        }
+                        break;
+                    case 0x7: // GOAWAY
+                        long goawayErr = (frameLen >= 8) ? readUint32Be(rxPayloadScratch, 4) : -1L;
+                        closeReason = "h2-goaway-" + goawayErr;
+                        return;
+                    default:
+                        break;
+                }
+            }
+        } catch (EOFException eof) {
+            closeReason = "rx-eof";
+        } catch (Throwable ex) {
+            closeReason = "rx-error-" + ex.getClass().getSimpleName();
+        } finally {
+            close(closeReason);
+        }
+    }
+
+    private int readNextH2Frame() throws IOException {
+        readExact(in, rxHdrScratch, 0, 9);
+        int len = ((rxHdrScratch[0] & 0xff) << 16)
+                | ((rxHdrScratch[1] & 0xff) << 8)
+                | (rxHdrScratch[2] & 0xff);
+        if (len < 0 || len > MAX_INBOUND_H2_FRAME_PAYLOAD) {
+            throw new IOException("H2 frame length out of bounds: " + len);
+        }
+        if (len == 0) {
+            return 0;
+        }
+        if (rxPayloadScratch.length < len) {
+            int nextCap = Math.min(MAX_INBOUND_H2_FRAME_PAYLOAD,
+                    Math.max(len, rxPayloadScratch.length * 2));
+            rxPayloadScratch = new byte[nextCap];
+        }
+        readExact(in, rxPayloadScratch, 0, len);
+        return len;
+    }
+
+    private boolean handleInboundDataFrame(int flags, byte[] payload, int frameLen) throws IOException {
+        if (frameLen == 0) return true;
+
+        // RFC 7540 Section 6.9.1: flow-control window accounts for full DATA frame payload incl. padding
+        pendingRxCredit += frameLen;
+        if (pendingRxCredit >= H2_RX_CREDIT_BATCH) {
+            int credit = pendingRxCredit;
+            pendingRxCredit = 0;
+            enqueueWindowUpdate(credit);
+        }
+
+        int dataOff = 0;
+        int dataLen = frameLen;
+        if ((flags & 0x08) != 0) { // PADDED
+            int padLen = payload[0] & 0xff;
+            dataOff = 1;
+            dataLen = frameLen - 1 - padLen;
+            if (dataLen < 0) {
+                return false;
+            }
+        }
+        if (dataLen > 0) {
+            appendCapsuleBytes(payload, dataOff, dataLen);
+            drainCapsules();
+        }
+        return true;
+    }
+
+    private void appendCapsuleBytes(byte[] src, int off, int len) throws IOException {
+        if (capsuleLen == 0) {
+            capsuleOff = 0;
+        }
+        if (capsuleOff + capsuleLen + len > capsuleBuf.length) {
+            if (capsuleLen + len <= capsuleBuf.length) {
+                if (capsuleLen > 0 && capsuleOff > 0) {
+                    System.arraycopy(capsuleBuf, capsuleOff, capsuleBuf, 0, capsuleLen);
+                }
+                capsuleOff = 0;
+            } else {
+                if (capsuleLen + len > MAX_CAPSULE_BUF_BYTES) {
+                    throw new IOException("MASQUE capsule buffer exceeded cap (" + MAX_CAPSULE_BUF_BYTES + ")");
+                }
+                int newCap = Math.min(MAX_CAPSULE_BUF_BYTES,
+                        Math.max(capsuleBuf.length * 2, capsuleLen + len + 4096));
+                byte[] grown = new byte[newCap];
+                if (capsuleLen > 0) {
+                    System.arraycopy(capsuleBuf, capsuleOff, grown, 0, capsuleLen);
+                }
+                capsuleBuf = grown;
+                capsuleOff = 0;
+            }
+        }
+        System.arraycopy(src, off, capsuleBuf, capsuleOff + capsuleLen, len);
+        capsuleLen += len;
+    }
+
+    /**
+     * Parses RFC 9297/9484 capsules from {@link #capsuleBuf} with zero per-packet buffer copy,
+     * ALWAYS parsing capsule type {@code 0x00} (DATAGRAM) FIRST before any legacy bare-IPv4 check.
+     * Flushes batch-end ACKs and TX once after draining all complete capsules in the DATA frame.
+     */
+    private void drainCapsules() {
+        rxInBatch = true;
+        rxBatchEnqueuedTx = false;
+        try {
+            while (capsuleLen >= 2) {
+                byte[] buf = capsuleBuf;
+                int off = capsuleOff;
+                int avail = capsuleLen;
+                int first = buf[off] & 0xff;
+
+                // 1. Standard RFC 9297/9484 DATAGRAM capsule (type 0x00) strictly FIRST!
+                if (first == 0x00) {
+                    long[] lenV = readQuicVarint(buf, off + 1, off + avail);
+                    if (lenV == null) break;
+                    long capLenL = lenV[0];
+                    int hdrLen = 1 + (int) lenV[1];
+                    if (capLenL < 0L || capLenL > 65_535L) {
+                        capsuleOff = 0;
+                        capsuleLen = 0;
+                        return;
+                    }
+                    int total = hdrLen + (int) capLenL;
+                    if (avail < total) break;
+                    seenFramedCapsule = true;
+                    int pktOff = off + hdrLen;
+                    int pktLen = (int) capLenL;
+                    capsuleOff = off + total;
+                    capsuleLen = avail - total;
+                    if (pktLen >= 20 && handler != null) {
+                        handler.onInboundIpPacket(this, buf, pktOff, pktLen);
+                    }
+                    continue;
+                }
+
+                // 2. Legacy bare-IPv4 fallback ONLY if no RFC 9297 framed capsule was ever seen AND
+                //    strict IPv4 IHL + length + protocol + header checksum match.
+                if (!seenFramedCapsule && looksLikeBareIpv4Packet(buf, off, avail)) {
+                    int total = ((buf[off + 2] & 0xff) << 8) | (buf[off + 3] & 0xff);
+                    if (avail < total) break;
+                    capsuleOff = off + total;
+                    capsuleLen = avail - total;
+                    if (handler != null) {
+                        handler.onInboundIpPacket(this, buf, off, total);
+                    }
+                    continue;
+                }
+
+                // 3. General RFC 9297 QUIC varint capsule (including 2-byte types 0x40..0x7F)
+                long[] typeV = readQuicVarint(buf, off, off + avail);
+                if (typeV == null) break;
+                int typeLen = (int) typeV[1];
+                long[] lenV = readQuicVarint(buf, off + typeLen, off + avail);
+                if (lenV == null) break;
+                int hdrLen = typeLen + (int) lenV[1];
+                long capLenL = lenV[0];
+                if (capLenL < 0L || capLenL > 65_535L) {
+                    capsuleOff = 0;
+                    capsuleLen = 0;
+                    return;
+                }
+                int total = hdrLen + (int) capLenL;
+                if (avail < total) break;
+                seenFramedCapsule = true;
+                int pktOff = off + hdrLen;
+                int pktLen = (int) capLenL;
+                capsuleOff = off + total;
+                capsuleLen = avail - total;
+                if (typeV[0] == 0L && pktLen >= 20 && handler != null) {
+                    handler.onInboundIpPacket(this, buf, pktOff, pktLen);
+                }
+            }
+
+            if (capsuleLen == 0) {
+                capsuleOff = 0;
+                if (capsuleBuf.length > 131_072) {
+                    capsuleBuf = new byte[INITIAL_CAPSULE_BUF_BYTES];
+                }
+            } else if (capsuleOff > 0 && capsuleOff >= (capsuleBuf.length >>> 1)) {
+                System.arraycopy(capsuleBuf, capsuleOff, capsuleBuf, 0, capsuleLen);
+                capsuleOff = 0;
+            }
+        } finally {
+            rxInBatch = false;
+            if (handler != null) {
+                try {
+                    handler.onInboundBatchEnd(this);
+                } catch (Throwable ignored) {}
+            }
+            if (rxBatchEnqueuedTx) {
+                rxBatchEnqueuedTx = false;
+                signalTx();
+            }
+        }
+    }
+
+    private void applyPeerSettings(byte[] payload, int len) {
+        if (payload == null || len < 6) return;
+        synchronized (txLock) {
+            for (int i = 0; i + 6 <= len; i += 6) {
+                int id = ((payload[i] & 0xff) << 8) | (payload[i + 1] & 0xff);
+                long val = readUint32Be(payload, i + 2);
+                if (id == 0x4) { // SETTINGS_INITIAL_WINDOW_SIZE
+                    if (val <= 0x7fffffffL) {
+                        long delta = val - peerInitialStreamWindow;
+                        peerInitialStreamWindow = val;
+                        peerStreamSendWindow = Math.min(0x7fffffffL, peerStreamSendWindow + delta);
+                        if (hasWritableDataLocked()) {
+                            peerWindowStalledSinceMs = 0L;
+                        }
+                        txLock.notifyAll();
+                    }
+                } else if (id == 0x5) { // SETTINGS_MAX_FRAME_SIZE
+                    if (val >= 16_384L && val <= 16_777_215L) {
+                        peerMaxFrameSize = (int) Math.min(val, 65_536L);
+                    }
+                }
+            }
+        }
+    }
+
+    private void applyPeerWindowUpdate(int sid, int inc) {
+        if (inc <= 0) return;
+        synchronized (txLock) {
+            if (sid == 0) {
+                peerConnSendWindow = Math.min(0x7fffffffL, peerConnSendWindow + inc);
+            } else if (sid == 1) {
+                peerStreamSendWindow = Math.min(0x7fffffffL, peerStreamSendWindow + inc);
+            }
+            if (hasWritableDataLocked()) {
+                peerWindowStalledSinceMs = 0L;
+            }
+            txLock.notifyAll();
+        }
+    }
+
+    private static void readExact(InputStream in, byte[] dst, int off, int len) throws IOException {
+        int pos = 0;
+        while (pos < len) {
+            int n = in.read(dst, off + pos, len - pos);
+            if (n < 0) {
+                throw new EOFException("EOF reading H2 stream (got " + pos + "/" + len + "B)");
+            }
+            pos += n;
+        }
+    }
+
+    private static boolean looksLikeBareIpv4Packet(byte[] buf, int off, int len) {
+        if (buf == null || len < 20) return false;
+        if (((buf[off] >>> 4) & 0x0f) != 4) return false;
+        int ihl = (buf[off] & 0x0f) * 4;
+        if (ihl < 20 || ihl > 60 || len < ihl) return false;
+        int total = ((buf[off + 2] & 0xff) << 8) | (buf[off + 3] & 0xff);
+        if (total < ihl || total > 1500) return false;
+        int proto = buf[off + 9] & 0xff;
+        if (proto != 6 && proto != 17 && proto != 1) return false;
+        return ipv4HeaderChecksum(buf, off, ihl) == 0;
+    }
+
+    private static int ipv4HeaderChecksum(byte[] buf, int off, int len) {
+        long sum = 0L;
+        for (int i = 0; i + 1 < len; i += 2) {
+            sum += ((buf[off + i] & 0xff) << 8) | (buf[off + i + 1] & 0xff);
+        }
+        if ((len & 1) != 0) {
+            sum += (buf[off + len - 1] & 0xff) << 8;
+        }
+        while ((sum >>> 16) != 0L) {
+            sum = (sum & 0xffffL) + (sum >>> 16);
+        }
+        return (int) (~sum & 0xffffL);
+    }
+
+    private static byte[] encodePingPayload(long tsMs) {
+        long t = Math.max(0L, tsMs);
+        return new byte[]{
+                PING_MAGIC_0,
+                PING_MAGIC_1,
+                (byte) ((t >>> 40) & 0xffL),
+                (byte) ((t >>> 32) & 0xffL),
+                (byte) ((t >>> 24) & 0xffL),
+                (byte) ((t >>> 16) & 0xffL),
+                (byte) ((t >>> 8) & 0xffL),
+                (byte) (t & 0xffL)
+        };
+    }
+
+    private static long decodePingPayloadTs(byte[] buf, int len) {
+        if (buf == null || len != 8) return -1L;
+        if (buf[0] != PING_MAGIC_0 || buf[1] != PING_MAGIC_1) return -1L;
+        return ((long) (buf[2] & 0xff) << 40)
+                | ((long) (buf[3] & 0xff) << 32)
+                | ((long) (buf[4] & 0xff) << 24)
+                | ((long) (buf[5] & 0xff) << 16)
+                | ((long) (buf[6] & 0xff) << 8)
+                | (buf[7] & 0xffL);
+    }
+
+    private static int quicVarintSize(int v) {
+        if (v < 64) return 1;
+        if (v < 16_384) return 2;
+        if (v < 1_073_741_824) return 4;
+        return 8;
+    }
+
+    private static int encodeQuicVarint(int v, byte[] dst, int off) {
+        if (v < 64) {
+            dst[off] = (byte) v;
+            return 1;
+        }
+        if (v < 16_384) {
+            dst[off] = (byte) ((v >>> 8) | 0x40);
+            dst[off + 1] = (byte) (v & 0xff);
+            return 2;
+        }
+        dst[off] = (byte) ((v >>> 24) | 0x80);
+        dst[off + 1] = (byte) ((v >>> 16) & 0xff);
+        dst[off + 2] = (byte) ((v >>> 8) & 0xff);
+        dst[off + 3] = (byte) (v & 0xff);
+        return 4;
+    }
+
+    private static long[] readQuicVarint(byte[] b, int off, int end) {
+        if (off >= end) return null;
+        int prefix = (b[off] & 0xff) >>> 6;
+        int size = 1 << prefix;
+        if (off + size > end) return null;
+        long v = b[off] & 0x3f;
+        for (int i = 1; i < size; i++) {
+            v = (v << 8) | (b[off + i] & 0xffL);
+        }
+        return new long[]{v, size};
+    }
+
+    private static void writeH2FrameHeader(byte[] dst, int off, int len, int type, int flags, int sid) {
+        dst[off] = (byte) ((len >>> 16) & 0xff);
+        dst[off + 1] = (byte) ((len >>> 8) & 0xff);
+        dst[off + 2] = (byte) (len & 0xff);
+        dst[off + 3] = (byte) (type & 0xff);
+        dst[off + 4] = (byte) (flags & 0xff);
+        dst[off + 5] = (byte) ((sid >>> 24) & 0x7f);
+        dst[off + 6] = (byte) ((sid >>> 16) & 0xff);
+        dst[off + 7] = (byte) ((sid >>> 8) & 0xff);
+        dst[off + 8] = (byte) (sid & 0xff);
+    }
+
+    private static byte[] buildSingleH2Frame(int type, int flags, int sid, byte[] payload, int off, int len) {
+        int payLen = (payload != null && len > 0) ? len : 0;
+        byte[] frame = new byte[9 + payLen];
+        writeH2FrameHeader(frame, 0, payLen, type, flags, sid);
+        if (payLen > 0) {
+            System.arraycopy(payload, off, frame, 9, payLen);
+        }
+        return frame;
+    }
+
+    private static void appendH2Frame(ByteArrayOutputStream out, int type, int flags, int sid,
+                                      byte[] payload, int off, int len) {
+        byte[] hdr = new byte[9];
+        writeH2FrameHeader(hdr, 0, len, type, flags, sid);
+        out.write(hdr, 0, 9);
+        if (len > 0 && payload != null) {
+            out.write(payload, off, len);
+        }
+    }
+
+    private static void putH2Setting(byte[] dst, int off, int id, int val) {
+        dst[off] = (byte) ((id >>> 8) & 0xff);
+        dst[off + 1] = (byte) (id & 0xff);
+        putUint32Be(dst, off + 2, val);
+    }
+
+    private static void putUint32Be(byte[] dst, int off, int v) {
+        dst[off] = (byte) ((v >>> 24) & 0xff);
+        dst[off + 1] = (byte) ((v >>> 16) & 0xff);
+        dst[off + 2] = (byte) ((v >>> 8) & 0xff);
+        dst[off + 3] = (byte) (v & 0xff);
+    }
+
+    private static int readUint31Be(byte[] src, int off) {
+        return ((src[off] & 0x7f) << 24)
+                | ((src[off + 1] & 0xff) << 16)
+                | ((src[off + 2] & 0xff) << 8)
+                | (src[off + 3] & 0xff);
+    }
+
+    private static long readUint32Be(byte[] src, int off) {
+        return ((long) (src[off] & 0xff) << 24)
+                | ((long) (src[off + 1] & 0xff) << 16)
+                | ((long) (src[off + 2] & 0xff) << 8)
+                | (src[off + 3] & 0xffL);
+    }
+
+    private static void writeHpackLiteral(ByteArrayOutputStream out, String name, String value) {
+        byte[] nb = name.getBytes(StandardCharsets.US_ASCII);
+        byte[] vb = value.getBytes(StandardCharsets.US_ASCII);
+        out.write(0x00); // Literal Header Field without Indexing - New Name
+        writeHpackInt(out, nb.length, 7, 0);
+        out.write(nb, 0, nb.length);
+        writeHpackInt(out, vb.length, 7, 0);
+        out.write(vb, 0, vb.length);
+    }
+
+    private static void writeHpackInt(ByteArrayOutputStream out, int val, int prefixBits, int prefixFlags) {
+        int max = (1 << prefixBits) - 1;
+        if (val < max) {
+            out.write(prefixFlags | val);
+            return;
+        }
+        out.write(prefixFlags | max);
+        val -= max;
+        while (val >= 128) {
+            out.write((val & 0x7f) | 0x80);
+            val >>>= 7;
+        }
+        out.write(val);
+    }
+
+    private static int decodeHeadersBlockStatus(int flags, byte[] raw) {
+        if (raw == null || raw.length == 0) return 0;
+        int off = 0;
+        int end = raw.length;
+        if ((flags & 0x08) != 0) { // PADDED
+            if (off >= end) return 0;
+            int padLen = raw[off++] & 0xff;
+            end -= padLen;
+            if (end < off) return 0;
+        }
+        if ((flags & 0x20) != 0) { // PRIORITY
+            off += 5;
+            if (off > end) return 0;
+        }
+        return parseHpackStatusCode(raw, off, end);
+    }
+
+    static int parseHpackStatusCode(byte[] block, int start, int end) {
+        int[] pos = new int[]{start};
+        while (pos[0] < end) {
+            int b = block[pos[0]] & 0xff;
+            if ((b & 0x80) != 0) { // Indexed Header Field
+                int idx = readHpackInt(block, pos, end, 7);
+                if (idx == 8) return 200;
+                if (idx == 9) return 204;
+                if (idx == 10) return 206;
+                if (idx == 11) return 304;
+                if (idx == 12) return 400;
+                if (idx == 13) return 404;
+                if (idx == 14) return 500;
+            } else if ((b & 0xe0) == 0x20) { // Dynamic Table Size Update
+                readHpackInt(block, pos, end, 5);
+            } else {
+                int namePrefix = (b & 0x40) != 0 ? 6 : 4;
+                int nameIdx = readHpackInt(block, pos, end, namePrefix);
+                String name = null;
+                if (nameIdx == 0) {
+                    if (pos[0] >= end) break;
+                    boolean nHuff = (block[pos[0]] & 0x80) != 0;
+                    int nLen = readHpackInt(block, pos, end, 7);
+                    if (nLen < 0 || pos[0] + nLen > end) break;
+                    if (!nHuff) {
+                        name = new String(block, pos[0], nLen, StandardCharsets.US_ASCII);
+                    }
+                    pos[0] += nLen;
+                }
+                if (pos[0] >= end) break;
+                boolean vHuff = (block[pos[0]] & 0x80) != 0;
+                int vLen = readHpackInt(block, pos, end, 7);
+                if (vLen < 0 || pos[0] + vLen > end) break;
+                boolean isStatus = (nameIdx >= 8 && nameIdx <= 14) || ":status".equals(name);
+                if (isStatus) {
+                    String val = vHuff
+                            ? decodeHpackHuffmanDigits(block, pos[0], vLen)
+                            : new String(block, pos[0], vLen, StandardCharsets.US_ASCII);
+                    int parsed = parsePositiveInt(val);
+                    if (parsed > 0) return parsed;
+                }
+                pos[0] += vLen;
+            }
+        }
+        return 0;
+    }
+
+    private static int readHpackInt(byte[] buf, int[] pos, int end, int prefixBits) {
+        if (pos[0] >= end) return -1;
+        int max = (1 << prefixBits) - 1;
+        int val = buf[pos[0]++] & max;
+        if (val < max) return val;
+        int shift = 0;
+        while (pos[0] < end && shift <= 28) {
+            int b = buf[pos[0]++] & 0xff;
+            val += (b & 0x7f) << shift;
+            if ((b & 0x80) == 0) return val;
+            shift += 7;
+        }
+        return val;
+    }
+
+    /** Decodes RFC 7541 Appendix B Huffman-encoded ASCII decimal digits ({@code '0'..'9'}). */
+    private static String decodeHpackHuffmanDigits(byte[] buf, int off, int len) {
+        StringBuilder sb = new StringBuilder(4);
+        int bitBuf = 0;
+        int bitCount = 0;
+        for (int i = 0; i < len; i++) {
+            bitBuf = (bitBuf << 8) | (buf[off + i] & 0xff);
+            bitCount += 8;
+            while (bitCount >= 5) {
+                int top5 = (bitBuf >>> (bitCount - 5)) & 0x1f;
+                if (top5 <= 0x02) {
+                    sb.append((char) ('0' + top5));
+                    bitCount -= 5;
+                } else if (bitCount >= 6) {
+                    int top6 = (bitBuf >>> (bitCount - 6)) & 0x3f;
+                    if (top6 >= 0x18 && top6 <= 0x1e) {
+                        sb.append((char) ('3' + (top6 - 0x18)));
+                        bitCount -= 6;
+                    } else if (top6 == 0x3f && i == len - 1) {
+                        // Trailing EOS 1-bit padding
+                        bitCount = 0;
+                        break;
+                    } else {
+                        return null;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if (bitCount > 0) {
+            int mask = (1 << bitCount) - 1;
+            if ((bitBuf & mask) != mask) return null;
+        }
+        return sb.toString();
+    }
+
+    private static int parsePositiveInt(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        try {
+            int v = Integer.parseInt(s.trim());
+            return v > 0 ? v : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
+    }
+
+    private static long normalizeDeadlineNs(long deadlineNs, long defaultMs) {
+        return deadlineNs > 0L
+                ? deadlineNs
+                : (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(defaultMs));
+    }
+
+    private static long resolveSharedClockOriginMs() {
+        try {
+            Class<?> tcpFlow = Class.forName("org.colgram.core.net.MasqueTcpFlow");
+            Field f = tcpFlow.getDeclaredField("MONOTONIC_ORIGIN_MS");
+            f.setAccessible(true);
+            return f.getLong(null);
+        } catch (Throwable ignored) {
+            return System.nanoTime() / 1_000_000L;
+        }
+    }
+
+    /** Monotonic millisecond clock aligned with {@code MasqueTcpFlow.NetPacketCodec.nowMs()}. */
+    static long monotonicMs() {
+        return (System.nanoTime() / 1_000_000L) - CLOCK_ORIGIN_MS + 1_000L;
+    }
+
+    /** Fixed-capacity power-of-two ring buffer for zero-node-allocation TX packet queuing. */
+    private static final class PacketRing {
+        private final byte[][] items;
+        private final int mask;
+        private int head = 0;
+        private int tail = 0;
+        private int count = 0;
+
+        PacketRing(int powerOfTwoCapacity) {
+            this.items = new byte[powerOfTwoCapacity][];
+            this.mask = powerOfTwoCapacity - 1;
+        }
+
+        boolean isEmpty() {
+            return count == 0;
+        }
+
+        boolean offer(byte[] pkt) {
+            if (count >= items.length) return false;
+            items[tail] = pkt;
+            tail = (tail + 1) & mask;
+            count++;
+            return true;
+        }
+
+        byte[] peek() {
+            return count > 0 ? items[head] : null;
+        }
+
+        byte[] poll() {
+            if (count == 0) return null;
+            byte[] pkt = items[head];
+            items[head] = null;
+            head = (head + 1) & mask;
+            count--;
+            return pkt;
+        }
+
+        void clear() {
+            while (count > 0) {
+                items[head] = null;
+                head = (head + 1) & mask;
+                count--;
+            }
+            head = 0;
+            tail = 0;
+        }
+    }
+}

@@ -1524,6 +1524,23 @@ public class ColgramForegroundService extends Service {
             }
             return;
         }
+        // colgram-cg51-netpulse-v2-doze-pulse
+        if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+            if (!dozePulseInFlight.compareAndSet(false, true)) return;
+            final android.content.BroadcastReceiver.PendingResult claimedPendingV2 = PENDING_DOZE_RESULT.get();
+            PENDING_DOZE_RESULT.remove();
+            try {
+                org.colgram.core.net.MasqueH2Engine.onWakePulse();
+                if (broadcastActive) {
+                    kickBroadcastSchedulerIfActive();
+                }
+            } catch (Throwable err) {
+                Log.w(TAG, "doze keepalive V2 pulse failed: " + err.getMessage());
+            } finally {
+                finishDozeKeepalivePulse(null, claimedPendingV2);
+            }
+            return;
+        }
         if (!dozePulseInFlight.compareAndSet(false, true)) return;
         final android.content.BroadcastReceiver.PendingResult claimedPending = PENDING_DOZE_RESULT.get();
         PENDING_DOZE_RESULT.remove();

@@ -139,6 +139,7 @@ public final class ColgramCg42ZeroLagBypassTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         test1SilentWriteDeadPeerWatchdogAndThresholds();
         test2BatchEndSynchronousZeroMsAck();
         test3ReservedHeadroomBulkCapAndZeroSpuriousRto();
@@ -735,6 +736,7 @@ public final class ColgramCg42ZeroLagBypassTest {
 
         // 2. Cold-start persisted strict-L3 hint immediately boots LocalMasqueH2Bridge in parallel!
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramWarpMasqueTunnel.stopLocalSocksBridge();
         ColgramDpiBypass.resetL3WhitelistCache();
         ColgramDpiBypass.setCellularNetwork(true);
@@ -765,6 +767,7 @@ public final class ColgramCg42ZeroLagBypassTest {
             ColgramDpiBypass.setCellularNetwork(false);
             ColgramDpiBypass.resetL3WhitelistCache();
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
 
         // 3. ColgramForegroundService skips redundant kicks when already ConnectionStateConnected (3)

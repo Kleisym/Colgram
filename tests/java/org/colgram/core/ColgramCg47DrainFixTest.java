@@ -38,6 +38,7 @@ public final class ColgramCg47DrainFixTest {
     private ColgramCg47DrainFixTest() {}
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         test1MasqueBackoffNoPrematureResetAndPause();
         test2ProxyManagerCapsBackoffAndPowerGating();
         test3DpiBypassWhitelistCacheWindows();

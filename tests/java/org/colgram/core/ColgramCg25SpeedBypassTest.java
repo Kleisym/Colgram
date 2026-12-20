@@ -57,6 +57,7 @@ public final class ColgramCg25SpeedBypassTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testWave1TransportWssPreferenceAndAllDcFastPath();
             testWave1ColdRaceAndDc135ParallelModes();
@@ -78,6 +79,7 @@ public final class ColgramCg25SpeedBypassTest {
             ColgramTelegramWsBridge.resetNetworkState(false);
             ColgramTrafficSaver.resetForTest();
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 
@@ -357,6 +359,7 @@ public final class ColgramCg25SpeedBypassTest {
 
     private static void testWave3PassiveCatalogIsolationSettleAndCaps() {
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         check(ColgramProxyManager.catalogDiscoveryNeeded(),
                 "Passive catalog discovery stays enabled when autoProxyEnabled=false");
         check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false),

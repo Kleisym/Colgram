@@ -20,6 +20,7 @@ public final class ColgramCg22UnifiedBypassTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testCellularTimeoutsAndThreeStrikeWsPolicy();
             testSystemWideNonTelegramNeverRoutesToL3Relay();
@@ -32,6 +33,7 @@ public final class ColgramCg22UnifiedBypassTest {
             ColgramDpiBypass.setCellularNetwork(false);
             ColgramDpiBypass.onDirectLayer1Success();
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 

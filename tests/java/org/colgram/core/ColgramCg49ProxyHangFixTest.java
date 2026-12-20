@@ -37,6 +37,7 @@ public final class ColgramCg49ProxyHangFixTest {
     private ColgramCg49ProxyHangFixTest() {}
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         test1P0OpenUnwedgedCarrierNotRecycledAndUsable();
         test2P0EnsureCarrierEnqueuesPingOnHighFailStreak();
         test3P0UnhealthyRecycleCooldownAndStreak12Escape();

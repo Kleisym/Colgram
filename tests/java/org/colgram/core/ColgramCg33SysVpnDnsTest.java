@@ -161,6 +161,7 @@ public final class ColgramCg33SysVpnDnsTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramDohResolver.resetForTest();
         ColgramDpiBypass.setActiveSystemDpiVpn(null);
         try {

@@ -81,6 +81,7 @@ public final class ColgramCg45NetworkStabilityTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             test1R1SilentWriteNoFalseMainDcRstAndKernelStallGating();
             test2U2RuLteCgnatKeepalivesAndWatchdogResponsiveness();

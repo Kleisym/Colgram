@@ -1,0 +1,681 @@
+package org.colgram.core.net;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Raw IPv4/UDP ({@code proto=17}) transport over {@link MasqueH2Carrier}:
+ * <ul>
+ *   <li>In-tunnel DNS {@code A} resolver against {@code 1.1.1.1:53} with 5-minute LRU cache (max 256),
+ *       static Telegram DC domain map, and Telegram IPv6 DC prefix to IPv4 DC1-5 mapping.</li>
+ *   <li>RFC 1928 SOCKS5 {@code CMD=0x03 UDP ASSOCIATE} relay for VoIP/STUN/MTProto UDP with
+ *       180 s idle timeout and clean teardown when the TCP control socket closes.</li>
+ * </ul>
+ */
+public final class MasqueUdpSession {
+
+    public static final long DNS_CACHE_TTL_MS = 300_000L;
+    public static final int DNS_CACHE_MAX_ENTRIES = 256;
+    public static final long DEFAULT_UDP_IDLE_MS = 180_000L;
+    private static final int MAX_ACTIVE_UDP_SESSIONS = 64;
+    private static final int MAX_UDP_PAYLOAD = 65_507;
+    private static final byte[] DNS_SERVER_1111 = {1, 1, 1, 1};
+    private static final int DNS_PORT = 53;
+
+    private static final AtomicInteger NEXT_UDP_PORT = new AtomicInteger(49_152);
+    private static final ConcurrentHashMap<Integer, DnsWaiter> DNS_WAITERS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, UdpAssociateRelay> UDP_RELAYS = new ConcurrentHashMap<>();
+    private static volatile int defaultTunnelIpv4HostOrder;
+
+    private static final Map<String, byte[]> STATIC_TG_DOMAINS = buildStaticTgDomains();
+
+    private static final Map<String, DnsCacheEntry> DNS_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<String, DnsCacheEntry>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, DnsCacheEntry> eldest) {
+                    return size() > DNS_CACHE_MAX_ENTRIES;
+                }
+            });
+
+    public interface CarrierProvider {
+        MasqueH2Carrier getCarrier();
+    }
+
+    private MasqueUdpSession() {}
+
+    static void setDefaultTunnelIpv4(int hostOrder) {
+        if (hostOrder != 0) {
+            defaultTunnelIpv4HostOrder = hostOrder;
+        }
+    }
+
+    /** Resolves {@code host} to an IPv4 address (4 bytes) through {@code carrier} via in-tunnel UDP DNS. */
+    public static byte[] resolveIpv4(String host, long timeoutMs, MasqueH2Carrier carrier) {
+        return resolveIpv4(host, timeoutMs, carrier, defaultTunnelIpv4HostOrder);
+    }
+
+    /** Resolves {@code host} to an IPv4 address (4 bytes) using {@code tunnelIpv4HostOrder} as IPv4 source. */
+    public static byte[] resolveIpv4(String host, long timeoutMs, MasqueH2Carrier carrier,
+                                     int tunnelIpv4HostOrder) {
+        if (host == null) return null;
+        String clean = stripBrackets(host.trim()).toLowerCase(Locale.US);
+        if (clean.isEmpty()) return null;
+
+        byte[] literal = MasqueTcpFlow.NetPacketCodec.parseIpv4Literal(clean);
+        if (literal != null) return literal;
+
+        byte[] mappedV6 = mapIpv6TelegramDcToIpv4(clean);
+        if (mappedV6 != null) return mappedV6;
+        if (clean.indexOf(':') >= 0) return null;
+
+        if (clean.endsWith(".")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        byte[] staticIp = STATIC_TG_DOMAINS.get(clean);
+        if (staticIp != null) {
+            return new byte[]{staticIp[0], staticIp[1], staticIp[2], staticIp[3]};
+        }
+
+        long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+        DnsCacheEntry cached = DNS_CACHE.get(clean);
+        if (cached != null) {
+            if (now >= cached.expiresAtMs) {
+                DNS_CACHE.remove(clean);
+            } else {
+                byte[] ip = cached.ipv4;
+                return new byte[]{ip[0], ip[1], ip[2], ip[3]};
+            }
+        }
+
+        if (carrier == null || !carrier.isOpen()) return null;
+
+        byte[] srcIp = MasqueTcpFlow.NetPacketCodec.intToIpv4Bytes(tunnelIpv4HostOrder);
+        int srcPort = allocUdpPort();
+        int txId = (srcPort ^ (int) System.nanoTime()) & 0xFFFF;
+        byte[] query = buildDnsAQuery(clean, txId);
+        if (query == null) return null;
+        byte[] pkt = MasqueTcpFlow.NetPacketCodec.buildIpv4UdpPacket(
+                srcIp, DNS_SERVER_1111, srcPort, DNS_PORT, query, 0, query.length);
+
+        DnsWaiter waiter = new DnsWaiter();
+        DNS_WAITERS.put(srcPort, waiter);
+        try {
+            if (!carrier.tryEnqueueIpPacket(pkt, 0, pkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                return null;
+            }
+            byte[] resp = waiter.await(Math.max(100L, timeoutMs));
+            if (resp == null) return null;
+            byte[] resolved = parseFirstDnsARecord(resp, txId);
+            if (resolved != null) {
+                DNS_CACHE.put(clean, new DnsCacheEntry(
+                        new byte[]{resolved[0], resolved[1], resolved[2], resolved[3]},
+                        MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_CACHE_TTL_MS));
+            }
+            return resolved;
+        } finally {
+            DNS_WAITERS.remove(srcPort, waiter);
+        }
+    }
+
+    /**
+     * Maps known Telegram IPv6 DC literals ({@code 2001:b28:f23d:f001::..f005::},
+     * {@code 2001:67c:4e8:f002::}, {@code 2001:67c:4e8:f004::}, {@code 2001:b28:f23f:f005::})
+     * to their canonical IPv4 DC1-5 endpoints (respecting {@code ::b}/{@code ::e} media suffixes).
+     */
+    public static byte[] mapIpv6TelegramDcToIpv4(String host) {
+        if (host == null || host.isEmpty()) return null;
+        String clean = stripBrackets(host.trim()).toLowerCase(Locale.US);
+        if (clean.indexOf(':') < 0) return null;
+        int dc = 0;
+        if (clean.startsWith("2001:b28:f23d:f001:")) {
+            dc = 1;
+        } else if (clean.startsWith("2001:67c:4e8:f002:") || clean.startsWith("2001:b28:f23d:f002:")) {
+            dc = 2;
+        } else if (clean.startsWith("2001:b28:f23d:f003:")) {
+            dc = 3;
+        } else if (clean.startsWith("2001:67c:4e8:f004:") || clean.startsWith("2001:b28:f23d:f004:")) {
+            dc = 4;
+        } else if (clean.startsWith("2001:b28:f23f:f005:") || clean.startsWith("2001:b28:f23d:f005:")) {
+            dc = 5;
+        } else {
+            try {
+                byte[] raw = InetAddress.getByName(clean).getAddress();
+                if (raw != null && raw.length == 16) {
+                    return mapIpv6TelegramDcToIpv4(raw);
+                }
+            } catch (Throwable ignored) {}
+            return null;
+        }
+        boolean media = clean.endsWith(":b") || clean.endsWith(":e")
+                || clean.endsWith(":000b") || clean.endsWith(":000e");
+        return dcIpv4(dc, media);
+    }
+
+    /** Maps a 16-byte raw IPv6 address to canonical Telegram IPv4 DC1-5 if it matches TG prefixes. */
+    public static byte[] mapIpv6TelegramDcToIpv4(byte[] ipv6) {
+        if (ipv6 == null || ipv6.length != 16) return null;
+        if ((ipv6[0] & 0xFF) != 0x20 || (ipv6[1] & 0xFF) != 0x01) return null;
+        int b2 = ipv6[2] & 0xFF;
+        int b3 = ipv6[3] & 0xFF;
+        int b4 = ipv6[4] & 0xFF;
+        int b5 = ipv6[5] & 0xFF;
+        int group3 = ((ipv6[6] & 0xFF) << 8) | (ipv6[7] & 0xFF);
+        int dc = 0;
+        if (b2 == 0x0B && b3 == 0x28 && b4 == 0xF2 && b5 == 0x3D) {
+            if (group3 == 0xF001) dc = 1;
+            else if (group3 == 0xF002) dc = 2;
+            else if (group3 == 0xF003) dc = 3;
+            else if (group3 == 0xF004) dc = 4;
+            else if (group3 == 0xF005) dc = 5;
+        } else if (b2 == 0x06 && b3 == 0x7C && b4 == 0x04 && b5 == 0xE8) {
+            if (group3 == 0xF002) dc = 2;
+            else if (group3 == 0xF004) dc = 4;
+        } else if (b2 == 0x0B && b3 == 0x28 && b4 == 0xF2 && b5 == 0x3F) {
+            if (group3 == 0xF005) dc = 5;
+        }
+        if (dc == 0) return null;
+        int tail = ipv6[15] & 0xFF;
+        boolean media = (ipv6[14] == 0) && (tail == 0x0B || tail == 0x0E);
+        return dcIpv4(dc, media);
+    }
+
+    /** Demuxes an inbound raw IPv4/UDP packet to a waiting DNS query or active UDP ASSOCIATE relay. */
+    public static boolean dispatchInboundUdp(byte[] pkt, int off, int len) {
+        if (pkt == null || off < 0 || len < 28 || off + len > pkt.length) return false;
+        int ihl = (pkt[off] & 0x0F) * 4;
+        if (ihl < 20 || len < ihl + 8) return false;
+        int udpOff = off + ihl;
+        int srcPort = ((pkt[udpOff] & 0xFF) << 8) | (pkt[udpOff + 1] & 0xFF);
+        int dstPort = ((pkt[udpOff + 2] & 0xFF) << 8) | (pkt[udpOff + 3] & 0xFF);
+        int udpLen = ((pkt[udpOff + 4] & 0xFF) << 8) | (pkt[udpOff + 5] & 0xFF);
+        int payOff = udpOff + 8;
+        int maxPayLen = len - (ihl + 8);
+        int payLen = (udpLen >= 8) ? Math.min(maxPayLen, udpLen - 8) : maxPayLen;
+        if (payLen < 0) return false;
+
+        DnsWaiter waiter = DNS_WAITERS.get(dstPort);
+        if (waiter != null) {
+            waiter.complete(Arrays.copyOfRange(pkt, payOff, payOff + payLen));
+            return true;
+        }
+        UdpAssociateRelay relay = UDP_RELAYS.get(dstPort);
+        if (relay != null) {
+            relay.deliverFromTunnel(pkt, off + 12, srcPort, pkt, payOff, payLen);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Runs an RFC 1928 SOCKS5 {@code CMD=0x03 UDP ASSOCIATE} relay on the caller's control thread.
+     * Replies with the loopback bound UDP address, forwards encapsulated datagrams on
+     * {@link MasqueH2Carrier#TX_PRIO_CTRL_UDP_DNS}, and tears down cleanly on control-socket EOF
+     * or {@code idleTimeoutMs} inactivity.
+     */
+    public static void startUdpAssociate(Socket controlSocket,
+                                         InputStream ctrlIn,
+                                         OutputStream ctrlOut,
+                                         byte[] clientHintAddr,
+                                         int clientHintPort,
+                                         int tunnelIpv4HostOrder,
+                                         CarrierProvider carrierProvider,
+                                         long idleTimeoutMs) throws IOException {
+        if (UDP_RELAYS.size() >= MAX_ACTIVE_UDP_SESSIONS) {
+            ctrlOut.write(new byte[]{5, 1, 0, 1, 0, 0, 0, 0, 0, 0});
+            ctrlOut.flush();
+            return;
+        }
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        DatagramSocket udpSock = new DatagramSocket(0, loopback);
+        udpSock.setSoTimeout(1_000);
+        int bndPort = udpSock.getLocalPort();
+        int tunnelPort = allocUdpPort();
+        long effectiveIdleMs = idleTimeoutMs > 0L ? idleTimeoutMs : DEFAULT_UDP_IDLE_MS;
+
+        InetAddress expectedAddr = null;
+        int expectedPort = 0;
+        if (clientHintAddr != null && clientHintAddr.length == 4 && clientHintPort > 0) {
+            boolean allZero = (clientHintAddr[0] | clientHintAddr[1] | clientHintAddr[2] | clientHintAddr[3]) == 0;
+            if (!allZero) {
+                InetAddress candidate = InetAddress.getByAddress(clientHintAddr);
+                if (candidate.isLoopbackAddress()) {
+                    expectedAddr = candidate;
+                    expectedPort = clientHintPort;
+                }
+            }
+        }
+
+        UdpAssociateRelay relay = new UdpAssociateRelay(
+                udpSock,
+                MasqueTcpFlow.NetPacketCodec.intToIpv4Bytes(tunnelIpv4HostOrder),
+                tunnelPort,
+                carrierProvider,
+                expectedAddr,
+                expectedPort,
+                effectiveIdleMs);
+        UDP_RELAYS.put(tunnelPort, relay);
+
+        Thread pumpThread = null;
+        try {
+            ctrlOut.write(new byte[]{
+                    5, 0, 0, 1,
+                    127, 0, 0, 1,
+                    (byte) (bndPort >>> 8), (byte) bndPort
+            });
+            ctrlOut.flush();
+
+            pumpThread = new Thread(relay::runClientPump, "masque-udp-" + tunnelPort);
+            pumpThread.setDaemon(true);
+            pumpThread.start();
+
+            controlSocket.setSoTimeout(1_000);
+            byte[] drain = new byte[64];
+            while (!relay.isClosed()) {
+                if (relay.isIdleExpired()) {
+                    break;
+                }
+                try {
+                    int n = ctrlIn.read(drain);
+                    if (n < 0) break;
+                } catch (SocketTimeoutException ignored) {
+                    // Recheck idle timeout and relay state.
+                }
+            }
+        } finally {
+            relay.close();
+            UDP_RELAYS.remove(tunnelPort, relay);
+            if (pumpThread != null && pumpThread != Thread.currentThread()) {
+                try {
+                    pumpThread.join(500L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    /** Closes all active UDP ASSOCIATE relays and wakes pending DNS queries. */
+    public static void closeAll() {
+        for (Map.Entry<Integer, UdpAssociateRelay> entry : UDP_RELAYS.entrySet()) {
+            entry.getValue().close();
+            UDP_RELAYS.remove(entry.getKey(), entry.getValue());
+        }
+        for (Map.Entry<Integer, DnsWaiter> entry : DNS_WAITERS.entrySet()) {
+            entry.getValue().complete(null);
+            DNS_WAITERS.remove(entry.getKey(), entry.getValue());
+        }
+    }
+
+    public static int getActiveRelayCount() {
+        return UDP_RELAYS.size();
+    }
+
+    static void clearCacheForTest() {
+        DNS_CACHE.clear();
+    }
+
+    static void putCacheForTest(String host, byte[] ipv4, long ttlMs) {
+        DNS_CACHE.put(host.toLowerCase(Locale.US), new DnsCacheEntry(
+                new byte[]{ipv4[0], ipv4[1], ipv4[2], ipv4[3]},
+                MasqueTcpFlow.NetPacketCodec.nowMs() + ttlMs));
+    }
+
+    private static int allocUdpPort() {
+        for (int tries = 0; tries < 256; tries++) {
+            int p = NEXT_UDP_PORT.getAndIncrement();
+            if (p > 64_500) {
+                NEXT_UDP_PORT.compareAndSet(p + 1, 49_152);
+                p = 49_152 + Math.floorMod(p, 15_000);
+            }
+            if (!DNS_WAITERS.containsKey(p) && !UDP_RELAYS.containsKey(p)) {
+                return p;
+            }
+        }
+        return 49_152 + Math.floorMod(NEXT_UDP_PORT.getAndIncrement(), 15_000);
+    }
+
+    private static String stripBrackets(String s) {
+        if (s.startsWith("[") && s.endsWith("]") && s.length() > 2) {
+            return s.substring(1, s.length() - 1).trim();
+        }
+        return s;
+    }
+
+    private static byte[] dcIpv4(int dc, boolean media) {
+        switch (dc) {
+            case 1:
+                return media ? new byte[]{(byte) 149, (byte) 154, (byte) 175, 54}
+                        : new byte[]{(byte) 149, (byte) 154, (byte) 175, 50};
+            case 2:
+                return media ? new byte[]{(byte) 149, (byte) 154, (byte) 167, (byte) 222}
+                        : new byte[]{(byte) 149, (byte) 154, (byte) 167, 51};
+            case 3:
+                return media ? new byte[]{(byte) 149, (byte) 154, (byte) 175, 118}
+                        : new byte[]{(byte) 149, (byte) 154, (byte) 175, 100};
+            case 4:
+                return media ? new byte[]{(byte) 149, (byte) 154, (byte) 167, 43}
+                        : new byte[]{(byte) 149, (byte) 154, (byte) 167, 91};
+            case 5:
+                return media ? new byte[]{91, 108, 56, (byte) 131}
+                        : new byte[]{(byte) 149, (byte) 154, (byte) 171, 5};
+            default:
+                return null;
+        }
+    }
+
+    private static Map<String, byte[]> buildStaticTgDomains() {
+        Map<String, byte[]> m = new HashMap<>();
+        putDc(m, "pluto.web.telegram.org", 1, false);
+        putDc(m, "kws1.web.telegram.org", 1, false);
+        putDc(m, "zws1.web.telegram.org", 1, false);
+        putDc(m, "pluto-1.web.telegram.org", 1, true);
+        putDc(m, "kws1-1.web.telegram.org", 1, true);
+
+        putDc(m, "venus.web.telegram.org", 2, false);
+        putDc(m, "kws2.web.telegram.org", 2, false);
+        putDc(m, "zws2.web.telegram.org", 2, false);
+        putDc(m, "venus-1.web.telegram.org", 2, true);
+        putDc(m, "kws2-1.web.telegram.org", 2, true);
+
+        putDc(m, "aurora.web.telegram.org", 3, false);
+        putDc(m, "kws3.web.telegram.org", 3, false);
+        putDc(m, "zws3.web.telegram.org", 3, false);
+        putDc(m, "aurora-1.web.telegram.org", 3, true);
+        putDc(m, "kws3-1.web.telegram.org", 3, true);
+
+        putDc(m, "vesta.web.telegram.org", 4, false);
+        putDc(m, "kws4.web.telegram.org", 4, false);
+        putDc(m, "zws4.web.telegram.org", 4, false);
+        putDc(m, "vesta-1.web.telegram.org", 4, true);
+        putDc(m, "kws4-1.web.telegram.org", 4, true);
+
+        putDc(m, "flora.web.telegram.org", 5, false);
+        putDc(m, "kws5.web.telegram.org", 5, false);
+        putDc(m, "zws5.web.telegram.org", 5, false);
+        putDc(m, "flora-1.web.telegram.org", 5, true);
+        putDc(m, "kws5-1.web.telegram.org", 5, true);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static void putDc(Map<String, byte[]> m, String host, int dc, boolean media) {
+        byte[] ip = dcIpv4(dc, media);
+        if (ip != null) m.put(host, ip);
+    }
+
+    static byte[] buildDnsAQuery(String host, int txId) {
+        if (host == null || host.isEmpty() || host.length() > 253) return null;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+        out.write((txId >>> 8) & 0xFF);
+        out.write(txId & 0xFF);
+        out.write(0x01);
+        out.write(0x00); // RD=1
+        out.write(0x00);
+        out.write(0x01); // QDCOUNT=1
+        out.write(0x00);
+        out.write(0x00);
+        out.write(0x00);
+        out.write(0x00);
+        out.write(0x00);
+        out.write(0x00);
+        int labels = 0;
+        for (String label : host.split("\\.")) {
+            if (label.isEmpty()) continue;
+            byte[] lb = label.getBytes(StandardCharsets.US_ASCII);
+            if (lb.length > 63) return null;
+            out.write(lb.length & 0x3F);
+            out.write(lb, 0, lb.length);
+            labels++;
+        }
+        if (labels == 0) return null;
+        out.write(0x00);
+        out.write(0x00);
+        out.write(0x01); // QTYPE=A
+        out.write(0x00);
+        out.write(0x01); // QCLASS=IN
+        return out.toByteArray();
+    }
+
+    static byte[] parseFirstDnsARecord(byte[] msg, int expectedTxId) {
+        if (msg == null || msg.length < 12) return null;
+        int txId = ((msg[0] & 0xFF) << 8) | (msg[1] & 0xFF);
+        if (txId != expectedTxId) return null;
+        int flags = ((msg[2] & 0xFF) << 8) | (msg[3] & 0xFF);
+        if ((flags & 0x8000) == 0 || (flags & 0x000F) != 0) return null;
+        int qd = ((msg[4] & 0xFF) << 8) | (msg[5] & 0xFF);
+        int an = ((msg[6] & 0xFF) << 8) | (msg[7] & 0xFF);
+        int p = 12;
+        for (int q = 0; q < qd; q++) {
+            p = skipDnsName(msg, p);
+            if (p < 0 || p + 4 > msg.length) return null;
+            p += 4;
+        }
+        for (int a = 0; a < an; a++) {
+            p = skipDnsName(msg, p);
+            if (p < 0 || p + 10 > msg.length) return null;
+            int type = ((msg[p] & 0xFF) << 8) | (msg[p + 1] & 0xFF);
+            int cls = ((msg[p + 2] & 0xFF) << 8) | (msg[p + 3] & 0xFF);
+            int rdLen = ((msg[p + 8] & 0xFF) << 8) | (msg[p + 9] & 0xFF);
+            p += 10;
+            if (p + rdLen > msg.length) return null;
+            if (type == 1 && cls == 1 && rdLen == 4) {
+                return Arrays.copyOfRange(msg, p, p + 4);
+            }
+            p += rdLen;
+        }
+        return null;
+    }
+
+    private static int skipDnsName(byte[] msg, int p) {
+        int steps = 0;
+        while (p < msg.length && steps < 64) {
+            int len = msg[p] & 0xFF;
+            if (len == 0) return p + 1;
+            if ((len & 0xC0) == 0xC0) {
+                return (p + 2 <= msg.length) ? (p + 2) : -1;
+            }
+            if ((len & 0xC0) != 0) return -1;
+            p += 1 + len;
+            steps++;
+        }
+        return -1;
+    }
+
+    private static final class DnsCacheEntry {
+        final byte[] ipv4;
+        final long expiresAtMs;
+
+        DnsCacheEntry(byte[] ipv4, long expiresAtMs) {
+            this.ipv4 = ipv4;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private static final class DnsWaiter {
+        private final CountDownLatch latch = new CountDownLatch(1);
+        private volatile byte[] reply;
+
+        void complete(byte[] data) {
+            reply = data;
+            latch.countDown();
+        }
+
+        byte[] await(long timeoutMs) {
+            try {
+                latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            return reply;
+        }
+    }
+
+    private static final class UdpAssociateRelay {
+        private final DatagramSocket socket;
+        private final byte[] srcIp;
+        private final int tunnelPort;
+        private final CarrierProvider carrierProvider;
+        private final long idleTimeoutMs;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final AtomicLong lastActivityMs = new AtomicLong(MasqueTcpFlow.NetPacketCodec.nowMs());
+        private volatile InetAddress clientAddr;
+        private volatile int clientPort;
+
+        UdpAssociateRelay(DatagramSocket socket,
+                          byte[] srcIp,
+                          int tunnelPort,
+                          CarrierProvider carrierProvider,
+                          InetAddress clientAddr,
+                          int clientPort,
+                          long idleTimeoutMs) {
+            this.socket = socket;
+            this.srcIp = srcIp;
+            this.tunnelPort = tunnelPort;
+            this.carrierProvider = carrierProvider;
+            this.clientAddr = clientAddr;
+            this.clientPort = clientPort;
+            this.idleTimeoutMs = idleTimeoutMs;
+        }
+
+        boolean isClosed() {
+            return closed.get() || socket.isClosed();
+        }
+
+        boolean isIdleExpired() {
+            long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+            long last = lastActivityMs.get();
+            return now >= last && (now - last) >= idleTimeoutMs;
+        }
+
+        void runClientPump() {
+            byte[] buf = new byte[65_535];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            while (!closed.get()) {
+                try {
+                    pkt.setLength(buf.length);
+                    socket.receive(pkt);
+                    InetAddress sender = pkt.getAddress();
+                    int senderPort = pkt.getPort();
+                    if (sender == null || !sender.isLoopbackAddress()) continue;
+
+                    InetAddress expected = clientAddr;
+                    int expectedPort = clientPort;
+                    if (expected == null || expectedPort <= 0) {
+                        clientAddr = sender;
+                        clientPort = senderPort;
+                    } else if (expectedPort != senderPort) {
+                        continue;
+                    }
+
+                    int len = pkt.getLength();
+                    if (len < 10) continue;
+                    int frag = buf[2] & 0xFF;
+                    if (frag != 0) continue; // RFC 1928 §7: drop fragmented UDP datagrams
+                    int atyp = buf[3] & 0xFF;
+                    int pos = 4;
+                    byte[] dstIp = null;
+                    if (atyp == 1) {
+                        if (pos + 4 + 2 > len) continue;
+                        dstIp = new byte[]{buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]};
+                        pos += 4;
+                    } else if (atyp == 3) {
+                        if (pos + 1 > len) continue;
+                        int hLen = buf[pos++] & 0xFF;
+                        if (hLen <= 0 || pos + hLen + 2 > len) continue;
+                        String host = new String(buf, pos, hLen, StandardCharsets.US_ASCII);
+                        pos += hLen;
+                        MasqueH2Carrier c = carrierProvider != null ? carrierProvider.getCarrier() : null;
+                        dstIp = resolveIpv4(host, 2_500L, c,
+                                ((srcIp[0] & 0xFF) << 24) | ((srcIp[1] & 0xFF) << 16)
+                                        | ((srcIp[2] & 0xFF) << 8) | (srcIp[3] & 0xFF));
+                        if (dstIp == null) continue;
+                    } else if (atyp == 4) {
+                        if (pos + 16 + 2 > len) continue;
+                        byte[] v6 = Arrays.copyOfRange(buf, pos, pos + 16);
+                        pos += 16;
+                        dstIp = mapIpv6TelegramDcToIpv4(v6);
+                        if (dstIp == null) continue;
+                    } else {
+                        continue;
+                    }
+                    int dstPort = ((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF);
+                    pos += 2;
+                    int payLen = len - pos;
+                    if (dstPort <= 0 || payLen < 0 || payLen > MAX_UDP_PAYLOAD) continue;
+
+                    MasqueH2Carrier c = carrierProvider != null ? carrierProvider.getCarrier() : null;
+                    if (c == null || !c.isOpen()) continue;
+                    byte[] rawIp = MasqueTcpFlow.NetPacketCodec.buildIpv4UdpPacket(
+                            srcIp, dstIp, tunnelPort, dstPort, buf, pos, payLen);
+                    if (c.tryEnqueueIpPacket(rawIp, 0, rawIp.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                        lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
+                    }
+                } catch (SocketTimeoutException ignored) {
+                    if (isIdleExpired()) {
+                        close();
+                        break;
+                    }
+                } catch (IOException ignored) {
+                    if (closed.get()) break;
+                } catch (Throwable ignored) {
+                    if (closed.get()) break;
+                }
+            }
+        }
+
+        void deliverFromTunnel(byte[] ipHdr, int srcIpOff, int srcPort,
+                               byte[] payload, int payOff, int payLen) {
+            if (closed.get()) return;
+            InetAddress targetAddr = clientAddr;
+            int targetPort = clientPort;
+            if (targetAddr == null || targetPort <= 0 || payLen < 0 || payLen > MAX_UDP_PAYLOAD) return;
+
+            byte[] out = new byte[10 + payLen];
+            out[3] = 0x01; // ATYP=IPv4
+            out[4] = ipHdr[srcIpOff];
+            out[5] = ipHdr[srcIpOff + 1];
+            out[6] = ipHdr[srcIpOff + 2];
+            out[7] = ipHdr[srcIpOff + 3];
+            out[8] = (byte) (srcPort >>> 8);
+            out[9] = (byte) srcPort;
+            if (payLen > 0) {
+                System.arraycopy(payload, payOff, out, 10, payLen);
+            }
+            try {
+                socket.send(new DatagramPacket(out, out.length, targetAddr, targetPort));
+                lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
+            } catch (IOException ignored) {
+                if (socket.isClosed()) {
+                    close();
+                }
+            }
+        }
+
+        void close() {
+            if (closed.compareAndSet(false, true)) {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+}

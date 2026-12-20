@@ -162,6 +162,7 @@ public final class ColgramCg39BypassHardeningTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             testH2Preface4MbWindowAndPeerFlowControl();
             testH2AsyncTxDecouplingAndStallWatchdog();
@@ -183,6 +184,7 @@ public final class ColgramCg39BypassHardeningTest {
             ColgramProxyManager.clearPoolsForTest();
             ColgramProxyManager.setNetworkOfflineForTest(false);
             ColgramConfig.resetForTest();
+            ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         }
     }
 
@@ -701,6 +703,7 @@ public final class ColgramCg39BypassHardeningTest {
         ColgramProxyManager.clearPoolsForTest();
         ColgramProxyManager.setNetworkOfflineForTest(false);
         ColgramConfig.resetForTest();
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         ColgramDpiBypass.setCellularNetwork(true);
         ColgramDpiBypass.setStrictL3WhitelistForTest(true);
 

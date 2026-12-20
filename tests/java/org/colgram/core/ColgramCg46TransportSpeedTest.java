@@ -86,6 +86,7 @@ public final class ColgramCg46TransportSpeedTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ColgramConfig.setNetPulseMobileV2Enabled(false); // colgram-cg51-legacy-v1-path
         try {
             test1IdleMainDcAndPushWatchdogAndControlRx();
             test2AmbiguousPeekFastAndZeroMediaBurstRst();

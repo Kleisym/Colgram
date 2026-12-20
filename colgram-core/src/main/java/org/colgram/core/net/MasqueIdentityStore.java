@@ -1,0 +1,993 @@
+package org.colgram.core.net;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Log;
+
+import org.colgram.core.ColgramNativeDesync;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
+/**
+ * Persistent Cloudflare WARP MASQUE ECDSA-P256 identity store and bounded-budget enrolment client.
+ *
+ * <p>Reads and writes the existing {@code colgram_warp_masque} preference keys ({@code h2_bridge_*})
+ * for zero-latency migration from previous Colgram builds. Enrolment uses a single shared monotonic
+ * {@code 8_000ms} deadline across {@code POST /v0a4471/reg} and {@code PATCH /v0a4471/reg/{id}},
+ * trying {@code PLAIN} then {@code RECORD_SPLIT} directly against Cloudflare API anycast IPs
+ * (zero blocking DNS lookups, zero nested retry hangs).
+ */
+public final class MasqueIdentityStore {
+
+    private static final String TAG = "MasqueIdentityStore";
+    private static final String CF_API_HOST = "api.cloudflareclient.com";
+    private static final int CF_API_PORT = 443;
+
+    /** SharedPreferences file holding existing Colgram H2 bridge credentials (0ms migration). */
+    private static final String PREFS_MASQUE = "colgram_warp_masque";
+    /** Legacy fallback prefs name checked read-only if primary prefs has no H2 keys. */
+    private static final String PREFS_LEGACY = "colgram_warp";
+
+    private static final String KEY_H2_PRIV_B64 = "h2_bridge_priv_pkcs8_b64";
+    private static final String KEY_H2_PUB_B64 = "h2_bridge_pub_spki_b64";
+    private static final String KEY_H2_PEER_SPKI_B64 = "h2_bridge_peer_spki_b64";
+    private static final String KEY_H2_TUNNEL_V4 = "h2_bridge_tunnel_v4";
+
+    private static final int DEFAULT_TUNNEL_IPV4 = 0xAC100002; // 172.16.0.2
+    private static final long DEFAULT_ENROL_BUDGET_MS = 8_000L;
+    private static final long MIN_ATTEMPT_BUDGET_MS = 300L;
+    private static final long PER_ATTEMPT_CAP_MS = 2_000L;
+    private static final long CERT_REFRESH_MARGIN_MS = 10L * 60_000L;
+    private static final int MAX_HTTP_BODY_BYTES = 262_144;
+
+    public static final String[] CF_API_IPS = {
+            "8.47.69.0", "8.6.112.0", "162.159.143.174", "172.66.3.170",
+            "104.16.192.82", "104.16.24.84"
+    };
+
+    private static final Object ENROL_LOCK = new Object();
+    private static volatile Identity cachedIdentity;
+    private static volatile String lastWorkingCfApiIp;
+    private static volatile MasqueTlsDialer.TlsMode lastWorkingCfApiMode = MasqueTlsDialer.TlsMode.PLAIN;
+
+    private static final char[] B64_ENC =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+
+    private MasqueIdentityStore() {}
+
+    /** Optional socket protector (e.g., {@code VpnService.protect(Socket)}) invoked before connect. */
+    public interface ProtectSocket {
+        boolean protect(Socket s);
+    }
+
+    /** Immutable Cloudflare WARP MASQUE ECDSA-P256 identity and pinned edge SPKI. */
+    public static final class Identity {
+        public final PrivateKey privateKey;
+        public final byte[] publicSpkiDer;
+        public final String peerSpkiPin;
+        public final int tunnelIpv4HostOrder;
+        public final X509Certificate clientCert;
+        private volatile X509Certificate liveCert;
+
+        public Identity(PrivateKey privateKey,
+                        byte[] publicSpkiDer,
+                        String peerSpkiPin,
+                        int tunnelIpv4HostOrder,
+                        X509Certificate clientCert) {
+            this.privateKey = privateKey;
+            this.publicSpkiDer = publicSpkiDer;
+            this.peerSpkiPin = peerSpkiPin;
+            this.tunnelIpv4HostOrder = tunnelIpv4HostOrder;
+            this.clientCert = clientCert;
+            this.liveCert = clientCert;
+        }
+
+        public int tunnelIpv4() {
+            return tunnelIpv4HostOrder;
+        }
+
+        /**
+         * Returns a valid self-signed client certificate, re-minting transparently if the cached
+         * 24-hour cert is missing or within 10 minutes of expiry.
+         */
+        X509Certificate activeClientCert() throws IOException {
+            X509Certificate cur = this.liveCert;
+            if (cur != null && !isCertNearExpiry(cur)) {
+                return cur;
+            }
+            if (privateKey == null || publicSpkiDer == null || publicSpkiDer.length == 0) {
+                if (cur != null) return cur;
+                throw new IOException("MASQUE identity missing client certificate and key material");
+            }
+            synchronized (this) {
+                cur = this.liveCert;
+                if (cur != null && !isCertNearExpiry(cur)) {
+                    return cur;
+                }
+                X509Certificate minted = mintSelfSignedCert(privateKey, publicSpkiDer);
+                this.liveCert = minted;
+                return minted;
+            }
+        }
+    }
+
+    /**
+     * Loads a cached MASQUE identity from memory or {@code colgram_warp_masque} SharedPreferences.
+     * Returns {@code null} if absent or invalid.
+     */
+    public static Identity loadCached(Context ctx) {
+        Identity mem = cachedIdentity;
+        if (mem != null) {
+            if (mem.clientCert != null && !isCertNearExpiry(mem.clientCert)) {
+                return mem;
+            }
+            try {
+                X509Certificate freshCert = mem.activeClientCert();
+                Identity refreshed = new Identity(
+                        mem.privateKey, mem.publicSpkiDer, mem.peerSpkiPin,
+                        mem.tunnelIpv4HostOrder, freshCert);
+                cachedIdentity = refreshed;
+                return refreshed;
+            } catch (Throwable ignored) {
+                return mem;
+            }
+        }
+        if (ctx == null) {
+            return null;
+        }
+        Identity loaded = readIdentityFromPrefs(ctx, PREFS_MASQUE);
+        if (loaded == null) {
+            loaded = readIdentityFromPrefs(ctx, PREFS_LEGACY);
+        }
+        if (loaded != null) {
+            cachedIdentity = loaded;
+        }
+        return loaded;
+    }
+
+    /**
+     * Returns a cached identity if valid, or enrols a fresh Cloudflare WARP MASQUE identity
+     * within one shared monotonic deadline (capped at {@code 8_000ms}).
+     */
+    public static Identity loadOrEnrol(Context ctx, long deadlineNs, ProtectSocket protect)
+            throws IOException {
+        Identity existing = loadCached(ctx);
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (ENROL_LOCK) {
+            existing = loadCached(ctx);
+            if (existing != null) {
+                return existing;
+            }
+            long nowNs = System.nanoTime();
+            long maxDeadlineNs = nowNs + TimeUnit.MILLISECONDS.toNanos(DEFAULT_ENROL_BUDGET_MS);
+            long effectiveDeadlineNs = (deadlineNs > 0L)
+                    ? Math.min(deadlineNs, maxDeadlineNs)
+                    : maxDeadlineNs;
+            if (effectiveDeadlineNs <= nowNs) {
+                throw new IOException("phase=enrol-post WARP MASQUE enrolment deadline already expired");
+            }
+            Identity fresh = enrolFresh(effectiveDeadlineNs, protect);
+            cachedIdentity = fresh;
+            persistIdentity(ctx, fresh);
+            return fresh;
+        }
+    }
+
+    /**
+     * Clears the cached identity from memory and preferences. Should be called only if ALL
+     * MASQUE edges reject the credential with HTTP 401/403 or SPKI pin mismatch.
+     */
+    public static void clearCached(Context ctx) {
+        synchronized (ENROL_LOCK) {
+            cachedIdentity = null;
+            if (ctx != null) {
+                clearPrefsKeys(ctx, PREFS_MASQUE);
+                clearPrefsKeys(ctx, PREFS_LEGACY);
+            }
+        }
+    }
+
+    private static Identity readIdentityFromPrefs(Context ctx, String prefsName) {
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE);
+            if (prefs == null) return null;
+            String privB64 = prefs.getString(KEY_H2_PRIV_B64, null);
+            String pubB64 = prefs.getString(KEY_H2_PUB_B64, null);
+            String peerB64 = prefs.getString(KEY_H2_PEER_SPKI_B64, null);
+            String v4 = prefs.getString(KEY_H2_TUNNEL_V4, null);
+            if (isBlank(privB64) || isBlank(pubB64) || isBlank(peerB64) || isBlank(v4)) {
+                return null;
+            }
+            byte[] privDer = decodeBase64(privB64);
+            byte[] pubDer = decodeBase64(pubB64);
+            byte[] peerDer = decodeBase64(peerB64);
+            Integer ipHostOrder = parseIpv4HostOrder(v4);
+            if (privDer.length == 0 || pubDer.length < 32 || peerDer.length < 32 || ipHostOrder == null) {
+                return null;
+            }
+            KeyFactory kf = KeyFactory.getInstance("EC");
+            PrivateKey privKey = kf.generatePrivate(new PKCS8EncodedKeySpec(privDer));
+            kf.generatePublic(new X509EncodedKeySpec(pubDer));
+            kf.generatePublic(new X509EncodedKeySpec(peerDer));
+            X509Certificate cert = mintSelfSignedCert(privKey, pubDer);
+            return new Identity(privKey, pubDer, encodeBase64(peerDer), ipHostOrder.intValue(), cert);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void persistIdentity(Context ctx, Identity id) {
+        if (ctx == null || id == null) return;
+        try {
+            byte[] privEncoded = id.privateKey != null ? id.privateKey.getEncoded() : null;
+            if (privEncoded == null || privEncoded.length == 0) return;
+            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_MASQUE, Context.MODE_PRIVATE);
+            if (prefs == null) return;
+            prefs.edit()
+                    .putString(KEY_H2_PRIV_B64, encodeBase64(privEncoded))
+                    .putString(KEY_H2_PUB_B64, encodeBase64(id.publicSpkiDer))
+                    .putString(KEY_H2_PEER_SPKI_B64, id.peerSpkiPin)
+                    .putString(KEY_H2_TUNNEL_V4, formatIpv4HostOrder(id.tunnelIpv4HostOrder))
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void clearPrefsKeys(Context ctx, String prefsName) {
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE);
+            if (prefs == null) return;
+            if (prefs.contains(KEY_H2_PRIV_B64)
+                    || prefs.contains(KEY_H2_PUB_B64)
+                    || prefs.contains(KEY_H2_PEER_SPKI_B64)
+                    || prefs.contains(KEY_H2_TUNNEL_V4)) {
+                prefs.edit()
+                        .remove(KEY_H2_PRIV_B64)
+                        .remove(KEY_H2_PUB_B64)
+                        .remove(KEY_H2_PEER_SPKI_B64)
+                        .remove(KEY_H2_TUNNEL_V4)
+                        .apply();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static Identity enrolFresh(long deadlineNs, ProtectSocket protect) throws IOException {
+        KeyPair kp;
+        try {
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+            kpg.initialize(new ECGenParameterSpec("secp256r1"), new SecureRandom());
+            kp = kpg.generateKeyPair();
+        } catch (GeneralSecurityException ex) {
+            throw new IOException("phase=enrol-keygen EC secp256r1 failed: " + ex.getMessage(), ex);
+        }
+
+        byte[] pubSpki = kp.getPublic().getEncoded();
+        byte[] wgDummy = new byte[32];
+        new SecureRandom().nextBytes(wgDummy);
+
+        String regBody = "{"
+                + "\"fcm_token\":\"\","
+                + "\"install_id\":\"\","
+                + "\"tos\":\"2024-06-01T00:00:00.000Z\","
+                + "\"model\":\"PC\","
+                + "\"serial_number\":\"" + UUID.randomUUID().toString() + "\","
+                + "\"locale\":\"en_US\","
+                + "\"os_version\":\"\","
+                + "\"key\":\"" + encodeBase64(wgDummy) + "\","
+                + "\"key_type\":\"curve25519\","
+                + "\"tunnel_type\":\"wireguard\""
+                + "}";
+
+        String regResp = callCloudflareApi(
+                "enrol-post", "POST", "/v0a4471/reg", null, regBody, deadlineNs, protect);
+        String accountId = extractJsonString(regResp, "id");
+        String token = extractJsonString(regResp, "token");
+        if (isBlank(accountId) || isBlank(token)) {
+            throw new IOException("phase=enrol-post Cloudflare WARP reg missing id/token");
+        }
+
+        long remBeforePatchMs = remainingMs(deadlineNs);
+        if (remBeforePatchMs < MIN_ATTEMPT_BUDGET_MS) {
+            throw new IOException("phase=enrol-patch deadline exceeded before PATCH ("
+                    + remBeforePatchMs + "ms left)");
+        }
+
+        String patchBody = "{"
+                + "\"key\":\"" + encodeBase64(pubSpki) + "\","
+                + "\"key_type\":\"secp256r1\","
+                + "\"tunnel_type\":\"masque\""
+                + "}";
+        String patchResp = callCloudflareApi(
+                "enrol-patch", "PATCH", "/v0a4471/reg/" + accountId, token, patchBody, deadlineNs, protect);
+
+        String v4Str = extractInterfaceIpv4(patchResp);
+        Integer parsedIp = parseIpv4HostOrder(v4Str);
+        int tunnelIp = (parsedIp != null) ? parsedIp.intValue() : DEFAULT_TUNNEL_IPV4;
+
+        String peerPub = extractJsonString(patchResp, "public_key");
+        if (isBlank(peerPub)) {
+            throw new IOException("phase=enrol-patch Cloudflare WARP masque missing peer public_key");
+        }
+        String cleanPeer = peerPub
+                .replace("\\n", "")
+                .replace("\r", "")
+                .replace("\n", "")
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replace(" ", "")
+                .trim();
+        byte[] peerSpki = decodeBase64(cleanPeer);
+        if (peerSpki.length < 32) {
+            throw new IOException("phase=enrol-patch Cloudflare WARP peer SPKI too short ("
+                    + peerSpki.length + "B)");
+        }
+        try {
+            KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(peerSpki));
+        } catch (GeneralSecurityException ex) {
+            throw new IOException("phase=enrol-patch Cloudflare WARP peer SPKI invalid: "
+                    + ex.getMessage(), ex);
+        }
+
+        X509Certificate cert = mintSelfSignedCert(kp.getPrivate(), pubSpki);
+        safeLogI("WARP MASQUE identity enrolled: tunnel=" + formatIpv4HostOrder(tunnelIp)
+                + " apiIp=" + lastWorkingCfApiIp
+                + " mode=" + lastWorkingCfApiMode);
+        return new Identity(kp.getPrivate(), pubSpki, encodeBase64(peerSpki), tunnelIp, cert);
+    }
+
+    private static List<String> buildApiIpOrder() {
+        List<String> order = new ArrayList<>(CF_API_IPS.length + 1);
+        String last = lastWorkingCfApiIp;
+        if (!isBlank(last)) {
+            order.add(last.trim());
+        }
+        for (String ip : CF_API_IPS) {
+            if (!order.contains(ip)) {
+                order.add(ip);
+            }
+        }
+        return order;
+    }
+
+    private static List<MasqueTlsDialer.TlsMode> buildApiModes(String ip, ProtectSocket protect) {
+        List<MasqueTlsDialer.TlsMode> modes = new ArrayList<>(3);
+        MasqueTlsDialer.TlsMode remembered = lastWorkingCfApiMode;
+        boolean nativeOk = (protect == null) && isNativeDesyncAvailable();
+        if (remembered != null && ip.equals(lastWorkingCfApiIp)) {
+            if (remembered != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOk) {
+                modes.add(remembered);
+            }
+        }
+        if (!modes.contains(MasqueTlsDialer.TlsMode.PLAIN)) {
+            modes.add(MasqueTlsDialer.TlsMode.PLAIN);
+        }
+        if (!modes.contains(MasqueTlsDialer.TlsMode.RECORD_SPLIT)) {
+            modes.add(MasqueTlsDialer.TlsMode.RECORD_SPLIT);
+        }
+        if (nativeOk && !modes.contains(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT)) {
+            modes.add(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT);
+        }
+        return modes;
+    }
+
+    private static boolean isNativeDesyncAvailable() {
+        try {
+            return ColgramNativeDesync.isAvailable();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String callCloudflareApi(String phase,
+                                            String method,
+                                            String path,
+                                            String bearerToken,
+                                            String jsonBody,
+                                            long deadlineNs,
+                                            ProtectSocket protect) throws IOException {
+        List<String> ips = buildApiIpOrder();
+        byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+        IOException lastErr = null;
+
+        for (int i = 0; i < ips.size(); i++) {
+            long remIpMs = remainingMs(deadlineNs);
+            if (remIpMs < MIN_ATTEMPT_BUDGET_MS) {
+                lastErr = (lastErr != null) ? lastErr
+                        : new IOException("phase=" + phase + " Cloudflare API deadline exceeded");
+                break;
+            }
+            String ip = ips.get(i);
+            List<MasqueTlsDialer.TlsMode> modes = buildApiModes(ip, protect);
+
+            for (int m = 0; m < modes.size(); m++) {
+                long remTryMs = remainingMs(deadlineNs);
+                if (remTryMs < MIN_ATTEMPT_BUDGET_MS) {
+                    lastErr = (lastErr != null) ? lastErr
+                            : new IOException("phase=" + phase + " Cloudflare API deadline exceeded");
+                    break;
+                }
+                int perTryMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS,
+                        Math.min(remTryMs, PER_ATTEMPT_CAP_MS));
+                MasqueTlsDialer.TlsMode mode = modes.get(m);
+                boolean[] tcpConnected = new boolean[]{false};
+                try {
+                    String resp = callCloudflareApiSingleAttempt(
+                            phase, ip, method, path, bearerToken, bodyBytes,
+                            perTryMs, mode, protect, tcpConnected);
+                    lastWorkingCfApiIp = ip;
+                    lastWorkingCfApiMode = mode;
+                    return resp;
+                } catch (IOException ex) {
+                    lastErr = new IOException("phase=" + phase + " api=" + ip + ":" + CF_API_PORT
+                            + " mode=" + mode + " (" + ex.getClass().getSimpleName()
+                            + ": " + ex.getMessage() + ")", ex);
+                    safeLogW(lastErr.getMessage());
+                    if (!tcpConnected[0]) {
+                        // TCP connect itself failed on this IP; skip alternate TLS modes on the same IP.
+                        break;
+                    }
+                }
+            }
+        }
+        throw (lastErr != null)
+                ? lastErr
+                : new IOException("phase=" + phase + " Cloudflare API unreachable");
+    }
+
+    private static String callCloudflareApiSingleAttempt(String phase,
+                                                         String ip,
+                                                         String method,
+                                                         String path,
+                                                         String bearerToken,
+                                                         byte[] bodyBytes,
+                                                         int timeoutMs,
+                                                         MasqueTlsDialer.TlsMode mode,
+                                                         ProtectSocket protect,
+                                                         boolean[] tcpConnectedOut) throws IOException {
+        long attemptDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        String cleanIp = MasqueTlsDialer.stripBrackets(ip);
+        Socket raw = null;
+        Socket transport = null;
+        SSLSocket ssl = null;
+        try {
+            if (mode == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT
+                    && protect == null && isNativeDesyncAvailable()) {
+                try {
+                    ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
+                            cleanIp, CF_API_PORT, timeoutMs, 0, null);
+                    raw = ns;
+                    tcpConnectedOut[0] = true;
+                    transport = ColgramNativeDesync.wrapForFirstTlsHello(
+                            ns, ColgramNativeDesync.MODE_OOB_BYTE1_ONLY, 0, true, true, false, 0);
+                } catch (UnsatisfiedLinkError | NoClassDefFoundError fallback) {
+                    raw = null;
+                    transport = null;
+                }
+            }
+
+            if (raw == null) {
+                raw = new Socket(Proxy.NO_PROXY);
+                raw.setTcpNoDelay(true);
+                if (protect != null) {
+                    try {
+                        protect.protect(raw);
+                    } catch (Throwable ignored) {}
+                }
+                raw.connect(new InetSocketAddress(cleanIp, CF_API_PORT), timeoutMs);
+                tcpConnectedOut[0] = true;
+                transport = (mode == MasqueTlsDialer.TlsMode.RECORD_SPLIT)
+                        ? MasqueTlsDialer.wrapRecordSplitSocket(raw, CF_API_HOST)
+                        : raw;
+            }
+
+            int tlsRemMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
+            raw.setSoTimeout(tlsRemMs);
+
+            SSLSocketFactory sf = createApiSslSocketFactory();
+            ssl = (SSLSocket) sf.createSocket(transport, CF_API_HOST, CF_API_PORT, true);
+            MasqueTlsDialer.configureSniAndAlpn(ssl, CF_API_HOST, null);
+            try {
+                SSLParameters ep = ssl.getSSLParameters();
+                ep.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(ep);
+            } catch (Throwable ignored) {}
+            ssl.setTcpNoDelay(true);
+            ssl.setSoTimeout(tlsRemMs);
+            ssl.startHandshake();
+            verifyTlsPeerHost(CF_API_HOST, ssl.getSession());
+
+            int ioRemMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
+            ssl.setSoTimeout(ioRemMs);
+
+            StringBuilder req = new StringBuilder(256);
+            req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n");
+            req.append("Host: ").append(CF_API_HOST).append("\r\n");
+            req.append("User-Agent: WARP for Android\r\n");
+            req.append("CF-Client-Version: a-6.35-4471\r\n");
+            req.append("Content-Type: application/json; charset=UTF-8\r\n");
+            if (!isBlank(bearerToken)) {
+                req.append("Authorization: Bearer ").append(bearerToken).append("\r\n");
+            }
+            req.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
+            req.append("Connection: close\r\n\r\n");
+
+            OutputStream out = ssl.getOutputStream();
+            out.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+            out.write(bodyBytes);
+            out.flush();
+
+            return readHttp1ResponseBody(phase, ssl.getInputStream());
+        } finally {
+            if (ssl != null) {
+                try { ssl.close(); } catch (Throwable ignored) {}
+            }
+            if (raw != null) {
+                try { raw.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static SSLSocketFactory createApiSslSocketFactory() throws IOException {
+        try {
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, null, null);
+            SSLSocketFactory sf = ctx.getSocketFactory();
+            MasqueTlsDialer.enableConscryptEngineSocket(sf);
+            return sf;
+        } catch (GeneralSecurityException ex) {
+            throw new IOException("TLS context init failed: " + ex.getMessage(), ex);
+        }
+    }
+
+    private static void verifyTlsPeerHost(String host, SSLSession session) throws IOException {
+        try {
+            Certificate[] certs = session.getPeerCertificates();
+            if (certs != null && certs.length > 0 && certs[0] instanceof X509Certificate) {
+                X509Certificate x509 = (X509Certificate) certs[0];
+                Collection<List<?>> sans = x509.getSubjectAlternativeNames();
+                if (sans != null) {
+                    String lowerHost = host.toLowerCase(Locale.US);
+                    for (List<?> entry : sans) {
+                        if (entry != null && entry.size() >= 2 && Integer.valueOf(2).equals(entry.get(0))) {
+                            String dns = String.valueOf(entry.get(1)).toLowerCase(Locale.US);
+                            if (dns.equals(lowerHost)) return;
+                            if (dns.startsWith("*.") && lowerHost.endsWith(dns.substring(1))
+                                    && lowerHost.indexOf('.') == lowerHost.length() - dns.length() + 1) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session)) {
+            throw new IOException("TLS hostname mismatch for " + host);
+        }
+    }
+
+    private static String readHttp1ResponseBody(String phase, InputStream in) throws IOException {
+        BufferedInputStream bis = new BufferedInputStream(in, 4096);
+        String statusLine = readAsciiLine(bis);
+        if (statusLine == null) {
+            throw new EOFException("empty HTTP response");
+        }
+        String[] parts = statusLine.split(" ");
+        int status = parts.length >= 2 ? parseIntOr(parts[1], -1) : -1;
+        boolean chunked = false;
+        int contentLength = -1;
+        String line;
+        while ((line = readAsciiLine(bis)) != null && !line.isEmpty()) {
+            int colon = line.indexOf(':');
+            if (colon <= 0) continue;
+            String k = line.substring(0, colon).trim().toLowerCase(Locale.US);
+            String v = line.substring(colon + 1).trim();
+            if ("transfer-encoding".equals(k) && v.toLowerCase(Locale.US).contains("chunked")) {
+                chunked = true;
+            } else if ("content-length".equals(k)) {
+                contentLength = parseIntOr(v, -1);
+            }
+        }
+        if (status < 200 || status >= 300) {
+            throw new IOException("phase=" + phase + " HTTP " + status);
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(1024);
+        byte[] buf = new byte[4096];
+        if (chunked) {
+            while (true) {
+                String lenLine = readAsciiLine(bis);
+                if (lenLine == null) break;
+                int semi = lenLine.indexOf(';');
+                if (semi >= 0) lenLine = lenLine.substring(0, semi);
+                int chunkLen;
+                try {
+                    chunkLen = Integer.parseInt(lenLine.trim(), 16);
+                } catch (NumberFormatException nfe) {
+                    throw new IOException("invalid chunk length: " + lenLine, nfe);
+                }
+                if (chunkLen == 0) break;
+                int rem = chunkLen;
+                while (rem > 0) {
+                    int n = bis.read(buf, 0, Math.min(buf.length, rem));
+                    if (n < 0) throw new EOFException("truncated HTTP chunk");
+                    out.write(buf, 0, n);
+                    rem -= n;
+                    if (out.size() > MAX_HTTP_BODY_BYTES) {
+                        throw new IOException("HTTP API response too large");
+                    }
+                }
+                readAsciiLine(bis);
+            }
+        } else if (contentLength >= 0) {
+            int rem = Math.min(contentLength, MAX_HTTP_BODY_BYTES);
+            while (rem > 0) {
+                int n = bis.read(buf, 0, Math.min(buf.length, rem));
+                if (n < 0) break;
+                out.write(buf, 0, n);
+                rem -= n;
+            }
+        } else {
+            int n;
+            while ((n = bis.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+                if (out.size() > MAX_HTTP_BODY_BYTES) break;
+            }
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static String readAsciiLine(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') {
+                byte[] arr = baos.toByteArray();
+                int len = (arr.length > 0 && arr[arr.length - 1] == '\r') ? arr.length - 1 : arr.length;
+                return new String(arr, 0, len, StandardCharsets.US_ASCII);
+            }
+            if (baos.size() < 8192) {
+                baos.write(b);
+            }
+        }
+        return baos.size() == 0 ? null : new String(baos.toByteArray(), StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * Mints a minimal RFC 5280 self-signed X.509v3 certificate ({@code CN=warp}, serial 1,
+     * 24-hour validity, {@code ecdsa-with-SHA256}) accepted by SunJCE, Conscrypt, and Cloudflare
+     * MASQUE mTLS edges.
+     */
+    static X509Certificate mintSelfSignedCert(PrivateKey privKey, byte[] subjectPublicKeyInfoDer)
+            throws IOException {
+        try {
+            byte[] der = mintSelfSignedCertDer(privKey, subjectPublicKeyInfoDer);
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            return (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(der));
+        } catch (GeneralSecurityException ex) {
+            throw new IOException("Failed to mint MASQUE client X.509 certificate: "
+                    + ex.getMessage(), ex);
+        }
+    }
+
+    static byte[] mintSelfSignedCertDer(PrivateKey privKey, byte[] subjectPublicKeyInfoDer)
+            throws GeneralSecurityException, IOException {
+        byte[] sigAlg = new byte[]{
+                0x30, 0x0a,
+                0x06, 0x08, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x04, 0x03, 0x02
+        }; // SEQUENCE { OID 1.2.840.10045.4.3.2 ecdsa-with-SHA256 }
+        byte[] version = new byte[]{(byte) 0xa0, 0x03, 0x02, 0x01, 0x02}; // [0] EXPLICIT INTEGER 2 (v3)
+        byte[] serial = new byte[]{0x02, 0x01, 0x01}; // INTEGER 1
+        byte[] minimalDn = new byte[]{
+                0x30, 0x0f,
+                0x31, 0x0d,
+                0x30, 0x0b,
+                0x06, 0x03, 0x55, 0x04, 0x03,
+                0x0c, 0x04, 'w', 'a', 'r', 'p'
+        };
+
+        long nowMs = System.currentTimeMillis();
+        SimpleDateFormat fmt = new SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        byte[] notBefore = derWrap(0x17,
+                fmt.format(new Date(nowMs - 5L * 60_000L)).getBytes(StandardCharsets.US_ASCII));
+        byte[] notAfter = derWrap(0x17,
+                fmt.format(new Date(nowMs + 24L * 3600_000L)).getBytes(StandardCharsets.US_ASCII));
+        ByteArrayOutputStream valBuf = new ByteArrayOutputStream(32);
+        valBuf.write(notBefore);
+        valBuf.write(notAfter);
+        byte[] validity = derWrap(0x30, valBuf.toByteArray());
+
+        ByteArrayOutputStream tbsInner = new ByteArrayOutputStream(256);
+        tbsInner.write(version);
+        tbsInner.write(serial);
+        tbsInner.write(sigAlg);
+        tbsInner.write(minimalDn);
+        tbsInner.write(validity);
+        tbsInner.write(minimalDn);
+        tbsInner.write(subjectPublicKeyInfoDer);
+        byte[] tbsCert = derWrap(0x30, tbsInner.toByteArray());
+
+        Signature signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(privKey);
+        signer.update(tbsCert);
+        byte[] sigBytes = signer.sign();
+
+        byte[] bitStringPayload = new byte[1 + sigBytes.length];
+        bitStringPayload[0] = 0x00;
+        System.arraycopy(sigBytes, 0, bitStringPayload, 1, sigBytes.length);
+        byte[] sigBitString = derWrap(0x03, bitStringPayload);
+
+        ByteArrayOutputStream certInner = new ByteArrayOutputStream(
+                tbsCert.length + sigAlg.length + sigBitString.length);
+        certInner.write(tbsCert);
+        certInner.write(sigAlg);
+        certInner.write(sigBitString);
+        return derWrap(0x30, certInner.toByteArray());
+    }
+
+    private static byte[] derWrap(int tag, byte[] content) {
+        int len = content.length;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(len + 6);
+        out.write(tag);
+        if (len < 128) {
+            out.write(len);
+        } else if (len < 256) {
+            out.write(0x81);
+            out.write(len);
+        } else if (len < 65_536) {
+            out.write(0x82);
+            out.write((len >>> 8) & 0xff);
+            out.write(len & 0xff);
+        } else {
+            out.write(0x83);
+            out.write((len >>> 16) & 0xff);
+            out.write((len >>> 8) & 0xff);
+            out.write(len & 0xff);
+        }
+        out.write(content, 0, len);
+        return out.toByteArray();
+    }
+
+    private static boolean isCertNearExpiry(X509Certificate cert) {
+        try {
+            Date notAfter = cert.getNotAfter();
+            if (notAfter == null) return false;
+            return System.currentTimeMillis() >= (notAfter.getTime() - CERT_REFRESH_MARGIN_MS);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static long remainingMs(long deadlineNs) {
+        return TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
+    }
+
+    static Integer parseIpv4HostOrder(String s) {
+        if (isBlank(s)) return null;
+        String trimmed = s.trim();
+        if (trimmed.indexOf(':') >= 0) return null;
+        String[] parts = trimmed.split("\\.");
+        if (parts.length != 4) return null;
+        int ip = 0;
+        for (int i = 0; i < 4; i++) {
+            int octet = parseIntOr(parts[i], -1);
+            if (octet < 0 || octet > 255) return null;
+            ip = (ip << 8) | octet;
+        }
+        return Integer.valueOf(ip);
+    }
+
+    static String formatIpv4HostOrder(int ip) {
+        return ((ip >>> 24) & 0xff) + "."
+                + ((ip >>> 16) & 0xff) + "."
+                + ((ip >>> 8) & 0xff) + "."
+                + (ip & 0xff);
+    }
+
+    static String extractInterfaceIpv4(String json) {
+        if (isBlank(json)) return null;
+        String ifaceObj = extractJsonObject(json, "interface");
+        if (ifaceObj != null) {
+            String addrsObj = extractJsonObject(ifaceObj, "addresses");
+            if (addrsObj != null) {
+                String v4 = extractJsonString(addrsObj, "v4");
+                if (parseIpv4HostOrder(v4) != null) return v4.trim();
+            }
+            String directV4 = extractJsonString(ifaceObj, "v4");
+            if (parseIpv4HostOrder(directV4) != null) return directV4.trim();
+        }
+        String addrsTop = extractJsonObject(json, "addresses");
+        if (addrsTop != null) {
+            String v4 = extractJsonString(addrsTop, "v4");
+            if (parseIpv4HostOrder(v4) != null) return v4.trim();
+        }
+        return null;
+    }
+
+    static String extractJsonObject(String json, String key) {
+        if (json == null || key == null) return null;
+        String needle = "\"" + key + "\"";
+        int from = 0;
+        while (true) {
+            int idx = json.indexOf(needle, from);
+            if (idx < 0) return null;
+            int p = idx + needle.length();
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+            if (p < json.length() && json.charAt(p) == ':') {
+                p++;
+                while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+                if (p < json.length() && json.charAt(p) == '{') {
+                    int start = p;
+                    int depth = 0;
+                    boolean inStr = false;
+                    boolean esc = false;
+                    while (p < json.length()) {
+                        char ch = json.charAt(p++);
+                        if (inStr) {
+                            if (esc) {
+                                esc = false;
+                            } else if (ch == '\\') {
+                                esc = true;
+                            } else if (ch == '"') {
+                                inStr = false;
+                            }
+                        } else {
+                            if (ch == '"') {
+                                inStr = true;
+                            } else if (ch == '{') {
+                                depth++;
+                            } else if (ch == '}') {
+                                depth--;
+                                if (depth == 0) {
+                                    return json.substring(start, p);
+                                }
+                            }
+                        }
+                    }
+                    return null;
+                }
+            }
+            from = idx + needle.length();
+        }
+    }
+
+    static String extractJsonString(String json, String key) {
+        if (json == null || key == null) return null;
+        String needle = "\"" + key + "\"";
+        int from = 0;
+        while (true) {
+            int idx = json.indexOf(needle, from);
+            if (idx < 0) return null;
+            int p = idx + needle.length();
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+            if (p < json.length() && json.charAt(p) == ':') {
+                p++;
+                while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+                if (p < json.length() && json.charAt(p) == '"') {
+                    p++;
+                    StringBuilder sb = new StringBuilder();
+                    while (p < json.length()) {
+                        char ch = json.charAt(p++);
+                        if (ch == '\\' && p < json.length()) {
+                            char esc = json.charAt(p++);
+                            if (esc == 'n') sb.append('\n');
+                            else if (esc == 'r') sb.append('\r');
+                            else if (esc == 't') sb.append('\t');
+                            else sb.append(esc);
+                        } else if (ch == '"') {
+                            return sb.toString();
+                        } else {
+                            sb.append(ch);
+                        }
+                    }
+                }
+            }
+            from = idx + needle.length();
+        }
+    }
+
+    static String encodeBase64(byte[] data) {
+        if (data == null || data.length == 0) return "";
+        StringBuilder sb = new StringBuilder(((data.length + 2) / 3) * 4);
+        int i = 0;
+        while (i < data.length) {
+            int b0 = data[i++] & 0xff;
+            int b1 = i < data.length ? (data[i++] & 0xff) : -1;
+            int b2 = i < data.length ? (data[i++] & 0xff) : -1;
+            sb.append(B64_ENC[b0 >>> 2]);
+            sb.append(B64_ENC[((b0 & 0x03) << 4) | (b1 >= 0 ? (b1 >>> 4) : 0)]);
+            sb.append(b1 >= 0 ? B64_ENC[((b1 & 0x0f) << 2) | (b2 >= 0 ? (b2 >>> 6) : 0)] : '=');
+            sb.append(b2 >= 0 ? B64_ENC[b2 & 0x3f] : '=');
+        }
+        return sb.toString();
+    }
+
+    static byte[] decodeBase64(String s) {
+        if (s == null || s.isEmpty()) return new byte[0];
+        ByteArrayOutputStream out = new ByteArrayOutputStream((s.length() * 3) / 4);
+        int acc = 0;
+        int bits = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            int v;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '+') v = 62;
+            else if (c == '/') v = 63;
+            else if (c == '=') break;
+            else continue;
+            acc = (acc << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.write((acc >>> bits) & 0xff);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static int parseIntOr(String s, int fallback) {
+        if (s == null) return fallback;
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    private static void safeLogI(String msg) {
+        try {
+            Log.i(TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void safeLogW(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+}
