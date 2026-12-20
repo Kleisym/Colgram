@@ -48,10 +48,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         messages_storage,
         [
-            """                    if (downloadMask != 0 && (message.peer_id.channel_id == 0 || message.post) && message.date >= getConnectionsManager().getCurrentTime() - 15 * 60 && !ColgramNativeColemailerBridge.isStorageAutoDownloadBlocked(currentAccount, message) && getDownloadController().canDownloadMedia(message) == 1) {""",
-            """                    if (downloadMask != 0 && (message.peer_id.channel_id == 0 || message.post) && message.date >= getConnectionsManager().getCurrentTime() - 15 * 60 && getDownloadController().canDownloadMedia(message) == 1) {"""
-        ],
-        """                    // colgram-cg47-seal-putmsg-autodl
+            """                    // colgram-cg47-seal-putmsg-autodl
                     final long colgramMsgDid = MessageObject.getDialogId(message);
                     final boolean colgramMsgPmOrSmall = colgramMsgDid > 0L
                             || org.colgram.core.ColgramHookHandler.isEncryptedDialogId(colgramMsgDid)
@@ -63,39 +60,43 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     final boolean colgramPeerEligible = message.peer_id != null && (message.peer_id.channel_id == 0 || message.post || colgramMsgAntiDel);
                     final int colgramMaxAgeSec = (colgramMsgAntiDel || colgramMsgPmOrSmall || colgramMsgTtl) ? (24 * 3600) : (15 * 60);
                     if (downloadMask != 0 && colgramPeerEligible && message.date >= getConnectionsManager().getCurrentTime() - colgramMaxAgeSec && !ColgramNativeColemailerBridge.isStorageAutoDownloadBlocked(currentAccount, message) && getDownloadController().canDownloadMedia(message) == 1) {""",
-        "MessagesStorage.java enforce Malware/Huge-File shield + Anti-Delete catch-up on storage download queue (CG47)",
-        superseded_marker="// colgram-cg47-seal-putmsg-autodl",
+            """                    if (downloadMask != 0 && (message.peer_id.channel_id == 0 || message.post) && message.date >= getConnectionsManager().getCurrentTime() - 15 * 60 && !ColgramNativeColemailerBridge.isStorageAutoDownloadBlocked(currentAccount, message) && getDownloadController().canDownloadMedia(message) == 1) {""",
+            """                    if (downloadMask != 0 && (message.peer_id.channel_id == 0 || message.post) && message.date >= getConnectionsManager().getCurrentTime() - 15 * 60 && getDownloadController().canDownloadMedia(message) == 1) {"""
+        ],
+        """                    // colgram-cg47-seal-putmsg-autodl
+                    // colgram-cg48-seal-putmsg-autodl
+                    final long colgramMsgDid = MessageObject.getDialogId(message);
+                    final boolean colgramMsgPmOrSmall = colgramMsgDid > 0L
+                            || org.colgram.core.ColgramHookHandler.isEncryptedDialogId(colgramMsgDid)
+                            || (message.peer_id instanceof TLRPC.TL_peerChat);
+                    final boolean colgramMsgTtl = message.ttl > 0 || (message.media != null && message.media.ttl_seconds > 0);
+                    final boolean colgramMsgAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled()
+                            && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)
+                            && (colgramMsgPmOrSmall || colgramMsgTtl || org.colgram.core.ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled());
+                    final boolean colgramPeerEligible = message.peer_id != null && (message.peer_id.channel_id == 0 || message.post || colgramMsgAntiDel);
+                    final int colgramMaxAgeSec = (colgramMsgPmOrSmall || colgramMsgTtl) ? (24 * 3600) : (colgramMsgAntiDel ? (2 * 3600) : (15 * 60));
+                    if (downloadMask != 0 && colgramPeerEligible && message.date >= getConnectionsManager().getCurrentTime() - colgramMaxAgeSec && !ColgramNativeColemailerBridge.isStorageAutoDownloadBlocked(currentAccount, message) && getDownloadController().canDownloadMedia(message) == 1) {""",
+        "MessagesStorage.java enforce Malware/Huge-File shield + bounded Anti-Delete catch-up on storage download queue (CG47+CG48)",
+        superseded_marker="// colgram-cg48-seal-putmsg-autodl",
     )
     _patch_eol_variants(
         eol_patch_fn,
         messages_storage,
         [
+            """                // colgram-cg47-seal-dlq-limit32
+                cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, type, data, parent FROM download_queue WHERE type = %d ORDER BY date DESC LIMIT 32", type));""",
             """                cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, type, data, parent FROM download_queue WHERE type = %d ORDER BY date DESC LIMIT 3", type));"""
         ],
-        """                // colgram-cg47-seal-dlq-limit32
-                cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, type, data, parent FROM download_queue WHERE type = %d ORDER BY date DESC LIMIT 32", type));""",
-        "MessagesStorage.java raise download_queue LIMIT 3 -> 32 (CG47)",
-        superseded_marker="// colgram-cg47-seal-dlq-limit32",
+        """                // colgram-cg48-seal-dlq-limit8
+                cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, type, data, parent FROM download_queue WHERE type = %d ORDER BY (CASE WHEN parent GLOB 'sent_0_*' THEN 0 ELSE 1 END) ASC, date DESC LIMIT 8", type));""",
+        "MessagesStorage.java bound download_queue drain to LIMIT 8 with PM/small-chat priority (CG48)",
+        superseded_marker="// colgram-cg48-seal-dlq-limit8",
     )
     _patch_eol_variants(
         eol_patch_fn,
         messages_storage,
         [
-            """                        final long dialogId = MessageObject.getDialogId(message);
-                        if (getDialogFolderIdInternal(dialogId) != 1 && (message.media instanceof TLRPC.TL_messageMediaPhoto || message.media instanceof TLRPC.TL_messageMediaDocument || message.media instanceof TLRPC.TL_messageMediaWebPage)) {
-                            int type = 0;
-                            long id = 0;
-                            TLRPC.MessageMedia object = null;
-                            TLRPC.Document document = MessageObject.getDocument(message);
-                            ArrayList<VideoPlayer.Quality> qualities = VideoPlayer.getQualities(currentAccount, message.media, true);
-                            if (qualities != null) {
-                                VideoPlayer.VideoUri v = VideoPlayer.getQualityForThumb(qualities);
-                                if (v != null) {
-                                    document = v.document;
-                                }
-                            }"""
-        ],
-        """                        // colgram-cg47-seal-putmsg-archive-origvideo
+            """                        // colgram-cg47-seal-putmsg-archive-origvideo
                         final long dialogId = colgramMsgDid;
                         if ((colgramMsgAntiDel || getDialogFolderIdInternal(dialogId) != 1) && (message.media instanceof TLRPC.TL_messageMediaPhoto || message.media instanceof TLRPC.TL_messageMediaDocument || message.media instanceof TLRPC.TL_messageMediaWebPage)) {
                             int type = 0;
@@ -111,8 +112,45 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                     }
                                 }
                             }""",
-        "MessagesStorage.java include archived chats and original video doc when Anti-Delete preserve is ON (CG47)",
-        superseded_marker="// colgram-cg47-seal-putmsg-archive-origvideo",
+            """                        final long dialogId = MessageObject.getDialogId(message);
+                        if (getDialogFolderIdInternal(dialogId) != 1 && (message.media instanceof TLRPC.TL_messageMediaPhoto || message.media instanceof TLRPC.TL_messageMediaDocument || message.media instanceof TLRPC.TL_messageMediaWebPage)) {
+                            int type = 0;
+                            long id = 0;
+                            TLRPC.MessageMedia object = null;
+                            TLRPC.Document document = MessageObject.getDocument(message);
+                            ArrayList<VideoPlayer.Quality> qualities = VideoPlayer.getQualities(currentAccount, message.media, true);
+                            if (qualities != null) {
+                                VideoPlayer.VideoUri v = VideoPlayer.getQualityForThumb(qualities);
+                                if (v != null) {
+                                    document = v.document;
+                                }
+                            }"""
+        ],
+        """                        // colgram-cg47-seal-putmsg-archive-origvideo
+                        // colgram-cg48-seal-putmsg-origvideo
+                        final long dialogId = colgramMsgDid;
+                        if ((colgramMsgAntiDel || getDialogFolderIdInternal(dialogId) != 1) && (message.media instanceof TLRPC.TL_messageMediaPhoto || message.media instanceof TLRPC.TL_messageMediaDocument || message.media instanceof TLRPC.TL_messageMediaWebPage)) {
+                            int type = 0;
+                            long id = 0;
+                            TLRPC.MessageMedia object = null;
+                            TLRPC.Document document = MessageObject.getDocument(message);
+                            final long colgramAntiDelOrigCap = Math.min(
+                                    20L * 1024L * 1024L,
+                                    org.colgram.core.ColgramTrafficSaver.getEffectiveAntiDeleteMaxMediaBytes());
+                            final boolean colgramKeepOrigVideo = colgramMsgAntiDel
+                                    && (colgramMsgPmOrSmall || colgramMsgTtl)
+                                    && (document == null || document.size <= 0L || document.size <= colgramAntiDelOrigCap);
+                            if (!colgramKeepOrigVideo) {
+                                ArrayList<VideoPlayer.Quality> qualities = VideoPlayer.getQualities(currentAccount, message.media, true);
+                                if (qualities != null) {
+                                    VideoPlayer.VideoUri v = VideoPlayer.getQualityForThumb(qualities);
+                                    if (v != null) {
+                                        document = v.document;
+                                    }
+                                }
+                            }""",
+        "MessagesStorage.java include archived chats and bound original video doc <=20MB on PM/small-chat/TTL Anti-Delete (CG47+CG48)",
+        superseded_marker="// colgram-cg48-seal-putmsg-origvideo",
     )
     _patch_eol_variants(
         eol_patch_fn,

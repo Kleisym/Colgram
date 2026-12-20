@@ -15,6 +15,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -92,8 +98,38 @@ public final class ColgramStorageIndex {
     }
 
     public static final int MAX_INDEX_ENTRIES = 100_000;
+    public static final long FLUSH_DEBOUNCE_MS = 1500L;
+    private static final int ASYNC_FLUSH_ENTRY_THRESHOLD = 1024;
     private static final Object IO_LOCK = new Object();
+    private static final Object LOAD_LOCK = new Object();
     private static final Object LRU_LOCK = new Object();
+    private static final AtomicBoolean flushScheduled = new AtomicBoolean(false);
+    private static final AtomicLong resetGeneration = new AtomicLong(0L);
+    private static final AtomicInteger diskFlushCountForTest = new AtomicInteger(0);
+    private static volatile long lastFlushAtMs = 0L;
+    private static volatile ScheduledExecutorService flushScheduler;
+
+    private static ScheduledExecutorService getFlushScheduler() {
+        ScheduledExecutorService exec = flushScheduler;
+        if (exec != null) return exec;
+        synchronized (IO_LOCK) {
+            exec = flushScheduler;
+            if (exec == null) {
+                ScheduledThreadPoolExecutor created = new ScheduledThreadPoolExecutor(1, r -> {
+                    Thread t = new Thread(r, "colgram-storage-index-io");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.MIN_PRIORITY);
+                    return t;
+                });
+                created.setKeepAliveTime(30L, TimeUnit.SECONDS);
+                created.allowCoreThreadTimeOut(true);
+                created.setRemoveOnCancelPolicy(true);
+                flushScheduler = created;
+                exec = created;
+            }
+            return exec;
+        }
+    }
     private static final ConcurrentHashMap<String, Entry> entriesByPath = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Entry> entriesByFileName = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> canonicalPathBySha256 = new ConcurrentHashMap<>();
@@ -202,6 +238,7 @@ public final class ColgramStorageIndex {
     private static volatile File indexFile;
     private static volatile boolean loaded = false;
     private static volatile boolean dirty = false;
+    private static volatile int lastLoadedCount = 0;
 
     private ColgramStorageIndex() {
     }
@@ -229,17 +266,31 @@ public final class ColgramStorageIndex {
     /** Initializes and loads the persistent index from baseDir (e.g. context.getFilesDir() or sandbox root). */
     public static void init(File baseDir) {
         if (baseDir == null) return;
-        synchronized (IO_LOCK) {
-            File target = new File(baseDir, INDEX_FILE_NAME);
-            if (loaded && indexFile != null && indexFile.equals(target)) {
+        File target = new File(baseDir, INDEX_FILE_NAME);
+        if (loaded && target.equals(indexFile)) {
+            return;
+        }
+        synchronized (LOAD_LOCK) {
+            if (loaded && target.equals(indexFile)) {
                 return;
             }
             if (!baseDir.exists()) {
                 baseDir.mkdirs();
             }
-            indexFile = target;
+            long genBefore = resetGeneration.get();
+            // Parse & sort outside IO_LOCK/LRU_LOCK so concurrent reads and index lookups never stall on disk I/O.
             loadLocked(target);
-            loaded = true;
+            int loadedCount = lastLoadedCount;
+            synchronized (IO_LOCK) {
+                if (resetGeneration.get() != genBefore) {
+                    return;
+                }
+                indexFile = target;
+                loaded = true;
+                if (loadedCount > 0) {
+                    lastFlushAtMs = System.currentTimeMillis();
+                }
+            }
         }
     }
 
@@ -507,14 +558,71 @@ public final class ColgramStorageIndex {
         return new ArrayList<>(entriesByPath.values());
     }
 
-    /** Flushes any pending index updates to disk atomically using GZIP compression. */
+    /**
+     * Flushes pending index updates to disk.
+     *
+     * During rapid write bursts (within {@link #FLUSH_DEBOUNCE_MS}) or when the index holds
+     * {@code >= 1024} entries, coalesces into a single debounced background GZIP rewrite so
+     * callers such as {@code copyOrDeduplicateToDir} never stall on repeated full-manifest GZIP writes.
+     * Call {@link #flushNow()} when immediate synchronous persistence is required (shutdown/backup/tests).
+     */
     public static void flush() {
+        if (!dirty || indexFile == null) return;
+        long now = System.currentTimeMillis();
+        long prev = lastFlushAtMs;
+        if ((prev > 0L && (now - prev) < FLUSH_DEBOUNCE_MS) || entriesByPath.size() >= ASYNC_FLUSH_ENTRY_THRESHOLD) {
+            scheduleFlush();
+            return;
+        }
+        flushNow();
+    }
+
+    /** Immediately writes any pending index updates to disk synchronously using GZIP compression. */
+    public static void flushNow() {
         if (!dirty || indexFile == null) return;
         synchronized (IO_LOCK) {
             if (!dirty || indexFile == null) return;
             saveLocked(indexFile);
             dirty = false;
+            lastFlushAtMs = System.currentTimeMillis();
+            diskFlushCountForTest.incrementAndGet();
         }
+    }
+
+    /** Alias for {@link #flushNow()} for explicit shutdown/backup sync persistence. */
+    public static void forceFlush() {
+        flushNow();
+    }
+
+    /** Schedules a single debounced background GZIP flush without blocking the caller thread. */
+    public static void flushAsync() {
+        scheduleFlush();
+    }
+
+    /** Debounced async flush (1500ms) on a single idle-expiring background writer thread. */
+    public static void scheduleFlush() {
+        if (!dirty || indexFile == null) return;
+        if (!flushScheduled.compareAndSet(false, true)) return;
+        final long gen = resetGeneration.get();
+        try {
+            getFlushScheduler().schedule(() -> {
+                flushScheduled.set(false);
+                if (!dirty || resetGeneration.get() != gen) return;
+                synchronized (IO_LOCK) {
+                    if (!dirty || indexFile == null || resetGeneration.get() != gen) return;
+                    saveLocked(indexFile);
+                    dirty = false;
+                    lastFlushAtMs = System.currentTimeMillis();
+                    diskFlushCountForTest.incrementAndGet();
+                }
+            }, FLUSH_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            flushScheduled.set(false);
+        }
+    }
+
+    static int getDiskFlushCountForTest() {
+        return diskFlushCountForTest.get();
     }
 
     /** Also mirrors the index into an auxiliary directory (e.g. .colgram_cas) for context-free lookup. */
@@ -532,10 +640,13 @@ public final class ColgramStorageIndex {
                 saveLocked(indexFile);
             }
             dirty = false;
+            lastFlushAtMs = System.currentTimeMillis();
+            diskFlushCountForTest.incrementAndGet();
         }
     }
 
     private static void loadLocked(File file) {
+        lastLoadedCount = 0;
         if (file == null || !file.isFile()) return;
         List<Entry> loadedEntries = new ArrayList<>();
         try (BufferedReader br = new BufferedReader(
@@ -586,26 +697,32 @@ public final class ColgramStorageIndex {
             }
         } catch (Throwable ignored) {
         }
-        // Sort oldest-first before populating LRU queues so restarts preserve deterministic eviction order.
+        if (loadedEntries.isEmpty()) {
+            return;
+        }
+        // Sort oldest-first outside LRU_LOCK before atomically populating LRU queues so restarts preserve eviction order.
         loadedEntries.sort((a, b) -> {
             int cmp = Long.compare(a.updatedAtMs, b.updatedAtMs);
             return cmp != 0 ? cmp : a.path.compareTo(b.path);
         });
         synchronized (LRU_LOCK) {
-            for (Entry e : loadedEntries) {
-                entriesByPath.put(e.path, e);
-                trackLruLocked(e.path, e.state);
-                String fn = fileNameOf(e.path);
-                if (!fn.isEmpty()) {
-                    entriesByFileName.put(fn, e);
-                }
-                if (!e.sha256.isEmpty() && e.state != STATE_DEHYDRATED) {
-                    canonicalPathBySha256.putIfAbsent(e.sha256, e.path);
-                    refsBySha256.computeIfAbsent(e.sha256, k -> Collections.newSetFromMap(new ConcurrentHashMap<>()))
-                            .add(e.path);
+            for (int i = 0, n = loadedEntries.size(); i < n; i++) {
+                Entry e = loadedEntries.get(i);
+                if (entriesByPath.putIfAbsent(e.path, e) == null) {
+                    trackLruLocked(e.path, e.state);
+                    String fn = fileNameOf(e.path);
+                    if (!fn.isEmpty()) {
+                        entriesByFileName.putIfAbsent(fn, e);
+                    }
+                    if (!e.sha256.isEmpty() && e.state != STATE_DEHYDRATED) {
+                        canonicalPathBySha256.putIfAbsent(e.sha256, e.path);
+                        refsBySha256.computeIfAbsent(e.sha256, k -> Collections.newSetFromMap(new ConcurrentHashMap<>()))
+                                .add(e.path);
+                    }
                 }
             }
         }
+        lastLoadedCount = loadedEntries.size();
         enforceIndexMemoryCap();
     }
 
@@ -683,18 +800,24 @@ public final class ColgramStorageIndex {
 
     /** Clears all state for deterministic JVM unit tests. */
     public static void resetForTest() {
-        synchronized (IO_LOCK) {
-            entriesByPath.clear();
-            entriesByFileName.clear();
-            canonicalPathBySha256.clear();
-            refsBySha256.clear();
-            synchronized (LRU_LOCK) {
-                skippedLruOrder.clear();
-                activeLruOrder.clear();
+        resetGeneration.incrementAndGet();
+        flushScheduled.set(false);
+        synchronized (LOAD_LOCK) {
+            synchronized (IO_LOCK) {
+                entriesByPath.clear();
+                entriesByFileName.clear();
+                canonicalPathBySha256.clear();
+                refsBySha256.clear();
+                synchronized (LRU_LOCK) {
+                    skippedLruOrder.clear();
+                    activeLruOrder.clear();
+                }
+                indexFile = null;
+                loaded = false;
+                dirty = false;
+                lastFlushAtMs = 0L;
+                diskFlushCountForTest.set(0);
             }
-            indexFile = null;
-            loaded = false;
-            dirty = false;
         }
     }
 }

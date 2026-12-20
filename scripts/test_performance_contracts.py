@@ -561,7 +561,7 @@ class StartupSqliteAndPriorityOptimizationContractsTest(unittest.TestCase):
             "PRAGMA temp_store=MEMORY",
             "PRAGMA cache_size=-4096",
             "PRAGMA mmap_size=16777216",
-            "PRAGMA busy_timeout=5000",
+            "PRAGMA busy_timeout=500",
         ):
             self.assertIn(pragma, on_cfg)
         self.assertIn("THREAD_PRIORITY_BACKGROUND", extract_method(db, "private void startPreloadDeletedCachesAsync()"))

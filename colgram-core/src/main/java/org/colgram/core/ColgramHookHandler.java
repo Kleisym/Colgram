@@ -229,11 +229,14 @@ public class ColgramHookHandler {
         return messageId > 0 || isEncryptedDialogId(dialogId);
     }
 
-    static void runOnHookIo(Runnable task) {
-        if (task == null) return;
+    static boolean runOnHookIo(Runnable task) {
+        if (task == null) return false;
         try {
             hookIoExecutor.execute(task);
-        } catch (Throwable ignored) {}
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /** Account-scoped outgoing hook so commands never cross accounts when selectedAccount changes. */
@@ -683,13 +686,73 @@ public class ColgramHookHandler {
     private static final java.util.concurrent.atomic.AtomicBoolean spoolDrainRunning =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
+    private static final int MAX_PENDING_SPOOL_LINES = 4096;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<java.util.function.Supplier<String>> pendingSpoolQueue =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger pendingSpoolCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicBoolean spoolFlushScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicLong syncSpoolWritesCountForTest =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static volatile java.util.concurrent.ExecutorService spoolWriterExecutor;
+
+    private static java.util.concurrent.ExecutorService getSpoolWriterExecutor() {
+        java.util.concurrent.ExecutorService exec = spoolWriterExecutor;
+        if (exec != null) return exec;
+        synchronized (SPOOL_IO_LOCK) {
+            exec = spoolWriterExecutor;
+            if (exec == null) {
+                java.util.concurrent.ThreadPoolExecutor created = new java.util.concurrent.ThreadPoolExecutor(
+                        1,
+                        1,
+                        30L,
+                        java.util.concurrent.TimeUnit.SECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>(64),
+                        r -> {
+                            Thread t = new Thread(() -> {
+                                try {
+                                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST);
+                                } catch (Throwable ignored) {}
+                                r.run();
+                            }, "colgram-spool-writer");
+                            t.setDaemon(true);
+                            return t;
+                        },
+                        new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
+                created.allowCoreThreadTimeOut(true);
+                spoolWriterExecutor = created;
+                exec = created;
+            }
+            return exec;
+        }
+    }
+
     private static final class SpoolableTask implements Runnable {
         final String spoolLine;
+        final java.util.function.Supplier<String> spoolLineSupplier;
         final Runnable delegate;
 
         SpoolableTask(String spoolLine, Runnable delegate) {
             this.spoolLine = spoolLine;
+            this.spoolLineSupplier = null;
             this.delegate = delegate;
+        }
+
+        SpoolableTask(java.util.function.Supplier<String> spoolLineSupplier, Runnable delegate) {
+            this.spoolLine = null;
+            this.spoolLineSupplier = spoolLineSupplier;
+            this.delegate = delegate;
+        }
+
+        String resolveSpoolLine() {
+            if (spoolLine != null) return spoolLine;
+            if (spoolLineSupplier != null) {
+                try {
+                    return spoolLineSupplier.get();
+                } catch (Throwable ignored) {}
+            }
+            return null;
         }
 
         @Override
@@ -744,10 +807,73 @@ public class ColgramHookHandler {
                 + b64Field(name) + '\t' + b64Field(username) + '\t' + b64Field(about) + '\t' + photoId;
     }
 
-    private static boolean appendSpoolLine(String line) {
+    private static boolean enqueueSpoolTaskAsync(SpoolableTask task) {
+        if (task == null) return false;
+        return enqueueSpoolSupplierAsync(task::resolveSpoolLine);
+    }
+
+    private static boolean enqueueSpoolLineAsync(String line) {
         if (line == null || line.isEmpty()) return false;
-        File f = resolveSpoolFile();
-        if (f == null) return false;
+        return enqueueSpoolSupplierAsync(() -> line);
+    }
+
+    private static boolean enqueueSpoolSupplierAsync(java.util.function.Supplier<String> supplier) {
+        if (supplier == null) return false;
+        int cur = pendingSpoolCount.incrementAndGet();
+        if (cur > MAX_PENDING_SPOOL_LINES) {
+            pendingSpoolCount.decrementAndGet();
+            return false;
+        }
+        pendingSpoolQueue.add(supplier);
+        schedulePendingSpoolFlush();
+        return true;
+    }
+
+    private static void schedulePendingSpoolFlush() {
+        if (!spoolFlushScheduled.compareAndSet(false, true)) return;
+        try {
+            getSpoolWriterExecutor().execute(ColgramHookHandler::flushPendingSpoolBatchOnWriter);
+        } catch (Throwable t) {
+            spoolFlushScheduled.set(false);
+            ColgramCrashGuard.recordNonFatal("spool_flush_sched", t);
+        }
+    }
+
+    private static void flushPendingSpoolBatchOnWriter() {
+        try {
+            File f = resolveSpoolFile();
+            if (f == null) {
+                // No destination file configured yet; drain bounded queue to avoid leak.
+                while (pendingSpoolQueue.poll() != null) {
+                    pendingSpoolCount.decrementAndGet();
+                }
+                return;
+            }
+            java.util.ArrayList<String> lines = new java.util.ArrayList<>(64);
+            while (lines.size() < 256) {
+                java.util.function.Supplier<String> sup = pendingSpoolQueue.poll();
+                if (sup == null) break;
+                pendingSpoolCount.decrementAndGet();
+                try {
+                    String line = sup.get();
+                    if (line != null && !line.isEmpty()) {
+                        lines.add(line);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!lines.isEmpty()) {
+                appendSpoolLinesBatchDisk(f, lines);
+            }
+        } finally {
+            spoolFlushScheduled.set(false);
+            if (!pendingSpoolQueue.isEmpty()) {
+                schedulePendingSpoolFlush();
+            }
+        }
+    }
+
+    private static int appendSpoolLinesBatchDisk(File f, java.util.List<String> lines) {
+        if (f == null || lines == null || lines.isEmpty()) return 0;
         synchronized (SPOOL_IO_LOCK) {
             try {
                 File parent = f.getParentFile();
@@ -755,21 +881,48 @@ public class ColgramHookHandler {
                     //noinspection ResultOfMethodCallIgnored
                     parent.mkdirs();
                 }
-                if (f.isFile() && f.length() >= MAX_SPOOL_FILE_BYTES) {
-                    return false;
+                long currentLen = f.isFile() ? f.length() : 0L;
+                if (currentLen >= MAX_SPOOL_FILE_BYTES) {
+                    return 0;
                 }
-                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
-                    fos.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    fos.write('\n');
-                    fos.flush();
+                int written = 0;
+                try (java.io.BufferedOutputStream bos = new java.io.BufferedOutputStream(
+                        new java.io.FileOutputStream(f, true), 16384)) {
+                    for (int i = 0, n = lines.size(); i < n; i++) {
+                        String line = lines.get(i);
+                        if (line == null || line.isEmpty()) continue;
+                        byte[] bytes = line.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        if (currentLen + bytes.length + 1L > MAX_SPOOL_FILE_BYTES) {
+                            break;
+                        }
+                        bos.write(bytes);
+                        bos.write('\n');
+                        currentLen += bytes.length + 1L;
+                        written++;
+                    }
+                    bos.flush();
                 }
-                spooledTasksCount.incrementAndGet();
-                return true;
+                if (written > 0) {
+                    spooledTasksCount.addAndGet(written);
+                }
+                return written;
             } catch (Throwable t) {
-                ColgramCrashGuard.recordNonFatal("spool_append", t);
-                return false;
+                ColgramCrashGuard.recordNonFatal("spool_append_batch", t);
+                return 0;
             }
         }
+    }
+
+    private static boolean appendSpoolLine(String line) {
+        if (line == null || line.isEmpty()) return false;
+        // NEVER perform synchronous disk I/O on the main/UI thread.
+        if (isMainThreadSafe()) {
+            return enqueueSpoolLineAsync(line);
+        }
+        File f = resolveSpoolFile();
+        if (f == null) return false;
+        syncSpoolWritesCountForTest.incrementAndGet();
+        return appendSpoolLinesBatchDisk(f, java.util.Collections.singletonList(line)) > 0;
     }
 
     /** Drains persisted overflow edit/media/profile tasks off-thread on startup or when queues go idle. */
@@ -936,23 +1089,14 @@ public class ColgramHookHandler {
 
     private static void enqueueMediaCopyOverflowWithRetry(Runnable task, java.util.concurrent.ThreadPoolExecutor ex) {
         if (task == null || ex == null || ex.isShutdown()) return;
-        if (!isMainThreadSafe()) {
-            try {
-                if (ex.getQueue().offer(task, 15L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    ex.prestartCoreThread();
-                    return;
-                }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            } catch (Throwable ignored) {}
-        }
+        // Strictly non-blocking: NEVER call offer(..., 15ms) or sync disk spool on caller/UI/stageQueue/hookIoExecutor!
         int cur = overflowMediaCopyCount.incrementAndGet();
         if (cur <= MAX_OVERFLOW_MEDIA_COPY_TASKS) {
             overflowMediaCopyTasks.add(task);
-            scheduleOverflowMediaCopyDrain();
+            scheduleOverflowMediaCopyDrain(50L);
         } else {
             overflowMediaCopyCount.decrementAndGet();
-            if (task instanceof SpoolableTask && appendSpoolLine(((SpoolableTask) task).spoolLine)) {
+            if (task instanceof SpoolableTask && enqueueSpoolTaskAsync((SpoolableTask) task)) {
                 return;
             }
             droppedMediaCopyTasksCount.incrementAndGet();
@@ -962,28 +1106,63 @@ public class ColgramHookHandler {
     }
 
     private static void scheduleOverflowMediaCopyDrain() {
+        scheduleOverflowMediaCopyDrain(50L);
+    }
+
+    private static void scheduleOverflowMediaCopyDrain(long delayMs) {
         if (!overflowMediaCopyDrainScheduled.compareAndSet(false, true)) return;
         try {
             hookIoExecutor.schedule(() -> {
                 overflowMediaCopyDrainScheduled.set(false);
+                java.util.concurrent.ThreadPoolExecutor tpe =
+                        (mediaCopyExecutor instanceof java.util.concurrent.ThreadPoolExecutor)
+                                ? (java.util.concurrent.ThreadPoolExecutor) mediaCopyExecutor : null;
+                if (tpe == null || tpe.isShutdown()) return;
+                int remaining = tpe.getQueue().remainingCapacity();
+                if (remaining <= 0) {
+                    if (overflowMediaCopyCount.get() > 0) {
+                        scheduleOverflowMediaCopyDrain(100L);
+                    }
+                    return;
+                }
+                int limit = Math.min(32, remaining);
                 int drained = 0;
-                while (drained < 64) {
+                boolean backedOff = false;
+                while (drained < limit) {
+                    if (tpe.getQueue().remainingCapacity() <= 0) {
+                        backedOff = true;
+                        break;
+                    }
                     Runnable next = overflowMediaCopyTasks.poll();
                     if (next == null) break;
                     overflowMediaCopyCount.decrementAndGet();
-                    try {
-                        mediaCopyExecutor.execute(next);
-                    } catch (Throwable t) {
-                        ColgramCrashGuard.recordNonFatal("media_copy_drain_err", t);
+                    if (tpe.getQueue().offer(next)) {
+                        try {
+                            tpe.prestartCoreThread();
+                        } catch (Throwable ignored) {}
+                        drained++;
+                    } else {
+                        int cur = overflowMediaCopyCount.incrementAndGet();
+                        if (cur <= MAX_OVERFLOW_MEDIA_COPY_TASKS) {
+                            overflowMediaCopyTasks.add(next);
+                        } else {
+                            overflowMediaCopyCount.decrementAndGet();
+                            if (next instanceof SpoolableTask) {
+                                enqueueSpoolTaskAsync((SpoolableTask) next);
+                            } else {
+                                droppedMediaCopyTasksCount.incrementAndGet();
+                            }
+                        }
+                        backedOff = true;
+                        break;
                     }
-                    drained++;
                 }
                 if (overflowMediaCopyCount.get() > 0) {
-                    scheduleOverflowMediaCopyDrain();
+                    scheduleOverflowMediaCopyDrain(backedOff ? 100L : 50L);
                 } else {
                     drainPersistentSpoolAsync();
                 }
-            }, 25L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }, Math.max(25L, delayMs), java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Throwable t) {
             overflowMediaCopyDrainScheduled.set(false);
             ColgramCrashGuard.recordNonFatal("media_copy_drain_sched", t);
@@ -1021,24 +1200,14 @@ public class ColgramHookHandler {
 
     private static void enqueueEditOverflowWithRetry(Runnable task, java.util.concurrent.ThreadPoolExecutor ex) {
         if (task == null || ex == null || ex.isShutdown()) return;
-        // One bounded retry off the UI thread before buffering into the overflow batch queue.
-        if (!isMainThreadSafe()) {
-            try {
-                if (ex.getQueue().offer(task, 15L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    ex.prestartCoreThread();
-                    return;
-                }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            } catch (Throwable ignored) {}
-        }
+        // Strictly non-blocking: NEVER call offer(..., 15ms) or sync disk spool on caller/UI/stageQueue/hookIoExecutor!
         int cur = overflowEditCount.incrementAndGet();
         if (cur <= MAX_OVERFLOW_EDIT_TASKS) {
             overflowEditTasks.add(task);
-            scheduleOverflowEditDrain();
+            scheduleOverflowEditDrain(50L);
         } else {
             overflowEditCount.decrementAndGet();
-            if (task instanceof SpoolableTask && appendSpoolLine(((SpoolableTask) task).spoolLine)) {
+            if (task instanceof SpoolableTask && enqueueSpoolTaskAsync((SpoolableTask) task)) {
                 return;
             }
             droppedEditTasksCount.incrementAndGet();
@@ -1048,28 +1217,63 @@ public class ColgramHookHandler {
     }
 
     private static void scheduleOverflowEditDrain() {
+        scheduleOverflowEditDrain(50L);
+    }
+
+    private static void scheduleOverflowEditDrain(long delayMs) {
         if (!overflowDrainScheduled.compareAndSet(false, true)) return;
         try {
             hookIoExecutor.schedule(() -> {
                 overflowDrainScheduled.set(false);
+                java.util.concurrent.ThreadPoolExecutor tpe =
+                        (editHistoryExecutor instanceof java.util.concurrent.ThreadPoolExecutor)
+                                ? (java.util.concurrent.ThreadPoolExecutor) editHistoryExecutor : null;
+                if (tpe == null || tpe.isShutdown()) return;
+                int remaining = tpe.getQueue().remainingCapacity();
+                if (remaining <= 0) {
+                    if (overflowEditCount.get() > 0) {
+                        scheduleOverflowEditDrain(100L);
+                    }
+                    return;
+                }
+                int limit = Math.min(32, remaining);
                 int drained = 0;
-                while (drained < 64) {
+                boolean backedOff = false;
+                while (drained < limit) {
+                    if (tpe.getQueue().remainingCapacity() <= 0) {
+                        backedOff = true;
+                        break;
+                    }
                     Runnable next = overflowEditTasks.poll();
                     if (next == null) break;
                     overflowEditCount.decrementAndGet();
-                    try {
-                        editHistoryExecutor.execute(next);
-                    } catch (Throwable t) {
-                        ColgramCrashGuard.recordNonFatal("edit_history_drain_err", t);
+                    if (tpe.getQueue().offer(next)) {
+                        try {
+                            tpe.prestartCoreThread();
+                        } catch (Throwable ignored) {}
+                        drained++;
+                    } else {
+                        int cur = overflowEditCount.incrementAndGet();
+                        if (cur <= MAX_OVERFLOW_EDIT_TASKS) {
+                            overflowEditTasks.add(next);
+                        } else {
+                            overflowEditCount.decrementAndGet();
+                            if (next instanceof SpoolableTask) {
+                                enqueueSpoolTaskAsync((SpoolableTask) next);
+                            } else {
+                                droppedEditTasksCount.incrementAndGet();
+                            }
+                        }
+                        backedOff = true;
+                        break;
                     }
-                    drained++;
                 }
                 if (overflowEditCount.get() > 0) {
-                    scheduleOverflowEditDrain();
+                    scheduleOverflowEditDrain(backedOff ? 100L : 50L);
                 } else {
                     drainPersistentSpoolAsync();
                 }
-            }, 25L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }, Math.max(25L, delayMs), java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Throwable t) {
             overflowDrainScheduled.set(false);
             ColgramCrashGuard.recordNonFatal("edit_history_drain_sched", t);
@@ -1078,6 +1282,45 @@ public class ColgramHookHandler {
 
     public static long getDroppedEditTasksCountForTest() {
         return droppedEditTasksCount.get();
+    }
+
+    static long getSyncSpoolWritesCountForTest() {
+        return syncSpoolWritesCountForTest.get();
+    }
+
+    static void invokeEditOverflowForTest(Runnable task, java.util.concurrent.ThreadPoolExecutor fullExecutor) {
+        enqueueEditOverflowWithRetry(task, fullExecutor);
+    }
+
+    static void invokeMediaCopyOverflowForTest(Runnable task, java.util.concurrent.ThreadPoolExecutor fullExecutor) {
+        enqueueMediaCopyOverflowWithRetry(task, fullExecutor);
+    }
+
+    static int getOverflowEditCountForTest() {
+        return overflowEditCount.get();
+    }
+
+    static int getOverflowMediaCopyCountForTest() {
+        return overflowMediaCopyCount.get();
+    }
+
+    static void clearOverflowQueuesForTest() {
+        while (overflowEditTasks.poll() != null) {
+            overflowEditCount.decrementAndGet();
+        }
+        overflowEditCount.set(0);
+        overflowDrainScheduled.set(false);
+        while (overflowMediaCopyTasks.poll() != null) {
+            overflowMediaCopyCount.decrementAndGet();
+        }
+        overflowMediaCopyCount.set(0);
+        overflowMediaCopyDrainScheduled.set(false);
+        while (pendingSpoolQueue.poll() != null) {
+            pendingSpoolCount.decrementAndGet();
+        }
+        pendingSpoolCount.set(0);
+        spoolFlushScheduled.set(false);
+        syncSpoolWritesCountForTest.set(0L);
     }
 
     /**
@@ -1511,15 +1754,11 @@ public class ColgramHookHandler {
         if (ctx != null) {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
-            if (isMainThreadSafe()) {
-                hookIoExecutor.execute(() -> {
-                    db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
-                    promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-                });
-            } else {
+            // Always offload SQLite tombstone + media pin promotion off UI thread AND storageQueue!
+            editHistoryExecutor.execute(() -> {
                 db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
                 promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-            }
+            });
         } else {
             promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
@@ -1557,15 +1796,11 @@ public class ColgramHookHandler {
         if (ctx != null) {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
-            if (isMainThreadSafe()) {
-                hookIoExecutor.execute(() -> {
-                    db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
-                    promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-                });
-            } else {
+            // Always offload SQLite tombstone + media pin promotion off UI thread AND storageQueue!
+            editHistoryExecutor.execute(() -> {
                 db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
                 promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-            }
+            });
         } else {
             promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
@@ -1630,15 +1865,11 @@ public class ColgramHookHandler {
             if (ctx != null) {
                 final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
                 db.markMessagesDeletedMemoryOnly(acc, dialogId, preserveSnapshot);
-                if (isMainThreadSafe()) {
-                    hookIoExecutor.execute(() -> {
-                        db.markMessagesDeletedDiskOnly(acc, dialogId, preserveSnapshot);
-                        promoteDeletedMessagesMediaNow(ctx, db, acc, dialogId, preserveSnapshot, livePathsSnapshot);
-                    });
-                } else {
+                // Always offload SQLite batch tombstone + bulk IN (...) promotion off UI thread AND storageQueue!
+                editHistoryExecutor.execute(() -> {
                     db.markMessagesDeletedDiskOnly(acc, dialogId, preserveSnapshot);
                     promoteDeletedMessagesMediaNow(ctx, db, acc, dialogId, preserveSnapshot, livePathsSnapshot);
-                }
+                });
             } else {
                 promoteDeletedMessagesMediaNow(null, null, acc, dialogId, preserveSnapshot, livePathsSnapshot);
             }
@@ -1683,15 +1914,11 @@ public class ColgramHookHandler {
         if (ctx != null) {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markDialogDeletedMemoryOnly(acc, dialogId, title);
-            if (isMainThreadSafe()) {
-                hookIoExecutor.execute(() -> {
-                    db.markDialogDeletedDiskOnly(acc, dialogId, title);
-                    ColgramInfiniteStorage.promotePinnedDialogToPermanent(ctx, acc, dialogId);
-                });
-            } else {
+            // Always offload SQLite dialog tombstone + pin promotion off UI thread AND storageQueue!
+            editHistoryExecutor.execute(() -> {
                 db.markDialogDeletedDiskOnly(acc, dialogId, title);
                 ColgramInfiniteStorage.promotePinnedDialogToPermanent(ctx, acc, dialogId);
-            }
+            });
         } else {
             ColgramInfiniteStorage.promotePinnedDialogToPermanent(null, acc, dialogId);
         }
@@ -1736,27 +1963,38 @@ public class ColgramHookHandler {
                                                         String[] livePaths) {
         try {
             ColgramInfiniteStorage.promotePinnedMessagesToPermanent(ctx, acc, dialogId, messageIds);
-            boolean queryDbRevisions = db != null;
+            java.util.ArrayList<Integer> validIds = new java.util.ArrayList<>(messageIds.size());
             for (int i = 0, n = messageIds.size(); i < n; i++) {
                 Integer midObj = messageIds.get(i);
                 if (midObj == null || !isValidMessageIdForDialog(dialogId, midObj.intValue())) continue;
                 int mid = midObj.intValue();
+                validIds.add(midObj);
                 String liveLp = (livePaths != null && i < livePaths.length) ? livePaths[i] : null;
                 if (liveLp != null && !liveLp.isEmpty()) {
                     ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, liveLp);
                 }
-                if (db != null) {
-                    String shadowPath = db.getShadowPreviewPath(acc, dialogId, mid);
-                    if (shadowPath != null && !shadowPath.isEmpty()) {
-                        ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, shadowPath);
+            }
+            if (db != null && !validIds.isEmpty()) {
+                // Bulk IN (...) lookups (2 queries total for 200+ msgs instead of 2*N individual SELECTs).
+                java.util.Map<Integer, String> shadowPaths = db.getShadowPreviewPathsBatch(acc, dialogId, validIds);
+                if (shadowPaths != null && !shadowPaths.isEmpty()) {
+                    for (java.util.Map.Entry<Integer, String> e : shadowPaths.entrySet()) {
+                        String sp = e.getValue();
+                        if (sp != null && !sp.isEmpty()) {
+                            ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, e.getKey(), sp);
+                        }
                     }
-                    if (queryDbRevisions) {
-                        List<ColgramDatabase.MediaRevision> revs = db.getMediaRevisions(acc, dialogId, mid);
-                        if (revs != null) {
-                            for (int r = 0, rn = revs.size(); r < rn; r++) {
-                                ColgramDatabase.MediaRevision rev = revs.get(r);
-                                if (rev != null && rev.localPath != null && !rev.localPath.isEmpty()) {
-                                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, rev.localPath);
+                }
+                java.util.Map<Integer, java.util.List<String>> revPaths = db.getMediaRevisionPathsBatch(acc, dialogId, validIds);
+                if (revPaths != null && !revPaths.isEmpty()) {
+                    for (java.util.Map.Entry<Integer, java.util.List<String>> e : revPaths.entrySet()) {
+                        int mid = e.getKey();
+                        java.util.List<String> paths = e.getValue();
+                        if (paths != null) {
+                            for (int r = 0, rn = paths.size(); r < rn; r++) {
+                                String rp = paths.get(r);
+                                if (rp != null && !rp.isEmpty()) {
+                                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, rp);
                                 }
                             }
                         }
@@ -1779,11 +2017,7 @@ public class ColgramHookHandler {
                 final int acc = resolveAccountOrSelected(account);
                 final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
                 db.removeMessageDeletedMemoryOnly(acc, dialogId, messageId);
-                if (isMainThreadSafe()) {
-                    hookIoExecutor.execute(() -> db.removeMessageDeletedDiskOnly(acc, dialogId, messageId));
-                } else {
-                    db.removeMessageDeletedDiskOnly(acc, dialogId, messageId);
-                }
+                editHistoryExecutor.execute(() -> db.removeMessageDeletedDiskOnly(acc, dialogId, messageId));
             } catch (Throwable t) {
                 ColgramCrashGuard.recordNonFatal("hook_unmark_msg", t);
             }
@@ -1801,11 +2035,7 @@ public class ColgramHookHandler {
                 final int acc = resolveAccountOrSelected(account);
                 final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
                 db.clearDialogDeletedMemoryOnly(acc, dialogId);
-                if (isMainThreadSafe()) {
-                    hookIoExecutor.execute(() -> db.clearDialogDeletedDiskOnly(acc, dialogId));
-                } else {
-                    db.clearDialogDeletedDiskOnly(acc, dialogId);
-                }
+                editHistoryExecutor.execute(() -> db.clearDialogDeletedDiskOnly(acc, dialogId));
             } catch (Throwable t) {
                 ColgramCrashGuard.recordNonFatal("hook_unmark_dlg", t);
             }
@@ -1910,9 +2140,36 @@ public class ColgramHookHandler {
                 }
             });
 
+    private static final int MAX_PENDING_PROFILE_SNAPSHOTS = LIVE_SNAPSHOT_CAP;
+    private static final int PROFILE_FLUSH_BATCH_THRESHOLD = 256;
+    private static final int PROFILE_FLUSH_CHUNK_SIZE = 512;
+    private static final long PROFILE_FLUSH_DELAY_MS = 2500L;
+    private static final java.util.concurrent.ConcurrentHashMap<String, ColgramDatabase.ProfileSnapshot> pendingProfileSnapshots =
+            new java.util.concurrent.ConcurrentHashMap<>(256);
+    private static final java.util.concurrent.atomic.AtomicBoolean profileFlushScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean profileFlushQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile java.util.function.Consumer<java.util.List<ColgramDatabase.ProfileSnapshot>> profileBatchSinkForTest;
+
+    /** Seeds LIVE_PROFILE_SNAPSHOTS lazily from ColgramDatabase off main thread without overwriting fresher live entries. */
+    static void seedLiveProfileSnapshotsIfAbsent(java.util.Map<String, ColgramDatabase.ProfileHistoryEntry> entries) {
+        if (entries == null || entries.isEmpty()) return;
+        synchronized (LIVE_PROFILE_SNAPSHOTS) {
+            for (java.util.Map.Entry<String, ColgramDatabase.ProfileHistoryEntry> e : entries.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null && !LIVE_PROFILE_SNAPSHOTS.containsKey(e.getKey())) {
+                    LIVE_PROFILE_SNAPSHOTS.put(e.getKey(), e.getValue());
+                }
+            }
+        }
+    }
+
     /**
      * Records a peer profile snapshot (name, username, about/bio, avatar photoId).
-     * O(1) RAM no-op when unchanged; persists diffs asynchronously into {@code profile_history}.
+     * Strictly O(1) non-blocking on caller/UI thread: deduplicates against {@code LIVE_PROFILE_SNAPSHOTS},
+     * coalesces dirty updates per {@code (account, peerId)} in {@code pendingProfileSnapshots} (zero
+     * per-peer executor task, zero Base64 spool allocation), and flushes in batched SQLite transactions
+     * every 2500ms (or when >= 256 dirty entries accumulate).
      */
     public static void recordPeerProfileSnapshot(int account, long peerId, String name,
                                                  String username, String about, long photoId) {
@@ -1920,14 +2177,16 @@ public class ColgramHookHandler {
         final int acc = resolveAccountOrSelected(account);
         final String key = acc + ":" + peerId;
         final long nowMs = System.currentTimeMillis();
+        final boolean hadPrev;
         final ColgramDatabase.ProfileHistoryEntry next;
         synchronized (LIVE_PROFILE_SNAPSHOTS) {
             ColgramDatabase.ProfileHistoryEntry prev = LIVE_PROFILE_SNAPSHOTS.get(key);
-            String effName = name != null ? name : (prev != null ? prev.name : "");
-            String effUser = username != null ? username : (prev != null ? prev.username : "");
-            String effAbout = about != null ? about : (prev != null ? prev.about : "");
-            long effPhoto = photoId >= 0L ? photoId : (prev != null ? prev.photoId : 0L);
-            if (prev != null
+            hadPrev = prev != null;
+            String effName = name != null ? name : (hadPrev ? prev.name : "");
+            String effUser = username != null ? username : (hadPrev ? prev.username : "");
+            String effAbout = about != null ? about : (hadPrev ? prev.about : "");
+            long effPhoto = photoId >= 0L ? photoId : (hadPrev ? prev.photoId : 0L);
+            if (hadPrev
                     && effName.equals(prev.name)
                     && effUser.equals(prev.username)
                     && effAbout.equals(prev.about)
@@ -1938,12 +2197,144 @@ public class ColgramHookHandler {
             LIVE_PROFILE_SNAPSHOTS.put(key, next);
         }
         final Context ctx = appContext;
-        if (ctx != null) {
-            String spool = formatProfileSpoolLine(acc, peerId, next.name, next.username, next.about, next.photoId, nowMs);
-            editHistoryExecutor.execute(new SpoolableTask(spool, () ->
-                    ColgramDatabase.getInstance(ctx).recordPeerProfileSnapshot(
-                            acc, peerId, next.name, next.username, next.about, next.photoId, nowMs)));
+        final java.util.function.Consumer<java.util.List<ColgramDatabase.ProfileSnapshot>> testSink = profileBatchSinkForTest;
+        if (ctx == null && testSink == null) {
+            return;
         }
+        // Preserve nullable fields on first cold-start sight so SQLite batch inherits stored bio/fields instead of overwriting.
+        final String pendingName = hadPrev ? next.name : name;
+        final String pendingUser = hadPrev ? next.username : username;
+        final String pendingAbout = hadPrev ? next.about : about;
+        final long pendingPhoto = hadPrev ? next.photoId : photoId;
+        if (pendingProfileSnapshots.size() < MAX_PENDING_PROFILE_SNAPSHOTS || pendingProfileSnapshots.containsKey(key)) {
+            pendingProfileSnapshots.compute(key, (k, existing) -> {
+                if (existing == null) {
+                    return new ColgramDatabase.ProfileSnapshot(
+                            acc, peerId, pendingName, pendingUser, pendingAbout, pendingPhoto, nowMs);
+                }
+                String mName = pendingName != null ? pendingName : existing.name;
+                String mUser = pendingUser != null ? pendingUser : existing.username;
+                String mAbout = pendingAbout != null ? pendingAbout : existing.about;
+                long mPhoto = pendingPhoto >= 0L ? pendingPhoto : existing.photoId;
+                return new ColgramDatabase.ProfileSnapshot(acc, peerId, mName, mUser, mAbout, mPhoto, nowMs);
+            });
+        }
+        if (pendingProfileSnapshots.size() >= PROFILE_FLUSH_BATCH_THRESHOLD) {
+            dispatchPendingProfileBatchFlush();
+        } else {
+            schedulePendingProfileBatchFlush(PROFILE_FLUSH_DELAY_MS);
+        }
+    }
+
+    private static void schedulePendingProfileBatchFlush(long delayMs) {
+        if (!profileFlushScheduled.compareAndSet(false, true)) return;
+        try {
+            hookIoExecutor.schedule(() -> {
+                profileFlushScheduled.set(false);
+                if (!pendingProfileSnapshots.isEmpty()) {
+                    dispatchPendingProfileBatchFlush();
+                }
+            }, Math.max(25L, delayMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            profileFlushScheduled.set(false);
+            ColgramCrashGuard.recordNonFatal("profile_flush_sched", t);
+        }
+    }
+
+    private static void dispatchPendingProfileBatchFlush() {
+        if (pendingProfileSnapshots.isEmpty()) return;
+        if (!profileFlushQueued.compareAndSet(false, true)) return;
+        java.util.concurrent.ThreadPoolExecutor tpe =
+                (editHistoryExecutor instanceof java.util.concurrent.ThreadPoolExecutor)
+                        ? (java.util.concurrent.ThreadPoolExecutor) editHistoryExecutor : null;
+        if (tpe != null) {
+            if (tpe.isShutdown()) {
+                profileFlushQueued.set(false);
+                return;
+            }
+            if (tpe.getQueue().offer(ColgramHookHandler::flushPendingProfileBatchOnWorker)) {
+                try {
+                    tpe.prestartCoreThread();
+                } catch (Throwable ignored) {}
+                return;
+            }
+            profileFlushQueued.set(false);
+            if (!pendingProfileSnapshots.isEmpty()) {
+                schedulePendingProfileBatchFlush(250L);
+            }
+            return;
+        }
+        try {
+            editHistoryExecutor.execute(ColgramHookHandler::flushPendingProfileBatchOnWorker);
+        } catch (Throwable t) {
+            profileFlushQueued.set(false);
+            if (!pendingProfileSnapshots.isEmpty()) {
+                schedulePendingProfileBatchFlush(PROFILE_FLUSH_DELAY_MS);
+            }
+        }
+    }
+
+    private static void flushPendingProfileBatchOnWorker() {
+        try {
+            drainOneProfileBatchChunk();
+        } finally {
+            profileFlushQueued.set(false);
+            if (!pendingProfileSnapshots.isEmpty()) {
+                schedulePendingProfileBatchFlush(100L);
+            }
+        }
+    }
+
+    private static int drainOneProfileBatchChunk() {
+        if (pendingProfileSnapshots.isEmpty()) return 0;
+        java.util.ArrayList<ColgramDatabase.ProfileSnapshot> batch =
+                new java.util.ArrayList<>(Math.min(PROFILE_FLUSH_CHUNK_SIZE, pendingProfileSnapshots.size()));
+        java.util.Iterator<java.util.Map.Entry<String, ColgramDatabase.ProfileSnapshot>> it =
+                pendingProfileSnapshots.entrySet().iterator();
+        while (it.hasNext() && batch.size() < PROFILE_FLUSH_CHUNK_SIZE) {
+            java.util.Map.Entry<String, ColgramDatabase.ProfileSnapshot> entry = it.next();
+            String k = entry.getKey();
+            ColgramDatabase.ProfileSnapshot v = entry.getValue();
+            if (k != null && v != null && pendingProfileSnapshots.remove(k, v)) {
+                batch.add(v);
+            }
+        }
+        if (batch.isEmpty()) return 0;
+        java.util.function.Consumer<java.util.List<ColgramDatabase.ProfileSnapshot>> testSink = profileBatchSinkForTest;
+        if (testSink != null) {
+            try {
+                testSink.accept(batch);
+            } catch (Throwable ignored) {}
+            return batch.size();
+        }
+        Context ctx = appContext;
+        if (ctx != null) {
+            try {
+                ColgramDatabase.getInstance(ctx).recordPeerProfileSnapshotsBatch(batch);
+            } catch (Throwable t) {
+                ColgramCrashGuard.recordNonFatal("profile_batch_flush", t);
+            }
+        }
+        return batch.size();
+    }
+
+    static int getPendingProfileSnapshotCountForTest() {
+        return pendingProfileSnapshots.size();
+    }
+
+    static void setProfileBatchSinkForTest(
+            java.util.function.Consumer<java.util.List<ColgramDatabase.ProfileSnapshot>> sink) {
+        profileBatchSinkForTest = sink;
+    }
+
+    static int flushPendingProfileSnapshotsSyncForTest() {
+        int total = 0;
+        while (!pendingProfileSnapshots.isEmpty()) {
+            int n = drainOneProfileBatchChunk();
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
     }
 
     public static ColgramDatabase.ProfileHistoryEntry peekLiveProfileSnapshot(int account, long peerId) {
@@ -2270,9 +2661,9 @@ public class ColgramHookHandler {
             final long ts = editTimestampMs > 0 ? editTimestampMs : System.currentTimeMillis();
             final Context ctx = appContext;
             if (asyncPersist) {
-                String spool = formatEditSpoolLine(acc, dialogId, messageId, prevText, prevEnt, ts);
-                editHistoryExecutor.execute(new SpoolableTask(spool, () ->
-                        ColgramDatabase.getInstance(ctx).saveMessageEdit(acc, dialogId, messageId, prevText, prevEnt, ts)));
+                editHistoryExecutor.execute(new SpoolableTask(
+                        () -> formatEditSpoolLine(acc, dialogId, messageId, prevText, prevEnt, ts),
+                        () -> ColgramDatabase.getInstance(ctx).saveMessageEdit(acc, dialogId, messageId, prevText, prevEnt, ts)));
             } else {
                 ColgramDatabase.getInstance(ctx).saveMessageEdit(acc, dialogId, messageId, prevText, prevEnt, ts);
             }
@@ -2356,10 +2747,11 @@ public class ColgramHookHandler {
         if (appContext != null && prev != null && prev.remoteId != 0 && prev.remoteId != newRemoteId) {
             final long ts = editTimestampMs > 0 ? editTimestampMs : System.currentTimeMillis();
             final Context ctx = appContext;
-            String spool = formatMediaSpoolLine(acc, dialogId, messageId, prev.mediaType, prev.localPath,
+            final java.util.function.Supplier<String> spoolSupplier = () -> formatMediaSpoolLine(
+                    acc, dialogId, messageId, prev.mediaType, prev.localPath,
                     prev.fileName, prev.fileSize, prev.mimeType, prev.remoteId, ts, prev.mediaTlB64);
             // Offload heavy revision file copy + SHA-256 + fsync onto mediaCopyExecutor (never stall editHistoryExecutor!).
-            mediaCopyExecutor.execute(new SpoolableTask(spool, () -> {
+            mediaCopyExecutor.execute(new SpoolableTask(spoolSupplier, () -> {
                 String sandboxCopy = prev.localPath != null
                         ? colgramCopyRevisionFile(prev.localPath, prev.fileName)
                         : null;
@@ -2369,7 +2761,7 @@ public class ColgramHookHandler {
                     ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sandboxCopy);
                 }
                 final String finalCopy = sandboxCopy;
-                editHistoryExecutor.execute(new SpoolableTask(spool, () ->
+                editHistoryExecutor.execute(new SpoolableTask(spoolSupplier, () ->
                         ColgramDatabase.getInstance(ctx).saveMediaRevision(
                                 acc, dialogId, messageId, prev.mediaType, finalCopy, prev.fileName,
                                 prev.fileSize, prev.mimeType, prev.remoteId, ts, prev.mediaTlB64, copiedOk)));
@@ -2723,9 +3115,10 @@ public class ColgramHookHandler {
         if (dialogId == 0 || messageId == 0) return;
         final Context ctx = appContext;
         final int acc = resolveAccountOrSelected(account);
-        String spool = formatMediaSpoolLine(acc, dialogId, messageId, mediaType, sourcePath,
+        final java.util.function.Supplier<String> spoolSupplier = () -> formatMediaSpoolLine(
+                acc, dialogId, messageId, mediaType, sourcePath,
                 fileName, fileSize, mimeType, remoteId, editDate, mediaTlB64);
-        mediaCopyExecutor.execute(new SpoolableTask(spool, () -> {
+        mediaCopyExecutor.execute(new SpoolableTask(spoolSupplier, () -> {
             String finalPath = null;
             boolean verifiedFile = false;
             if (sourcePath != null && !sourcePath.isEmpty()) {
@@ -2760,7 +3153,7 @@ public class ColgramHookHandler {
             } else if (sourcePath != null && !sourcePath.isEmpty()) {
                 ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sourcePath);
             }
-            editHistoryExecutor.execute(new SpoolableTask(spool, () -> ColgramDatabase.getInstance(ctx).saveMediaRevision(
+            editHistoryExecutor.execute(new SpoolableTask(spoolSupplier, () -> ColgramDatabase.getInstance(ctx).saveMediaRevision(
                     acc, dialogId, messageId, mediaType, fp, fileName, sz,
                     mimeType, remoteId, editDate, mediaTlB64, vf)));
         }));
@@ -3484,9 +3877,14 @@ public class ColgramHookHandler {
         LIVE_ENTITIES_SNAPSHOTS.clear();
         LIVE_OUTGOING_KEYS.clear();
         LIVE_PROFILE_SNAPSHOTS.clear();
+        pendingProfileSnapshots.clear();
+        profileBatchSinkForTest = null;
+        profileFlushScheduled.set(false);
+        profileFlushQueued.set(false);
         FORCE_PURGED_KEYS.clear();
         expandedSpamSessionKeys.clear();
         verifiedShadowPreviewKeys.clear();
+        clearOverflowQueuesForTest();
         spoolDirOverrideForTest = null;
         testSelectedAccount = -1;
     }

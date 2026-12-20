@@ -20937,7 +20937,7 @@ def inject_cg47_ui_storage_traffic_patches(repo_path):
             "                                                        currentAccount, colgramChDiffDid, message.id, message.message, colgramChDiffEnt);\n"
             "                                            }\n"
             "                                            if (message.media != null) {\n"
-            "                                                colgramSnapshotLiveMessageMedia(colgramChDiffDid, message);\n"
+            "                                                colgramSnapshotLiveMessageMediaAsync(colgramChDiffDid, message);\n"
             "                                            }\n"
             "                                        }\n"
             "                                    } catch (Throwable ignored) {}\n"
@@ -20961,7 +20961,7 @@ def inject_cg47_ui_storage_traffic_patches(repo_path):
             "                                                        currentAccount, message.dialog_id, message.id, message.message, colgramDiffEnt);\n"
             "                                            }\n"
             "                                            if (message.media != null) {\n"
-            "                                                colgramSnapshotLiveMessageMedia(message.dialog_id, message);\n"
+            "                                                colgramSnapshotLiveMessageMediaAsync(message.dialog_id, message);\n"
             "                                            }\n"
             "                                        }\n"
             "                                    } catch (Throwable ignored) {}\n"
@@ -21083,14 +21083,23 @@ def inject_cg47_ui_storage_traffic_patches(repo_path):
             "                                ApplicationLoader.applicationContext, colgramDid, colgramMo.getId(), finalFile);\n"
             "                    }",
             "                    // colgram-cg47-nonblocking-antidelete-pin\n"
-            "                    long colgramPinLen = finalFile.length();\n"
-            "                    if ((colgramPmOrSmall || colgramTtl)\n"
-            "                            && colgramPinLen > 0L\n"
-            "                            && colgramPinLen <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {\n"
+            "                    // colgram-cg48-dedupe-antidelete-pin\n"
+            "                    if (colgramPmOrSmall || colgramTtl || org.colgram.core.ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled()) {\n"
             "                        final File colgramPinFile = finalFile;\n"
             "                        final int colgramPinMid = colgramMo.getId();\n"
-            "                        Utilities.globalQueue.postRunnable(() -> org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(\n"
-            "                                ApplicationLoader.applicationContext, colgramDid, colgramPinMid, colgramPinFile));\n"
+            "                        Utilities.globalQueue.postRunnable(() -> {\n"
+            "                            try {\n"
+            "                                if (!colgramPinFile.isFile()) return;\n"
+            "                                long colgramPinLen = colgramPinFile.length();\n"
+            "                                int colgramPinMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();\n"
+            "                                if (colgramPinLen > 0L\n"
+            "                                        && (colgramPinMaxMb <= 0 || colgramPinLen <= colgramPinMaxMb * 1024L * 1024L)\n"
+            "                                        && !org.colgram.core.ColgramInfiniteStorage.isAntiDeletePinned(colgramPinFile)) {\n"
+            "                                    org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(\n"
+            "                                            ApplicationLoader.applicationContext, currentAccount, colgramDid, colgramPinMid, colgramPinFile);\n"
+            "                                }\n"
+            "                            } catch (Throwable ignored) {}\n"
+            "                        });\n"
             "                    }",
             1,
         ) if "// colgram-cg47-nonblocking-antidelete-pin" not in c else c,
@@ -21550,30 +21559,46 @@ def inject_cg47_seal_net_news_patches(repo_path):
                 "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
                 "            // colgram-cg36-retry-on-connect\n"
                 "            // colgram-cg47-seal-retry-on-connect\n"
-                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
-                "                    && !finishing && !forceHistoryEmpty\n"
-                "                    && colgramAwaitingChannelAccessHash\n"
-                "                    && (colgramRetryChannelResolveOnConnect || !colgramChannelResolveInFlight)\n"
-                "                    && dialog_id < 0) {\n"
-                "                colgramRetryChannelResolveOnConnect = false;\n"
-                "                colgramChannelResolveRetryCount = 0;\n"
-                "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
-                "            }\n"
-                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
-                "                    && !finishing && !forceHistoryEmpty\n"
-                "                    && messages.isEmpty()\n"
-                "                    && currentEncryptedChat == null\n"
-                "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
-                "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
-                "                boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && colgramRetryHistoryOnConnect && !waitingForLoad.isEmpty();\n"
-                "                colgramEmptyLoadRetryCount = 0;\n"
-                "                colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+                "            // colgram-cg48-connect-retry-cooldown\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected && !finishing && !forceHistoryEmpty) {\n"
+                "                long colgramNowConnectMs = android.os.SystemClock.elapsedRealtime();\n"
+                "                boolean colgramConnectCooldownOk = colgramLastConnectRetryMs == 0L\n"
+                "                        || (colgramNowConnectMs - colgramLastConnectRetryMs) >= 5_000L;\n"
+                "                boolean colgramDidConnectRetry = false;\n"
+                "                if (colgramConnectCooldownOk\n"
+                "                        && colgramAwaitingChannelAccessHash\n"
+                "                        && colgramRetryChannelResolveOnConnect\n"
+                "                        && dialog_id < 0) {\n"
+                "                    colgramRetryChannelResolveOnConnect = false;\n"
+                "                    colgramChannelResolveRetryCount = 0;\n"
+                "                    colgramDidConnectRetry = true;\n"
+                "                    colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "                }\n"
+                "                if (colgramConnectCooldownOk\n"
+                "                        && messages.isEmpty()\n"
+                "                        && currentEncryptedChat == null\n"
+                "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                        && colgramRetryHistoryOnConnect) {\n"
+                "                    boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && !waitingForLoad.isEmpty();\n"
+                "                    colgramEmptyLoadRetryCount = 0;\n"
+                "                    colgramDidConnectRetry = true;\n"
+                "                    colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+                "                }\n"
+                "                if (colgramDidConnectRetry) {\n"
+                "                    colgramLastConnectRetryMs = colgramNowConnectMs;\n"
+                "                }\n"
                 "            }"
             )
             if old_conn_v2 in c:
                 c = c.replace(old_conn_v2, new_conn, 1)
             elif old_conn_v1 in c:
                 c = c.replace(old_conn_v1, new_conn, 1)
+            if "private long colgramLastConnectRetryMs;" not in c and "private long colgramShimmerStartElapsedMs;" in c:
+                c = c.replace(
+                    "    private long colgramShimmerStartElapsedMs;\n",
+                    "    private long colgramShimmerStartElapsedMs;\n    private long colgramLastConnectRetryMs;\n",
+                    1,
+                )
 
         if "// colgram-cg47-seal-shortpoll-guid" not in c:
             old_guid = (
@@ -22284,6 +22309,8 @@ def inject_cg47_seal_net_news_patches(repo_path):
                 "        if (TextUtils.isEmpty(fileName) || msg == null) return;\n"
                 "        final String key = account + \":\" + fileName;\n"
                 "        AndroidUtilities.runOnUIThread(() -> {\n"
+                "            // colgram-cg48-tb-addobserver-outside-lock\n"
+                "            NotificationCenter.NotificationCenterDelegate toAdd = null;\n"
                 "            synchronized (colgramTranscribeLock) {\n"
                 "                colgramPendingSttByFileName.put(key, msg);\n"
                 "                if (!colgramSttFileLoadedObservers.containsKey(account)) {\n"
@@ -22314,8 +22341,11 @@ def inject_cg47_seal_net_news_patches(repo_path):
                 "                        }\n"
                 "                    };\n"
                 "                    colgramSttFileLoadedObservers.put(account, obs);\n"
-                "                    NotificationCenter.getInstance(account).addObserver(obs, NotificationCenter.fileLoaded);\n"
+                "                    toAdd = obs;\n"
                 "                }\n"
+                "            }\n"
+                "            if (toAdd != null) {\n"
+                "                NotificationCenter.getInstance(account).addObserver(toAdd, NotificationCenter.fileLoaded);\n"
                 "            }\n"
                 "        });\n"
                 "    }"
@@ -22501,6 +22531,308 @@ def inject_cg47_seal_net_news_patches(repo_path):
         "TMessagesProj/src/main/java/org/telegram/messenger/TranslateController.java",
         _patch_tr_seal,
         "TranslateController.java honor isLocalTranslatorEnabled in isLanguageRestricted (CG47)",
+    )
+
+
+def inject_cg48_startup_freeze_patches(repo_path):
+    """CG48: eliminate startup stageQueue/fileLoaderQueue/UI-thread stalls while preserving Anti-Delete/Secret/Ghost/News/Channel-Load."""
+    def _rewrite_cg48(rel_path, transform, label):
+        full = os.path.join(repo_path, *rel_path.split("/"))
+        if not os.path.isfile(full):
+            return
+        with open(full, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            orig = f.read()
+        eol = "\r\n" if "\r\n" in orig else "\n"
+        norm = orig.replace("\r\n", "\n")
+        updated = transform(norm)
+        if updated != norm:
+            write_text_if_changed(full, updated.replace("\n", eol))
+            print(f" [+] {label}")
+
+    # 1. MessagesController.java: switch colgramSnapshotLiveMessageMedia to copyRevisionFileAsync and offload diff/chdiff lookups off stageQueue.
+    def _patch_mc_cg48(c):
+        if "// colgram-cg48-async-media-copy" not in c:
+            old_copy = (
+                "            String localPath = null;\n"
+                "            java.io.File found = colgramFindExistingMediaFile(msg, msg.media);\n"
+                "            if (found != null) {\n"
+                "                String copied = found.length() <= 32L * 1024L * 1024L\n"
+                "                        ? org.colgram.core.ColgramHookHandler.colgramCopyRevisionFile(found.getAbsolutePath(), fName)\n"
+                "                        : found.getAbsolutePath();\n"
+                "                localPath = copied != null ? copied : found.getAbsolutePath();\n"
+                "                if (fSize <= 0L) fSize = found.length();\n"
+                "            }\n"
+                "            String tlB64 = colgramSerializeMediaTl(msg.media);\n"
+                "            org.colgram.core.ColgramHookHandler.recordLiveMediaSnapshot(currentAccount, did, msg.id, mType, localPath, fName, fSize, mime, rid, tlB64);"
+            )
+            new_copy = (
+                "            // colgram-cg48-async-media-copy\n"
+                "            String localPath = null;\n"
+                "            boolean colgramCopyAsync = false;\n"
+                "            java.io.File found = colgramFindExistingMediaFile(msg, msg.media);\n"
+                "            if (found != null) {\n"
+                "                localPath = found.getAbsolutePath();\n"
+                "                long foundLen = found.length();\n"
+                "                if (fSize <= 0L && foundLen > 0L) fSize = foundLen;\n"
+                "                colgramCopyAsync = foundLen > 0L && foundLen <= 32L * 1024L * 1024L;\n"
+                "            }\n"
+                "            String tlB64 = colgramSerializeMediaTl(msg.media);\n"
+                "            if (colgramCopyAsync) {\n"
+                "                org.colgram.core.ColgramHookHandler.copyRevisionFileAsync(\n"
+                "                        currentAccount, did, msg.id, mType, localPath, fName, fSize, mime, rid, tlB64);\n"
+                "            } else {\n"
+                "                org.colgram.core.ColgramHookHandler.recordLiveMediaSnapshot(\n"
+                "                        currentAccount, did, msg.id, mType, localPath, fName, fSize, mime, rid, tlB64);\n"
+                "            }"
+            )
+            if old_copy in c:
+                c = c.replace(old_copy, new_copy, 1)
+        if "// colgram-cg48-async-media-snapshot" not in c:
+            old_tail = (
+                "                org.colgram.core.ColgramHookHandler.recordLiveMediaSnapshot(\n"
+                "                        currentAccount, did, msg.id, mType, localPath, fName, fSize, mime, rid, tlB64);\n"
+                "            }\n"
+                "        } catch (Throwable ignored) {}\n"
+                "    }"
+            )
+            new_tail = (
+                old_tail
+                + "\n\n"
+                "    public void colgramSnapshotLiveMessageMediaAsync(final long did, final TLRPC.Message msg) {\n"
+                "        // colgram-cg48-async-media-snapshot\n"
+                "        if (did == 0L || msg == null || msg.id <= 0 || msg.media == null || !org.colgram.core.ColgramConfig.isEditHistoryEnabled()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        final TLRPC.MessageMedia colgramMedia = msg.media;\n"
+                "        if ((colgramMedia.photo == null || colgramMedia.photo.id == 0L)\n"
+                "                && (colgramMedia.document == null || colgramMedia.document.id == 0L)) {\n"
+                "            return;\n"
+                "        }\n"
+                "        Utilities.globalQueue.postRunnable(() -> colgramSnapshotLiveMessageMedia(did, msg));\n"
+                "    }"
+            )
+            if old_tail in c:
+                c = c.replace(old_tail, new_tail, 1)
+        if "// colgram-cg47-seal-chdiff-snapshot" in c:
+            c = c.replace(
+                "                                                colgramSnapshotLiveMessageMedia(colgramChDiffDid, message);",
+                "                                                colgramSnapshotLiveMessageMediaAsync(colgramChDiffDid, message);",
+                1,
+            )
+        if "// colgram-cg47-seal-diff-snapshot" in c:
+            c = c.replace(
+                "                                                colgramSnapshotLiveMessageMedia(message.dialog_id, message);",
+                "                                                colgramSnapshotLiveMessageMediaAsync(message.dialog_id, message);",
+                1,
+            )
+        return c
+
+    _rewrite_cg48(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
+        _patch_mc_cg48,
+        "MessagesController.java offload live media revision copy and diff/chdiff snapshot lookup off stageQueue (CG48)",
+    )
+
+    # 2. FileLoader.java: move isFile()/length() off fileLoaderQueue and deduplicate pinAntiDeleteMedia.
+    def _patch_fl_cg48(c):
+        if "// colgram-cg48-dedupe-antidelete-pin" not in c:
+            new_fl_pin = (
+                "                    // colgram-cg47-nonblocking-antidelete-pin\n"
+                "                    // colgram-cg48-dedupe-antidelete-pin\n"
+                "                    if (colgramPmOrSmall || colgramTtl || org.colgram.core.ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled()) {\n"
+                "                        final File colgramPinFile = finalFile;\n"
+                "                        final int colgramPinMid = colgramMo.getId();\n"
+                "                        Utilities.globalQueue.postRunnable(() -> {\n"
+                "                            try {\n"
+                "                                if (!colgramPinFile.isFile()) return;\n"
+                "                                long colgramPinLen = colgramPinFile.length();\n"
+                "                                int colgramPinMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();\n"
+                "                                if (colgramPinLen > 0L\n"
+                "                                        && (colgramPinMaxMb <= 0 || colgramPinLen <= colgramPinMaxMb * 1024L * 1024L)\n"
+                "                                        && !org.colgram.core.ColgramInfiniteStorage.isAntiDeletePinned(colgramPinFile)) {\n"
+                "                                    org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(\n"
+                "                                            ApplicationLoader.applicationContext, currentAccount, colgramDid, colgramPinMid, colgramPinFile);\n"
+                "                                }\n"
+                "                            } catch (Throwable ignored) {}\n"
+                "                        });\n"
+                "                    }"
+            )
+            old_fl_pin_v1 = (
+                "                    // colgram-cg47-nonblocking-antidelete-pin\n"
+                "                    long colgramPinLen = finalFile.length();\n"
+                "                    int colgramPinMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();\n"
+                "                    if ((colgramPmOrSmall || colgramTtl || org.colgram.core.ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled())\n"
+                "                            && colgramPinLen > 0L\n"
+                "                            && (colgramPinMaxMb <= 0 || colgramPinLen <= colgramPinMaxMb * 1024L * 1024L)) {\n"
+                "                        final File colgramPinFile = finalFile;\n"
+                "                        final int colgramPinMid = colgramMo.getId();\n"
+                "                        Utilities.globalQueue.postRunnable(() -> org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(\n"
+                "                                ApplicationLoader.applicationContext, colgramDid, colgramPinMid, colgramPinFile));\n"
+                "                    }"
+            )
+            old_fl_pin_v2 = (
+                "                    // colgram-cg47-nonblocking-antidelete-pin\n"
+                "                    long colgramPinLen = finalFile.length();\n"
+                "                    if ((colgramPmOrSmall || colgramTtl)\n"
+                "                            && colgramPinLen > 0L\n"
+                "                            && colgramPinLen <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {\n"
+                "                        final File colgramPinFile = finalFile;\n"
+                "                        final int colgramPinMid = colgramMo.getId();\n"
+                "                        Utilities.globalQueue.postRunnable(() -> org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(\n"
+                "                                ApplicationLoader.applicationContext, colgramDid, colgramPinMid, colgramPinFile));\n"
+                "                    }"
+            )
+            if old_fl_pin_v1 in c:
+                c = c.replace(old_fl_pin_v1, new_fl_pin, 1)
+            elif old_fl_pin_v2 in c:
+                c = c.replace(old_fl_pin_v2, new_fl_pin, 1)
+            old_fl_outer = (
+                "                if (finalFile != null && finalFile.isFile()\n"
+                "                        && parentObject instanceof MessageObject\n"
+                "                        && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {"
+            )
+            new_fl_outer = (
+                "                if (finalFile != null\n"
+                "                        && parentObject instanceof MessageObject\n"
+                "                        && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {"
+            )
+            if old_fl_outer in c and "// colgram-cg48-dedupe-antidelete-pin" in c:
+                c = c.replace(old_fl_outer, new_fl_outer, 1)
+        elif "if (finalFile != null && finalFile.isFile()\n                        && parentObject instanceof MessageObject" in c:
+            c = c.replace(
+                "                if (finalFile != null && finalFile.isFile()\n"
+                "                        && parentObject instanceof MessageObject\n"
+                "                        && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {",
+                "                if (finalFile != null\n"
+                "                        && parentObject instanceof MessageObject\n"
+                "                        && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {",
+                1,
+            )
+        return c
+
+    _rewrite_cg48(
+        "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java",
+        _patch_fl_cg48,
+        "FileLoader.java move isFile/length off fileLoaderQueue and deduplicate pinAntiDeleteMedia (CG48)",
+    )
+
+    # 3. ChatActivity.java: gate didUpdateConnectionState retries behind explicit flags + 5s cooldown.
+    def _patch_chat_cg48(c):
+        if "private long colgramLastConnectRetryMs;" not in c and "private long colgramShimmerStartElapsedMs;" in c:
+            c = c.replace(
+                "    private long colgramShimmerStartElapsedMs;\n",
+                "    private long colgramShimmerStartElapsedMs;\n    private long colgramLastConnectRetryMs;\n",
+                1,
+            )
+        if "// colgram-cg48-connect-retry-cooldown" not in c:
+            old_cg47_conn = (
+                "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+                "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+                "            // colgram-cg36-retry-on-connect\n"
+                "            // colgram-cg47-seal-retry-on-connect\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+                "                    && !finishing && !forceHistoryEmpty\n"
+                "                    && colgramAwaitingChannelAccessHash\n"
+                "                    && (colgramRetryChannelResolveOnConnect || !colgramChannelResolveInFlight)\n"
+                "                    && dialog_id < 0) {\n"
+                "                colgramRetryChannelResolveOnConnect = false;\n"
+                "                colgramChannelResolveRetryCount = 0;\n"
+                "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "            }\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+                "                    && !finishing && !forceHistoryEmpty\n"
+                "                    && messages.isEmpty()\n"
+                "                    && currentEncryptedChat == null\n"
+                "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
+                "                boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && colgramRetryHistoryOnConnect && !waitingForLoad.isEmpty();\n"
+                "                colgramEmptyLoadRetryCount = 0;\n"
+                "                colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+                "            }"
+            )
+            new_cg48_conn = (
+                "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+                "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+                "            // colgram-cg36-retry-on-connect\n"
+                "            // colgram-cg47-seal-retry-on-connect\n"
+                "            // colgram-cg48-connect-retry-cooldown\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected && !finishing && !forceHistoryEmpty) {\n"
+                "                long colgramNowConnectMs = android.os.SystemClock.elapsedRealtime();\n"
+                "                boolean colgramConnectCooldownOk = colgramLastConnectRetryMs == 0L\n"
+                "                        || (colgramNowConnectMs - colgramLastConnectRetryMs) >= 5_000L;\n"
+                "                boolean colgramDidConnectRetry = false;\n"
+                "                if (colgramConnectCooldownOk\n"
+                "                        && colgramAwaitingChannelAccessHash\n"
+                "                        && colgramRetryChannelResolveOnConnect\n"
+                "                        && dialog_id < 0) {\n"
+                "                    colgramRetryChannelResolveOnConnect = false;\n"
+                "                    colgramChannelResolveRetryCount = 0;\n"
+                "                    colgramDidConnectRetry = true;\n"
+                "                    colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "                }\n"
+                "                if (colgramConnectCooldownOk\n"
+                "                        && messages.isEmpty()\n"
+                "                        && currentEncryptedChat == null\n"
+                "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                        && colgramRetryHistoryOnConnect) {\n"
+                "                    boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && !waitingForLoad.isEmpty();\n"
+                "                    colgramEmptyLoadRetryCount = 0;\n"
+                "                    colgramDidConnectRetry = true;\n"
+                "                    colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+                "                }\n"
+                "                if (colgramDidConnectRetry) {\n"
+                "                    colgramLastConnectRetryMs = colgramNowConnectMs;\n"
+                "                }\n"
+                "            }"
+            )
+            if old_cg47_conn in c:
+                c = c.replace(old_cg47_conn, new_cg48_conn, 1)
+        return c
+
+    _rewrite_cg48(
+        "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+        _patch_chat_cg48,
+        "ChatActivity.java gate didUpdateConnectionState retries with explicit flags and 5s cooldown (CG48)",
+    )
+
+    # 4. TranscribeButton.java: move NotificationCenter.addObserver outside colgramTranscribeLock.
+    def _patch_tb_cg48(c):
+        if "// colgram-cg48-tb-addobserver-outside-lock" not in c:
+            old_tb_lock = (
+                "        AndroidUtilities.runOnUIThread(() -> {\n"
+                "            synchronized (colgramTranscribeLock) {"
+            )
+            new_tb_lock = (
+                "        AndroidUtilities.runOnUIThread(() -> {\n"
+                "            // colgram-cg48-tb-addobserver-outside-lock\n"
+                "            NotificationCenter.NotificationCenterDelegate toAdd = null;\n"
+                "            synchronized (colgramTranscribeLock) {"
+            )
+            old_tb_add = (
+                "                    colgramSttFileLoadedObservers.put(account, obs);\n"
+                "                    NotificationCenter.getInstance(account).addObserver(obs, NotificationCenter.fileLoaded);\n"
+                "                }\n"
+                "            }\n"
+                "        });"
+            )
+            new_tb_add = (
+                "                    colgramSttFileLoadedObservers.put(account, obs);\n"
+                "                    toAdd = obs;\n"
+                "                }\n"
+                "            }\n"
+                "            if (toAdd != null) {\n"
+                "                NotificationCenter.getInstance(account).addObserver(toAdd, NotificationCenter.fileLoaded);\n"
+                "            }\n"
+                "        });"
+            )
+            if old_tb_lock in c and old_tb_add in c:
+                c = c.replace(old_tb_lock, new_tb_lock, 1).replace(old_tb_add, new_tb_add, 1)
+        return c
+
+    _rewrite_cg48(
+        "TMessagesProj/src/main/java/org/telegram/ui/Components/TranscribeButton.java",
+        _patch_tb_cg48,
+        "TranscribeButton.java move NotificationCenter.addObserver outside colgramTranscribeLock (CG48)",
     )
 
 
@@ -22799,6 +23131,7 @@ def main():
     inject_cg47_ui_storage_traffic_patches(target_repo)
     inject_cg47_ghost_hardening_patches(target_repo)
     inject_cg47_seal_net_news_patches(target_repo)
+    inject_cg48_startup_freeze_patches(target_repo)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

@@ -30,6 +30,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public static final int MAX_COLLAPSED_SPAM_ROWS = 2000;
     public static final int MAX_SHADOW_MESSAGES_ROWS = 15000;
+    public static final int SQLITE_BUSY_TIMEOUT_MS = 500;
+    public static final int MAX_DB_RETRY_ATTEMPTS = 3;
+    public static final long[] DB_RETRY_BACKOFF_ACTIVE_MS = new long[]{15L, 40L, 100L};
     public static final long[] DB_RETRY_BACKOFF_MS = new long[]{15L, 40L, 100L, 250L};
 
     // Shared account isolation column across all 7 vault tables (CG28)
@@ -138,6 +141,31 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         }
     }
 
+    /**
+     * Coalesced pending peer profile update for batched SQLite persistence.
+     * Nullable string fields and {@code photoId < 0L} inherit the previously persisted value.
+     */
+    public static final class ProfileSnapshot {
+        public final int account;
+        public final long peerId;
+        public final String name;
+        public final String username;
+        public final String about;
+        public final long photoId;
+        public final long capturedAtMs;
+
+        public ProfileSnapshot(int account, long peerId, String name, String username,
+                               String about, long photoId, long capturedAtMs) {
+            this.account = normAccount(account);
+            this.peerId = peerId;
+            this.name = name;
+            this.username = username;
+            this.about = about;
+            this.photoId = photoId;
+            this.capturedAtMs = capturedAtMs;
+        }
+    }
+
     public static final class ShadowMessageRecord {
         public final int account;
         public final long dialogId;
@@ -194,14 +222,16 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     return size() > MAX_SHADOW_PREVIEW_CACHE_RAM;
                 }
             });
-    private static final int MAX_PROFILE_SNAPSHOT_CACHE_RAM = 2048;
+    private final Set<String> shadowPreviewInFlight = ConcurrentHashMap.newKeySet();
+    public static final int MAX_PROFILE_SNAPSHOT_CACHE_RAM = 10_000;
     private final java.util.Map<String, ProfileHistoryEntry> latestProfileCache =
-            Collections.synchronizedMap(new java.util.LinkedHashMap<String, ProfileHistoryEntry>(128, 0.75f, true) {
+            Collections.synchronizedMap(new java.util.LinkedHashMap<String, ProfileHistoryEntry>(256, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(java.util.Map.Entry<String, ProfileHistoryEntry> eldest) {
                     return size() > MAX_PROFILE_SNAPSHOT_CACHE_RAM;
                 }
             });
+    private volatile boolean profileCacheWarmed = false;
     private static final int MAX_COLLAPSED_SPAM_DIALOGS_RAM = 256;
     private static final int MAX_COLLAPSED_SPAM_PER_DIALOG_RAM = 128;
     private static final int MAX_PENDING_PURGES_LOAD = 4096;
@@ -256,7 +286,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         execPragmaQuiet(db, "PRAGMA temp_store=MEMORY");
         execPragmaQuiet(db, "PRAGMA cache_size=-4096");
         execPragmaQuiet(db, "PRAGMA mmap_size=16777216");
-        execPragmaQuiet(db, "PRAGMA busy_timeout=5000");
+        execPragmaQuiet(db, "PRAGMA busy_timeout=500");
     }
 
     /**
@@ -445,6 +475,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     private void ensureDeletedCachesLoadedSync() {
         if (deletedCachesLoaded) return;
+        boolean shouldWarmProfiles = false;
         synchronized (cacheLoadLock) {
             if (deletedCachesLoaded) return;
             boolean loadedOk = false;
@@ -559,6 +590,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 pendingPurgesDuringLoad.clear();
                 deletedCachesLoaded = true;
                 loadedOk = true;
+                shouldWarmProfiles = true;
             } catch (Exception e) {
                 deletedCacheLoadStarted = false;
                 try {
@@ -569,6 +601,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             if (loadedOk) {
                 notifyDeletedCacheReady();
             }
+        }
+        if (shouldWarmProfiles && !isMainThreadSafe()) {
+            preloadLatestProfilesOffThread();
         }
     }
 
@@ -1112,7 +1147,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     private <T> T runWithDbRetry(String errorTag, DbAction<T> action, T fallback) {
         Throwable lastErr = null;
-        int maxAttempts = DB_RETRY_BACKOFF_MS.length;
+        long[] schedule = DB_RETRY_BACKOFF_ACTIVE_MS;
+        int maxAttempts = Math.min(MAX_DB_RETRY_ATTEMPTS, schedule.length);
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             try {
                 return action.run();
@@ -1120,7 +1156,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 lastErr = t;
                 boolean canRetry = (attempt + 1 < maxAttempts)
                         && (isRetryableSqliteFailure(t) || attempt == 0)
-                        && retrySleepWithBackoff(DB_RETRY_BACKOFF_MS[attempt]);
+                        && retrySleepWithBackoff(schedule[attempt]);
                 if (!canRetry) {
                     break;
                 }
@@ -1132,9 +1168,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         return fallback;
     }
 
-    /** Pure-JVM testable exponential-backoff retry executor (4 tries: 15/40/100/250ms, never sleeps on main thread). */
+    /** Pure-JVM testable exponential-backoff retry executor (default 3 attempts: 15/40/100ms, never sleeps on main thread). */
     static <T> T executeWithBackoffForTest(long[] backoffsMs, java.util.concurrent.Callable<T> action) throws Exception {
-        long[] schedule = (backoffsMs != null && backoffsMs.length > 0) ? backoffsMs : DB_RETRY_BACKOFF_MS;
+        long[] schedule = (backoffsMs != null && backoffsMs.length > 0) ? backoffsMs : DB_RETRY_BACKOFF_ACTIVE_MS;
         Exception lastErr = null;
         for (int attempt = 0; attempt < schedule.length; attempt++) {
             try {
@@ -1151,6 +1187,16 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         }
         if (lastErr != null) throw lastErr;
         return null;
+    }
+
+    /** Worst-case off-UI retry ceiling in milliseconds (busy_timeout * attempts + backoff sleeps). */
+    static long worstCaseDbRetryCeilingMsForTest() {
+        int attempts = Math.min(MAX_DB_RETRY_ATTEMPTS, DB_RETRY_BACKOFF_ACTIVE_MS.length);
+        long total = (long) attempts * SQLITE_BUSY_TIMEOUT_MS;
+        for (int i = 0; i < attempts - 1; i++) {
+            total += DB_RETRY_BACKOFF_ACTIVE_MS[i];
+        }
+        return total;
     }
 
     /**
@@ -2401,11 +2447,163 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             return null;
         }
         if (isMainThreadSafe()) {
-            // Never block UI thread on SQLite; warm cache asynchronously for subsequent binds.
-            ColgramHookHandler.runOnHookIo(() -> lookupShadowPreviewFromSqlite(acc, dialogId, messageId, key));
+            // Never block UI thread on SQLite; deduplicate in-flight async lookups so
+            // ChatMessageCell bind/draw bursts never flood hookIoExecutor with duplicate queries.
+            runDeduplicatedInFlight(shadowPreviewInFlight, key, ColgramHookHandler::runOnHookIo,
+                    () -> lookupShadowPreviewFromSqlite(acc, dialogId, messageId, key));
             return null;
         }
         return lookupShadowPreviewFromSqlite(acc, dialogId, messageId, key);
+    }
+
+    static boolean runDeduplicatedInFlight(Set<String> inFlight, String key,
+                                           java.util.function.Function<Runnable, Boolean> dispatcher,
+                                           Runnable task) {
+        if (inFlight == null || key == null || key.isEmpty() || dispatcher == null || task == null) {
+            return false;
+        }
+        if (!inFlight.add(key)) {
+            return false;
+        }
+        boolean submitted = false;
+        try {
+            submitted = Boolean.TRUE.equals(dispatcher.apply(() -> {
+                try {
+                    task.run();
+                } finally {
+                    inFlight.remove(key);
+                }
+            }));
+        } catch (Throwable ignored) {
+            submitted = false;
+        }
+        if (!submitted) {
+            inFlight.remove(key);
+        }
+        return submitted;
+    }
+
+    /** Bulk IN (...) lookup of shadow preview paths for a dialog's message batch (1 query per 450 IDs). */
+    public java.util.Map<Integer, String> getShadowPreviewPathsBatch(int account, long dialogId, List<Integer> messageIds) {
+        java.util.Map<Integer, String> result = new java.util.HashMap<>();
+        if (dialogId == 0L || messageIds == null || messageIds.isEmpty()) return result;
+        int acc = normAccount(account);
+        List<Integer> missingIds = new ArrayList<>();
+        java.util.HashSet<Integer> seen = new java.util.HashSet<>(messageIds.size());
+        for (int i = 0, n = messageIds.size(); i < n; i++) {
+            Integer midObj = messageIds.get(i);
+            if (midObj == null || !isValidMessageIdForDialog(dialogId, midObj.intValue())) continue;
+            if (!seen.add(midObj)) continue;
+            int mid = midObj.intValue();
+            String key = accountMsgKey(acc, dialogId, mid);
+            String cached = shadowPreviewCache != null ? shadowPreviewCache.get(key) : null;
+            if (cached != null) {
+                if (!cached.isEmpty()) result.put(mid, cached);
+                continue;
+            }
+            if (shadowPreviewKnownMissing != null && Boolean.TRUE.equals(shadowPreviewKnownMissing.get(key))) {
+                continue;
+            }
+            missingIds.add(mid);
+        }
+        if (missingIds.isEmpty()) return result;
+        final int chunkSize = 450;
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            for (int start = 0, total = missingIds.size(); start < total; start += chunkSize) {
+                int end = Math.min(total, start + chunkSize);
+                int count = end - start;
+                StringBuilder placeholders = new StringBuilder(count * 2);
+                String[] args = new String[count + 2];
+                args[0] = String.valueOf(acc);
+                args[1] = String.valueOf(dialogId);
+                for (int j = 0; j < count; j++) {
+                    if (j > 0) placeholders.append(',');
+                    placeholders.append('?');
+                    args[j + 2] = String.valueOf(missingIds.get(start + j));
+                }
+                java.util.HashSet<Integer> foundInChunk = new java.util.HashSet<>();
+                String sql = "SELECT " + COL_SHADOW_MSG_ID + ", " + COL_SHADOW_PREVIEW_PATH
+                        + " FROM " + TABLE_SHADOW_MESSAGES
+                        + " WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND "
+                        + COL_SHADOW_MSG_ID + " IN (" + placeholders + ") AND "
+                        + COL_SHADOW_PREVIEW_PATH + " IS NOT NULL AND " + COL_SHADOW_PREVIEW_PATH + " != ''";
+                try (Cursor c = db.rawQuery(sql, args)) {
+                    while (c != null && c.moveToNext()) {
+                        int mid = c.getInt(0);
+                        String path = c.isNull(1) ? null : c.getString(1);
+                        if (path != null && !path.isEmpty() && new java.io.File(path).isFile()) {
+                            String key = accountMsgKey(acc, dialogId, mid);
+                            if (shadowPreviewCache != null) shadowPreviewCache.put(key, path);
+                            if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.remove(key);
+                            result.put(mid, path);
+                            foundInChunk.add(mid);
+                        }
+                    }
+                }
+                if (shadowPreviewKnownMissing != null) {
+                    for (int j = start; j < end; j++) {
+                        int mid = missingIds.get(j);
+                        if (!foundInChunk.contains(mid)) {
+                            shadowPreviewKnownMissing.put(accountMsgKey(acc, dialogId, mid), Boolean.TRUE);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_get_shadow_batch", t);
+        }
+        return result;
+    }
+
+    /** Bulk IN (...) lookup of stored media revision local paths for a dialog's message batch (1 query per 450 IDs). */
+    public java.util.Map<Integer, List<String>> getMediaRevisionPathsBatch(int account, long dialogId, List<Integer> messageIds) {
+        java.util.Map<Integer, List<String>> result = new java.util.HashMap<>();
+        if (dialogId == 0L || messageIds == null || messageIds.isEmpty()) return result;
+        int acc = normAccount(account);
+        List<Integer> uniqueIds = new ArrayList<>(messageIds.size());
+        java.util.HashSet<Integer> seen = new java.util.HashSet<>(messageIds.size());
+        for (int i = 0, n = messageIds.size(); i < n; i++) {
+            Integer midObj = messageIds.get(i);
+            if (midObj != null && isValidMessageIdForDialog(dialogId, midObj.intValue()) && seen.add(midObj)) {
+                uniqueIds.add(midObj);
+            }
+        }
+        if (uniqueIds.isEmpty()) return result;
+        final int chunkSize = 450;
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            for (int start = 0, total = uniqueIds.size(); start < total; start += chunkSize) {
+                int end = Math.min(total, start + chunkSize);
+                int count = end - start;
+                StringBuilder placeholders = new StringBuilder(count * 2);
+                String[] args = new String[count + 2];
+                args[0] = String.valueOf(acc);
+                args[1] = String.valueOf(dialogId);
+                for (int j = 0; j < count; j++) {
+                    if (j > 0) placeholders.append(',');
+                    placeholders.append('?');
+                    args[j + 2] = String.valueOf(uniqueIds.get(start + j));
+                }
+                String sql = "SELECT " + COL_MEDIA_MSG_ID + ", " + COL_MEDIA_PATH
+                        + " FROM " + TABLE_MEDIA
+                        + " WHERE " + COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND "
+                        + COL_MEDIA_MSG_ID + " IN (" + placeholders + ") AND "
+                        + COL_MEDIA_PATH + " IS NOT NULL AND " + COL_MEDIA_PATH + " != ''";
+                try (Cursor c = db.rawQuery(sql, args)) {
+                    while (c != null && c.moveToNext()) {
+                        int mid = c.getInt(0);
+                        String path = c.isNull(1) ? null : c.getString(1);
+                        if (path != null && !path.isEmpty()) {
+                            result.computeIfAbsent(mid, k -> new ArrayList<>(2)).add(path);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_get_media_paths_batch", t);
+        }
+        return result;
     }
 
     private String lookupShadowPreviewFromSqlite(int acc, long dialogId, int messageId, String key) {
@@ -2460,6 +2658,170 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     // --- Peer Profile History (name / username / bio / avatar diffs) ---
+
+    /** Lazily warms latestProfileCache and ColgramHookHandler.LIVE_PROFILE_SNAPSHOTS off main thread. */
+    public void preloadLatestProfilesOffThread() {
+        if (profileCacheWarmed || isMainThreadSafe()) return;
+        java.util.Map<String, ProfileHistoryEntry> warmed = new java.util.HashMap<>();
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            String sql = "SELECT p." + COL_ACCOUNT + ", p." + COL_PROF_PEER_ID + ", p." + COL_PROF_NAME
+                    + ", p." + COL_PROF_USERNAME + ", p." + COL_PROF_ABOUT + ", p." + COL_PROF_PHOTO_ID
+                    + ", p." + COL_PROF_CAPTURED_AT
+                    + " FROM " + TABLE_PROFILE_HISTORY + " p"
+                    + " INNER JOIN ("
+                    + "   SELECT " + COL_ACCOUNT + ", " + COL_PROF_PEER_ID + ", MAX(" + COL_PROF_ID + ") AS max_id"
+                    + "   FROM " + TABLE_PROFILE_HISTORY
+                    + "   GROUP BY " + COL_ACCOUNT + ", " + COL_PROF_PEER_ID
+                    + " ) latest ON p." + COL_PROF_ID + " = latest.max_id"
+                    + " ORDER BY p." + COL_PROF_ID + " DESC LIMIT " + MAX_PROFILE_SNAPSHOT_CACHE_RAM;
+            try (Cursor c = db.rawQuery(sql, null)) {
+                while (c != null && c.moveToNext()) {
+                    int acc = normAccount(c.getInt(0));
+                    long peerId = c.getLong(1);
+                    if (peerId == 0L) continue;
+                    String name = c.isNull(2) ? "" : c.getString(2);
+                    String user = c.isNull(3) ? "" : c.getString(3);
+                    String about = c.isNull(4) ? "" : c.getString(4);
+                    long photoId = c.getLong(5);
+                    long ts = normalizeEpochMillis(c.getLong(6));
+                    String key = accountDialogKey(acc, peerId);
+                    ProfileHistoryEntry entry = new ProfileHistoryEntry(acc, peerId, name, user, about, photoId, ts);
+                    warmed.put(key, entry);
+                    if (latestProfileCache != null) {
+                        latestProfileCache.put(key, entry);
+                    }
+                }
+            }
+            profileCacheWarmed = true;
+        } catch (Throwable ignored) {}
+        if (!warmed.isEmpty()) {
+            ColgramHookHandler.seedLiveProfileSnapshotsIfAbsent(warmed);
+        }
+    }
+
+    /**
+     * Persists a coalesced batch of peer profile snapshots inside a SINGLE SQLite transaction,
+     * skipping unchanged entries via {@code latestProfileCache} and SQLite fallback so startup
+     * sync bursts never trigger per-peer autocommit writes.
+     */
+    public int recordPeerProfileSnapshotsBatch(List<ProfileSnapshot> batch) {
+        if (batch == null || batch.isEmpty()) return 0;
+        List<ProfileSnapshot> candidates = null;
+        for (int i = 0, n = batch.size(); i < n; i++) {
+            ProfileSnapshot snap = batch.get(i);
+            if (snap == null || snap.peerId == 0L) continue;
+            int acc = normAccount(snap.account);
+            String key = accountDialogKey(acc, snap.peerId);
+            ProfileHistoryEntry cached = latestProfileCache != null ? latestProfileCache.get(key) : null;
+            if (cached != null) {
+                String effName = snap.name != null ? snap.name : cached.name;
+                String effUser = snap.username != null ? snap.username : cached.username;
+                String effAbout = snap.about != null ? snap.about : cached.about;
+                long effPhoto = snap.photoId >= 0L ? snap.photoId : cached.photoId;
+                if (effName.equals(cached.name)
+                        && effUser.equals(cached.username)
+                        && effAbout.equals(cached.about)
+                        && effPhoto == cached.photoId) {
+                    continue;
+                }
+            }
+            if (candidates == null) {
+                candidates = new ArrayList<>(batch.size() - i);
+            }
+            candidates.add(snap);
+        }
+        if (candidates == null || candidates.isEmpty()) return 0;
+        final List<ProfileSnapshot> toWrite = candidates;
+        return runWithDbRetry("db_record_profile_hist_batch", () -> {
+            SQLiteDatabase db = null;
+            SQLiteStatement insStmt = null;
+            boolean inTx = false;
+            int inserted = 0;
+            java.util.Map<String, ProfileHistoryEntry> committedCacheUpdates = new java.util.HashMap<>(toWrite.size());
+            try {
+                db = getWritableDatabase();
+                insStmt = db.compileStatement("INSERT INTO " + TABLE_PROFILE_HISTORY + " ("
+                        + COL_ACCOUNT + ", " + COL_PROF_PEER_ID + ", " + COL_PROF_NAME + ", "
+                        + COL_PROF_USERNAME + ", " + COL_PROF_ABOUT + ", " + COL_PROF_PHOTO_ID + ", "
+                        + COL_PROF_CAPTURED_AT + ") VALUES (?, ?, ?, ?, ?, ?, ?)");
+                db.beginTransaction();
+                inTx = true;
+                for (int i = 0, n = toWrite.size(); i < n; i++) {
+                    ProfileSnapshot snap = toWrite.get(i);
+                    int acc = normAccount(snap.account);
+                    String key = accountDialogKey(acc, snap.peerId);
+                    ProfileHistoryEntry prevEntry = committedCacheUpdates.get(key);
+                    if (prevEntry == null && latestProfileCache != null) {
+                        prevEntry = latestProfileCache.get(key);
+                    }
+                    String prevName = "";
+                    String prevUser = "";
+                    String prevAbout = "";
+                    long prevPhoto = 0L;
+                    boolean hasPrev = prevEntry != null;
+                    if (hasPrev) {
+                        prevName = prevEntry.name;
+                        prevUser = prevEntry.username;
+                        prevAbout = prevEntry.about;
+                        prevPhoto = prevEntry.photoId;
+                    } else {
+                        try (Cursor c = db.query(TABLE_PROFILE_HISTORY,
+                                new String[]{COL_PROF_NAME, COL_PROF_USERNAME, COL_PROF_ABOUT, COL_PROF_PHOTO_ID},
+                                COL_ACCOUNT + "=? AND " + COL_PROF_PEER_ID + "=?",
+                                new String[]{String.valueOf(acc), String.valueOf(snap.peerId)},
+                                null, null, COL_PROF_ID + " DESC", "1")) {
+                            if (c != null && c.moveToFirst()) {
+                                hasPrev = true;
+                                prevName = c.isNull(0) ? "" : c.getString(0);
+                                prevUser = c.isNull(1) ? "" : c.getString(1);
+                                prevAbout = c.isNull(2) ? "" : c.getString(2);
+                                prevPhoto = c.getLong(3);
+                            }
+                        }
+                    }
+                    String effName = snap.name != null ? snap.name : (hasPrev ? prevName : "");
+                    String effUser = snap.username != null ? snap.username : (hasPrev ? prevUser : "");
+                    String effAbout = snap.about != null ? snap.about : (hasPrev ? prevAbout : "");
+                    long effPhoto = snap.photoId >= 0L ? snap.photoId : (hasPrev ? prevPhoto : 0L);
+                    long tsMs = normalizeEpochMillis(snap.capturedAtMs);
+                    if (hasPrev
+                            && effName.equals(prevName)
+                            && effUser.equals(prevUser)
+                            && effAbout.equals(prevAbout)
+                            && effPhoto == prevPhoto) {
+                        committedCacheUpdates.put(key, new ProfileHistoryEntry(
+                                acc, snap.peerId, prevName, prevUser, prevAbout, prevPhoto, tsMs));
+                        continue;
+                    }
+                    insStmt.clearBindings();
+                    insStmt.bindLong(1, acc);
+                    insStmt.bindLong(2, snap.peerId);
+                    insStmt.bindString(3, effName);
+                    insStmt.bindString(4, effUser);
+                    insStmt.bindString(5, effAbout);
+                    insStmt.bindLong(6, effPhoto);
+                    insStmt.bindLong(7, tsMs);
+                    insStmt.executeInsert();
+                    inserted++;
+                    committedCacheUpdates.put(key, new ProfileHistoryEntry(
+                            acc, snap.peerId, effName, effUser, effAbout, effPhoto, tsMs));
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                if (insStmt != null) {
+                    try { insStmt.close(); } catch (Throwable ignored) {}
+                }
+                if (db != null && inTx) {
+                    try { db.endTransaction(); } catch (Throwable ignored) {}
+                }
+            }
+            if (latestProfileCache != null && !committedCacheUpdates.isEmpty()) {
+                latestProfileCache.putAll(committedCacheUpdates);
+            }
+            return inserted;
+        }, 0);
+    }
 
     public boolean recordPeerProfileSnapshot(int account, long peerId, String name,
                                              String username, String about, long photoId) {

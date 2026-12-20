@@ -5540,91 +5540,241 @@ public class ColgramBotSync {
         return result;
     }
 
+    private static final int ENT_UNKNOWN = 0;
+    private static final int ENT_SIMPLE = 1;
+    private static final int ENT_CUSTOM_EMOJI = 2;
+    private static final int ENT_PRE = 3;
+    private static final int ENT_TEXT_URL = 4;
+    private static final int ENT_BLOCKQUOTE = 5;
+    private static final int ENT_MENTION_NAME = 6;
+
+    private static final class EntityMeta {
+        static final EntityMeta UNKNOWN = new EntityMeta(ENT_UNKNOWN, null, null, null, null);
+        final int kind;
+        final String botApiType;
+        final Field offsetField;
+        final Field lengthField;
+        final Field extraField;
+        volatile Class<?> nestedUserIdClass;
+        volatile Field nestedUserIdField;
+
+        EntityMeta(int kind, String botApiType, Field offsetField, Field lengthField, Field extraField) {
+            this.kind = kind;
+            this.botApiType = botApiType;
+            this.offsetField = offsetField;
+            this.lengthField = lengthField;
+            this.extraField = extraField;
+        }
+    }
+
+    private static final ConcurrentHashMap<Class<?>, EntityMeta> ENTITY_META_CACHE = new ConcurrentHashMap<>(32);
+
+    private static Field resolveAccessibleField(Class<?> cls, String name) {
+        try {
+            Field f = cls.getField(name);
+            try {
+                f.setAccessible(true);
+            } catch (Throwable ignored) {}
+            return f;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static EntityMeta resolveEntityMeta(Class<?> cls) {
+        if (cls == null) return EntityMeta.UNKNOWN;
+        EntityMeta cached = ENTITY_META_CACHE.get(cls);
+        if (cached != null) return cached;
+        EntityMeta resolved = buildEntityMeta(cls);
+        EntityMeta existing = ENTITY_META_CACHE.putIfAbsent(cls, resolved);
+        return existing != null ? existing : resolved;
+    }
+
+    private static EntityMeta buildEntityMeta(Class<?> cls) {
+        Field offsetField = resolveAccessibleField(cls, "offset");
+        Field lengthField = resolveAccessibleField(cls, "length");
+        if (offsetField == null || lengthField == null) {
+            return EntityMeta.UNKNOWN;
+        }
+        String simple = cls.getSimpleName();
+        if (simple.contains("CustomEmoji")) {
+            Field docField = resolveAccessibleField(cls, "document_id");
+            return docField != null
+                    ? new EntityMeta(ENT_CUSTOM_EMOJI, "custom_emoji", offsetField, lengthField, docField)
+                    : EntityMeta.UNKNOWN;
+        } else if (simple.contains("Bold")) {
+            return new EntityMeta(ENT_SIMPLE, "bold", offsetField, lengthField, null);
+        } else if (simple.contains("Italic")) {
+            return new EntityMeta(ENT_SIMPLE, "italic", offsetField, lengthField, null);
+        } else if (simple.contains("Underline")) {
+            return new EntityMeta(ENT_SIMPLE, "underline", offsetField, lengthField, null);
+        } else if (simple.contains("Strike")) {
+            return new EntityMeta(ENT_SIMPLE, "strikethrough", offsetField, lengthField, null);
+        } else if (simple.contains("Spoiler")) {
+            return new EntityMeta(ENT_SIMPLE, "spoiler", offsetField, lengthField, null);
+        } else if (simple.contains("Code")) {
+            return new EntityMeta(ENT_SIMPLE, "code", offsetField, lengthField, null);
+        } else if (simple.contains("Pre")) {
+            return new EntityMeta(ENT_PRE, "pre", offsetField, lengthField, resolveAccessibleField(cls, "language"));
+        } else if (simple.contains("TextUrl")) {
+            Field urlField = resolveAccessibleField(cls, "url");
+            return urlField != null
+                    ? new EntityMeta(ENT_TEXT_URL, "text_link", offsetField, lengthField, urlField)
+                    : EntityMeta.UNKNOWN;
+        } else if (simple.contains("Blockquote")) {
+            return new EntityMeta(ENT_BLOCKQUOTE, "blockquote", offsetField, lengthField, resolveAccessibleField(cls, "collapsed"));
+        } else if (simple.contains("MentionName")) {
+            Field userField = resolveAccessibleField(cls, "user_id");
+            return userField != null
+                    ? new EntityMeta(ENT_MENTION_NAME, "text_mention", offsetField, lengthField, userField)
+                    : EntityMeta.UNKNOWN;
+        } else if (simple.endsWith("Url")) {
+            return new EntityMeta(ENT_SIMPLE, "url", offsetField, lengthField, null);
+        } else if (simple.endsWith("Mention")) {
+            return new EntityMeta(ENT_SIMPLE, "mention", offsetField, lengthField, null);
+        } else if (simple.contains("Hashtag")) {
+            return new EntityMeta(ENT_SIMPLE, "hashtag", offsetField, lengthField, null);
+        } else if (simple.contains("Cashtag")) {
+            return new EntityMeta(ENT_SIMPLE, "cashtag", offsetField, lengthField, null);
+        } else if (simple.contains("BotCommand")) {
+            return new EntityMeta(ENT_SIMPLE, "bot_command", offsetField, lengthField, null);
+        } else if (simple.contains("Email")) {
+            return new EntityMeta(ENT_SIMPLE, "email", offsetField, lengthField, null);
+        } else if (simple.contains("Phone")) {
+            return new EntityMeta(ENT_SIMPLE, "phone_number", offsetField, lengthField, null);
+        }
+        return EntityMeta.UNKNOWN;
+    }
+
+    private static long extractMentionUserId(EntityMeta meta, Object ent) {
+        if (meta.extraField == null) return 0L;
+        try {
+            Object rawUid = meta.extraField.get(ent);
+            if (rawUid instanceof Number) {
+                return ((Number) rawUid).longValue();
+            }
+            if (rawUid != null) {
+                Class<?> rawCls = rawUid.getClass();
+                Field nested = (meta.nestedUserIdClass == rawCls) ? meta.nestedUserIdField : null;
+                if (nested == null) {
+                    nested = resolveAccessibleField(rawCls, "user_id");
+                    if (nested != null) {
+                        meta.nestedUserIdField = nested;
+                        meta.nestedUserIdClass = rawCls;
+                    }
+                }
+                if (nested != null) {
+                    return nested.getLong(rawUid);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
+    private static void appendJsonStringLiteral(StringBuilder sb, String value) {
+        sb.append('"');
+        if (value != null) {
+            for (int i = 0, n = value.length(); i < n; i++) {
+                char c = value.charAt(i);
+                switch (c) {
+                    case '"': sb.append("\\\""); break;
+                    case '\\': sb.append("\\\\"); break;
+                    case '\b': sb.append("\\b"); break;
+                    case '\f': sb.append("\\f"); break;
+                    case '\n': sb.append("\\n"); break;
+                    case '\r': sb.append("\\r"); break;
+                    case '\t': sb.append("\\t"); break;
+                    default:
+                        if (c < 0x20) {
+                            sb.append("\\u00");
+                            int hi = (c >>> 4) & 0xF;
+                            int lo = c & 0xF;
+                            sb.append((char) (hi < 10 ? ('0' + hi) : ('a' + hi - 10)));
+                            sb.append((char) (lo < 10 ? ('0' + lo) : ('a' + lo - 10)));
+                        } else {
+                            sb.append(c);
+                        }
+                        break;
+                }
+            }
+        }
+        sb.append('"');
+    }
+
+    static int entityMetaCacheSizeForTest() {
+        return ENTITY_META_CACHE.size();
+    }
+
     /**
      * Serializes a list of TLRPC.MessageEntity objects into a Telegram Bot API JSONArray
      * (used for outgoing Bot API sendMessage/editMessage AND local edit history storage).
+     * Uses per-class cached reflection metadata so {@code getField}/{@code getSimpleName} run once per type.
      */
     public static JSONArray serializeTlEntitiesToBotApiJson(List<?> tlEntities) {
         if (tlEntities == null || tlEntities.isEmpty()) return null;
         JSONArray arr = new JSONArray();
-        for (Object ent : tlEntities) {
+        for (int i = 0, n = tlEntities.size(); i < n; i++) {
+            Object ent = tlEntities.get(i);
             if (ent == null) continue;
+            EntityMeta meta = resolveEntityMeta(ent.getClass());
+            if (meta.kind == ENT_UNKNOWN) continue;
             try {
-                Class<?> cls = ent.getClass();
-                String simple = cls.getSimpleName();
-                int offset = cls.getField("offset").getInt(ent);
-                int length = cls.getField("length").getInt(ent);
+                int offset = meta.offsetField.getInt(ent);
+                int length = meta.lengthField.getInt(ent);
                 if (length <= 0 || offset < 0) continue;
 
                 JSONObject o = new JSONObject();
                 o.put("offset", offset);
                 o.put("length", length);
 
-                if (simple.contains("CustomEmoji")) {
-                    long docId = cls.getField("document_id").getLong(ent);
-                    if (docId == 0L) continue;
-                    o.put("type", "custom_emoji");
-                    o.put("custom_emoji_id", String.valueOf(docId));
-                } else if (simple.contains("Bold")) {
-                    o.put("type", "bold");
-                } else if (simple.contains("Italic")) {
-                    o.put("type", "italic");
-                } else if (simple.contains("Underline")) {
-                    o.put("type", "underline");
-                } else if (simple.contains("Strike")) {
-                    o.put("type", "strikethrough");
-                } else if (simple.contains("Spoiler")) {
-                    o.put("type", "spoiler");
-                } else if (simple.contains("Code")) {
-                    o.put("type", "code");
-                } else if (simple.contains("Pre")) {
-                    o.put("type", "pre");
-                    Object lang = cls.getField("language").get(ent);
-                    if (lang instanceof String && !((String) lang).isEmpty()) {
-                        o.put("language", (String) lang);
+                switch (meta.kind) {
+                    case ENT_SIMPLE:
+                        o.put("type", meta.botApiType);
+                        break;
+                    case ENT_CUSTOM_EMOJI: {
+                        long docId = meta.extraField.getLong(ent);
+                        if (docId == 0L) continue;
+                        o.put("type", "custom_emoji");
+                        o.put("custom_emoji_id", Long.toString(docId));
+                        break;
                     }
-                } else if (simple.contains("TextUrl")) {
-                    Object url = cls.getField("url").get(ent);
-                    if (!(url instanceof String) || ((String) url).isEmpty()) continue;
-                    o.put("type", "text_link");
-                    o.put("url", (String) url);
-                } else if (simple.contains("Blockquote")) {
-                    boolean collapsed = false;
-                    try { collapsed = cls.getField("collapsed").getBoolean(ent); } catch (Throwable ignored) {}
-                    o.put("type", collapsed ? "expandable_blockquote" : "blockquote");
-                } else if (simple.contains("MentionName")) {
-                    long uid = 0L;
-                    try {
-                        java.lang.reflect.Field uf = cls.getField("user_id");
-                        Object rawUid = uf.get(ent);
-                        if (rawUid instanceof Number) {
-                            uid = ((Number) rawUid).longValue();
-                        } else if (rawUid != null) {
-                            uid = rawUid.getClass().getField("user_id").getLong(rawUid);
+                    case ENT_PRE: {
+                        o.put("type", "pre");
+                        if (meta.extraField != null) {
+                            Object lang = meta.extraField.get(ent);
+                            if (lang instanceof String && !((String) lang).isEmpty()) {
+                                o.put("language", (String) lang);
+                            }
                         }
-                    } catch (Throwable ignored) {}
-                    if (uid == 0L) continue;
-                    o.put("type", "text_mention");
-                    o.put("user_id", uid);
-                    JSONObject u = new JSONObject();
-                    u.put("id", uid);
-                    o.put("user", u);
-                } else if (simple.endsWith("Url")) {
-                    o.put("type", "url");
-                } else if (simple.endsWith("Mention")) {
-                    o.put("type", "mention");
-                } else if (simple.contains("Hashtag")) {
-                    o.put("type", "hashtag");
-                } else if (simple.contains("Cashtag")) {
-                    o.put("type", "cashtag");
-                } else if (simple.contains("BotCommand")) {
-                    o.put("type", "bot_command");
-                } else if (simple.contains("Email")) {
-                    o.put("type", "email");
-                } else if (simple.contains("Phone")) {
-                    o.put("type", "phone_number");
-                } else {
-                    continue;
+                        break;
+                    }
+                    case ENT_TEXT_URL: {
+                        Object url = meta.extraField.get(ent);
+                        if (!(url instanceof String) || ((String) url).isEmpty()) continue;
+                        o.put("type", "text_link");
+                        o.put("url", (String) url);
+                        break;
+                    }
+                    case ENT_BLOCKQUOTE: {
+                        boolean collapsed = false;
+                        if (meta.extraField != null) {
+                            try { collapsed = meta.extraField.getBoolean(ent); } catch (Throwable ignored) {}
+                        }
+                        o.put("type", collapsed ? "expandable_blockquote" : "blockquote");
+                        break;
+                    }
+                    case ENT_MENTION_NAME: {
+                        long uid = extractMentionUserId(meta, ent);
+                        if (uid == 0L) continue;
+                        o.put("type", "text_mention");
+                        o.put("user_id", uid);
+                        JSONObject u = new JSONObject();
+                        u.put("id", uid);
+                        o.put("user", u);
+                        break;
+                    }
+                    default:
+                        continue;
                 }
                 arr.put(o);
             } catch (Throwable ignored) {}
@@ -5632,9 +5782,104 @@ public class ColgramBotSync {
         return arr.length() > 0 ? arr : null;
     }
 
+    /**
+     * Zero-JSONObject fast serializer for local live snapshots & edit-history persistence.
+     * Reuses cached {@link EntityMeta} field handles and writes Bot API JSON directly to a StringBuilder.
+     */
     public static String serializeTlEntitiesToJsonString(List<?> tlEntities) {
-        JSONArray arr = serializeTlEntitiesToBotApiJson(tlEntities);
-        return (arr != null && arr.length() > 0) ? arr.toString() : null;
+        if (tlEntities == null || tlEntities.isEmpty()) return null;
+        int n = tlEntities.size();
+        StringBuilder sb = new StringBuilder(Math.min(4096, n * 48 + 4));
+        sb.append('[');
+        int written = 0;
+        for (int i = 0; i < n; i++) {
+            Object ent = tlEntities.get(i);
+            if (ent == null) continue;
+            EntityMeta meta = resolveEntityMeta(ent.getClass());
+            if (meta.kind == ENT_UNKNOWN) continue;
+            try {
+                int offset = meta.offsetField.getInt(ent);
+                int length = meta.lengthField.getInt(ent);
+                if (length <= 0 || offset < 0) continue;
+
+                switch (meta.kind) {
+                    case ENT_SIMPLE:
+                        if (written > 0) sb.append(',');
+                        sb.append("{\"offset\":").append(offset)
+                                .append(",\"length\":").append(length)
+                                .append(",\"type\":\"").append(meta.botApiType).append("\"}");
+                        written++;
+                        break;
+                    case ENT_CUSTOM_EMOJI: {
+                        long docId = meta.extraField.getLong(ent);
+                        if (docId == 0L) continue;
+                        if (written > 0) sb.append(',');
+                        sb.append("{\"offset\":").append(offset)
+                                .append(",\"length\":").append(length)
+                                .append(",\"type\":\"custom_emoji\",\"custom_emoji_id\":\"")
+                                .append(docId).append("\"}");
+                        written++;
+                        break;
+                    }
+                    case ENT_PRE: {
+                        Object lang = meta.extraField != null ? meta.extraField.get(ent) : null;
+                        if (written > 0) sb.append(',');
+                        sb.append("{\"offset\":").append(offset)
+                                .append(",\"length\":").append(length)
+                                .append(",\"type\":\"pre\"");
+                        if (lang instanceof String && !((String) lang).isEmpty()) {
+                            sb.append(",\"language\":");
+                            appendJsonStringLiteral(sb, (String) lang);
+                        }
+                        sb.append('}');
+                        written++;
+                        break;
+                    }
+                    case ENT_TEXT_URL: {
+                        Object url = meta.extraField.get(ent);
+                        if (!(url instanceof String) || ((String) url).isEmpty()) continue;
+                        if (written > 0) sb.append(',');
+                        sb.append("{\"offset\":").append(offset)
+                                .append(",\"length\":").append(length)
+                                .append(",\"type\":\"text_link\",\"url\":");
+                        appendJsonStringLiteral(sb, (String) url);
+                        sb.append('}');
+                        written++;
+                        break;
+                    }
+                    case ENT_BLOCKQUOTE: {
+                        boolean collapsed = false;
+                        if (meta.extraField != null) {
+                            try { collapsed = meta.extraField.getBoolean(ent); } catch (Throwable ignored) {}
+                        }
+                        if (written > 0) sb.append(',');
+                        sb.append("{\"offset\":").append(offset)
+                                .append(",\"length\":").append(length)
+                                .append(",\"type\":\"")
+                                .append(collapsed ? "expandable_blockquote" : "blockquote")
+                                .append("\"}");
+                        written++;
+                        break;
+                    }
+                    case ENT_MENTION_NAME: {
+                        long uid = extractMentionUserId(meta, ent);
+                        if (uid == 0L) continue;
+                        if (written > 0) sb.append(',');
+                        sb.append("{\"offset\":").append(offset)
+                                .append(",\"length\":").append(length)
+                                .append(",\"type\":\"text_mention\",\"user_id\":").append(uid)
+                                .append(",\"user\":{\"id\":").append(uid).append("}}");
+                        written++;
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (written == 0) return null;
+        sb.append(']');
+        return sb.toString();
     }
 
     /** Returns a copy of the Bot API entities JSONArray without custom_emoji entries (fallback when bot lacks custom emoji send rights). */

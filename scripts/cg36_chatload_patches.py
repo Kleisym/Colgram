@@ -1930,15 +1930,37 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "    private int colgramEmptyLoadRetryCount;\n"
                 "    private int colgramHealthyRxDeferCount;\n"
                 "    private long colgramShimmerStartElapsedMs;\n"
+                "    private long colgramLastConnectRetryMs;\n"
                 "    private Runnable colgramEmptyRetryRunnable;\n"
                 "    private Runnable colgramShimmerCapRunnable;\n"
                 "    private Runnable colgramNineSecRunnable;\n"
                 "    private int initialMessagesSize;"
             ),
-            "ChatActivity add CG40/CG41/CG42/CG46 recovery & safe channel resolve fields",
+            "ChatActivity add CG40/CG41/CG42/CG46/CG48 recovery & safe channel resolve fields",
             eol_patch_fn=eol_patch_fn,
             marker="// colgram-cg46-channel-resolve-fields-v2",
         )
+        _has_cg46_fields = False
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="ignore") as _cf:
+                _c_txt = _cf.read()
+                _has_cg46_fields = "private long colgramShimmerStartElapsedMs;" in _c_txt and "private long colgramLastConnectRetryMs;" not in _c_txt
+        if _has_cg46_fields:
+            changed |= _patch_eol_variants(
+                path,
+                [
+                    "    private long colgramShimmerStartElapsedMs;\n"
+                    "    private Runnable colgramEmptyRetryRunnable;"
+                ],
+                (
+                    "    private long colgramShimmerStartElapsedMs;\n"
+                    "    private long colgramLastConnectRetryMs;\n"
+                    "    private Runnable colgramEmptyRetryRunnable;"
+                ),
+                "ChatActivity add colgramLastConnectRetryMs reconnect cooldown field (CG48)",
+                eol_patch_fn=eol_patch_fn,
+                marker="private long colgramLastConnectRetryMs;",
+            )
         changed |= _patch_eol_variants(
             path,
             [
@@ -2475,6 +2497,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
                 "    private int colgramEmptyLoadRetryCount;\n"
                 "    private int colgramHealthyRxDeferCount;\n"
                 "    private long colgramShimmerStartElapsedMs;\n"
+                "    private long colgramLastConnectRetryMs;\n"
                 "    private Runnable colgramEmptyRetryRunnable;\n"
                 "    private Runnable colgramShimmerCapRunnable;\n"
                 "    private Runnable colgramNineSecRunnable;\n"
@@ -4914,10 +4937,34 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         marker="// colgram-cg41-transient-load-clear-thread",
     )
 
-    # 6. Upgrade NotificationCenter.didUpdateConnectionState to auto-retry empty uncached chats upon Connected
+    # 6. Upgrade NotificationCenter.didUpdateConnectionState to auto-retry empty uncached chats upon Connected (CG36+CG47+CG48)
     changed |= _patch_eol_variants(
         path,
         [
+            "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+            "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+            "            // colgram-cg36-retry-on-connect\n"
+            "            // colgram-cg47-seal-retry-on-connect\n"
+            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+            "                    && !finishing && !forceHistoryEmpty\n"
+            "                    && colgramAwaitingChannelAccessHash\n"
+            "                    && (colgramRetryChannelResolveOnConnect || !colgramChannelResolveInFlight)\n"
+            "                    && dialog_id < 0) {\n"
+            "                colgramRetryChannelResolveOnConnect = false;\n"
+            "                colgramChannelResolveRetryCount = 0;\n"
+            "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+            "            }\n"
+            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+            "                    && !finishing && !forceHistoryEmpty\n"
+            "                    && messages.isEmpty()\n"
+            "                    && currentEncryptedChat == null\n"
+            "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+            "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
+            "                boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && colgramRetryHistoryOnConnect && !waitingForLoad.isEmpty();\n"
+            "                colgramEmptyLoadRetryCount = 0;\n"
+            "                colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+            "            }\n"
+            "        } else if (id == NotificationCenter.chatOnlineCountDidLoad) {",
             "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
             "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
             "            // colgram-cg36-retry-on-connect\n"
@@ -4960,30 +5007,40 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
             "            // colgram-cg36-retry-on-connect\n"
             "            // colgram-cg47-seal-retry-on-connect\n"
-            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
-            "                    && !finishing && !forceHistoryEmpty\n"
-            "                    && colgramAwaitingChannelAccessHash\n"
-            "                    && (colgramRetryChannelResolveOnConnect || !colgramChannelResolveInFlight)\n"
-            "                    && dialog_id < 0) {\n"
-            "                colgramRetryChannelResolveOnConnect = false;\n"
-            "                colgramChannelResolveRetryCount = 0;\n"
-            "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
-            "            }\n"
-            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
-            "                    && !finishing && !forceHistoryEmpty\n"
-            "                    && messages.isEmpty()\n"
-            "                    && currentEncryptedChat == null\n"
-            "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
-            "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
-            "                boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && colgramRetryHistoryOnConnect && !waitingForLoad.isEmpty();\n"
-            "                colgramEmptyLoadRetryCount = 0;\n"
-            "                colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+            "            // colgram-cg48-connect-retry-cooldown\n"
+            "            if (state == ConnectionsManager.ConnectionStateConnected && !finishing && !forceHistoryEmpty) {\n"
+            "                long colgramNowConnectMs = android.os.SystemClock.elapsedRealtime();\n"
+            "                boolean colgramConnectCooldownOk = colgramLastConnectRetryMs == 0L\n"
+            "                        || (colgramNowConnectMs - colgramLastConnectRetryMs) >= 5_000L;\n"
+            "                boolean colgramDidConnectRetry = false;\n"
+            "                if (colgramConnectCooldownOk\n"
+            "                        && colgramAwaitingChannelAccessHash\n"
+            "                        && colgramRetryChannelResolveOnConnect\n"
+            "                        && dialog_id < 0) {\n"
+            "                    colgramRetryChannelResolveOnConnect = false;\n"
+            "                    colgramChannelResolveRetryCount = 0;\n"
+            "                    colgramDidConnectRetry = true;\n"
+            "                    colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+            "                }\n"
+            "                if (colgramConnectCooldownOk\n"
+            "                        && messages.isEmpty()\n"
+            "                        && currentEncryptedChat == null\n"
+            "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+            "                        && colgramRetryHistoryOnConnect) {\n"
+            "                    boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && !waitingForLoad.isEmpty();\n"
+            "                    colgramEmptyLoadRetryCount = 0;\n"
+            "                    colgramDidConnectRetry = true;\n"
+            "                    colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+            "                }\n"
+            "                if (colgramDidConnectRetry) {\n"
+            "                    colgramLastConnectRetryMs = colgramNowConnectMs;\n"
+            "                }\n"
             "            }\n"
             "        } else if (id == NotificationCenter.chatOnlineCountDidLoad) {"
         ),
-        "ChatActivity auto-retry empty chat history on ConnectionStateConnected (CG36+CG47)",
+        "ChatActivity auto-retry empty chat history on ConnectionStateConnected with 5s cooldown (CG36+CG47+CG48)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg47-seal-retry-on-connect",
+        marker="// colgram-cg48-connect-retry-cooldown",
     )
 
     return changed

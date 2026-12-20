@@ -9164,15 +9164,49 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     cacheType = 0;
                 }
                 getFileLoader().loadFile(ImageLocation.getForPhoto(photoSize, photo), downloadObject.parent, null, colgramPriority, cacheType);
+                // colgram-cg48-no-dlq-wedge
+                added = getFileLoader().isLoadingFile(path);
+            } else if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                getFileLoader().loadFile(document, downloadObject.parent, colgramPriority, downloadObject.secret ? 2 : 0, true);
+                added = getFileLoader().isLoadingFile(path);
+            } else {
+                added = false;
+            }""",
+        "DownloadController.processDownloadObjects allow Anti-Delete exempt PM/small-chat/TTL media on background LTE & ULTRA at NORMAL/HIGH priority (CG47+CG48)",
+        superseded_marker="// colgram-cg47-antidelete-bg-dl-seal",
+    )
+    _dl_has_no_wedge = False
+    if os.path.isfile(dl_ctrl):
+        with open(dl_ctrl, "r", encoding="utf-8", errors="ignore") as _dlf:
+            _dl_txt = _dlf.read()
+            _dl_has_no_wedge = "// colgram-cg47-antidelete-bg-dl-seal" in _dl_txt and "// colgram-cg48-no-dlq-wedge" not in _dl_txt
+    if _dl_has_no_wedge:
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            dl_ctrl,
+            [
+                """                getFileLoader().loadFile(ImageLocation.getForPhoto(photoSize, photo), downloadObject.parent, null, colgramPriority, cacheType);
             } else if (downloadObject.object instanceof TLRPC.Document) {
                 TLRPC.Document document = (TLRPC.Document) downloadObject.object;
                 getFileLoader().loadFile(document, downloadObject.parent, colgramPriority, downloadObject.secret ? 2 : 0, true);
             } else {
                 added = false;
             }""",
-        "DownloadController.processDownloadObjects allow Anti-Delete exempt PM/small-chat/TTL media on background LTE & ULTRA at NORMAL/HIGH priority (CG47)",
-        superseded_marker="// colgram-cg47-antidelete-bg-dl-seal",
-    )
+            ],
+            """                getFileLoader().loadFile(ImageLocation.getForPhoto(photoSize, photo), downloadObject.parent, null, colgramPriority, cacheType);
+                // colgram-cg48-no-dlq-wedge
+                added = getFileLoader().isLoadingFile(path);
+            } else if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                getFileLoader().loadFile(document, downloadObject.parent, colgramPriority, downloadObject.secret ? 2 : 0, true);
+                added = getFileLoader().isLoadingFile(path);
+            } else {
+                added = false;
+            }""",
+            "DownloadController.processDownloadObjects skip queue insertion when FileLoader drops early (CG48)",
+            superseded_marker="// colgram-cg48-no-dlq-wedge",
+        )
     _safe_patch_eol_variants(
         eol_patch_fn,
         dl_ctrl,
@@ -9209,6 +9243,88 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 getMessagesStorage().removeFromDownloadQueue(downloadObject.id, downloadObject.type, false /*state != 0*/);
             }
             // colgram-cg47-autopin-dl-finished
+            // colgram-cg48-dedupe-dl-autopin
+            Object colgramPinParent = downloadObject.parent;
+            if (state == 0 && colgramIsAntiDeleteMediaPreserveEnabled()
+                    && !(colgramPinParent instanceof MessageObject)
+                    && (colgramIsDownloadPmOrSmall(downloadObject) || downloadObject.secret)) {
+                final long colgramPinDid = colgramParseDownloadDialogId(downloadObject.parent);
+                final int colgramPinMid = colgramParseDownloadMessageId(downloadObject.parent);
+                if (colgramPinDid != 0L && colgramPinMid > 0) {
+                    final boolean colgramUseCache = downloadObject.secret || downloadObject.forceCache;
+                    final Object colgramDlObj = downloadObject.object;
+                    final int colgramPhotoSz = AndroidUtilities.getPhotoSize();
+                    Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            java.io.File colgramPinFile = null;
+                            if (colgramDlObj instanceof TLRPC.Document) {
+                                colgramPinFile = getFileLoader().getPathToAttach((TLRPC.Document) colgramDlObj, colgramUseCache);
+                            } else if (colgramDlObj instanceof TLRPC.Photo) {
+                                TLRPC.PhotoSize colgramPs = FileLoader.getClosestPhotoSizeWithSize(((TLRPC.Photo) colgramDlObj).sizes, colgramPhotoSz);
+                                if (colgramPs != null) {
+                                    colgramPinFile = getFileLoader().getPathToAttach(colgramPs, colgramUseCache);
+                                }
+                            }
+                            if (colgramPinFile != null && colgramPinFile.isFile()) {
+                                long colgramPinLen = colgramPinFile.length();
+                                int colgramMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();
+                                if (colgramPinLen > 0L
+                                        && (colgramMaxMb <= 0 || colgramPinLen <= colgramMaxMb * 1024L * 1024L)
+                                        && !org.colgram.core.ColgramInfiniteStorage.isAntiDeletePinned(colgramPinFile)) {
+                                    org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(
+                                            ApplicationLoader.applicationContext, currentAccount, colgramPinDid, colgramPinMid, colgramPinFile);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    });
+                }
+            }""",
+        "DownloadController.checkDownloadFinished auto-pin completed background Anti-Delete PM/small-chat/TTL media without double-pinning (CG47+CG48)",
+        superseded_marker="// colgram-cg47-autopin-dl-finished",
+    )
+    _dl_needs_pin_dedupe = False
+    if os.path.isfile(dl_ctrl):
+        with open(dl_ctrl, "r", encoding="utf-8", errors="ignore") as _dlf:
+            _dl_txt = _dlf.read()
+            _dl_needs_pin_dedupe = "// colgram-cg47-autopin-dl-finished" in _dl_txt and "// colgram-cg48-dedupe-dl-autopin" not in _dl_txt
+    if _dl_needs_pin_dedupe:
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            dl_ctrl,
+            [
+                """            // colgram-cg47-autopin-dl-finished
+            if (state == 0 && colgramIsAntiDeleteMediaPreserveEnabled()
+                    && (colgramIsDownloadPmOrSmall(downloadObject) || downloadObject.secret)) {
+                final long colgramPinDid = colgramParseDownloadDialogId(downloadObject.parent);
+                final int colgramPinMid = colgramParseDownloadMessageId(downloadObject.parent);
+                if (colgramPinDid != 0L && colgramPinMid > 0) {
+                    final boolean colgramUseCache = downloadObject.secret || downloadObject.forceCache;
+                    final Object colgramDlObj = downloadObject.object;
+                    final int colgramPhotoSz = AndroidUtilities.getPhotoSize();
+                    Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            java.io.File colgramPinFile = null;
+                            if (colgramDlObj instanceof TLRPC.Document) {
+                                colgramPinFile = getFileLoader().getPathToAttach((TLRPC.Document) colgramDlObj, colgramUseCache);
+                            } else if (colgramDlObj instanceof TLRPC.Photo) {
+                                TLRPC.PhotoSize colgramPs = FileLoader.getClosestPhotoSizeWithSize(((TLRPC.Photo) colgramDlObj).sizes, colgramPhotoSz);
+                                if (colgramPs != null) {
+                                    colgramPinFile = getFileLoader().getPathToAttach(colgramPs, colgramUseCache);
+                                }
+                            }
+                            if (colgramPinFile != null && colgramPinFile.isFile()) {
+                                long colgramPinLen = colgramPinFile.length();
+                                int colgramMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();
+                                if (colgramPinLen > 0L && (colgramMaxMb <= 0 || colgramPinLen <= colgramMaxMb * 1024L * 1024L)) {
+                                    org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(
+                                            ApplicationLoader.applicationContext, colgramPinDid, colgramPinMid, colgramPinFile);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    });
+                }
+            }""",
+                """            // colgram-cg47-autopin-dl-finished
             if (state == 0 && colgramIsAntiDeleteMediaPreserveEnabled()
                     && (colgramIsDownloadPmOrSmall(downloadObject) || downloadObject.secret)) {
                 final long colgramPinDid = colgramParseDownloadDialogId(downloadObject.parent);
@@ -9239,9 +9355,70 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     });
                 }
             }""",
-        "DownloadController.checkDownloadFinished auto-pin completed background Anti-Delete PM/small-chat/TTL media (CG47)",
-        superseded_marker="// colgram-cg47-autopin-dl-finished",
-    )
+            ],
+            """            // colgram-cg47-autopin-dl-finished
+            // colgram-cg48-dedupe-dl-autopin
+            Object colgramPinParent = downloadObject.parent;
+            if (state == 0 && colgramIsAntiDeleteMediaPreserveEnabled()
+                    && !(colgramPinParent instanceof MessageObject)
+                    && (colgramIsDownloadPmOrSmall(downloadObject) || downloadObject.secret)) {
+                final long colgramPinDid = colgramParseDownloadDialogId(downloadObject.parent);
+                final int colgramPinMid = colgramParseDownloadMessageId(downloadObject.parent);
+                if (colgramPinDid != 0L && colgramPinMid > 0) {
+                    final boolean colgramUseCache = downloadObject.secret || downloadObject.forceCache;
+                    final Object colgramDlObj = downloadObject.object;
+                    final int colgramPhotoSz = AndroidUtilities.getPhotoSize();
+                    Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            java.io.File colgramPinFile = null;
+                            if (colgramDlObj instanceof TLRPC.Document) {
+                                colgramPinFile = getFileLoader().getPathToAttach((TLRPC.Document) colgramDlObj, colgramUseCache);
+                            } else if (colgramDlObj instanceof TLRPC.Photo) {
+                                TLRPC.PhotoSize colgramPs = FileLoader.getClosestPhotoSizeWithSize(((TLRPC.Photo) colgramDlObj).sizes, colgramPhotoSz);
+                                if (colgramPs != null) {
+                                    colgramPinFile = getFileLoader().getPathToAttach(colgramPs, colgramUseCache);
+                                }
+                            }
+                            if (colgramPinFile != null && colgramPinFile.isFile()) {
+                                long colgramPinLen = colgramPinFile.length();
+                                int colgramMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();
+                                if (colgramPinLen > 0L
+                                        && (colgramMaxMb <= 0 || colgramPinLen <= colgramMaxMb * 1024L * 1024L)
+                                        && !org.colgram.core.ColgramInfiniteStorage.isAntiDeletePinned(colgramPinFile)) {
+                                    org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(
+                                            ApplicationLoader.applicationContext, currentAccount, colgramPinDid, colgramPinMid, colgramPinFile);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    });
+                }
+            }""",
+            "DownloadController.checkDownloadFinished deduplicate auto-pin against FileLoader (CG48)",
+            superseded_marker="// colgram-cg48-dedupe-dl-autopin",
+        )
+    if os.path.isfile(dl_ctrl):
+        with open(dl_ctrl, "r", encoding="utf-8", errors="ignore") as _dlf2:
+            _dl_txt2 = _dlf2.read()
+        if "&& !(downloadObject.parent instanceof MessageObject)" in _dl_txt2:
+            _safe_patch_eol_variants(
+                eol_patch_fn,
+                dl_ctrl,
+                [
+                    """            // colgram-cg47-autopin-dl-finished
+            // colgram-cg48-dedupe-dl-autopin
+            if (state == 0 && colgramIsAntiDeleteMediaPreserveEnabled()
+                    && !(downloadObject.parent instanceof MessageObject)
+                    && (colgramIsDownloadPmOrSmall(downloadObject) || downloadObject.secret)) {"""
+                ],
+                """            // colgram-cg47-autopin-dl-finished
+            // colgram-cg48-dedupe-dl-autopin
+            Object colgramPinParent = downloadObject.parent;
+            if (state == 0 && colgramIsAntiDeleteMediaPreserveEnabled()
+                    && !(colgramPinParent instanceof MessageObject)
+                    && (colgramIsDownloadPmOrSmall(downloadObject) || downloadObject.secret)) {""",
+                "DownloadController.checkDownloadFinished widen downloadObject.parent to Object for javac (CG48)",
+                superseded_marker="Object colgramPinParent = downloadObject.parent;",
+            )
     _safe_patch_eol_variants(
         eol_patch_fn,
         dl_ctrl,

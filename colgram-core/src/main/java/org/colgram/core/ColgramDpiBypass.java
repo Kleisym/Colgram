@@ -142,8 +142,19 @@ public class ColgramDpiBypass {
             createBoundedDaemonPool(MAX_OVERFLOW_WORKER_THREADS, 45L, "colgram-dpi-worker-burst-",
                     android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
 
+    // CG48: Short-lived (15s keepAlive, 0 idle) startup-burst spill tier so total non-system-wide
+    // worker capacity (24 + 24 + 48 = 96) exceeds CallListener's aligned cap (64) and never starves startup bursts.
+    private static final int MAX_STARTUP_BURST_WORKER_THREADS = 48;
+    private static final ExecutorService startupBurstWorkerPool =
+            createBoundedDaemonPool(MAX_STARTUP_BURST_WORKER_THREADS, 15L, "colgram-dpi-worker-spill-",
+                    android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
+
     static int overflowWorkerPoolCapacityForTest() {
         return MAX_OVERFLOW_WORKER_THREADS;
+    }
+
+    static int totalWorkerBurstCapacityForTest() {
+        return MAX_WORKER_POOL_THREADS + MAX_OVERFLOW_WORKER_THREADS + MAX_STARTUP_BURST_WORKER_THREADS;
     }
 
     private static final int MAX_SYSTEM_WIDE_WORKER_THREADS = 128;
@@ -172,9 +183,14 @@ public class ColgramDpiBypass {
             return true;
         } catch (Throwable rejected) {
             // Primary pool full (e.g. burst of channel audio + main DC WSS streams):
-            // reap stale sessions and spill into bounded burst pool so live sessions post-05 00 OK never die.
+            // reap stale sessions and spill into bounded burst pools so live sessions post-05 00 OK never die.
             reapStaleSessions(45_000L, 0L);
-            return submitToPool(overflowWorkerPool, task, "worker-burst");
+            try {
+                overflowWorkerPool.execute(task);
+                return true;
+            } catch (Throwable overflowRejected) {
+                return submitToPool(startupBurstWorkerPool, task, "worker-startup-spill");
+            }
         }
     }
 
@@ -3475,12 +3491,14 @@ public class ColgramDpiBypass {
         private volatile android.net.VpnService vpn;
         private volatile boolean closed;
 
+        static final int NON_SYSTEM_WIDE_CLIENT_CAP = 64;
+
         CallListener() throws java.io.IOException {
-            this(false, 128, 64);
+            this(false, NON_SYSTEM_WIDE_CLIENT_CAP, 32);
         }
 
         CallListener(boolean systemWide) throws java.io.IOException {
-            this(systemWide, systemWide ? SYSTEM_WIDE_CLIENT_CAP : 128, systemWide ? 256 : 64);
+            this(systemWide, systemWide ? SYSTEM_WIDE_CLIENT_CAP : NON_SYSTEM_WIDE_CLIENT_CAP, systemWide ? 256 : 32);
         }
 
         CallListener(int clientCap, int acceptBacklog) throws java.io.IOException {
@@ -3559,11 +3577,10 @@ public class ColgramDpiBypass {
                         if (!clients.tryAcquire()) {
                             if (systemWide) {
                                 reapStaleSystemWideSessions();
-                                if (!clients.tryAcquire()) {
-                                    closeQuietly(client);
-                                    continue;
-                                }
                             } else {
+                                reapStaleSessions(45_000L, 0L);
+                            }
+                            if (!clients.tryAcquire()) {
                                 closeQuietly(client);
                                 continue;
                             }
