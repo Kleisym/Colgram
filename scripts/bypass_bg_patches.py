@@ -3043,12 +3043,15 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;
                 maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;
             } else {
-                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow();
+                boolean colgramSmartOrUltra = org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext);
+                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow()
+                        && priority > FileLoader.PRIORITY_LOW && !colgramSmartOrUltra;
                 downloadChunkSize = 1024 * 64;
                 downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;
-                maxDownloadRequests = colgramFastCellStream ? 6 : 3;
-                maxDownloadRequestsBig = colgramFastCellStream ? 6 : 3;
-                maxDownloadRequestsAnimation = colgramFastCellStream ? 6 : 3;
+                int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);
+                maxDownloadRequests = colgramCellReqs;
+                maxDownloadRequestsBig = colgramCellReqs;
+                maxDownloadRequestsAnimation = colgramCellReqs;
             }""",
         "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
         superseded_marker="// colgram-cg47-smart-cell-chunk-gate",

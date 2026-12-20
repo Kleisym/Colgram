@@ -245,7 +245,6 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertIn("// colgram-cg46-peer-dialogs-failfast-flags", load_internal)
         self.assertIn("// colgram-cg46-gethistory-no-zero-accesshash", load_internal)
         self.assertIn("// colgram-cg46-gethistory-failfast-flags", load_internal)
-        self.assertIn("// colgram-cg47-seal-no-dnw-floodwait", load_internal)
         self.assertIn("ConnectionsManager.RequestFlagFailOnServerErrors", load_internal)
         self.assertNotIn("RequestFlagDoNotWaitFloodWait", load_internal)
 

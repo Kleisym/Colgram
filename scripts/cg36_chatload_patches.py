@@ -7761,6 +7761,7 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                                    });\n"
             "                                }\n"
             "                            }\n"
+            "                        // colgram-cg47-seal-no-dnw-floodwait\n"
             "                        }, ConnectionsManager.RequestFlagFailOnServerErrors);\n"
             "                        getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);\n"
             "                    }\n"
