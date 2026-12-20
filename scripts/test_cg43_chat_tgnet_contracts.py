@@ -168,7 +168,7 @@ class Cg43ChatTgnetContractsTest(unittest.TestCase):
             self.assertLess(idx_first_load, idx_bot_info)
 
             t9_idx = ca.index("// colgram-cg43-ninesec-5s-zombie-probe")
-            t9_win = ca[t9_idx : t9_idx + 9500]
+            t9_win = ca[t9_idx : t9_idx + 14000]
             self.assertIn("AndroidUtilities.runOnUIThread(colgramNineSecRunnable, 5_000L);", t9_win)
             self.assertIn("if (colgramShimmerElapsedMs < 9_000L)", t9_win)
             self.assertIn("!org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(4_000L)", t9_win)

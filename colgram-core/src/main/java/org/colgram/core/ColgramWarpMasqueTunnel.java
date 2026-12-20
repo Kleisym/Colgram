@@ -1995,6 +1995,10 @@ private static volatile String udpRelay;
         private final AtomicBoolean proactiveReconnectInFlight = new AtomicBoolean(false);
         private final AtomicBoolean proactiveBulkReconnectInFlight = new AtomicBoolean(false);
         private final AtomicBoolean bulkIdentityEnrolling = new AtomicBoolean(false);
+        private final AtomicInteger bulkEnrolFailStreak = new AtomicInteger(0);
+        private volatile long bulkEnrolBackoffUntilMs = 0L;
+        static final long BULK_ENROL_BACKOFF_BASE_MS = 30_000L;
+        static final long BULK_ENROL_BACKOFF_MAX_MS = 5L * 60_000L;
         private final AtomicInteger nextEphemeralPort =
                 new AtomicInteger(49152 + (new SecureRandom().nextInt(16000)));
         private final ConcurrentHashMap<Long, MasqueTcpFlow> tcpFlows = new ConcurrentHashMap<>();
@@ -2485,11 +2489,8 @@ private static volatile String udpRelay;
 
         void start(long timeoutMs) throws Exception {
             ensureCarrier(timeoutMs);
-            if (bulkIdentity != null) {
-                scheduleProactiveBulkReconnect("bridge-start");
-            } else if (appContext != null) {
-                scheduleBulkIdentityEnrolmentAsync();
-            }
+            // Defer bulkIdentity enrolment and bulkCarrier dial until the first active bulk flow
+            // so cold start never doubles TLS handshakes or 15s H2 PING overhead.
             ServerSocket ss = new ServerSocket();
             ss.setReuseAddress(true);
             ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), SERVER_SOCKET_BACKLOG);
@@ -2621,7 +2622,7 @@ private static volatile String udpRelay;
                     AtomicBoolean spkiMismatch = new AtomicBoolean(false);
                     java.util.concurrent.atomic.AtomicReference<Exception> raceErr =
                             new java.util.concurrent.atomic.AtomicReference<>();
-                    opened = raceEdgeIpsParallel(id, attempt.epoch, perEdge, spkiMismatch, raceErr);
+                    opened = raceEdgeIpsParallel(id, epochCounter, attempt.epoch, perEdge, spkiMismatch, raceErr);
                     if (opened != null) {
                         break;
                     }
@@ -2696,10 +2697,12 @@ private static volatile String udpRelay;
         }
 
         private H2Carrier raceEdgeIpsParallel(final MasqueIdentity id,
+                                              final AtomicLong expectedEpochCounter,
                                               final long expectedEpoch,
                                               final int perEdgeTimeoutMs,
                                               final AtomicBoolean outSpkiMismatch,
                                               final java.util.concurrent.atomic.AtomicReference<Exception> outLastErr) {
+            final AtomicLong epochCheck = expectedEpochCounter != null ? expectedEpochCounter : carrierEpoch;
             final EdgeOpener opener = edgeOpenerForTest != null ? edgeOpenerForTest : H2Carrier::open;
             final int count = H2_EDGE_IPS.length;
             final Object raceLock = new Object();
@@ -2724,12 +2727,12 @@ private static volatile String udpRelay;
                         synchronized (raceLock) {
                             if (finished[0] || winner[0] != null) return;
                         }
-                        if (closed || carrierEpoch.get() != expectedEpoch) return;
+                        if (closed || epochCheck.get() != expectedEpoch) return;
                         candidate = opener.open(this, id, edgeIp, 443, perEdgeTimeoutMs);
                         if (candidate != null) {
                             synchronized (raceLock) {
                                 if (!finished[0] && winner[0] == null
-                                        && !closed && carrierEpoch.get() == expectedEpoch) {
+                                        && !closed && epochCheck.get() == expectedEpoch) {
                                     winner[0] = candidate;
                                     finished[0] = true;
                                     claimed = true;
@@ -2793,7 +2796,12 @@ private static volatile String udpRelay;
                 return b;
             }
             if (bulkIdentity != null) {
-                return ensureBulkCarrier(timeoutMs);
+                try {
+                    return ensureBulkCarrier(timeoutMs);
+                } catch (Exception bulkErr) {
+                    safeLogW("MASQUE bulk carrier dial failed, falling back to interactive: " + bulkErr.getMessage());
+                    return ensureCarrier(timeoutMs);
+                }
             }
             if (appContext != null) {
                 scheduleBulkIdentityEnrolmentAsync();
@@ -2801,8 +2809,37 @@ private static volatile String udpRelay;
             return ensureCarrier(timeoutMs);
         }
 
+        static long computeBulkEnrolBackoffMs(int failStreak) {
+            int clamped = Math.max(0, Math.min(4, failStreak - 1));
+            return Math.min(BULK_ENROL_BACKOFF_MAX_MS, BULK_ENROL_BACKOFF_BASE_MS << clamped);
+        }
+
+        private static long safeMonotonicMs() {
+            try {
+                return android.os.SystemClock.elapsedRealtime();
+            } catch (Throwable ignored) {
+                return System.currentTimeMillis();
+            }
+        }
+
+        boolean isBulkEnrolBackoffActiveAt(long nowMs) {
+            long until = bulkEnrolBackoffUntilMs;
+            return until > 0L && nowMs < until;
+        }
+
+        void recordBulkEnrolFailureAt(long nowMs) {
+            int streak = bulkEnrolFailStreak.incrementAndGet();
+            bulkEnrolBackoffUntilMs = nowMs + computeBulkEnrolBackoffMs(streak);
+        }
+
+        void resetBulkEnrolBackoff() {
+            bulkEnrolFailStreak.set(0);
+            bulkEnrolBackoffUntilMs = 0L;
+        }
+
         private void scheduleBulkIdentityEnrolmentAsync() {
             if (closed || bulkIdentity != null || appContext == null) return;
+            if (isBulkEnrolBackoffActiveAt(safeMonotonicMs())) return;
             if (!bulkIdentityEnrolling.compareAndSet(false, true)) return;
             Thread t = new Thread(() -> {
                 try {
@@ -2810,9 +2847,11 @@ private static volatile String udpRelay;
                     MasqueIdentity fresh = loadOrEnrolIdentity(appContext, 8_000L, true);
                     if (!closed && bulkIdentity == null) {
                         bulkIdentity = fresh;
+                        resetBulkEnrolBackoff();
                         scheduleProactiveBulkReconnect("bulk-identity-enrolled");
                     }
                 } catch (Throwable err) {
+                    recordBulkEnrolFailureAt(safeMonotonicMs());
                     safeLogW("LocalMasqueH2Bridge bulk identity enrol failed: " + err.getMessage());
                 } finally {
                     bulkIdentityEnrolling.set(false);

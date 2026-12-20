@@ -61,10 +61,10 @@ public final class ColgramCg34NetVpnTest {
     }
 
     private static void testWorkerOverflowPoolAndReplayWaveWidth() throws Exception {
-        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 96,
-                "MAX_WORKER_POOL_THREADS regression lock must stay 96");
-        check(ColgramDpiBypass.overflowWorkerPoolCapacityForTest() == 160,
-                "MAX_OVERFLOW_WORKER_THREADS must provide 160 burst threads");
+        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 48,
+                "MAX_WORKER_POOL_THREADS regression lock must stay 48");
+        check(ColgramDpiBypass.overflowWorkerPoolCapacityForTest() == 48,
+                "MAX_OVERFLOW_WORKER_THREADS must provide 48 burst threads");
 
         CountDownLatch ran = new CountDownLatch(1);
         check(ColgramDpiBypass.executeWorker(ran::countDown),

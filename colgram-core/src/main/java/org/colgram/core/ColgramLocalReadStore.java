@@ -35,23 +35,80 @@ public final class ColgramLocalReadStore {
 
     private static volatile SharedPreferences prefs;
     private static volatile boolean initialized = false;
+    private static volatile boolean warmStarted = false;
+    private static volatile java.util.concurrent.CountDownLatch warmReadyLatch =
+            new java.util.concurrent.CountDownLatch(0);
 
     private ColgramLocalReadStore() {}
 
     public static void init(Context ctx) {
-        ensureInit(ctx);
+        if (ctx == null || initialized) {
+            return;
+        }
+        final Context app;
+        synchronized (LOCK) {
+            if (initialized || warmStarted) {
+                return;
+            }
+            Context candidate = ctx.getApplicationContext();
+            app = candidate != null ? candidate : ctx;
+            warmStarted = true;
+            warmReadyLatch = new java.util.concurrent.CountDownLatch(1);
+        }
+        final java.util.concurrent.CountDownLatch latch = warmReadyLatch;
+        Thread warm = new Thread(() -> {
+            try {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
+                loadFromPrefs(app);
+            } finally {
+                latch.countDown();
+            }
+        }, "colgram-localread-init");
+        warm.setDaemon(true);
+        warm.start();
+    }
+
+    static boolean awaitInitForTest(long timeoutMs) {
+        try {
+            return warmReadyLatch.await(Math.max(0L, timeoutMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static boolean isOnMainThread() {
+        try {
+            android.os.Looper main = android.os.Looper.getMainLooper();
+            return main != null && main == android.os.Looper.myLooper();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static void ensureInit(Context ctx) {
         if (ctx == null || initialized) {
             return;
         }
+        init(ctx);
+        if (isOnMainThread()) {
+            return;
+        }
+        try {
+            warmReadyLatch.await(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void loadFromPrefs(Context app) {
         synchronized (LOCK) {
             if (initialized) {
                 return;
             }
             try {
-                Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
                 SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 prefs = sp;
                 if (sp != null) {
@@ -633,6 +690,8 @@ public final class ColgramLocalReadStore {
             READ_MENTION_IDS.clear();
             prefs = null;
             initialized = false;
+            warmStarted = false;
+            warmReadyLatch = new java.util.concurrent.CountDownLatch(0);
         }
     }
 }

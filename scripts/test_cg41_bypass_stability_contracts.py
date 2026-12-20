@@ -156,8 +156,8 @@ class TestCg41BypassStabilityContracts(unittest.TestCase):
 
     def test_06_dpi_bypass_and_ws_bridge_global_poisoner_fixes(self):
         dpi = (CORE_DIR / "ColgramDpiBypass.java").read_text(encoding="utf-8")
-        # P0-1 & CG46: HANDSHAKE_SLOTS == MAX_HANDSHAKE_POOL_THREADS (64), UEH on acceptThread, 40ms fast peek + parallel dial, offload fallbackNonWssAfterBadHeader
-        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 64;", dpi)
+        # P0-1 & CG46: HANDSHAKE_SLOTS == MAX_HANDSHAKE_POOL_THREADS (24), UEH on acceptThread, 40ms fast peek + parallel dial, offload fallbackNonWssAfterBadHeader
+        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 24;", dpi)
         self.assertIn("new java.util.concurrent.Semaphore(MAX_HANDSHAKE_POOL_THREADS)", dpi)
         self.assertIn("acceptThread.setUncaughtExceptionHandler(", dpi)
         self.assertIn("AMBIGUOUS_HOST_PEEK_TIMEOUT_MS = 40;", dpi)

@@ -47,6 +47,7 @@ LF_FILES = (
     CORE / "ColgramColemailerEngine.java",
     CORE / "ColgramForegroundService.java",
     CORE / "ColgramBootReceiver.java",
+    CORE / "ColgramInternalReceiver.java",
     CORE / "ColgramBootJobService.java",
     JAVA_TESTS / "ColgramCg43BroadcastBgTest.java",
     pathlib.Path(__file__).resolve(),
@@ -141,14 +142,24 @@ class TestCg43BroadcastBgContracts(unittest.TestCase):
         self.assertIn("ColgramColemailerEngine.isBackgroundBroadcastActive()", task_removed)
 
         br = _read_norm(CORE / "ColgramBootReceiver.java")
-        for sym in (
+        self.assertIn(
             'public static final String ACTION_BROADCAST_TICK = "org.colgram.messenger.ACTION_BROADCAST_TICK";',
-            "if (ACTION_BROADCAST_TICK.equals(action))",
+            br,
+            "ColgramBootReceiver must keep ACTION_BROADCAST_TICK constant for compatibility",
+        )
+        self.assertNotIn("dispatchBroadcastTick(", br, "Exported ColgramBootReceiver must not dispatch internal broadcast tick")
+        self.assertNotIn("ACTION_ENABLE_BYPASS", br, "Exported ColgramBootReceiver must not handle ACTION_ENABLE_BYPASS")
+        self.assertNotIn("ACTION_DOZE_KEEPALIVE", br, "Exported ColgramBootReceiver must not handle ACTION_DOZE_KEEPALIVE")
+
+        ir = _read_norm(CORE / "ColgramInternalReceiver.java")
+        for sym in (
+            "public static final String ACTION_BROADCAST_TICK = ColgramBootReceiver.ACTION_BROADCAST_TICK;",
+            "ACTION_BROADCAST_TICK.equals(action)",
             "goAsync()",
             '"onDozeBroadcastAlarm", Context.class, BroadcastReceiver.PendingResult.class',
             "pending.finish();",
         ):
-            self.assertIn(sym, br, f"ColgramBootReceiver missing {sym}")
+            self.assertIn(sym, ir, f"ColgramInternalReceiver missing {sym}")
 
         job = _read_norm(CORE / "ColgramBootJobService.java")
         for sym in (
@@ -171,6 +182,7 @@ class TestCg43BroadcastBgContracts(unittest.TestCase):
             "private static final int ACCOUNT_MASK_MAX_RETRIES = 5;",
             "private static final long ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS = 15_000L;",
             "private static final long QUEUED_DISPATCH_WAKELOCK_BUFFER_MS = 20_000L;",
+            "ColgramInternalReceiver.class",
             "ColgramBootReceiver.ACTION_BROADCAST_TICK",
             "PendingIntent.getBroadcast(",
             "AlarmManager.RTC_WAKEUP",

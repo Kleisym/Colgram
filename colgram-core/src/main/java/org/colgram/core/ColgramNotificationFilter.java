@@ -49,10 +49,13 @@ public final class ColgramNotificationFilter {
     private static final Pattern JOIN_CTA = p("\\b(?:присоединяй(?:ся|тесь)|заход(?:и|ите)|вступ(?:ай|айте)|залета(?:й|те))\\b");
     private static final Pattern DESTINATION = p("(?:t\\.me|telegram\\.me)/([a-z0-9_+/-]+)");
 
-    private static final Set<String> SUPPORTED_PACKAGES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+    private static final Set<String> OWN_PACKAGES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "org.colgram.messenger.web",
             "org.colgram.messenger",
-            "org.colgram.messenger.beta",
+            "org.colgram.messenger.beta"
+    )));
+
+    private static final Set<String> OTHER_TELEGRAM_PACKAGES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "org.telegram.messenger",
             "org.telegram.messenger.web",
             "org.telegram.messenger.beta",
@@ -69,7 +72,15 @@ public final class ColgramNotificationFilter {
     }
 
     public static boolean supportsPackage(String packageName) {
-        return packageName != null && SUPPORTED_PACKAGES.contains(packageName);
+        return supportsPackage(packageName, false);
+    }
+
+    public static boolean supportsPackage(String packageName, boolean includeOtherTelegramApps) {
+        if (packageName == null) {
+            return false;
+        }
+        return OWN_PACKAGES.contains(packageName)
+                || (includeOtherTelegramApps && OTHER_TELEGRAM_PACKAGES.contains(packageName));
     }
 
     static String foldHomoglyphs(String word) {
@@ -194,7 +205,13 @@ public final class ColgramNotificationFilter {
 
     public static boolean shouldDismiss(String packageName, boolean enabled, boolean summary,
                                         boolean ongoing, boolean group, String[] messages) {
-        if (!enabled || !supportsPackage(packageName) || summary || ongoing || !group
+        return shouldDismiss(packageName, enabled, summary, ongoing, group, messages, false);
+    }
+
+    public static boolean shouldDismiss(String packageName, boolean enabled, boolean summary,
+                                        boolean ongoing, boolean group, String[] messages,
+                                        boolean includeOtherTelegramApps) {
+        if (!enabled || !supportsPackage(packageName, includeOtherTelegramApps) || summary || ongoing || !group
                 || messages == null || messages.length == 0 || messages.length > MAX_MESSAGES) {
             return false;
         }

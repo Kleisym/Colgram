@@ -61,7 +61,17 @@ class Cg37DirectBypassContractsTest(unittest.TestCase):
         self.assertIn("PREWARM_MAIN_POOL.execute(", prewarm)
 
         # 4. Parallel sticky-first cold race (zero 2.85s sequential sticky stall)
-        dial_fresh = _extract_method(ws, "private static WsSession dialFreshInternal(")
+        dial_deleg = _extract_method(ws, "private static WsSession dialFreshInternal(")
+        self.assertIn("return dialFreshInternal(normDc, media, protector, fdProtector, deadlineMs, forPrewarm, softProtectFallback, null);", dial_deleg)
+        dial_fresh = _extract_method(
+            ws,
+            "private static WsSession dialFreshInternal(int normDc, boolean media,\n"
+            "                                               ColgramDohResolver.SocketProtector protector,\n"
+            "                                               ColgramNativeDesync.FdProtector fdProtector,\n"
+            "                                               long deadlineMs, boolean forPrewarm,\n"
+            "                                               boolean softProtectFallback,\n"
+            "                                               AtomicBoolean cancelled)",
+        )
         self.assertIn("buildStickyMergedColdRaceModes(", dial_fresh)
         self.assertIn("buildStickyMergedColdRaceDelaysMs(", dial_fresh)
         self.assertIn("ColgramNetworkWinnerCache.getActiveWinner()", dial_fresh)

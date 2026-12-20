@@ -25,7 +25,14 @@ OWNED_LF_FILES = [
     CORE_DIR / "ColgramWarpMasqueTunnel.java",
     CORE_DIR / "ColgramForegroundService.java",
     CORE_DIR / "ColgramProxyManager.java",
+    CORE_DIR / "ColgramProfileBuilder.java",
+    CORE_DIR / "ColgramWarpProfileBuilder.java",
+    CORE_DIR / "ColgramConfig.java",
+    CORE_DIR / "ColgramLocalReadStore.java",
+    CORE_DIR / "ColgramStorageSandbox.java",
+    CORE_DIR / "ColgramNotificationFilter.java",
     JAVA_TESTS_DIR / "ColgramCg46TransportSpeedTest.java",
+    JAVA_TESTS_DIR / "ColgramCg46HardeningTest.java",
     SCRIPTS_DIR / "test_cg46_transport_push_contracts.py",
 ]
 
@@ -146,6 +153,79 @@ class TestCg46TransportPushContracts(unittest.TestCase):
         if os.name == "nt":
             # Ensure native Windows hosts running this test don't inject CRLF into repo scripts
             self.assertNotIn(b"\r\n", (SCRIPTS_DIR / "test_cg46_transport_push_contracts.py").read_bytes())
+
+    def test_06_cg46_hardening_leaks_pools_epochs_ports_and_isolation(self) -> None:
+        dpi = (CORE_DIR / "ColgramDpiBypass.java").read_text(encoding="utf-8")
+        for sym in (
+            "AMBIGUOUS_HOST_FIRST_BYTE_TIMEOUT_MS = 150;",
+            "MAIN_DC_IMMEDIATE_CALLBACK_COOLDOWN_MS = 2_500L;",
+            "MAX_WORKER_POOL_THREADS = 48;",
+            "MAX_OVERFLOW_WORKER_THREADS = 48;",
+            "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
+            "MAX_HANDSHAKE_POOL_THREADS = 24;",
+            "MAX_SYSTEM_WIDE_HANDSHAKE_THREADS = 32;",
+            "MAX_DIAL_RACE_THREADS = 32;",
+            "MAX_L3_PROBE_THREADS = 8;",
+            "MAX_CATALOG_BYPASS_THREADS = 8;",
+            "SYSTEM_WIDE_TELEGRAM_RESERVED_CLIENTS = 32;",
+            "SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP = 24;",
+            "MAIN_DC_HEALTH_CALLBACK_EXECUTOR",
+            "lastMainDcControlRxTimestampMs",
+            "hasRecentMainDcAppRxWithin(",
+            "looksLikeTlsPrefixOrClientHello(",
+            "registerSpeculativeCancelFlag(",
+        ):
+            self.assertIn(sym, dpi, f"Missing hardening symbol in ColgramDpiBypass.java: {sym}")
+
+        ws = (CORE_DIR / "ColgramTelegramWsBridge.java").read_text(encoding="utf-8")
+        for sym in (
+            "HOT_POOL_IDLE_TTL_MS = 54_000L;",
+            "HOT_POOL_IDLE_REFRESH_MS = 48_000L;",
+            "HOT_POOL_CELLULAR_REFRESH_MS = 48_000L;",
+            "CELLULAR_HOT_POOL_MAX_TOTAL = 7;",
+            "coldPrewarmTargetOrder(",
+            "secondaryPrewarmOrder(",
+            "scheduleSecondaryPrewarmStaggered(",
+            "awaitLatchCancelable(",
+        ):
+            self.assertIn(sym, ws, f"Missing hardening symbol in ColgramTelegramWsBridge.java: {sym}")
+
+        mt = (CORE_DIR / "ColgramWarpMasqueTunnel.java").read_text(encoding="utf-8")
+        for sym in (
+            "final AtomicLong expectedEpochCounter",
+            "epochCheck.get() != expectedEpoch",
+            "BULK_ENROL_BACKOFF_BASE_MS = 30_000L;",
+            "BULK_ENROL_BACKOFF_MAX_MS = 5L * 60_000L;",
+            "computeBulkEnrolBackoffMs(",
+            "isBulkEnrolBackoffActiveAt(",
+        ):
+            self.assertIn(sym, mt, f"Missing hardening symbol in ColgramWarpMasqueTunnel.java: {sym}")
+
+        pm = (CORE_DIR / "ColgramProxyManager.java").read_text(encoding="utf-8")
+        self.assertIn("coldStartLocalBaseRouteEnsured", pm)
+        self.assertIn("notifyMainDcHealthCallback(true, safeElapsedRealtime())", pm)
+        self.assertNotIn("notifyMainDcHealthCallback(true, safeClockMs())", pm)
+
+        pb = (CORE_DIR / "ColgramProfileBuilder.java").read_text(encoding="utf-8")
+        wpb = (CORE_DIR / "ColgramWarpProfileBuilder.java").read_text(encoding="utf-8")
+        self.assertIn("resolveLocalMixedInboundPort()", pb)
+        self.assertIn("ColgramProfileBuilder.resolveLocalMixedInboundPort()", wpb)
+
+        cfg = (CORE_DIR / "ColgramConfig.java").read_text(encoding="utf-8")
+        self.assertIn("exclude_stock_tg_from_vpn", cfg)
+        self.assertIn("filter_other_tg_apps", cfg)
+        self.assertNotIn(".commit()", cfg)
+
+        nf = (CORE_DIR / "ColgramNotificationFilter.java").read_text(encoding="utf-8")
+        self.assertIn("OWN_PACKAGES", nf)
+        self.assertIn("OTHER_TELEGRAM_PACKAGES", nf)
+        self.assertIn("supportsPackage(String packageName, boolean includeOtherTelegramApps)", nf)
+
+        lrs = (CORE_DIR / "ColgramLocalReadStore.java").read_text(encoding="utf-8")
+        self.assertIn("colgram-localread-init", lrs)
+
+        ss = (CORE_DIR / "ColgramStorageSandbox.java").read_text(encoding="utf-8")
+        self.assertIn("lastWritableProbePath", ss)
 
 
 if __name__ == "__main__":

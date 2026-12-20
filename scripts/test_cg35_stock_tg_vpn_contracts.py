@@ -43,7 +43,8 @@ class Cg35StockTgVpnContractsTest(unittest.TestCase):
             "private void applyPackage(", 1
         )[0]
         self.assertIn("applyPackage(builder, getPackageName(), false);", open_body)
-        self.assertIn("shouldExcludePackageInSystemDpi(getPackageName(), name)", open_body)
+        self.assertIn("shouldExcludePackageInSystemDpi(getPackageName(), name, excludeStockTg)", open_body)
+        self.assertIn("return shouldExcludePackageInSystemDpi(ownPackage, candidatePackage, false);", vpn)
 
     def test_profile_builder_routes_all_telegram_dc_cidrs_and_domains_to_bridge_and_exempts_voip_udp(self) -> None:
         pb = _read(CORE / "ColgramProfileBuilder.java")

@@ -242,9 +242,10 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         flo = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java")
         self.assertIn("boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", flo)
         self.assertNotIn("isSmallOrThumbOrAvatar ? 2 : 3", flo)
+        self.assertIn("if (isSmallOrThumbOrAvatar)", flo)
+        self.assertIn("maxDownloadRequests = 2;", flo)
         self.assertIn("maxDownloadRequests = 6;", flo)
-        self.assertIn("downloadChunkSizeBig = 1024 * 128;", flo)
-        self.assertIn("maxDownloadRequests = 8;", flo)
+        self.assertIn("downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;", flo)
         self.assertIn("req.cdn_supported = colgramIsCdnAllowed();", flo)
         self.assertIn("colgramMarkCdnFailedOnCurrentNetwork();", flo)
         self.assertNotIn("req.cdn_supported = !org.colgram.core.ColgramDpiBypass.isBound();", flo)
@@ -258,8 +259,8 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
 
         fpq = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
         self.assertIn("(ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
-        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-        self.assertIn(": (type == TYPE_LARGE ? 4 : 8));", fpq)
+        self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq)
+        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
 
         il = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
         self.assertIn('new DispatchQueuePriority("cacheOutQueue", 3)', il)

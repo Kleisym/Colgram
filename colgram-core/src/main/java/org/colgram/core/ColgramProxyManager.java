@@ -787,13 +787,18 @@ public class ColgramProxyManager {
         try {
             ProxyItem savedAtBoot = loadStartupSavedProxy(appContext);
             startupSavedProxy = savedAtBoot;
+            boolean syncLocalBaseEnsured = false;
             if (!hasExternalSavedStartupProxy(savedAtBoot) && ColgramDpiBypass.isBound()) {
                 if (shouldDetachLocalBaseForOverlay(appContext)) {
                     try { detachLocalBaseRouteForOverlay(appContext, "cold-start-overlay"); } catch (Throwable t) { Log.e(TAG, "Sync detachLocalBaseRouteForOverlay failed", t); }
                 } else if (!ColgramConfig.isWarpEnabled()) {
-                    try { ensureLocalBaseRoute(appContext); } catch (Throwable t) { Log.e(TAG, "Sync ensureLocalBaseRoute failed", t); }
+                    try {
+                        ensureLocalBaseRoute(appContext);
+                        syncLocalBaseEnsured = true;
+                    } catch (Throwable t) { Log.e(TAG, "Sync ensureLocalBaseRoute failed", t); }
                 }
             }
+            coldStartLocalBaseRouteEnsured.set(syncLocalBaseEnsured);
         } catch (Throwable t) {
             Log.e(TAG, "Cold-start proxy route setup failed", t);
         }
@@ -809,9 +814,12 @@ public class ColgramProxyManager {
                 if (ColgramDpiBypass.awaitReady(500L)
                         && !hasExternalSavedStartupProxy(startupSavedProxy)
                         && !ColgramConfig.isWarpEnabled()
-                        && currentActiveProxy == null) {
-                    if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(appContext));
-                    else ensureLocalBaseRoute(appContext);
+                        && currentActiveProxy == null
+                        && !coldStartLocalBaseRouteEnsured.get()) {
+                    if (coldStartLocalBaseRouteEnsured.compareAndSet(false, true)) {
+                        if (mainHandler != null) mainHandler.post(() -> ensureLocalBaseRoute(appContext));
+                        else ensureLocalBaseRoute(appContext);
+                    }
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "Early DPI startImmediately failed", t);
@@ -1979,7 +1987,9 @@ public class ColgramProxyManager {
             if (!ColgramConfig.isWarpEnabled() && !isUserProxyDisabled()
                     && saved != null && !isInternalLoopbackEndpoint(saved)) {
                 selectUserProxyForEpoch(appContext, saved, startupEpoch, false);
-            } else ensureLocalBaseRoute(appContext);
+            } else if (!coldStartLocalBaseRouteEnsured.getAndSet(true)) {
+                ensureLocalBaseRoute(appContext);
+            }
         });
         if (mainHandler != null) mainHandler.post(startupRouteAction);
         else startupRouteAction.run();
@@ -8199,7 +8209,7 @@ public static void reportProxyFailure() {
                         ColgramTelegramWsBridge.racePrewarmMainDcsBlocking(180L);
                     }
                     ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
-                    ColgramDpiBypass.notifyMainDcHealthCallback(true, safeClockMs());
+                    ColgramDpiBypass.notifyMainDcHealthCallback(true, safeElapsedRealtime());
                     tgnetCheckConnection();
                     triggerMessagesControllerDifferenceRecovery();
                     tgnetSoftResume("post-wake connected-quiet-rx reaped=" + (r1 + r2)
@@ -8325,7 +8335,7 @@ public static void reportProxyFailure() {
                                 ColgramDpiBypass.isCellularNetwork() ? 200L : 140L);
                     }
                     ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
-                    ColgramDpiBypass.notifyMainDcHealthCallback(true, safeClockMs());
+                    ColgramDpiBypass.notifyMainDcHealthCallback(true, safeElapsedRealtime());
                     tgnetCheckConnection();
                     triggerMessagesControllerDifferenceRecovery();
                 }
@@ -8420,7 +8430,7 @@ public static void reportProxyFailure() {
                     }
                     if (staleConnectedPushRx) {
                         ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
-                        ColgramDpiBypass.notifyMainDcHealthCallback(true, safeClockMs());
+                        ColgramDpiBypass.notifyMainDcHealthCallback(true, safeElapsedRealtime());
                         tgnetCheckConnection();
                         triggerMessagesControllerDifferenceRecovery();
                     }
@@ -10834,6 +10844,16 @@ public static void reportProxyFailure() {
                 }
             });
         } catch (Throwable ignored) {}
+    }
+
+    private static final AtomicBoolean coldStartLocalBaseRouteEnsured = new AtomicBoolean(false);
+
+    private static long safeElapsedRealtime() {
+        try {
+            return SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {
+            return System.nanoTime() / 1_000_000L;
+        }
     }
 
     private static long safeClockMs() {

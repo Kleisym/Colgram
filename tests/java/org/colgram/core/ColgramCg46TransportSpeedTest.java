@@ -169,6 +169,7 @@ public final class ColgramCg46TransportSpeedTest {
 
             check(ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 42_000L, true),
                     "Live idle Main-DC/Push session >= 42s with active/Always-Bg MUST trigger health callback");
+            awaitCount(cbCount, 1, 1500L);
             checkEq(1, cbCount.get(), "Health callback count must increment to 1");
 
             // Throttled within 10s cooldown
@@ -179,6 +180,7 @@ public final class ColgramCg46TransportSpeedTest {
             // Fires again once 10s cooldown expires while still idle
             check(ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 52_000L, true),
                     "Proactive health callback must re-fire after 10s cooldown while still idle");
+            awaitCount(cbCount, 2, 1500L);
             checkEq(2, cbCount.get(), "Health callback count must reach 2 after cooldown");
 
             // Control RX shifts the 42s idle deadline forward
@@ -187,6 +189,7 @@ public final class ColgramCg46TransportSpeedTest {
                     "Control RX must extend the 42s idle window relative to latest activity");
             check(ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 87_000L, true),
                     "Idle threshold must trigger again 42s after control RX");
+            awaitCount(cbCount, 3, 1500L);
             checkEq(3, cbCount.get(), "Health callback count must reach 3");
 
             // Unexpected upstream EOF/RST fires IMMEDIATELY even inside proactive 10s cooldown!
@@ -194,6 +197,7 @@ public final class ColgramCg46TransportSpeedTest {
                     "Clean client close must NOT trigger unexpected upstream drop callback");
             check(ColgramDpiBypass.onMainDcUpstreamClosedUnexpectedly(tracked, false),
                     "Unexpected upstream EOF/RST on live Main-DC must trigger callback IMMEDIATELY");
+            awaitCount(cbCount, 4, 1500L);
             checkEq(4, cbCount.get(), "Unexpected upstream drop must bypass 10s proactive cooldown");
         } finally {
             ColgramDpiBypass.unregisterActiveSession(tracked);
@@ -382,7 +386,20 @@ public final class ColgramCg46TransportSpeedTest {
                 "Connected state with stale Push RX (>=28s) on wake must trigger recovery");
         check(!ColgramProxyManager.shouldRecoverStaleConnectedOnWake(3, true),
                 "Connected state with fresh Push RX (<28s) on wake needs no stale recovery");
+        // Non-connected state uses normal reconnect path
         check(!ColgramProxyManager.shouldRecoverStaleConnectedOnWake(1, false),
                 "Non-connected state uses normal reconnect path");
+    }
+
+    private static void awaitCount(AtomicInteger counter, int target, long timeoutMs) {
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        while (counter.get() < target && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(5L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 }

@@ -2995,7 +2995,6 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsBig = 4;
                 maxDownloadRequestsAnimation = 4;
             }""",
-        ],
         """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
@@ -3021,7 +3020,37 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsBig = 6;
                 maxDownloadRequestsAnimation = 6;
             }""",
-        "FileLoadOperation.java transport-tiered chunks and pipelined request depth (Wi-Fi 8/8/8+512KB, cellular 6/6/6+32/64/128KB)",
+        ],
+        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        boolean colgramIsLargeStream = !isSmallOrThumbOrAvatar && totalBytesCount > 1024L * 1024L;
+        if (boost && !forceSmallChunk) {
+            if (isSmallOrThumbOrAvatar) {
+                downloadChunkSize = 1024 * 32;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = 2;
+                maxDownloadRequestsBig = 2;
+                maxDownloadRequestsAnimation = 2;
+            } else if (colgramWifi) {
+                downloadChunkSize = 1024 * 128;
+                downloadChunkSizeBig = colgramIsLargeStream ? 1024 * 512 : 1024 * 128;
+                maxDownloadRequests = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;
+            } else {
+                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow();
+                downloadChunkSize = 1024 * 64;
+                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;
+                maxDownloadRequests = colgramFastCellStream ? 6 : 3;
+                maxDownloadRequestsBig = colgramFastCellStream ? 6 : 3;
+                maxDownloadRequestsAnimation = colgramFastCellStream ? 6 : 3;
+            }""",
+        "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
     )
     eol_patch_fn(
         file_load_op,
@@ -3312,13 +3341,18 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             max = Math.max(max, colgramWifiQueue
                     ? (type == TYPE_LARGE ? 4 : 8)
                     : (type == TYPE_LARGE ? 2 : 4));""",
-        ],
-        """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
+            """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
                     && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
             max = Math.max(max, colgramWifiQueue
                     ? (type == TYPE_LARGE ? 4 : 8)
                     : (type == TYPE_LARGE ? 4 : 8));""",
-        "FileLoaderPriorityQueue.java transport-tiered concurrency (cellular 4/8, Wi-Fi 4/8)",
+        ],
+        """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
+                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
+            max = Math.max(max, colgramWifiQueue
+                    ? (type == TYPE_LARGE ? 3 : 6)
+                    : (type == TYPE_LARGE ? 2 : 4));""",
+        "FileLoaderPriorityQueue.java balanced concurrency for tgnet DOWNLOAD_CONNECTIONS_COUNT=2 (Wi-Fi 3/6, cellular 2/4)",
     )
 
     # 10. ImageLoader.java: cacheOutQueue/cacheThumbOutQueue threads (3/2) + dedicated Lottie queue.

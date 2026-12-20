@@ -908,6 +908,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
         joiningChatIds.clear();
         chatCacheById.clear();
+        clearOpenHandoffsForAccount(currentAccount);
         if (activeBottomSheet != null) {
             try {
                 activeBottomSheet.dismiss();
@@ -961,13 +962,6 @@ public class ColgramNewsFeedActivity extends BaseFragment
             ConnectionsManager.getInstance(currentAccount).cancelRequestsForGuid(classGuid);
         } catch (Throwable ignored) {}
         synchronized (activeReqIds) {
-            for (Integer reqId : activeReqIds) {
-                if (reqId != null && reqId != 0) {
-                    try {
-                        ConnectionsManager.getInstance(currentAccount).cancelRequest(reqId, true);
-                    } catch (Throwable ignored) {}
-                }
-            }
             activeReqIds.clear();
         }
         remoteSearchGlobalReqId = 0;
@@ -2110,7 +2104,91 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
     }
 
-    private final java.util.HashSet<String> persistedNewsMessageKeys = new java.util.HashSet<>();
+    private static final int MAX_PERSISTED_NEWS_KEYS = 8192;
+    private final java.util.LinkedHashMap<Long, Boolean> persistedNewsMessageKeys = new java.util.LinkedHashMap<Long, Boolean>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<Long, Boolean> eldest) {
+            return size() > MAX_PERSISTED_NEWS_KEYS;
+        }
+    };
+
+    private static long packNewsMessageKey(long dialogId, int msgId) {
+        return ((dialogId & 0xFFFFFFFFFL) << 28) | (msgId & 0x0FFFFFFFL);
+    }
+
+    public static final class OpenHandoff {
+        public final int account;
+        public final long chatId;
+        public final int msgId;
+        public final @Nullable TLRPC.Chat chat;
+        public final @Nullable MessageObject previewMessage;
+        final long createdUptimeMs;
+
+        OpenHandoff(int account, long chatId, int msgId, @Nullable TLRPC.Chat chat, @Nullable MessageObject previewMessage, long createdUptimeMs) {
+            this.account = account;
+            this.chatId = chatId;
+            this.msgId = msgId;
+            this.chat = chat;
+            this.previewMessage = previewMessage;
+            this.createdUptimeMs = createdUptimeMs;
+        }
+    }
+
+    private static final int MAX_OPEN_HANDOFFS = 4;
+    private static final long OPEN_HANDOFF_TTL_MS = 10_000L;
+    private static final java.util.LinkedHashMap<Long, OpenHandoff> OPEN_HANDOFFS = new java.util.LinkedHashMap<Long, OpenHandoff>(8, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<Long, OpenHandoff> eldest) {
+            return size() > MAX_OPEN_HANDOFFS;
+        }
+    };
+
+    private static long packHandoffKey(int account, long chatId) {
+        return ((account & 0x7L) << 60) | (chatId & 0x0FFFFFFFFFFFFFFFL);
+    }
+
+    private static void putOpenHandoff(int account, long chatId, int msgId, @Nullable TLRPC.Chat chat, @Nullable MessageObject previewMessage) {
+        if (chatId <= 0L || (chat == null && previewMessage == null)) {
+            return;
+        }
+        long key = packHandoffKey(account, chatId);
+        OpenHandoff entry = new OpenHandoff(account, chatId, msgId, chat, previewMessage, SystemClock.uptimeMillis());
+        synchronized (OPEN_HANDOFFS) {
+            OPEN_HANDOFFS.put(key, entry);
+        }
+    }
+
+    @Nullable
+    public static OpenHandoff consumeOpenHandoff(int account, long chatId) {
+        if (chatId <= 0L) {
+            return null;
+        }
+        long key = packHandoffKey(account, chatId);
+        OpenHandoff entry;
+        synchronized (OPEN_HANDOFFS) {
+            entry = OPEN_HANDOFFS.remove(key);
+        }
+        if (entry == null) {
+            return null;
+        }
+        long ageMs = SystemClock.uptimeMillis() - entry.createdUptimeMs;
+        if (ageMs < 0L || ageMs > OPEN_HANDOFF_TTL_MS) {
+            return null;
+        }
+        return entry;
+    }
+
+    private static void clearOpenHandoffsForAccount(int account) {
+        synchronized (OPEN_HANDOFFS) {
+            java.util.Iterator<java.util.Map.Entry<Long, OpenHandoff>> it = OPEN_HANDOFFS.entrySet().iterator();
+            while (it.hasNext()) {
+                OpenHandoff h = it.next().getValue();
+                if (h == null || h.account == account) {
+                    it.remove();
+                }
+            }
+        }
+    }
 
     private void persistChannelBatchToStorage(MessagesController mc, long dialogId, @Nullable TLRPC.messages_Messages res) {
         // colgram-cg46-news-persist-batch
@@ -2119,15 +2197,13 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
         TLRPC.TL_messages_messages persistRes = new TLRPC.TL_messages_messages();
         synchronized (persistedNewsMessageKeys) {
-            if (persistedNewsMessageKeys.size() > 8192) {
-                persistedNewsMessageKeys.clear();
-            }
             for (int i = 0, n = res.messages.size(); i < n; i++) {
                 TLRPC.Message m = res.messages.get(i);
                 if (m == null || m.id <= 0 || m instanceof TLRPC.TL_messageEmpty) {
                     continue;
                 }
-                if (persistedNewsMessageKeys.add(dialogId + ":" + m.id)) {
+                boolean canTrack = dialogId > -(1L << 35) && dialogId < (1L << 35) && m.id < (1 << 28);
+                if (!canTrack || persistedNewsMessageKeys.put(packNewsMessageKey(dialogId, m.id), Boolean.TRUE) == null) {
                     persistRes.messages.add(m);
                 }
             }
@@ -2196,6 +2272,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (isSafeFullChat(memChat) && !mc.checkCanOpenChat(args, this, msgObj)) {
             return;
         }
+        TLRPC.Chat handoffChat = (dispChat != null && dispChat.id == chatId) ? dispChat : memChat;
+        putOpenHandoff(currentAccount, chatId, msgId, handoffChat, msgObj);
         if (msgObj != null) {
             presentFragment(DialogsActivity.highlightFoundQuote(new ChatActivity(args), msgObj));
         } else {

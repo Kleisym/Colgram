@@ -82,7 +82,11 @@ class Cg36StabilityThermalContractsTest(unittest.TestCase):
         fg = _read(fg_path)
         self.assertIn('new HandlerThread("colgram-fg-worker", Process.THREAD_PRIORITY_BACKGROUND)', fg)
         self.assertIn("wt.quitSafely();", fg)
-        self.assertIn("handler.post(this::ensurePollers);", fg)
+        self.assertIn("Handler h = ensureWorkerThread();", fg)
+        self.assertIn("h.post(() -> {", fg)
+        self.assertIn("ensurePollers();", fg)
+        on_start = fg.split("public int onStartCommand(", 1)[1].split("return START_STICKY;", 1)[0]
+        self.assertLess(on_start.index("h.post(() -> {"), on_start.index("ensurePollers();"))
 
         bs_path = CORE / "ColgramBotSync.java"
         _assert_eol(self, bs_path, expect_crlf=False)

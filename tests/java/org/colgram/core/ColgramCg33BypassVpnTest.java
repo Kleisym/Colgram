@@ -164,8 +164,8 @@ public final class ColgramCg33BypassVpnTest {
     }
 
     private static void testIsolatedL3ProbePoolAndBoundedTargets() throws Exception {
-        check(ColgramDpiBypass.maxL3ProbeThreadsForTest() == 12,
-                "Dedicated l3ProbePool must be bounded to 12 threads");
+        check(ColgramDpiBypass.maxL3ProbeThreadsForTest() == 8,
+                "Dedicated l3ProbePool must be bounded to 8 threads");
         CountDownLatch ran = new CountDownLatch(1);
         check(ColgramDpiBypass.executeL3Probe(ran::countDown), "executeL3Probe must accept tasks");
         check(ran.await(2, TimeUnit.SECONDS), "l3ProbePool task must execute promptly");
@@ -299,10 +299,10 @@ public final class ColgramCg33BypassVpnTest {
     }
 
     private static void testSystemWidePoolsHalfCloseReaperAndCallListenerCap() throws Exception {
-        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 512,
-                "MAX_SYSTEM_WIDE_WORKER_THREADS must be 512 (2x SYSTEM_WIDE_CLIENT_CAP)");
-        check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 96,
-                "MAX_DIAL_RACE_THREADS must be 96");
+        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 128,
+                "MAX_SYSTEM_WIDE_WORKER_THREADS must be 128");
+        check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 32,
+                "MAX_DIAL_RACE_THREADS must be 32");
         check(ColgramDpiBypass.postHalfCloseTimeoutMs(true) == 4_000,
                 "systemWide half-close drain timeout must be 4000ms");
         check(ColgramDpiBypass.postHalfCloseTimeoutMs(false) == 15_000,

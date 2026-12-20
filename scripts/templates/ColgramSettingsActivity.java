@@ -322,6 +322,8 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int autoProxyRow;
     private int ipv6BypassRow;
     private int dcRemapRow;
+    private int excludeStockTgFromVpnRow;
+    private int filterOtherTgAppsRow;
     private int networkSectionRow;
 
     private int sandboxHeaderRow;
@@ -531,6 +533,8 @@ public class ColgramSettingsActivity extends BaseFragment {
         autoProxyRow = -1;
         ipv6BypassRow = -1;
         dcRemapRow = -1;
+        excludeStockTgFromVpnRow = -1;
+        filterOtherTgAppsRow = -1;
         networkSectionRow = -1;
         sandboxHeaderRow = -1;
         sandboxStorageRow = -1;
@@ -619,6 +623,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 relayUrlRow = rowCount++;
                 ipv6BypassRow = rowCount++;
                 dcRemapRow = rowCount++;
+                excludeStockTgFromVpnRow = rowCount++;
             }
             networkSectionRow = rowCount++;
         } else if (category == CATEGORY_PRIVACY) {
@@ -665,6 +670,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             antiReactionsRow = rowCount++;
             antiSpamRow = rowCount++;
             colgramNotificationsRow = rowCount++;
+            filterOtherTgAppsRow = rowCount++;
             quickBarRow = rowCount++;
             bypassNoForwardsRow = rowCount++;
             forwardNoQuoteRow = rowCount++;
@@ -1308,6 +1314,22 @@ public class ColgramSettingsActivity extends BaseFragment {
                 });
             } else if (position == colgramNotificationsRow) {
                 presentFragment(new ColgramNotificationsActivity());
+            } else if (position == filterOtherTgAppsRow) {
+                boolean val = !ColgramConfig.isFilterOtherTelegramAppsEnabled();
+                ColgramConfig.setFilterOtherTelegramAppsEnabled(val);
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(val);
+                }
+            } else if (position == excludeStockTgFromVpnRow) {
+                boolean val = !ColgramConfig.isExcludeStockTelegramFromVpn();
+                ColgramConfig.setExcludeStockTelegramFromVpn(val);
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(val);
+                }
+                ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
+                        val ? "Обычный Telegram исключён из VPN/обхода (применится при переподключении)"
+                                : "Обычный Telegram снова идёт через VPN/обход (применится при переподключении)",
+                        false);
             } else if (position == antiReactionsRow) {
                 ColgramAntiReactionsHelper.showAntiReactionsSettingsSheet(this, () -> {
                     if (listAdapter != null && antiReactionsRow >= 0) {
@@ -1648,6 +1670,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (fakeChatToggleRow >= 0) listAdapter.notifyItemChanged(fakeChatToggleRow);
                 if (fakeChatListRow >= 0) listAdapter.notifyItemChanged(fakeChatListRow);
                 if (antiReactionsRow >= 0) listAdapter.notifyItemChanged(antiReactionsRow);
+                if (batteryAutostartRow >= 0) listAdapter.notifyItemChanged(batteryAutostartRow);
             }
         }
         lastVisibleNetworkState = buildVisibleNetworkState();
@@ -1971,18 +1994,47 @@ public class ColgramSettingsActivity extends BaseFragment {
     private void openBatteryAndAutostartSettings() {
         Context ctx = getParentActivity();
         if (ctx == null) return;
+        String pkg = ctx.getPackageName();
         if (android.os.Build.VERSION.SDK_INT >= 23
                 && !org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(ctx)) {
-            org.colgram.core.ColgramForegroundService.requestBatteryExemption(ctx);
-            return;
+            boolean launched = false;
+            try {
+                android.content.Intent req = new android.content.Intent(
+                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                req.setData(android.net.Uri.parse("package:" + pkg));
+                req.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (ctx.getPackageManager().resolveActivity(req, 0) != null) {
+                    ctx.startActivity(req);
+                    launched = true;
+                }
+            } catch (Throwable ignored) {}
+            if (!launched) {
+                try {
+                    android.content.Intent list = new android.content.Intent(
+                            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                    list.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                    if (ctx.getPackageManager().resolveActivity(list, 0) != null) {
+                        ctx.startActivity(list);
+                        launched = true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (launched) {
+                ColgramUiKit.showNotice(this, R.drawable.settings_power,
+                        "Шаг 1/2: отключите ограничение батареи. После возврата нажмите ещё раз для автозапуска.",
+                        true);
+                return;
+            }
         }
-        String pkg = ctx.getPackageName();
         android.content.ComponentName[] oemAutostarts = {
                 new android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
                 new android.content.ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
                 new android.content.ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"),
+                new android.content.ComponentName("com.realme.securitycenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+                new android.content.ComponentName("com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"),
                 new android.content.ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
                 new android.content.ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+                new android.content.ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
                 new android.content.ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity")
         };
         for (android.content.ComponentName cn : oemAutostarts) {
@@ -1991,6 +2043,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 i.setComponent(cn);
                 i.putExtra("package_name", pkg);
                 if (ctx.getPackageManager().resolveActivity(i, 0) != null) {
+                    ColgramUiKit.showNotice(this, R.drawable.settings_power,
+                            "Шаг 2/2: включите автозапуск Colgram для работы после перезагрузки.",
+                            false);
                     ctx.startActivity(i);
                     return;
                 }
@@ -3136,7 +3191,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             return position == cloakEnabledRow || position == cloakModelRow || position == sessionHygieneRow ||
                    position == antiDeleteRow || position == antiDeleteSelfRow || position == antiDeleteHighlightRow || position == antiDeleteWipeRow || position == preserveMediaRow || position == editHistoryRow || position == autoHidePhoneRow || position == saveOneTimeMediaRow || position == hideScreenshotNotifyRow || position == forwardNoQuoteRow || position == showMessageSecondsRow || position == showMessageIdRow ||
                    position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == antiReactionsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
-                   position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow ||
+                   position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow || position == excludeStockTgFromVpnRow || position == filterOtherTgAppsRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
                    position == sandboxStorageRow || position == sandboxFilesRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == menuEffectsRow || position == alwaysBackgroundRow || position == batteryAutostartRow || position == settingsBackupRow ||
                    position == defenderRow || position == botRealtimeRow || position == botTestRow || position == postButtonsRow || position == pluginsRow ||
@@ -3601,7 +3656,21 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndCheck(
                                 "Обход без прокси: звонить на доступный адрес Telegram",
-                                ColgramConfig.isDcRemapEnabled(), false);
+                                ColgramConfig.isDcRemapEnabled(), true);
+                    } else if (position == excludeStockTgFromVpnRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_SLATE, R.drawable.outline_shield_check);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck(
+                                "Исключить обычный Telegram из VPN/обхода",
+                                "Не направлять org.telegram.messenger через системный обход и WARP",
+                                ColgramConfig.isExcludeStockTelegramFromVpn(), true, false);
+                    } else if (position == filterOtherTgAppsRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_SLATE, R.drawable.msg_notifications);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck(
+                                "Фильтровать уведомления других Telegram",
+                                "Отменять рекламу и в обычном Telegram / форках (по умолчанию только Colgram)",
+                                ColgramConfig.isFilterOtherTelegramAppsEnabled(), true, true);
                     } else if (position == systemDpiRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_EMERALD, R.drawable.outline_shield_check);
                         Context ctx = getContext();
@@ -3685,7 +3754,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.settings_power, ColgramMenuChrome.COLOR_EMERALD);
                         boolean exempt = org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(getContext());
                         settingsCell.setTextAndValue("Эко-фон 24/7 и автозапуск",
-                                exempt ? "вкл" : "настроить", true);
+                                exempt ? "вкл · автозапуск" : "нужно разрешение", true);
                     } else if (position == antiSpamRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_block, ColgramMenuChrome.COLOR_CRIMSON);
                         settingsCell.setTextAndValue("Антиспам и Colemailer",
@@ -3735,7 +3804,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                                         : "Скрытие номера, контакты, одноразовые медиа, FLAG_SECURE, подтверждения (" + privacyAdvCount + ")",
                                 R.drawable.msg_secret, ColgramMenuChrome.COLOR_SLATE, false);
                     } else if (position == networkAdvancedToggleRow) {
-                        int networkAdvCount = 15;
+                        int networkAdvCount = 16;
                         ColgramMenuChrome.applyDetailIcon(detailCell,
                                 networkAdvancedExpanded ? "Скрыть расширенные настройки сети" : "Расширенные настройки сети и прокси",
                                 networkAdvancedExpanded

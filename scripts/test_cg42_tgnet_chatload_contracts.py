@@ -226,7 +226,7 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             )
 
             t9_idx = ca.index("// colgram-cg42-ninesec-no-global-nuke")
-            t9_win = ca[t9_idx : t9_idx + 7200]
+            t9_win = ca[t9_idx : t9_idx + 12000]
             kick_branch = t9_win.split("if (colgramDeferForConnect || colgramCanKickRetry)", 1)[1]
             before_can_kick = kick_branch.split("if (colgramCanKickRetry)", 1)[0]
             self.assertNotIn(
@@ -344,10 +344,11 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             flo = _read_norm(work / REL_FILES["flo"])
             upd_fn = _extract_method(flo, "private void updateParams()")
             self.assertIn("// colgram-cg42-keep-cellular-download-cap", upd_fn)
+            self.assertIn("// colgram-cg46-media-hol-fix", upd_fn)
             self.assertNotIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", upd_fn)
-            self.assertIn("colgramNetType != StatsController.TYPE_MOBILE", upd_fn)
+            self.assertNotIn("colgramNetType != StatsController.TYPE_MOBILE", upd_fn)
             self.assertIn("!ApplicationLoader.isConnectionSlow()", upd_fn)
-            self.assertIn("!org.colgram.core.ColgramDpiBypass.isCellularNetwork()", upd_fn)
+            self.assertIn("maxDownloadRequests = 2;", upd_fn)
             self.assertIn("maxDownloadRequests = 6;", upd_fn)
             self.assertEqual(
                 upd_fn.count("downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;"),
@@ -519,6 +520,7 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             self.assertEqual(ap.PATCH_MISSES, [])
             self.assertEqual(flo_path.read_bytes(), flo_p1)
             self.assertIn("// colgram-cg42-keep-cellular-download-cap", _read_norm(flo_path))
+            self.assertIn("// colgram-cg46-media-hol-fix", _read_norm(flo_path))
             self.assertIn("maxDownloadRequests = 6;", _read_norm(flo_path))
 
 

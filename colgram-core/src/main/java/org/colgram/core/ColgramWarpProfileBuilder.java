@@ -314,7 +314,7 @@ public final class ColgramWarpProfileBuilder {
                 .put("type", "mixed")
                 .put("tag", "mixed-in")
                 .put("listen", "127.0.0.1")
-                .put("listen_port", 2080));
+                .put("listen_port", ColgramProfileBuilder.resolveLocalMixedInboundPort()));
         return inbounds;
     }
 }

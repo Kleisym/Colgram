@@ -237,9 +237,9 @@ public final class ColgramCg41GlobalPoisonTest {
     }
 
     private static void testPoisoner1HandshakeAndPools() {
-        // P0-1: HANDSHAKE_SLOTS == MAX_HANDSHAKE_POOL_THREADS (64/64)
-        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 64,
-                "MAX_HANDSHAKE_POOL_THREADS must be 64, got " + ColgramDpiBypass.maxHandshakePoolThreadsForTest());
+        // P0-1: HANDSHAKE_SLOTS == MAX_HANDSHAKE_POOL_THREADS (24/24)
+        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 24,
+                "MAX_HANDSHAKE_POOL_THREADS must be 24, got " + ColgramDpiBypass.maxHandshakePoolThreadsForTest());
         check(ColgramDpiBypass.handshakeSlotsCapForTest() == ColgramDpiBypass.maxHandshakePoolThreadsForTest(),
                 "HANDSHAKE_SLOTS must equal MAX_HANDSHAKE_POOL_THREADS so accepted sockets aren't RST-stormed");
 

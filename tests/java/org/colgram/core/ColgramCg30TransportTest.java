@@ -328,11 +328,11 @@ public final class ColgramCg30TransportTest {
         check(eco[0] == 27 && eco[3] == 28_000, "Cellular ECO keepalive must be 27s / 28000ms");
         check(doze[0] == 120 && doze[3] == 45_000, "Cellular DOZE keepalive must be 120s / 45000ms");
 
-        // 8. Right-sized thread pools (CG33: dialRacePool=96, sysWide=512; CG41 P0-1: handshakePool=64 == HANDSHAKE_SLOTS)
-        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 96, "workerPool cap must be 96");
-        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 64, "handshakePool cap must be 64");
-        check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 96, "dialRacePool cap must be 96");
-        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 512, "systemWideWorkerPool cap must be 512");
+        // 8. Right-sized thread pools (CG46 tightened: worker=48, handshake=24 == HANDSHAKE_SLOTS, dialRace=32, sysWide=128)
+        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 48, "workerPool cap must be 48");
+        check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 24, "handshakePool cap must be 24");
+        check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 32, "dialRacePool cap must be 32");
+        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 128, "systemWideWorkerPool cap must be 128");
     }
 
     private static final class OpenDummySocket extends Socket {

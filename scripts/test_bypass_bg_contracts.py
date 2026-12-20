@@ -72,11 +72,11 @@ def extract_method(source: str, signature_prefix: str) -> str:
 class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
     def test_dpi_bypass_pool_split_reverse_eviction_prewarm_and_buffers(self):
         dpi = read_text(CORE / "ColgramDpiBypass.java")
-        self.assertIn("MAX_WORKER_POOL_THREADS = 96", dpi)
-        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 64", dpi)
-        self.assertIn("MAX_DIAL_RACE_THREADS = 96", dpi)
-        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 512", dpi)
-        self.assertIn("MAX_L3_PROBE_THREADS = 12", dpi)
+        self.assertIn("MAX_WORKER_POOL_THREADS = 48", dpi)
+        self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 24", dpi)
+        self.assertIn("MAX_DIAL_RACE_THREADS = 32", dpi)
+        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 128", dpi)
+        self.assertIn("MAX_L3_PROBE_THREADS = 8", dpi)
         self.assertIn("MAX_ACTIVE_SESSIONS = 160", dpi)
         self.assertIn("handshakePool", dpi)
         self.assertIn("dialRacePool", dpi)
@@ -158,7 +158,17 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("DC135_MAX_BACKOFF_MS = 0L;", ws)
         self.assertIn("DC135_WIFI_CONNECT_TIMEOUT_MS = 700;", ws)
         self.assertIn("DC135_CELLULAR_CONNECT_TIMEOUT_MS = 1000;", ws)
-        dial_fresh = extract_method(ws, "private static WsSession dialFreshInternal(")
+        dial_deleg = extract_method(ws, "private static WsSession dialFreshInternal(")
+        self.assertIn("return dialFreshInternal(normDc, media, protector, fdProtector, deadlineMs, forPrewarm, softProtectFallback, null);", dial_deleg)
+        dial_fresh = extract_method(
+            ws,
+            "private static WsSession dialFreshInternal(int normDc, boolean media,\n"
+            "                                               ColgramDohResolver.SocketProtector protector,\n"
+            "                                               ColgramNativeDesync.FdProtector fdProtector,\n"
+            "                                               long deadlineMs, boolean forPrewarm,\n"
+            "                                               boolean softProtectFallback,\n"
+            "                                               AtomicBoolean cancelled)",
+        )
         self.assertIn("Math.min(4, fastCands.size())", dial_fresh)
         self.assertIn("buildSecondaryDcRaceModes(preferredFragMode, canNative)", dial_fresh)
         self.assertIn("buildColdRaceModes(", dial_fresh)
@@ -216,7 +226,18 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         wrap = extract_method(ws, "private static Socket wrapSocketForMode(")
         self.assertIn("if (base instanceof ColgramNativeDesync.NativeSocket && isNativeFragMode(fragMode))", wrap)
 
-        race = extract_method(ws, "private static DialedTcp connectEdgeRace(")
+        race_deleg = extract_method(ws, "private static DialedTcp connectEdgeRace(")
+        self.assertIn("return connectEdgeRace(candidates, protector, fdProtector, fragMode, attemptTimeoutMs, softProtectFallback, null);", race_deleg)
+        race = extract_method(
+            ws,
+            "private static DialedTcp connectEdgeRace(List<EdgeEndpoint> candidates,\n"
+            "                                             final ColgramDohResolver.SocketProtector protector,\n"
+            "                                             final ColgramNativeDesync.FdProtector fdProtector,\n"
+            "                                             final int fragMode,\n"
+            "                                             final int attemptTimeoutMs,\n"
+            "                                             final boolean softProtectFallback,\n"
+            "                                             final AtomicBoolean cancelled)",
+        )
         self.assertIn("final boolean useNativeSocket = ColgramNativeDesync.isAvailable()", race)
         self.assertNotIn("setReceiveBufferSize(262144)", race)
         self.assertNotIn("setSendBufferSize(262144)", race)
@@ -487,14 +508,14 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("colgramMarkCdnFailedOnCurrentNetwork();", flo)
             self.assertIn('error.text.startsWith("CDN_")', flo)
             self.assertIn("requestedBytesCount = Math.max(downloadedBytes, requestedBytesCount - requestInfo.chunkSize);", flo)
-            self.assertIn("maxDownloadRequests = 8;", flo)
-            self.assertIn("maxDownloadRequestsBig = 8;", flo)
-            self.assertIn("maxDownloadRequestsAnimation = 8;", flo)
-            self.assertIn("maxDownloadRequests = 6;", flo)
-            self.assertIn("maxDownloadRequestsBig = 6;", flo)
-            self.assertIn("maxDownloadRequestsAnimation = 6;", flo)
+            self.assertIn("if (isSmallOrThumbOrAvatar)", flo)
+            self.assertIn("maxDownloadRequests = 2;", flo)
+            self.assertIn("maxDownloadRequestsBig = 2;", flo)
+            self.assertIn("maxDownloadRequestsAnimation = 2;", flo)
+            self.assertIn("colgramIsLargeStream", flo)
+            self.assertIn("maxDownloadRequests = colgramIsLargeStream ? 6 : 4;", flo)
+            self.assertIn("maxDownloadRequests = colgramFastCellStream ? 6 : 3;", flo)
             self.assertNotIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", flo)
-            self.assertIn("totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64", flo)
 
             fl = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[7])
             self.assertIn("long colgramLargeQueueThreshold = ApplicationLoader.isConnectedToWiFi() ? (2L * 1024L * 1024L) : (20L * 1024L * 1024L);", fl)
@@ -507,8 +528,8 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             fpq = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[8])
             self.assertIn("PRIORITY_VALUE_NORMAL_UP = PRIORITY_VALUE_NORMAL + 1;", fpq)
             self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
-            self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-            self.assertIn(": (type == TYPE_LARGE ? 4 : 8));", fpq)
+            self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq)
+            self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
             self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
             sm = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[9])
@@ -715,6 +736,35 @@ public class ImageLoader {
             # Reset FileLoadOperation.java to apply-patches.py perf #1 (isAvatarOrSmall) + cdn_supported=true baseline
             flo_path = tmp_path / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java"
             flo_src = read_text(flo_path).replace("\r\n", "\n")
+            flo_cg46_hol_params = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        boolean colgramIsLargeStream = !isSmallOrThumbOrAvatar && totalBytesCount > 1024L * 1024L;
+        if (boost && !forceSmallChunk) {
+            if (isSmallOrThumbOrAvatar) {
+                downloadChunkSize = 1024 * 32;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = 2;
+                maxDownloadRequestsBig = 2;
+                maxDownloadRequestsAnimation = 2;
+            } else if (colgramWifi) {
+                downloadChunkSize = 1024 * 128;
+                downloadChunkSizeBig = colgramIsLargeStream ? 1024 * 512 : 1024 * 128;
+                maxDownloadRequests = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;
+            } else {
+                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow();
+                downloadChunkSize = 1024 * 64;
+                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;
+                maxDownloadRequests = colgramFastCellStream ? 6 : 3;
+                maxDownloadRequestsBig = colgramFastCellStream ? 6 : 3;
+                maxDownloadRequestsAnimation = colgramFastCellStream ? 6 : 3;
+            }"""
             flo_cg46_params = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
@@ -793,12 +843,15 @@ public class ImageLoader {
             maxDownloadRequestsBig = 12;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 12);"""
             matched_flo = (
-                flo_cg46_params if flo_cg46_params in flo_src
+                flo_cg46_hol_params if flo_cg46_hol_params in flo_src
                 else (
-                    flo_cg30_params if flo_cg30_params in flo_src
+                    flo_cg46_params if flo_cg46_params in flo_src
                     else (
-                        flo_cg27_params if flo_cg27_params in flo_src
-                        else (flo_new_params if flo_new_params in flo_src else flo_old_params)
+                        flo_cg30_params if flo_cg30_params in flo_src
+                        else (
+                            flo_cg27_params if flo_cg27_params in flo_src
+                            else (flo_new_params if flo_new_params in flo_src else flo_old_params)
+                        )
                     )
                 )
             )
@@ -838,6 +891,14 @@ public class ImageLoader {
                 "        long checkDelayMs = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled() ? 1 : 20;\n"
                 "        workerQueue.postRunnable(checkOperationsRunnable, checkDelayMs);",
                 "        workerQueue.postRunnable(checkOperationsRunnable, 20);",
+                1,
+            ).replace(
+                "            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()\n"
+                "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);\n"
+                "            max = Math.max(max, colgramWifiQueue\n"
+                "                    ? (type == TYPE_LARGE ? 3 : 6)\n"
+                "                    : (type == TYPE_LARGE ? 2 : 4));",
+                "            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);",
                 1,
             ).replace(
                 "            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()\n"

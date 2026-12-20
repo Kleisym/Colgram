@@ -319,7 +319,7 @@ class TestCg41UiKolitiContracts(unittest.TestCase):
         # Verify expander counts match exact rowCount++ counts inside updateRows()
         upd = _extract_method_body(settings, "private void updateRows()")
         for flag, expected_n in (
-            ("networkAdvancedExpanded", 15),
+            ("networkAdvancedExpanded", 16),
             ("privacyAdvancedExpanded", 9),
             ("storageAdvancedExpanded", 3),
             ("toolsAdvancedExpanded", 2),
@@ -328,7 +328,7 @@ class TestCg41UiKolitiContracts(unittest.TestCase):
             self.assertIsNotNone(m, f"Missing {flag} block in updateRows()")
             actual_n = len(re.findall(r"=\s*rowCount\+\+;", m.group(1)))
             self.assertEqual(actual_n, expected_n, f"{flag} row count mismatch: {actual_n} != {expected_n}")
-        self.assertIn("int networkAdvCount = 15;", settings)
+        self.assertIn("int networkAdvCount = 16;", settings)
         self.assertIn("int privacyAdvCount = 9;", settings)
         self.assertIn("int storageAdvCount = 3;", settings)
         self.assertIn("int toolsAdvCount = 2;", settings)

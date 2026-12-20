@@ -8129,6 +8129,7 @@ def ensure_colgram_manifest_components(m_content):
             '                <action android:name="android.intent.action.QUICKBOOT_POWERON" />\n'
             '                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />\n'
             '                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n'
+            '                <action android:name="android.intent.action.USER_UNLOCKED" />\n'
             '            </intent-filter>\n'
             '        </receiver>\n'
         ).replace("\n", eol)
@@ -16281,46 +16282,362 @@ def inject_turbo_messaging_patches(repo_path):
 
 
 def inject_cg42_tgnet_chatload_patches(repo_path):
-    """CG42 post-pass: keep FileLoadOperation cellular download cap intact under cellular / slow links."""
+    """CG42/CG46 post-pass: keep FileLoadOperation cellular small/avatar ops at 2x32KB and enable 6-depth only on active >1MB streams."""
     flo_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoadOperation.java"
     )
     if os.path.isfile(flo_path):
         with open(flo_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
-            flo_norm = f.read().replace("\r\n", "\n")
-        if "// colgram-cg42-keep-cellular-download-cap" not in flo_norm:
-            old_override = (
-                "        if (boost && !forceSmallChunk && !colgramWifi && priority > FileLoader.PRIORITY_LOW && !isPreloadVideoOperation) {\n"
-                "            downloadChunkSize = isSmallOrThumbOrAvatar\n"
-                "                    ? (totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64)\n"
-                "                    : 1024 * 128;\n"
-                "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
-                "            maxDownloadRequests = 6;\n"
-                "            maxDownloadRequestsBig = 6;\n"
-                "            maxDownloadRequestsAnimation = 6;\n"
-                "        }"
+            flo_orig = f.read()
+        flo_eol = "\r\n" if "\r\n" in flo_orig else "\n"
+        flo_norm = flo_orig.replace("\r\n", "\n")
+        stale_cg24_dup = (
+            "        if (boost && !forceSmallChunk && !colgramWifi && priority > FileLoader.PRIORITY_LOW && !isPreloadVideoOperation) {\n"
+            "            downloadChunkSize = isSmallOrThumbOrAvatar\n"
+            "                    ? (totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64)\n"
+            "                    : 1024 * 128;\n"
+            "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
+            "            maxDownloadRequests = 6;\n"
+            "            maxDownloadRequestsBig = 6;\n"
+            "            maxDownloadRequestsAnimation = 6;\n"
+            "        }\n"
+        )
+        new_override = (
+            "        // colgram-cg42-keep-cellular-download-cap\n"
+            "        // colgram-cg46-media-hol-fix\n"
+            "        if (boost && !forceSmallChunk && !colgramWifi\n"
+            "                && !isSmallOrThumbOrAvatar && !isPreloadVideoOperation\n"
+            "                && totalBytesCount > 1024L * 1024L\n"
+            "                && !ApplicationLoader.isConnectionSlow()) {\n"
+            "            downloadChunkSize = 1024 * 64;\n"
+            "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
+            "            maxDownloadRequests = 6;\n"
+            "            maxDownloadRequestsBig = 6;\n"
+            "            maxDownloadRequestsAnimation = 6;\n"
+            "        }"
+        )
+        prev_cg46 = (
+            "        // colgram-cg42-keep-cellular-download-cap\n"
+            "        // colgram-cg46-media-hol-fix\n"
+            "        if (boost && !forceSmallChunk && !colgramWifi\n"
+            "                && !isSmallOrThumbOrAvatar && !isPreloadVideoOperation\n"
+            "                && totalBytesCount > 1024L * 1024L\n"
+            "                && !ApplicationLoader.isConnectionSlow()) {\n"
+            "            downloadChunkSize = 1024 * 64;\n"
+            "            downloadChunkSizeBig = 1024 * 256;\n"
+            "            maxDownloadRequests = 6;\n"
+            "            maxDownloadRequestsBig = 6;\n"
+            "            maxDownloadRequestsAnimation = 6;\n"
+            "        }"
+        )
+        updated = flo_norm
+        if "// colgram-cg46-media-hol-fix" in updated:
+            if prev_cg46 in updated:
+                updated = updated.replace(prev_cg46, new_override, 1)
+            if stale_cg24_dup in updated:
+                updated = updated.replace(stale_cg24_dup, "", 1)
+            if updated != flo_norm:
+                write_text_if_changed(flo_path, updated.replace("\n", flo_eol))
+                print(" [+] Cleaned up FileLoadOperation CG46 marker line (prevents cg24 Pass-2 re-injection)")
+        else:
+            old_overrides = (
+                (
+                    "        // colgram-cg42-keep-cellular-download-cap\n"
+                    "        if (boost && !forceSmallChunk && !colgramWifi && priority >= FileLoader.PRIORITY_HIGH\n"
+                    "                && !isSmallOrThumbOrAvatar && !isPreloadVideoOperation\n"
+                    "                && colgramNetType != StatsController.TYPE_MOBILE\n"
+                    "                && !ApplicationLoader.isConnectionSlow()\n"
+                    "                && !org.colgram.core.ColgramDpiBypass.isCellularNetwork()) {\n"
+                    "            downloadChunkSize = 1024 * 128;\n"
+                    "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
+                    "            maxDownloadRequests = 4;\n"
+                    "            maxDownloadRequestsBig = 4;\n"
+                    "            maxDownloadRequestsAnimation = 4;\n"
+                    "        }"
+                ),
+                (
+                    "        // colgram-cg42-keep-cellular-download-cap\n"
+                    "        if (boost && !forceSmallChunk && !colgramWifi && priority >= FileLoader.PRIORITY_HIGH\n"
+                    "                && !isPreloadVideoOperation\n"
+                    "                && colgramNetType != StatsController.TYPE_MOBILE\n"
+                    "                && !ApplicationLoader.isConnectionSlow()\n"
+                    "                && !org.colgram.core.ColgramDpiBypass.isCellularNetwork()) {\n"
+                    "            downloadChunkSize = 1024 * 128;\n"
+                    "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
+                    "            maxDownloadRequests = 6;\n"
+                    "            maxDownloadRequestsBig = 6;\n"
+                    "            maxDownloadRequestsAnimation = 6;\n"
+                    "        }"
+                ),
+                stale_cg24_dup.rstrip("\n"),
             )
-            new_override = (
-                "        // colgram-cg42-keep-cellular-download-cap\n"
-                "        if (boost && !forceSmallChunk && !colgramWifi && priority >= FileLoader.PRIORITY_HIGH\n"
-                "                && !isPreloadVideoOperation\n"
-                "                && colgramNetType != StatsController.TYPE_MOBILE\n"
-                "                && !ApplicationLoader.isConnectionSlow()\n"
-                "                && !org.colgram.core.ColgramDpiBypass.isCellularNetwork()) {\n"
-                "            downloadChunkSize = 1024 * 128;\n"
-                "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
-                "            maxDownloadRequests = 6;\n"
-                "            maxDownloadRequestsBig = 6;\n"
-                "            maxDownloadRequestsAnimation = 6;\n"
-                "        }"
+            for old_override in old_overrides:
+                if old_override in flo_norm:
+                    _patch_file_eol(
+                        flo_path,
+                        old_override,
+                        new_override,
+                        "FileLoadOperation.updateParams fix cellular HOL guard and reserve 6-depth for >1MB active streams (CG42+CG46)",
+                    )
+                    break
+
+
+def inject_cg46_isolation_and_boot_patches(repo_path):
+    """CG46: Isolate Colgram from stock official Telegram (org.telegram.messenger) & harden boot/internal receivers."""
+    def _rewrite_file(rel_path, transform, label):
+        full = os.path.join(repo_path, *rel_path.split("/"))
+        if not os.path.isfile(full):
+            return
+        with open(full, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            orig = f.read()
+        eol = "\r\n" if "\r\n" in orig else "\n"
+        norm = orig.replace("\r\n", "\n")
+        updated = transform(norm)
+        if updated != norm:
+            write_text_if_changed(full, updated.replace("\n", eol))
+            print(f" [+] {label}")
+
+    # 1. AccountManager / SyncAdapter / auth_menu / contacts / shortcuts XML isolation
+    _rewrite_file(
+        "TMessagesProj/src/main/res/xml/auth.xml",
+        lambda c: c.replace('android:accountType="org.telegram.messenger"', 'android:accountType="org.colgram.messenger"'),
+        "res/xml/auth.xml namespace accountType -> org.colgram.messenger (CG46)",
+    )
+    _rewrite_file(
+        "TMessagesProj/src/main/res/xml/sync_contacts.xml",
+        lambda c: c.replace('android:accountType="org.telegram.messenger"', 'android:accountType="org.colgram.messenger"'),
+        "res/xml/sync_contacts.xml namespace accountType -> org.colgram.messenger (CG46)",
+    )
+    _rewrite_file(
+        "TMessagesProj/src/main/res/xml/auth_menu.xml",
+        lambda c: c.replace(
+            'android:action="org.telegram.messenger.OPEN_ACCOUNT"',
+            'android:action="org.colgram.messenger.OPEN_ACCOUNT"',
+        ).replace(
+            'android:targetPackage="org.telegram.messenger"',
+            'android:targetPackage="org.colgram.messenger"',
+        ),
+        "res/xml/auth_menu.xml namespace action & targetPackage -> org.colgram.messenger (CG46)",
+    )
+    _rewrite_file(
+        "TMessagesProj/src/main/res/xml/contacts.xml",
+        lambda c: c.replace(
+            "vnd.android.cursor.item/vnd.org.telegram.messenger.android.",
+            "vnd.android.cursor.item/vnd.colgram.messenger.android.",
+        ),
+        "res/xml/contacts.xml namespace MIME types -> vnd.colgram.messenger.android.* (CG46)",
+    )
+    _rewrite_file(
+        "TMessagesProj/src/main/res/xml/shortcuts.xml",
+        lambda c: c.replace(
+            "org.telegram.messenger.SHORTCUT_SHARE",
+            "org.colgram.messenger.SHORTCUT_SHARE",
+        ),
+        "res/xml/shortcuts.xml namespace SHORTCUT_SHARE -> org.colgram.messenger.SHORTCUT_SHARE (CG46)",
+    )
+
+    # 2. MediaDataController SHORTCUT_CATEGORY
+    _rewrite_file(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java",
+        lambda c: c.replace(
+            'public static String SHORTCUT_CATEGORY = "org.telegram.messenger.SHORTCUT_SHARE";',
+            'public static String SHORTCUT_CATEGORY = "org.colgram.messenger.SHORTCUT_SHARE";',
+        ),
+        "MediaDataController.java namespace SHORTCUT_CATEGORY -> org.colgram.messenger.SHORTCUT_SHARE (CG46)",
+    )
+
+    # 3. ContactsController accountType + MIME types + deleteAllContacts opt-in guard
+    def _patch_contacts_ctrl(c):
+        old_del_block = (
+            '                    try {\n'
+            '                        systemAccount = new Account("" + getUserConfig().getClientUserId(), "org.telegram.messenger");\n'
+            '                        am.addAccountExplicitly(systemAccount, "", null);\n'
+            '                    } catch (Exception ignore) {\n\n'
+            '                    }'
+        )
+        new_del_block = (
+            '                    // colgram-cg46-delete-contacts-sync-optin\n'
+            '                    if (getUserConfig().syncContacts && org.colgram.core.ColgramConfig.isContactSyncOptInEnabled()) {\n'
+            '                        try {\n'
+            '                            systemAccount = new Account("" + getUserConfig().getClientUserId(), "org.colgram.messenger");\n'
+            '                            am.addAccountExplicitly(systemAccount, "", null);\n'
+            '                        } catch (Exception ignore) {\n\n'
+            '                        }\n'
+            '                    }'
+        )
+        if "// colgram-cg46-delete-contacts-sync-optin" not in c and old_del_block in c:
+            c = c.replace(old_del_block, new_del_block, 1)
+        c = c.replace('getAccountsByType("org.telegram.messenger")', 'getAccountsByType("org.colgram.messenger")')
+        c = c.replace('getClientUserId(), "org.telegram.messenger")', 'getClientUserId(), "org.colgram.messenger")')
+        c = c.replace(
+            "vnd.android.cursor.item/vnd.org.telegram.messenger.android.",
+            "vnd.android.cursor.item/vnd.colgram.messenger.android.",
+        )
+        return c
+
+    _rewrite_file(
+        "TMessagesProj/src/main/java/org/telegram/messenger/ContactsController.java",
+        _patch_contacts_ctrl,
+        "ContactsController.java namespace accountType/MIME types & guard deleteAllContacts opt-in (CG46)",
+    )
+
+    # 4. LaunchActivity contact MIME types + OPEN_ACCOUNT action
+    _rewrite_file(
+        "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java",
+        lambda c: c.replace(
+            "vnd.android.cursor.item/vnd.org.telegram.messenger.android.",
+            "vnd.android.cursor.item/vnd.colgram.messenger.android.",
+        ).replace(
+            'intent.getAction().equals("org.telegram.messenger.OPEN_ACCOUNT")',
+            'intent.getAction().equals("org.colgram.messenger.OPEN_ACCOUNT")',
+        ),
+        "LaunchActivity.java namespace contact MIME types & OPEN_ACCOUNT action (CG46)",
+    )
+
+    # 5. Isolate public storage folders ("Telegram" -> "Colgram")
+    _rewrite_file(
+        "TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java",
+        lambda c: c.replace(
+            'new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Telegram")',
+            'new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Colgram")',
+        ),
+        "AndroidUtilities.java isolate public Pictures/Colgram folder (CG46)",
+    )
+
+    def _patch_media_folders(c):
+        for expr in (
+            'new File(Environment.DIRECTORY_DOWNLOADS, "Telegram")',
+            'new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Telegram")',
+            'new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Telegram")',
+            'new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "Telegram")',
+            'new File(Environment.DIRECTORY_PICTURES, "Telegram")',
+            'new File(Environment.DIRECTORY_MOVIES, "Telegram")',
+            'new File(Environment.DIRECTORY_MUSIC, "Telegram")',
+            'dir = new File(dir, "Telegram");',
+        ):
+            c = c.replace(expr, expr.replace('"Telegram"', '"Colgram"'))
+        return c
+
+    _rewrite_file(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java",
+        _patch_media_folders,
+        "MediaController.java isolate public Colgram media folders (CG46)",
+    )
+
+    # 6. AndroidManifest.xml: MIME types, remove priority="1" hijack, USER_UNLOCKED on ColgramBootReceiver, register ColgramInternalReceiver
+    def _patch_manifest(c):
+        c = c.replace(
+            "vnd.android.cursor.item/vnd.org.telegram.messenger.android.",
+            "vnd.android.cursor.item/vnd.colgram.messenger.android.",
+        )
+
+        def _strip_priority(m):
+            block = m.group(0)
+            if any(s in block for s in ('android:scheme="tg"', 'android:scheme="tonsite"', 'android:scheme="tgb"')):
+                return block.replace(' android:priority="1"', "")
+            return block
+
+        c = re.sub(r"<intent-filter\b[^>]*android:priority=\"1\"[^>]*>[\s\S]*?</intent-filter>", _strip_priority, c)
+
+        if "android.intent.action.USER_UNLOCKED" not in c:
+            rx_pat = r'(<receiver\b[^>]*android:name="org\.colgram\.core\.ColgramBootReceiver"[\s\S]*?<action\s+android:name="android\.intent\.action\.MY_PACKAGE_REPLACED"\s*/>)'
+            c = re.sub(
+                rx_pat,
+                r'\1\n                <action android:name="android.intent.action.USER_UNLOCKED" />',
+                c,
+                count=1,
             )
-            if old_override in flo_norm:
-                _patch_file_eol(
-                    flo_path,
-                    old_override,
-                    new_override,
-                    "FileLoadOperation.updateParams preserve cellular/slow download cap against 6x256KB override (CG42)",
-                )
+
+        if "org.colgram.core.ColgramInternalReceiver" not in c:
+            internal_rx = (
+                '\n\n        <!-- Colgram: non-exported receiver for internal keepalive, broadcast tick, and bypass actions. -->\n'
+                '        <receiver\n'
+                '            android:name="org.colgram.core.ColgramInternalReceiver"\n'
+                '            android:enabled="true"\n'
+                '            android:exported="false" />'
+            )
+            rx_end_pat = r'(<receiver\b[^>]*android:name="org\.colgram\.core\.ColgramBootReceiver"[\s\S]*?</receiver>)'
+            if re.search(rx_end_pat, c):
+                c = re.sub(rx_end_pat, r"\1" + internal_rx, c, count=1)
+            elif "</application>" in c:
+                c = c.replace("</application>", internal_rx + "\n    </application>", 1)
+        return c
+
+    _rewrite_file(
+        "TMessagesProj/src/main/AndroidManifest.xml",
+        _patch_manifest,
+        "AndroidManifest.xml MIME isolation, remove priority=1 hijack, USER_UNLOCKED, register ColgramInternalReceiver (CG46)",
+    )
+
+    # 7. AppStartReceiver.java: route API 26+ background BOOT_COMPLETED through ColgramBootJobService
+    def _patch_app_start_receiver(c):
+        if "// colgram-cg46-appstart-job-route" in c:
+            return c
+        old_cg = (
+            "                    if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {\n"
+            "                        org.colgram.core.ColgramBootJobService.schedule(context.getApplicationContext());\n"
+            "                        if (org.colgram.core.ColgramUiBridge.isAppInForeground()\n"
+            "                                || org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(context.getApplicationContext())) {\n"
+            "                            ApplicationLoader.startPushService();\n"
+            "                        }\n"
+            "                    } else {\n"
+            "                        ApplicationLoader.startPushService();\n"
+            "                    }"
+        )
+        new_cg = (
+            "                    // colgram-cg46-appstart-job-route\n"
+            "                    if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()) {\n"
+            "                        org.colgram.core.ColgramBootJobService.schedule(context.getApplicationContext());\n"
+            "                        if (org.colgram.core.ColgramUiBridge.isAppInForeground()\n"
+            "                                || (android.os.Build.VERSION.SDK_INT < 26\n"
+            "                                    && org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(context.getApplicationContext()))) {\n"
+            "                            ApplicationLoader.startPushService();\n"
+            "                        }\n"
+            "                    } else if (android.os.Build.VERSION.SDK_INT >= 26 && !org.colgram.core.ColgramUiBridge.isAppInForeground()) {\n"
+            "                        org.colgram.core.ColgramBootJobService.schedule(context.getApplicationContext());\n"
+            "                    } else {\n"
+            "                        ApplicationLoader.startPushService();\n"
+            "                    }"
+        )
+        if old_cg in c:
+            return c.replace(old_cg, new_cg, 1)
+        old_stock = (
+            "            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                SharedConfig.loadConfig();\n"
+            "                if (SharedConfig.passcodeHash.length() > 0) {\n"
+            "                    SharedConfig.appLocked = true;\n"
+            "                    SharedConfig.saveConfig();\n"
+            "                }\n"
+            "                ApplicationLoader.startPushService();\n"
+            "            });"
+        )
+        new_stock = (
+            "            final PendingResult pendingResult = goAsync();\n"
+            "            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                try {\n"
+            "                    SharedConfig.loadConfig();\n"
+            "                    if (SharedConfig.passcodeHash.length() > 0) {\n"
+            "                        SharedConfig.appLocked = true;\n"
+            "                        SharedConfig.saveConfig();\n"
+            "                    }\n"
+            + new_cg + "\n"
+            "                } catch (Throwable ignored) {\n"
+            "                } finally {\n"
+            "                    try {\n"
+            "                        pendingResult.finish();\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                }\n"
+            "            });"
+        )
+        if old_stock in c:
+            return c.replace(old_stock, new_stock, 1)
+        return c
+
+    _rewrite_file(
+        "TMessagesProj/src/main/java/org/telegram/messenger/AppStartReceiver.java",
+        _patch_app_start_receiver,
+        "AppStartReceiver.java route API 26+ BOOT_COMPLETED through ColgramBootJobService (CG46)",
+    )
 
 
 _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
@@ -20663,6 +20980,7 @@ def main():
     from bypass_bg_patches import apply_post_cg35 as inject_cg44_post_cg35_patches
     inject_cg44_post_cg35_patches(target_repo, patch_file, _patch_file_eol)
     inject_cg42_tgnet_chatload_patches(target_repo)
+    inject_cg46_isolation_and_boot_patches(target_repo)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

@@ -6,7 +6,12 @@ import android.app.job.JobScheduler;
 import android.app.job.JobService;
 import android.content.ComponentName;
 import android.content.Context;
+import android.os.Build;
+import android.os.UserManager;
 import android.util.Log;
+
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Bridges a boot broadcast to the foreground service.
@@ -28,12 +33,132 @@ public class ColgramBootJobService extends JobService {
     static final int PROXY_REFRESH_JOB_ID = 8802;
     static final int STORAGE_OPTIMIZE_JOB_ID = 8803;
     static final int DEFENDER_HEAL_JOB_ID = 8804;
+    static final int NO_EXEMPT_FALLBACK_JOB_ID = 8805;
     static final long PROXY_REFRESH_INTERVAL_MS = 60L * 60L * 1000L;
     static final long STORAGE_OPTIMIZE_INTERVAL_MS = 6L * 60L * 60L * 1000L;
     static final long DEFENDER_HEAL_INTERVAL_MS = 24L * 60L * 60L * 1000L;
+    static final long NO_EXEMPT_FALLBACK_INTERVAL_MS = 15L * 60L * 1000L;
+    static final long RECOVERY_MIN_DELAY_MS = 1_000L;
+    static final long RECOVERY_MAX_DELAY_MS = 60L * 60L * 1000L;
+    static final long RECOVERY_DEADLINE_SLACK_MS = 60_000L;
     private static final long BG_DEFENDER_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
 
     private static volatile long lastBgDefenderRunMs = 0L;
+    private static final ConcurrentHashMap<Integer, AtomicBoolean> ACTIVE_FINISH_GUARDS =
+            new ConcurrentHashMap<>();
+
+    static boolean isUserUnlocked(Context context) {
+        if (Build.VERSION.SDK_INT < 24 || context == null) {
+            return true;
+        }
+        try {
+            UserManager um = (UserManager) context.getSystemService(Context.USER_SERVICE);
+            return um == null || um.isUserUnlocked();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    static long[] computeRecoveryJobWindowMs(long delayMs) {
+        long minLatency = Math.max(RECOVERY_MIN_DELAY_MS, Math.min(delayMs, RECOVERY_MAX_DELAY_MS));
+        long overrideDeadline = minLatency + RECOVERY_DEADLINE_SLACK_MS;
+        return new long[]{minLatency, overrideDeadline};
+    }
+
+    static boolean shouldKeepProxyRefreshJob(boolean allowMetered, boolean alwaysBg, boolean broadcastActive) {
+        return allowMetered || alwaysBg || broadcastActive;
+    }
+
+    static boolean shouldRestartFgsFromPeriodicJob(boolean serviceRunning,
+                                                   boolean canStartFgs,
+                                                   boolean alwaysBg,
+                                                   boolean hasBots,
+                                                   boolean broadcastActive) {
+        return !serviceRunning && canStartFgs && (alwaysBg || hasBots || broadcastActive);
+    }
+
+    static boolean shouldScheduleNoExemptFallback(boolean batteryExempt,
+                                                  boolean alwaysBg,
+                                                  boolean hasBots,
+                                                  boolean broadcastActive) {
+        return !batteryExempt && (alwaysBg || hasBots || broadcastActive);
+    }
+
+    /** Schedule a dedicated one-shot recovery job (JOB_ID 8801) even if periodic job 8802 is already pending. */
+    public static void scheduleRecoveryJob(Context context, long delayMs) {
+        if (context == null) {
+            return;
+        }
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        try {
+            JobScheduler js = (JobScheduler) app.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) {
+                Log.w(TAG, "JobScheduler unavailable for recovery job");
+                return;
+            }
+            long[] window = computeRecoveryJobWindowMs(delayMs);
+            JobInfo job = new JobInfo.Builder(JOB_ID,
+                    new ComponentName(app.getPackageName(), ColgramBootJobService.class.getName()))
+                    .setMinimumLatency(window[0])
+                    .setOverrideDeadline(window[1])
+                    .setPersisted(true)
+                    .build();
+            int result = js.schedule(job);
+            Log.i(TAG, "recovery job scheduled (delay=" + window[0] + "ms, deadline=" + window[1] + "ms): "
+                    + (result == JobScheduler.RESULT_SUCCESS ? "ok" : "REJECTED"));
+        } catch (Throwable t) {
+            Log.w(TAG, "could not schedule recovery job: " + t.getMessage());
+        }
+    }
+
+    /** Lightweight periodic fallback when battery exemption is not granted (no FGS required). */
+    public static void scheduleNoExemptFallbackJob(Context context) {
+        if (context == null || !isUserUnlocked(context)) {
+            return;
+        }
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        try {
+            ColgramConfig.init(app);
+            JobScheduler js = (JobScheduler) app.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return;
+            boolean need = shouldScheduleNoExemptFallback(
+                    ColgramPowerGuard.isBatteryExemptionGranted(app),
+                    ColgramConfig.isAlwaysBackgroundEnabled(),
+                    ColgramForegroundService.hasConfiguredBotTokens(app),
+                    ColgramColemailerEngine.isBackgroundBroadcastActive());
+            if (!need) {
+                js.cancel(NO_EXEMPT_FALLBACK_JOB_ID);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 24) {
+                JobInfo existing = js.getPendingJob(NO_EXEMPT_FALLBACK_JOB_ID);
+                if (existing != null
+                        && existing.getIntervalMillis() == NO_EXEMPT_FALLBACK_INTERVAL_MS
+                        && existing.getNetworkType() == JobInfo.NETWORK_TYPE_ANY) {
+                    return;
+                }
+            }
+            JobInfo job = new JobInfo.Builder(NO_EXEMPT_FALLBACK_JOB_ID,
+                    new ComponentName(app.getPackageName(), ColgramBootJobService.class.getName()))
+                    .setPeriodic(NO_EXEMPT_FALLBACK_INTERVAL_MS)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPersisted(true)
+                    .build();
+            int result = js.schedule(job);
+            Log.i(TAG, "no-exempt periodic fallback job scheduled (15m): "
+                    + (result == JobScheduler.RESULT_SUCCESS ? "ok" : "REJECTED"));
+        } catch (Throwable t) {
+            Log.w(TAG, "could not schedule no-exempt fallback job: " + t.getMessage());
+        }
+    }
+
+    public static void cancelNoExemptFallbackJob(Context context) {
+        if (context == null) return;
+        try {
+            JobScheduler js = (JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js != null) js.cancel(NO_EXEMPT_FALLBACK_JOB_ID);
+        } catch (Throwable ignored) {}
+    }
 
     private static final java.util.concurrent.ExecutorService BG_JOB_EXECUTOR =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -47,25 +172,27 @@ public class ColgramBootJobService extends JobService {
         if (context == null) {
             return;
         }
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         try {
-            JobScheduler js = (JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            JobScheduler js = (JobScheduler) app.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             if (js == null) {
                 Log.w(TAG, "JobScheduler unavailable");
                 return;
             }
-            // No override deadline: with no functional constraints it only produced a JobInfo
-            // warning and did not improve latency.
             JobInfo job = new JobInfo.Builder(JOB_ID,
-                    new ComponentName(context.getPackageName(), ColgramBootJobService.class.getName()))
+                    new ComponentName(app.getPackageName(), ColgramBootJobService.class.getName()))
                     .setMinimumLatency(3000L)
                     .setPersisted(true)
                     .build();
             int result = js.schedule(job);
             Log.i(TAG, "boot bridge job scheduled: "
                     + (result == JobScheduler.RESULT_SUCCESS ? "ok" : "REJECTED"));
-            scheduleProxyRefresh(context);
-            scheduleStorageOptimize(context);
-            scheduleDefenderHeal(context);
+            if (isUserUnlocked(app)) {
+                scheduleProxyRefresh(app);
+                scheduleStorageOptimize(app);
+                scheduleDefenderHeal(app);
+                scheduleNoExemptFallbackJob(app);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "could not schedule boot bridge: " + t.getMessage());
         }
@@ -159,11 +286,12 @@ public class ColgramBootJobService extends JobService {
                     ColgramConfig.isAutoProxyEnabled(),
                     ColgramDpiBypass.isStrictL3WhitelistDetected(),
                     ColgramForegroundService.hasConfiguredBotTokens(context));
-            if (!allowMetered && !ColgramConfig.isAlwaysBackgroundEnabled()) {
+            boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+            if (!shouldKeepProxyRefreshJob(allowMetered, ColgramConfig.isAlwaysBackgroundEnabled(), broadcastActive)) {
                 js.cancel(PROXY_REFRESH_JOB_ID);
                 return;
             }
-            int requiredNet = allowMetered ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_UNMETERED;
+            int requiredNet = (allowMetered || broadcastActive) ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_UNMETERED;
             if (android.os.Build.VERSION.SDK_INT >= 24) {
                 JobInfo existing = js.getPendingJob(PROXY_REFRESH_JOB_ID);
                 if (existing != null
@@ -237,14 +365,78 @@ public class ColgramBootJobService extends JobService {
             });
             return true;
         }
+        if (params != null && params.getJobId() == NO_EXEMPT_FALLBACK_JOB_ID) {
+            final Context app = getApplicationContext();
+            BG_JOB_EXECUTOR.execute(() -> {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
+                try {
+                    if (!isUserUnlocked(app)) {
+                        return;
+                    }
+                    ColgramConfig.init(app);
+                    boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+                    boolean hasBots = ColgramForegroundService.hasConfiguredBotTokens(app);
+                    boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+                    if (!alwaysBg && !hasBots && !broadcastActive) {
+                        cancelNoExemptFallbackJob(app);
+                        return;
+                    }
+                    if (ColgramPowerGuard.isBatteryExemptionGranted(app)) {
+                        cancelNoExemptFallbackJob(app);
+                        if (!ColgramForegroundService.isServiceRunning()) {
+                            ColgramForegroundService.start(app);
+                        }
+                        return;
+                    }
+                    boolean throttled = ColgramPowerGuard.shouldThrottle(app);
+                    if (alwaysBg) {
+                        ColgramForegroundService.ensureTelegramApplicationInitedOnMainThread(app, 2_000L);
+                    }
+                    if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound() && !throttled) {
+                        ColgramDpiBypass.restartIfDeadAndWait(1500L);
+                    }
+                    if (hasBots) {
+                        ColgramBotSync.ensureAllAccountsSynced(app, "no-exempt-fallback");
+                    }
+                    if (alwaysBg && !throttled) {
+                        ColgramForegroundService.kickActiveHumanAccounts(true, false);
+                    }
+                    if (broadcastActive) {
+                        kickBroadcastSchedulerIfActive(app);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    try { jobFinished(params, false); } catch (Throwable ignored) {}
+                }
+            });
+            return true;
+        }
         if (params != null && params.getJobId() == PROXY_REFRESH_JOB_ID) {
             final android.content.Context app = getApplicationContext();
+            final AtomicBoolean finished = new AtomicBoolean(false);
+            AtomicBoolean prev = ACTIVE_FINISH_GUARDS.put(PROXY_REFRESH_JOB_ID, finished);
+            if (prev != null) {
+                prev.set(true);
+            }
+            final Runnable finishOnce = () -> {
+                ACTIVE_FINISH_GUARDS.remove(PROXY_REFRESH_JOB_ID, finished);
+                if (finished.compareAndSet(false, true)) {
+                    try {
+                        jobFinished(params, false);
+                    } catch (Throwable ignored) {}
+                }
+            };
             BG_JOB_EXECUTOR.execute(() -> {
                 try {
                     android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                 } catch (Throwable ignored) {}
                 boolean asyncCallbackOwned = false;
                 try {
+                    if (!isUserUnlocked(app)) {
+                        return;
+                    }
                     ColgramConfig.init(app);
                     boolean localHealthy = ColgramDpiBypass.isBound()
                             && !ColgramDpiBypass.isStrictL3WhitelistDetected();
@@ -258,7 +450,8 @@ public class ColgramBootJobService extends JobService {
                     boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(app);
                     boolean throttled = ColgramPowerGuard.shouldThrottle(app);
                     boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
-                    boolean hasBots = ColgramForegroundService.hasConfiguredBotTokens();
+                    boolean hasBots = ColgramForegroundService.hasConfiguredBotTokens(app);
+                    boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
                     boolean cellularNow = ColgramDpiBypass.isCellularNetwork();
                     boolean autoProxy = ColgramConfig.isAutoProxyEnabled();
                     boolean strictL3 = ColgramDpiBypass.isStrictL3WhitelistDetected();
@@ -287,11 +480,15 @@ public class ColgramBootJobService extends JobService {
                             screenInteractive,
                             recentRx);
                     if (canSkipInBackground) {
-                        if (ColgramColemailerEngine.isBackgroundBroadcastActive()) {
-                            if (!ColgramForegroundService.isServiceRunning()
-                                    && canStartForegroundServiceFromJob(app)) {
-                                ColgramForegroundService.start(app);
-                            }
+                        if (shouldRestartFgsFromPeriodicJob(
+                                ColgramForegroundService.isServiceRunning(),
+                                canStartForegroundServiceFromJob(app),
+                                alwaysBg,
+                                hasBots,
+                                broadcastActive)) {
+                            ColgramForegroundService.start(app);
+                        }
+                        if (broadcastActive) {
                             kickBroadcastSchedulerIfActive(app);
                         }
                         return;
@@ -302,6 +499,14 @@ public class ColgramBootJobService extends JobService {
                         ColgramProxyManager.tgnetSoftResume("boot-job-bg-recovery");
                     }
                     if (skipMeteredCatalog) {
+                        if (shouldRestartFgsFromPeriodicJob(
+                                ColgramForegroundService.isServiceRunning(),
+                                canStartForegroundServiceFromJob(app),
+                                alwaysBg,
+                                hasBots,
+                                broadcastActive)) {
+                            ColgramForegroundService.start(app);
+                        }
                         if (hasBots && alwaysBg) {
                             ColgramBotSync.ensureAllAccountsSynced(app, "periodic-job");
                         }
@@ -311,14 +516,19 @@ public class ColgramBootJobService extends JobService {
                     asyncCallbackOwned = true;
                     ColgramProxyManager.refreshProxySourcesInBackground(app, () -> {
                         try {
-                            if (ColgramConfig.isAlwaysBackgroundEnabled()) {
-                                if (!ColgramForegroundService.isServiceRunning()
-                                        && canStartForegroundServiceFromJob(app)) {
-                                    ColgramForegroundService.start(app);
-                                }
-                                if (ColgramForegroundService.hasConfiguredBotTokens()) {
-                                    ColgramBotSync.ensureAllAccountsSynced(app, "periodic-job");
-                                }
+                            boolean nowAlwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+                            boolean nowHasBots = ColgramForegroundService.hasConfiguredBotTokens(app);
+                            boolean nowBroadcast = ColgramColemailerEngine.isBackgroundBroadcastActive();
+                            if (shouldRestartFgsFromPeriodicJob(
+                                    ColgramForegroundService.isServiceRunning(),
+                                    canStartForegroundServiceFromJob(app),
+                                    nowAlwaysBg,
+                                    nowHasBots,
+                                    nowBroadcast)) {
+                                ColgramForegroundService.start(app);
+                            }
+                            if (nowAlwaysBg && nowHasBots) {
+                                ColgramBotSync.ensureAllAccountsSynced(app, "periodic-job");
                             }
                             if (ColgramConfig.isDefenderEnabled() && ColgramUiBridge.isAppInForeground()) {
                                 ColgramSecurityDefender.runFullAuditAndHeal(app, "periodic-job");
@@ -326,13 +536,13 @@ public class ColgramBootJobService extends JobService {
                             ColgramUnlimitedMemory.trimTransientMemoryIfNeeded(app);
                         } catch (Throwable ignored) {
                         } finally {
-                            jobFinished(params, false);
+                            finishOnce.run();
                         }
                     });
                 } catch (Throwable ignored) {
                 } finally {
                     if (!asyncCallbackOwned) {
-                        jobFinished(params, false);
+                        finishOnce.run();
                     }
                 }
             });
@@ -345,27 +555,48 @@ public class ColgramBootJobService extends JobService {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             } catch (Throwable ignored) {}
             try {
+                if (!isUserUnlocked(app)) {
+                    Log.i(TAG, "boot bridge deferred: CE storage still locked");
+                    return;
+                }
                 ColgramConfig.init(app);
+                boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+                boolean hasBots = ColgramForegroundService.hasConfiguredBotTokens(app);
+                boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+                if (alwaysBg || hasBots || broadcastActive) {
+                    // Cold reboot fix: initialize ApplicationLoader on the main thread before
+                    // kicking human accounts so MTProto sync & anti-delete work without opening UI.
+                    ColgramForegroundService.ensureTelegramApplicationInitedOnMainThread(app, 2_000L);
+                }
                 if (canStartForegroundServiceFromJob(app)) {
+                    cancelNoExemptFallbackJob(app);
                     ColgramForegroundService.start(app);
-                } else if (ColgramConfig.isAlwaysBackgroundEnabled()
-                        && !ColgramDpiBypass.wasExplicitlyStopped()
-                        && !ColgramDpiBypass.isBound()) {
-                    ColgramDpiBypass.restartIfDeadAndWait(1500L);
+                } else {
+                    if (alwaysBg
+                            && !ColgramDpiBypass.wasExplicitlyStopped()
+                            && !ColgramDpiBypass.isBound()) {
+                        ColgramDpiBypass.restartIfDeadAndWait(1500L);
+                    }
+                    if (shouldScheduleNoExemptFallback(false, alwaysBg, hasBots, broadcastActive)) {
+                        scheduleNoExemptFallbackJob(app);
+                    }
+                }
+                if (alwaysBg) {
+                    ColgramForegroundService.kickActiveHumanAccounts(true, false);
                 }
                 ColgramBotSync.ensureAllAccountsSynced(app, "boot-job");
                 kickBroadcastSchedulerIfActive(app);
-                if (ColgramConfig.isAlwaysBackgroundEnabled()
-                        || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
+                if (alwaysBg || hasBots || broadcastActive) {
                     ColgramForegroundService.scheduleDozeKeepalive(app);
                 }
+                scheduleProxyRefresh(app);
                 scheduleDefenderHeal(app);
                 if (ColgramConfig.isDefenderEnabled()) {
                     ColgramSecurityDefender.runStartupAutoHeal(app);
                 }
             } catch (Throwable ignored) {
             } finally {
-                jobFinished(params, false);
+                try { jobFinished(params, false); } catch (Throwable ignored) {}
             }
         });
         return true;
@@ -421,8 +652,13 @@ public class ColgramBootJobService extends JobService {
 
     @Override
     public boolean onStopJob(JobParameters params) {
-        if (params != null && params.getJobId() == PROXY_REFRESH_JOB_ID)
+        if (params != null && params.getJobId() == PROXY_REFRESH_JOB_ID) {
+            AtomicBoolean guard = ACTIVE_FINISH_GUARDS.remove(PROXY_REFRESH_JOB_ID);
+            if (guard != null) {
+                guard.set(true);
+            }
             ColgramProxyManager.cancelScheduledCatalogCheck();
+        }
         return false;
     }
 }

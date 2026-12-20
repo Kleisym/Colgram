@@ -21,6 +21,12 @@ public final class ColgramMasqueVpnService extends VpnService {
     private static final String ACTION_START = "org.colgram.core.masque.START";
     private static final String ACTION_STOP = "org.colgram.core.masque.STOP";
     private static final String ACTION_PING = "org.colgram.core.masque.PING";
+    private static final String PREFS_ALWAYS_ON = "colgram_masque_always_on";
+    private static final String KEY_ALWAYS_ON_ACTIVE = "warp_active";
+    private static final String KEY_ALWAYS_ON_BIND = "bind";
+    private static final String KEY_ALWAYS_ON_EDGE = "edge";
+    private static final String KEY_ALWAYS_ON_SOCKS = "socks";
+    private static final String STOCK_TELEGRAM_PACKAGE = "org.telegram.messenger";
     private static final String CHANNEL = "colgram_warp";
     private static final int FOREGROUND_ID = 0x4302;
     /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze, 50s idle screen-off 0-delta; always < 65s HEARTBEAT_TTL_MS). */
@@ -344,6 +350,43 @@ public final class ColgramMasqueVpnService extends VpnService {
         ensureNotificationChannel();
     }
 
+    static boolean shouldRestoreFromAlwaysOn(String action, boolean nullIntent,
+                                               boolean userUnlocked, boolean warpWasActive) {
+        if (!userUnlocked || !warpWasActive) {
+            return false;
+        }
+        return VpnService.SERVICE_INTERFACE.equals(action) || nullIntent;
+    }
+
+    private void persistAlwaysOnState(boolean active, String bind, String edge, String socks) {
+        if (!ColgramBootJobService.isUserUnlocked(this)) {
+            return;
+        }
+        try {
+            android.content.SharedPreferences.Editor ed =
+                    getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE).edit()
+                            .putBoolean(KEY_ALWAYS_ON_ACTIVE, active);
+            if (active) {
+                ed.putString(KEY_ALWAYS_ON_BIND, bind);
+                ed.putString(KEY_ALWAYS_ON_EDGE, edge);
+                ed.putString(KEY_ALWAYS_ON_SOCKS, socks);
+            }
+            ed.apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean isAlwaysOnWarpActive() {
+        if (!ColgramBootJobService.isUserUnlocked(this)) {
+            return false;
+        }
+        try {
+            return getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE)
+                    .getBoolean(KEY_ALWAYS_ON_ACTIVE, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_PING.equals(action)) {
@@ -358,8 +401,9 @@ public final class ColgramMasqueVpnService extends VpnService {
             }
             return START_NOT_STICKY;
         }
-        if (intent == null || ACTION_STOP.equals(action)) {
+        if (ACTION_STOP.equals(action)) {
             userStopped = true;
+            persistAlwaysOnState(false, null, null, null);
             // Android 12-15 FGS contract: if ACTION_STOP is queued behind startForegroundService(ACTION_START),
             // promote briefly before stopForeground/stopSelf so ForegroundServiceDidNotStartInTimeException never fires.
             if (!foregroundPromoted) {
@@ -367,7 +411,16 @@ public final class ColgramMasqueVpnService extends VpnService {
             }
             stopTunnel(); stopSelf(startId); return START_NOT_STICKY;
         }
-        if (!ACTION_START.equals(action)) {
+        boolean alwaysOnRestore = shouldRestoreFromAlwaysOn(
+                action, intent == null, ColgramBootJobService.isUserUnlocked(this), isAlwaysOnWarpActive());
+        if (intent == null && !alwaysOnRestore) {
+            userStopped = true;
+            if (!foregroundPromoted) {
+                foregroundSafe("WARP: завершение работы");
+            }
+            stopTunnel(); stopSelf(startId); return START_NOT_STICKY;
+        }
+        if (VpnService.SERVICE_INTERFACE.equals(action) && !alwaysOnRestore) {
             if (!running) {
                 if (!foregroundPromoted) {
                     foregroundSafe("WARP: остановка");
@@ -377,6 +430,26 @@ public final class ColgramMasqueVpnService extends VpnService {
             }
             return START_NOT_STICKY;
         }
+        if (!ACTION_START.equals(action) && !alwaysOnRestore) {
+            if (!running) {
+                if (!foregroundPromoted) {
+                    foregroundSafe("WARP: остановка");
+                }
+                stopForegroundSafe();
+                stopSelf(startId);
+            }
+            return START_NOT_STICKY;
+        }
+        if (alwaysOnRestore && !isVpnPreparedSafe()) {
+            Log.i(TAG, "Always-On WARP restore skipped: VPN permission not prepared");
+            persistAlwaysOnState(false, null, null, null);
+            if (!foregroundPromoted) {
+                foregroundSafe("WARP: остановка");
+            }
+            stopForegroundSafe();
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         boolean hadPriorCleanup = cleanupScheduled.getAndSet(false);
         userStopped = false;
         terminalReported = false;
@@ -384,9 +457,11 @@ public final class ColgramMasqueVpnService extends VpnService {
         consecutiveBlackoutChecks = 0;
         reconnectFailures = 0;
         lastHeartbeatZeroTrafficDelta = false;
-        statusReceiver = intent.getParcelableExtra("status_receiver");
+        statusReceiver = intent != null ? intent.getParcelableExtra("status_receiver") : null;
         try {
-            foreground("WARP: подключение и проверка защищённого канала");
+            foreground(alwaysOnRestore
+                    ? "WARP: восстановление Always-On канала"
+                    : "WARP: подключение и проверка защищённого канала");
         } catch (Throwable error) {
             fail("Запуск сервиса WARP: " + error.getMessage());
             stopSelf(startId);
@@ -396,7 +471,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 && isVpnPreparedSafe()) {
             handler.removeCallbacks(heartbeat);
             handler.post(heartbeat);
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
         boolean hadPreviousSession = hadPriorCleanup || running || tun != null
                 || (worker != null && worker.isAlive());
@@ -420,9 +495,19 @@ public final class ColgramMasqueVpnService extends VpnService {
             }
         }
         final long attempt = ++generation;
-        final String bind = intent.getStringExtra("bind");
-        final String edge = intent.getStringExtra("edge");
-        final String socks = intent.getStringExtra("socks");
+        final String bind;
+        final String edge;
+        final String socks;
+        if (alwaysOnRestore) {
+            android.content.SharedPreferences sp = getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE);
+            bind = sp.getString(KEY_ALWAYS_ON_BIND, null);
+            edge = sp.getString(KEY_ALWAYS_ON_EDGE, null);
+            socks = sp.getString(KEY_ALWAYS_ON_SOCKS, null);
+        } else {
+            bind = intent.getStringExtra("bind");
+            edge = intent.getStringExtra("edge");
+            socks = intent.getStringExtra("socks");
+        }
         activeBind = bind;
         explicitEdgeOverride = (edge == null || edge.trim().isEmpty()) ? null : edge.trim();
         // CG41 P0 #3: Never resolve WARP/MASQUE edge DNS/DoH on the main thread inside
@@ -430,9 +515,10 @@ public final class ColgramMasqueVpnService extends VpnService {
         edgeCandidates = explicitEdgeOverride != null ? new String[]{explicitEdgeOverride} : null;
         activeEdge = explicitEdgeOverride;
         activeSocks = socks;
+        persistAlwaysOnState(true, bind, explicitEdgeOverride, socks);
         registerPhysicalNetworkMonitor();
-        launchBootstrapWorker(attempt, bind, activeEdge, socks, "enrolling", hadPreviousSession, false, 0);
-        return START_NOT_STICKY; // A killed process must not silently restore a user-disabled route.
+        launchBootstrapWorker(attempt, bind, activeEdge, socks, "enrolling", hadPreviousSession, alwaysOnRestore, 0);
+        return START_STICKY;
     }
 
     private void launchBootstrapWorker(final long attempt, final String bind, final String edge,
@@ -554,10 +640,18 @@ public final class ColgramMasqueVpnService extends VpnService {
             }
             Builder builder = new Builder().setSession("Colgram WARP").setMtu(1280)
                     .addAddress(ip, 32).addRoute("0.0.0.0", 0).addDnsServer("1.1.1.1").setBlocking(true);
-            // CG40: Keep BOTH Colgram's own package AND stock Telegram INCLUDED in WARP TUN so tgnet
-            // routes DIRECTLY through WARP with zero loopback proxy hop and zero "Подключение прокси"
-            // deadlock! libcolgrammasque.so protects every native carrier/enrolment/UDP socket via
-            // VpnService.protect(fd) (registered above via ColgramMasqueNative.setVpnService(this)).
+            // CG40: Keep Colgram's own package INCLUDED in WARP TUN so tgnet routes directly
+            // through WARP (libcolgrammasque.so protects every native fd via VpnService.protect(fd)).
+            // Stock Telegram is excluded ONLY when the user explicitly opts into exclude_stock_tg_from_vpn.
+            try {
+                ColgramConfig.init(getApplicationContext());
+                if (ColgramConfig.isExcludeStockTelegramFromVpn()) {
+                    try {
+                        builder.addDisallowedApplication(STOCK_TELEGRAM_PACKAGE);
+                        Log.i(TAG, "excluded " + STOCK_TELEGRAM_PACKAGE + " from WARP TUN per user setting");
+                    } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
+                }
+            } catch (Throwable ignored) {}
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 try {
                     builder.setMetered(isPhysicalNetworkMetered(cm, physical));
@@ -678,7 +772,12 @@ public final class ColgramMasqueVpnService extends VpnService {
      * so Colgram's tgnet routes directly through the WARP TUN without routing loops.
      */
     static boolean shouldDisallowPackage(String ownPackage, String candidatePackage) {
-        return false;
+        return shouldDisallowPackage(ownPackage, candidatePackage, false);
+    }
+
+    static boolean shouldDisallowPackage(String ownPackage, String candidatePackage,
+                                         boolean excludeStockTelegram) {
+        return excludeStockTelegram && STOCK_TELEGRAM_PACKAGE.equals(candidatePackage);
     }
 
     static byte[] copyPacketToPooledBuffer(byte[] src, int read, byte[][] exactPool,
@@ -810,6 +909,7 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     private void fail(String error) {
         Log.e(TAG, error);
+        persistAlwaysOnState(false, null, null, null);
         report(ColgramWarpState.FAILED, error);
         stopTunnel(); handler.post(this::stopSelf);
     }
@@ -1084,6 +1184,7 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     @Override public void onRevoke() {
         userStopped = true;
+        persistAlwaysOnState(false, null, null, null);
         report(ColgramWarpState.STOPPED, "Разрешение Android VPN отозвано");
         stopTunnel();
         try { stopSelf(); } catch (Throwable ignored) {}

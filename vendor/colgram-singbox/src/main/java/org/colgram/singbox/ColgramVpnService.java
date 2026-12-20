@@ -513,7 +513,36 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         } catch (Throwable ignored) {}
     }
 
+    private static boolean isUserUnlocked(Context context) {
+        if (Build.VERSION.SDK_INT < 24 || context == null) {
+            return true;
+        }
+        try {
+            android.os.UserManager um = (android.os.UserManager) context.getSystemService(Context.USER_SERVICE);
+            return um == null || um.isUserUnlocked();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static boolean isExcludeStockTelegramFromVpnViaCore(Context context) {
+        if (context == null || !isUserUnlocked(context)) {
+            return false;
+        }
+        try {
+            Context app = context.getApplicationContext();
+            Class<?> cfg = Class.forName("org.colgram.core.ColgramConfig");
+            cfg.getMethod("init", Context.class).invoke(null, app != null ? app : context);
+            return Boolean.TRUE.equals(cfg.getMethod("isExcludeStockTelegramFromVpn").invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private String resolveAlwaysOnProfile() {
+        if (!isUserUnlocked(this)) {
+            return null;
+        }
         try {
             android.content.SharedPreferences sp = getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE);
             boolean lastActive = sp.getBoolean(KEY_LAST_ACTIVE, false);
@@ -543,6 +572,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             stopSelf(startId);
             return;
         }
+        if (!isUserUnlocked(this)) {
+            Log.i(TAG, "Always-On VPN launch deferred: CE storage still locked");
+            stopForeground(true);
+            stopSelf(startId);
+            return;
+        }
         synchronized (ColgramVpnService.class) {
             if ("starting".equals(controlState) || "running".equals(controlState)) {
                 return;
@@ -560,6 +595,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             final Context app = getApplicationContext();
             vpnExecutor.execute(() -> {
                 try {
+                    // Clear any stale activeSystemDpiListener before re-creating the System-DPI TUN.
+                    clearActiveSystemDpiVpnViaCore();
+                    closeActiveSystemDpiListenerViaCore();
                     Class<?> tunnel = Class.forName("org.colgram.core.ColgramCallSocksTunnel");
                     tunnel.getMethod("startSystemDpi", Context.class).invoke(null, app);
                 } catch (Throwable err) {
@@ -1170,8 +1208,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
      * so their Telegram DC traffic routes transparently into Colgram's local MTProto-WSS bridge.
      */
     public static boolean shouldExcludePackageInSystemDpi(String ownPackage, String candidatePackage) {
+        return shouldExcludePackageInSystemDpi(ownPackage, candidatePackage, false);
+    }
+
+    public static boolean shouldExcludePackageInSystemDpi(String ownPackage, String candidatePackage,
+                                                          boolean excludeStockTelegram) {
         if (candidatePackage == null || candidatePackage.isEmpty()) return false;
         if (ownPackage != null && ownPackage.equals(candidatePackage)) return true;
+        if (excludeStockTelegram && "org.telegram.messenger".equals(candidatePackage)) return true;
         return !isStockTelegramClientPackage(candidatePackage);
     }
 
@@ -1699,16 +1743,28 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 // into a whole-device VPN or trust includes from the JSON.
                 builder.addAllowedApplication(getPackageName());
             } else {
+                boolean excludeStockTg = isExcludeStockTelegramFromVpnViaCore(this);
                 if (systemDpi) {
                     applyPackage(builder, getPackageName(), false);
                 }
+                if (excludeStockTg) {
+                    try {
+                        builder.addDisallowedApplication("org.telegram.messenger");
+                        Log.i(TAG, "excluded org.telegram.messenger from VPN per user setting");
+                    } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
+                }
                 for (String name : drainStrings(options.getExcludePackage())) {
-                    if (systemDpi && !shouldExcludePackageInSystemDpi(getPackageName(), name)) {
+                    if (systemDpi && !shouldExcludePackageInSystemDpi(getPackageName(), name, excludeStockTg)) {
                         continue;
                     }
                     applyPackage(builder, name, false);
                 }
-                for (String name : drainStrings(options.getIncludePackage())) applyPackage(builder, name, true);
+                for (String name : drainStrings(options.getIncludePackage())) {
+                    if (excludeStockTg && "org.telegram.messenger".equals(name)) {
+                        continue;
+                    }
+                    applyPackage(builder, name, true);
+                }
             }
             ParcelFileDescriptor descriptor = builder.establish();
             if (descriptor == null) {

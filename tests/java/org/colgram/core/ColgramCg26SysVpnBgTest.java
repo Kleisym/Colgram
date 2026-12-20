@@ -160,8 +160,8 @@ public final class ColgramCg26SysVpnBgTest {
         check(ColgramDpiBypass.DIAL_GROUPS_TELEGRAM_RESERVED >= 12,
                 "At least 12 DIAL_GROUPS permits must be reserved for Colgram / Telegram");
         check(ColgramDpiBypass.DIAL_GROUPS_TOTAL == 28, "DIAL_GROUPS_TOTAL remains 28");
-        check(ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP == 96,
-                "Non-Telegram system-wide handshake semaphore capped at 96");
+        check(ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP == 24,
+                "Non-Telegram system-wide handshake semaphore capped at 24 (reserves 8 TG slots)");
 
         // Verify isSessionListenerAlive checks call.vpn != null and !call.closed even when generation == -1L
         Class<?> clClass = Class.forName("org.colgram.core.ColgramDpiBypass$CallListener");

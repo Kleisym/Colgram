@@ -36,6 +36,8 @@ public class ColgramStorageSandbox {
     private static volatile File ensuredCacheRootFile;
     private static volatile File cachedCasDir;
     private static volatile File cachedCasDirRoot;
+    private static volatile String lastWritableProbePath;
+    private static volatile boolean lastWritableProbeResult;
 
     private static void invalidateResolvedDirCaches() {
         sandboxedDirCache.clear();
@@ -61,17 +63,9 @@ public class ColgramStorageSandbox {
         } catch (Throwable ignored) {}
 
         File baseDir = externalBase != null ? externalBase : appCtx.getFilesDir();
-        File candidateRoot = sandboxOn
+        final File candidateRoot = sandboxOn
                 ? (baseDir != null ? new File(baseDir, name) : null)
                 : baseDir;
-        if (candidateRoot != null && !canUseRootFast(candidateRoot)) {
-            File internalFallback = sandboxOn
-                    ? new File(appCtx.getFilesDir(), name)
-                    : appCtx.getFilesDir();
-            if (internalFallback != null && (internalFallback.exists() ? internalFallback.isDirectory() : internalFallback.mkdirs())) {
-                candidateRoot = internalFallback;
-            }
-        }
         final File resolvedRoot = candidateRoot;
         final File resolvedCache = resolvedRoot != null
                 ? new File(resolvedRoot, "Cache")
@@ -84,25 +78,44 @@ public class ColgramStorageSandbox {
             sandboxedDirCacheRoot = resolvedRoot;
         }
 
-        // Defer .nomedia creation & MediaScanner silencing onto background thread without ever flipping sandboxRoot.
+        // Run write-probe fallback, .nomedia creation & MediaScanner silencing strictly off the UI thread.
         Thread t = new Thread(() -> {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             } catch (Throwable ignored) {}
             try {
-                ensureDirWithNoMedia(resolvedRoot);
-                ensureDirWithNoMedia(resolvedCache);
-                if (resolvedCache != null && cacheRoot == resolvedCache) {
-                    ensuredCacheRootFile = resolvedCache;
+                File effectiveRoot = resolvedRoot;
+                File effectiveCache = resolvedCache;
+                if (effectiveRoot != null && !canUseRootFast(effectiveRoot)) {
+                    File internalFallback = sandboxOn
+                            ? new File(appCtx.getFilesDir(), name)
+                            : appCtx.getFilesDir();
+                    if (internalFallback != null && canUseRootFast(internalFallback)) {
+                        effectiveRoot = internalFallback;
+                        effectiveCache = new File(effectiveRoot, "Cache");
+                        synchronized (ColgramStorageSandbox.class) {
+                            if (sandboxRoot == resolvedRoot) {
+                                invalidateResolvedDirCaches();
+                                sandboxRoot = effectiveRoot;
+                                cacheRoot = effectiveCache;
+                                sandboxedDirCacheRoot = effectiveRoot;
+                            }
+                        }
+                    }
                 }
-                if (resolvedRoot != null) {
-                    ensureAllSubdirsWithNoMedia(resolvedRoot);
+                ensureDirWithNoMedia(effectiveRoot);
+                ensureDirWithNoMedia(effectiveCache);
+                if (effectiveCache != null && cacheRoot == effectiveCache) {
+                    ensuredCacheRootFile = effectiveCache;
+                }
+                if (effectiveRoot != null) {
+                    ensureAllSubdirsWithNoMedia(effectiveRoot);
                 }
                 ColgramStorageIndex.init(appCtx.getFilesDir());
                 silenceLegacyPublicDocumentsDir(appCtx, name);
-                if (resolvedCache != null) {
-                    Log.i(TAG, "media sandbox=" + (resolvedRoot != null ? resolvedRoot.getAbsolutePath() : "null")
-                            + " cache=" + resolvedCache.getAbsolutePath());
+                if (effectiveCache != null) {
+                    Log.i(TAG, "media sandbox=" + (effectiveRoot != null ? effectiveRoot.getAbsolutePath() : "null")
+                            + " cache=" + effectiveCache.getAbsolutePath());
                 }
             } catch (Throwable ignored) {}
         }, "colgram-sandbox-init");
@@ -110,14 +123,23 @@ public class ColgramStorageSandbox {
         t.start();
     }
 
-    /** Fast synchronous root readiness check; only writes a probe file if the directory had to be created. */
+    /** Cached background root readiness check; only writes a probe file if the directory had to be created. */
     private static boolean canUseRootFast(File dir) {
         if (dir == null) return false;
         try {
-            if (dir.exists()) {
-                return dir.isDirectory() && dir.canWrite();
+            String path = dir.getAbsolutePath();
+            if (path.equals(lastWritableProbePath)) {
+                return lastWritableProbeResult;
             }
-            return isWritable(dir);
+            boolean ok;
+            if (dir.exists()) {
+                ok = dir.isDirectory() && dir.canWrite();
+            } else {
+                ok = isWritable(dir);
+            }
+            lastWritableProbePath = path;
+            lastWritableProbeResult = ok;
+            return ok;
         } catch (Throwable t) {
             return false;
         }

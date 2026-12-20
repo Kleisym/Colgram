@@ -74,7 +74,7 @@ class Ci194HardPreservationLocksTest(unittest.TestCase):
 
     def test_04_dpi_bypass_daemon_explicit_stop_and_transport_vpn(self):
         dpi = _read(CORE / "ColgramDpiBypass.java")
-        for token in ("setDaemon(true)", "stoppedExplicitly", "MAX_WORKER_POOL_THREADS = 96", "MAX_ACTIVE_SESSIONS = 160", "NetworkCapabilities.TRANSPORT_VPN"):
+        for token in ("setDaemon(true)", "stoppedExplicitly", "MAX_WORKER_POOL_THREADS = 48", "MAX_ACTIVE_SESSIONS = 160", "NetworkCapabilities.TRANSPORT_VPN"):
             self.assertIn(token, dpi)
         hh = _read(CORE / "ColgramHookHandler.java")
         auto_restart = _extract_method(hh, "public static boolean canAutoRestartDpiBypass()")
@@ -450,7 +450,7 @@ class Cg14FixLocksTest(unittest.TestCase):
             "volatile boolean initialized",
             "public static void reloadFromDisk()",
             "public static boolean isCloakUserExplicit()",
-            ".commit()",
+            ".apply()",
         ):
             self.assertIn(sym, cfg, sym)
 
@@ -688,7 +688,17 @@ class Cg15FixLocksTest(unittest.TestCase):
         fb = _extract_method(ws, "static int[] fallbackFragModes(int primary, boolean canNative)")
         self.assertLess(fb.index("FRAG_SPOOF_SNI_TLSREC"), fb.index("FRAG_NATIVE_MULTI_SPLIT_TLSREC"))
         self.assertLess(fb.index("FRAG_NO_SNI_TLSREC"), fb.index("FRAG_NATIVE_MULTI_SPLIT_TLSREC"))
-        dial_fresh = _extract_method(ws, "private static WsSession dialFreshInternal(")
+        dial_deleg = _extract_method(ws, "private static WsSession dialFreshInternal(")
+        self.assertIn("return dialFreshInternal(normDc, media, protector, fdProtector, deadlineMs, forPrewarm, softProtectFallback, null);", dial_deleg)
+        dial_fresh = _extract_method(
+            ws,
+            "private static WsSession dialFreshInternal(int normDc, boolean media,\n"
+            "                                               ColgramDohResolver.SocketProtector protector,\n"
+            "                                               ColgramNativeDesync.FdProtector fdProtector,\n"
+            "                                               long deadlineMs, boolean forPrewarm,\n"
+            "                                               boolean softProtectFallback,\n"
+            "                                               AtomicBoolean cancelled)",
+        )
         self.assertIn("raceHandshakeModes(", dial_fresh)
         self.assertIn("FRAG_SPOOF_SNI_TLSREC", dial_fresh)
 
@@ -2859,10 +2869,10 @@ class Cg30FixLocksTest(unittest.TestCase):
         for sym in (
             "isSessionEffectivelyStalled(",
             "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
-            "MAX_WORKER_POOL_THREADS = 96;",
-            "MAX_HANDSHAKE_POOL_THREADS = 64;",
-            "MAX_DIAL_RACE_THREADS = 96;",
-            "MAX_SYSTEM_WIDE_WORKER_THREADS = 512;",
+            "MAX_WORKER_POOL_THREADS = 48;",
+            "MAX_HANDSHAKE_POOL_THREADS = 24;",
+            "MAX_DIAL_RACE_THREADS = 32;",
+            "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
             "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",

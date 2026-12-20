@@ -61,6 +61,12 @@ public class ColgramForegroundService extends Service {
     private static final long DOZE_KEEPALIVE_INTERVAL_MS = 900_000L;
     /** Non-bot human background keepalive interval (>=60m, non-Doze-breaking). */
     static final long HUMAN_DOZE_KEEPALIVE_INTERVAL_MS = 60L * 60L * 1000L;
+    /** Throttled / low-battery human keepalive backoff (2h, never cancelled on transient state). */
+    static final long THROTTLED_HUMAN_DOZE_KEEPALIVE_INTERVAL_MS = 2L * 60L * 60L * 1000L;
+    /** ECO_ULTRA human keepalive backoff (4h, never cancelled permanently). */
+    static final long ECO_ULTRA_HUMAN_DOZE_KEEPALIVE_INTERVAL_MS = 4L * 60L * 60L * 1000L;
+    /** One-shot recovery delay passed to ColgramBootJobService.scheduleRecoveryJob. */
+    private static final long RECOVERY_JOB_DELAY_MS = 15_000L;
     /** Skip human Doze wake work once screen has been off longer than 30 minutes. */
     static final long SCREEN_OFF_DOZE_SKIP_MS = 30L * 60L * 1000L;
     /** Screen-off heartbeat cadence stretched from 120s -> 600s (10 min). */
@@ -88,7 +94,12 @@ public class ColgramForegroundService extends Service {
     private static volatile long lastDefenderSweepAtMs = 0L;
     private static volatile long screenOffSinceMs = 0L;
     private static volatile long fgsCooldownUntilMs = 0L;
-    private static volatile long startInFlightUntilMs = 0L;
+    private static final java.util.concurrent.atomic.AtomicLong startInFlightUntilMs =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicBoolean postInitInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile long lastPostInitAttemptMs = 0L;
+    private static final long POST_INIT_COOLDOWN_MS = 30_000L;
     private static final long FGS_TIMEOUT_COOLDOWN_MS = 30L * 60L * 1000L;
     private static final long START_DEBOUNCE_MS = 4_000L;
     private static final java.util.concurrent.atomic.AtomicBoolean dozePulseInFlight =
@@ -115,14 +126,79 @@ public class ColgramForegroundService extends Service {
         return fgsCooldownUntilMs;
     }
 
+    static boolean shouldBypassFgsCooldown(boolean inForeground) {
+        return inForeground;
+    }
+
+    static boolean tryClaimStartSlot(long nowMs, boolean inForeground) {
+        if (!shouldBypassFgsCooldown(inForeground) && isInFgsCooldown(nowMs)) {
+            return false;
+        }
+        while (true) {
+            long current = startInFlightUntilMs.get();
+            if (nowMs < current) {
+                return false;
+            }
+            if (startInFlightUntilMs.compareAndSet(current, nowMs + START_DEBOUNCE_MS)) {
+                return true;
+            }
+        }
+    }
+
+    static long getStartInFlightUntilMs() {
+        return startInFlightUntilMs.get();
+    }
+
+    static void setFgsCooldownUntilMsForTest(long untilMs) {
+        fgsCooldownUntilMs = untilMs;
+    }
+
     static void resetStateForTest() {
         fgsCooldownUntilMs = 0L;
-        startInFlightUntilMs = 0L;
+        startInFlightUntilMs.set(0L);
+        screenOffSinceMs = 0L;
+        lastPostInitAttemptMs = 0L;
+        postInitInFlight.set(false);
         serviceRunning = false;
         activeInstance = null;
         broadcastNotificationActive = false;
         broadcastNotificationTitle = null;
         broadcastNotificationDetail = null;
+    }
+
+    private Handler ensureWorkerThread() {
+        synchronized (heartbeatLock) {
+            if (handler != null) {
+                return handler;
+            }
+            try {
+                HandlerThread wt = new HandlerThread("colgram-fg-worker", Process.THREAD_PRIORITY_BACKGROUND);
+                wt.setUncaughtExceptionHandler((t, e) ->
+                        Log.e(TAG, "uncaught exception in " + (t != null ? t.getName() : "colgram-fg-worker"), e));
+                wt.start();
+                Looper workerLooper = wt.getLooper();
+                if (workerLooper != null) {
+                    workerThread = wt;
+                    handler = new Handler(workerLooper);
+                    return handler;
+                }
+                quitHandlerThreadQuietly(wt);
+            } catch (Throwable ignored) {}
+            workerThread = null;
+            handler = new Handler(Looper.getMainLooper());
+            return handler;
+        }
+    }
+
+    private static void quitHandlerThreadQuietly(HandlerThread wt) {
+        if (wt == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 18) {
+                wt.quitSafely();
+            } else {
+                wt.quit();
+            }
+        } catch (Throwable ignored) {}
     }
 
     // ---------------------------------------------------------------------------------------
@@ -132,24 +208,12 @@ public class ColgramForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        cachedAppContext = getApplicationContext() != null ? getApplicationContext() : this;
-        try {
-            ColgramConfig.init(cachedAppContext);
-            ColgramNotificationPrefs.init(cachedAppContext);
-        } catch (Throwable ignored) {}
-        startInFlightUntilMs = 0L;
-        // Run periodic heartbeat & background maintenance on a low-priority HandlerThread so
-        // SharedPreferences, Keystore, PowerManager IPC, and memory trims NEVER stall the UI thread.
-        try {
-            workerThread = new HandlerThread("colgram-fg-worker", Process.THREAD_PRIORITY_BACKGROUND);
-            workerThread.start();
-            Looper workerLooper = workerThread.getLooper();
-            handler = workerLooper != null ? new Handler(workerLooper) : new Handler(Looper.getMainLooper());
-        } catch (Throwable ignored) {
-            workerThread = null;
-            handler = new Handler(Looper.getMainLooper());
-        }
+        final Context app = getApplicationContext() != null ? getApplicationContext() : this;
+        cachedAppContext = app;
+        startInFlightUntilMs.set(0L);
         activeInstance = this;
+        // Call startForeground() immediately within the 5s window BEFORE spawning any worker
+        // thread or running SharedPreferences/JobScheduler/AlarmManager IPC.
         ensureForeground(-1);
         if (!foregroundStarted) {
             serviceRunning = false;
@@ -157,15 +221,21 @@ public class ColgramForegroundService extends Service {
             return;
         }
         serviceRunning = true;
-        // Register persistent self-healing JobScheduler watchdog + Doze-proof 5m keepalive pulse
-        // so OEM killers / screen-off Doze can never silently stall incoming messages or Anti-Delete.
-        if (ColgramConfig.isAlwaysBackgroundEnabled()
-                || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
+        Handler h = ensureWorkerThread();
+        h.post(() -> {
             try {
-                ColgramBootJobService.scheduleProxyRefresh(getApplicationContext());
+                ColgramConfig.init(app);
+                ColgramNotificationPrefs.init(app);
             } catch (Throwable ignored) {}
-            scheduleDozeKeepalive(getApplicationContext());
-        }
+            if (ColgramConfig.isAlwaysBackgroundEnabled()
+                    || hasAnyBotTokens()
+                    || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
+                try {
+                    ColgramBootJobService.scheduleProxyRefresh(app);
+                } catch (Throwable ignored) {}
+                scheduleDozeKeepalive(app);
+            }
+        });
     }
 
     @Override
@@ -206,7 +276,7 @@ public class ColgramForegroundService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         // START_STICKY: if the system kills us for memory, restart with a null intent rather than
         // leaving the app dead until the user opens it again.
-        startInFlightUntilMs = 0L;
+        startInFlightUntilMs.set(0L);
         activeInstance = this;
         ensureForeground(startId);
         if (!foregroundStarted) {
@@ -215,31 +285,31 @@ public class ColgramForegroundService extends Service {
             return START_NOT_STICKY;
         }
         serviceRunning = true;
-        if (intent != null && ACTION_PAUSE_BROADCAST.equals(intent.getAction())) {
-            Runnable pauseTask = () -> {
+        final Context app = getApplicationContext() != null ? getApplicationContext() : this;
+        final boolean pauseAction = intent != null && ACTION_PAUSE_BROADCAST.equals(intent.getAction());
+        Handler h = ensureWorkerThread();
+        h.post(() -> {
+            try {
+                ColgramConfig.init(app);
+                ColgramNotificationPrefs.init(app);
+            } catch (Throwable ignored) {}
+            if (pauseAction) {
                 invokePauseOrStopBroadcastFromNotification();
-                updateBroadcastNotification(getApplicationContext(), false, null, null);
-            };
-            if (handler != null) {
-                handler.post(pauseTask);
-            } else {
-                pauseTask.run();
+                updateBroadcastNotification(app, false, null, null);
             }
-        }
-        if (handler != null) {
-            handler.post(this::ensurePollers);
-        } else {
             ensurePollers();
-        }
-        if (ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive()) {
-            startHeartbeat();
-        } else {
-            stopHeartbeat();
-        }
-        if (ColgramConfig.isAlwaysBackgroundEnabled()
-                || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
-            scheduleDozeKeepalive(getApplicationContext());
-        }
+            boolean keepAlive = ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive();
+            if (keepAlive) {
+                startHeartbeat();
+            } else {
+                stopHeartbeat();
+            }
+            if (ColgramConfig.isAlwaysBackgroundEnabled()
+                    || hasAnyBotTokens()
+                    || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
+                scheduleDozeKeepalive(app);
+            }
+        });
         return START_STICKY;
     }
 
@@ -281,13 +351,7 @@ public class ColgramForegroundService extends Service {
             handler = null;
         }
         if (wt != null) {
-            try {
-                if (Build.VERSION.SDK_INT >= 18) {
-                    wt.quitSafely();
-                } else {
-                    wt.quit();
-                }
-            } catch (Throwable ignored) {}
+            quitHandlerThreadQuietly(wt);
         }
         foregroundStarted = false;
         serviceRunning = false;
@@ -341,8 +405,10 @@ public class ColgramForegroundService extends Service {
                         android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                 return true;
             } catch (Throwable typed) {
-                Log.w(TAG, "typed specialUse startForeground refused (" + typed.getMessage()
-                        + "), retrying untyped");
+                // Never fall back to untyped startForeground() on API 34+ (targetSdk 36):
+                // Android deterministically throws MissingForegroundServiceTypeException.
+                Log.w(TAG, "typed specialUse startForeground refused (" + typed.getMessage() + ")");
+                return false;
             }
         }
         try {
@@ -506,6 +572,7 @@ public class ColgramForegroundService extends Service {
                 throw new IllegalStateException("startForeground failed across all fallback paths");
             }
             foregroundStarted = true;
+            fgsCooldownUntilMs = 0L;
             Log.i(TAG, "foreground started");
         } catch (Throwable t) {
             // Most likely cause on a modern device: a missing FOREGROUND_SERVICE_* permission or
@@ -518,6 +585,7 @@ public class ColgramForegroundService extends Service {
             } catch (Throwable ignored) {}
             if (recovered) {
                 foregroundStarted = true;
+                fgsCooldownUntilMs = 0L;
                 Log.w(TAG, "foreground recovered via minimal fallback after error: " + t);
                 return;
             }
@@ -710,6 +778,61 @@ public class ColgramForegroundService extends Service {
         return connectionState == connectedStateConst && hasRecentMainDcOrPushRx;
     }
 
+    /**
+     * Safely initializes ApplicationLoader.postInitApplication() on the main thread after a cold
+     * reboot (when CE storage is unlocked) so MTProto sync & anti-delete run before UI launch.
+     */
+    static boolean ensureTelegramApplicationInitedOnMainThread(Context app, long waitMs) {
+        if (ColgramProxyManager.isTelegramApplicationInited()) {
+            return true;
+        }
+        if (app == null || !ColgramBootJobService.isUserUnlocked(app)) {
+            return false;
+        }
+        long now = safeElapsedRealtime();
+        long prev = lastPostInitAttemptMs;
+        if (prev != 0L && now >= prev && now - prev < POST_INIT_COOLDOWN_MS) {
+            return ColgramProxyManager.isTelegramApplicationInited();
+        }
+        if (!postInitInFlight.compareAndSet(false, true)) {
+            return ColgramProxyManager.isTelegramApplicationInited();
+        }
+        lastPostInitAttemptMs = now;
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        Runnable initTask = () -> {
+            try {
+                if (!ColgramProxyManager.isTelegramApplicationInited()) {
+                    Class<?> al = Class.forName("org.telegram.messenger.ApplicationLoader");
+                    al.getMethod("postInitApplication").invoke(null);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "postInitApplication reflection failed: " + t.getMessage());
+            } finally {
+                postInitInFlight.set(false);
+                latch.countDown();
+            }
+        };
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper == null || Thread.currentThread() == mainLooper.getThread()) {
+                initTask.run();
+            } else {
+                new Handler(mainLooper).post(initTask);
+                if (waitMs > 0L) {
+                    try {
+                        latch.await(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            postInitInFlight.set(false);
+            Log.w(TAG, "postInitApplication dispatch failed: " + t.getMessage());
+        }
+        return ColgramProxyManager.isTelegramApplicationInited();
+    }
+
     static void kickActiveHumanAccounts(boolean triggerCheckConnection, boolean triggerGetDifference) {
         try {
             if (cachedAppContext != null) {
@@ -720,6 +843,9 @@ public class ColgramForegroundService extends Service {
                 return;
             }
             if (!ColgramProxyManager.isTelegramApplicationInited()) {
+                if (cachedAppContext != null && ColgramBootJobService.isUserUnlocked(cachedAppContext)) {
+                    ensureTelegramApplicationInitedOnMainThread(cachedAppContext, 0L);
+                }
                 return;
             }
             // Cold background wake fix: load UserConfig slot 0 BEFORE activating push connections so
@@ -872,30 +998,10 @@ public class ColgramForegroundService extends Service {
         }
         if (!ColgramConfig.isAlwaysBackgroundEnabled() && !broadcastActive && ColgramDpiBypass.wasExplicitlyStopped()) return;
         try {
-            ColgramBootJobService.schedule(this);
-            // Only schedule a PendingIntent.getForegroundService alarm when battery-optimization
-            // exemption is granted; on Android 12+ (targetSdk 36), an inexact alarm without
-            // battery exemption throws ForegroundServiceStartNotAllowedException.
-            if (Build.VERSION.SDK_INT >= 31 && !ColgramPowerGuard.isBatteryExemptionGranted(this)) {
-                return;
-            }
-            android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(Context.ALARM_SERVICE);
-            if (am != null) {
-                Intent restart = new Intent(this, ColgramForegroundService.class);
-                int flags = android.app.PendingIntent.FLAG_ONE_SHOT | android.app.PendingIntent.FLAG_UPDATE_CURRENT;
-                if (Build.VERSION.SDK_INT >= 23) {
-                    flags |= android.app.PendingIntent.FLAG_IMMUTABLE;
-                }
-                android.app.PendingIntent pi = Build.VERSION.SDK_INT >= 26
-                        ? android.app.PendingIntent.getForegroundService(this, 1007, restart, flags)
-                        : android.app.PendingIntent.getService(this, 1007, restart, flags);
-                long triggerAt = android.os.SystemClock.elapsedRealtime() + 4_000L;
-                if (Build.VERSION.SDK_INT >= 23) {
-                    am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
-                } else {
-                    am.set(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
-                }
-            }
+            // Schedule a JobScheduler recovery job instead of PendingIntent.getForegroundService
+            // 4s alarm, which throws ForegroundServiceStartNotAllowedException on API 31-36 if
+            // battery exemption is revoked between task removal and alarm delivery.
+            ColgramBootJobService.scheduleRecoveryJob(this, 4_000L);
         } catch (Throwable t) {
             Log.w(TAG, "onTaskRemoved reschedule failed: " + t.getMessage());
         }
@@ -1095,6 +1201,26 @@ public class ColgramForegroundService extends Service {
         return computeDozeKeepaliveIntervalMs(hasBots || broadcastActive);
     }
 
+    static long computeDozeKeepaliveIntervalMs(boolean hasBots, boolean broadcastActive,
+                                               boolean powerThrottled, boolean ecoUltra) {
+        if (hasBots || broadcastActive) return DOZE_KEEPALIVE_INTERVAL_MS;
+        if (ecoUltra) return ECO_ULTRA_HUMAN_DOZE_KEEPALIVE_INTERVAL_MS;
+        if (powerThrottled) return THROTTLED_HUMAN_DOZE_KEEPALIVE_INTERVAL_MS;
+        return HUMAN_DOZE_KEEPALIVE_INTERVAL_MS;
+    }
+
+    static boolean shouldCancelDozeKeepalive(boolean alwaysBackgroundEnabled,
+                                             boolean hasBots,
+                                             boolean broadcastActive) {
+        return !alwaysBackgroundEnabled && !hasBots && !broadcastActive;
+    }
+
+    static boolean shouldAttemptServiceRestartOnDozePulse(boolean running,
+                                                          boolean batteryExempt,
+                                                          boolean keepAliveNeeded) {
+        return !running && batteryExempt && keepAliveNeeded;
+    }
+
     static boolean shouldAllowWhileIdleDozeAlarm(boolean hasBots) {
         return hasBots;
     }
@@ -1121,57 +1247,61 @@ public class ColgramForegroundService extends Service {
                 hasBots || broadcastActive, powerThrottled, screenInteractive, screenOffDurationMs);
     }
 
-    /** Cancels any pending Doze keepalive alarm (called when always-background is turned OFF). */
+    /** Cancels any pending Doze keepalive alarm (internal receiver + legacy ColgramBootReceiver cleanup). */
     public static void cancelDozeKeepalive(Context context) {
         if (context == null) return;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         try {
             android.app.AlarmManager am = (android.app.AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
-            Intent intent = new Intent(app, ColgramBootReceiver.class);
-            intent.setAction(ACTION_DOZE_KEEPALIVE);
             int flags = PendingIntent.FLAG_NO_CREATE;
             if (Build.VERSION.SDK_INT >= 23) {
                 flags |= PendingIntent.FLAG_IMMUTABLE;
             }
-            PendingIntent pi = PendingIntent.getBroadcast(app, DOZE_KEEPALIVE_REQUEST_CODE, intent, flags);
-            if (pi != null) {
-                am.cancel(pi);
-                pi.cancel();
+            Class<?>[] targets = new Class<?>[]{ColgramInternalReceiver.class, ColgramBootReceiver.class};
+            for (Class<?> target : targets) {
+                Intent intent = new Intent(app, target);
+                intent.setAction(ACTION_DOZE_KEEPALIVE);
+                PendingIntent pi = PendingIntent.getBroadcast(app, DOZE_KEEPALIVE_REQUEST_CODE, intent, flags);
+                if (pi != null) {
+                    am.cancel(pi);
+                    pi.cancel();
+                }
             }
         } catch (Throwable ignored) {}
     }
 
     /**
-     * Schedules background keepalive alarm: bot accounts use 15m setAndAllowWhileIdle; non-bot
-     * accounts use >=60m non-Doze-breaking alarm and skip entirely under battery saver / throttling.
+     * Schedules background keepalive alarm on non-exported ColgramInternalReceiver: bot/broadcast
+     * accounts use 15m setAndAllowWhileIdle; non-bot accounts use >=60m non-Doze-breaking alarm,
+     * stretching to 2h/4h backoff under transient throttling or ECO_ULTRA instead of cancelling.
      */
     public static void scheduleDozeKeepalive(Context context) {
-        boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
-        if (context == null || (!ColgramConfig.isAlwaysBackgroundEnabled() && !broadcastActive)) {
-            cancelDozeKeepalive(context);
+        if (context == null) {
             return;
         }
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         cachedAppContext = app;
+        boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
         boolean hasBots = hasConfiguredBotTokens(app);
-        boolean urgentBg = hasBots || broadcastActive;
-        if (!urgentBg && (ColgramPowerGuard.shouldThrottle(app)
-                || ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA)) {
+        boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+        if (shouldCancelDozeKeepalive(alwaysBg, hasBots, broadcastActive)) {
             cancelDozeKeepalive(app);
             return;
         }
+        boolean powerThrottled = ColgramPowerGuard.shouldThrottle(app);
+        boolean ecoUltra = ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA;
         try {
             android.app.AlarmManager am = (android.app.AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
-            Intent intent = new Intent(app, ColgramBootReceiver.class);
+            Intent intent = new Intent(app, ColgramInternalReceiver.class);
             intent.setAction(ACTION_DOZE_KEEPALIVE);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= 23) {
                 flags |= PendingIntent.FLAG_IMMUTABLE;
             }
             PendingIntent pi = PendingIntent.getBroadcast(app, DOZE_KEEPALIVE_REQUEST_CODE, intent, flags);
-            long intervalMs = computeDozeKeepaliveIntervalMs(hasBots, broadcastActive);
+            long intervalMs = computeDozeKeepaliveIntervalMs(hasBots, broadcastActive, powerThrottled, ecoUltra);
             long triggerAt = android.os.SystemClock.elapsedRealtime() + intervalMs;
             if (Build.VERSION.SDK_INT >= 23 && shouldAllowWhileIdleDozeAlarm(hasBots, broadcastActive)) {
                 am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
@@ -1211,16 +1341,19 @@ public class ColgramForegroundService extends Service {
         ColgramConfig.init(app);
         try { ColgramNotificationPrefs.init(app); } catch (Throwable ignored) {}
         final boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
-        if (!ColgramConfig.isAlwaysBackgroundEnabled() && !broadcastActive) {
+        final boolean hasBots = hasConfiguredBotTokens(app);
+        final boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+        if (shouldCancelDozeKeepalive(alwaysBg, hasBots, broadcastActive)) {
             cancelDozeKeepalive(app);
             return;
         }
-        final boolean hasBots = hasConfiguredBotTokens(app);
         final boolean urgentBg = hasBots || broadcastActive;
         final boolean screenOn = ColgramPowerGuard.isScreenInteractive(app);
         final long nowElapsed = safeElapsedRealtime();
         if (!screenOn) {
-            if (screenOffSinceMs == 0L) screenOffSinceMs = nowElapsed;
+            if (screenOffSinceMs == 0L || nowElapsed < screenOffSinceMs) {
+                screenOffSinceMs = nowElapsed;
+            }
         } else {
             screenOffSinceMs = 0L;
         }
@@ -1229,7 +1362,18 @@ public class ColgramForegroundService extends Service {
         final boolean powerThrottled = ColgramPowerGuard.shouldThrottle(app)
                 || ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA;
         scheduleDozeKeepalive(app);
+        if (shouldAttemptServiceRestartOnDozePulse(
+                serviceRunning,
+                ColgramPowerGuard.isBatteryExemptionGranted(app),
+                alwaysBg || hasBots || broadcastActive)) {
+            start(app);
+        }
         if (shouldSkipDozeWakeForPower(hasBots, broadcastActive, powerThrottled, screenOn, screenOffDur)) {
+            // Avoid a permanent skip latch across an entire night: reset the 30m screen-off window
+            // after one skipped cycle so subsequent 1h/2h/4h backoff pulses can run a gentle check.
+            if (!screenOn && !powerThrottled && screenOffDur >= SCREEN_OFF_DOZE_SKIP_MS) {
+                screenOffSinceMs = nowElapsed;
+            }
             return;
         }
         boolean[] preReapedMain = new boolean[1];
@@ -1396,12 +1540,12 @@ public class ColgramForegroundService extends Service {
     private static void scheduleProxyRefreshIfNotPending(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 21) return;
         try {
-            android.app.job.JobScheduler js =
-                    (android.app.job.JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
-            if (js != null && Build.VERSION.SDK_INT >= 24 && js.getPendingJob(8802) != null) {
-                return;
+            long delayMs = RECOVERY_JOB_DELAY_MS;
+            long cooldownRem = fgsCooldownUntilMs - safeElapsedRealtime();
+            if (cooldownRem > delayMs && !ColgramUiBridge.isAppInForeground()) {
+                delayMs = cooldownRem;
             }
-            ColgramBootJobService.scheduleProxyRefresh(context);
+            ColgramBootJobService.scheduleRecoveryJob(context, delayMs);
         } catch (Throwable ignored) {}
     }
 
@@ -1411,21 +1555,21 @@ public class ColgramForegroundService extends Service {
             return;
         }
         long now = safeElapsedRealtime();
-        if (isInFgsCooldown(now) || now < startInFlightUntilMs) {
+        boolean inForeground = ColgramUiBridge.isAppInForeground();
+        if (!tryClaimStartSlot(now, inForeground)) {
             return;
         }
-        startInFlightUntilMs = now + START_DEBOUNCE_MS;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         cachedAppContext = app;
         try {
             Intent i = new Intent(app, ColgramForegroundService.class);
             if (Build.VERSION.SDK_INT >= 31
-                    && !ColgramUiBridge.isAppInForeground()
+                    && !inForeground
                     && !ColgramPowerGuard.isBatteryExemptionGranted(app)) {
                 // On Android 12+ (targetSdk 36), calling startForegroundService() from the background
                 // without battery-optimization exemption throws ForegroundServiceStartNotAllowedException.
-                // Defer cleanly via JobScheduler rather than scheduling an un-exempt FGS crash.
-                startInFlightUntilMs = 0L;
+                // Defer cleanly via a dedicated recovery job rather than crashing.
+                startInFlightUntilMs.set(0L);
                 scheduleProxyRefreshIfNotPending(app);
                 return;
             }
@@ -1434,9 +1578,12 @@ public class ColgramForegroundService extends Service {
             } else {
                 app.startService(i);
             }
+            if (inForeground) {
+                fgsCooldownUntilMs = 0L;
+            }
             Log.i(TAG, "start requested");
         } catch (Throwable t) {
-            startInFlightUntilMs = 0L;
+            startInFlightUntilMs.set(0L);
             fgsCooldownUntilMs = now + 60_000L;
             Log.w(TAG, "could not start foreground service directly; deferring via JobScheduler: " + t);
             scheduleProxyRefreshIfNotPending(app);

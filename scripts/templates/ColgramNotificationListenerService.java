@@ -54,8 +54,9 @@ public class ColgramNotificationListenerService extends NotificationListenerServ
             ColgramConfig.init(getApplicationContext());
             if (!ColgramConfig.isNotificationAdFilterEnabled()) return;
 
+            boolean filterOtherTg = ColgramConfig.isFilterOtherTelegramAppsEnabled();
             String pkg = sbn.getPackageName();
-            if (!ColgramNotificationFilter.supportsPackage(pkg)) return;
+            if (!ColgramNotificationFilter.supportsPackage(pkg, filterOtherTg)) return;
 
             Notification notif = sbn.getNotification();
             if (notif == null) return;
@@ -104,7 +105,7 @@ public class ColgramNotificationListenerService extends NotificationListenerServ
             }
 
             String[] payload = lines.toArray(new String[0]);
-            if (ColgramNotificationFilter.shouldDismiss(pkg, true, isSummary, isOngoing, isGroup, payload)) {
+            if (ColgramNotificationFilter.shouldDismiss(pkg, true, isSummary, isOngoing, isGroup, payload, filterOtherTg)) {
                 if (Build.VERSION.SDK_INT >= 21) {
                     cancelNotification(sbn.getKey());
                 }

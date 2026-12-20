@@ -9,26 +9,28 @@ import android.util.Log;
 /**
  * ColgramBootReceiver — brings the background sync back after a reboot or an app update.
  *
- * Without this the foreground service only ever started when the user opened the app, so a
- * rebooted phone sat with no sync at all until the next manual launch. That is the "даже после
- * перезагрузки телефона" half of the complaint; the service itself is the "в фоне" half.
- *
- * Two actions are handled, and they need different treatment:
+ * Strictly handles protected system boot/unlock/update actions only. Internal app alarms and
+ * notification actions are routed to non-exported {@link ColgramInternalReceiver}.
  *
  *   BOOT_COMPLETED      - the phone finished booting. Needs RECEIVE_BOOT_COMPLETED in the manifest.
- *   MY_PACKAGE_REPLACED - the app was updated in place. Android kills the process on update, so
- *                         without this the service stays dead until the user opens the app. This
- *                         action is delivered to the app's own receiver without any permission.
- *
- * Note on Android 12+: a foreground-service start from BOOT_COMPLETED is allowed for the dataSync
- * type, but some OEM builds still refuse it. The service's own start() falls back to startService,
- * and the pollers run for as long as the process lives, so the worst case is a sync that resumes
- * when the user next opens the app - i.e. exactly the old behaviour, never worse.
+ *   QUICKBOOT_POWERON   - OEM fast-boot completion broadcast.
+ *   USER_UNLOCKED       - CE storage unlocked after reboot (belt-and-suspenders if boot was deferred).
+ *   MY_PACKAGE_REPLACED - the app was updated in place.
  */
 public class ColgramBootReceiver extends BroadcastReceiver {
 
     private static final String TAG = "ColgramBootReceiver";
+    /** Kept here for compatibility with callers and tests; handled by ColgramInternalReceiver. */
     public static final String ACTION_BROADCAST_TICK = "org.colgram.messenger.ACTION_BROADCAST_TICK";
+    public static final String ACTION_USER_UNLOCKED = "android.intent.action.USER_UNLOCKED";
+
+    static boolean isAllowedBootAction(String action) {
+        return Intent.ACTION_BOOT_COMPLETED.equals(action)
+                || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
+                || ACTION_USER_UNLOCKED.equals(action)
+                || "android.intent.action.QUICKBOOT_POWERON".equals(action)
+                || "com.htc.intent.action.QUICKBOOT_POWERON".equals(action);
+    }
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -36,62 +38,20 @@ public class ColgramBootReceiver extends BroadcastReceiver {
             return;
         }
         String action = intent.getAction();
-        if (ColgramForegroundService.ACTION_DOZE_KEEPALIVE.equals(action)) {
-            BroadcastReceiver.PendingResult pending = null;
-            try {
-                pending = goAsync();
-            } catch (Throwable ignored) {}
-            ColgramForegroundService.handleDozeKeepalivePulse(context.getApplicationContext(), pending);
+        if (!isAllowedBootAction(action)) {
             return;
         }
-        if (ACTION_BROADCAST_TICK.equals(action)) {
-            BroadcastReceiver.PendingResult pending = null;
-            try {
-                pending = goAsync();
-            } catch (Throwable ignored) {}
-            Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-            boolean handedOff = false;
-            try {
-                Class<?> bridge = Class.forName("org.telegram.messenger.ColgramNativeColemailerBridge");
-                java.lang.reflect.Method m = bridge.getMethod(
-                        "onDozeBroadcastAlarm", Context.class, BroadcastReceiver.PendingResult.class);
-                m.invoke(null, app, pending);
-                handedOff = true;
-            } catch (Throwable t) {
-                Log.w(TAG, "broadcast tick dispatch failed: " + t.getMessage());
-            } finally {
-                if (!handedOff && pending != null) {
-                    try {
-                        pending.finish();
-                    } catch (Throwable ignored) {}
-                }
-            }
-            return;
-        }
-        if (ColgramBypassNotice.ACTION_ENABLE_BYPASS.equals(action)) {
-            // The "Включить обход" button on the blocked notice. This is the consent: Colgram
-            // never turns the proxy on by itself, but once he asks, it should happen immediately
-            // and keep itself alive afterwards rather than wait for the next scheduled sweep.
-            Log.i(TAG, "bypass requested from the notice");
-            ColgramProxyManager.enableBypassFromNotification(context.getApplicationContext());
-            return;
-        }
-        if (!Intent.ACTION_BOOT_COMPLETED.equals(action)
-                && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
-                && !"android.intent.action.QUICKBOOT_POWERON".equals(action)
-                && !"com.htc.intent.action.QUICKBOOT_POWERON".equals(action)) {
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!ColgramBootJobService.isUserUnlocked(app)) {
+            Log.i(TAG, "deferring " + action + " until CE storage unlocks (USER_UNLOCKED)");
             return;
         }
         Log.i(TAG, "received " + action + " - scheduling the boot bridge job");
 
-        // Starting the foreground service from here is not permitted on Android 12+: the
-        // broadcast does not grant a background-start exemption, so startForegroundService()
-        // threw ForegroundServiceStartNotAllowedException, the fallback startService() was
-        // rejected for the same reason, both were swallowed, and nothing synced until the user
-        // opened the app by hand. A running job IS an exemption, so hand off to the job and do
-        // the work from inside it.
+        // A running job is a background-start exemption on modern Android; hand off to
+        // ColgramBootJobService instead of calling startForegroundService() from the receiver.
         try {
-            ColgramBootJobService.schedule(context.getApplicationContext());
+            ColgramBootJobService.schedule(app);
         } catch (Throwable t) {
             Log.w(TAG, "boot bridge scheduling failed: " + t);
         }

@@ -48,11 +48,11 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         )
         self.assertIn("private static boolean ownsListener(ServerSocket listener, long generation)", dpi)
         for const_pattern in (
-            r"MAX_WORKER_POOL_THREADS\s*=\s*96\b",
-            r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*64\b",
-            r"MAX_DIAL_RACE_THREADS\s*=\s*96\b",
-            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*512\b",
-            r"MAX_L3_PROBE_THREADS\s*=\s*12\b",
+            r"MAX_WORKER_POOL_THREADS\s*=\s*48\b",
+            r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*24\b",
+            r"MAX_DIAL_RACE_THREADS\s*=\s*32\b",
+            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*128\b",
+            r"MAX_L3_PROBE_THREADS\s*=\s*8\b",
             r"SYSTEM_WIDE_CLIENT_CAP\s*=\s*256\b",
             r"HANDSHAKE_SLOTS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*MAX_HANDSHAKE_POOL_THREADS\s*\)",
             r"DIAL_GROUPS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*28\s*\)",
@@ -235,11 +235,11 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
         self.assertIn("TLRPC.TL_inputPhotoFileLocation", update_params)
         self.assertIn("!allowDisordererFileSave", update_params)
         self.assertIn("totalBytesCount < 256 * 1024", update_params)
-        self.assertIn("totalBytesCount > 64 * 1024 ? 1024 * 128 : 1024 * 64", update_params)
-        self.assertIn("downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 512 : 1024 * 128;", update_params)
-        self.assertIn("maxDownloadRequests = 8;", update_params)
-        self.assertIn("maxDownloadRequestsBig = 8;", update_params)
-        self.assertIn("maxDownloadRequestsAnimation = 8;", update_params)
+        self.assertIn("if (isSmallOrThumbOrAvatar)", update_params)
+        self.assertIn("maxDownloadRequests = 2;", update_params)
+        self.assertIn("maxDownloadRequests = colgramIsLargeStream ? 6 : 4;", update_params)
+        self.assertIn("maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;", update_params)
+        self.assertIn("maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;", update_params)
         self.assertNotIn("maxDownloadRequests = boost ? 6 : 8;", update_params)
         # Prebuilt libtmessages.49.so uses DOWNLOAD_CONNECTIONS_COUNT == 2
         self.assertNotIn("waitingDownloadSize = new int[4]", flo)
@@ -265,8 +265,8 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
 
         fpq = read_text(MSG / "FileLoaderPriorityQueue.java")
         self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
-        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-        self.assertIn(": (type == TYPE_LARGE ? 4 : 8));", fpq)
+        self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq)
+        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
         self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
     def test_image_loader_parallel_decode_and_http_concurrency(self):
@@ -540,8 +540,8 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
     def test_foreground_service_stops_heartbeat_in_background_without_bots(self):
         src = read_text(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramForegroundService.java")
         on_start = extract_method(src, "public int onStartCommand(Intent intent, int flags, int startId)")
-        self.assertIn("if (ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive())", on_start)
-        self.assertIn("stopHeartbeat();", on_start)
+        self.assertIn("boolean keepAlive = ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive();", on_start)
+        self.assertIn("if (keepAlive) {\n                startHeartbeat();\n            } else {\n                stopHeartbeat();\n            }", on_start)
 
         start_hb = extract_method(src, "private void startHeartbeat()")
         self.assertIn("if (!fg && !shouldKeepBackgroundAlive())", start_hb)
@@ -590,8 +590,8 @@ class StartupSqliteAndPriorityOptimizationContractsTest(unittest.TestCase):
         sb_init = extract_method(sb, "public static void init(Context context)")
         before_thread, in_thread = sb_init.split("Thread t = new Thread(", 1)
         self.assertNotIn("ensureDirWithNoMedia(", before_thread)
-        self.assertIn("ensureDirWithNoMedia(resolvedRoot);", in_thread)
-        self.assertIn("ensureDirWithNoMedia(resolvedCache);", in_thread)
+        self.assertIn("ensureDirWithNoMedia(effectiveRoot);", in_thread)
+        self.assertIn("ensureDirWithNoMedia(effectiveCache);", in_thread)
 
         fi = read_text(CORE / "ColgramFileImport.java")
         self.assertIn("THREAD_PRIORITY_BACKGROUND", fi)

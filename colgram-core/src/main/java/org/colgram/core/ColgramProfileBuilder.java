@@ -25,8 +25,35 @@ public final class ColgramProfileBuilder {
 
     private static final String TAG = "ColgramProfile";
 
-    /** The engine's own control API, kept off the tunnel. */
-    private static final int MIXED_INBOUND_PORT = 2080;
+    /** The engine's preferred local mixed inbound port, probed with dynamic fallback if occupied. */
+    static final int MIXED_INBOUND_PORT = 2080;
+
+    public static int resolveLocalMixedInboundPort() {
+        return resolveAvailableLocalPort(MIXED_INBOUND_PORT);
+    }
+
+    public static int resolveAvailableLocalPort(int preferredPort) {
+        if (preferredPort > 0 && isLocalPortAvailable(preferredPort)) {
+            return preferredPort;
+        }
+        try (java.net.ServerSocket ss = new java.net.ServerSocket()) {
+            ss.setReuseAddress(true);
+            ss.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0));
+            return ss.getLocalPort();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean isLocalPortAvailable(int port) {
+        try (java.net.ServerSocket ss = new java.net.ServerSocket()) {
+            ss.setReuseAddress(false);
+            ss.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), port));
+            return true;
+        } catch (Throwable occupied) {
+            return false;
+        }
+    }
 
     /** Explicit sing-box outbound tag forwarding Telegram DC/domain TCP traffic to Colgram's local MTProto-WSS bridge. */
     public static final String TELEGRAM_BRIDGE_OUTBOUND_TAG = "telegram-bridge";
@@ -870,7 +897,7 @@ public final class ColgramProfileBuilder {
                 .put("type", "mixed")
                 .put("tag", "mixed-in")
                 .put("listen", "127.0.0.1")
-                .put("listen_port", MIXED_INBOUND_PORT));
+                .put("listen_port", resolveLocalMixedInboundPort()));
         return inbounds;
     }
 

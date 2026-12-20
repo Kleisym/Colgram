@@ -231,6 +231,8 @@ public class ColgramConfig {
     private static volatile boolean quickBarEnabled = true;
     private static volatile java.util.List<String> quickBarItems = parseQuickBarItems(DEFAULT_QUICK_BAR_ITEMS);
     private static volatile boolean fakeChatEnabled = false;
+    private static volatile boolean excludeStockTelegramFromVpn = false;
+    private static volatile boolean filterOtherTelegramAppsEnabled = false;
 
     private static final String NULL_SENTINEL = new String("");
     private static final Object DEFENDER_COUNTER_LOCK = new Object();
@@ -494,6 +496,8 @@ public class ColgramConfig {
             contactSyncOptInEnabled = false;
             colemailerCommandsEnabled = true;
             defenderBackgroundHealEnabled = true;
+            excludeStockTelegramFromVpn = false;
+            filterOtherTelegramAppsEnabled = false;
             keepDeletedMutedDmCache.clear();
             allowDeleteDialogCache.clear();
             botTokenPrefill = DEFAULT_BOT_TOKEN;
@@ -615,6 +619,8 @@ public class ColgramConfig {
         quickBarEnabled = p.getBoolean(KEY_QUICK_BAR_ENABLED, true);
         quickBarItems = parseQuickBarItems(p.getString(KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
         fakeChatEnabled = p.getBoolean(KEY_FAKE_CHAT_ENABLED, false);
+        excludeStockTelegramFromVpn = p.getBoolean(KEY_EXCLUDE_STOCK_TG_FROM_VPN, false);
+        filterOtherTelegramAppsEnabled = p.getBoolean(KEY_FILTER_OTHER_TG_APPS, false);
         pinnedEndpointsCache.clear();
         miniAppPipPosCache.clear();
         chatVideoWallpapersCache.clear();
@@ -733,6 +739,12 @@ public class ColgramConfig {
                 dcRemapEnabled = p.getBoolean(KEY_DC_REMAP, false);
                 dcRemapLoaded = true;
                 break;
+            case KEY_EXCLUDE_STOCK_TG_FROM_VPN:
+                excludeStockTelegramFromVpn = p.getBoolean(KEY_EXCLUDE_STOCK_TG_FROM_VPN, false);
+                break;
+            case KEY_FILTER_OTHER_TG_APPS:
+                filterOtherTelegramAppsEnabled = p.getBoolean(KEY_FILTER_OTHER_TG_APPS, false);
+                break;
             case KEY_RELAY_URL: relayUrl = p.getString(KEY_RELAY_URL, ""); break;
             case KEY_SPAM_GUARD: spamGuardEnabled = p.getBoolean(KEY_SPAM_GUARD, true); break;
             case KEY_COLEMAILER_NOTIF_FILTER: notificationAdFilterEnabled = p.getBoolean(KEY_COLEMAILER_NOTIF_FILTER, false); break;
@@ -828,7 +840,7 @@ public class ColgramConfig {
         int next = nextCloakInitVersionBump();
         cloakInitVersionBump = next;
         if (prefs != null) {
-            prefs.edit().putInt(KEY_CLOAK_INIT_BUMP, next).commit();
+            prefs.edit().putInt(KEY_CLOAK_INIT_BUMP, next).apply();
         }
     }
 
@@ -853,7 +865,7 @@ public class ColgramConfig {
                 cloakInitVersionBump = next;
                 ed.putInt(KEY_CLOAK_INIT_BUMP, next);
             }
-            ed.commit();
+            ed.apply();
         } else if (changed) {
             bumpCloakInitVersion();
         }
@@ -885,7 +897,7 @@ public class ColgramConfig {
                 cloakInitVersionBump = next;
                 ed.putInt(KEY_CLOAK_INIT_BUMP, next);
             }
-            ed.commit();
+            ed.apply();
         } else if (changed) {
             bumpCloakInitVersion();
         }
@@ -907,7 +919,7 @@ public class ColgramConfig {
                 cloakInitVersionBump = next;
                 ed.putInt(KEY_CLOAK_INIT_BUMP, next);
             }
-            ed.commit();
+            ed.apply();
         } else if (changed) {
             bumpCloakInitVersion();
         }
@@ -929,7 +941,7 @@ public class ColgramConfig {
                 cloakInitVersionBump = next;
                 ed.putInt(KEY_CLOAK_INIT_BUMP, next);
             }
-            ed.commit();
+            ed.apply();
         } else if (changed) {
             bumpCloakInitVersion();
         }
@@ -1915,7 +1927,7 @@ public class ColgramConfig {
                     cloakInitVersionBump = next;
                     ed.putInt(KEY_CLOAK_INIT_BUMP, next);
                 }
-                ed.commit();
+                ed.apply();
             }
         } else {
             boolean restoredRead = false;
@@ -2031,7 +2043,7 @@ public class ColgramConfig {
                     cloakInitVersionBump = next;
                     ed.putInt(KEY_CLOAK_INIT_BUMP, next);
                 }
-                ed.commit();
+                ed.apply();
             }
         }
     }
@@ -2809,6 +2821,31 @@ public class ColgramConfig {
         fakeChatEnabled = enabled;
         if (prefs != null) {
             prefs.edit().putBoolean(KEY_FAKE_CHAT_ENABLED, enabled).apply();
+        }
+    }
+
+    private static final String KEY_EXCLUDE_STOCK_TG_FROM_VPN = "exclude_stock_tg_from_vpn";
+    private static final String KEY_FILTER_OTHER_TG_APPS = "filter_other_tg_apps";
+
+    public static boolean isExcludeStockTelegramFromVpn() {
+        return excludeStockTelegramFromVpn;
+    }
+
+    public static void setExcludeStockTelegramFromVpn(boolean enabled) {
+        excludeStockTelegramFromVpn = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_EXCLUDE_STOCK_TG_FROM_VPN, enabled).apply();
+        }
+    }
+
+    public static boolean isFilterOtherTelegramAppsEnabled() {
+        return filterOtherTelegramAppsEnabled;
+    }
+
+    public static void setFilterOtherTelegramAppsEnabled(boolean enabled) {
+        filterOtherTelegramAppsEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_FILTER_OTHER_TG_APPS, enabled).apply();
         }
     }
 

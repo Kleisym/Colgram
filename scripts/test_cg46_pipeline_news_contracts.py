@@ -94,19 +94,27 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         push_fn = _extract_method(cm, "public static void onInternalPushReceived(")
         self.assertIn("// colgram-cg46-instant-internal-push-wakeup", push_fn)
         self.assertIn("KeepAliveJob.startJob();", push_fn)
+        self.assertIn("colgramLastInternalPushMs", push_fn)
+        self.assertIn("boolean colgramHealthy =", push_fn)
+        self.assertIn("if (!colgramHealthy)", push_fn)
         self.assertIn("cm.resumeNetworkMaybe();", push_fn)
         self.assertIn("cm.checkConnection();", push_fn)
         self.assertIn("mc.getDifference();", push_fn)
+        self.assertIn("if (!ApplicationLoader.mainInterfacePaused)", push_fn)
         self.assertIn("mc.colgramKickActiveShortPollChannels();", push_fn)
 
         health_fn = _extract_method(cm, "private static void colgramEnsureMainDcHealthCallback()")
         self.assertIn("// colgram-cg46-main-dc-health-callback", health_fn)
+        self.assertIn("// colgram-cg46-scoped-push-health-v2", health_fn)
         self.assertIn("org.colgram.core.ColgramDpiBypass.setMainDcHealthCallback(", health_fn)
-        self.assertIn("new TLRPC.TL_updates_getState()", health_fn)
-        self.assertIn("new TLRPC.TL_help_getNearestDc()", health_fn)
-        self.assertIn("ConnectionTypeGeneric", health_fn)
-        self.assertIn("mc.getDifference();", health_fn)
-        self.assertIn("mc.colgramKickActiveShortPollChannels();", health_fn)
+        self.assertIn("colgramProbeSingleAccountHealth(", health_fn)
+        probe_fn = _extract_method(cm, "private static void colgramProbeSingleAccountHealth(")
+        self.assertIn("new TLRPC.TL_updates_getState()", probe_fn)
+        self.assertIn("new TLRPC.TL_help_getNearestDc()", probe_fn)
+        self.assertIn("ConnectionTypeGeneric", probe_fn)
+        self.assertIn("mc.getDifference();", probe_fn)
+        self.assertIn("if (!idleKeepalive && !ApplicationLoader.mainInterfacePaused)", probe_fn)
+        self.assertIn("mc.colgramKickActiveShortPollChannels();", probe_fn)
         self.assertGreaterEqual(cm.count("colgramEnsureMainDcHealthCallback();"), 2)
 
         paused_fn = _extract_method(cm, "public void setAppPaused(")
@@ -144,14 +152,19 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertIn("skipUpdate = false;", proc_upd)
         self.assertIn("loadUnknownChannel(chat, 0);", proc_upd)
 
-        # Active open-channel shortPollChannels capped <= 12s & FloodWait-safe
+        # Active open-channel shortPollChannels capped <= 12s only in foreground & FloodWait-safe
+        self.assertIn("colgramChannelFloodUntil", mc)
         gch_diff = _extract_method(mc, "protected void getChannelDifference(")
         self.assertIn("// colgram-cg46-short-poll-12s-cap", gch_diff)
-        self.assertIn("colgramTimeout > 12", gch_diff)
-        self.assertIn("// colgram-cg46-channel-diff-flood-safe", gch_diff)
+        self.assertIn("// colgram-cg46-short-poll-bg-uncap-v2", gch_diff)
+        self.assertIn("!ApplicationLoader.mainInterfacePaused && colgramTimeout > 12", gch_diff)
+        self.assertIn("// colgram-cg46-channel-diff-flood-map-v2", gch_diff)
+        self.assertIn("colgramChannelFloodUntil.put(channelId,", gch_diff)
         self.assertIn("FLOOD_WAIT_", gch_diff)
         start_poll = _extract_method(mc, "public void startShortPoll(TLRPC.Chat chat, int guid, boolean stop, Consumer")
         self.assertIn("// colgram-cg46-short-poll-fast-clamp", start_poll)
+        self.assertIn("// colgram-cg46-short-poll-flood-guard-v2", start_poll)
+        self.assertIn("colgramChannelFloodUntil.get(chat.id, 0)", start_poll)
 
     def test_03_nonblocking_notifications_storage_and_transition_pipeline(self):
         ms = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java")
@@ -171,7 +184,9 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
 
         ncenter = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java")
         post_fn = _extract_method(ncenter, "public void postNotificationName(final int id, Object... args)")
-        self.assertIn("// colgram-cg46-allow-transition-notifs", post_fn)
+        self.assertIn("// colgram-cg46-scoped-transition-notifs", post_fn)
+        self.assertNotIn("// colgram-cg46-allow-transition-notifs", post_fn)
+        allow_line = next(ln for ln in post_fn.splitlines() if "boolean allowDuringAnimation =" in ln)
         for ev in (
             "didReceiveNewMessages",
             "messagesDidLoad",
@@ -180,19 +195,22 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
             "userInfoDidLoad",
             "pinnedInfoDidLoad",
         ):
-            self.assertIn(ev, post_fn)
+            self.assertNotIn(ev, allow_line, f"{ev} must NOT bypass global allowDuringAnimation")
 
         mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
         for marker in (
             "// colgram-cg46-skip-empty-msgupd-storage-hop",
             "// colgram-cg46-nonblocking-channel-diff-push",
             "// colgram-cg46-nonblocking-diff-dispatch",
+            "// colgram-cg46-nonblocking-diff-snapshot-v2",
             "// colgram-cg46-nonblocking-update-array-push",
             "// colgram-cg46-nonblocking-edit-push",
         ):
             self.assertIn(marker, mc)
+        self.assertIn("new ArrayList<>(colgramUiMessagesSnap.valueAt(a))", mc)
 
         ca = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
+        self.assertIn("// colgram-cg46-chat-notif-detached-guard", ca)
         self.assertIn("// colgram-cg46-chat-allowed-notifs-init", ca)
         self.assertIn("// colgram-cg46-chat-transition-notifs", ca)
         allowed_blk = _extract_block(ca, "// colgram-cg46-chat-transition-notifs\n", 1800)
@@ -234,13 +252,25 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
 
         check_open = _extract_method(mc, "public boolean checkCanOpenChat(Bundle bundle, BaseFragment fragment, MessageObject originalMessage, Browser.Progress")
         self.assertIn("// colgram-cg46-check-can-open-chat-error-dismiss", check_open)
+        self.assertIn("// colgram-cg46-check-can-open-chat-safe-v2", check_open)
         self.assertIn("progressDialog.dismiss();", check_open)
         self.assertIn("progress.end();", check_open)
+        self.assertIn("fragment.getVisibleDialog() == progressDialog", check_open)
+        self.assertIn("!fragment.isFinished && fragment.getParentActivity() != null", check_open)
+        self.assertIn("colgramTerminalAuthErr", check_open)
 
         news = _read(SCRIPTS_DIR / "templates/ColgramNewsFeedActivity.java")
         self.assertIn("// colgram-cg46-news-persist-batch", news)
         self.assertIn("MessagesStorage.getInstance(currentAccount).putMessages(persistRes, dialogId, -1, 0, false, 0, 0);", news)
         self.assertEqual(news.count("persistChannelBatchToStorage(mc, ch.dialogId, res);"), 2)
+        self.assertIn("LinkedHashMap<Long, Boolean> persistedNewsMessageKeys", news)
+        self.assertNotIn("HashSet<String> persistedNewsMessageKeys", news)
+        self.assertIn("public static final class OpenHandoff", news)
+        self.assertIn("public static OpenHandoff consumeOpenHandoff(int account, long chatId)", news)
+        self.assertIn("clearOpenHandoffsForAccount(currentAccount);", news)
+        cancel_fn = _extract_method(news, "private void cancelAllActiveRequests()")
+        self.assertIn("cancelRequestsForGuid(classGuid);", cancel_fn)
+        self.assertNotIn("cancelRequest(", cancel_fn)
         open_post = _extract_method(news, "private void openChannelPost(FeedPost post)")
         self.assertIn("// colgram-cg46-news-instant-open", open_post)
         self.assertIn("launchChannelChatActivity(post.chatId, post.msgId, post.primaryMessageObject, post);", open_post)
@@ -248,14 +278,26 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         launch_fn = _extract_method(news, "private void launchChannelChatActivity(long chatId, int msgId, @Nullable MessageObject msgObj, @Nullable FeedPost post)")
         self.assertIn('args.putString("colgram_channel_username"', launch_fn)
         self.assertIn('args.putBoolean("colgram_from_news_feed", true);', launch_fn)
+        self.assertIn("putOpenHandoff(currentAccount, chatId, msgId, handoffChat, msgObj);", launch_fn)
+        self.assertIn("// colgram-cg46-news-ram-handoff", ca)
+        self.assertIn("// colgram-cg46-news-preview-card", ca)
 
     def test_05_ninesec_healthy_rx_guard_around_fallback_and_aux_defer(self):
         ca = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
-        ninesec = _extract_block(ca, "// colgram-cg46-ninesec-healthy-rx-guard", 4500)
+        ninesec = _extract_block(ca, "// colgram-cg46-ninesec-healthy-rx-guard", 12000)
+        self.assertIn("// colgram-cg46-shimmer-14s-cap", ninesec)
+        self.assertIn("14_000L", ninesec)
         self.assertIn("ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L)", ninesec)
         self.assertIn("colgramHealthyRxDeferCount < 2", ninesec)
         self.assertIn("!colgramAwaitingChannelAccessHash && colgramCanRetry", ninesec)
 
+        self.assertIn("// colgram-cg46-force-reset-resolve-unlock", ca)
+        self.assertIn("// colgram-cg46-safe-channel-resolve-v2", ca)
+        self.assertIn("colgramChannelResolveGen", ca)
+        self.assertIn("colgramHandleTransientChannelResolveError(", ca)
+        self.assertIn("resolved.id != -dialog_id", ca)
+        self.assertIn("// colgram-cg46-force-net-hash-missing", ca)
+        self.assertIn("colgramForceNetworkResolve = true;", ca)
         self.assertIn("// colgram-cg46-around-empty-fallback", ca)
         self.assertIn("load_type == MessagesController.LOAD_AROUND_MESSAGE || loaded_max_id != 0", ca)
         self.assertNotIn("load_type == MessagesController.LOAD_AROUND_MESSAGE || max_id != 0", ca)
@@ -268,18 +310,26 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertIn("// colgram-cg46-defer-aux-rpcs", ca)
         self.assertIn("// colgram-cg46-defer-aux-rpcs-post", ca)
         self.assertIn("// colgram-cg46-defer-mode-scheduled", ca)
+        self.assertIn("// colgram-cg46-defer-mode-scheduled-guard-v2", ca)
+        self.assertIn("fragmentView == null || dialog_id == 0", ca)
 
     def test_06_cellular_media_avatar_decode_concurrency(self):
         flo = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java")
-        flo_blk = _extract_block(flo, "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", 1100)
+        flo_blk = _extract_block(flo, "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", 3200)
         self.assertNotIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", flo_blk)
+        self.assertIn("if (isSmallOrThumbOrAvatar)", flo_blk)
+        self.assertIn("maxDownloadRequests = 2;", flo_blk)
+        self.assertIn("colgramIsLargeStream", flo_blk)
+        self.assertIn("// colgram-cg46-media-hol-fix", flo_blk)
+        self.assertNotIn("colgramNetType != StatsController.TYPE_MOBILE", flo_blk)
         self.assertIn("maxDownloadRequests = 6;", flo_blk)
         self.assertIn("maxDownloadRequestsBig = 6;", flo_blk)
         self.assertIn("maxDownloadRequestsAnimation = 6;", flo_blk)
 
         fpq = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
         fpq_blk = _extract_block(fpq, "boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", 400)
-        self.assertIn(": (type == TYPE_LARGE ? 4 : 8));", fpq_blk)
+        self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq_blk)
+        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq_blk)
 
         il = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
         self.assertIn('new DispatchQueuePriority("cacheOutQueue", 3);', il)
@@ -375,6 +425,195 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
             self.assertIn(b"} else if (!notifyCheck || ApplicationLoader.isScreenOn || !ApplicationLoader.mainInterfacePaused", snap1)
             self.assertFalse(cg36.apply_post_cg30(str(tmp), eol_patch_fn=_eol_patch))
             self.assertEqual(dst.read_bytes(), snap1)
+
+    def test_09_fresh_upstream_chat_activity_2pass_convergence(self):
+        import subprocess
+        import cg36_chatload_patches as cg36
+
+        if not (TG_SRC / ".git").is_dir():
+            self.skipTest("Telegram-Src git checkout not present")
+        rel_ca = "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java"
+        pristine_ca = subprocess.check_output(["git", "-C", str(TG_SRC), "show", f"HEAD:{rel_ca}"])
+
+        with tempfile.TemporaryDirectory(prefix="cg46_ca_pristine_") as td:
+            tmp = Path(td)
+            dst = tmp / rel_ca
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            # Match apply-patches.py pre-CG36 fallbackUser transform on pristine HEAD:ChatActivity.java
+            ca_text = pristine_ca.decode("utf-8", errors="ignore")
+            eol = "\r\n" if "\r\n" in ca_text else "\n"
+            ca_norm = ca_text.replace("\r\n", "\n")
+            old_uid_ret = (
+                "                    getMessagesController().putUser(currentUser, true);\n"
+                "                } else {\n"
+                "                    return false;\n"
+                "                }"
+            )
+            new_uid_ret = (
+                "                    getMessagesController().putUser(currentUser, true);\n"
+                "                } else {\n"
+                "                    TLRPC.TL_user fallbackUser = new TLRPC.TL_user();\n"
+                "                    fallbackUser.id = userId;\n"
+                '                    fallbackUser.first_name = "User " + userId;\n'
+                '                    fallbackUser.phone = "";\n'
+                "                    currentUser = fallbackUser;\n"
+                "                    getMessagesController().putUser(currentUser, true);\n"
+                "                }"
+            )
+            self.assertIn(old_uid_ret, ca_norm)
+            ca_norm = ca_norm.replace(old_uid_ret, new_uid_ret, 1)
+            old_9s = "        getMessagesController().checkSensitive(this, dialog_id, load, this::finishFragment);"
+            new_9s = (
+                "        getMessagesController().checkSensitive(this, dialog_id, load, this::finishFragment);\n"
+                "        AndroidUtilities.runOnUIThread(() -> {\n"
+                "            if (!finishing && firstLoading && messages.isEmpty()) {\n"
+                "                // Colgram: keep waitingForLoad/endReached intact so delayed Saved Messages responses still render.\n"
+                "                firstLoading = false;\n"
+                "                showProgressView(false);\n"
+                "                checkDispatchHideSkeletons(true);\n"
+                "                if (chatListView != null) {\n"
+                "                    createEmptyView(false);\n"
+                "                    chatListView.setEmptyView(emptyViewContainer);\n"
+                "                }\n"
+                "                if (chatAdapter != null) {\n"
+                "                    chatAdapter.notifyDataSetChanged(true);\n"
+                "                }\n"
+                "                resumeDelayedFragmentAnimation();\n"
+                "            }\n"
+                "        }, 9000);"
+            )
+            self.assertIn(old_9s, ca_norm)
+            ca_norm = ca_norm.replace(old_9s, new_9s, 1)
+            old_fail = (
+                "        } else if (id == NotificationCenter.loadingMessagesFailed) {\n"
+                "            if ((Integer) args[0] == classGuid && args[2] instanceof TLRPC.TL_error) {\n"
+                "                TLRPC.TL_error e = (TLRPC.TL_error) args[2];\n"
+                '                if ("FROZEN_METHOD_INVALID".equals(e.text)) {\n'
+                "                    finishFragment();\n"
+                "                    AccountFrozenAlert.show(currentAccount);\n"
+                "                    return;\n"
+                "                }\n"
+                "            }"
+            )
+            new_fail = (
+                "        } else if (id == NotificationCenter.loadingMessagesFailed) {\n"
+                "            if ((Integer) args[0] == classGuid) {\n"
+                "                if (args.length > 2 && args[2] instanceof TLRPC.TL_error) {\n"
+                "                    TLRPC.TL_error e = (TLRPC.TL_error) args[2];\n"
+                '                    if ("FROZEN_METHOD_INVALID".equals(e.text)) {\n'
+                "                        finishFragment();\n"
+                "                        AccountFrozenAlert.show(currentAccount);\n"
+                "                        return;\n"
+                "                    }\n"
+                "                }\n"
+                "                Object failedReq = args.length > 1 ? args[1] : null;\n"
+                "                if ((failedReq instanceof TLRPC.TL_messages_getScheduledHistory && chatMode != MODE_SCHEDULED)\n"
+                "                        || (failedReq instanceof TLRPC.TL_messages_getQuickReplyMessages && chatMode != MODE_QUICK_REPLIES)\n"
+                "                        || (failedReq instanceof org.telegram.tgnet.tl.TL_ephemeral.TL_getWelcomeMessages && chatMode != MODE_WELCOME_MESSAGES)) {\n"
+                "                    return;\n"
+                "                }\n"
+                "                if (!messages.isEmpty()) {\n"
+                "                    loading = false;\n"
+                "                    firstLoading = false;\n"
+                "                    showProgressView(false);\n"
+                "                    checkDispatchHideSkeletons(true);\n"
+                "                    resumeDelayedFragmentAnimation();\n"
+                "                    return;\n"
+                "                }\n"
+                "                waitingForLoad.clear();\n"
+                "                loading = false;\n"
+                "                firstLoading = false;\n"
+                "                endReached[0] = endReached[1] = true;\n"
+                "                forwardEndReached[0] = forwardEndReached[1] = true;\n"
+                "                showProgressView(false);\n"
+                "                checkDispatchHideSkeletons(true);\n"
+                "                if (chatListView != null) {\n"
+                "                    createEmptyView(false);\n"
+                "                    chatListView.setEmptyView(emptyViewContainer);\n"
+                "                }\n"
+                "                if (chatAdapter != null) {\n"
+                "                    chatAdapter.notifyDataSetChanged(true);\n"
+                "                }\n"
+                "                resumeDelayedFragmentAnimation();\n"
+                "            }"
+            )
+            self.assertIn(old_fail, ca_norm)
+            dst.write_text(ca_norm.replace(old_fail, new_fail, 1).replace("\n", eol), encoding="utf-8", newline="")
+
+            self.assertTrue(cg36._patch_chat_activity(str(tmp)))
+            cg36._patch_cg46_chat_activity(str(tmp))
+            snap1 = dst.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+
+            for sym in (
+                "// colgram-cg46-channel-resolve-fields",
+                "// colgram-cg46-channel-resolve-fields-v2",
+                "colgramAwaitingChannelAccessHash",
+                "colgramRetryChannelResolveOnConnect",
+                "colgramChannelResolveInFlight",
+                "colgramPendingChannelUsername",
+                "colgramHealthyRxDeferCount",
+                "colgramForceNetworkResolve",
+                "colgramChannelResolveGen",
+                "colgramChannelResolveRetryCount",
+                "colgramChannelResolveRetryRunnable",
+                "colgramNewsPreviewMessage",
+                "colgramNewsPreviewCard",
+                "// colgram-cg46-force-reset-resolve-unlock",
+                "// colgram-cg46-chat-notif-detached-guard",
+                "// colgram-cg46-defer-mode-scheduled-guard-v2",
+                "// colgram-cg46-safe-channel-resolve-v2",
+                "resolved.id != -dialog_id",
+            ):
+                self.assertIn(sym, snap1, f"Fresh-upstream ChatActivity.java missing {sym}")
+
+            raw1 = dst.read_bytes()
+            self.assertFalse(cg36._patch_chat_activity(str(tmp)), "Pass 2 _patch_chat_activity must be exact no-op")
+            self.assertFalse(cg36._patch_cg46_chat_activity(str(tmp)), "Pass 2 _patch_cg46_chat_activity must be exact no-op")
+            self.assertEqual(dst.read_bytes(), raw1, "Pass 2 fresh-upstream ChatActivity.java bytes drifted")
+
+    def test_10_stock_telegram_isolation_and_boot_contracts(self):
+        auth_xml = _read(TG_SRC / "TMessagesProj/src/main/res/xml/auth.xml")
+        self.assertIn('android:accountType="org.colgram.messenger"', auth_xml)
+        sync_xml = _read(TG_SRC / "TMessagesProj/src/main/res/xml/sync_contacts.xml")
+        self.assertIn('android:accountType="org.colgram.messenger"', sync_xml)
+        auth_menu = _read(TG_SRC / "TMessagesProj/src/main/res/xml/auth_menu.xml")
+        self.assertIn('android:targetPackage="org.colgram.messenger"', auth_menu)
+        self.assertIn('android:action="org.colgram.messenger.OPEN_ACCOUNT"', auth_menu)
+        contacts_xml = _read(TG_SRC / "TMessagesProj/src/main/res/xml/contacts.xml")
+        self.assertNotIn("vnd.org.telegram.messenger.android.", contacts_xml)
+        self.assertIn("vnd.colgram.messenger.android.profile", contacts_xml)
+        shortcuts_xml = _read(TG_SRC / "TMessagesProj/src/main/res/xml/shortcuts.xml")
+        self.assertIn("org.colgram.messenger.SHORTCUT_SHARE", shortcuts_xml)
+        self.assertNotIn("org.telegram.messenger.SHORTCUT_SHARE", shortcuts_xml)
+
+        mdc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java")
+        self.assertIn('SHORTCUT_CATEGORY = "org.colgram.messenger.SHORTCUT_SHARE";', mdc)
+        cc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ContactsController.java")
+        self.assertNotIn('getAccountsByType("org.telegram.messenger")', cc)
+        self.assertNotIn('"vnd.android.cursor.item/vnd.org.telegram.messenger.android.', cc)
+        self.assertIn("// colgram-cg46-delete-contacts-sync-optin", cc)
+        la = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java")
+        self.assertIn('"org.colgram.messenger.OPEN_ACCOUNT"', la)
+        self.assertNotIn("vnd.org.telegram.messenger.android.", la)
+        au = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java")
+        self.assertNotIn('Environment.DIRECTORY_PICTURES), "Telegram")', au)
+        self.assertIn('Environment.DIRECTORY_PICTURES), "Colgram")', au)
+        mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java")
+        self.assertNotIn(', "Telegram")', mc)
+        self.assertIn(', "Colgram")', mc)
+
+        manifest = _read(TG_SRC / "TMessagesProj/src/main/AndroidManifest.xml")
+        self.assertNotIn("vnd.org.telegram.messenger.android.", manifest)
+        self.assertIn('android:name="android.intent.action.USER_UNLOCKED"', manifest)
+        self.assertIn('android:name="org.colgram.core.ColgramInternalReceiver"', manifest)
+        self.assertIn('android:directBootAware="false"', manifest)
+        self.assertNotIn('android:priority="1">\n                <action android:name="android.intent.action.VIEW"/>\n                <category android:name="android.intent.category.DEFAULT" />\n                <category android:name="android.intent.category.BROWSABLE" />\n                <data android:scheme="tonsite"', manifest)
+        self.assertNotIn('android:priority="1">\n                <action android:name="android.intent.action.VIEW" />\n                <category android:name="android.intent.category.BROWSABLE" />\n                <category android:name="android.intent.category.DEFAULT" />\n                <data android:scheme="tg"', manifest)
+        self.assertNotIn('android:priority="1">\n                <action android:name="android.intent.action.VIEW" />\n                <category android:name="android.intent.category.BROWSABLE" />\n                <category android:name="android.intent.category.DEFAULT" />\n                <data android:scheme="tgb"', manifest)
+
+        asr = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/AppStartReceiver.java")
+        self.assertIn("// colgram-cg46-appstart-job-route", asr)
+        self.assertIn("Build.VERSION.SDK_INT < 26", asr)
 
 
 if __name__ == "__main__":

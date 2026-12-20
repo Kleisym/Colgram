@@ -103,7 +103,11 @@ class Cg40MasqueWarpContractsTest(unittest.TestCase):
         self.assertIn("static boolean shouldDisallowPackage(String ownPackage, String candidatePackage)", svc)
         fn_idx = svc.index("static boolean shouldDisallowPackage(")
         fn_body = svc[fn_idx : svc.index("}", fn_idx) + 1]
-        self.assertIn("return false;", fn_body)
+        self.assertIn("return shouldDisallowPackage(ownPackage, candidatePackage, false);", fn_body)
+        fn3_sig = "static boolean shouldDisallowPackage(String ownPackage, String candidatePackage,\n                                         boolean excludeStockTelegram)"
+        fn3_idx = svc.index(fn3_sig)
+        fn3_body = svc[fn3_idx : svc.index("}", fn3_idx) + 1]
+        self.assertIn("return excludeStockTelegram && STOCK_TELEGRAM_PACKAGE.equals(candidatePackage);", fn3_body)
         self.assertIn("ColgramMasqueNative.setVpnService(this);", svc)
 
         wt = _read(CORE / "ColgramWarpTunnel.java")

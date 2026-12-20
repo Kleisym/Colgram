@@ -17,6 +17,7 @@ import android.widget.TextView;
 
 import org.colgram.core.ColgramAutoReplyPolicy;
 import org.colgram.core.ColgramBootReceiver;
+import org.colgram.core.ColgramInternalReceiver;
 import org.colgram.core.ColgramBotChatIdPolicy;
 import org.colgram.core.ColgramColemailerEngine;
 import org.colgram.core.ColgramConfig;
@@ -783,7 +784,7 @@ public final class ColgramNativeColemailerBridge {
 
     private static PendingIntent buildBroadcastTickPendingIntent(Context ctx, int baseFlags) {
         if (ctx == null) return null;
-        Intent intent = new Intent(ctx, ColgramBootReceiver.class);
+        Intent intent = new Intent(ctx, ColgramInternalReceiver.class);
         intent.setAction(ColgramBootReceiver.ACTION_BROADCAST_TICK);
         int flags = baseFlags;
         if (Build.VERSION.SDK_INT >= 23) {
@@ -846,7 +847,7 @@ public final class ColgramNativeColemailerBridge {
         }
     }
 
-    /** Entry point invoked by ColgramBootReceiver on ACTION_BROADCAST_TICK Doze alarm wakeup. */
+    /** Entry point invoked by ColgramInternalReceiver on ACTION_BROADCAST_TICK Doze alarm wakeup. */
     public static void onDozeBroadcastAlarm(Context ctx, BroadcastReceiver.PendingResult pending) {
         final Context app = ctx != null
                 ? (ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx)
