@@ -163,7 +163,7 @@
             return ColgramSubscriptionControls.label("всегда включён · поверх WARP", "Always on · WARP active above it");
         }
         org.colgram.core.ColgramProxyManager.ProxyItem active = org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
-        if (active == null || !active.isLocalDpi()) return ColgramSubscriptionControls.label("всегда включён · поверх выбранный транспорт", "Always on · selected transport above it");
+        if (active == null || !active.isLocalDpi()) return ColgramSubscriptionControls.label("всегда включён · поверх выбранного транспорта", "Always on · selected transport above it");
         if (org.colgram.core.ColgramDpiBypass.bytesFromTarget() > 0 && org.colgram.core.ColgramProxyManager.isTelegramConnected()) {
             String engineTag = org.colgram.core.ColgramNativeDesync.isAvailable()
                     ? (org.colgram.core.ColgramDpiBypass.isCellularNetwork() ? " · ByeDPI 4G" : " · ByeDPI")

@@ -210,8 +210,10 @@ public class ColgramDpiBypass {
                     android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
 
     private static final int MAX_SYSTEM_WIDE_HANDSHAKE_THREADS = 32;
+    private static final int SYSTEM_WIDE_HANDSHAKE_QUEUE_CAP = 128;
     private static final ExecutorService systemWideHandshakePool =
-            createBoundedDaemonPool(MAX_SYSTEM_WIDE_HANDSHAKE_THREADS, 60L, "colgram-sys-hs-",
+            createBoundedQueuedDaemonPool(MAX_SYSTEM_WIDE_HANDSHAKE_THREADS,
+                    SYSTEM_WIDE_HANDSHAKE_QUEUE_CAP, 60L, "colgram-sys-hs-",
                     android.os.Process.THREAD_PRIORITY_DEFAULT);
 
     static final int CATALOG_BYPASS_PASSIVE_CAP = 6;

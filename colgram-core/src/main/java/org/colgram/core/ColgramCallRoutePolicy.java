@@ -6,7 +6,7 @@ import java.util.Locale;
 public final class ColgramCallRoutePolicy {
     public enum Mode {
         CURRENT("Активный Android VPN"),
-        LOCAL_DPI("Локальный обход"),
+        LOCAL_DPI("Обход DPI"),
         SOCKS5("Прокси SOCKS5"),
         WARP("Cloudflare WARP"),
         VPN("VPN из подписки");

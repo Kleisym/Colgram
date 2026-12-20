@@ -281,7 +281,7 @@ def _patch_ui_cells_and_hud(repo_path: str, patch_file_fn, eol_patch_fn) -> None
         "        int textW = innerW;\n"
         "        if (valueTextView.getVisibility() == VISIBLE) {\n"
         "            int maxValWidth = betterLayout\n"
-        "                    ? Math.max(AndroidUtilities.dp(48), Math.min((int) (innerW * 0.44f), innerW - AndroidUtilities.dp(96)))\n"
+        "                    ? Math.max(AndroidUtilities.dp(48), Math.min((int) (innerW * 0.54f), innerW - AndroidUtilities.dp(88)))\n"
         "                    : innerW / 2;\n"
         "            maxValWidth = Math.max(0, Math.min(innerW, maxValWidth));\n"
         "            valueTextView.measure(MeasureSpec.makeMeasureSpec(maxValWidth, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(cellH, MeasureSpec.EXACTLY));\n"

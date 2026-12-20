@@ -7,7 +7,7 @@ package org.colgram.core;
 public final class ColgramBrowserRoutePolicy {
 
     public enum Mode {
-        LOCAL_DPI("Локальный обход"),
+        LOCAL_DPI("Обход DPI"),
         WARP("Cloudflare WARP"),
         VPN("VPN из подписки"),
         SOCKS5("Прокси SOCKS5"),

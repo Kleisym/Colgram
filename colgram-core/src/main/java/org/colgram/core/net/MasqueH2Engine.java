@@ -1086,7 +1086,21 @@ public final class MasqueH2Engine {
                     return null;
                 }
                 if (carrier != null && carrier.isOpen()) {
-                    return carrier;
+                    boolean pingOk = carrier.verifyPostOpenPingBlocking(1_200L);
+                    safeLog(edge + ":" + port + " mode=" + mode + " pingOk=" + pingOk
+                            + " rttMs=" + carrier.getLastPingRttMs());
+                    if (cancelled != null && cancelled.get()) {
+                        carrier.close("race-lost");
+                        return null;
+                    }
+                    if (pingOk && carrier.isOpen()) {
+                        return carrier;
+                    }
+                    carrier.close("zero-rx-probe-failed");
+                    if (primaryEdge) {
+                        allAuthFailures.set(false);
+                    }
+                    continue;
                 }
                 if (carrier != null) carrier.close("open-failed");
                 if (primaryEdge) {
@@ -2215,9 +2229,13 @@ public final class MasqueH2Engine {
                             if (s1Edge != null && !s1Edge.isEmpty()) {
                                 lastWorkingEdgeIp = s1Edge;
                             }
-                            if (liveSlot1.getTlsMode() != null) {
+                            if (liveSlot1.getTlsMode() != null && liveSlot1.getTlsMode() != carrier.getTlsMode()) {
                                 lastWorkingTlsMode = liveSlot1.getTlsMode();
                                 verifiedTlsModeLocked = true;
+                            }
+                            if (foreground && backoffWaitMs > 8_000L) {
+                                backoffWaitMs = 8_000L;
+                                nextReconnectAtMs = now + backoffWaitMs;
                             }
                         } else {
                             MasqueTlsDialer.TlsMode failedMode = carrier.getTlsMode();
