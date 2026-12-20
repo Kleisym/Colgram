@@ -8901,24 +8901,29 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "DownloadController.canDownloadMedia(Message, MessageMedia) allow Anti-Delete exempt PM/small-chat/TTL media past mobile/roaming caps",
         superseded_marker="// colgram-cg47-candl-media-antidelete",
     )
-    _safe_patch_eol_variants(
-        eol_patch_fn,
-        dl_ctrl,
-        [
-            """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
+    _dl_has_cg47_seal = False
+    if os.path.isfile(dl_ctrl):
+        with open(dl_ctrl, "r", encoding="utf-8", errors="ignore") as _dlf:
+            _dl_has_cg47_seal = "// colgram-cg47-antidelete-bg-dl-seal" in _dlf.read()
+    if _dl_has_cg47_seal:
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            dl_ctrl,
+            [
+                """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
         if (objects.isEmpty() || isColgramBackgroundMeteredDietActive()) {
             return;
         }
         // colgram-cg47-antidelete-bg-dl-seal""",
-        ],
-        """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
+            ],
+            """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
         if (objects.isEmpty()) {
             return;
         }
         // colgram-cg47-antidelete-bg-dl-seal""",
-        "DownloadController.processDownloadObjects keep CG47 Anti-Delete background exemption across pass 2",
-        superseded_marker="if (objects.isEmpty()) {\n            return;\n        }\n        // colgram-cg47-antidelete-bg-dl-seal",
-    )
+            "DownloadController.processDownloadObjects keep CG47 Anti-Delete background exemption across pass 2",
+            superseded_marker="if (objects.isEmpty()) {\n            return;\n        }\n        // colgram-cg47-antidelete-bg-dl-seal",
+        )
     _safe_patch_eol_variants(
         eol_patch_fn,
         dl_ctrl,
